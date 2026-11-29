@@ -672,6 +672,13 @@ def _composition_text(label, row):
     return " / ".join(parts) if parts else "无"
 
 
+def _entry_link(path):
+    """索引里的入口：文件给相对链接，目录保持纯文本（目录点不进）。"""
+    if path.endswith("/"):
+        return "`%s`" % path
+    return "[`%s`](../%s)" % (path, path)
+
+
 def _render_index(date_text, collected):
     """展示区索引（契约 index-render.md §3）：五区块固定版式，整份返回。"""
     lines = [
@@ -690,7 +697,7 @@ def _render_index(date_text, collected):
                     label,
                     _quantity_text(label, row),
                     _composition_text(label, row),
-                    "`%s`" % row["入口"],
+                    _entry_link(row["入口"]),
                 )
                 for label, row in collected["index_rows"].items()
             ],
@@ -713,7 +720,7 @@ def _render_index(date_text, collected):
                 collected["index_rows"]["材料"]["构成"].get("待归档", 0),
                 closing,
             ),
-            "→ 详情见 `%s`" % DASHBOARD,
+            "→ 详情见 %s" % _entry_link(DASHBOARD),
             "",
             "## 三、专题主线",
         ]

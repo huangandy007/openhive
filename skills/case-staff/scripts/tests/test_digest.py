@@ -1093,14 +1093,14 @@ class DigestIndexRenderTest(IndexCollectTestBase):
             [
                 "| 区 | 数量 | 构成 | 入口 |",
                 "|---|---|---|---|",
-                "| 材料 | 2 份 | 待归档 1 / 已归档 1 / 待归类 0 | `材料/00-材料登记表.md` |",
-                "| 证据 | 2 份 | 草稿 1 / 已确认 1 / 已排除 0 | `证据/证据索引.md` |",
-                "| 研判 | 1 条 | 新发现 0 / 分析中 1 / 已证实 0 / 已排除 0 / 待补证 0 | `研判/00-研判索引.md` |",
-                "| 线索 | 2 条 | 待核查 1 / 核查中 0 / 已证实 0 / 已排除 1 / 转研判 0 | `专案协同/04-线索流转/00-线索台账.md` |",
-                "| 印证 | 1 条 | 证实 1 / 证伪 0 / 部分证实 0 | `专案协同/05-印证核实/00-印证台账.md` |",
-                "| 任务 | 1 条 | 待办 1 / 进行中 0 / 已完成 0 / 已取消 0 | `专案协同/03-任务盯办/00-任务台账.md` |",
-                "| 人员 | 2 人 | 在逃 1 / 已到案 1 / 已处理 0 / 待定 0 | `专案协同/06-人员与组织/00-人员台账.md` |",
-                "| 文书 | 2 份 | 报捕 1 / 起诉 1 / 内部审批 0 | `文书/00-文书登记表.md` |",
+                "| 材料 | 2 份 | 待归档 1 / 已归档 1 / 待归类 0 | [`材料/00-材料登记表.md`](../材料/00-材料登记表.md) |",
+                "| 证据 | 2 份 | 草稿 1 / 已确认 1 / 已排除 0 | [`证据/证据索引.md`](../证据/证据索引.md) |",
+                "| 研判 | 1 条 | 新发现 0 / 分析中 1 / 已证实 0 / 已排除 0 / 待补证 0 | [`研判/00-研判索引.md`](../研判/00-研判索引.md) |",
+                "| 线索 | 2 条 | 待核查 1 / 核查中 0 / 已证实 0 / 已排除 1 / 转研判 0 | [`专案协同/04-线索流转/00-线索台账.md`](../专案协同/04-线索流转/00-线索台账.md) |",
+                "| 印证 | 1 条 | 证实 1 / 证伪 0 / 部分证实 0 | [`专案协同/05-印证核实/00-印证台账.md`](../专案协同/05-印证核实/00-印证台账.md) |",
+                "| 任务 | 1 条 | 待办 1 / 进行中 0 / 已完成 0 / 已取消 0 | [`专案协同/03-任务盯办/00-任务台账.md`](../专案协同/03-任务盯办/00-任务台账.md) |",
+                "| 人员 | 2 人 | 在逃 1 / 已到案 1 / 已处理 0 / 待定 0 | [`专案协同/06-人员与组织/00-人员台账.md`](../专案协同/06-人员与组织/00-人员台账.md) |",
+                "| 文书 | 2 份 | 报捕 1 / 起诉 1 / 内部审批 0 | [`文书/00-文书登记表.md`](../文书/00-文书登记表.md) |",
                 "| 工作区 | 1 个文件夹 | 2026-11-29-会话甲（待归档） | `00-工作区/` |",
             ],
             body,
@@ -1125,13 +1125,72 @@ class DigestIndexRenderTest(IndexCollectTestBase):
             counts = [int(number) for number in re.findall(r"\d+", cells[2])]
             self.assertEqual(total, sum(counts), msg=row)
 
-    def test_every_entry_is_backticked_path_text(self):
+    def test_material_entry_cell_is_exact_relative_link(self):
+        """T007：材料行入口精确等于相对链接形态（契约 §5.3）。"""
+        self.seed_full()
+        body = self.block(self.render(), "一、家里有什么")
+        material = [
+            row for row in body[2:] if row.startswith("| 材料 |")
+        ]
+        self.assertEqual(1, len(material))
+        entry = [cell.strip() for cell in material[0].strip("|").split("|")][-1]
+        self.assertEqual(
+            "[`材料/00-材料登记表.md`](../材料/00-材料登记表.md)", entry
+        )
+
+    def test_seven_ledger_entries_are_relative_links(self):
+        """T007：七个台账行入口全是 ``../`` 形态（逐行断言）。"""
+        self.seed_full()
+        body = self.block(self.render(), "一、家里有什么")
+        entries = {
+            row.strip("|").split("|")[0].strip(): [
+                cell.strip() for cell in row.strip("|").split("|")
+            ][-1]
+            for row in body[2:]
+        }
+        for label, path in (
+            ("材料", "材料/00-材料登记表.md"),
+            ("证据", "证据/证据索引.md"),
+            ("研判", "研判/00-研判索引.md"),
+            ("线索", "专案协同/04-线索流转/00-线索台账.md"),
+            ("印证", "专案协同/05-印证核实/00-印证台账.md"),
+            ("任务", "专案协同/03-任务盯办/00-任务台账.md"),
+            ("人员", "专案协同/06-人员与组织/00-人员台账.md"),
+        ):
+            self.assertEqual("[`%s`](../%s)" % (path, path), entries[label], msg=label)
+
+    def test_workspace_entry_stays_plain_text(self):
+        """T007：工作区目录入口点不进，保持纯文本反引号（无 ``](``）。"""
+        self.seed_full()
+        body = self.block(self.render(), "一、家里有什么")
+        workspace = [
+            row for row in body[2:] if row.startswith("| 工作区 |")
+        ]
+        self.assertEqual(1, len(workspace))
+        entry = [cell.strip() for cell in workspace[0].strip("|").split("|")][-1]
+        self.assertEqual("`00-工作区/`", entry)
+        self.assertNotIn("](", entry)
+
+    def test_every_entry_is_link_or_plain_directory_text(self):
         self.seed_full()
         text = self.render()
         for row in self.block(text, "一、家里有什么")[2:]:
-            entry = [cell.strip() for cell in row.strip("|").split("|")][-1]
-            self.assertRegex(entry, r"^`[^`]+`$")
-        self.assertNotIn("](", text)
+            cells = [cell.strip() for cell in row.strip("|").split("|")]
+            entry = cells[-1]
+            if cells[0] == "工作区":
+                self.assertEqual("`00-工作区/`", entry)
+                self.assertNotIn("](", entry)
+            else:
+                self.assertRegex(entry, r"^\[`[^`]+`\]\(\.\./[^)]+\)$")
+
+    def test_block_two_dashboard_entry_is_relative_link(self):
+        """T007：第二段末行协同台账入口也走相对链接（前缀保留）。"""
+        self.seed_full()
+        body = self.block(self.render(), "二、要你处理")
+        self.assertIn(
+            "→ 详情见 [`专案协同/00-协同台账.md`](../专案协同/00-协同台账.md)",
+            body,
+        )
 
     def test_block_two_counts_and_closeout_annotation(self):
         self.seed_full()
@@ -1139,7 +1198,7 @@ class DigestIndexRenderTest(IndexCollectTestBase):
         self.assertEqual(
             [
                 "待决策 0 ｜ 逾期任务 0 ｜ 待核查线索 1 ｜ 待归档材料 1 ｜ 待收口 1（无收口记录）",
-                "→ 详情见 `专案协同/00-协同台账.md`",
+                "→ 详情见 [`专案协同/00-协同台账.md`](../专案协同/00-协同台账.md)",
             ],
             body,
         )
