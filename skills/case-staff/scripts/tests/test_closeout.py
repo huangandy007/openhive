@@ -788,6 +788,33 @@ LEDGER_HEADERS = {
 }
 STEP_NAMES = ["归位", "编号", "台账草稿", "A 速览与修订", "收口单", "索引与校验"]
 
+DAILY_REL = "专案协同/01-每日动态/" + BASE_TEXT + "-每日动态.md"
+
+TRACE_CONTENT = (
+    "| 溯源项 | 内容 |\n"
+    "|---|---|\n"
+    "| 问题 / 假设 | 张三资金去向 |\n"
+    "| 输入及用途 | 银行流水 |\n"
+    "| 推理链 | 三层转账 |\n"
+    "| 替代假设与排除理由 | 无 |\n"
+    "| 结论 | 已确认结论一 |\n"
+    "| 新线索 | 李四 |\n"
+    "| 置信度 | 中 |\n"
+    "| 反证 / 矛盾 | 无 |\n"
+    "| 修订记录 | |\n"
+)
+A_FILE_TEXT = (
+    "---\nid: A001\ntype: 研判\nstatus: 新发现\nsource:\n"
+    "created_by: ai\nupdated: 2026-11-29\n---\n\n"
+    "# A001-张三资金去向\n\n"
+    "## 溯源块\n\n"
+    "<!-- AUTO:BEGIN 研判溯源 -->\n"
+    + TRACE_CONTENT
+    + "<!-- AUTO:END 研判溯源 -->\n\n"
+    "## 正文\n\n正文原文，不得改动。\n\n"
+    "## 复核意见\n\n（复核人、复核时间与意见。）\n"
+)
+
 
 def ledger_row(header, id_column, id_value, **cells):
     return [
@@ -929,15 +956,18 @@ class ApplyOrderTest(ApplyTestBase):
 
     def test_placeholder_steps_are_not_reported_done(self):
         manifest = self.make_manifest(items=[self.draft_item()])
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
         status, payload = self.call_apply(manifest)
         self.assertEqual(2, status, msg=payload)
         self.assertEqual("STEP_NOT_IMPLEMENTED", payload["failed"]["code"])
-        self.assertEqual(3, len(payload["done"]), msg=payload["done"])
+        self.assertEqual(5, len(payload["done"]), msg=payload["done"])
         self.assertTrue(payload["done"][0].startswith("归位（"))
         self.assertTrue(payload["done"][1].startswith("编号（"))
         self.assertTrue(payload["done"][2].startswith("台账草稿（"))
+        self.assertTrue(payload["done"][3].startswith("A 速览与修订（"))
+        self.assertTrue(payload["done"][4].startswith("收口单（"))
         # 契约 §3.3：pending 含失败步本身。
-        self.assertEqual(STEP_NAMES[3:], payload["pending"])
+        self.assertEqual(["索引与校验"], payload["pending"])
 
 
 class ApplyRelocationTest(ApplyTestBase):
@@ -975,6 +1005,7 @@ class ApplyRelocationTest(ApplyTestBase):
         merged = self.archive_item()
         merged["become"] = "并入 A001 修订记录"
         manifest = self.make_manifest(items=[merged])
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
         source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
         status, payload = self.call_apply(manifest)
         self.assertEqual(2, status, msg=payload)
@@ -1230,6 +1261,273 @@ class LedgerApplyTest(ApplyTestBase):
         self.assertEqual("台账草稿（0 行）", second["done"][2])
 
 
+class ApplyRevisionRecordTest(ApplyTestBase):
+    """动作 4：只往 A 文件「研判溯源」块的「修订记录」追加，其余一字不动。"""
+
+    def setUp(self):
+        super().setUp()
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+
+    def read_topic_file(self):
+        with io.open(
+            project_path(self.root, TOPIC_FILE), "r", encoding="utf-8", newline=""
+        ) as handle:
+            return handle.read()
+
+    def clone_manifest(self, manifest, **summary):
+        clone = json.loads(json.dumps(manifest, ensure_ascii=False))
+        clone["summary"] = summary
+        return clone
+
+    def test_appends_revision_and_changes_only_that_cell(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("A 速览与修订（修订记录 +1）", payload["done"][3])
+        self.assertEqual(STEP_NAMES[4:], payload["pending"])
+
+        text = self.read_topic_file()
+        self.assertIn("| 修订记录 | 2026-11-29 追了 3 层资金 |", text)
+        self.assertNotIn("## 速览", text)
+
+        before = A_FILE_TEXT.splitlines()
+        after = text.splitlines()
+        self.assertEqual(len(before), len(after))
+        changed = [
+            index for index, (old, new) in enumerate(zip(before, after)) if old != new
+        ]
+        self.assertEqual(1, len(changed), msg=changed)
+        self.assertEqual("| 修订记录 | |", before[changed[0]])
+        self.assertEqual(
+            "| 修订记录 | 2026-11-29 追了 3 层资金 |", after[changed[0]]
+        )
+
+    def test_second_apply_is_idempotent_and_multiple_entries_join_with_br(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, first = self.call_apply(manifest, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=first)
+
+        status, second = self.call_apply(manifest, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=second)
+        self.assertEqual("A 速览与修订（已完成）", second["done"][3])
+        text = self.read_topic_file()
+        self.assertEqual(1, text.count("2026-11-29 追了 3 层资金"))
+
+        other = self.clone_manifest(manifest, did="第二轮核账", got="x")
+        status, third = self.call_apply(other, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=third)
+        self.assertEqual("A 速览与修订（修订记录 +1）", third["done"][3])
+        text = self.read_topic_file()
+        self.assertIn(
+            "| 修订记录 | 2026-11-29 追了 3 层资金<br>2026-11-29 第二轮核账 |", text
+        )
+
+    def test_summary_falls_back_to_got_then_marker_and_sanitizes(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(
+            self.clone_manifest(manifest, got="结论可用"), steps=closeout.STEPS[:4]
+        )
+        self.assertEqual(0, status, msg=payload)
+        self.assertIn("| 修订记录 | 2026-11-29 结论可用 |", self.read_topic_file())
+
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+        status, payload = self.call_apply(
+            self.clone_manifest(manifest, did="第一行\n第二行|列"),
+            steps=closeout.STEPS[:4],
+        )
+        self.assertEqual(0, status, msg=payload)
+        self.assertIn(
+            "| 修订记录 | 2026-11-29 第一行 第二行／列 |", self.read_topic_file()
+        )
+
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+        status, payload = self.call_apply(
+            self.clone_manifest(manifest), steps=closeout.STEPS[:4]
+        )
+        self.assertEqual(0, status, msg=payload)
+        self.assertIn(
+            "| 修订记录 | 2026-11-29 SUMMARY_MISSING |", self.read_topic_file()
+        )
+
+    def test_skips_without_topic(self):
+        decisions = self.decisions(
+            [self.draft_item()], topic=None, summary=SUMMARY
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        before = self.read_topic_file()
+        status, payload = self.call_apply(payload["manifest"], steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("A 速览与修订（跳过：无专题）", payload["done"][3])
+        self.assertEqual(before, self.read_topic_file())
+
+    def test_missing_a_file_fails_and_stops_before_closeout_sheet(self):
+        os.remove(project_path(self.root, TOPIC_FILE))
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("A 速览与修订", payload["failed"]["step"])
+        self.assertEqual("A_FILE_MISSING", payload["failed"]["code"])
+        # 注入的 steps 只有前 5 个：pending 含失败步及其后各步。
+        self.assertEqual(STEP_NAMES[3:5], payload["pending"])
+        self.assertEqual(False, os.path.exists(project_path(self.root, DAILY_REL)))
+
+    def test_invalid_a_file_without_trace_block(self):
+        write_text(project_path(self.root, TOPIC_FILE), "# 没有溯源块\n")
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:4])
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("A 速览与修订", payload["failed"]["step"])
+        self.assertEqual("A_FILE_INVALID", payload["failed"]["code"])
+
+
+class ApplyCloseoutSheetTest(ApplyTestBase):
+    """动作 5：追加 `## 收口` 到当日每日动态，两行机器字段可解析、幂等。"""
+
+    def setUp(self):
+        super().setUp()
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+
+    def read_daily(self):
+        with io.open(
+            project_path(self.root, DAILY_REL), "r", encoding="utf-8", newline=""
+        ) as handle:
+            return handle.read()
+
+    def test_closeout_block_has_five_questions_and_machine_lines(self):
+        write_text(project_path(self.root, SESSION_REL + "/笔记.md"), "笔记\n")
+        manifest = self.make_manifest(
+            items=[
+                self.archive_item(),
+                self.draft_item(),
+                item(SESSION_REL + "/笔记.md", disposal=DRAFT),
+                self.delete_item(),
+            ]
+        )
+        status, payload = self.call_apply(
+            manifest,
+            steps=closeout.STEPS[:5],
+            confirm_delete=[SESSION_REL + "/思路.md"],
+        )
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("收口单（已追加）", payload["done"][4])
+        self.assertEqual(["索引与校验"], payload["pending"])
+
+        text = self.read_daily()
+        self.assertIn("## 收口 · 2026-11-29 张三资金去向", text)
+        self.assertRegex(text, r"(?m)^- 会话文件夹：2026-11-29-张三资金分析$")
+        self.assertRegex(text, r"(?m)^- 留草稿：2 条（旧流水\.xlsx、笔记\.md）$")
+        self.assertIn("- 处理：归档 1 / 留草稿 2 / 删除 1", text)
+        for heading in (
+            "### 做了什么",
+            "### 得到什么",
+            "### 还缺什么",
+            "### 要你拍板",
+            "### 明天从哪接",
+        ):
+            self.assertIn(heading, text)
+        self.assertIn("追了 3 层资金", text)
+        self.assertIn("A001 结论（置信度中）", text)
+        self.assertIn("- 3 月 5 日另 18 万去向未追", text)
+        self.assertIn("- 是否就李四调一次话单", text)
+        self.assertIn("先核李四身份", text)
+
+    def test_zero_drafts_and_empty_lists_render_none(self):
+        manifest = self.make_manifest(items=[self.archive_item()])
+        manifest["summary"] = {
+            "did": "做了",
+            "got": "得到",
+            "missing": [],
+            "decisions": [],
+            "next": "接着",
+        }
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=payload)
+        text = self.read_daily()
+        self.assertIn("- 留草稿：0 条（）", text)
+        self.assertIn("- 处理：归档 1 / 留草稿 0 / 删除 0", text)
+        self.assertIn("### 还缺什么\n- 无", text)
+        self.assertIn("### 要你拍板\n- 无", text)
+
+    def test_creates_daily_file_from_template_when_missing(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=payload)
+        text = self.read_daily()
+        self.assertTrue(text.startswith("---\nid: 2026-11-29-每日动态\n"), msg=text[:80])
+        self.assertNotIn("{{日期}}", text)
+        self.assertIn("## 今日工作", text)
+        self.assertIn("## 收口 · 2026-11-29 张三资金去向", text)
+
+    def test_appends_to_existing_daily_file(self):
+        write_text(project_path(self.root, DAILY_REL), "旧内容\n")
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=payload)
+        text = self.read_daily()
+        self.assertTrue(text.startswith("旧内容\n"), msg=text[:40])
+        self.assertEqual(1, text.count("旧内容"))
+        self.assertEqual(1, text.count("## 收口"))
+
+    def test_second_apply_does_not_duplicate_block(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, first = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=first)
+        status, second = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=second)
+        self.assertEqual("收口单（已完成）", second["done"][4])
+        text = self.read_daily()
+        self.assertEqual(1, text.count("## 收口"))
+        self.assertEqual(1, text.count("- 会话文件夹：2026-11-29-张三资金分析"))
+
+    def test_duplicate_detection_ignores_lines_outside_closeout_block(self):
+        write_text(
+            project_path(self.root, DAILY_REL),
+            "## 今日工作\n\n- 会话文件夹：2026-11-29-张三资金分析\n",
+        )
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("收口单（已追加）", payload["done"][4])
+        self.assertEqual(1, self.read_daily().count("## 收口"))
+
+    def test_same_day_other_session_appends_second_block(self):
+        write_text(
+            project_path(self.root, DAILY_REL),
+            "## 收口 · 2026-11-29 别的专题\n\n- 会话文件夹：别的会话\n",
+        )
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("收口单（已追加）", payload["done"][4])
+        self.assertEqual(2, self.read_daily().count("## 收口"))
+
+    def test_title_falls_back_to_session_without_topic(self):
+        decisions = self.decisions([self.draft_item()], topic=None, summary=SUMMARY)
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        status, payload = self.call_apply(payload["manifest"], steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=payload)
+        self.assertIn(
+            "## 收口 · 2026-11-29 2026-11-29-张三资金分析", self.read_daily()
+        )
+
+    def test_null_summary_fails_closeout_sheet(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        manifest["summary"] = None
+        # apply 前置复检会先以 SUMMARY_MISSING 拦下；动作 5 自身也必须 fail-closed。
+        state = {"root": self.root, "manifest": manifest, "args": None}
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._step_closeout(state)
+        self.assertEqual("SUMMARY_MISSING", ctx.exception.code)
+        self.assertEqual(False, os.path.exists(project_path(self.root, DAILY_REL)))
+
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("SUMMARY_MISSING", payload["failed"]["code"])
+        self.assertEqual(False, os.path.exists(project_path(self.root, DAILY_REL)))
+
+
 class ApplyCliTest(ApplyTestBase):
     def test_cli_apply_invalid_date_uses_apply_payload(self):
         manifest = self.make_manifest(items=[self.draft_item()])
@@ -1256,6 +1554,7 @@ class ApplyCliTest(ApplyTestBase):
 
     def test_cli_apply_json_reports_placeholder_failure(self):
         manifest = self.make_manifest(items=[self.delete_item()])
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
         manifest_path = os.path.join(self._tmp.name, "manifest.json")
         write_text(manifest_path, json.dumps(manifest, ensure_ascii=False))
         out, err = io.StringIO(), io.StringIO()

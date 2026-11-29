@@ -3,9 +3,9 @@
 ``plan`` 子命令：读 ``--decisions``（AI 在会话内产出的决策 JSON）或按工作区
 自动列草稿候选，做**结构校验**并渲染归档清单与 manifest；**零写入**。
 
-``apply`` 子命令（T014）实现六动作中的前三个——归位 / 编号 / 台账草稿——
-顺序固定、失败即停；动作 4–6 先抛 ``StepNotImplemented``（T015 / T016 替换），
-不谎报完成。语义判断（去向选择、合并判断、收口单措辞）由 AI 完成。
+``apply`` 子命令（T014 / T015）实现六动作中的前五个——归位 / 编号 / 台账草稿 /
+A 速览与修订 / 收口单——顺序固定、失败即停；动作 6 先抛 ``StepNotImplemented``
+（T016 替换），不谎报完成。语义判断（去向选择、合并判断、收口单措辞）由 AI 完成。
 
 契约见 ``docs/superpowers/specs/018-case-staff-three-zones/contracts/closeout-cli.md``
 §1–§5，字段口径见 ``data-model.md`` §2 / §6 / §7。
@@ -29,10 +29,10 @@ if _SCRIPTS_DIR not in sys.path:
 
 try:
     from scripts import validate_case
-    from scripts.lib import fsops, ids, tables
+    from scripts.lib import blocks, fsops, ids, tables
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     import validate_case
-    from lib import fsops, ids, tables
+    from lib import blocks, fsops, ids, tables
 
 MANIFEST_VERSION = 1
 
@@ -52,6 +52,18 @@ MATERIAL_EXTENSIONS = (".xlsx", ".xls", ".csv", ".pdf")
 TOPIC_PARENTS = ("研判/01-专题研判", "研判/02-综合研判")
 # data-model §2.1：「成为」的第二种合法取值。
 BECOME_MERGED_RE = re.compile(r"^并入 .+ 修订记录$")
+
+# 动作 4：A 文件溯源块与修订记录行（data-model §3.3 / 研判报告模板）。
+TRACE_BLOCK = "研判溯源"
+TRACE_HEADER = ("溯源项", "内容")
+TRACE_REVISION_LABEL = "修订记录"
+
+# 动作 5：收口单落点与模板（data-model §3.1/§3.2）。
+DAILY_DIR = "专案协同/01-每日动态"
+DAILY_TEMPLATE_REL = "assets/每日动态.template.md"
+SKILL_ROOT = os.path.dirname(_SCRIPTS_DIR)
+CLOSEOUT_HEADING_RE = re.compile(r"^##\s+收口(?:\s|·|$)")
+CLOSEOUT_SESSION_RE = re.compile(r"^-\s*会话文件夹：\s*(.+)$")
 
 # 控制者裁定（T014）：台账草稿只允许这四本，状态只取 data-model §7 的草稿值。
 LEDGER_KEYS = ("A", "L", "E", "T")
@@ -1053,6 +1065,221 @@ def _step_ledger_draft(state):
     return "台账草稿（%d 行）" % appended
 
 
+def _summary_revision(summary):
+    """修订摘要：``did`` → ``got`` → ``SUMMARY_MISSING``；换行压空格、``|`` 换 ``／``。"""
+    for key in ("did", "got"):
+        value = summary.get(key) if isinstance(summary, dict) else None
+        if isinstance(value, str):
+            text = re.sub(r"[\r\n]+", " ", value).replace("|", "／").strip()
+            if text:
+                return text
+    return "SUMMARY_MISSING"
+
+
+def _revision_content(content, entry):
+    """把``entry``追加进块内「修订记录」单元格；已含同一 entry ⇒ ``(content, False)``。"""
+    try:
+        table = tables.require_table(content, TRACE_HEADER)
+    except tables.TableError as exc:
+        raise StepFailure("A_FILE_INVALID", "溯源块表格不合法：%s" % exc)
+    rows = [row for row in table.rows if row.get("溯源项") == TRACE_REVISION_LABEL]
+    if not rows:
+        raise StepFailure("A_FILE_INVALID", "溯源块缺少「%s」行" % TRACE_REVISION_LABEL)
+    existing = rows[0].get("内容", "")
+    if entry in existing:
+        return content, False
+    updated = entry if not existing else existing + "<br>" + entry
+    lines = content.splitlines()
+    for index, line in enumerate(lines):
+        cells = tables.split_cells(line)
+        if cells and len(cells) == len(TRACE_HEADER) and cells[0] == TRACE_REVISION_LABEL:
+            lines[index] = "| %s | %s |" % (cells[0], updated)
+            break
+    else:
+        raise StepFailure("A_FILE_INVALID", "溯源块缺少「%s」行" % TRACE_REVISION_LABEL)
+    return "\n".join(lines), True
+
+
+def _step_revision(state):
+    """动作 4：只往 A 文件「研判溯源」块追加一条修订记录，其余一字不动。"""
+    manifest = state["manifest"]
+    topic = manifest.get("topic")
+    if not topic:
+        return "A 速览与修订（跳过：无专题）"
+    folder = topic.get("folder")
+    if not folder:
+        raise StepFailure("A_FILE_INVALID", "topic 缺少 folder")
+    rel = _topic_note_rel(folder)
+    path = os.path.join(state["root"], *rel.split("/"))
+    if not os.path.isfile(path):
+        raise StepFailure("A_FILE_MISSING", "A 文件不存在：%s" % rel)
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+    except (OSError, UnicodeError) as exc:
+        raise StepFailure("A_FILE_INVALID", "无法读取 A 文件：%s（%s）" % (rel, exc))
+    try:
+        content = blocks.get_block(text, TRACE_BLOCK)
+    except blocks.BlockError as exc:
+        raise StepFailure(
+            "A_FILE_INVALID", "A 文件缺少「%s」块：%s（%s）" % (TRACE_BLOCK, rel, exc)
+        )
+
+    date_text = manifest.get("date")
+    if not isinstance(date_text, str) or not date_text:
+        raise StepFailure("A_FILE_INVALID", "manifest 缺少 date")
+    entry = "%s %s" % (date_text, _summary_revision(manifest.get("summary")))
+    new_content, changed = _revision_content(content, entry)
+    if not changed:
+        return "A 速览与修订（已完成）"
+    try:
+        new_text = blocks.replace_block(text, TRACE_BLOCK, new_content)
+    except blocks.BlockError as exc:
+        raise StepFailure(
+            "A_FILE_INVALID", "「%s」块无法替换：%s（%s）" % (TRACE_BLOCK, rel, exc)
+        )
+    try:
+        fsops.atomic_write(path, new_text)
+    except OSError as exc:
+        raise StepFailure("A_FILE_INVALID", "A 文件写入失败：%s（%s）" % (rel, exc))
+    return "A 速览与修订（修订记录 +1）"
+
+
+def _closeout_title(manifest):
+    topic = manifest.get("topic")
+    theme = topic.get("theme") if isinstance(topic, dict) else None
+    return theme or manifest.get("session") or ""
+
+
+def _summary_value(summary, key):
+    value = summary.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _summary_bullets(value):
+    if isinstance(value, list):
+        entries = [
+            item.strip()
+            for item in value
+            if isinstance(item, str) and item.strip()
+        ]
+    else:
+        entries = []
+    return ["- " + item for item in entries] if entries else ["- 无"]
+
+
+def _render_closeout(manifest):
+    """data-model §3.2：收口单块，两行机器字段 + 五问；无 summary ⇒ ``SUMMARY_MISSING``。"""
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict):
+        raise StepFailure("SUMMARY_MISSING", "manifest 缺少 summary（五问）")
+    counts = {disposal: 0 for disposal in DISPOSALS}
+    drafts = []
+    for entry in manifest.get("items") or []:
+        disposal = entry.get("disposal")
+        if disposal in counts:
+            counts[disposal] += 1
+        if disposal == DRAFT:
+            drafts.append(os.path.basename(entry.get("source") or ""))
+    lines = [
+        "## 收口 · %s %s" % (manifest.get("date") or "", _closeout_title(manifest)),
+        "",
+        "- 会话文件夹：%s" % (manifest.get("session") or ""),
+        "- 留草稿：%d 条（%s）" % (len(drafts), "、".join(drafts)),
+        "- 处理：归档 %d / 留草稿 %d / 删除 %d"
+        % (counts[ARCHIVE], counts[DRAFT], counts[DELETE]),
+        "",
+        "### 做了什么",
+        _summary_value(summary, "did"),
+        "",
+        "### 得到什么",
+        _summary_value(summary, "got"),
+        "",
+        "### 还缺什么",
+    ]
+    lines.extend(_summary_bullets(summary.get("missing")))
+    lines.extend(["", "### 要你拍板"])
+    lines.extend(_summary_bullets(summary.get("decisions")))
+    lines.extend(["", "### 明天从哪接", _summary_value(summary, "next")])
+    return "\n".join(lines)
+
+
+def _closeout_block_has_session(text, session):
+    """只在 ``## 收口`` 块内找 ``- 会话文件夹：<session>``，不拿全文模糊匹配。"""
+    inside = False
+    for line in text.splitlines():
+        if CLOSEOUT_HEADING_RE.match(line):
+            inside = True
+            continue
+        if line.startswith("## "):
+            inside = False
+            continue
+        if not inside:
+            continue
+        match = CLOSEOUT_SESSION_RE.match(line.strip())
+        if match and match.group(1).strip() == session:
+            return True
+    return False
+
+
+def _append_markdown(existing, block):
+    """把 ``block`` 追加到既有文本末尾；既有文本逐字保留。"""
+    if not existing:
+        return block + "\n"
+    if existing.endswith("\n\n"):
+        return existing + block + "\n"
+    if existing.endswith("\n"):
+        return existing + "\n" + block + "\n"
+    return existing + "\n\n" + block + "\n"
+
+
+def _step_closeout(state):
+    """动作 5：追加 ``## 收口`` 块到当日每日动态（缺失则按模板建）。"""
+    manifest = state["manifest"]
+    date_text = manifest.get("date")
+    session = manifest.get("session")
+    if not isinstance(date_text, str) or not date_text:
+        raise StepFailure("MANIFEST_INVALID", "manifest 缺少 date")
+    if not isinstance(session, str) or not session:
+        raise StepFailure("MANIFEST_INVALID", "manifest 缺少 session")
+    block = _render_closeout(manifest)
+
+    rel = "%s/%s-每日动态.md" % (DAILY_DIR, date_text)
+    path = os.path.join(state["root"], *rel.split("/"))
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as handle:
+                existing = handle.read()
+        except (OSError, UnicodeError) as exc:
+            raise StepFailure(
+                "DAILY_FILE_INVALID", "无法读取每日动态：%s（%s）" % (rel, exc)
+            )
+        if _closeout_block_has_session(existing, session):
+            return "收口单（已完成）"
+    else:
+        template_path = os.path.join(SKILL_ROOT, DAILY_TEMPLATE_REL)
+        try:
+            with open(template_path, "r", encoding="utf-8", newline="") as handle:
+                # 模板在 Windows 工作区可能是 CRLF；生成文件统一 LF，避免混合换行。
+                existing = (
+                    handle.read()
+                    .replace("\r\n", "\n")
+                    .replace("\r", "\n")
+                    .replace("{{日期}}", date_text)
+                )
+        except (OSError, UnicodeError) as exc:
+            raise StepFailure(
+                "DAILY_TEMPLATE_MISSING",
+                "无法读取每日动态模板：%s（%s）" % (DAILY_TEMPLATE_REL, exc),
+            )
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fsops.atomic_write(path, _append_markdown(existing, block))
+    except OSError as exc:
+        raise StepFailure("DAILY_FILE_INVALID", "每日动态写入失败：%s（%s）" % (rel, exc))
+    return "收口单（已追加）"
+
+
 def _pending_step(name):
     def step(state):
         raise StepNotImplemented(name)
@@ -1060,13 +1287,13 @@ def _pending_step(name):
     return step
 
 
-# 契约 §3.2：顺序固定，不可交换。动作 4–6 留占位，T015 / T016 替换。
+# 契约 §3.2：顺序固定，不可交换。动作 6 留占位，T016 替换。
 STEPS = (
     ("归位", _step_relocate),
     ("编号", _step_number),
     ("台账草稿", _step_ledger_draft),
-    ("A 速览与修订", _pending_step("A 速览与修订")),
-    ("收口单", _pending_step("收口单")),
+    ("A 速览与修订", _step_revision),
+    ("收口单", _step_closeout),
     ("索引与校验", _pending_step("索引与校验")),
 )
 STEP_NAMES = tuple(name for name, _step in STEPS)
