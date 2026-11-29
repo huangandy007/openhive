@@ -40,7 +40,7 @@ export type CaseOverviewState = "不存在" | "读取失败" | "待载入" | "�
  * 清单未取回（`undefined`）时返回 `false`：那一刻既判不了「是」也判不了「否」，
  * 调用方据此保持上游原样（不闪、不误判）。
  */
-export function 是案件项目(清单?: readonly string[] | undefined): boolean {
+export function 是案件项目(清单?: readonly string[]): boolean {
   return 清单?.includes("案件信息.md") === true
 }
 
@@ -56,15 +56,22 @@ export interface CaseOverviewProps {
 }
 
 /** 非就绪态的一句话。不存在 / 读取失败都要给出下一步怎么办，不静默留白。 */
-function 提示语(状态: CaseOverviewState, 原因: string): string {
+function 提示语(状态: CaseOverviewState, 原因: string, 渲染失败: boolean): string {
   if (状态 === "不存在") return "这个案子还没有生成索引。在左栏点「刷新索引」后，再回到首页看看。"
-  if (状态 === "读取失败") return `索引读取失败：${索引路径}${原因 === "" ? "" : `（${原因}）`}。可以先看左栏文件树。`
+  if (状态 === "读取失败") {
+    // 渲染失败与「读不到」是两件事：前者内容已经到了、只是排版炸了，不该再报一遍
+    // 「索引读取失败：<路径>」，否则拼出两句「可以先看左栏文件树」。
+    if (渲染失败) return "索引渲染失败，可以先看左栏文件树。"
+    return `索引读取失败：${索引路径}${原因 === "" ? "" : `（${原因}）`}。可以先看左栏文件树。`
+  }
   return "正在读取索引…"
 }
 
 export function CaseOverview(props: CaseOverviewProps) {
   const [状态, set状态] = createSignal<CaseOverviewState>(props.索引存在 ? "待载入" : "不存在")
   const [原因, set原因] = createSignal("")
+  /** 这一档「读取失败」是不是排版（marked）炸了——决定提示语走独立一句话。 */
+  const [渲染失败, set渲染失败] = createSignal(false)
   const [正文, set正文] = createSignal("")
   let 宿主!: HTMLDivElement
   /** 取数令牌：换项目 / 换索引存在性时作废旧回包。 */
@@ -103,6 +110,7 @@ export function CaseOverview(props: CaseOverviewProps) {
     const 还在 = () => 这次 === 取数令牌
 
     set原因("")
+    set渲染失败(false)
     if (!索引存在) {
       set状态("不存在")
       return
@@ -145,6 +153,7 @@ export function CaseOverview(props: CaseOverviewProps) {
   createEffect(() => {
     const 状态值 = 状态()
     const 原因值 = 原因()
+    const 渲染失败值 = 渲染失败()
     const 正文值 = 正文()
     const 容器 = 宿主
     const 这次 = ++渲染令牌
@@ -163,7 +172,7 @@ export function CaseOverview(props: CaseOverviewProps) {
     delete 容器.dataset.format
 
     if (状态值 !== "就绪") {
-      容器.textContent = 提示语(状态值, 原因值)
+      容器.textContent = 提示语(状态值, 原因值, 渲染失败值)
       return
     }
 
@@ -193,8 +202,9 @@ export function CaseOverview(props: CaseOverviewProps) {
         if (!还在()) return
         // 渲染器可能写了一半才抛：残片不跟提示同屏。
         容器.replaceChildren()
+        set渲染失败(true)
         set状态("读取失败")
-        set原因("索引渲染失败，可以先看左栏文件树")
+        set原因("")
       }
     })()
   })
