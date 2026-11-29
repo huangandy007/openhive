@@ -1,9 +1,10 @@
-"""在目标项目内建案件工作区（018-case-staff-three-zones / FR-001 ~ FR-007）。
+"""在目标项目内建案件工作区（018-case-staff-three-zones / FR-001 ~ FR-007，
+019-case-staff-phase2 / FR-014、FR-021）。
 
 契约见 ``docs/superpowers/specs/018-case-staff-three-zones/contracts/init-case-cli.md`` §1，
-精确清单见 ``docs/superpowers/specs/018-case-staff-three-zones/data-model.md`` §1：
+精确清单见 ``docs/superpowers/specs/019-case-staff-phase2/data-model.md`` §1：
 
-- 41 个目录、24 份模板文件、26 份 ``.gitkeep``（合计 50 个文件）；
+- 42 个目录、25 份模板文件、26 份 ``.gitkeep``（合计 51 个文件）；
 - 只把新建身份文件（``案件信息.md``、``01-展示区/案件索引.md``）中的 ``{{案名}}`` / ``{{案号}}``
   替换成入参，其余模板原样复制；
 - 幂等：已存在文件一律保留、不覆盖，第二次运行 ``created_*`` 为空；
@@ -24,7 +25,7 @@ import uuid
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(SKILL_DIR, "assets")
 
-# data-model §1.1：41 个目录（父目录与子目录都列）。
+# data-model §1.1：42 个目录（父目录与子目录都列）。
 DIRECTORIES = (
     "00-工作区",
     "01-展示区",
@@ -67,9 +68,10 @@ DIRECTORIES = (
     "文书/起诉",
     "文书/内部审批",
     "法律适用",
+    "摘录",
 )
 
-# data-model §1.2：初始化写盘的 24 份模板（目标路径，模板文件名）。
+# data-model §1.2：初始化写盘的 25 份模板（目标路径，模板文件名）。
 TEMPLATE_FILES = (
     ("00-工作区/README.md", "00-工作区-README.template.md"),
     ("01-展示区/案件索引.md", "案件索引.template.md"),
@@ -95,6 +97,8 @@ TEMPLATE_FILES = (
     ("文书/00-文书登记表.md", "文书登记表.template.md"),
     ("法律适用/README.md", "法律适用-README.template.md"),
     ("法律适用/00-索引.md", "法律适用-索引.template.md"),
+    # 019 data-model §1.2：摘录台账即占位，`摘录/` 不放 `.gitkeep`。
+    ("摘录/00-材料摘录台账.md", "材料摘录台账.template.md"),
 )
 
 # data-model §1.3：26 个初始化后为空的叶子目录（各放一个空 ``.gitkeep``）。

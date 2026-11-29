@@ -10,7 +10,7 @@
 
 import re
 
-ID_PREFIXES = ("M", "E", "F", "A", "L", "V", "T", "C", "P", "O", "D")
+ID_PREFIXES = ("M", "E", "F", "A", "L", "V", "T", "C", "P", "O", "D", "Z")
 
 
 def next_id(prefix, text):

@@ -1,7 +1,7 @@
-"""31 份案件工作区模板（T002 / T004）的结构测试。
+"""32 份案件工作区模板（T002 / T004 / 019-T010）的结构测试。
 
 断言对象是「结构」而不是文案（TR-011）：
-- ``assets/`` 精确是 31 份 ``*.template.md``（24 份初始化 + 7 份按需）；
+- ``assets/`` 精确是 32 份 ``*.template.md``（25 份初始化 + 7 份按需）；
 - 每份 UTF-8、无 BOM、非空、有且仅有一个 H1；
 - 关键表头逐列精确相等（列序、标点、全半角都钉住）；
 - 四段式日报、溯源块九项、抓捕对象 12 列、D 表 9 列、阶段看板 8 列；
@@ -19,7 +19,7 @@ import unittest
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ASSETS_DIR = os.path.join(SKILL_DIR, "assets")
 
-# data-model §1.2：初始化时写盘的 24 份模板。
+# 019 data-model §1.2：初始化时写盘的 25 份模板。
 INIT_TEMPLATES = {
     "00-工作区-README.template.md",
     "案件索引.template.md",
@@ -45,6 +45,7 @@ INIT_TEMPLATES = {
     "文书登记表.template.md",
     "法律适用-README.template.md",
     "法律适用-索引.template.md",
+    "材料摘录台账.template.md",
 }
 
 # data-model §1.2 末尾：只做模板、初始化不写盘的 7 份。
@@ -107,6 +108,11 @@ EXPECTED_HEADERS = {
     ),
     "案后处理清单.template.md": (
         "事项", "责任人", "期限", "状态", "产出 / 位置",
+    ),
+    # 019 data-model §2.1：摘录台账 9 列，顺序即 FR-015。
+    "材料摘录台账.template.md": (
+        "摘录号", "M编号", "材料类型", "时间", "主体", "要点（事实）",
+        "原文定位", "可作证据", "状态",
     ),
 }
 
@@ -285,12 +291,12 @@ def _block_text(text, name):
 
 
 class TemplateSetTest(unittest.TestCase):
-    def test_assets_contains_exactly_the_31_templates(self):
+    def test_assets_contains_exactly_the_32_templates(self):
         _require_assets_dir()
         self.assertEqual(EXPECTED_TEMPLATES, set(os.listdir(ASSETS_DIR)))
 
-    def test_templates_partition_into_24_init_and_7_on_demand(self):
-        self.assertEqual(24, len(INIT_TEMPLATES))
+    def test_templates_partition_into_25_init_and_7_on_demand(self):
+        self.assertEqual(25, len(INIT_TEMPLATES))
         self.assertEqual(7, len(ON_DEMAND_TEMPLATES))
         self.assertEqual(set(), INIT_TEMPLATES & ON_DEMAND_TEMPLATES)
         self.assertEqual(EXPECTED_TEMPLATES, INIT_TEMPLATES | ON_DEMAND_TEMPLATES)
