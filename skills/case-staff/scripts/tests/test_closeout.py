@@ -20,7 +20,8 @@ from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
 
-from scripts import closeout, validate_case
+from scripts import closeout, digest, validate_case
+from scripts.tests.validate_fixtures import call_init
 
 BASE = datetime.date(2026, 11, 29)
 BASE_TEXT = "2026-11-29"
@@ -956,20 +957,25 @@ class ApplyOrderTest(ApplyTestBase):
         self.assertEqual("乙", payload["failed"]["step"])
         self.assertEqual(["乙", "丙", "丁"], payload["pending"])
 
-    def test_placeholder_steps_are_not_reported_done(self):
+    def test_all_six_steps_reported_done(self):
         manifest = self.make_manifest(items=[self.draft_item()])
         write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
-        status, payload = self.call_apply(manifest)
-        self.assertEqual(2, status, msg=payload)
-        self.assertEqual("STEP_NOT_IMPLEMENTED", payload["failed"]["code"])
-        self.assertEqual(5, len(payload["done"]), msg=payload["done"])
+        with mock.patch.object(
+            closeout.digest, "run", return_value=(0, {"ok": True})
+        ), mock.patch.object(
+            closeout.validate_case, "run", return_value=(0, {"ok": True})
+        ):
+            status, payload = self.call_apply(manifest)
+        self.assertEqual(0, status, msg=payload)
+        self.assertIsNone(payload["failed"])
+        self.assertEqual(6, len(payload["done"]), msg=payload["done"])
         self.assertTrue(payload["done"][0].startswith("归位（"))
         self.assertTrue(payload["done"][1].startswith("编号（"))
         self.assertTrue(payload["done"][2].startswith("台账草稿（"))
         self.assertTrue(payload["done"][3].startswith("A 速览与修订（"))
         self.assertTrue(payload["done"][4].startswith("收口单（"))
-        # 契约 §3.3：pending 含失败步本身。
-        self.assertEqual(["索引与校验"], payload["pending"])
+        self.assertEqual("索引与校验（通过）", payload["done"][5])
+        self.assertEqual([], payload["pending"])
 
 
 class ApplyRelocationTest(ApplyTestBase):
@@ -1009,9 +1015,13 @@ class ApplyRelocationTest(ApplyTestBase):
         manifest = self.make_manifest(items=[merged])
         write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
         source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
-        status, payload = self.call_apply(manifest)
-        self.assertEqual(2, status, msg=payload)
-        self.assertEqual("STEP_NOT_IMPLEMENTED", payload["failed"]["code"])
+        with mock.patch.object(
+            closeout.digest, "run", return_value=(0, {"ok": True})
+        ), mock.patch.object(
+            closeout.validate_case, "run", return_value=(0, {"ok": True})
+        ):
+            status, payload = self.call_apply(manifest)
+        self.assertEqual(0, status, msg=payload)
         self.assertTrue(payload["done"][0].startswith("归位（0 项）"), msg=payload["done"])
         self.assertEqual(True, os.path.exists(source))
         self.assertEqual(
@@ -1625,6 +1635,291 @@ class ApplyCloseoutSheetTest(ApplyTestBase):
         self.assertEqual(False, os.path.exists(project_path(self.root, DAILY_REL)))
 
 
+class ApplySnapshotTest(ApplyTestBase):
+    """T016 前置检查：manifest.snapshot 与当前磁盘逐 source 比对（裁定 1/2/3）。"""
+
+    def test_changed_file_is_workspace_changed_zero_write(self):
+        manifest = self.make_manifest()
+        write_text(
+            project_path(self.root, SESSION_REL + "/第一轮分析.md"), "分析被改了\n"
+        )
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest)
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+        self.assertEqual("前置检查", payload["failed"]["step"])
+        self.assertEqual([], payload["done"])
+        self.assertEqual(STEP_NAMES, payload["pending"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_changed_directory_is_workspace_changed(self):
+        manifest = self.make_manifest(
+            items=[item(SESSION_REL + "/李四账户截图", disposal=DRAFT)]
+        )
+        write_text(
+            project_path(self.root, SESSION_REL + "/李四账户截图/新文件.png"), "new\n"
+        )
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_missing_draft_source_is_workspace_changed(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        os.remove(project_path(self.root, SESSION_REL + "/旧流水.xlsx"))
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_missing_archive_source_without_target_is_workspace_changed(self):
+        manifest = self.make_manifest()
+        os.remove(project_path(self.root, SESSION_REL + "/第一轮分析.md"))
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_missing_archive_source_with_matching_target_is_accepted(self):
+        manifest = self.make_manifest()
+        source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
+        target = project_path(self.root, TOPIC_FOLDER + "/2026-11-29-第一轮分析.md")
+        os.replace(source, target)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(0, status, msg=payload)
+        self.assertTrue(payload["done"][0].startswith("归位（1 项）"), msg=payload["done"])
+        self.assertEqual(True, os.path.isfile(target))
+
+    def test_missing_delete_source_is_accepted(self):
+        manifest = self.make_manifest(items=[self.delete_item()])
+        os.remove(project_path(self.root, SESSION_REL + "/思路.md"))
+        status, payload = self.call_apply(
+            manifest,
+            steps=closeout.STEPS[:1],
+            confirm_delete=[SESSION_REL + "/思路.md"],
+        )
+        self.assertEqual(0, status, msg=payload)
+
+    def test_missing_merged_archive_source_is_workspace_changed(self):
+        merged = self.archive_item()
+        merged["become"] = "并入 A001 修订记录"
+        manifest = self.make_manifest(items=[merged])
+        os.remove(project_path(self.root, SESSION_REL + "/第一轮分析.md"))
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+
+    def test_structure_error_reported_before_snapshot_change(self):
+        manifest = self.make_manifest()
+        manifest["items"][0]["target"] = "../x"
+        write_text(
+            project_path(self.root, SESSION_REL + "/第一轮分析.md"), "分析被改了\n"
+        )
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertIn("PATH_OUTSIDE", self.codes(payload))
+        self.assertEqual("清单复检", payload["failed"]["step"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_manifest_without_snapshot_is_workspace_changed(self):
+        manifest = self.make_manifest()
+        del manifest["snapshot"]
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_snapshot_entry_without_hash_is_workspace_changed(self):
+        manifest = self.make_manifest()
+        manifest["snapshot"] = [
+            {"path": manifest["snapshot"][0]["path"], "sha256": 1}
+        ]
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+
+    def test_snapshot_paths_with_windows_separators_are_normalized(self):
+        manifest = self.make_manifest()
+        for entry in manifest["snapshot"]:
+            entry["path"] = entry["path"].replace("/", "\\")
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(0, status, msg=payload)
+
+
+class ApplyIndexStepTest(ApplyTestBase):
+    """动作 6：digest.run → validate_case.run（裁定 4/6）。"""
+
+    def test_action_six_calls_digest_then_validate_with_manifest_date(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+        calls = []
+
+        def fake_digest(args):
+            calls.append(("digest", args.root, args.date, getattr(args, "strict", "无")))
+            return 0, {"ok": True}
+
+        def fake_validate(args):
+            calls.append(("validate", args.root, args.date, args.strict))
+            return 0, {"ok": True, "errors": [], "warnings": [], "counts": {}}
+
+        with mock.patch.object(
+            closeout.digest, "run", side_effect=fake_digest
+        ), mock.patch.object(closeout.validate_case, "run", side_effect=fake_validate):
+            status, payload = self.call_apply(manifest)
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(["digest", "validate"], [call[0] for call in calls])
+        self.assertEqual((self.root, BASE_TEXT, False), calls[0][1:])
+        self.assertEqual((self.root, BASE_TEXT, False), calls[1][1:])
+        self.assertEqual("索引与校验（通过）", payload["done"][5])
+        self.assertEqual([], payload["pending"])
+
+    def test_validate_warning_exit_one_is_accepted(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+        with mock.patch.object(
+            closeout.digest, "run", return_value=(0, {"ok": True})
+        ), mock.patch.object(
+            closeout.validate_case,
+            "run",
+            return_value=(1, {"ok": True, "errors": [], "warnings": [{}], "counts": {}}),
+        ):
+            status, payload = self.call_apply(manifest)
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("索引与校验（通过）", payload["done"][5])
+
+    def test_digest_failure_stops_with_index_failed(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+        called = []
+
+        def fake_digest(args):
+            called.append("digest")
+            return 2, {
+                "ok": False,
+                "errors": [
+                    {
+                        "code": "FILE_MISSING",
+                        "file": "专案协同/00-协同台账.md",
+                        "line": 0,
+                        "message": "缺少看板数据源",
+                    }
+                ],
+            }
+
+        def fake_validate(args):
+            called.append("validate")
+            return 0, {"ok": True}
+
+        with mock.patch.object(
+            closeout.digest, "run", side_effect=fake_digest
+        ), mock.patch.object(closeout.validate_case, "run", side_effect=fake_validate):
+            status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual(["digest"], called)
+        self.assertEqual("索引与校验", payload["failed"]["step"])
+        self.assertEqual("INDEX_FAILED", payload["failed"]["code"])
+        self.assertIn("FILE_MISSING", payload["failed"]["message"])
+        self.assertEqual(5, len(payload["done"]))
+        self.assertEqual(["索引与校验"], payload["pending"])
+
+    def test_validate_error_stops_with_validate_failed(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+        with mock.patch.object(
+            closeout.digest, "run", return_value=(0, {"ok": True})
+        ), mock.patch.object(
+            closeout.validate_case,
+            "run",
+            return_value=(
+                2,
+                {
+                    "ok": False,
+                    "errors": [
+                        {
+                            "code": "LEDGER_HEADER",
+                            "file": "专案协同/04-线索流转/00-线索台账.md",
+                            "line": 1,
+                            "message": "表头不合法",
+                        }
+                    ],
+                    "warnings": [],
+                    "counts": {},
+                },
+            ),
+        ):
+            status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("VALIDATE_FAILED", payload["failed"]["code"])
+        self.assertEqual("索引与校验", payload["failed"]["step"])
+        self.assertEqual(5, len(payload["done"]))
+        self.assertEqual(["索引与校验"], payload["pending"])
+
+
+class ApplyIndexRealTest(ApplyTestBase):
+    """动作 6 真调用：全项目夹具下索引重生、mtime 更新与二次 apply 幂等。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self._tmp.name, "case")
+        os.mkdir(self.root)
+        code, payload, stderr = call_init(self.root)
+        self.assertEqual(0, code, msg=stderr)
+        self.assertTrue(payload["ok"])
+        write_text(project_path(self.root, SESSION_REL + "/第一轮分析.md"), "分析\n")
+        write_text(project_path(self.root, SESSION_REL + "/思路.md"), "思路\n")
+        write_text(project_path(self.root, SESSION_REL + "/草稿.md"), "草稿\n")
+        os.makedirs(project_path(self.root, TOPIC_FOLDER))
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+
+    def test_regenerates_index_and_second_apply_is_idempotent(self):
+        manifest = self.make_manifest(
+            items=[
+                self.archive_item(),
+                self.delete_item(),
+                item(SESSION_REL + "/草稿.md", disposal=DRAFT),
+            ],
+            ledger=[
+                {"ledger": "A", "fields": {"日期": BASE_TEXT, "主题/问题": "李四资金流向"}}
+            ],
+        )
+        confirm_delete = [SESSION_REL + "/思路.md"]
+        index_path = project_path(self.root, digest.INDEX)
+        stale = 1_600_000_000
+        os.utime(index_path, (stale, stale))
+        before_ns = os.stat(index_path).st_mtime_ns
+
+        status, first = self.call_apply(manifest, confirm_delete=confirm_delete)
+        self.assertEqual(0, status, msg=first)
+        self.assertEqual("索引与校验（通过）", first["done"][5])
+        self.assertEqual([], first["pending"])
+        self.assertGreater(os.stat(index_path).st_mtime_ns, before_ns)
+        rows_a = self.read_ledger_rows("A")
+        self.assertEqual(1, len(rows_a))
+
+        os.utime(index_path, (stale, stale))
+        second_before_ns = os.stat(index_path).st_mtime_ns
+        status, second = self.call_apply(manifest, confirm_delete=confirm_delete)
+        self.assertEqual(0, status, msg=second)
+        self.assertEqual("索引与校验（通过）", second["done"][5])
+        self.assertGreater(os.stat(index_path).st_mtime_ns, second_before_ns)
+        self.assertEqual(rows_a, self.read_ledger_rows("A"))
+        with io.open(
+            project_path(self.root, DAILY_REL), "r", encoding="utf-8", newline=""
+        ) as handle:
+            daily = handle.read()
+        self.assertEqual(1, daily.count("## 收口 · "))
+        with io.open(
+            project_path(self.root, TOPIC_FILE), "r", encoding="utf-8", newline=""
+        ) as handle:
+            topic_text = handle.read()
+        self.assertEqual(1, topic_text.count("2026-11-29 追了 3 层资金"))
+
+
 class ApplyCliTest(ApplyTestBase):
     def test_cli_apply_invalid_date_uses_apply_payload(self):
         manifest = self.make_manifest(items=[self.draft_item()])
@@ -1649,7 +1944,7 @@ class ApplyCliTest(ApplyTestBase):
         self.assertIn("收口执行失败：前置检查", err.getvalue())
         self.assertNotIn("归档清单生成失败", err.getvalue())
 
-    def test_cli_apply_json_reports_placeholder_failure(self):
+    def test_cli_apply_json_reports_index_failure(self):
         manifest = self.make_manifest(items=[self.delete_item()])
         write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
         manifest_path = os.path.join(self._tmp.name, "manifest.json")
@@ -1673,7 +1968,8 @@ class ApplyCliTest(ApplyTestBase):
             )
         self.assertEqual(2, status, msg=err.getvalue())
         payload = json.loads(out.getvalue())
-        self.assertEqual("STEP_NOT_IMPLEMENTED", payload["failed"]["code"])
+        self.assertEqual("INDEX_FAILED", payload["failed"]["code"])
+        self.assertEqual("索引与校验", payload["failed"]["step"])
         self.assertTrue(payload["done"][0].startswith("归位（1 项）"), msg=payload["done"])
         self.assertEqual(
             False, os.path.exists(project_path(self.root, SESSION_REL + "/思路.md"))

@@ -1,11 +1,11 @@
-"""收口机械层（018-case-staff-three-zones / T013 / T014）。
+"""收口机械层（018-case-staff-three-zones / T013 / T014 / T015 / T016）。
 
 ``plan`` 子命令：读 ``--decisions``（AI 在会话内产出的决策 JSON）或按工作区
 自动列草稿候选，做**结构校验**并渲染归档清单与 manifest；**零写入**。
 
-``apply`` 子命令（T014 / T015）实现六动作中的前五个——归位 / 编号 / 台账草稿 /
-A 速览与修订 / 收口单——顺序固定、失败即停；动作 6 先抛 ``StepNotImplemented``
-（T016 替换），不谎报完成。语义判断（去向选择、合并判断、收口单措辞）由 AI 完成。
+``apply`` 子命令实现六动作——归位 / 编号 / 台账草稿 / A 速览与修订 / 收口单 /
+索引与校验——顺序固定、失败即停。语义判断（去向选择、合并判断、收口单措辞）
+由 AI 完成。
 
 契约见 ``docs/superpowers/specs/018-case-staff-three-zones/contracts/closeout-cli.md``
 §1–§5，字段口径见 ``data-model.md`` §2 / §6 / §7。
@@ -28,9 +28,10 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 try:
-    from scripts import validate_case
+    from scripts import digest, validate_case
     from scripts.lib import blocks, fsops, ids, tables
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
+    import digest
     import validate_case
     from lib import blocks, fsops, ids, tables
 
@@ -596,7 +597,7 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_
                             "去向不属于专题文件夹：%s" % topic["folder"],
                         )
                     )
-                key = (target, become if become is not None else os.path.basename(source))
+                key = (target, _archive_final_name(source, become))
                 if key in seen_targets:
                     errors.append(
                         _finding(
@@ -769,14 +770,6 @@ def plan(root, session_arg, decisions_path, date_text):
     }
 
 
-class StepNotImplemented(Exception):
-    """动作 4–6 尚未实现（T015 / T016 替换），失败码 ``STEP_NOT_IMPLEMENTED``。"""
-
-    def __init__(self, name):
-        super().__init__("%s：尚未实现" % name)
-        self.name = name
-
-
 class StepFailure(Exception):
     """apply 某一步的受控失败：``code`` 进 ``failed.code``，消息原样上报。"""
 
@@ -838,8 +831,72 @@ def _snapshot_hashes(manifest):
     return hashes
 
 
+def _snapshot_problem(root, manifest):
+    """按 ``manifest.snapshot`` 与磁盘重算比对（T016 裁定 1/2）。
+
+    一致返回 ``None``；否则返回失败说明（调用方转 ``WORKSPACE_CHANGED``）。
+    只核对 snapshot 列出的 source，不扫整棵 ``00-工作区`` 子树。
+
+    缺源豁免（二次 apply 幂等所需）：``删除`` 视为已删除；``归档`` 要求目标
+    存在且哈希相同。其余缺源（含 ``留草稿`` 与「并入 Axxx 修订记录」）一律
+    视为工作区已变化。
+    """
+    raw = manifest.get("snapshot")
+    if not isinstance(raw, list):
+        return "manifest 缺少 snapshot 数组，无法核对工作区"
+    recorded = {}
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            return "snapshot 第 %d 项不是对象" % (index + 1)
+        path = _normalize_ref(entry.get("path"))
+        value = entry.get("sha256")
+        if not path or not isinstance(value, str):
+            return "snapshot 第 %d 项缺少 path 或 sha256" % (index + 1)
+        recorded[path] = value
+    for entry in manifest.get("items") or []:
+        if not isinstance(entry, dict):
+            continue
+        source = entry.get("source")
+        expected = recorded.get(source)
+        if expected is None:
+            return "snapshot 缺少 source：%s" % (source,)
+        path = os.path.join(root, *source.split("/"))
+        if os.path.exists(path):
+            if _content_hash(path) != expected:
+                return "工作区内容已变化：%s" % source
+            continue
+        disposal = entry.get("disposal")
+        if disposal == DELETE:
+            continue
+        if disposal == ARCHIVE:
+            become = entry.get("become")
+            if not (isinstance(become, str) and BECOME_MERGED_RE.match(become)):
+                target = entry.get("target")
+                if target:
+                    final_name = _archive_final_name(source, become)
+                    final_path = os.path.join(
+                        root, *target.split("/"), final_name
+                    )
+                    if (
+                        os.path.exists(final_path)
+                        and _content_hash(final_path) == expected
+                    ):
+                        continue
+        return "源已不存在且无法确认已处理：%s" % source
+    return None
+
+
 def _first_segment(value):
     return value.split("/", 1)[0] if value else ""
+
+
+def _archive_final_name(source, become):
+    """归档落点文件名：给了「成为」用它，否则沿用 source 的 basename。
+
+    plan 的重复去向判定、动作 1 的搬动、快照的缺源豁免共用这一条前提
+    （``#002-06``：同一前提只写一处）。
+    """
+    return become if become is not None else os.path.basename(source)
 
 
 def _material_target_forbidden(target, final_relative):
@@ -897,7 +954,7 @@ def _relocate_item(root, entry, hashes):
     if not target:
         raise StepFailure("TARGET_MISSING", "归档条目缺少去向：%s" % source)
     target_path = os.path.join(root, *target.split("/"))
-    final_name = become if become is not None else os.path.basename(source)
+    final_name = _archive_final_name(source, become)
     final_path = os.path.join(target_path, final_name)
     final_relative = os.path.relpath(final_path, root).replace(os.sep, "/")
     if _material_target_forbidden(target, final_relative):
@@ -1288,21 +1345,62 @@ def _step_closeout(state):
     return "收口单（已追加）"
 
 
-def _pending_step(name):
-    def step(state):
-        raise StepNotImplemented(name)
+def _payload_error_text(payload):
+    """从子脚本 payload 里取第一条错误，拼成``CODE：message``（无错误返回兜底）。"""
+    errors = payload.get("errors") if isinstance(payload, dict) else None
+    if isinstance(errors, list):
+        for entry in errors:
+            if isinstance(entry, dict):
+                code = entry.get("code") or ""
+                message = entry.get("message") or ""
+                if code:
+                    return "%s：%s" % (code, message)
+                if message:
+                    return message
+    return "退出码非 0"
 
-    return step
+
+def _step_index_and_validate(state):
+    """动作 6：重生成索引与协同台账，再跑校验；warning 不阻断（契约 §3.2）。
+
+    日期取 manifest 的基准日（plan 时的日期），不读时钟、不读 ``args.date``。
+    """
+    manifest = state["manifest"]
+    date_text = manifest.get("date")
+    if not isinstance(date_text, str) or not date_text:
+        raise StepFailure("MANIFEST_INVALID", "manifest 缺少 date")
+    args = argparse.Namespace(root=state["root"], date=date_text, strict=False)
+    try:
+        status, payload = digest.run(args)
+    except OSError as exc:
+        raise StepFailure(
+            "INDEX_FAILED", "索引重生成失败：%s（%s）" % (type(exc).__name__, exc)
+        )
+    if status != 0:
+        raise StepFailure(
+            "INDEX_FAILED", "索引重生成失败（%s）" % _payload_error_text(payload)
+        )
+    try:
+        status, payload = validate_case.run(args)
+    except OSError as exc:
+        raise StepFailure(
+            "VALIDATE_FAILED", "校验失败：%s（%s）" % (type(exc).__name__, exc)
+        )
+    if status not in (0, 1):
+        raise StepFailure(
+            "VALIDATE_FAILED", "校验失败（%s）" % _payload_error_text(payload)
+        )
+    return "索引与校验（通过）"
 
 
-# 契约 §3.2：顺序固定，不可交换。动作 6 留占位，T016 替换。
+# 契约 §3.2：顺序固定，不可交换。
 STEPS = (
     ("归位", _step_relocate),
     ("编号", _step_number),
     ("台账草稿", _step_ledger_draft),
     ("A 速览与修订", _step_revision),
     ("收口单", _step_closeout),
-    ("索引与校验", _pending_step("索引与校验")),
+    ("索引与校验", _step_index_and_validate),
 )
 STEP_NAMES = tuple(name for name, _step in STEPS)
 
@@ -1399,6 +1497,13 @@ def apply(root, manifest, args, steps=None):
     clean["items"] = items
     clean["topic"] = topic
     clean["ledger"] = ledger_rows
+    # 裁定 3：结构复检（退出 2）在前，快照检查（退出 1）在后——结构坏的
+    # manifest 先拒，避免用坏路径算哈希。
+    problem = _snapshot_problem(root, clean)
+    if problem is not None:
+        return 1, _apply_failure(
+            [], STEP_NAMES, "前置检查", "WORKSPACE_CHANGED", problem
+        )
     state = {"root": root, "manifest": clean, "args": args, "numbered": []}
 
     step_pairs = []
@@ -1414,11 +1519,6 @@ def apply(root, manifest, args, steps=None):
     for index, (name, function) in enumerate(step_pairs):
         try:
             result = function(state)
-        except StepNotImplemented as exc:
-            pending = [pending_name for pending_name, _ in step_pairs[index:]]
-            return 2, _apply_failure(
-                done, pending, name, "STEP_NOT_IMPLEMENTED", str(exc)
-            )
         except StepFailure as exc:
             pending = [pending_name for pending_name, _ in step_pairs[index:]]
             return 2, _apply_failure(done, pending, name, exc.code, exc.message)
@@ -1534,7 +1634,7 @@ def build_parser():
     plan_parser.add_argument("--decisions", default=None, help="AI 产出的决策 JSON")
     plan_parser.add_argument("--date", default=None, help="基准日 YYYY-MM-DD，默认今天")
     plan_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
-    apply_parser = subparsers.add_parser("apply", help="按 manifest 执行收口（动作 1–3）")
+    apply_parser = subparsers.add_parser("apply", help="按 manifest 执行收口（六动作）")
     apply_parser.add_argument("--root", default=None, help="项目根，默认当前目录")
     apply_parser.add_argument("--manifest", required=True, help="plan 产出的 manifest JSON")
     apply_parser.add_argument(
