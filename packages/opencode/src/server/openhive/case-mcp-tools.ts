@@ -19,7 +19,7 @@ import {
 import { Hash } from "@opencode-ai/core/util/hash"
 import { getMaterial, getMaterialByFingerprint, 迁移材料路径, type Queryable } from "./case-store"
 import { 材料目录名, 解析方式 } from "./case-parseable"
-import { GIT_LOCKED, inside, inGitOf, LINK_ESCAPE, realInside, 清理归档空目录, 入队材料 } from "./file"
+import { GIT_LOCKED, inside, inGitOf, LINK_ESCAPE, realInside, 清理归档空目录, 入队材料, 读项目内文件 } from "./file"
 import { 该走哪个动作 } from "./case-ingest"
 import { 项目属主 } from "./project-actor"
 import { 解析出处 } from "./citation"
@@ -3251,18 +3251,20 @@ export async function enqueue_ingest(
     return 不能解析结果(`这类文件不支持解析（${扩展}）`)
   }
 
-  // ⑥ `lstat` 普通文件（不跟链接）：符号链接 / 目录 / 不存在都落在这一条之外。
-  const 信息 = await lstat(绝对).catch(() => undefined)
-  if (信息 === undefined || !信息.isFile())
-    throw new 工具错误("bad_input", "文件不存在或不是普通文件")
-
-  // ⑦ 真身也要在项目里：父目录经链接伸到项目外时拒绝（`realInside` 要已存在路径，故排在 ⑥ 后）。
-  if (!(await Effect.runPromise(realInside(项目根, 绝对))))
-    throw new 工具错误("bad_input", LINK_ESCAPE)
-
-  // ⑧ 最后才读字节。
-  const 字节 = await readFile(绝对).catch(() => undefined)
-  if (字节 === undefined) throw new 工具错误("bad_input", "文件读不出来（可能已被移走）")
+  // ⑥–⑧ 读盘闸复用 `file.ts` 的同一条 helper（`#002-06`）：`不跟链接` 保住「链接本身不是
+  // 普通文件」，`原因` 只在失败时用来映射措辞——lstat / realInside / readFile 的顺序与判据
+  // 不再在工具层写第二份。
+  const 读 = await Effect.runPromise(
+    读项目内文件(移动沙箱根(ctx), 属主, ctx.身份.projectId, args.材料, { 不跟链接: true }),
+  )
+  if ("错误" in 读) {
+    if (读.原因 === "非普通文件") throw new 工具错误("bad_input", "文件不存在或不是普通文件")
+    if (读.错误 === LINK_ESCAPE) throw new 工具错误("bad_input", LINK_ESCAPE)
+    if (读.原因 === "读失败") throw new 工具错误("bad_input", "文件读不出来（可能已被移走）")
+    // 理论上到不了：③ 与 helper 的 `inside` 是同一判据；留 fail-closed 兜底，不臆造新文案。
+    throw new 工具错误("bad_input", 读.错误)
+  }
+  const 字节 = 读.字节
 
   // 「重新解析」的措辞：判据复用 `该走哪个动作`（不在这里重写状态机）。只用于说明；
   // 是否入队由 `入队材料` 内部按同一份判据决定。
@@ -3271,7 +3273,7 @@ export async function enqueue_ingest(
   const 入队 = await 入队材料(ctx.db, {
     root: 移动沙箱根(ctx),
     project: 项目根,
-    target: 绝对,
+    target: 读.绝对,
     bytes: 字节,
     fileName: basename(项目相对),
     by: ctx.身份.userId,

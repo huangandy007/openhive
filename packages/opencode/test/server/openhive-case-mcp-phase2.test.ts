@@ -18,6 +18,7 @@ import {
   type 工具上下文,
   type 工具结果,
 } from "../../src/server/openhive/case-mcp-tools"
+import { LINK_ESCAPE } from "../../src/server/openhive/file"
 
 /**
  * 019 · T015：MCP 工具 `enqueue_ingest` 的红用例（测试先行）。
@@ -391,7 +392,23 @@ test("T6d · 普通文件的父目录是链接、指向项目外 ⇒ bad_input(L
     enqueue_ingest(工具ctx({ userId: 属主, projectId }), { 材料: "材料/逃逸/密件.txt" }),
   )
   expect(错误 instanceof 工具错误 ? 错误.code : undefined).toBe("bad_input")
-  expect(错误文案(错误)).toContain("链接")
+  expect(错误文案(错误)).toBe(LINK_ESCAPE)
+  expect(await 材料数(projectId)).toBe(0)
+  expect(await 作业数(projectId)).toBe(0)
+})
+
+test("T6e · 指向项目内真身的符号链接本身不算普通文件（lstat，不跟链接）⇒ bad_input", async () => {
+  const projectId = "p-入队-链接文件"
+  const 根 = 项目根(projectId)
+  const 真身 = 写文件(根, "材料/链接真身.txt", "内容")
+  // 链接目标在项目内：若实现退回 `stat`（跟链接），会读到真身内容并成功入队 ⇒ 这条红。
+  symlinkSync(真身, join(根, "材料", "链接.txt"), "file")
+
+  const 错误 = await 取错误(() =>
+    enqueue_ingest(工具ctx({ userId: 属主, projectId }), { 材料: "材料/链接.txt" }),
+  )
+  expect(错误 instanceof 工具错误 ? 错误.code : undefined).toBe("bad_input")
+  expect(错误文案(错误)).toBe("文件不存在或不是普通文件")
   expect(await 材料数(projectId)).toBe(0)
   expect(await 作业数(projectId)).toBe(0)
 })
@@ -456,6 +473,8 @@ test("T9 · 参数含白名单外的键 ⇒ bad_input，消息列出可用参数
   const 体 = 错误体(结果)
   expect(体.error).toBe("bad_input")
   expect(体.message).toContain("不认识的参数：改名")
+  // 只报「不认识的参数」不够：模型要知道这份工具**接受**哪些键才能自纠。
+  expect(体.message).toContain("可用参数：材料、强制")
   expect(await 材料数(projectId)).toBe(0)
   expect(await 作业数(projectId)).toBe(0)
 })

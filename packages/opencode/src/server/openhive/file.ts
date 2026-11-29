@@ -619,6 +619,15 @@ interface 磁盘文件 {
   readonly 文件名: string
 }
 
+/** `读项目内文件` 的失败回执。`原因` 只在 `选项.不跟链接` 时出现（既有调用者看不到它）。 */
+interface 读盘失败 {
+  readonly 错误: string
+  readonly code: string
+  readonly status: number
+  /** 给复用方（MCP 代办）做错误映射用；HTTP 读口不读它，行为逐字不变。 */
+  readonly 原因?: "越界" | "非普通文件" | "读失败"
+}
+
 /**
  * 项目内相对路径 → **已过三道闸**的文件字节（002 起 `case-parse.ts` 的私有 `读盘文件`，
  * 2026-11-29 提取到这里供 MCP 工具复用，`LEARNINGS #002-06`：同一前提不写两遍）。
@@ -634,6 +643,10 @@ interface 磁盘文件 {
  *
  * 回参二选一：成功是 `{绝对, 字节, 文件名}`，失败是 `{错误, code, status}`——调用方用
  * `"错误" in 读` 分。`错误` 是给人看的中文句子，`code`/`status` 是 HTTP/MCP 侧的机器判据。
+ *
+ * `选项.不跟链接` 是给 MCP 代办用的**同一条闸**（`LEARNINGS #002-06`）：HTTP 读口要 `stat`
+ * （解链接），而 `enqueue_ingest` 要求「链接本身不是普通文件」⇒ 用 `lstat`。两种模式共用同一
+ * 套顺序与文案，失败时额外回 `原因`，调用方不必再写一份 lstat / realInside / readFile。
  */
 export function 读项目内文件(
   root: string,
@@ -641,21 +654,49 @@ export function 读项目内文件(
   userId: string,
   projectId: string,
   path: string,
-): Effect.Effect<磁盘文件 | { readonly 错误: string; readonly code: string; readonly status: number }> {
+  /**
+   * `不跟链接: true` ⇒ 用 `lstat`（符号链接 / 目录都算「非普通文件」），失败回执追加 `原因`。
+   * 默认 `false`：既有 HTTP 读口仍 `stat`，回执与行为逐字不变。
+   */
+  选项: { readonly 不跟链接?: boolean } = {},
+): Effect.Effect<磁盘文件 | 读盘失败> {
   return Effect.gen(function* () {
+    const 报原因 = 选项.不跟链接 === true
     const 项目 = projectDirectory(root, userId, projectId)
     const 绝对 = inside(项目, path)
-    if (绝对 === undefined) return { 错误: "path 越出了项目目录", code: "bad_request", status: 400 }
+    if (绝对 === undefined)
+      return {
+        错误: "path 越出了项目目录",
+        code: "bad_request",
+        status: 400,
+        ...(报原因 ? { 原因: "越界" as const } : {}),
+      }
 
-    const 信息 = yield* Effect.promise(() => stat(绝对).catch(() => undefined))
+    const 信息 = yield* Effect.promise(() => (报原因 ? lstat(绝对) : stat(绝对)).catch(() => undefined))
     if (信息 === undefined || !信息.isFile())
-      return { 错误: "盘上找不到这个文件", code: "file_missing", status: 404 }
+      return {
+        错误: "盘上找不到这个文件",
+        code: "file_missing",
+        status: 404,
+        ...(报原因 ? { 原因: "非普通文件" as const } : {}),
+      }
 
     if (!(yield* realInside(项目, 绝对)))
-      return { 错误: LINK_ESCAPE, code: "bad_request", status: 400 }
+      return {
+        错误: LINK_ESCAPE,
+        code: "bad_request",
+        status: 400,
+        ...(报原因 ? { 原因: "越界" as const } : {}),
+      }
 
     const 字节 = yield* Effect.promise(() => readFile(绝对).catch(() => undefined))
-    if (字节 === undefined) return { 错误: "盘上找不到这个文件", code: "file_missing", status: 404 }
+    if (字节 === undefined)
+      return {
+        错误: "盘上找不到这个文件",
+        code: "file_missing",
+        status: 404,
+        ...(报原因 ? { 原因: "读失败" as const } : {}),
+      }
     return { 绝对, 字节, 文件名: basename(path) }
   })
 }
