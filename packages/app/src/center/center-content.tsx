@@ -123,6 +123,11 @@ function 还是同一份(a: 中栏内容 | undefined, b: 中栏内容 | undefine
   return false
 }
 
+/** 路径的末段（文件名）。两种分隔符都认：清单是 `/`，服务端原样给的可能是 `\`（win32）。 */
+function 末段(path: string) {
+  return path.split(/[\\/]/).pop() ?? path
+}
+
 export function CenterContent(props: ParentProps<CenterContentProps>) {
   const center = useCenterTabs()
   const [内容, set内容] = createSignal<中栏内容 | undefined>(undefined, { equals: 还是同一份 })
@@ -261,7 +266,17 @@ export function CenterContent(props: ParentProps<CenterContentProps>) {
                 }}
               />
             ) : (
-              <Dynamic component={current.Component} path={current.path} load={props.load} save={props.save} />
+              <Dynamic
+                component={current.Component}
+                path={current.path}
+                load={props.load}
+                save={props.save}
+                // 文件视图里的相对链接（渲染器已解成项目内路径）：按**末段**作标题开一张新 tab。
+                // 模块沿用当前值，与 `CaseView` 那条跳转同一口径（同一场分析不该跳模块）。
+                onOpenRelative={(路径) =>
+                  center.open({ module: center.module() ?? "project", title: 末段(路径), path: 路径 })
+                }
+              />
             )
           ) : (
             <DegradedView reason={current.reason} name={current.name} />

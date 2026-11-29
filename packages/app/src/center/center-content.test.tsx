@@ -164,6 +164,29 @@ describe("中栏内容区：激活的 tab → 扩展名 → 视图注册表 → 
     expect(视图()?.getAttribute("data-has-save")).toBe("false")
   })
 
+  /**
+   * 019 T006：文件视图里的相对链接由**中栏**打开（多传一行 `onOpenRelative`）。
+   *
+   * 本层只钉「接缝真的递到视图手上」以及「回调按末段作标题开一张新 tab」；「这个路径存不存在」
+   * 不在这一层判——渲染器交来的是已解好的项目内路径，最终判据在 `resolveOpen`。
+   */
+  test("文件视图拿到相对链接接缝：调它 ⇒ 中栏按末段开一张新 tab", async () => {
+    const registry = createViewRegistry()
+    const 接缝视图: ViewComponent = (props) => (
+      <button data-slot="开相对" onClick={() => props.onOpenRelative?.("材料/00-材料登记表.md")} />
+    )
+    registry.register({ extensions: [".md"], load: async () => 接缝视图 })
+    const { host, center, 开 } = setUp({ registry })
+
+    await 开({ module: "project", title: "纪要.md", path: "卷宗/纪要.md" })
+    host.querySelector<HTMLElement>("[data-slot='开相对']")!.click()
+    await 落定()
+
+    expect(center.pane(0).active).toBe(
+      contentTabKey({ module: "project", title: "00-材料登记表.md", path: "材料/00-材料登记表.md" }),
+    )
+  })
+
   test("扩展名没有归属：不渲染视图，改成给一条说得出原因的降级提示（T015）", async () => {
     const { host, 视图, 降级, 开 } = setUp()
 

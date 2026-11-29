@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
-import type { JSX } from "solid-js"
+import { createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { setProjectFiles, set项目文件被截断 } from "@/project/project-files"
 import { 默认字号, 设阅读字号 } from "./reading-size"
@@ -294,6 +294,139 @@ describe("Markdown：渲染成 HTML，且按白名单净化", () => {
       window.open = 原开
     }
   })
+
+  /**
+   * 019 T006 · 相对链接回调。
+   *
+   * 渲染器只把 href **换成项目内路径交给回调**；「这个路径到底存不存在 / 是不是目录」由调用方
+   * 用 `resolveOpen`（唯一判据）判。这里钉的是接线本身：拦住跳转、参数形状、以及不同 href 的
+   * 分流（协议 / 锚点 / 相对）不因多了回调而串味。
+   */
+  test("给了 onOpenRelative ⇒ 相对链接拦下，并把解出的项目内路径交给它（不再 warn）", async () => {
+    const 原警 = console.warn
+    const 警: unknown[][] = []
+    console.warn = (...参数: unknown[]) => 警.push(参数)
+    try {
+      const 容器 = document.createElement("div")
+      const 收到: string[] = []
+      const 清理 = await 造Markdown渲染器({
+        path: "卷宗/纪要.md",
+        onOpenRelative: (路径) => 收到.push(路径),
+      })(字节("[材料](../材料/00-材料登记表.md)"), 容器)
+
+      const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+      容器.querySelector("a")!.dispatchEvent(事件)
+
+      expect(事件.defaultPrevented).toBe(true)
+      expect(收到).toEqual(["材料/00-材料登记表.md"])
+      expect(警).toEqual([])
+      清理?.()
+    } finally {
+      console.warn = 原警
+    }
+  })
+
+  test("没给 onOpenRelative ⇒ 相对链接仍然只拦住并 warn（既有行为不回归）", async () => {
+    const 原警 = console.warn
+    const 警: unknown[][] = []
+    console.warn = (...参数: unknown[]) => 警.push(参数)
+    try {
+      const 容器 = document.createElement("div")
+      await 造Markdown渲染器({ path: "卷宗/纪要.md" })(字节("[别的文档](另一个.md)"), 容器)
+
+      const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+      容器.querySelector("a")!.dispatchEvent(事件)
+
+      expect(事件.defaultPrevented).toBe(true)
+      expect(警).toHaveLength(1)
+      expect(String(警[0]?.[0])).toContain("没有打开")
+    } finally {
+      console.warn = 原警
+    }
+  })
+
+  // 契约 §3.2：纯渲染入口没有基准，给了回调也不许调——它解不出项目内路径，调了只会打开错的。
+  test("没有 path 就没有基准：给了回调也不调，照旧 warn", async () => {
+    const 原警 = console.warn
+    const 警: unknown[][] = []
+    const 收到: string[] = []
+    console.warn = (...参数: unknown[]) => 警.push(参数)
+    try {
+      const 容器 = document.createElement("div")
+      await 造Markdown渲染器({ onOpenRelative: (路径) => 收到.push(路径) })(
+        字节("[别的文档](另一个.md)"),
+        容器,
+      )
+
+      const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+      容器.querySelector("a")!.dispatchEvent(事件)
+
+      expect(事件.defaultPrevented).toBe(true)
+      expect(收到).toEqual([])
+      expect(警).toHaveLength(1)
+    } finally {
+      console.warn = 原警
+    }
+  })
+
+  // 协议 URL 与页内锚点的分流**不因多了回调而变**：回调只接相对链接。
+  test("给了回调也照样把协议链接交给新标签页（回调不接它）", async () => {
+    const 原开 = window.open
+    const 开过: string[] = []
+    window.open = (url?: string | URL) => {
+      开过.push(url?.toString() ?? "")
+      return null
+    }
+    try {
+      const 容器 = document.createElement("div")
+      const 收到: string[] = []
+      await 造Markdown渲染器({ path: "卷宗/纪要.md", onOpenRelative: (路径) => 收到.push(路径) })(
+        字节("[外站](https://example.test/x)"),
+        容器,
+      )
+
+      const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+      容器.querySelector("a")!.dispatchEvent(事件)
+
+      expect(事件.defaultPrevented).toBe(true)
+      expect(开过).toEqual(["https://example.test/x"])
+      expect(收到).toEqual([])
+    } finally {
+      window.open = 原开
+    }
+  })
+
+  test("给了回调也照样把页内锚点交给浏览器（不算相对链接）", async () => {
+    const 容器 = document.createElement("div")
+    const 收到: string[] = []
+    await 造Markdown渲染器({ path: "卷宗/纪要.md", onOpenRelative: (路径) => 收到.push(路径) })(
+      字节("[锚](#小节)"),
+      容器,
+    )
+
+    const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+    容器.querySelector("a")!.dispatchEvent(事件)
+
+    expect(事件.defaultPrevented).toBe(false)
+    expect(收到).toEqual([])
+  })
+
+  // 契约 §3.2 的 `引用路径(...) ?? href`：解不出项目内路径时把**原文**交出去，让调用方去判
+  // （渲染器不在这里猜，也不吞掉这次点击）。
+  test("相对 href 解不出项目内路径 ⇒ 回调收到原文", async () => {
+    const 容器 = document.createElement("div")
+    const 收到: string[] = []
+    await 造Markdown渲染器({ path: "卷宗/纪要.md", onOpenRelative: (路径) => 收到.push(路径) })(
+      字节("[越界](../../escape.md)"),
+      容器,
+    )
+
+    const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+    容器.querySelector("a")!.dispatchEvent(事件)
+
+    expect(事件.defaultPrevented).toBe(true)
+    expect(收到).toEqual(["../../escape.md"])
+  })
 })
 
 /**
@@ -318,6 +451,61 @@ describe("图文视图：按扩展名挑渲染器", () => {
 
     expect(host.querySelector("[data-component='richtext-view'] h1")).toBeNull()
     expect(host.querySelector("[data-component='richtext-view']")?.textContent).toContain("# 标题")
+  })
+})
+
+/**
+ * 019 T006 · 视图把 `onOpenRelative` 透传给渲染器。
+ *
+ * 只钉渲染器本身不够：中栏是把回调交到 `RichtextView` 的 `props` 上，若这里漏传（或 memo 没把它
+ * 算进依赖），截图上看不出任何异常——点了链接还是只 warn（`LEARNINGS #006-27` 的形状）。
+ */
+describe("图文视图 · 相对链接接缝（019 T006）", () => {
+  const 预览链接 = (host: HTMLElement) => host.querySelector<HTMLAnchorElement>("[data-component='richtext-view'] a")!
+
+  test("视图把 onOpenRelative 透传给渲染器：点预览里的相对链接就调它（不整页跳）", async () => {
+    const 收到: string[] = []
+    const host = mount(() => (
+      <RichtextView
+        path="卷宗/纪要.md"
+        load={async () => ({ type: "text", content: "[材料](../材料/00-材料登记表.md)" })}
+        onOpenRelative={(路径) => 收到.push(路径)}
+      />
+    ))
+    await 落定()
+
+    const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+    预览链接(host).dispatchEvent(事件)
+
+    expect(事件.defaultPrevented).toBe(true)
+    expect(收到).toEqual(["材料/00-材料登记表.md"])
+  })
+
+  /**
+   * memo 依赖必须包含回调：换一个回调就得换一个渲染器，否则点下去还走旧闭包
+   * （症状：打开的文件永远是上一个项目的那一份——很难从画面上看出来）。
+   */
+  test("回调换了 ⇒ 渲染器跟着换（memo 依赖含 onOpenRelative）", async () => {
+    const 甲: string[] = []
+    const 乙: string[] = []
+    const [回调, set回调] = createSignal<(路径: string) => void>((路径) => 甲.push(路径))
+    const host = mount(() => (
+      <RichtextView
+        path="卷宗/纪要.md"
+        load={async () => ({ type: "text", content: "[材料](../材料/00-材料登记表.md)" })}
+        onOpenRelative={回调()}
+      />
+    ))
+    await 落定()
+
+    set回调(() => (路径: string) => 乙.push(路径))
+    await 落定()
+
+    const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+    预览链接(host).dispatchEvent(事件)
+
+    expect(甲).toEqual([])
+    expect(乙).toEqual(["材料/00-材料登记表.md"])
   })
 })
 
