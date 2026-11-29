@@ -115,6 +115,76 @@ def dashboard_headings(text):
     return [line[3:].strip() for line in text.splitlines() if line.startswith("## ")]
 
 
+# --- 索引统计夹具（T008）：行内容可定制的台账行构造器 -------------------------
+
+
+def m_row_at(mid, upload, status="已归档", name="说明.txt"):
+    """M 行：上传时间可定制（recent 用）。"""
+    path = "材料/99-其他/" + name
+    return "| %s | %s | %s | 书证 | %s | | %s | |" % (
+        mid,
+        name,
+        path,
+        upload,
+        status,
+    )
+
+
+def e_row_at(eid, extracted, confirmed="", status="已确认", name="证据名称"):
+    cells = [
+        eid,
+        "书证",
+        name,
+        "M001",
+        "民警",
+        extracted,
+        "某地",
+        "",
+        "内容",
+        "事实",
+        "",
+        "",
+        "",
+        "",
+        "",
+        status,
+        "民警",
+        confirmed,
+    ]
+    return "| " + " | ".join(cells) + " |"
+
+
+def a_row_at(aid, date, theme, status="分析中"):
+    cells = [aid, date, theme, "", "推理", "", "", "中", status, "", ""]
+    return "| " + " | ".join(cells) + " |"
+
+
+def l_row_at(lid, date, status="待核查", content="线索内容"):
+    cells = [lid, date, content, "E001", status, "", "", ""]
+    return "| " + " | ".join(cells) + " |"
+
+
+def v_row_at(vid, date, result="证实", content="核实内容"):
+    cells = [vid, date, "L001", content, result, "E001", "", ""]
+    return "| " + " | ".join(cells) + " |"
+
+
+def p_row_at(pid, name, status, related=""):
+    cells = [pid, name, "嫌疑人", "主犯", "某单位", status, related, ""]
+    return "| " + " | ".join(cells) + " |"
+
+
+def d_row_at(did, path, review_time="", status="已签发", name="文书"):
+    cells = [did, name, path, "", "通用", status, "", "", review_time]
+    return "| " + " | ".join(cells) + " |"
+
+
+def set_file_mtime(path, date):
+    """把文件 mtime 固定到某日中午（避开时区跨日）。"""
+    stamp = datetime.datetime(date.year, date.month, date.day, 12, 0).timestamp()
+    os.utime(path, (stamp, stamp))
+
+
 class DigestTestBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -155,6 +225,338 @@ class DigestTestBase(unittest.TestCase):
     def dashboard_bytes(self):
         with open(project_path(self.root, DASHBOARD), "rb") as handle:
             return handle.read()
+
+
+class IndexCollectTestBase(DigestTestBase):
+    """直接调 ``_collect``，不依赖 T009/T010 的渲染与 payload。"""
+
+    def collect(self):
+        vctx = validate_case.Context(self.root, BASE)
+        ledgers, stages = digest._load_sources(vctx)
+        return digest._collect(ledgers, stages, vctx)
+
+    def make_workspace_dir(self, name):
+        write_text(
+            project_path(self.root, "00-工作区/%s/思路.md" % name),
+            "草稿\n",
+        )
+
+
+class DigestIndexRowsTest(IndexCollectTestBase):
+    """T008：九行数量、八行构成之和、人员四值、文书按路径二级目录。"""
+
+    def seed(self):
+        append_row(self.root, M_LEDGER, m_row_at("M001", "2026-11-25", "已归档"))
+        append_row(self.root, M_LEDGER, m_row_at("M002", "2026-11-26", "待归档"))
+        append_row(self.root, E_LEDGER, e_row_at("E001", "2026-11-20", "2026-11-21", "已确认"))
+        append_row(self.root, E_LEDGER, e_row_at("E002", "2026-11-22", "", "草稿"))
+        append_row(self.root, A_LEDGER, a_row_at("A001", "2026-11-23", "[证据] 张三资金去向"))
+        append_row(self.root, L_LEDGER, l_row_at("L001", "2026-11-24"))
+        append_row(self.root, V_LEDGER, v_row_at("V001", "2026-11-24"))
+        append_row(self.root, T_LEDGER, t_row("T001", "待办", "持续"))
+        append_row(self.root, P_LEDGER, p_row_at("P001", "张三", "已到案", "E001、L001"))
+        append_row(self.root, P_LEDGER, p_row_at("P002", "李四", "在逃"))
+        append_row(self.root, P_LEDGER, p_row_at("P003", "王五", "已处理"))
+        append_row(self.root, P_LEDGER, p_row_at("P004", "赵六", "待定"))
+        append_row(self.root, D_LEDGER, d_row_at("D001", "文书/报捕/提请批准逮捕书.md", "2026-11-25"))
+        append_row(self.root, D_LEDGER, d_row_at("D002", "文书/起诉/起诉意见书.md"))
+        append_row(self.root, D_LEDGER, d_row_at("D003", "文书/内部审批/审批表.md"))
+        self.make_workspace_dir("2026-11-29-会话甲")
+
+    def test_nine_rows_with_fixture_counts(self):
+        self.seed()
+        collected = self.collect()
+        rows = collected["index_rows"]
+        self.assertEqual(
+            ["材料", "证据", "研判", "线索", "印证", "任务", "人员", "文书", "工作区"],
+            list(rows),
+        )
+        self.assertEqual(
+            {"材料": 2, "证据": 2, "研判": 1, "线索": 1, "印证": 1, "任务": 1,
+             "人员": 4, "文书": 3},
+            {name: rows[name]["总"] for name in rows if name != "工作区"},
+        )
+        self.assertEqual(1, rows["工作区"]["文件夹数"])
+        self.assertEqual(
+            {"2026-11-29-会话甲": "待归档"},
+            rows["工作区"]["构成"],
+        )
+        self.assertEqual("00-工作区/", rows["工作区"]["入口"])
+        self.assertEqual("材料/00-材料登记表.md", rows["材料"]["入口"])
+        self.assertEqual("文书/00-文书登记表.md", rows["文书"]["入口"])
+
+    def test_composition_sums_equal_totals_for_eight_rows(self):
+        self.seed()
+        rows = self.collect()["index_rows"]
+        for name in ("材料", "证据", "研判", "线索", "印证", "任务", "人员", "文书"):
+            self.assertEqual(
+                rows[name]["总"],
+                sum(rows[name]["构成"].values()),
+                msg="%s 行构成之和必须等于总数" % name,
+            )
+
+    def test_composition_value_details(self):
+        self.seed()
+        rows = self.collect()["index_rows"]
+        self.assertEqual({"待归档": 1, "已归档": 1, "待归类": 0}, rows["材料"]["构成"])
+        self.assertEqual({"草稿": 1, "已确认": 1, "已排除": 0}, rows["证据"]["构成"])
+        self.assertEqual(
+            {"新发现": 0, "分析中": 1, "已证实": 0, "已排除": 0, "待补证": 0},
+            rows["研判"]["构成"],
+        )
+        self.assertEqual({"证实": 1, "证伪": 0, "部分证实": 0}, rows["印证"]["构成"])
+        self.assertEqual(
+            {"待办": 1, "进行中": 0, "已完成": 0, "已取消": 0},
+            rows["任务"]["构成"],
+        )
+
+    def test_people_four_statuses_counted_separately(self):
+        self.seed()
+        rows = self.collect()["index_rows"]
+        people = rows["人员"]["构成"]
+        self.assertEqual({"在逃": 1, "已到案": 1, "已处理": 1, "待定": 1}, people)
+        self.assertEqual(4, sum(people.values()))
+        # 「已处理」不得并入「已到案」。
+        self.assertEqual(1, people["已到案"])
+        self.assertEqual(1, people["已处理"])
+
+    def test_documents_split_by_path_second_level(self):
+        self.seed()
+        rows = self.collect()["index_rows"]
+        self.assertEqual({"报捕": 1, "起诉": 1, "内部审批": 1}, rows["文书"]["构成"])
+        self.assertEqual(3, sum(rows["文书"]["构成"].values()))
+
+    def test_people_related_counts_are_deduplicated(self):
+        append_row(
+            self.root,
+            P_LEDGER,
+            p_row_at("P001", "张三", "已到案", "E001、L001、E001/L001"),
+        )
+        append_row(
+            self.root,
+            P_LEDGER,
+            p_row_at("P002", "李四", "在逃", "E002"),
+        )
+        collected = self.collect()
+        by_id = {row["编号"]: row for row in collected["people"]}
+        self.assertEqual(1, by_id["P001"]["关联E"])
+        self.assertEqual(1, by_id["P001"]["关联L"])
+        self.assertEqual(1, by_id["P002"]["关联E"])
+        self.assertEqual(0, by_id["P002"]["关联L"])
+        self.assertEqual("P001 张三", by_id["P001"]["人"])
+
+    def test_existing_keys_keep_meaning(self):
+        append_row(self.root, L_LEDGER, l_row_at("L001", "2026-11-24", "待核查"))
+        append_row(self.root, L_LEDGER, l_row_at("L002", "2026-11-24", "已排除"))
+        collected = self.collect()
+        for key in (
+            "new_clues",
+            "open_tasks",
+            "overdue_lines",
+            "backlog_items",
+            "decisions",
+            "risks",
+            "send_off",
+        ):
+            self.assertIn(key, collected)
+        self.assertEqual(["L001"], [entry.row["L编号"] for entry in collected["new_clues"]])
+        for key in (
+            "index_rows",
+            "topics",
+            "recent",
+            "people",
+            "workspace_dirs",
+            "unclosed",
+        ):
+            self.assertIn(key, collected)
+
+
+class DigestTopicsTest(IndexCollectTestBase):
+    """T008：专题主线（目的标签、产物数、最近日期）。"""
+
+    def seed(self):
+        append_row(self.root, A_LEDGER, a_row_at("A001", "2026-11-20", "[证据] 张三资金去向"))
+        append_row(self.root, A_LEDGER, a_row_at("A002", "2026-11-22", "[画像] 李四活动轨迹"))
+        append_row(self.root, A_LEDGER, a_row_at("A003", "2026-11-23", "[关系] 王五与张三往来"))
+        append_row(self.root, A_LEDGER, a_row_at("A004", "2026-11-24", "张三资金去向"))
+        append_row(self.root, A_LEDGER, a_row_at("A005", "2026-11-25", "[推断] 未知专题"))
+        append_row(self.root, A_LEDGER, a_row_at("A006", "2026-11-26", "[证据] 综合专题"))
+
+    def test_purpose_tags_are_parsed_from_prefix_only(self):
+        self.seed()
+        topics = self.collect()["topics"]
+        purposes = {row["编号"]: row["目的"] for row in topics}
+        self.assertEqual("证据", purposes["A001"])
+        self.assertEqual("画像", purposes["A002"])
+        self.assertEqual("关系", purposes["A003"])
+        self.assertEqual("未标注", purposes["A004"])
+        self.assertEqual("未标注", purposes["A005"])
+
+    def test_topic_label_is_stripped_from_display_title(self):
+        self.seed()
+        topics = self.collect()["topics"]
+        titles = {row["编号"]: row["专题"] for row in topics}
+        self.assertEqual("A001 张三资金去向", titles["A001"])
+        self.assertEqual("A005 未知专题", titles["A005"])
+        self.assertEqual(["A001", "A002", "A003", "A004", "A005", "A006"],
+                         [row["编号"] for row in topics])
+
+    def test_product_count_recurses_into_chart_folder(self):
+        self.seed()
+        write_text(
+            project_path(self.root, "研判/01-专题研判/A001-张三资金去向/2026-11-19-分析.md"),
+            "分析\n",
+        )
+        write_text(
+            project_path(self.root, "研判/01-专题研判/A001-张三资金去向/图表/资金流向.png"),
+            "png\n",
+        )
+        write_text(
+            project_path(self.root, "研判/02-综合研判/A006-综合专题/2026-11-18-综合.md"),
+            "综合\n",
+        )
+        set_file_mtime(
+            project_path(self.root, "研判/01-专题研判/A001-张三资金去向/2026-11-19-分析.md"),
+            datetime.date(2026, 11, 19),
+        )
+        set_file_mtime(
+            project_path(self.root, "研判/01-专题研判/A001-张三资金去向/图表/资金流向.png"),
+            datetime.date(2026, 11, 21),
+        )
+        set_file_mtime(
+            project_path(self.root, "研判/02-综合研判/A006-综合专题/2026-11-18-综合.md"),
+            datetime.date(2026, 11, 18),
+        )
+        topics = {row["编号"]: row for row in self.collect()["topics"]}
+        self.assertEqual(2, topics["A001"]["产物"])
+        self.assertEqual("2026-11-21", topics["A001"]["最近"])
+        self.assertEqual(1, topics["A006"]["产物"])
+        self.assertEqual("2026-11-18", topics["A006"]["最近"])
+
+    def test_missing_folder_falls_back_to_a_row_date(self):
+        self.seed()
+        topics = {row["编号"]: row for row in self.collect()["topics"]}
+        self.assertEqual(0, topics["A002"]["产物"])
+        self.assertEqual("2026-11-22", topics["A002"]["最近"])
+        self.assertEqual("分析中", topics["A002"]["状态"])
+
+
+class DigestRecentTest(IndexCollectTestBase):
+    """T008：最近变动（六源、E 回退、倒序、≤10、T/P 不参与）。"""
+
+    def test_collects_six_sources_in_date_descending_order(self):
+        append_row(self.root, M_LEDGER, m_row_at("M001", "2026-11-10"))
+        append_row(self.root, E_LEDGER, e_row_at("E001", "2026-11-12", "2026-11-13"))
+        append_row(self.root, A_LEDGER, a_row_at("A001", "2026-11-14", "[证据] 主题"))
+        append_row(self.root, L_LEDGER, l_row_at("L001", "2026-11-15"))
+        append_row(self.root, V_LEDGER, v_row_at("V001", "2026-11-16"))
+        append_row(self.root, D_LEDGER, d_row_at("D001", "文书/起诉/起诉意见书.md", "2026-11-17"))
+        append_row(self.root, T_LEDGER, t_row("T001", "待办", "2026-11-30"))
+        append_row(self.root, P_LEDGER, p_row_at("P001", "张三", "在逃"))
+        recent = self.collect()["recent"]
+        self.assertEqual(
+            ["D001", "V001", "L001", "A001", "E001", "M001"],
+            [item["编号"] for item in recent],
+        )
+        self.assertNotIn("T001", [item["编号"] for item in recent])
+        self.assertNotIn("P001", [item["编号"] for item in recent])
+        by_id = {item["编号"]: item for item in recent}
+        self.assertEqual("2026-11-17", by_id["D001"]["日期"])
+        self.assertEqual("文书", by_id["D001"]["名称"])
+        self.assertEqual("已签发", by_id["D001"]["状态"])
+        self.assertEqual("已确认", by_id["E001"]["状态"])
+        self.assertEqual("主题", by_id["A001"]["名称"])
+        self.assertEqual("证实", by_id["V001"]["状态"])
+
+    def test_same_day_sorted_by_id_descending(self):
+        append_row(self.root, M_LEDGER, m_row_at("M001", "2026-11-10"))
+        append_row(self.root, M_LEDGER, m_row_at("M002", "2026-11-10"))
+        append_row(self.root, M_LEDGER, m_row_at("M010", "2026-11-10"))
+        recent = self.collect()["recent"]
+        self.assertEqual(["M010", "M002", "M001"], [item["编号"] for item in recent])
+
+    def test_confirmation_time_empty_falls_back_to_extraction_time(self):
+        append_row(self.root, E_LEDGER, e_row_at("E001", "2026-11-15", ""))
+        append_row(self.root, E_LEDGER, e_row_at("E002", "2026-11-10", "2026-11-16"))
+        by_id = {item["编号"]: item for item in self.collect()["recent"]}
+        self.assertEqual("2026-11-15", by_id["E001"]["日期"])
+        self.assertEqual("2026-11-16", by_id["E002"]["日期"])
+
+    def test_rows_without_dates_are_excluded(self):
+        append_row(self.root, D_LEDGER, d_row_at("D001", "文书/起诉/起诉意见书.md", ""))
+        append_row(self.root, M_LEDGER, m_row_at("M001", ""))
+        self.assertEqual([], self.collect()["recent"])
+
+    def test_at_most_ten_items(self):
+        for day in range(1, 13):
+            append_row(
+                self.root,
+                M_LEDGER,
+                m_row_at("M%03d" % day, "2026-11-%02d" % day),
+            )
+        recent = self.collect()["recent"]
+        self.assertEqual(10, len(recent))
+        self.assertEqual(
+            ["M012", "M011", "M010", "M009", "M008", "M007", "M006", "M005", "M004", "M003"],
+            [item["编号"] for item in recent],
+        )
+
+
+class DigestWorkspaceTest(IndexCollectTestBase):
+    """T008：工作区顶层计数与未收口差集。"""
+
+    def seed_sessions(self):
+        for name in ("会话甲", "会话乙", "会话丙"):
+            self.make_workspace_dir(name)
+        write_text(project_path(self.root, "00-工作区/随手记.md"), "顶层文件不计\n")
+        write_text(
+            project_path(self.root, "00-工作区/会话甲/深层/再深层/笔记.md"),
+            "只数顶层目录\n",
+        )
+
+    def write_daily(self, name, text):
+        write_text(
+            project_path(self.root, "专案协同/01-每日动态/" + name),
+            text,
+        )
+
+    def test_workspace_counts_top_level_directories_only(self):
+        self.seed_sessions()
+        collected = self.collect()
+        self.assertEqual(sorted(["会话甲", "会话乙", "会话丙"]), collected["workspace_dirs"])
+        self.assertEqual(3, collected["index_rows"]["工作区"]["文件夹数"])
+
+    def test_unclosed_is_workspace_minus_closeout_sessions(self):
+        self.seed_sessions()
+        self.write_daily(
+            "2026-11-29-每日动态.md",
+            "# 2026-11-29-每日动态\n\n"
+            "## 收口 · 2026-11-29 会话乙\n\n"
+            "- 会话文件夹：会话乙\n"
+            "- 留草稿：1 条（a.md）\n\n"
+            "### 做了什么\n\n做了。\n\n"
+            "## 今日工作\n\n"
+            "- 会话文件夹：会话甲\n",
+        )
+        collected = self.collect()
+        self.assertEqual(sorted(["会话甲", "会话丙"]), collected["unclosed"])
+        self.assertTrue(collected["has_closeout_records"])
+
+    def test_no_closeout_records_means_all_unclosed(self):
+        self.seed_sessions()
+        collected = self.collect()
+        self.assertEqual(sorted(["会话甲", "会话乙", "会话丙"]), collected["unclosed"])
+        self.assertFalse(collected["has_closeout_records"])
+
+    def test_closeout_line_outside_daily_files_is_ignored(self):
+        self.seed_sessions()
+        self.write_daily(
+            "说明.md",
+            "## 收口 · 2026-11-29 会话甲\n\n- 会话文件夹：会话甲\n",
+        )
+        collected = self.collect()
+        self.assertEqual(3, len(collected["unclosed"]))
+        self.assertFalse(collected["has_closeout_records"])
 
 
 class DigestSectionsTest(DigestTestBase):

@@ -134,6 +134,316 @@ def _entry_id(entry, column):
     return entry.row.get(column, "").strip()
 
 
+# --- 展示区索引统计（018 / T008） -------------------------------------------
+# 口径见 ``contracts/index-render.md`` §4/§5/§6 与 ``data-model.md`` §4.2–§4.4。
+# 这里只产出结构化数据，版式留给 ``_render_index``（T009）。
+
+WORKSPACE_ROOT = "00-工作区"
+DAILY_DYNAMIC_DIR = "专案协同/01-每日动态"
+TOPIC_DIRS = ("研判/01-专题研判", "研判/02-综合研判")
+REASON_TAGS = ("证据", "画像", "关系")
+UNLABELED_REASON = "未标注"
+RECENT_LIMIT = 10
+# D 表没有「类型」列，分类只认「路径」的二级目录（契约 §4）。
+DOCUMENT_PURPOSES = ("报捕", "起诉", "内部审批")
+
+# (行名, 台账前缀, 状态列, 受控状态, 入口路径)；顺序即展示顺序（契约 §4.2）。
+INDEX_ROW_SPECS = (
+    ("材料", "M", "状态", constants.M_STATUSES, "材料/00-材料登记表.md"),
+    ("证据", "E", "状态", constants.E_STATUSES, "证据/证据索引.md"),
+    ("研判", "A", "状态", constants.A_STATUSES, "研判/00-研判索引.md"),
+    ("线索", "L", "状态", constants.L_STATUSES, "专案协同/04-线索流转/00-线索台账.md"),
+    ("印证", "V", "结果", constants.V_RESULTS, "专案协同/05-印证核实/00-印证台账.md"),
+    ("任务", "T", "状态", constants.T_STATUSES, "专案协同/03-任务盯办/00-任务台账.md"),
+    ("人员", "P", "状态", constants.P_STATUSES, "专案协同/06-人员与组织/00-人员台账.md"),
+)
+
+# 最近变动的六个来源（契约 §6）；T/P 无日期列，不参与。
+# (台账前缀, 日期列, 回退日期列, 名称列, 状态列)
+RECENT_SPECS = (
+    ("M", "上传时间", None, "原文件名", "状态"),
+    ("E", "确认时间", "提取时间", "证据名称", "状态"),
+    ("A", "日期", None, "主题/问题", "状态"),
+    ("L", "发现日期", None, "线索内容", "状态"),
+    ("V", "日期", None, "核实内容", "结果"),
+    ("D", "复核时间", None, "文档", "状态"),
+)
+
+_TAG_RE = re.compile(r"^\[([^\]]+)\]\s*")
+_LEADING_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+_TOPIC_FOLDER_RE = re.compile(r"^(A\d+)-")
+_RELATED_ID_RE = re.compile(r"[EL]\d+")
+_CLOSEOUT_LINE_RE = re.compile(r"^\s*-\s*会话文件夹\s*[:：]\s*(.+?)\s*$")
+
+
+def _cell_date(value):
+    """只取单元格开头的 ``YYYY-MM-DD``（容忍后面跟着时间），非法日期返回 None。"""
+    match = _LEADING_DATE_RE.match((value or "").strip())
+    if match is None:
+        return None
+    return validate_case._parse_date(match.group(1))
+
+
+def _split_topic(theme):
+    """把「主题/问题」拆成 ``(显示主题, 目的标签)``；标签只从前缀解析（§4.4）。"""
+    text = (theme or "").strip()
+    match = _TAG_RE.match(text)
+    if match is None:
+        return text, UNLABELED_REASON
+    label = match.group(1).strip()
+    display = text[match.end():].strip() or text
+    return display, (label if label in REASON_TAGS else UNLABELED_REASON)
+
+
+def _histogram(ledger, column, statuses):
+    """状态直方图；受控状态先按展示顺序置零，未知非空值也如实计数（不猜）。"""
+    counts = {status: 0 for status in statuses}
+    if ledger is None:
+        return counts
+    for entry in ledger.entries:
+        value = entry.row.get(column, "").strip()
+        if value:
+            counts[value] = counts.get(value, 0) + 1
+    return counts
+
+
+def _document_purpose(value):
+    """``文书/报捕/x.md`` → ``报捕``；不是「文书/<二级目录>/…」则返回空串。"""
+    parts = (value or "").strip().replace("\\", "/").split("/")
+    if len(parts) >= 2 and parts[0] == "文书" and parts[1]:
+        return parts[1]
+    return ""
+
+
+def _document_histogram(ledger):
+    counts = {purpose: 0 for purpose in DOCUMENT_PURPOSES}
+    if ledger is None:
+        return counts
+    for entry in ledger.entries:
+        purpose = _document_purpose(entry.row.get("路径", ""))
+        if purpose:
+            counts[purpose] = counts.get(purpose, 0) + 1
+    return counts
+
+
+def _index_rows(ledgers, workspace_dirs, unclosed):
+    """九行统计：八行 ``{总, 构成, 入口}``，工作区行 ``{文件夹数, 构成, 入口}``。"""
+    unclosed_names = set(unclosed)
+    rows = {}
+    for label, prefix, column, statuses, entry_path in INDEX_ROW_SPECS:
+        ledger = ledgers.get(prefix)
+        rows[label] = {
+            "总": len(ledger.entries) if ledger is not None else 0,
+            "构成": _histogram(ledger, column, statuses),
+            "入口": entry_path,
+        }
+    document_ledger = ledgers.get("D")
+    rows["文书"] = {
+        "总": len(document_ledger.entries) if document_ledger is not None else 0,
+        "构成": _document_histogram(document_ledger),
+        "入口": "文书/00-文书登记表.md",
+    }
+    rows["工作区"] = {
+        "文件夹数": len(workspace_dirs),
+        "构成": {
+            name: ("待归档" if name in unclosed_names else "")
+            for name in workspace_dirs
+        },
+        "入口": "00-工作区/",
+    }
+    return rows
+
+
+def _topic_folders(root):
+    """``A编号 → 同名文件夹绝对路径``；两个专题目录都找，先命中者为准。"""
+    folders = {}
+    for base in TOPIC_DIRS:
+        directory = os.path.join(root, *base.split("/"))
+        if not os.path.isdir(directory):
+            continue
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(directory, name)
+            if not os.path.isdir(path):
+                continue
+            match = _TOPIC_FOLDER_RE.match(name)
+            if match is not None and match.group(1) not in folders:
+                folders[match.group(1)] = path
+    return folders
+
+
+def _folder_stats(path):
+    """递归数文件（含 ``图表/``），并取最新 mtime 日期；空文件夹返回 ``(0, None)``。"""
+    count = 0
+    latest = None
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = sorted(dirnames)
+        for name in sorted(filenames):
+            count += 1
+            try:
+                mtime = os.path.getmtime(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            stamp = datetime.date.fromtimestamp(mtime)
+            if latest is None or stamp > latest:
+                latest = stamp
+    return count, latest
+
+
+def _topics(ledger, root):
+    """专题主线：目的取「主题/问题」前缀，产物数与最近来自同名文件夹（§5）。"""
+    if ledger is None:
+        return []
+    folders = _topic_folders(root)
+    rows = []
+    for entry in ledger.entries:
+        aid = _entry_id(entry, A_HEADER[0])
+        if not aid:
+            continue
+        display, purpose = _split_topic(entry.row.get("主题/问题", ""))
+        folder = folders.get(aid)
+        if folder is None:
+            product_count, latest = 0, None
+        else:
+            product_count, latest = _folder_stats(folder)
+        if latest is not None:
+            latest_text = latest.isoformat()
+        else:
+            parsed = _cell_date(entry.row.get("日期", ""))
+            latest_text = parsed.isoformat() if parsed is not None else ""
+        rows.append(
+            {
+                "编号": aid,
+                "专题": ("%s %s" % (aid, display)).strip(),
+                "目的": purpose,
+                "状态": entry.row.get("状态", "").strip(),
+                "产物": product_count,
+                "最近": latest_text,
+            }
+        )
+    rows.sort(key=lambda row: _natural_key(row["编号"]))
+    return rows
+
+
+def _recent(ledgers):
+    """最近变动：六源日期倒序、同日按编号倒序，最多 10 条（§6）。"""
+    items = []
+    for prefix, date_column, fallback, name_column, status_column in RECENT_SPECS:
+        ledger = ledgers.get(prefix)
+        if ledger is None:
+            continue
+        id_column = ledger.header[0]
+        for entry in ledger.entries:
+            identifier = _entry_id(entry, id_column)
+            if not identifier:
+                continue
+            raw_date = entry.row.get(date_column, "").strip()
+            if not raw_date and fallback:
+                raw_date = entry.row.get(fallback, "").strip()
+            parsed = _cell_date(raw_date)
+            if parsed is None:
+                continue
+            name = entry.row.get(name_column, "").strip()
+            if prefix == "A":
+                name, _purpose = _split_topic(name)
+            items.append(
+                (
+                    parsed,
+                    _natural_key(identifier),
+                    {
+                        "日期": parsed.isoformat(),
+                        "编号": identifier,
+                        "名称": name,
+                        "状态": entry.row.get(status_column, "").strip(),
+                    },
+                )
+            )
+    items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in items[:RECENT_LIMIT]]
+
+
+def _people(ledger):
+    """人员速览：「关联L/E」列里的 E/L 编号各自去重计数（§4.2）。"""
+    if ledger is None:
+        return []
+    rows = []
+    for entry in ledger.entries:
+        pid = _entry_id(entry, P_HEADER[0])
+        if not pid:
+            continue
+        related = set(_RELATED_ID_RE.findall(entry.row.get("关联L/E", "").upper()))
+        name = entry.row.get("姓名", "").strip()
+        rows.append(
+            {
+                "编号": pid,
+                "人": ("%s %s" % (pid, name)).strip(),
+                "状态": entry.row.get("状态", "").strip(),
+                "关联E": sum(1 for ident in related if ident.startswith("E")),
+                "关联L": sum(1 for ident in related if ident.startswith("L")),
+            }
+        )
+    rows.sort(key=lambda row: _natural_key(row["编号"]))
+    return rows
+
+
+def _workspace_dirs(root):
+    """``00-工作区/`` 顶层目录名，排序；只数一层，不递归文件。"""
+    directory = os.path.join(root, *WORKSPACE_ROOT.split("/"))
+    if not os.path.isdir(directory):
+        return []
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return []
+    return [
+        name
+        for name in names
+        if os.path.isdir(os.path.join(directory, name))
+    ]
+
+
+def _closed_sessions(root):
+    """扫每日动态里全部 ``## 收口`` 块的「会话文件夹」行，返回已收口集合（§5.1）。"""
+    daily_dir = os.path.join(root, *DAILY_DYNAMIC_DIR.split("/"))
+    if not os.path.isdir(daily_dir):
+        return set()
+    try:
+        names = sorted(os.listdir(daily_dir))
+    except OSError:
+        return set()
+    closed = set()
+    for name in names:
+        if not name.endswith("-每日动态.md"):
+            continue
+        path = os.path.join(daily_dir, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except (OSError, UnicodeError):
+            continue
+        in_block = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("## "):
+                in_block = stripped[3:].strip().startswith("收口")
+                continue
+            if not in_block:
+                continue
+            match = _CLOSEOUT_LINE_RE.match(line)
+            if match is None:
+                continue
+            value = match.group(1).strip().rstrip("/")
+            value = re.split(r"[\\/]", value)[-1].strip()
+            if value:
+                closed.add(value)
+    return closed
+
+
 def _collect(ledgers, stages, vctx):
     """按六段口径汇总数据；逾期与积压复用校验器的判据。"""
     clue_ledger = ledgers.get("L")
@@ -210,6 +520,10 @@ def _collect(ledgers, stages, vctx):
     if send_off is None and stages is not None:
         vctx.add(CASE_INFO, 0, "STAGE_MISSING", "阶段看板缺少「%s」行" % SEND_OFF_STAGE)
 
+    workspace_dirs = _workspace_dirs(vctx.ws.root)
+    closed_sessions = _closed_sessions(vctx.ws.root)
+    unclosed = [name for name in workspace_dirs if name not in closed_sessions]
+
     return {
         "new_clues": new_clues,
         "open_tasks": open_tasks,
@@ -218,6 +532,13 @@ def _collect(ledgers, stages, vctx):
         "decisions": decisions,
         "risks": risks,
         "send_off": send_off,
+        "index_rows": _index_rows(ledgers, workspace_dirs, unclosed),
+        "topics": _topics(ledgers.get("A"), vctx.ws.root),
+        "recent": _recent(ledgers),
+        "people": _people(ledgers.get("P")),
+        "workspace_dirs": workspace_dirs,
+        "unclosed": unclosed,
+        "has_closeout_records": bool(closed_sessions),
     }
 
 
