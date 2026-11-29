@@ -83,13 +83,16 @@ export function 造Markdown渲染器(
         return
       }
       // 相对链接的基准是「当前文件所在目录」，不是页面 URL。有基准（`path`）且有回调时，
-      // 把解出的**项目内路径**交给调用方去打开；解不出（越界 / 编码坏了）就把原文交出去，
-      // 由调用方按唯一判据（`resolveOpen`）决定跳不跳——渲染器不在这里猜。
+      // 只在**解出项目内路径**时才交给调用方去打开；解不出（空串 / 坏编码 / 越过项目根）
+      // 一律不调回调——把原文交出去会让调用方开出一张目标为空 / 项目外的 tab（FR-008）。
       if (选项.path && 选项.onOpenRelative) {
-        选项.onOpenRelative(引用路径(选项.path, href) ?? href)
-        return
+        const 解出 = 引用路径(选项.path, href)
+        if (解出 !== undefined) {
+          选项.onOpenRelative(解出)
+          return
+        }
       }
-      // 没有回调（纯渲染入口也没有基准）：拦住跳转，控制台留一句。
+      // 解不出，或者没有回调（纯渲染入口也没有基准）：拦住跳转，控制台留一句。
       console.warn(`[openhive] 预览里的相对链接没有打开（${href}）`)
     }
     container.addEventListener("click", 点击)

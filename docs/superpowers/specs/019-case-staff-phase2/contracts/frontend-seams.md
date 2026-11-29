@@ -92,7 +92,7 @@ return 路径
 ```text
 锚点 / 无 href          → 交浏览器
 协议 URL                → window.open（现状）
-onOpenRelative 已给      → preventDefault；onOpenRelative(引用路径(path, href) ?? href)
+onOpenRelative 已给      → preventDefault；引用路径解出 ⇒ onOpenRelative(解出的路径)；解不出 ⇒ 同「其他」分支 warn
 其他                    → preventDefault + console.warn（现状）
 ```
 

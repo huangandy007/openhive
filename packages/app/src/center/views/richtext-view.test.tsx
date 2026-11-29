@@ -411,21 +411,83 @@ describe("Markdown：渲染成 HTML，且按白名单净化", () => {
     expect(收到).toEqual([])
   })
 
-  // 契约 §3.2 的 `引用路径(...) ?? href`：解不出项目内路径时把**原文**交出去，让调用方去判
-  // （渲染器不在这里猜，也不吞掉这次点击）。
-  test("相对 href 解不出项目内路径 ⇒ 回调收到原文", async () => {
-    const 容器 = document.createElement("div")
-    const 收到: string[] = []
-    await 造Markdown渲染器({ path: "卷宗/纪要.md", onOpenRelative: (路径) => 收到.push(路径) })(
-      字节("[越界](../../escape.md)"),
-      容器,
-    )
+  /**
+   * FR-008：目标越界 / 不存在 / 路径非法的入口 MUST 不跳转、不打开空页面。
+   *
+   * 所以渲染器对相对链接只在 `引用路径` **解出**时调回调；解不出（空串 / 坏编码 / 越过项目根）
+   * ⇒ **不调回调**，落回「preventDefault + warn」（与没传回调时完全一致）。旧的
+   * `引用路径(...) ?? href` 会把原文交出去，调用方据此开出一张目标为空 / 项目外的 tab。
+   */
+  test("相对 href 越过项目根 ⇒ 不调回调，拦住并 warn（不把原文交出去）", async () => {
+    const 原警 = console.warn
+    const 警: unknown[][] = []
+    console.warn = (...参数: unknown[]) => 警.push(参数)
+    try {
+      const 容器 = document.createElement("div")
+      const 收到: string[] = []
+      await 造Markdown渲染器({ path: "卷宗/纪要.md", onOpenRelative: (路径) => 收到.push(路径) })(
+        字节("[逃](../../逃逸.md)"),
+        容器,
+      )
 
-    const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
-    容器.querySelector("a")!.dispatchEvent(事件)
+      const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+      容器.querySelector("a")!.dispatchEvent(事件)
 
-    expect(事件.defaultPrevented).toBe(true)
-    expect(收到).toEqual(["../../escape.md"])
+      expect(事件.defaultPrevented).toBe(true)
+      expect(收到).toEqual([])
+      expect(警).toHaveLength(1)
+    } finally {
+      console.warn = 原警
+    }
+  })
+
+  // `[x]()` 产出 `<a href="">`：`引用路径` 解不出 ⇒ 不许把空串交给回调
+  // （那会开出一张 title/path 皆空的 tab），落回拦住 + warn。
+  test("空 href（`[x]()`）⇒ 不调回调，拦住并 warn（不开空 tab）", async () => {
+    const 原警 = console.warn
+    const 警: unknown[][] = []
+    console.warn = (...参数: unknown[]) => 警.push(参数)
+    try {
+      const 容器 = document.createElement("div")
+      const 收到: string[] = []
+      await 造Markdown渲染器({ path: "卷宗/纪要.md", onOpenRelative: (路径) => 收到.push(路径) })(
+        字节("[x]()"),
+        容器,
+      )
+
+      const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+      容器.querySelector("a")!.dispatchEvent(事件)
+
+      expect(事件.defaultPrevented).toBe(true)
+      expect(收到).toEqual([])
+      expect(警).toHaveLength(1)
+    } finally {
+      console.warn = 原警
+    }
+  })
+
+  // 坏编码让 `decodeURIComponent` 抛错 ⇒ `引用路径` 返回 undefined ⇒ 同样不调回调。
+  test("坏编码的 href ⇒ 不调回调，拦住并 warn", async () => {
+    const 原警 = console.warn
+    const 警: unknown[][] = []
+    console.warn = (...参数: unknown[]) => 警.push(参数)
+    try {
+      const 容器 = document.createElement("div")
+      const 收到: string[] = []
+      await 造Markdown渲染器({ path: "卷宗/纪要.md", onOpenRelative: (路径) => 收到.push(路径) })(
+        字节("[坏](%E0%A4%A)"),
+        容器,
+      )
+
+      const 事件 = new MouseEvent("click", { bubbles: true, cancelable: true })
+      容器.querySelector("a")!.dispatchEvent(事件)
+
+      expect(事件.defaultPrevented).toBe(true)
+      expect(收到).toEqual([])
+      expect(警).toHaveLength(1)
+    } finally {
+      console.warn = 原警
+    }
   })
 })
 
