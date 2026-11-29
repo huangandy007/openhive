@@ -38,10 +38,10 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 try:
-    from scripts.lib import constants, fsops, tables
+    from scripts.lib import blocks, constants, fsops, tables
     from scripts import validate_case
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
-    from lib import constants, fsops, tables
+    from lib import blocks, constants, fsops, tables
     import validate_case
 
 DASHBOARD = "专案协同/00-协同台账.md"
@@ -468,7 +468,8 @@ def _closed_sessions(root):
         for line in text.splitlines():
             stripped = line.strip()
             if stripped.startswith("## "):
-                in_block = stripped[3:].strip().startswith("收口")
+                # M5：与 closeout 共用同一条判定（`blocks` 单点，`#002-06`）。
+                in_block = blocks.is_closeout_heading(stripped)
                 continue
             if not in_block:
                 continue
@@ -871,6 +872,19 @@ def run(args, today=None):
                         "line": 0,
                         "code": "FILE_MISSING",
                         "message": "缺少目录：%s" % directory,
+                    }
+                ],
+            )
+        # I1：输出目录可能是指向根外的链接；两份都核完才写（全有或全无）。
+        if not fsops.realpath_within(root, destination):
+            return 2, _error_payload(
+                date_text,
+                [
+                    {
+                        "file": relative,
+                        "line": 0,
+                        "code": "SYMLINK_OUTSIDE",
+                        "message": "输出路径越界（链接解析后不在项目根内）：%s" % relative,
                     }
                 ],
             )

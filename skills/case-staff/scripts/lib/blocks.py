@@ -15,6 +15,15 @@ import re
 BEGIN_RE = re.compile(r"^<!--\s*AUTO:BEGIN\s+(\S+)\s*-->$")
 END_RE = re.compile(r"^<!--\s*AUTO:END\s+(\S+)\s*-->$")
 
+# 「收口」块是二级标题 ``## 收口``（可带 `` · 标题`` 后缀），不是「收口后补充」之类。
+# digest（判定已收口）与 closeout（追加前查重）共用这一条，避免两处口径分叉（#002-06）。
+CLOSEOUT_HEADING_RE = re.compile(r"^##\s+收口(?:\s|·|$)")
+
+
+def is_closeout_heading(line):
+    """该行是否为 ``## 收口`` 块的标题（只认二级标题与精确的「收口」字样）。"""
+    return CLOSEOUT_HEADING_RE.match(line) is not None
+
 
 class BlockError(ValueError):
     """托管块语法错误（不配对 / 重名 / 嵌套 / 名称不一致）。"""

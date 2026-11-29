@@ -28,10 +28,11 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 try:
-    from scripts import digest, validate_case
+    from scripts import digest, init_case, validate_case
     from scripts.lib import blocks, fsops, ids, tables
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     import digest
+    import init_case
     import validate_case
     from lib import blocks, fsops, ids, tables
 
@@ -63,7 +64,6 @@ TRACE_REVISION_LABEL = "修订记录"
 DAILY_DIR = "专案协同/01-每日动态"
 DAILY_TEMPLATE_REL = "assets/每日动态.template.md"
 SKILL_ROOT = os.path.dirname(_SCRIPTS_DIR)
-CLOSEOUT_HEADING_RE = re.compile(r"^##\s+收口(?:\s|·|$)")
 CLOSEOUT_SESSION_RE = re.compile(r"^-\s*会话文件夹：\s*(.+)$")
 
 # 控制者裁定（T014）：台账草稿只允许这四本，状态只取 data-model §7 的草稿值。
@@ -211,6 +211,27 @@ def _path_outside(value):
     """
     drive, _rest = os.path.splitdrive(value)
     return bool(drive) or os.path.isabs(value) or ".." in value.split("/")
+
+
+def _session_invalid(session_name):
+    """data-model §6.2：session 必须是 ``00-工作区/`` 下一级单段目录名。"""
+    return (
+        not session_name
+        or "/" in session_name
+        or session_name in (".", "..")
+    )
+
+
+def _manifest_date_ok(value):
+    """manifest ``date`` 必须是规范化的 ``YYYY-MM-DD``（结构复检与动作 5 共用）。
+
+    ``_parse_date`` 只认 ``YYYY-MM-DD``；再要求与 ``isoformat`` 逐字相等，
+    才能拒绝带换行 / 竖线等会被拼进路径或收口单的字符。
+    """
+    if not isinstance(value, str):
+        return False
+    parsed = validate_case._parse_date(value)
+    return parsed is not None and value == parsed.isoformat()
 
 
 def _source_allowed(source, session_name):
@@ -827,10 +848,29 @@ def plan(root, session_arg, decisions_path, date_text):
     session_name = (session_name or "").strip("/")
     session_rel = WORKSPACE_ROOT + "/" + session_name if session_name else ""
     session_path = os.path.join(root, *session_rel.split("/")) if session_rel else root
-    if not session_name or not os.path.isdir(session_path):
+    if _session_invalid(session_name):
+        errors.append(
+            _finding(
+                "SESSION_MISSING",
+                session_rel or WORKSPACE_ROOT,
+                "会话文件夹必须是 %s/ 下一级目录名：%r"
+                % (WORKSPACE_ROOT, session_arg),
+            )
+        )
+        return 2, _error_payload(errors, warnings)
+    if not os.path.isdir(session_path):
         errors.append(
             _finding("SESSION_MISSING", session_rel, "会话目录不存在：%s" % session_rel)
         )
+        return 2, _error_payload(errors, warnings)
+
+    # I1：链接解析后越出项目根 ⇒ 零写入拒跑（与 init / validate 同一实现，`#002-06`）。
+    outside_links = init_case.find_symlinks_outside(root)
+    if outside_links:
+        for relative in outside_links:
+            errors.append(
+                _finding("SYMLINK_OUTSIDE", relative, "链接指向项目根之外：%s" % relative)
+            )
         return 2, _error_payload(errors, warnings)
 
     if decisions_path is not None:
@@ -1095,6 +1135,25 @@ def _material_target_forbidden(target, final_relative):
     )
 
 
+def _guard_write_path(root, path, label):
+    """逐写守卫：``path`` 解析链接后必须仍在项目根内，且首段不是 ``材料/``。
+
+    字符串判据（``_path_outside`` / ``_material_target_forbidden``）看不到目录链接；
+    这里在写盘前以 realpath 兜底（``PATH_OUTSIDE`` / ``MATERIAL_TARGET_FORBIDDEN``）。
+    """
+    relative = fsops.realpath_relative(root, path)
+    if relative is None:
+        raise StepFailure(
+            "PATH_OUTSIDE",
+            "写入路径越界（链接解析后不在项目根内）：%s" % label,
+        )
+    if _first_segment(relative) == MATERIAL_ROOT:
+        raise StepFailure(
+            "MATERIAL_TARGET_FORBIDDEN",
+            "不得写入 %s/ 目录：%s" % (MATERIAL_ROOT, label),
+        )
+
+
 def _source_within_root(root, source_path):
     """动作 1 兜底：用 ``realpath`` 判定 source 实际位置在项目根内且不等于根。
 
@@ -1111,12 +1170,13 @@ def _source_within_root(root, source_path):
         return False
 
 
-def _relocate_directory(source, source_path, target, target_path):
+def _relocate_directory(root, source, source_path, target, target_path):
     """目录归位：单层文件逐个 ``os.replace`` 并入 target，成功后删空源目录。
 
     目标同名整体预检在前（一件都不搬），再查 plan 之后新增的子目录；
     任一步 OSError ⇒ ``MOVE_FAILED``，不做回滚。
     """
+    _guard_write_path(root, target_path, target)
     if not os.path.isdir(target_path):
         raise StepFailure("TARGET_MISSING", "去向目录不存在：%s" % target)
     names = sorted(os.listdir(source_path))
@@ -1132,10 +1192,11 @@ def _relocate_directory(source, source_path, target, target_path):
                 "目录归档只支持单层文件：%s（子目录 %s）" % (source, name),
             )
     for name in names:
+        destination = os.path.join(target_path, name)
+        # 逐文件再核一次：target 目录本身合规，文件落点（可能是链接）仍须在根内。
+        _guard_write_path(root, destination, "%s/%s" % (target, name))
         try:
-            os.replace(
-                os.path.join(source_path, name), os.path.join(target_path, name)
-            )
+            os.replace(os.path.join(source_path, name), destination)
         except OSError as exc:
             raise StepFailure(
                 "MOVE_FAILED", "归位失败：%s（%s）" % (source, exc)
@@ -1187,6 +1248,9 @@ def _relocate_item(root, entry, hashes):
             "MATERIAL_TARGET_FORBIDDEN",
             "不得写入 %s/ 目录：%s" % (MATERIAL_ROOT, final_relative),
         )
+    # I1：搬动任何文件之前，按 realpath 再核去向目录与最终落点（链接可能绕过字符串判据）。
+    _guard_write_path(root, target_path, target)
+    _guard_write_path(root, final_path, final_relative)
 
     source_exists = os.path.exists(source_path)
     if not source_exists:
@@ -1215,7 +1279,7 @@ def _relocate_item(root, entry, hashes):
         raise StepFailure("TARGET_EXISTS", "目标已存在，未覆盖：%s" % final_relative)
 
     if os.path.isdir(source_path):
-        return _relocate_directory(source, source_path, target, target_path)
+        return _relocate_directory(root, source, source_path, target, target_path)
 
     if os.path.exists(final_path):
         raise StepFailure("TARGET_EXISTS", "目标已存在，未覆盖：%s" % final_relative)
@@ -1420,6 +1484,8 @@ def _step_revision(state):
         raise StepFailure("A_FILE_INVALID", "topic 缺少 folder")
     rel = _topic_note_rel(folder)
     path = os.path.join(state["root"], *rel.split("/"))
+    # I1：A 文件写成链接指向根外时，读写都会落到根外；写盘前先按 realpath 拦住。
+    _guard_write_path(state["root"], path, rel)
     if not os.path.isfile(path):
         raise StepFailure("A_FILE_MISSING", "A 文件不存在：%s" % rel)
     try:
@@ -1487,9 +1553,10 @@ def _render_closeout(manifest):
         if disposal == DRAFT:
             drafts.append(os.path.basename(entry.get("source") or ""))
     lines = [
-        "## 收口 · %s %s" % (manifest.get("date") or "", _closeout_title(manifest)),
+        "## 收口 · %s %s"
+        % (_single_line(manifest.get("date")), _closeout_title(manifest)),
         "",
-        "- 会话文件夹：%s" % (manifest.get("session") or ""),
+        "- 会话文件夹：%s" % _single_line(manifest.get("session")),
         "- 留草稿：%d 条（%s）" % (len(drafts), "、".join(drafts)),
         "- 处理：归档 %d / 留草稿 %d / 删除 %d"
         % (counts[ARCHIVE], counts[DRAFT], counts[DELETE]),
@@ -1513,7 +1580,7 @@ def _closeout_block_has_session(text, session):
     """只在 ``## 收口`` 块内找 ``- 会话文件夹：<session>``，不拿全文模糊匹配。"""
     inside = False
     for line in text.splitlines():
-        if CLOSEOUT_HEADING_RE.match(line):
+        if blocks.is_closeout_heading(line):
             inside = True
             continue
         if line.startswith("## "):
@@ -1543,8 +1610,11 @@ def _step_closeout(state):
     manifest = state["manifest"]
     date_text = manifest.get("date")
     session = manifest.get("session")
-    if not isinstance(date_text, str) or not date_text:
-        raise StepFailure("MANIFEST_INVALID", "manifest 缺少 date")
+    # C1：与结构复检同一判据（`_recheck_manifest` 已拦，这里防直接调动作 5）。
+    if not _manifest_date_ok(date_text):
+        raise StepFailure(
+            "MANIFEST_INVALID", "manifest date 必须是 YYYY-MM-DD：%r" % (date_text,)
+        )
     if not isinstance(session, str) or not session:
         raise StepFailure("MANIFEST_INVALID", "manifest 缺少 session")
     block = _render_closeout(manifest)
@@ -1648,12 +1718,25 @@ STEP_NAMES = tuple(name for name, _step in STEPS)
 def _recheck_manifest(root, manifest, manifest_ref):
     """apply 前置结构复检（同 plan 规则），返回 ``(items, topic, ledger, errors)``。"""
     errors = []
+    # I1：任何指向根外的链接都拒跑（与 plan / init / validate 同一实现，`#002-06`）。
+    # 先于读台账：避免顺着链接读到根外。
+    outside_links = init_case.find_symlinks_outside(root)
+    if outside_links:
+        return [], None, [], [
+            _finding("SYMLINK_OUTSIDE", relative, "链接指向项目根之外：%s" % relative)
+            for relative in outside_links
+        ]
     session_raw = manifest.get("session")
     session = _normalize_ref(session_raw) if isinstance(session_raw, str) else None
     session = (session or "").strip("/")
-    if not session:
+    if _session_invalid(session):
         errors.append(
-            _finding("MANIFEST_INVALID", manifest_ref, "session 必须是字符串")
+            _finding(
+                "MANIFEST_INVALID",
+                manifest_ref,
+                "session 必须是 %s/ 下一级目录名：%r"
+                % (WORKSPACE_ROOT, session_raw),
+            )
         )
     else:
         session_path = os.path.join(root, WORKSPACE_ROOT, *session.split("/"))
@@ -1665,6 +1748,15 @@ def _recheck_manifest(root, manifest, manifest_ref):
                     "会话目录不存在：%s" % session,
                 )
             )
+    # C1：date 进路径与收口单标题，必须同 plan 的 `--date` 一样规范。
+    if not _manifest_date_ok(manifest.get("date")):
+        errors.append(
+            _finding(
+                "MANIFEST_INVALID",
+                manifest_ref,
+                "manifest date 必须是 YYYY-MM-DD：%r" % (manifest.get("date"),),
+            )
+        )
     items, _summary, topic, item_errors, _warnings = _plan_items(
         root, session, manifest, manifest_ref, False, check_fs=False
     )
@@ -1762,6 +1854,15 @@ def apply(root, manifest, args, steps=None):
         except StepFailure as exc:
             pending = [pending_name for pending_name, _ in step_pairs[index:]]
             return 2, _apply_failure(done, pending, name, exc.code, exc.message)
+        except Exception as exc:  # noqa: BLE001 - 内部异常同样保留 done / pending
+            pending = [pending_name for pending_name, _ in step_pairs[index:]]
+            return 2, _apply_failure(
+                done,
+                pending,
+                name,
+                "INTERNAL_ERROR",
+                "%s: %s" % (type(exc).__name__, exc),
+            )
         done.append(result if isinstance(result, str) and result else name)
 
     pending = STEP_NAMES[len(step_list):]
@@ -1903,16 +2004,15 @@ def main(argv=None):
     try:
         code, payload = run(args)
     except Exception as exc:  # noqa: BLE001 - 内部异常统一转退出码 2
-        payload = _error_payload(
-            [
-                _finding(
-                    "INTERNAL_ERROR",
-                    "",
-                    "%s: %s" % (type(exc).__name__, exc),
-                )
-            ],
-            [],
-        )
+        message = "%s: %s" % (type(exc).__name__, exc)
+        if getattr(args, "command", "plan") == "apply":
+            # M4：apply 兜底也走收口失败格式，不冒出「归档清单生成失败」。
+            payload = _apply_failure([], STEP_NAMES, "内部错误", "INTERNAL_ERROR", message)
+        else:
+            payload = _error_payload(
+                [_finding("INTERNAL_ERROR", "", message)],
+                [],
+            )
         code = 2
     emit(payload, getattr(args, "json", False))
     return code

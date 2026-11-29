@@ -575,6 +575,19 @@ class DigestWorkspaceTest(IndexCollectTestBase):
         self.assertEqual(sorted(["会话甲", "会话乙", "会话丙"]), collected["unclosed"])
         self.assertFalse(collected["has_closeout_records"])
 
+    def test_closeout_suffix_heading_is_not_a_closeout_block(self):
+        # M5：「## 收口后补充」不是收口块，不得产生「已收口」。
+        self.seed_sessions()
+        self.write_daily(
+            "2026-11-29-每日动态.md",
+            "## 收口后补充\n\n- 会话文件夹：会话乙\n",
+        )
+        collected = self.collect()
+        self.assertEqual(
+            sorted(["会话甲", "会话乙", "会话丙"]), collected["unclosed"]
+        )
+        self.assertFalse(collected["has_closeout_records"])
+
     def test_closeout_line_outside_daily_files_is_ignored(self):
         self.seed_sessions()
         self.write_daily(
@@ -1198,6 +1211,30 @@ class DigestIndexRenderTest(IndexCollectTestBase):
             "# 案件索引 · 未命名案件",
             self.render(collected).splitlines()[0],
         )
+
+
+class DigestOutputSymlinkGuardTest(DigestTestBase):
+    """I1：输出目录是指向根外的链接 ⇒ 退出 2、不写盘（两份都不写）。"""
+
+    def _replace_with_symlink(self, link, target):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("本机不能创建符号链接：%s" % exc)
+
+    def test_index_directory_link_outside_root_is_rejected_without_write(self):
+        outside = os.path.join(self._tmp.name, "outside_index")
+        os.mkdir(outside)
+        index_dir = project_path(self.root, "01-展示区")
+        shutil.rmtree(index_dir, ignore_errors=True)
+        self._replace_with_symlink(index_dir, outside)
+        before = snapshot(self.root)
+        code, payload, _stderr = self.payload()
+        self.assertEqual(2, code, msg=payload)
+        self.assertEqual(False, payload["ok"])
+        self.assertIn("SYMLINK_OUTSIDE", {item["code"] for item in payload["errors"]})
+        self.assertEqual([], os.listdir(outside))
+        self.assertEqual(before, snapshot(self.root))
 
 
 if __name__ == "__main__":

@@ -13,6 +13,36 @@ import os
 import tempfile
 
 
+def realpath_within(root, path):
+    """``path`` 解析链接后是否等于或位于 ``root`` 内（realpath 口径，宁严勿宽）。
+
+    字符串判据（``..`` / 盘符）看不到链接，写盘前一律以本函数兜底。
+    """
+    root_real = os.path.normcase(os.path.realpath(root))
+    path_real = os.path.normcase(os.path.realpath(path))
+    if path_real == root_real:
+        return True
+    try:
+        return os.path.commonpath([root_real, path_real]) == root_real
+    except ValueError:  # 不同盘符
+        return False
+
+
+def realpath_relative(root, path):
+    """把 ``path`` 解析后表示为相对 ``root`` 的 ``/`` 分隔路径；越出根返回 ``None``。
+
+    等于根的路径返回空串。判定沿用 :func:`realpath_within` 的同一前提
+    （``#002-06``：越界判据只留一处）。
+    """
+    if not realpath_within(root, path):
+        return None
+    root_real = os.path.realpath(root)
+    path_real = os.path.realpath(path)
+    if os.path.normcase(path_real) == os.path.normcase(root_real):
+        return ""
+    return os.path.relpath(path_real, root_real).replace(os.sep, "/")
+
+
 def atomic_write(path, text):
     """把 ``text`` 以 UTF-8 整份原子写入 ``path``。
 

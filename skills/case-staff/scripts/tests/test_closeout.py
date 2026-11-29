@@ -1926,6 +1926,77 @@ class ApplyCloseoutSheetTest(ApplyTestBase):
         self.assertEqual(False, os.path.exists(project_path(self.root, DAILY_REL)))
 
 
+class ApplyCloseoutRenderGuardTest(ApplyTestBase):
+    """M2 / M5：收口单的 session、date 单行化；``## 收口后补充`` 不算收口块。"""
+
+    def setUp(self):
+        super().setUp()
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+
+    def read_daily(self):
+        with io.open(
+            project_path(self.root, DAILY_REL), "r", encoding="utf-8", newline=""
+        ) as handle:
+            return handle.read()
+
+    def test_session_injection_cannot_forge_machine_lines_or_headings(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        manifest["session"] = "真会话\n- 会话文件夹：伪造\n## 收口 · 伪造"
+        state = {"root": self.root, "manifest": manifest, "args": None}
+        closeout._step_closeout(state)
+        text = self.read_daily()
+        self.assertEqual(
+            1,
+            len(
+                [
+                    line
+                    for line in text.splitlines()
+                    if line.startswith("- 会话文件夹：")
+                ]
+            ),
+            msg=text,
+        )
+        self.assertEqual(
+            1,
+            len([line for line in text.splitlines() if line.startswith("## 收口")]),
+            msg=text,
+        )
+
+    def test_render_sanitizes_date_and_session(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        manifest["date"] = "2026-11-29\n伪造"
+        manifest["session"] = "会话\n- 会话文件夹：伪造\n## 收口 · 伪造标题"
+        text = closeout._render_closeout(manifest)
+        lines = text.splitlines()
+        self.assertEqual(
+            1, len([line for line in lines if line.startswith("## 收口")]), msg=text
+        )
+        self.assertEqual(
+            1,
+            len([line for line in lines if line.startswith("- 会话文件夹：")]),
+            msg=text,
+        )
+
+    def test_closeout_suffix_heading_is_not_a_closeout_block(self):
+        text = "## 收口后补充\n\n- 会话文件夹：%s\n" % SESSION
+        self.assertEqual(False, closeout._closeout_block_has_session(text, SESSION))
+        write_text(project_path(self.root, DAILY_REL), text)
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("收口单（已追加）", payload["done"][4])
+        self.assertEqual(
+            1,
+            len(
+                [
+                    line
+                    for line in self.read_daily().splitlines()
+                    if line.startswith("## 收口 · ")
+                ]
+            ),
+        )
+
+
 class ApplySnapshotTest(ApplyTestBase):
     """T016 前置检查：manifest.snapshot 与当前磁盘逐 source 比对（裁定 1/2/3）。"""
 
@@ -2396,6 +2467,241 @@ class ApplyCliTest(ApplyTestBase):
         self.assertEqual(
             False, os.path.exists(project_path(self.root, SESSION_REL + "/思路.md"))
         )
+
+
+class ManifestDateGuardTest(ApplyTestBase):
+    """C1：manifest date 必须是规范化的 ``YYYY-MM-DD``，坏值在结构复检即拒、零写入。"""
+
+    def setUp(self):
+        super().setUp()
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+
+    def assert_recheck_rejected(self, manifest, label):
+        before_root = tree_snapshot(self.root)
+        before_parent = tree_snapshot(self._tmp.name)
+        status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual([], payload["done"], msg=payload)
+        self.assertEqual("清单复检", payload["failed"]["step"], msg=payload)
+        self.assertEqual("MANIFEST_INVALID", payload["failed"]["code"], msg=payload)
+        self.assertEqual(before_root, tree_snapshot(self.root), msg=label)
+        self.assertEqual(before_parent, tree_snapshot(self._tmp.name), msg=label)
+        self.assertEqual(
+            False,
+            os.path.exists(os.path.join(self._tmp.name, "pwn-每日动态.md")),
+            msg=label,
+        )
+
+    def test_bad_manifest_dates_are_rejected_before_any_write(self):
+        for bad in (
+            "../../../pwn",
+            "C:/x",
+            "2026-13-01",
+            "2026-1-1",
+            "2026-11-29\n伪造",
+        ):
+            with self.subTest(date=bad):
+                manifest = self.make_manifest(items=[self.draft_item()])
+                manifest["date"] = bad
+                self.assert_recheck_rejected(manifest, bad)
+
+    def test_missing_manifest_date_is_rejected(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        del manifest["date"]
+        self.assert_recheck_rejected(manifest, "missing")
+
+    def test_non_string_manifest_date_is_rejected(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        manifest["date"] = 20261129
+        self.assert_recheck_rejected(manifest, "int")
+
+    def test_step_closeout_rejects_invalid_date_defensively(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        manifest["date"] = "../../../pwn"
+        state = {"root": self.root, "manifest": manifest, "args": None}
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._step_closeout(state)
+        self.assertEqual("MANIFEST_INVALID", ctx.exception.code)
+        self.assertEqual(
+            False, os.path.exists(os.path.join(self._tmp.name, "pwn-每日动态.md"))
+        )
+
+
+class SessionSegmentGuardTest(ApplyTestBase):
+    """M3：session 只能是 ``00-工作区/`` 下一级单段目录名（拒 ``a/b``、``.``、``..``）。"""
+
+    def test_plan_rejects_multi_segment_session(self):
+        os.makedirs(project_path(self.root, "00-工作区/a/b"))
+        status, payload = self.call_plan(decisions=None, session="a/b")
+        self.assertEqual(2, status, msg=payload)
+        self.assertIn("SESSION_MISSING", self.codes(payload))
+
+    def test_plan_rejects_dot_and_dotdot_sessions(self):
+        for name in (".", ".."):
+            with self.subTest(session=name):
+                status, payload = self.call_plan(decisions=None, session=name)
+                self.assertEqual(2, status, msg=payload)
+                self.assertIn("SESSION_MISSING", self.codes(payload))
+
+    def test_apply_recheck_rejects_multi_segment_session(self):
+        os.makedirs(project_path(self.root, "00-工作区/a/b"))
+        manifest = self.make_manifest(items=[self.draft_item()])
+        manifest["session"] = "a/b"
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual([], payload["done"])
+        self.assertIn("MANIFEST_INVALID", self.codes(payload))
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_apply_recheck_rejects_dot_and_dotdot_sessions(self):
+        for name in (".", ".."):
+            with self.subTest(session=name):
+                manifest = self.make_manifest(items=[self.draft_item()])
+                manifest["session"] = name
+                before = tree_snapshot(self.root)
+                status, payload = self.call_apply(manifest)
+                self.assertEqual(2, status, msg=payload)
+                self.assertEqual([], payload["done"])
+                self.assertIn("MANIFEST_INVALID", self.codes(payload))
+                self.assertEqual(before, tree_snapshot(self.root))
+
+
+class InternalErrorGuardTest(ApplyTestBase):
+    """M4：非 StepFailure 异常保留已完成列表并走收口失败格式（不吞 BaseException）。"""
+
+    def test_non_step_failure_keeps_done_and_pending(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        calls = []
+
+        def boom(state):
+            raise ValueError("注入内部错误")
+
+        steps = [
+            self.recorder(calls, "归位"),
+            ("编号", boom),
+            self.recorder(calls, "台账草稿"),
+            self.recorder(calls, "A 速览与修订"),
+        ]
+        status, payload = self.call_apply(manifest, steps=steps)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual(["归位"], payload["done"])
+        self.assertEqual(["编号", "台账草稿", "A 速览与修订"], payload["pending"])
+        self.assertEqual("编号", payload["failed"]["step"])
+        self.assertEqual("INTERNAL_ERROR", payload["failed"]["code"])
+        self.assertIn("ValueError", payload["failed"]["message"])
+        self.assertEqual(["归位"], calls)
+
+    def test_main_apply_fallback_uses_closeout_failure_payload(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            closeout, "run", side_effect=ValueError("注入内部错误")
+        ), redirect_stdout(out), redirect_stderr(err):
+            status = closeout.main(
+                [
+                    "apply",
+                    "--root",
+                    self.root,
+                    "--manifest",
+                    "x.json",
+                    "--confirm",
+                    "--json",
+                ]
+            )
+        self.assertEqual(2, status)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual([], payload["done"])
+        self.assertEqual(STEP_NAMES, payload["pending"])
+        self.assertEqual("INTERNAL_ERROR", payload["failed"]["code"])
+        self.assertNotIn("归档清单生成失败", err.getvalue())
+
+    def test_main_plan_fallback_keeps_plan_format(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            closeout, "run", side_effect=ValueError("注入内部错误")
+        ), redirect_stdout(out), redirect_stderr(err):
+            status = closeout.main(["plan", "--root", self.root, "--session", SESSION])
+        self.assertEqual(2, status)
+        self.assertIn("归档清单生成失败", err.getvalue())
+
+
+def _make_symlink(testcase, target, link, target_is_directory=True):
+    try:
+        os.symlink(target, link, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as exc:  # 权限 / 文件系统不支持
+        testcase.skipTest("本机不能创建符号链接：%s" % exc)
+
+
+class SymlinkOutsideGuardTest(ApplyTestBase):
+    """I1：apply/plan 预检与动作 1/4 逐写守卫（链接解析后不得越出项目根）。"""
+
+    def setUp(self):
+        super().setUp()
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+        self.outside = os.path.join(self._tmp.name, "outside")
+        os.mkdir(self.outside)
+
+    def test_plan_rejects_symlink_outside(self):
+        _make_symlink(self, self.outside, project_path(self.root, TOPIC_FOLDER + "/图表"))
+        status, payload = self.call_plan(decisions=None)
+        self.assertEqual(2, status, msg=payload)
+        self.assertIn("SYMLINK_OUTSIDE", self.codes(payload))
+        self.assertIsNone(payload["manifest"])
+
+    def test_apply_precheck_rejects_symlink_outside_zero_write(self):
+        manifest = self.make_manifest()
+        source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
+        _make_symlink(self, self.outside, project_path(self.root, TOPIC_FOLDER + "/图表"))
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual([], payload["done"])
+        self.assertEqual("清单复检", payload["failed"]["step"])
+        self.assertEqual("SYMLINK_OUTSIDE", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+        self.assertEqual([], os.listdir(self.outside))
+        self.assertTrue(os.path.exists(source))
+
+    def test_relocate_item_rejects_target_link_outside_root(self):
+        manifest = self.make_manifest()
+        entry = dict(manifest["items"][0])
+        entry["target"] = TOPIC_FOLDER + "/图表"
+        _make_symlink(self, self.outside, project_path(self.root, TOPIC_FOLDER + "/图表"))
+        source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._relocate_item(self.root, entry, {})
+        self.assertEqual("PATH_OUTSIDE", ctx.exception.code)
+        self.assertTrue(os.path.exists(source))
+        self.assertEqual([], os.listdir(self.outside))
+
+    def test_relocate_item_rejects_target_link_into_materials(self):
+        manifest = self.make_manifest()
+        entry = dict(manifest["items"][0])
+        entry["target"] = TOPIC_FOLDER + "/图表"
+        material = project_path(self.root, MATERIAL_DIR)
+        _make_symlink(self, material, project_path(self.root, TOPIC_FOLDER + "/图表"))
+        source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._relocate_item(self.root, entry, {})
+        self.assertEqual("MATERIAL_TARGET_FORBIDDEN", ctx.exception.code)
+        self.assertTrue(os.path.exists(source))
+        self.assertEqual([], os.listdir(material))
+
+    def test_step_revision_rejects_a_file_link_outside_root(self):
+        manifest = self.make_manifest()
+        outside_file = os.path.join(self.outside, "A001.md")
+        write_text(outside_file, A_FILE_TEXT)
+        a_path = project_path(self.root, TOPIC_FILE)
+        os.remove(a_path)
+        _make_symlink(self, outside_file, a_path, target_is_directory=False)
+        state = {"root": self.root, "manifest": manifest, "args": None}
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._step_revision(state)
+        self.assertEqual("PATH_OUTSIDE", ctx.exception.code)
+        with io.open(outside_file, "r", encoding="utf-8", newline="") as handle:
+            self.assertEqual(A_FILE_TEXT, handle.read())
 
 
 if __name__ == "__main__":

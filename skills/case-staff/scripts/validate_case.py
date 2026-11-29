@@ -1536,6 +1536,9 @@ def check_index_freshness(ctx, data):
             mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
         except (OSError, OverflowError, ValueError):
             continue
+        # M1：页头「数据基准」只到分钟；mtime 带秒 ⇒ 同一分钟内永远「更新」。
+        # 把 mtime 截断到分钟再比：同分钟不报，跨分钟仍报（不放宽口径）。
+        mtime = mtime.replace(second=0, microsecond=0)
         if mtime > baseline and (newest_time is None or mtime > newest_time):
             newest_rel = rel
             newest_time = mtime

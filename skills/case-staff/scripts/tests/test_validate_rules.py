@@ -1061,6 +1061,25 @@ class IndexFreshnessTest(ValidateTestBase):
         self.assertEqual([], payload["errors"])
         self.assertEqual([], self._freshness_warnings(payload))
 
+    def test_mtime_within_baseline_minute_is_not_stale(self):
+        # apply 之后立即 validate：页头「数据基准」只到分钟，台账 mtime 带秒。
+        self._set_required_mtimes(datetime.datetime(2026, 11, 29, 10, 0, 45))
+        self._write_generated_header()
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code, msg=payload)
+        self.assertEqual([], payload["errors"])
+        self.assertEqual([], self._freshness_warnings(payload))
+
+    def test_next_minute_mtime_is_still_stale(self):
+        # 截断到分钟不等于放宽：跨分钟的改动仍须报 INDEX_STALE。
+        self._set_required_mtimes(datetime.datetime(2026, 11, 29, 10, 1, 0))
+        self._write_generated_header()
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code, msg=payload)
+        found = self._freshness_warnings(payload)
+        self.assertEqual(1, len(found), payload["warnings"])
+        self.assertEqual("INDEX_STALE", found[0]["code"])
+
     def test_placeholder_header_is_silent(self):
         # 新项目占位模板（`数据基准 —`）尚未生成：即使台账更新也不误报（data-model §8）。
         self._touch(T_LEDGER, datetime.datetime(2099, 1, 1, 0, 0, 0))
