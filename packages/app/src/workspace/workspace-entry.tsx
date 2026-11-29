@@ -67,7 +67,7 @@ import { 安装预热, 造预热 } from "@/project/tree-warm"
 import { SidebarTabs, type SidebarTabKey } from "@/project/sidebar-tabs"
 import { RAIL_ENTRIES } from "@/rail/entries"
 import { Rail } from "@/rail/rail"
-import { CaseOverview, 是案件项目 } from "./case-overview"
+import { CaseOverview, 是案件项目, 索引路径 } from "./case-overview"
 import { currentUser } from "./current-user"
 import { ThreePane } from "./three-pane"
 import { workspaceView } from "./workspace-view"
@@ -2665,7 +2665,7 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                 {(id) => (
                   <CaseOverview
                     projectId={id}
-                    索引存在={projectFiles()?.includes("01-展示区/案件索引.md") === true}
+                    索引存在={projectFiles()?.includes(索引路径) === true}
                     load={props.loadFile}
                     onOpen={(路径) =>
                       center.open({ module: center.module() ?? "project", title: 末段(路径), path: 路径 })

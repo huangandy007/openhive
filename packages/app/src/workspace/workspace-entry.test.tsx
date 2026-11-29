@@ -7431,6 +7431,8 @@ describe("左栏案件动作条（019 T008）", () => {
     expect(条 === null).toBe(false)
     const 侧栏 = host.querySelector<HTMLElement>("[data-component='project-sidebar']")
     const 锚点 = host.querySelector<HTMLElement>("[data-component='project-anchor']")
+    // 锚点存在性也先立住：缺失时 `indexOf` 返回 -1，下面的次序断言会恒真（`#013-12`）。
+    expect(锚点 === null).toBe(false)
     expect(侧栏?.contains(条) === true).toBe(true)
     const 层 = [...(侧栏?.children ?? [])]
     expect(层.indexOf(条!)).toBeGreaterThan(层.indexOf(锚点!))

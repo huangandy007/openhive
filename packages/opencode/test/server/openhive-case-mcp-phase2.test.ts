@@ -332,8 +332,34 @@ test("T3 · 已解析材料带 强制:true ⇒ 已入队，作业 +1、材料回
   })
 
   expect(数据(结果).结果).toBe("已入队")
+  expect(数据(结果).说明).toContain("重新解析")
   expect(await 作业数(projectId)).toBe(前 + 1)
   const 材料 = await getMaterial(库(), projectId, "m-入队-强制")
+  expect(材料?.parseStatus).toBe("排队中")
+})
+
+test("T3b · 「有问题」材料不带 强制 ⇒ 已入队（重新解析），作业 +1", async () => {
+  // 「有问题」本就该重试：不动 force 也应重新解析（`该走哪个动作` 的既有语义）。
+  const projectId = "p-入队-强制"
+  const 根 = 项目根(projectId)
+  const 内容 = "户名,金额\n孙七,7\n"
+  写文件(根, "材料/有问题流水.xlsx", 内容)
+  await 预置材料({
+    projectId,
+    id: "m-入队-有问题",
+    fileName: "有问题流水.xlsx",
+    path: "材料/有问题流水.xlsx",
+    内容,
+    status: "有问题",
+  })
+  const 前 = await 作业数(projectId)
+
+  const 结果 = await enqueue_ingest(工具ctx({ userId: 属主, projectId }), { 材料: "材料/有问题流水.xlsx" })
+
+  expect(数据(结果).结果).toBe("已入队")
+  expect(数据(结果).说明).toContain("重新解析")
+  expect(await 作业数(projectId)).toBe(前 + 1)
+  const 材料 = await getMaterial(库(), projectId, "m-入队-有问题")
   expect(材料?.parseStatus).toBe("排队中")
 })
 
