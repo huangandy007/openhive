@@ -45,6 +45,7 @@ timeout 120 python -m unittest scripts.tests.test_init_case -v
 
 ```bash
 TMP=$(mktemp -d)
+mkdir -p "$TMP/案件"
 python scripts/init_case.py --root "$TMP/案件" --case-name "张三案" --case-no "A2026-001" --json
 ```
 
@@ -68,6 +69,7 @@ mkdir -p "$TMP/案件/00-工作区/2026-11-29-张三资金分析/李四账户截
 printf '思路\n' > "$TMP/案件/00-工作区/2026-11-29-张三资金分析/思路.md"
 printf '最终版\n' > "$TMP/案件/00-工作区/2026-11-29-张三资金分析/最终版.md"
 printf '[[fact:张三-2026-03-05-取现40万]]\n' > "$TMP/案件/00-工作区/2026-11-29-张三资金分析/第一轮分析.md"
+printf 'png\n' > "$TMP/案件/00-工作区/2026-11-29-张三资金分析/李四账户截图/2026-11-29-流水.png"
 ```
 
 ```bash
@@ -77,10 +79,10 @@ python scripts/validate_case.py --root "$TMP/案件" --json
 **期望**：
 
 1. 退出码 0；
-2. 无 `NAME_ILLEGAL` / `FORBIDDEN_FILENAME_WORDS`（`最终版.md` 不报）；
+2. 无 `NAME_ILLEGAL`（`最终版.md` 不报：工作区跳过禁用词；`FORBIDDEN_FILENAME_WORDS` 是禁用词表，不是错误码）；
 3. 有一条 `WORKSPACE_FACT_MARKER` warning；
 4. 工作区文件未出现在任何台账；
-5. 把 `思路.md` 改成含 `?` 的名字 → 报 `NAME_ILLEGAL`（非法字符仍拦）。
+5. 把 `思路.md` 改成含 `?` 的名字 → 报 `NAME_ILLEGAL`（非法字符仍拦）。Windows 上 `?` 会被文件系统映射为 `U+F03F`、校验器识别不到，改用同属非法字符集的 `#`（如 `思路#1.md`）验证同一规则。
 
 ---
 
@@ -105,8 +107,41 @@ cat "$TMP/案件/01-展示区/案件索引.md"
 
 ### 5.1 准备专题
 
+A 文件必须有 `研判溯源` 托管块（动作 4 只往块里的「修订记录」行追加），否则 `apply` 在「A 速览与修订」步报 `A_FILE_INVALID`：
+
 ```bash
-printf '# A001 张三资金去向\n' > "$TMP/案件/研判/01-专题研判/A001-张三资金去向.md"
+cat > "$TMP/案件/研判/01-专题研判/A001-张三资金去向.md" <<'MD'
+---
+id: A001
+type: 研判
+status: 新发现
+source:
+created_by: ai
+updated: 2026-11-29
+---
+
+# A001-张三资金去向
+
+## 溯源块
+
+<!-- AUTO:BEGIN 研判溯源 -->
+| 溯源项 | 内容 |
+|---|---|
+| 问题 / 假设 | 张三取现 40 万流向何处 |
+| 输入及用途 | 银行流水 |
+| 推理链 | 三层转账 |
+| 替代假设与排除理由 | 无 |
+| 结论 | 取现后转入李四账户（置信度中） |
+| 新线索 | 李四身份未核实 |
+| 置信度 | 中 |
+| 反证 / 矛盾 | 无 |
+| 修订记录 | |
+<!-- AUTO:END 研判溯源 -->
+
+## 正文
+
+取现后转入李四账户，置信度中。
+MD
 mkdir -p "$TMP/案件/研判/01-专题研判/A001-张三资金去向/图表"
 ```
 
@@ -114,7 +149,7 @@ mkdir -p "$TMP/案件/研判/01-专题研判/A001-张三资金去向/图表"
 
 ### 5.2 写决策（AI 在会话里产出，此处用固定夹具）
 
-`decisions.json`：
+把下面 JSON 存为 `$TMP/decisions.json`：
 
 ```json
 {
@@ -124,9 +159,9 @@ mkdir -p "$TMP/案件/研判/01-专题研判/A001-张三资金去向/图表"
     {"source": "00-工作区/2026-11-29-张三资金分析/第一轮分析.md",
      "target": "研判/01-专题研判/A001-张三资金去向",
      "become": "2026-11-29-第一轮分析.md", "disposal": "归档"},
-    {"source": "00-工作区/2026-11-29-张三资金分析/李四账户截图",
+    {"source": "00-工作区/2026-11-29-张三资金分析/李四账户截图/2026-11-29-流水.png",
      "target": "研判/01-专题研判/A001-张三资金去向/图表",
-     "become": null, "disposal": "归档"},
+     "become": "2026-11-29-流水.png", "disposal": "归档"},
     {"source": "00-工作区/2026-11-29-张三资金分析/思路.md",
      "target": null, "become": null, "disposal": "留草稿"},
     {"source": "00-工作区/2026-11-29-张三资金分析/最终版.md",
@@ -150,7 +185,19 @@ mkdir -p "$TMP/案件/研判/01-专题研判/A001-张三资金去向/图表"
 
 ```bash
 python scripts/closeout.py plan --root "$TMP/案件" \
-  --session "2026-11-29-张三资金分析" --decisions decisions.json --date 2026-11-29 --json
+  --session "2026-11-29-张三资金分析" --decisions "$TMP/decisions.json" --date 2026-11-29 --json \
+  > "$TMP/plan.json"
+```
+
+`--json` 输出的是包着 `manifest` 的外层对象；`apply` 要的是内层 manifest，先取出：
+
+```bash
+python - "$TMP/plan.json" "$TMP/manifest.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+json.dump(data["manifest"], open(sys.argv[2], "w", encoding="utf-8"),
+          ensure_ascii=False, indent=2)
+PY
 ```
 
 **期望**：
@@ -162,7 +209,7 @@ python scripts/closeout.py plan --root "$TMP/案件" \
 ### 5.4 确认执行
 
 ```bash
-python scripts/closeout.py apply --root "$TMP/案件" --manifest manifest.json \
+python scripts/closeout.py apply --root "$TMP/案件" --manifest "$TMP/manifest.json" \
   --confirm --confirm-delete "00-工作区/2026-11-29-张三资金分析/最终版.md" --date 2026-11-29 --json
 ```
 
@@ -180,7 +227,7 @@ python scripts/closeout.py apply --root "$TMP/案件" --manifest manifest.json \
 
 ### 5.5 无 A 专题的分支
 
-删掉 `A001`（或换一个会话），`decisions.json` 里给目录去向 → `plan` 报 `NO_TOPIC_TARGET`；改为 `留草稿` 通过。
+删掉 `A001`（或换一个会话），`decisions.json` 里给目录去向 → `plan` 报 `NO_TOPIC_TARGET`；改为 `留草稿` 通过。两份 decisions 都要带 `summary` 五问，否则还会叠加 `SUMMARY_MISSING`（`留草稿` 那份也过不了）。
 
 ---
 
@@ -191,13 +238,18 @@ mkdir -p "$TMP/案件/研判/01-专题研判/A002-孤立"
 python scripts/validate_case.py --root "$TMP/案件" --json
 ```
 
-**期望**：`TOPIC_FOLDER_ORPHAN` error（`A002-孤立` 无 `A002-孤立.md`）；补上同名 A 文件后退出码 0。
+**期望**：`TOPIC_FOLDER_ORPHAN` error（`A002-孤立` 无 `A002-孤立.md`）。补上同名 A 文件**并在研判索引登记 A002** 后退出码 0（只建文件会报 `ID_MISMATCH`：编号不在对应台账）：
+
+```bash
+printf 'x\n' > "$TMP/案件/研判/01-专题研判/A002-孤立.md"
+printf '| A002 | 2026-11-29 | 孤立 | | | | | | 新发现 | | |\n' >> "$TMP/案件/研判/00-研判索引.md"
+```
 
 ```bash
 printf 'x\n' > "$TMP/案件/研判/01-专题研判/A001-张三资金去向/最终版.md"
 ```
 
-**期望**：`FORBIDDEN_FILENAME_WORDS` error。
+**期望**：`NAME_ILLEGAL` error（message 含禁用词 `最终版`；`FORBIDDEN_FILENAME_WORDS` 是禁用词表，不是错误码）。
 
 ---
 
