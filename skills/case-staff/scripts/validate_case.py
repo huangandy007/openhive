@@ -224,6 +224,10 @@ FILE_NAME_RULES = {
 # data-model §4.1 硬规则：禁空格、括号、`#`、`?`、`*`（另含 win32 非法字符）。
 ILLEGAL_NAME_CHARS = frozenset(' \\/:*?"<>|()（）#')
 
+# data-model §8 / FR-008：`00-工作区/` 是随手落笔区，任意深度目录与自由文件名都放行，
+# 只保留非法字符、Windows 保留名与越界链接三条硬规则。
+WORKSPACE_DIR = "00-工作区"
+
 DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -1025,14 +1029,30 @@ def _is_external_path(rel):
     return False
 
 
-def _name_issues(name):
+def _is_workspace_path(rel):
+    """判断项目相对路径是否位于 `00-工作区/` 子树（分隔符归一为 `/`）。"""
+    parts = rel.replace("\\", "/").split("/")
+    return bool(parts) and parts[0] == WORKSPACE_DIR
+
+
+def _name_issues(name, skip_reserved=False):
+    """硬规则：非法字符 / Windows 保留名；``skip_reserved`` 时再跳过禁用词。
+
+    工作区（``skip_reserved=True``）只保留这两条硬规则：禁用词与编号命名规则属于
+    存放区规范，随手落笔不该被拦（data-model §8 / FR-008）。
+    """
     issues = []
     bad = sorted(set(char for char in name if char in ILLEGAL_NAME_CHARS))
     if bad:
         issues.append("含非法字符 %s" % "、".join(bad))
-    words = [word for word in constants.FORBIDDEN_FILENAME_WORDS if word in name]
-    if words:
-        issues.append("含禁用词 %s" % "、".join(words))
+    if not skip_reserved:
+        words = [word for word in constants.FORBIDDEN_FILENAME_WORDS if word in name]
+        if words:
+            issues.append("含禁用词 %s" % "、".join(words))
+    # 与 init_case._validate_value 同一口径：去掉扩展名与尾部空格后比对设备名。
+    base = name.split(".", 1)[0].rstrip(" ").upper()
+    if base in init_case.RESERVED_NAMES:
+        issues.append("是 win32 保留名 %s" % base)
     return issues
 
 
@@ -1069,9 +1089,13 @@ def _file_name_rule(rel_dir):
 
 
 def _check_directory_name(ctx, rel, name):
-    issues = _name_issues(name)
-    if not issues and not _directory_allowed(rel, name):
-        issues.append("不在目录白名单")
+    if _is_workspace_path(rel):
+        # 工作区任意深度目录均放行，只查非法字符与 Windows 保留名（不查白名单/禁用词）。
+        issues = _name_issues(name, skip_reserved=True)
+    else:
+        issues = _name_issues(name)
+        if not issues and not _directory_allowed(rel, name):
+            issues.append("不在目录白名单")
     if issues:
         ctx.add(rel + "/", 0, "NAME_ILLEGAL", "目录名不合规：%s" % "；".join(issues))
 
@@ -1079,6 +1103,12 @@ def _check_directory_name(ctx, rel, name):
 def _check_file_name(ctx, rel_dir, name):
     rel = name if rel_dir == "." else rel_dir + "/" + name
     if rel in init_case.TEMPLATE_BY_TARGET:
+        return
+    if _is_workspace_path(rel_dir):
+        # 工作区文件名自由：跳过禁用词与编号/目录命名规则，只查非法字符与保留名。
+        issues = _name_issues(name, skip_reserved=True)
+        if issues:
+            ctx.add(rel, 0, "NAME_ILLEGAL", "文件名不合规：%s" % "；".join(issues))
         return
     if rel_dir == ORIGINAL_RECORDS_DIR.rstrip("/"):
         # 内部碰头手记必须按 `YYYY-MM-DD-沟通记录-主题.md`；转写稿/外部文档保留原名

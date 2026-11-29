@@ -12,6 +12,7 @@ import datetime
 import os
 import unittest
 
+from scripts import validate_case
 from scripts.tests.validate_fixtures import (
     M_LEDGER,
     P_LEDGER,
@@ -274,6 +275,72 @@ class NamingTest(ValidateTestBase):
             if item["code"] == "NAME_ILLEGAL"
         ]
         self.assertEqual([], flagged)
+
+
+class WorkspaceNamingTest(ValidateTestBase):
+    """FR-008 ~ FR-011 / data-model §8：`00-工作区/` 命名豁免。
+
+    工作区只保留非法字符与 Windows 保留名两条硬规则；目录白名单、禁用词、
+    编号命名规则、台账登记一律跳过。
+    """
+
+    SESSION = "00-工作区/2026-11-29-张三资金分析/"
+
+    def test_three_level_free_directory_structure_is_allowed(self):
+        # 工作区任意深度自由目录结构：三层嵌套也不报白名单外。
+        write_text(
+            project_path(self.root, self.SESSION + "第一层/第二层/第三层/思路.md"),
+            "随手记。\n",
+        )
+        write_text(
+            project_path(self.root, self.SESSION + "新建文件夹/说明.txt"),
+            "需要自建目录。\n",
+        )
+        self.run_clean()
+
+    def test_forbidden_word_in_workspace_is_allowed(self):
+        # `最终版.md` 在工作区不报禁用词（README 明确写「都不拦」）。
+        write_text(project_path(self.root, self.SESSION + "最终版.md"), "结论草稿。\n")
+        self.run_clean()
+
+    def test_illegal_character_in_workspace_is_still_reported(self):
+        # Windows 盘上不能建含 `?` 的文件，用同在 ILLEGAL_NAME_CHARS 内、可落盘的 `#`
+        # 做端到端用例；`?` 由下一条走同一分流直接钉住。
+        write_text(project_path(self.root, self.SESSION + "a#b.md"), "草稿\n")
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"NAME_ILLEGAL"})
+        self.assertEqual(self.SESSION + "a#b.md", payload["errors"][0]["file"])
+        self.assertIn("非法字符", payload["errors"][0]["message"])
+
+    def test_question_mark_in_workspace_file_name_is_still_illegal(self):
+        # 不落盘：直接走 `_check_file_name` 的工作区分流，证明非法字符硬规则未被豁免。
+        ctx = validate_case.Context(self.root)
+        validate_case._check_file_name(ctx, "00-工作区/x", "a?b.md")
+        self.assertEqual(["NAME_ILLEGAL"], [item["code"] for item in ctx.errors])
+        self.assertIn("非法字符", ctx.errors[0]["message"])
+
+    def test_windows_reserved_name_in_workspace_is_still_illegal(self):
+        # Windows 保留名（CON 等）在工作区仍执行（data-model §8）。
+        ctx = validate_case.Context(self.root)
+        validate_case._check_file_name(ctx, "00-工作区/x", "CON.md")
+        self.assertEqual(["NAME_ILLEGAL"], [item["code"] for item in ctx.errors])
+        self.assertIn("保留名", ctx.errors[0]["message"])
+
+    def test_workspace_files_do_not_enter_any_ledger(self):
+        # 文件名自带 M/E/A/L/V/T/P/D 编号也不进台账、不参与编号/人员/文书检查。
+        names = (
+            "M001-材料.md",
+            "E001-证据.md",
+            "A001-研判.md",
+            "L001-线索.md",
+            "V001-印证.md",
+            "T001-任务.md",
+            "P001-张三.md",
+            "D001-文书.md",
+        )
+        for name in names:
+            write_text(project_path(self.root, self.SESSION + name), "草稿，不登记。\n")
+        self.run_clean()
 
 
 class BacklogTest(ValidateTestBase):
