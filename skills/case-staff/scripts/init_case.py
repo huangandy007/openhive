@@ -1,7 +1,7 @@
-"""在目标项目内建案件工作区（017-case-staff / FR-001 ~ FR-011）。
+"""在目标项目内建案件工作区（018-case-staff-three-zones / FR-001 ~ FR-007）。
 
-契约见 ``docs/superpowers/specs/017-case-staff/contracts/case-staff-commands.md`` §1，
-精确清单见 ``docs/superpowers/specs/017-case-staff/data-model.md`` §1：
+契约见 ``docs/superpowers/specs/018-case-staff-three-zones/contracts/init-case-cli.md`` §1，
+精确清单见 ``docs/superpowers/specs/018-case-staff-three-zones/data-model.md`` §1：
 
 - 41 个目录、24 份模板文件、26 份 ``.gitkeep``（合计 50 个文件）；
 - 只把新建 ``案件信息.md`` 中的 ``{{案名}}`` / ``{{案号}}`` 替换成入参，其余模板原样复制；

@@ -12,6 +12,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 
 - 项目还是空的（或只有 `.git/`、`.gitignore`、`.opencode/`、`opencode.json`），人说「建一个案件工作区」→ 走**入口一**。
 - 项目已是案件工作区（根目录有 `案件信息.md` 与 `AGENTS.md`），人说「记录今日动态」「归档」「整理原始记录」「校验一下」→ 走**入口二**。
+- 一次分析结束，人说「收口」「把工作区清了」「产物归到专题里」→ 走**入口三**。
 - 会话一开始先读项目根 `AGENTS.md`（办案规则合同），编号、命名、边界以该文件与本技能 references 为准，不依赖对话记忆。
 
 ## 入口一：建一个案件工作区
@@ -32,6 +33,17 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
    归档移动后平台会自动清掉 `材料/00-待归档/` 里被搬空的子目录（有文件或 `.gitkeep` 的保留）。
 4. 任何写入台账前先给出「编号 + 一句摘要 + 来源」的入账清单，人确认后再落；推断只能进线索或研判输入。
 5. 收尾跑 `scripts/validate_case.py`；需要给指挥员看时跑 `scripts/digest.py`。
+
+## 入口三：收口
+
+1. 读 `references/内勤工作流.md` 的「收口：一次分析结束」。
+2. 先 `plan`：`python scripts/closeout.py plan --root <项目根> --session <00-工作区 下的会话文件夹> [--decisions decisions.json] [--date YYYY-MM-DD] --json`。
+   `plan` **零写入**，只产出归档清单与 manifest；清单先给人看，人确认后才进入下一步。
+3. 再 `apply`：`python scripts/closeout.py apply --root <项目根> --manifest <manifest.json> --confirm [--confirm-delete <source> …] --date YYYY-MM-DD --json`。
+   六个动作顺序固定（归位 → 编号 → 台账草稿 → 修订记录 → 收口单 → 索引与校验），失败即停、不自动回滚。
+4. `处置=删除` 的每一项都必须经人**单独确认**后传 `--confirm-delete`；未覆盖即 `DELETE_NOT_CONFIRMED`，零写入退出。
+5. 语义判断（去向选择、是否合并、收口单五问措辞）由 AI 在会话内完成；脚本只做机械层。缺 `summary` 五问时 `plan` 直接报 `SUMMARY_MISSING`。
+6. 按返回的 `done` / `pending` / `failed` 向人报告；同一 manifest 可重跑（幂等），已完成的动作按「已完成」跳过。
 
 ## 无脚本步骤索引
 
@@ -66,6 +78,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 - 台账是唯一源、文档是视图；派生内容只改托管块，块外人工叙述不覆盖。
 - 归档移动只能走平台移动接口，禁止用 shell 移动（shell 不会同步材料路径）。
   平台没有 `move_material` 时停止归档并报告；不得退化成 shell 移动。
+- 收口脚本 `closeout.py` 不得写入 `材料/` 下任何路径：去向目录或最终文件名落在 `材料/` 下直接报 `MATERIAL_TARGET_FORBIDDEN`，不建目录、不搬文件。
 - 材料只读：不改名、不拆批、不复制；`材料/` 内唯一可写文件是 `00-材料登记表.md`。
   归档时允许在 `材料/06-话单与资金/{资金,话单}/` 下创建人名为名的目录（只建目录，不建文件），
   文件移动一律走平台移动接口。

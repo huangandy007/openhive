@@ -297,9 +297,11 @@
 | `TOPIC_FOLDER_ORPHAN` | error | `研判/{01-专题研判,02-综合研判}/A\d{3,}-*/` 无同名 `.md` | FR-039 |
 | `INDEX_STALE` | warning | 任一台账 mtime > 索引页头数据基准 | FR-018 |
 | `INDEX_HEADER_UNREADABLE` | warning | 索引存在但页头解析失败 | 新项目占位版不误报 |
-| `WORKSPACE_FACT_MARKER` | warning | `00-工作区/` 下文件正文含 `[[fact:` | FR-010 |
-| `LEGACY_LAYOUT` | warning | 检测到旧布局目录（`侦查/落地侦查` 等 6 个） | FR-058，第三批 |
-| `CLOSEOUT_RECORD_INCOMPLETE` | warning | 收口单缺「会话文件夹」「留草稿」固定行 | 保进门统计可信 |
+| `WORKSPACE_FACT_MARKER` | warning | `00-工作区/` 下文件正文含 `[[fact:` | FR-010；`00-工作区/README.md` 豁免（见下） |
+| `SYMLINK_OUTSIDE` | error | 项目内（含 `00-工作区/`）存在指向项目根之外的符号链接 / junction | FR-008；与 `init_case.find_symlinks_outside` 同一实现 |
+| `NAME_ILLEGAL` | error | 工作区仍拦非法字符与 win32 保留名（不查白名单 / 禁用词 / 编号规则）；专题文件夹内产物须 `YYYY-MM-DD-内容.md`、非 `.md` 须进 `图表/` | FR-008 / FR-040；复用既有码 |
+| `LEGACY_LAYOUT` | warning | 检测到旧布局目录（`侦查/落地侦查` 等 6 个） | FR-058，第三批，**当前未实现** |
+| `CLOSEOUT_RECORD_INCOMPLETE` | warning | 收口单缺「会话文件夹」「留草稿」固定行 | 保进门统计可信；**第二批，当前未实现** |
 
 `00-工作区/` 的放行规则：
 
@@ -312,6 +314,10 @@
 | 禁用词（最终版/最新/…） | 跳过 |
 | 编号命名规则 | 跳过 |
 | 台账登记 | 跳过 |
+
+`WORKSPACE_FACT_MARKER` 对根级 `00-工作区/README.md` 豁免：该文件由 `init_case` 生成，
+正文含规则说明里的示例 `[[fact:`，不是草稿（依据 `validate_case.py::check_workspace_markers`，
+与引用扫描豁免 `README.md` 同理）。
 
 ---
 

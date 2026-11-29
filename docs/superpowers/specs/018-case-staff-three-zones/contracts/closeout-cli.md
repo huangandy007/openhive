@@ -18,7 +18,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | 子命令 | 写盘 | 退出码 |
 |---|---|---|
 | `plan` | **零写入** | 0 成功；2 输入/结构错误 |
-| `apply` | 六动作 + 收口单 + 索引 + 校验 | 0 全部完成；2 任一步失败；1 预检失败（快照变了 / 未确认 / 删除未确认） |
+| `apply` | 六动作 + 收口单 + 索引 + 校验 | 0 全部完成；1 预检失败（未确认 / manifest 版本 / 删除未确认 / 快照变了）；2 结构复检或任一步失败 |
 
 ---
 
@@ -46,15 +46,30 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 
 ### 2.3 校验（结构，不判语义）
 
-| 代码 | 条件 |
-|---|---|
-| `SESSION_MISSING` | `00-工作区/<session>` 不存在或不是目录 |
-| `ITEM_FIELDS_MISSING` | 任一条目四字段不全 |
-| `DISPOSAL_INVALID` | 处置不是三值之一 |
-| `TARGET_MISSING` | `处置=归档` 但去向目录不存在 |
-| `NO_TOPIC_TARGET` | 无同名 A 专题却给了目录去向 |
-| `TARGET_DUPLICATE` | 两个条目落到同一「去向 + 成为」 |
-| `MATERIAL_SUSPECT` | 数据类扩展名文件被标记为归档/删除（只允许留草稿）→ error；若 AI 给的是留草稿则不报 |
+| 代码 | 退出码 | 条件 |
+|---|---|---|
+| `SESSION_MISSING` | 2 | `00-工作区/<session>` 不存在或不是目录；`--root` 不存在或不是目录 |
+| `DECISIONS_INVALID` | 2 | `--decisions` 读不成 JSON，或顶层不是对象 |
+| `DATE_INVALID` | 2 | `--date` 不是 `YYYY-MM-DD` |
+| `COMMAND_UNSUPPORTED` | 2 | 子命令不是 `plan` / `apply` |
+| `SUMMARY_MISSING` | 2 | 给了 `--decisions` 但缺 `summary`（无 `--decisions` 的草稿模式只记 warning） |
+| `ITEM_FIELDS_MISSING` | 2 | `items` 不是数组，或任一条目不是对象 / 四字段不全 |
+| `SOURCE_INVALID` | 2 | `source` 为空、`.`、会话文件夹本身，或根级 source 是目录 |
+| `PATH_OUTSIDE` | 2 | `source` / `topic.folder` / `target` 含 `..`、绝对路径或盘符 |
+| `SOURCE_DUPLICATE` | 2 | 同一清单内 `source` 重复 |
+| `DISPOSAL_INVALID` | 2 | 处置不是 `归档 / 留草稿 / 删除` 三值之一 |
+| `SOURCE_MISSING` | 2 | `plan` 时 `source` 不存在 |
+| `MATERIAL_SUSPECT` | 2 / warning | 数据类扩展名（`.xlsx/.xls/.csv/.pdf`）文件被标记归档/删除 → error；若为留草稿 → warning |
+| `BECOME_INVALID` | 2 | `处置=归档` 时「成为」不是裸文件名，也不是「并入 Axxx 修订记录」 |
+| `ITEM_SHAPE_INVALID` | 2 | `处置=归档` 的文件缺「成为」；或 `留草稿 / 删除` 时去向、成为不为 null |
+| `TARGET_MISSING` | 2 | `处置=归档` 缺去向，或去向目录不存在 |
+| `MATERIAL_TARGET_FORBIDDEN` | 2 | 去向目录落在 `材料/` 下 |
+| `NO_TOPIC_TARGET` | 2 | 无同名 A 专题却给归档去向，或去向不在专题文件夹内 |
+| `TARGET_DUPLICATE` | 2 | 两个条目落到同一「去向 + 成为」 |
+| `TOPIC_INVALID` | 2 | `topic.folder` 为空、不是目录、不在两个专题目录下，或目录名不以 `id` 开头 |
+| `LEDGER_ROW_INVALID` | 2 | `ledger` 非数组、台账键不在 A/L/E/T、字段不在表头、手填编号列、值含竖线或换行，或状态不在草稿受控值 |
+
+未预期异常在 `main` 统一转 `INTERNAL_ERROR`（退出码 2，`plan` 与 `apply` 同）；`errors[]` 每项含 `code/file/line/message`。
 
 ### 2.4 零写入证据
 
@@ -66,15 +81,21 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 
 ### 3.1 前置检查（全部通过才动第一下）
 
-| 检查 | 失败码 |
-|---|---|
-| `--confirm` 存在 | `NOT_CONFIRMED` |
-| manifest `version == 1` | `MANIFEST_VERSION` |
-| 快照与当前工作区一致 | `WORKSPACE_CHANGED` |
-| 所有 `disposal=删除` 都在 `--confirm-delete` 中 | `DELETE_NOT_CONFIRMED` |
-| 条目结构复检（同 `plan`） | 同 `plan` |
+实际执行顺序固定为：**确认 → 版本 → 删除确认 → 结构复检 → 快照**。快照放在结构复检之后，避免用坏路径算哈希。
 
-任一失败：**零写入**，退出码 1。
+| 序 | 检查 | 失败码 | 退出码 |
+|---|---|---|---|
+| 0 | `--manifest` 存在且可读、顶层是对象 | `MANIFEST_INVALID` | 2 |
+| 0 | `--date` 合法 | `DATE_INVALID` | 2 |
+| 1 | `--confirm` 存在 | `NOT_CONFIRMED` | 1 |
+| 2 | manifest `version == 1` | `MANIFEST_VERSION` | 1 |
+| 3 | 所有 `disposal=删除` 都在 `confirm_delete ∪ --confirm-delete` 中 | `DELETE_NOT_CONFIRMED` | 1 |
+| 4 | 条目结构复检（同 `plan`，含 `session` / `topic` / `ledger` / `confirm_delete` 形状） | 同 §2.3 | 2 |
+| 5 | 快照与当前工作区一致（见 §3.4） | `WORKSPACE_CHANGED` | 1 |
+
+- 第 0–5 任一失败都 **零写入**；
+- 预检失败（`NOT_CONFIRMED` / `MANIFEST_VERSION` / `DELETE_NOT_CONFIRMED` / `WORKSPACE_CHANGED`）退出码 1；
+- 结构复检失败退出码 2；manifest 读取失败、顶层不是对象也归这里。
 
 ### 3.2 六动作（顺序固定，不可交换）
 
@@ -83,8 +104,8 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | 1 | 归位 | 文件 `os.replace`；目录整体 `shutil.move`；目标已存在 → `TARGET_EXISTS` 失败 |
 | 2 | 编号 | 需新编号时 `ids.allocate_id(prefix, read_text)`；编号与主题写入 manifest 的执行记录 |
 | 3 | 台账草稿 | `tables.append_row` 追加到 A/L/E/T 台账；状态只取受控值 |
-| 4 | A 速览与修订 | 重写 A 文件「速览」块；追加修订记录行；不修改已有结论文字 |
-| 5 | 收口单 | 追加 `## 收口` 块到 `专案协同/01-每日动态/<date>-每日动态.md`（文件不存在则按模板建） |
+| 4 | A 速览与修订 | **只**在 A 文件「研判溯源」块的「修订记录」单元格追加 `YYYY-MM-DD <摘要>`，多条以 `<br>` 分隔；**不新建、不改写 `## 速览`**（速览块属第二批，见 spec 第 43/168 行），其余八行与正文一字不动 |
+| 5 | 收口单 | 追加 `## 收口` 块到 `专案协同/01-每日动态/<date>-每日动态.md`（文件不存在则按模板建）；摘要、标题、正文先经单行化（换行 / `<br>` / 竖线净化），「会话文件夹」「留草稿」两行机器字段可精确解析 |
 | 6 | 索引与校验 | 调 `digest.run`；调 `validate_case`（warning 不阻断） |
 
 ### 3.3 失败输出
@@ -106,14 +127,53 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 
 | 动作 | 幂等判据 |
 |---|---|
-| 归位 | 源不存在且目标存在且哈希 == manifest 快照 ⇒ 视为已完成 |
-| 编号 | 台账已有同编号 + 同主题行 ⇒ 跳过 |
-| 台账草稿 | 同编号 + 同内容行已存在 ⇒ 跳过 |
-| A 速览/修订 | 同日 + 同摘要的修订行已存在 ⇒ 跳过 |
-| 收口单 | 同日 + 同 `会话文件夹` 的 `## 收口` 块已存在 ⇒ 跳过 |
+| 归位 | 源不存在且目标存在且哈希（文件 sha256 / 目录内容哈希）== snapshot ⇒ 视为已完成；`删除` 源不存在即视为已完成 |
+| 编号 | 台账已有「除编号列外各列与请求一致」的行 ⇒ 复用其编号，不再分配 |
+| 台账草稿 | 只追加本次新分配编号的行；已存在的行不重复追加 |
+| A 修订 | 「修订记录」单元格按 `<br>` 切分后已有同一 `YYYY-MM-DD <摘要>` 条目 ⇒ 跳过（精确相等，不做前缀判断） |
+| 收口单 | 当日文件中已有 `## 收口` 块、且块内「会话文件夹」等于本次 session ⇒ 跳过 |
 | 索引 | 整份重生，天然幂等 |
 
 **断言**：同一 manifest 连续 `apply` 两次，第二次 `done` 全部命中「已完成」，台账行数不增。
+
+**快照口径**：
+
+- `snapshot[].path` 先归一化（`\` → `/`）再与 `items[].source` 比对；
+- 只按 `items[].source` 驱动核对，`snapshot` 中多余条目忽略；
+- `snapshot` 结构坏（不是数组 / 条目缺 `path` 或 `sha256`）按预检 `WORKSPACE_CHANGED` 退出码 1；
+- 缺源豁免：`删除` 视为已删除；`归档`（非「并入 Axxx 修订记录」）要求目标存在且哈希一致；其余缺源（含留草稿与「并入」）一律视为工作区已变化。
+
+### 3.5 `apply` 错误码总表
+
+| 码 | 出现处 | 退出码 | 触发条件 |
+|---|---|---|---|
+| `MANIFEST_INVALID` | run / 前置 / 动作 5、6 | 2 | `--manifest` 缺失或读不成 JSON / 顶层非对象；`session` 非字符串；`confirm_delete` 非数组；动作 5、6 缺 `date` / `session` |
+| `SESSION_MISSING` | 结构复检 | 2 | manifest 的会话目录不存在；`--root` 不存在 |
+| `NOT_CONFIRMED` | 前置 1 | 1 | 缺 `--confirm` |
+| `MANIFEST_VERSION` | 前置 2 | 1 | `version != 1` |
+| `DELETE_NOT_CONFIRMED` | 前置 3 | 1 | 删除项未被 `confirm_delete` / `--confirm-delete` 覆盖 |
+| `WORKSPACE_CHANGED` | 前置 5 | 1 | snapshot 缺失或结构坏，或 source 内容 / 可确认落点与快照不一致 |
+| `TARGET_EXISTS` | 动作 1 | 2 | 目标已存在且哈希不同，或源不存在且无法确认已完成 |
+| `MOVE_FAILED` | 动作 1 | 2 | `os.replace` / `shutil.move` 失败 |
+| `DELETE_FAILED` | 动作 1 | 2 | 删除源失败 |
+| `SOURCE_INVALID` | 动作 1 | 2 | source 实际路径（realpath）越出项目根或等于项目根 |
+| `SOURCE_MISSING` | 动作 1 | 2 | 源与目标都不存在 |
+| `MATERIAL_TARGET_FORBIDDEN` | 动作 1 | 2 | 去向目录或最终文件名落在 `材料/` 下 |
+| `TARGET_MISSING` | 动作 1 | 2 | 归档条目缺去向 |
+| `LEDGER_ROW_INVALID` | 动作 2 / 3 | 2 | 台账读 / 解析 / 追加 / 写入失败 |
+| `A_FILE_MISSING` | 动作 4 | 2 | 专题 A 文件不存在 |
+| `A_FILE_INVALID` | 动作 4 | 2 | A 文件无「研判溯源」块、块内无「修订记录」，或 manifest 缺 `date` |
+| `SUMMARY_MISSING` | 动作 4 / 5 | 2 | 动作 5：manifest 无 `summary`。动作 4：`did` / `got` 都为空时把字面量 `SUMMARY_MISSING` 写进修订记录，**不失败** |
+| `DAILY_FILE_INVALID` | 动作 5 | 2 | 当日每日动态读 / 写失败 |
+| `DAILY_TEMPLATE_MISSING` | 动作 5 | 2 | `assets/每日动态.template.md` 读不到 |
+| `INDEX_FAILED` | 动作 6 | 2 | `digest.run` 抛 OSError 或返回非 0 |
+| `VALIDATE_FAILED` | 动作 6 | 2 | `validate_case.run` 抛 OSError 或返回非 0/1 |
+| `DATE_INVALID` | run 前置 | 2 | `--date` 非法 |
+| `COMMAND_UNSUPPORTED` | run | 2 | 未知子命令 |
+| `INTERNAL_ERROR` | main 兜底 | 2 | 未预期异常统一转成该码 |
+
+- 结构复检阶段可能出现的 `TOPIC_INVALID` / `PATH_OUTSIDE` / `SOURCE_DUPLICATE` 等码，触发条件同 §2.3；
+- 失败 payload 的 `failed.code` 取该步抛出的码（`StepFailure.code`）；`errors[]` 保留完整 finding 列表。
 
 ---
 
@@ -139,7 +199,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | `digest` | `apply` 第 6 步调用 `run(args)`；原子写复用 `lib/fsops` |
 | `sync_docs` | 不调用；材料类移动由 AI 调平台 `move_material`，不在此脚本 |
 
-**硬边界**: `closeout.py` 不得写入 `材料/` 下任何路径；遇到 `材料/` 目标直接 `MATERIAL_TARGET_FORBIDDEN`。
+**硬边界**: `closeout.py` 不得写入 `材料/` 下任何路径；去向目录或最终文件名落在 `材料/` 下 ⇒ `MATERIAL_TARGET_FORBIDDEN`（`plan` 结构校验报错，`apply` 动作 1 再兜底）。
 
 ---
 

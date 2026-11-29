@@ -52,7 +52,7 @@ python scripts/init_case.py --root "$TMP/案件" --case-name "张三案" --case-
 
 1. 顶层目录前两项依次为 `00-工作区`、`01-展示区`，共 9 个；
 2. `created_directories` 数量 = 41；
-3. `created_files` 数量 = 24；`.gitkeep` 共 26；
+3. `created_files` 数量 = 50（模板 24 + `.gitkeep` 26）；
 4. 存在 `00-工作区/README.md`、`01-展示区/案件索引.md`；
 5. 不存在 `侦查/收网抓捕/02-现场笔录`、`03-扣押移交`；
 6. 再跑一次：`created_*` 为空，全部进 `kept_files`，文件哈希不变。
@@ -129,6 +129,10 @@ mkdir -p "$TMP/案件/研判/01-专题研判/A001-张三资金去向"
      "target": null, "become": null, "disposal": "留草稿"},
     {"source": "00-工作区/2026-11-29-张三资金分析/最终版.md",
      "target": null, "become": null, "disposal": "删除"}
+  ],
+  "ledger": [
+    {"ledger": "A", "fields": {"日期": "2026-11-29", "主题/问题": "张三资金去向", "状态": "新发现"}},
+    {"ledger": "L", "fields": {"发现日期": "2026-11-29", "线索内容": "李四身份未核实", "来源": "A001", "状态": "待核查"}}
   ],
   "summary": {
     "did": "追了 3 层资金、比对 2 个对手方",
