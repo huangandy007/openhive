@@ -831,6 +831,9 @@ def _relocate_item(root, entry, hashes):
 
     target = entry.get("target")
     become = entry.get("become")
+    if isinstance(become, str) and BECOME_MERGED_RE.match(become):
+        # 「并入 Axxx 修订记录」由动作 4 消费；FR-030 禁止产生新文件，动作 1 不搬动。
+        return False
     if not target:
         raise StepFailure("TARGET_MISSING", "归档条目缺少去向：%s" % source)
     target_path = os.path.join(root, *target.split("/"))

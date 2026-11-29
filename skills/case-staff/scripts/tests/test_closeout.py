@@ -933,6 +933,25 @@ class ApplyRelocationTest(ApplyTestBase):
             True, os.path.exists(project_path(self.root, SESSION_REL + "/第一轮分析.md"))
         )
 
+    def test_merge_into_revision_record_is_not_relocated(self):
+        merged = self.archive_item()
+        merged["become"] = "并入 A001 修订记录"
+        manifest = self.make_manifest(items=[merged])
+        source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
+        status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("STEP_NOT_IMPLEMENTED", payload["failed"]["code"])
+        self.assertTrue(payload["done"][0].startswith("归位（0 项）"), msg=payload["done"])
+        self.assertEqual(True, os.path.exists(source))
+        self.assertEqual(
+            False,
+            os.path.exists(
+                os.path.join(
+                    project_path(self.root, TOPIC_FOLDER), "并入 A001 修订记录"
+                )
+            ),
+        )
+
     def test_material_target_forbidden(self):
         manifest = self.make_manifest()
         manifest["items"][0]["target"] = MATERIAL_DIR
