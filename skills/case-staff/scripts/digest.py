@@ -36,10 +36,10 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 try:
-    from scripts.lib import constants, fsops
+    from scripts.lib import constants, fsops, tables
     from scripts import validate_case
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
-    from lib import constants, fsops
+    from lib import constants, fsops, tables
     import validate_case
 
 DASHBOARD = "专案协同/00-协同台账.md"
@@ -134,6 +134,26 @@ def _entry_id(entry, column):
     return entry.row.get(column, "").strip()
 
 
+def _case_name(vctx):
+    """``案件信息.md`` 基本信息表的「案件名称」；缺失/空回落到「未命名案件」并 warning。"""
+    text = vctx.ws.read(CASE_INFO)
+    if text is not None:
+        for line in text.splitlines():
+            cells = tables.split_cells(line)
+            if cells is not None and len(cells) >= 2 and cells[0] == CASE_NAME_LABEL:
+                name = cells[1].strip()
+                if name:
+                    return name
+                break
+    vctx.add_warning(
+        CASE_INFO,
+        0,
+        "CASE_NAME_MISSING",
+        "案件信息.md 基本信息缺少「案件名称」，索引标题用「%s」" % CASE_NAME_FALLBACK,
+    )
+    return CASE_NAME_FALLBACK
+
+
 # --- 展示区索引统计（018 / T008） -------------------------------------------
 # 口径见 ``contracts/index-render.md`` §4/§5/§6 与 ``data-model.md`` §4.2–§4.4。
 # 这里只产出结构化数据，版式留给 ``_render_index``（T009）。
@@ -149,6 +169,20 @@ DOCUMENT_PURPOSES = ("报捕", "起诉", "内部审批")
 # data-model §4.3 是硬不变量：空状态与畸形路径也必须进桶，不能静默丢弃。
 UNFILLED_STATUS = "未填写"
 UNCLASSIFIED_DOCUMENT = "未分类"
+
+# 索引数量单位（契约 §3 版式）；工作区行单独写「N 个文件夹」。
+INDEX_ROW_UNITS = {
+    "材料": "份",
+    "证据": "份",
+    "研判": "条",
+    "线索": "条",
+    "印证": "条",
+    "任务": "条",
+    "人员": "人",
+    "文书": "份",
+}
+CASE_NAME_LABEL = "案件名称"
+CASE_NAME_FALLBACK = "未命名案件"
 
 # (行名, 台账前缀, 状态列, 受控状态, 入口路径)；顺序即展示顺序（契约 §4.2）。
 INDEX_ROW_SPECS = (
@@ -540,6 +574,7 @@ def _collect(ledgers, stages, vctx):
         "workspace_dirs": workspace_dirs,
         "unclosed": unclosed,
         "has_closeout_records": bool(closed_sessions),
+        "case_name": _case_name(vctx),
     }
 
 
@@ -627,6 +662,112 @@ def _render(date_text, collected):
             "- %s" % (("%s：%s" % (location, item["message"])) if location else item["message"])
         )
     lines.extend(_section("待归档与待归类积压", backlog))
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _quantity_text(label, row):
+    if label == "工作区":
+        return "%d 个文件夹" % row["文件夹数"]
+    return "%d %s" % (row["总"], INDEX_ROW_UNITS[label])
+
+
+def _composition_text(label, row):
+    """构成按 ``constants.*_STATUSES`` 定义顺序（即直方图插入顺序）连接，0 也写。"""
+    if label == "工作区":
+        names = [
+            "%s（待归档）" % name if flag else name
+            for name, flag in row["构成"].items()
+        ]
+        return " / ".join(names) if names else "无"
+    parts = ["%s %d" % (status, count) for status, count in row["构成"].items()]
+    return " / ".join(parts) if parts else "无"
+
+
+def _render_index(date_text, collected):
+    """展示区索引（契约 index-render.md §3）：五区块固定版式，整份返回。"""
+    lines = [
+        "# 案件索引 · %s" % collected["case_name"],
+        "> 生成于 %s ｜ 数据基准 %s ｜ 由 scripts/digest.py 生成，请勿手改"
+        % (date_text, date_text),
+        "> 任一台账比本页新 → 说「刷新索引」，先刷新再看",
+        "",
+        "## 一、家里有什么",
+    ]
+    lines.extend(
+        _table(
+            ("区", "数量", "构成", "入口"),
+            [
+                (
+                    label,
+                    _quantity_text(label, row),
+                    _composition_text(label, row),
+                    "`%s`" % row["入口"],
+                )
+                for label, row in collected["index_rows"].items()
+            ],
+        )
+    )
+    lines.append("")
+
+    unclosed = collected["unclosed"]
+    closing = "待收口 %d" % len(unclosed)
+    if unclosed and not collected["has_closeout_records"]:
+        closing += "（无收口记录）"
+    lines.extend(
+        [
+            "## 二、要你处理",
+            "待决策 %d ｜ 逾期任务 %d ｜ 待核查线索 %d ｜ 待归档材料 %d ｜ %s"
+            % (
+                len(collected["decisions"]),
+                len(collected["overdue_lines"]),
+                len(collected["new_clues"]),
+                collected["index_rows"]["材料"]["构成"].get("待归档", 0),
+                closing,
+            ),
+            "→ 详情见 `%s`" % DASHBOARD,
+            "",
+            "## 三、专题主线",
+        ]
+    )
+    lines.extend(
+        _table(
+            ("专题", "目的", "状态", "产物", "最近"),
+            [
+                (
+                    topic["专题"],
+                    topic["目的"],
+                    topic["状态"],
+                    str(topic["产物"]),
+                    topic["最近"],
+                )
+                for topic in collected["topics"]
+            ],
+        )
+    )
+    lines.extend(["", "## 四、最近变动（按日期倒序，最多 10 条）"])
+    if collected["recent"]:
+        for item in collected["recent"]:
+            head = " ".join(
+                part for part in (item["日期"], item["编号"], item["名称"]) if part
+            )
+            lines.append("- %s（%s）" % (head, item["状态"]))
+    else:
+        lines.append("暂无变动")
+    lines.extend(["", "## 五、人员速览"])
+    lines.extend(
+        _table(
+            ("人", "状态", "关联 E", "关联 L"),
+            [
+                (
+                    person["人"],
+                    person["状态"],
+                    str(person["关联E"]),
+                    str(person["关联L"]),
+                )
+                for person in collected["people"]
+            ],
+        )
+    )
     return "\n".join(lines).rstrip("\n") + "\n"
 
 

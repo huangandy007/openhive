@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -802,6 +803,228 @@ class DigestOpenTest(DigestTestBase):
         self.assertTrue(payload["ok"])
         self.assertIn("警告", stderr)
         self.assertTrue(os.path.isfile(project_path(self.root, DASHBOARD)))
+
+
+class DigestIndexRenderTest(IndexCollectTestBase):
+    """T009：``_render_index`` 固定版式（契约 index-render.md §3–§6）。"""
+
+    DATE_TEXT = "2026-11-29 10:00"
+    INDEX_TITLES = [
+        "一、家里有什么",
+        "二、要你处理",
+        "三、专题主线",
+        "四、最近变动（按日期倒序，最多 10 条）",
+        "五、人员速览",
+    ]
+
+    def seed_case_name(self):
+        # init_case 已写入「| 案件名称 | 测试案件 |」。
+        path = project_path(self.root, CASE_INFO)
+        text = read_text(path)
+        self.assertIn("| 案件名称 | 测试案件 |", text)
+
+    def seed_full(self):
+        append_row(self.root, M_LEDGER, m_row_at("M001", "2026-11-25", "已归档"))
+        append_row(self.root, M_LEDGER, m_row_at("M002", "2026-11-26", "待归档"))
+        append_row(self.root, E_LEDGER, e_row_at("E001", "2026-11-20", "2026-11-21", "已确认"))
+        append_row(self.root, E_LEDGER, e_row_at("E002", "2026-11-22", "", "草稿"))
+        append_row(self.root, A_LEDGER, a_row_at("A001", "2026-11-23", "[证据] 张三资金去向"))
+        append_row(self.root, L_LEDGER, l_row_at("L001", "2026-11-24", "待核查"))
+        append_row(self.root, L_LEDGER, l_row_at("L002", "2026-11-24", "已排除"))
+        append_row(self.root, V_LEDGER, v_row_at("V001", "2026-11-24"))
+        append_row(self.root, T_LEDGER, t_row("T001", "待办", "持续"))
+        append_row(self.root, P_LEDGER, p_row_at("P001", "张三", "已到案", "E001、L001"))
+        append_row(self.root, P_LEDGER, p_row_at("P002", "李四", "在逃"))
+        append_row(self.root, D_LEDGER, d_row_at("D001", "文书/报捕/提请批准逮捕书.md", "2026-11-25"))
+        append_row(self.root, D_LEDGER, d_row_at("D002", "文书/起诉/起诉意见书.md"))
+        self.make_workspace_dir("2026-11-29-会话甲")
+
+    def render(self, collected=None):
+        if collected is None:
+            collected = self.collect()
+        return digest._render_index(self.DATE_TEXT, collected)
+
+    @staticmethod
+    def block(text, title):
+        """取 ``## <title>`` 到下一个 ``## `` 之间的行（不含两端）。"""
+        lines = text.splitlines()
+        start = lines.index("## " + title)
+        end = len(lines)
+        for index in range(start + 1, len(lines)):
+            if lines[index].startswith("## "):
+                end = index
+                break
+        body = lines[start + 1:end]
+        while body and body[0] == "":
+            body = body[1:]
+        while body and body[-1] == "":
+            body = body[:-1]
+        return body
+
+    def test_header_is_fixed_and_echoes_date_text(self):
+        text = self.render()
+        lines = text.splitlines()
+        self.assertEqual("# 案件索引 · 测试案件", lines[0])
+        self.assertEqual(
+            "> 生成于 %s ｜ 数据基准 %s ｜ 由 scripts/digest.py 生成，请勿手改"
+            % (self.DATE_TEXT, self.DATE_TEXT),
+            lines[1],
+        )
+        self.assertEqual(
+            "> 任一台账比本页新 → 说「刷新索引」，先刷新再看", lines[2]
+        )
+        self.assertTrue(text.endswith("\n"))
+        self.assertFalse(text.endswith("\n\n"))
+
+    def test_five_block_titles_verbatim_in_order(self):
+        text = self.render()
+        headings = [line[3:].strip() for line in text.splitlines() if line.startswith("## ")]
+        self.assertEqual(self.INDEX_TITLES, headings)
+
+    def test_nine_rows_in_fixed_order_with_fixture_counts(self):
+        self.seed_full()
+        body = self.block(self.render(), "一、家里有什么")
+        self.assertEqual(
+            [
+                "| 区 | 数量 | 构成 | 入口 |",
+                "|---|---|---|---|",
+                "| 材料 | 2 份 | 待归档 1 / 已归档 1 / 待归类 0 | `材料/00-材料登记表.md` |",
+                "| 证据 | 2 份 | 草稿 1 / 已确认 1 / 已排除 0 | `证据/证据索引.md` |",
+                "| 研判 | 1 条 | 新发现 0 / 分析中 1 / 已证实 0 / 已排除 0 / 待补证 0 | `研判/00-研判索引.md` |",
+                "| 线索 | 2 条 | 待核查 1 / 核查中 0 / 已证实 0 / 已排除 1 / 转研判 0 | `专案协同/04-线索流转/00-线索台账.md` |",
+                "| 印证 | 1 条 | 证实 1 / 证伪 0 / 部分证实 0 | `专案协同/05-印证核实/00-印证台账.md` |",
+                "| 任务 | 1 条 | 待办 1 / 进行中 0 / 已完成 0 / 已取消 0 | `专案协同/03-任务盯办/00-任务台账.md` |",
+                "| 人员 | 2 人 | 在逃 1 / 已到案 1 / 已处理 0 / 待定 0 | `专案协同/06-人员与组织/00-人员台账.md` |",
+                "| 文书 | 2 份 | 报捕 1 / 起诉 1 / 内部审批 0 | `文书/00-文书登记表.md` |",
+                "| 工作区 | 1 个文件夹 | 2026-11-29-会话甲（待归档） | `00-工作区/` |",
+            ],
+            body,
+        )
+
+    def test_empty_project_keeps_nine_zero_rows(self):
+        body = self.block(self.render(), "一、家里有什么")
+        data_rows = body[2:]
+        self.assertEqual(9, len(data_rows))
+        for row in data_rows:
+            self.assertRegex(row, r"\| 0 (份|条|人|个文件夹) \|")
+        self.assertIn("| 工作区 | 0 个文件夹 | 无 | `00-工作区/` |", body)
+
+    def test_composition_numbers_sum_to_displayed_total(self):
+        self.seed_full()
+        body = self.block(self.render(), "一、家里有什么")
+        for row in body[2:]:
+            cells = [cell.strip() for cell in row.strip("|").split("|")]
+            if cells[0] == "工作区":
+                continue
+            total = int(cells[1].split()[0])
+            counts = [int(number) for number in re.findall(r"\d+", cells[2])]
+            self.assertEqual(total, sum(counts), msg=row)
+
+    def test_every_entry_is_backticked_path_text(self):
+        self.seed_full()
+        text = self.render()
+        for row in self.block(text, "一、家里有什么")[2:]:
+            entry = [cell.strip() for cell in row.strip("|").split("|")][-1]
+            self.assertRegex(entry, r"^`[^`]+`$")
+        self.assertNotIn("](", text)
+
+    def test_block_two_counts_and_closeout_annotation(self):
+        self.seed_full()
+        body = self.block(self.render(), "二、要你处理")
+        self.assertEqual(
+            [
+                "待决策 0 ｜ 逾期任务 0 ｜ 待核查线索 1 ｜ 待归档材料 1 ｜ 待收口 1（无收口记录）",
+                "→ 详情见 `专案协同/00-协同台账.md`",
+            ],
+            body,
+        )
+
+    def test_closeout_annotation_absent_when_records_exist(self):
+        self.seed_full()
+        self.make_workspace_dir("会话乙")
+        write_text(
+            project_path(self.root, "专案协同/01-每日动态/2026-11-29-每日动态.md"),
+            "## 收口 · 2026-11-29 会话乙\n\n- 会话文件夹：会话乙\n- 留草稿：0 条\n",
+        )
+        body = self.block(self.render(), "二、要你处理")
+        self.assertEqual(
+            "待决策 0 ｜ 逾期任务 0 ｜ 待核查线索 1 ｜ 待归档材料 1 ｜ 待收口 1",
+            body[0],
+        )
+
+    def test_topics_table_rows(self):
+        self.seed_full()
+        body = self.block(self.render(), "三、专题主线")
+        self.assertEqual(
+            [
+                "| 专题 | 目的 | 状态 | 产物 | 最近 |",
+                "|---|---|---|---|---|",
+                "| A001 张三资金去向 | 证据 | 分析中 | 0 | 2026-11-23 |",
+            ],
+            body,
+        )
+
+    def test_recent_rows_format_and_order(self):
+        self.seed_full()
+        body = self.block(self.render(), "四、最近变动（按日期倒序，最多 10 条）")
+        self.assertEqual("- 2026-11-26 M002 说明.txt（待归档）", body[0])
+        self.assertIn("- 2026-11-25 M001 说明.txt（已归档）", body)
+        self.assertIn("- 2026-11-24 V001 核实内容（证实）", body)
+        self.assertIn("- 2026-11-23 A001 张三资金去向（分析中）", body)
+
+    def test_people_table_rows(self):
+        self.seed_full()
+        body = self.block(self.render(), "五、人员速览")
+        self.assertEqual(
+            [
+                "| 人 | 状态 | 关联 E | 关联 L |",
+                "|---|---|---|---|",
+                "| P001 张三 | 已到案 | 1 | 1 |",
+                "| P002 李四 | 在逃 | 0 | 0 |",
+            ],
+            body,
+        )
+
+    def test_empty_blocks_keep_headers_and_placeholder(self):
+        text = self.render()
+        self.assertEqual(
+            ["| 专题 | 目的 | 状态 | 产物 | 最近 |", "|---|---|---|---|---|"],
+            self.block(text, "三、专题主线"),
+        )
+        self.assertEqual(
+            ["暂无变动"], self.block(text, "四、最近变动（按日期倒序，最多 10 条）")
+        )
+        self.assertEqual(
+            ["| 人 | 状态 | 关联 E | 关联 L |", "|---|---|---|---|"],
+            self.block(text, "五、人员速览"),
+        )
+
+    def test_forbidden_words_and_platform_facts_absent(self):
+        self.seed_full()
+        text = self.render()
+        for word in ("驾驶舱", "仪表盘", "中枢", "大脑", "未解析", "请复核"):
+            self.assertNotIn(word, text)
+
+    def test_collect_returns_case_name(self):
+        self.seed_case_name()
+        self.assertEqual("测试案件", self.collect()["case_name"])
+
+    def test_missing_case_name_falls_back_and_warns(self):
+        path = project_path(self.root, CASE_INFO)
+        text = read_text(path).replace("| 案件名称 | 测试案件 |", "| 案件名称 |  |")
+        write_text(path, text)
+        vctx = validate_case.Context(self.root, BASE)
+        ledgers, stages = digest._load_sources(vctx)
+        collected = digest._collect(ledgers, stages, vctx)
+        self.assertEqual("未命名案件", collected["case_name"])
+        self.assertIn(
+            "CASE_NAME_MISSING", [item["code"] for item in vctx.warnings]
+        )
+        self.assertEqual([], vctx.errors)
+        self.assertEqual(
+            "# 案件索引 · 未命名案件",
+            self.render(collected).splitlines()[0],
+        )
 
 
 if __name__ == "__main__":
