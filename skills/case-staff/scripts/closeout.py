@@ -702,6 +702,29 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_
                     keys = []
                 else:
                     keys = [(target, _archive_final_name(source, become))]
+                # F1：落点名字必须先在零写入阶段按校验器同一份规则预检，否则
+                # plan 放行、apply 第六步的 validate 才报 NAME_ILLEGAL。并入修订
+                # 记录不产生新文件（动作 1 不搬动），名字不参与此项。
+                name_keys = (
+                    []
+                    if isinstance(become, str) and BECOME_MERGED_RE.match(become)
+                    else keys
+                )
+                name_errors = []
+                for target_dir, final_name in name_keys:
+                    issues = validate_case.file_name_issues(target_dir, final_name)
+                    if issues:
+                        name_errors.append(
+                            _finding(
+                                "NAME_ILLEGAL",
+                                target_dir + "/" + final_name,
+                                "「%s」不符合去向目录命名规则：%s"
+                                % (final_name, "；".join(issues)),
+                            )
+                        )
+                if name_errors:
+                    errors.extend(name_errors)
+                    continue
                 duplicate = next(
                     (
                         (key, seen_targets[key])

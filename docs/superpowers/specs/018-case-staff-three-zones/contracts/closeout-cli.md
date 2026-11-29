@@ -62,6 +62,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | `SOURCE_MISSING` | 2 | `plan` 时 `source` 不存在 |
 | `MATERIAL_SUSPECT` | 2 / warning | 数据类扩展名（`.xlsx/.xls/.csv/.pdf`）文件被标记归档/删除 → error；若为留草稿 → warning |
 | `BECOME_INVALID` | 2 | `处置=归档` 时「成为」不是裸文件名，也不是「并入 Axxx 修订记录」 |
+| `NAME_ILLEGAL` | 2 | `处置=归档` 的「成为」或目录归档内文件名不符合去向目录的命名规则（与 `validate_case` 同一实现；如专题文件夹内须为 `YYYY-MM-DD-内容.md`） |
 | `ITEM_SHAPE_INVALID` | 2 | `处置=归档` 的文件缺「成为」；目录归档带「成为」、目录为空、或目录含子目录（只支持单层文件）；或 `留草稿 / 删除` 时去向、成为不为 null |
 | `TARGET_MISSING` | 2 | `处置=归档` 缺去向，或去向目录不存在 |
 | `MATERIAL_TARGET_FORBIDDEN` | 2 | 去向目录落在 `材料/` 下 |

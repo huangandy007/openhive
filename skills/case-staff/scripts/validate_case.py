@@ -1140,30 +1140,35 @@ def _check_directory_name(ctx, rel, name):
         ctx.add(rel + "/", 0, "NAME_ILLEGAL", "目录名不合规：%s" % "；".join(issues))
 
 
-def _check_file_name(ctx, rel_dir, name):
+def file_name_issues(rel_dir, name):
+    """``rel_dir`` 下文件名 ``name`` 的命名问题（与 ``_check_file_name`` 同一口径）。
+
+    ``rel_dir`` 是 ``/`` 分隔的项目内相对目录，``name`` 是裸文件名。收口 ``plan``
+    用它零写入预检「成为」与目录归档内的文件名（``#002-06``：命名规则只留一处，
+    避免 plan 放行、apply 第六步才报 ``NAME_ILLEGAL`` 的分叉）。
+    """
+    rel_dir = rel_dir.replace("\\", "/").strip("/")
+    if not rel_dir:
+        rel_dir = "."
     rel = name if rel_dir == "." else rel_dir + "/" + name
     if rel in init_case.TEMPLATE_BY_TARGET:
-        return
+        return []
     if _is_workspace_path(rel_dir):
         # 工作区文件名自由：跳过禁用词与编号/目录命名规则，只查非法字符与保留名。
-        issues = _name_issues(name, skip_reserved=True)
-        if issues:
-            ctx.add(rel, 0, "NAME_ILLEGAL", "文件名不合规：%s" % "；".join(issues))
-        return
+        return _name_issues(name, skip_reserved=True)
     if rel_dir == ORIGINAL_RECORDS_DIR.rstrip("/"):
         # 内部碰头手记必须按 `YYYY-MM-DD-沟通记录-主题.md`；转写稿/外部文档保留原名
         # （FR-061 / design:527；评审 #4）。`.md` 手记仍受硬规则约束（禁用词/非法字符）。
-        if name.endswith(".md"):
-            issues = _name_issues(name)
-            if NAME_COMMUNICATION_RE.match(name) is None:
-                issues.append("原始记录手记须命名为 YYYY-MM-DD-沟通记录-主题.md")
-            if issues:
-                ctx.add(rel, 0, "NAME_ILLEGAL", "文件名不合规：%s" % "；".join(issues))
-        return
+        if not name.endswith(".md"):
+            return []
+        issues = _name_issues(name)
+        if NAME_COMMUNICATION_RE.match(name) is None:
+            issues.append("原始记录手记须命名为 YYYY-MM-DD-沟通记录-主题.md")
+        return issues
     if _is_external_path(rel_dir):
         # `材料/` 下原件与外部来件保留原文件名（FR-082），只豁免文件名；
         # 目录白名单照样检查（评审 #3）。
-        return
+        return []
     if _is_topic_folder(rel_dir):
         # FR-040：专题文件夹内产物须为 `YYYY-MM-DD-内容.md`；图表进 `图表/`，
         # 非 `.md` 文件不得直接放在专题文件夹根目录。
@@ -1173,16 +1178,20 @@ def _check_file_name(ctx, rel_dir, name):
                 issues.append("专题产物须命名为 YYYY-MM-DD-内容.md")
         else:
             issues.append("专题文件夹根目录只放 .md 产物，图表请进 图表/")
-        if issues:
-            ctx.add(rel, 0, "NAME_ILLEGAL", "文件名不合规：%s" % "；".join(issues))
-        return
+        return issues
     issues = _name_issues(name)
     rule = _file_name_rule(rel_dir)
     if rule is not None:
         pattern, claims = rule
         if claims(name) and pattern.match(name) is None:
             issues.append("不符合该目录的文件命名规则")
+    return issues
+
+
+def _check_file_name(ctx, rel_dir, name):
+    issues = file_name_issues(rel_dir, name)
     if issues:
+        rel = name if rel_dir == "." else rel_dir + "/" + name
         ctx.add(rel, 0, "NAME_ILLEGAL", "文件名不合规：%s" % "；".join(issues))
 
 

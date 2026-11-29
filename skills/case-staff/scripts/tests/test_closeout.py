@@ -399,6 +399,40 @@ class PlanValidationTest(CloseoutTestBase):
         status, payload = self.call_plan(decisions)
         self.assertEqual(0, status, msg=payload)
 
+    def test_archive_become_must_follow_topic_product_naming(self):
+        # F1：plan 若放行 `分析稿.md`，apply 第六步的 validate 会报 NAME_ILLEGAL——
+        # 名字不合规必须在零写入的 plan 阶段就拦下（命名规则与校验器同一实现）。
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=TOPIC_FOLDER,
+                    become="分析稿.md",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        payload = self.assert_plan_error(decisions, "NAME_ILLEGAL")
+        self.assertIn("YYYY-MM-DD", payload["errors"][0]["message"])
+
+    def test_archive_directory_file_names_are_checked(self):
+        # 目录归档逐个并入去向目录；`流水.png` 落在专题文件夹根目录同样不合规。
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/李四账户截图",
+                    target=TOPIC_FOLDER,
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        payload = self.assert_plan_error(decisions, "NAME_ILLEGAL")
+        self.assertIn("流水.png", payload["errors"][0]["file"])
+
     def test_source_duplicate(self):
         decisions = self.decisions(
             [
@@ -723,10 +757,14 @@ class PlanOutputTest(CloseoutTestBase):
         self.assertEqual(before, tree_snapshot(self.root))
 
     def test_directory_archive_with_null_become_is_ok(self):
+        # 目录内文件名须合专题产物命名（F1 在 plan 阶段按校验器同一规则预检）。
+        write_text(
+            project_path(self.root, SESSION_REL + "/归档稿/2026-11-29-附件.md"), "附件\n"
+        )
         decisions = self.decisions(
             [
                 item(
-                    SESSION_REL + "/李四账户截图",
+                    SESSION_REL + "/归档稿",
                     target=TOPIC_FOLDER,
                     become=None,
                     disposal=ARCHIVE,
@@ -796,10 +834,10 @@ class PlanOutputTest(CloseoutTestBase):
 
     def test_target_duplicate_null_become_different_basenames_is_ok(self):
         write_text(
-            project_path(self.root, SESSION_REL + "/截图A/流水.png"), "a\n"
+            project_path(self.root, SESSION_REL + "/截图A/2026-11-29-流水.md"), "a\n"
         )
         write_text(
-            project_path(self.root, SESSION_REL + "/截图B/流水2.png"), "b\n"
+            project_path(self.root, SESSION_REL + "/截图B/2026-11-29-流水2.md"), "b\n"
         )
         decisions = self.decisions(
             [
@@ -824,10 +862,10 @@ class PlanOutputTest(CloseoutTestBase):
 
     def test_target_duplicate_null_become_same_basename(self):
         write_text(
-            project_path(self.root, SESSION_REL + "/甲/图表/流水.png"), "a\n"
+            project_path(self.root, SESSION_REL + "/甲/图表/2026-11-29-流水.md"), "a\n"
         )
         write_text(
-            project_path(self.root, SESSION_REL + "/乙/图表/流水.png"), "b\n"
+            project_path(self.root, SESSION_REL + "/乙/图表/2026-11-29-流水.md"), "b\n"
         )
         decisions = self.decisions(
             [
@@ -852,10 +890,10 @@ class PlanOutputTest(CloseoutTestBase):
     def test_directory_hash_is_stable_and_order_independent(self):
         # 目录归档只支持单层文件；哈希仍须与 walk 顺序无关。
         write_text(
-            project_path(self.root, SESSION_REL + "/截图集/1.png"), "1\n"
+            project_path(self.root, SESSION_REL + "/截图集/2026-11-29-1.md"), "1\n"
         )
         write_text(
-            project_path(self.root, SESSION_REL + "/截图集/2.png"), "2\n"
+            project_path(self.root, SESSION_REL + "/截图集/2026-11-29-2.md"), "2\n"
         )
         decisions = self.decisions(
             [
@@ -1390,6 +1428,18 @@ class ApplySafetyTest(ApplyTestBase):
         status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
         self.assertEqual(2, status, msg=payload)
         self.assertIn("BECOME_INVALID", self.codes(payload))
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_name_illegal_rejected_at_recheck_zero_write(self):
+        # 手工改过 manifest 的「成为」也必须在结构复检（零写入）拦下，而非走到第六步。
+        manifest = self.make_manifest()
+        manifest["items"][0]["become"] = "分析稿.md"
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("清单复检", payload["failed"]["step"])
+        self.assertEqual("NAME_ILLEGAL", payload["failed"]["code"])
+        self.assertEqual([], payload["done"])
         self.assertEqual(before, tree_snapshot(self.root))
 
     def test_broken_ledger_header_stops_before_ledger_draft(self):
