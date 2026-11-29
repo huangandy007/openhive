@@ -21,6 +21,7 @@ import { getMaterial, getMaterialByFingerprint, 迁移材料路径, type Queryab
 import { 材料目录名, 解析方式 } from "./case-parseable"
 import { GIT_LOCKED, inside, inGitOf, LINK_ESCAPE, realInside, 清理归档空目录, 入队材料, 读项目内文件 } from "./file"
 import { 该走哪个动作 } from "./case-ingest"
+import { 登记产物引用 } from "./case-artifact-citations"
 import { 项目属主 } from "./project-actor"
 import { 解析出处 } from "./citation"
 import type { 调用身份 } from "./case-mcp-identity"
@@ -3323,6 +3324,117 @@ export async function enqueue_ingest(
  * 只改材料记录的路径（以及排队中作业的 `source_path`），**不搬文件、不改名、不改解析状态、
  * 不新建材料行**。找不到同指纹的行时如实回空原因——那份文件从未入过库，不是错误。
  */
+/**
+ * 严格 UTF-8 + 无 NUL 的文本判定（019 FR-034）。**不是文本就返回 `undefined`**，由调用方
+ * 映射成 `bad_input`——产物登记不碰二进制，也不许让解码异常冒成 `tool_failed`。
+ */
+function 严格文本(字节: Buffer): string | undefined {
+  try {
+    const 正文 = new TextDecoder("utf-8", { fatal: true }).decode(字节)
+    return 正文.includes("\u0000") ? undefined : 正文
+  } catch {
+    return undefined
+  }
+}
+
+interface 登记产物数据 {
+  登记: number
+  删除: number
+  跳过: Array<{ 原文: string; 原因: string }>
+  材料id?: string
+}
+
+/**
+ * 把 AI 产出的成品正文里的 `[[fact:…]]` 引用登记进 `case_citation`（019 FR-031～FR-034）。
+ *
+ * 与界面「保存产物」共用 `case-artifact-citations.ts` 的 `登记产物引用`（指纹、删旧重建、
+ * 跳过语义全由它决定）；本函数只做归属 / 冻结 / 可读性 / 文本闸，**不另写一套登记矩阵**
+ * （`LEARNINGS #002-06`）。
+ *
+ * - 产物可以在项目内**任意位置**（`研判/`、`侦查/`……），不像 `enqueue_ingest` 要求 `材料/`。
+ * - 读盘复用 `file.ts` 的 `读项目内文件(…, { 不跟链接: true })`：lstat / realInside / readFile
+ *   的顺序与文案不在工具层再写一份（`#002-06`）。
+ * - 无法识别的事实进 `跳过`、整体仍成功（FR-033）；非文本才是 `bad_input`（FR-034）。
+ * - **不加入 `写工具名`**：与 HTTP 产物登记出口同口径（成员级），理由同 `enqueue_ingest`。
+ */
+export async function register_artifact(
+  ctx: 工具上下文,
+  args: { 产物: string },
+): Promise<工具结果> {
+  // ① 归档冻结：在任何文件系统访问之前。
+  const 归档 = await archiveStatesOf(ctx.db, [ctx.身份.projectId])
+  if (ProjectMembership.frozen(归档.get(ctx.身份.projectId)?.archived ?? false)) {
+    throw new 工具错误("forbidden", "项目已归档，不能改动")
+  }
+
+  // ② 项目根恒按**属主**拼（共享项目的文件在属主沙箱里，按调用者拼会找不到）。
+  const 属主 = await 项目属主(ctx.db, ctx.身份.userId, ctx.身份.projectId)
+  const 项目根 = projectDirectory(移动沙箱根(ctx), 属主, ctx.身份.projectId)
+
+  // ③ 词法越界（不把绝对路径回显给模型）。
+  const 绝对 = inside(项目根, args.产物)
+  if (绝对 === undefined) throw new 工具错误("bad_input", "路径越出项目目录")
+  const 项目相对 = 归一相对(项目根, 绝对)
+
+  // ⑥–⑧ 读盘闸复用 `file.ts` 的同一条 helper（`#002-06`），映射文案与 `enqueue_ingest` 逐字一致。
+  const 读 = await Effect.runPromise(
+    读项目内文件(移动沙箱根(ctx), 属主, ctx.身份.projectId, args.产物, { 不跟链接: true }),
+  )
+  if ("错误" in 读) {
+    if (读.原因 === "非普通文件") throw new 工具错误("bad_input", "文件不存在或不是普通文件")
+    if (读.错误 === LINK_ESCAPE) throw new 工具错误("bad_input", LINK_ESCAPE)
+    if (读.原因 === "读失败") throw new 工具错误("bad_input", "文件读不出来（可能已被移走）")
+    // 理论上到不了：③ 与 helper 的 `inside` 是同一判据；留 fail-closed 兜底，不臆造新文案。
+    throw new 工具错误("bad_input", 读.错误)
+  }
+
+  // 4′ 文本闸：严格 UTF-8 解码成功且不含 NUL。放在读盘之后（要先有字节才能判），
+  // 但仍在本函数里、在写库之前——非文本不碰库。
+  const 正文 = 严格文本(读.字节)
+  if (正文 === undefined) throw new 工具错误("bad_input", "只登记文本产物（这份文件不是可读文本）")
+
+  // 登记复用既有出口：幂等（同路径同内容 ⇒ 删旧重建）、跳过语义都由它保证。
+  const 登记结果 = await 登记产物引用(ctx.db, {
+    projectId: ctx.身份.projectId,
+    path: 项目相对,
+    content: 正文,
+  })
+
+  const 文件名 = basename(项目相对)
+  const 跳过 = 登记结果.跳过.map((条) => ({ 原文: 条.原文, 原因: 条.原因 }))
+  const 数据: 登记产物数据 = {
+    登记: 登记结果.登记,
+    删除: 登记结果.删除,
+    跳过,
+    ...(登记结果.材料id === null ? {} : { 材料id: 登记结果.材料id }),
+  }
+  // 契约 §5.2：正文一个标记都没有时仍是成功（数据非空、空原因 null），摘要说清「没得登记」。
+  const 摘要 =
+    登记结果.材料id === null && 登记结果.登记 === 0 && 跳过.length === 0
+      ? "没有可登记的引用标记"
+      : `已登记 ${登记结果.登记} 条引用，清理旧引用 ${登记结果.删除} 条，跳过 ${跳过.length} 条`
+
+  return {
+    摘要,
+    数据,
+    口径: "同一路径同一正文幂等；旧引用先清后建；跳过项不影响整体成功",
+    缺口: [],
+    空原因: null,
+    // 契约 §5.2：有产物行才挂出处；代表是产物材料 id，可下钻到引用详情。
+    出处:
+      登记结果.材料id === null
+        ? []
+        : [
+            {
+              事实: `产物「${文件名}」登记了 ${登记结果.登记} 条事实引用`,
+              代表: 登记结果.材料id,
+              可下钻: "get_citation",
+            },
+          ],
+    下一步: [],
+  }
+}
+
 export async function sync_material_path(
   ctx: 工具上下文,
   args: { 路径: string },

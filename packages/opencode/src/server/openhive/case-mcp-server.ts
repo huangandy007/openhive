@@ -33,6 +33,7 @@ import {
   query_relations,
   query_rows,
   query_timeline,
+  register_artifact,
   revoke_source_profile,
   search_materials,
   工具错误,
@@ -99,6 +100,8 @@ export const 工具名 = [
   "sync_material_path",
   // 019 T015：解析代办（写工具；**有意不入** `写工具名`，口径见 case-mcp-tools.ts 的同名注释）。
   "enqueue_ingest",
+  // 019 T016：产物引用登记（写库；**有意不入** `写工具名`，与 HTTP 产物登记出口同为成员级）。
+  "register_artifact",
 ] as const
 
 export type 工具名 = (typeof 工具名)[number]
@@ -665,6 +668,24 @@ const TOOLS: readonly Tool[] = [
       required: ["材料"],
     },
   },
+  {
+    name: "register_artifact",
+    description:
+      "把一份已写入最终位置的文本产物里的事实引用（[[fact:类型:id]]）登记成回链。" +
+      "什么时候用：报告 / 研判 / 表格类说明**保存到最终路径之后**调一次；同一路径重复调用幂等。" +
+      "什么时候别用：产物还在草稿区或临时目录；非文本文件（图片 / PDF / 表格二进制）；正文里没有引用标记。" +
+      "无法识别的标记会进入「跳过」并逐条给原因，不会整体失败。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        产物: {
+          type: "string",
+          description: "项目内相对路径，例如 研判/01-专题研判/A003-资金闭环/研判报告.md",
+        },
+      },
+      required: ["产物"],
+    },
+  },
 ]
 
 /**
@@ -776,6 +797,8 @@ export const 分发表: Record<
     sync_material_path(ctx, 收参数<Parameters<typeof sync_material_path>[1]>(args, ["路径"], [], [])),
   enqueue_ingest: (ctx, args) =>
     enqueue_ingest(ctx, 收参数<Parameters<typeof enqueue_ingest>[1]>(args, ["材料"], [], ["强制"])),
+  register_artifact: (ctx, args) =>
+    register_artifact(ctx, 收参数<Parameters<typeof register_artifact>[1]>(args, ["产物"], [], [])),
 }
 
 /**

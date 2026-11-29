@@ -14,6 +14,7 @@ import { createMaterial, getMaterial } from "../../src/server/openhive/case-stor
 import { Hash } from "@opencode-ai/core/util/hash"
 import {
   enqueue_ingest,
+  register_artifact,
   工具错误,
   type 工具上下文,
   type 工具结果,
@@ -102,6 +103,21 @@ const 材料数 = async (projectId: string): Promise<number> =>
       ?.n ?? 0,
   )
 
+const 产物数 = async (projectId: string): Promise<number> =>
+  Number(
+    rowsOf(
+      await 库().execute(
+        sql`select count(*)::int as n from auth.case_material where project_id = ${projectId} and kind = '产物'`,
+      ),
+    )[0]?.n ?? 0,
+  )
+
+const 引用数 = async (projectId: string): Promise<number> =>
+  Number(
+    rowsOf(await 库().execute(sql`select count(*)::int as n from auth.case_citation where project_id = ${projectId}`))[0]
+      ?.n ?? 0,
+  )
+
 interface 作业行 {
   id: string
   material_id: string
@@ -182,6 +198,15 @@ beforeAll(async () => {
     "p-入队-不置顶",
     "p-入队-未知键",
     "p-入队-成员",
+    // 019 T016：register_artifact。
+    "p-登记-有效",
+    "p-登记-幂等",
+    "p-登记-跳过",
+    "p-登记-非文本",
+    "p-登记-归档",
+    "p-登记-未知键",
+    "p-登记-成员",
+    "p-登记-闸门",
   ]
   for (const projectId of 项目们) {
     await 客户端.execute(sql`
@@ -190,17 +215,30 @@ beforeAll(async () => {
     `)
   }
   // 普通成员：T1 工具层（按属主拼根 + by 是调用者）与 T10 服务级（不在写工具名）。
-  for (const projectId of ["p-入队-新", "p-入队-成员"]) {
+  for (const projectId of ["p-入队-新", "p-入队-成员", "p-登记-成员"]) {
     await 客户端.execute(sql`
       insert into auth.project_member (project_id, user_id, role, time_created)
       values (${projectId}, ${成员}, 'member', 0)
     `)
   }
   // T7：归档项目。`archived = (archived_at IS NOT NULL)` 是迁移里的 CHECK。
-  await 客户端.execute(sql`
-    insert into auth.project_archive (project_id, archived, archived_at)
-    values (${"p-入队-归档"}, true, 0)
-  `)
+  for (const projectId of ["p-入队-归档", "p-登记-归档"]) {
+    await 客户端.execute(sql`
+      insert into auth.project_archive (project_id, archived, archived_at)
+      values (${projectId}, true, 0)
+    `)
+  }
+  // T016：被引用的有效事实（产物登记只按 project_id + id 查这三张事实表）。
+  for (const [projectId, id, 值] of [
+    ["p-登记-有效", "e-登记-张", "张三"],
+    ["p-登记-幂等", "e-登记-幂等", "李四"],
+    ["p-登记-成员", "e-登记-成员", "王五"],
+  ] as const) {
+    await 客户端.execute(sql`
+      insert into auth.case_entity (id, project_id, type, canonical_value, aliases, attrs, trust_state, created_at)
+      values (${id}, ${projectId}, '人', ${值}, '{}'::text[], '{}'::jsonb, '自动抽取', 0)
+    `)
+  }
 
   服务 = createCaseMcpServer({
     db: 库(),
@@ -498,4 +536,188 @@ test("T10 · 普通成员经服务入口也能代办（不在写工具名）：�
   const 作业 = await 作业们(projectId)
   expect(作业.length).toBe(1)
   expect(作业[0].queued_by).toBe(成员)
+})
+
+// ───────────────────────────── T016：register_artifact（产物引用登记） ─────────────────────────────
+
+interface 登记数据 {
+  登记: number
+  删除: number
+  跳过: Array<{ 原文: string; 原因: string }>
+  材料id?: string
+}
+const 登记数据 = (结果: 工具结果) => 结果.数据 as 登记数据
+
+test("T16a · 研判/ 下文本产物带 1 条有效引用 ⇒ 登记 1、case_citation +1", async () => {
+  const projectId = "p-登记-有效"
+  const 根 = 项目根(projectId)
+  写文件(根, "研判/资金分析报告.md", "# 报告\n\n张三（[[fact:entity:e-登记-张]]）有大额转账。\n")
+  const 前 = await 引用数(projectId)
+
+  const 结果 = await register_artifact(工具ctx({ userId: 属主, projectId }), { 产物: "研判/资金分析报告.md" })
+
+  const 数据 = 登记数据(结果)
+  expect(数据.登记).toBe(1)
+  expect(数据.删除).toBe(0)
+  expect(数据.跳过).toEqual([])
+  expect(typeof 数据.材料id).toBe("string")
+  expect(await 引用数(projectId)).toBe(前 + 1)
+  // 七字段信封（契约 §4.4）：成功也要逐项在场。
+  for (const 键 of ["摘要", "数据", "口径", "缺口", "空原因", "出处", "下一步"] as const) {
+    expect({ 键, 在场: 键 in 结果 }).toEqual({ 键, 在场: true })
+  }
+  expect(结果.缺口).toEqual([])
+  expect(结果.空原因).toBeNull()
+})
+
+test("T16b · 同路径同内容再登记 ⇒ 幂等：登记不增长、引用数不变", async () => {
+  const projectId = "p-登记-幂等"
+  const 根 = 项目根(projectId)
+  写文件(根, "研判/幂等报告.md", "# 报告\n\n李四（[[fact:entity:e-登记-幂等]]）出现。\n")
+
+  const 第一次 = 登记数据(
+    await register_artifact(工具ctx({ userId: 属主, projectId }), { 产物: "研判/幂等报告.md" }),
+  )
+  expect(第一次.登记).toBe(1)
+  const 引用前 = await 引用数(projectId)
+
+  const 第二次 = 登记数据(
+    await register_artifact(工具ctx({ userId: 属主, projectId }), { 产物: "研判/幂等报告.md" }),
+  )
+
+  expect(第二次.登记).toBe(1) // 不是 2：旧引用先删再建，不累加
+  expect(第二次.删除).toBe(1)
+  expect(await 引用数(projectId)).toBe(引用前)
+  expect(第二次.材料id).toBe(第一次.材料id)
+})
+
+test("T16c · 不存在的事实 / 语法错的标记 ⇒ 进 跳过、整体成功、不写引用", async () => {
+  const projectId = "p-登记-跳过"
+  const 根 = 项目根(projectId)
+  写文件(
+    根,
+    "研判/跳过报告.md",
+    "# 报告\n\n[[fact:entity:e-没有]] 不存在。\n[[fact:坏:x]] 语法不对。\n",
+  )
+  const 前 = await 引用数(projectId)
+
+  const 结果 = await register_artifact(工具ctx({ userId: 属主, projectId }), { 产物: "研判/跳过报告.md" })
+
+  const 数据 = 登记数据(结果)
+  expect(数据.登记).toBe(0)
+  expect(数据.跳过.length).toBe(2)
+  // 先查库发现的、后语法认不出的（`登记产物引用` 的固定次序）。
+  expect(数据.跳过[0]).toEqual({ 原文: "[[fact:entity:e-没有]]", 原因: "这个项目里没有这条事实" })
+  expect(数据.跳过[1].原文).toBe("[[fact:坏:x]]")
+  expect(数据.跳过[1].原因).toContain("只认 entity / relation / event")
+  expect(await 引用数(projectId)).toBe(前)
+  expect(结果.空原因).toBeNull()
+})
+
+test("T16d · 含 NUL / 非 UTF-8 的产物 ⇒ bad_input，库零改动", async () => {
+  const projectId = "p-登记-非文本"
+  const 根 = 项目根(projectId)
+  mkdirSync(join(根, "研判"), { recursive: true })
+  writeFileSync(join(根, "研判", "带NUL.md"), Buffer.from("# 报告\u0000暗桩", "utf8"))
+  // 0xff 在 UTF-8 里不是合法起始字节：严格解码必抛。
+  writeFileSync(join(根, "研判", "坏字节.md"), Buffer.from([0x23, 0xff, 0xfe]))
+
+  for (const 产物 of ["研判/带NUL.md", "研判/坏字节.md"]) {
+    const 错误 = await 取错误(() => register_artifact(工具ctx({ userId: 属主, projectId }), { 产物 }))
+    expect({ 产物, code: 错误 instanceof 工具错误 ? 错误.code : undefined }).toEqual({
+      产物,
+      code: "bad_input",
+    })
+    expect({ 产物, message: 错误文案(错误) }).toEqual({
+      产物,
+      message: "只登记文本产物（这份文件不是可读文本）",
+    })
+  }
+  expect(await 产物数(projectId)).toBe(0)
+  expect(await 引用数(projectId)).toBe(0)
+})
+
+test("T16e · 已归档项目 ⇒ forbidden，盘与库零改动", async () => {
+  const projectId = "p-登记-归档"
+  const 根 = 项目根(projectId)
+  写文件(根, "研判/冻结报告.md", "[[fact:entity:e-任何]]")
+
+  const 错误 = await 取错误(() =>
+    register_artifact(工具ctx({ userId: 属主, projectId }), { 产物: "研判/冻结报告.md" }),
+  )
+  expect(错误 instanceof 工具错误 ? 错误.code : undefined).toBe("forbidden")
+  expect(错误文案(错误)).toBe("项目已归档，不能改动")
+  expect(await 产物数(projectId)).toBe(0)
+  expect(await 引用数(projectId)).toBe(0)
+})
+
+test("T16f · 服务入口：参数含白名单外的键 ⇒ bad_input，消息列出可用参数", async () => {
+  const projectId = "p-登记-未知键"
+  const 结果 = await client.callTool({
+    name: "register_artifact",
+    arguments: { 产物: "研判/键.md", 内容: "[[fact:entity:e-任何]]" },
+    _meta: 服务meta(属主, projectId),
+  })
+
+  expect(结果.isError).toBe(true)
+  const 体 = 错误体(结果)
+  expect(体.error).toBe("bad_input")
+  expect(体.message).toContain("不认识的参数：内容")
+  expect(体.message).toContain("可用参数：产物")
+  expect(await 产物数(projectId)).toBe(0)
+  expect(await 引用数(projectId)).toBe(0)
+})
+
+test("T16g · 普通成员经服务入口也能登记（不在写工具名）", async () => {
+  const projectId = "p-登记-成员"
+  const 根 = 项目根(projectId)
+  写文件(根, "研判/成员报告.md", "# 报告\n\n王五（[[fact:entity:e-登记-成员]]）出现。\n")
+
+  const 结果 = await client.callTool({
+    name: "register_artifact",
+    arguments: { 产物: "研判/成员报告.md" },
+    _meta: 服务meta(成员, projectId),
+  })
+
+  expect(结果.isError).toBeFalsy()
+  const 文本 = (结果 as { content: { type: string; text: string }[] }).content[0].text
+  const 信封 = JSON.parse(文本) as 工具结果
+  expect(登记数据(信封).登记).toBe(1)
+  expect(await 引用数(projectId)).toBe(1)
+})
+
+test("T16h · 闸门：路径越界 / 文件不存在 ⇒ bad_input，库零改动", async () => {
+  const projectId = "p-登记-闸门"
+  const 根 = 项目根(projectId)
+  写文件(根, "研判/正常.md", "[[fact:entity:e-任何]]")
+
+  const 越界 = await 取错误(() =>
+    register_artifact(工具ctx({ userId: 属主, projectId }), { 产物: "../外部.md" }),
+  )
+  expect(越界 instanceof 工具错误 ? 越界.code : undefined).toBe("bad_input")
+  expect(错误文案(越界)).toBe("路径越出项目目录")
+
+  const 不存在 = await 取错误(() =>
+    register_artifact(工具ctx({ userId: 属主, projectId }), { 产物: "研判/没有.md" }),
+  )
+  expect(不存在 instanceof 工具错误 ? 不存在.code : undefined).toBe("bad_input")
+  expect(错误文案(不存在)).toBe("文件不存在或不是普通文件")
+
+  expect(await 产物数(projectId)).toBe(0)
+  expect(await 引用数(projectId)).toBe(0)
+})
+
+test("T16i · 正文没有任何标记 ⇒ 登记 0、仍成功（数据非空、空原因 null）", async () => {
+  const projectId = "p-登记-有效"
+  const 根 = 项目根(projectId)
+  写文件(根, "研判/无标记报告.md", "# 报告\n\n这份正文没有引用任何事实。\n")
+
+  const 结果 = await register_artifact(工具ctx({ userId: 属主, projectId }), { 产物: "研判/无标记报告.md" })
+
+  const 数据 = 登记数据(结果)
+  expect(数据).toEqual({ 登记: 0, 删除: 0, 跳过: [] })
+  expect(结果.摘要).toBe("没有可登记的引用标记")
+  expect(结果.空原因).toBeNull()
+  // 不建产物行：没有引用就没有可复核的回链（T16a 那条引用仍在）。
+  expect(await 引用数(projectId)).toBe(1)
 })
