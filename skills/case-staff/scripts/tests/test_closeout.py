@@ -1,0 +1,501 @@
+"""``closeout.py plan`` 的机械层行为测试（T013 / contracts/closeout-cli.md §2/§6）。
+
+每条用例只钉一条结构行为：四字段缺失 / 处置非法 / 去向不存在 / 无同名 A 专题 /
+去向重复 / 材料类被归档 / 材料目标越界各自的错误码，``plan`` 零写入，
+无 ``--decisions`` 的草稿模式，Windows 分隔符归一化，以及 manifest 与
+人可读清单的固定形状。
+
+项目树自建 ``tempfile`` 最小夹具，不依赖 ``init_case``；基准日经 ``run(..., today=)``
+注入，不读真实时钟。
+"""
+
+import datetime
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
+
+from scripts import closeout
+
+BASE = datetime.date(2026, 11, 29)
+BASE_TEXT = "2026-11-29"
+SESSION = "2026-11-29-张三资金分析"
+SESSION_REL = "00-工作区/" + SESSION
+TOPIC_FOLDER = "研判/01-专题研判/A001-张三资金去向"
+TOPIC_FILE = TOPIC_FOLDER + ".md"
+OTHER_TOPIC_FOLDER = "研判/01-专题研判/A002-别的专题"
+MATERIAL_DIR = "材料/00-待归档"
+
+DRAFT = "留草稿"
+ARCHIVE = "归档"
+DELETE = "删除"
+
+TOPIC = {"id": "A001", "theme": "张三资金去向", "folder": TOPIC_FOLDER}
+SUMMARY = {
+    "did": "追了 3 层资金",
+    "got": "A001 结论（置信度中）",
+    "missing": ["3 月 5 日另 18 万去向未追"],
+    "decisions": ["是否就李四调一次话单"],
+    "next": "先核李四身份",
+}
+_OMIT = object()
+
+
+def project_path(root, relative):
+    return os.path.join(root, *relative.split("/"))
+
+
+def write_text(path, text):
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent)
+    with io.open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+
+
+def tree_snapshot(root):
+    """项目根下全部文件的 ``相对路径 → sha256``，用于零写入断言。"""
+    rows = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            with open(full, "rb") as handle:
+                rows[rel] = hashlib.sha256(handle.read()).hexdigest()
+    return rows
+
+
+def item(source, target=None, become=None, disposal=DRAFT):
+    return {
+        "source": source,
+        "target": target,
+        "become": become,
+        "disposal": disposal,
+    }
+
+
+class CloseoutTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self._tmp.name, "case")
+        os.mkdir(self.root)
+        write_text(project_path(self.root, SESSION_REL + "/思路.md"), "思路\n")
+        write_text(project_path(self.root, SESSION_REL + "/第一轮分析.md"), "分析\n")
+        write_text(project_path(self.root, SESSION_REL + "/李四账户截图/流水.png"), "png\n")
+        write_text(project_path(self.root, SESSION_REL + "/旧流水.xlsx"), "xlsx\n")
+        write_text(project_path(self.root, TOPIC_FILE), "# A001 张三资金去向\n")
+        os.makedirs(project_path(self.root, TOPIC_FOLDER), exist_ok=True)
+        os.makedirs(project_path(self.root, OTHER_TOPIC_FOLDER), exist_ok=True)
+        os.makedirs(project_path(self.root, MATERIAL_DIR), exist_ok=True)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def decisions(self, items, topic=_OMIT, summary=_OMIT, name="decisions.json"):
+        payload = {"items": items}
+        if topic is not _OMIT:
+            payload["topic"] = topic
+        if summary is not _OMIT:
+            payload["summary"] = summary
+        path = os.path.join(self._tmp.name, name)
+        write_text(path, json.dumps(payload, ensure_ascii=False))
+        return path
+
+    def call_plan(self, decisions=None, session=SESSION):
+        args = SimpleNamespace(
+            command="plan",
+            root=self.root,
+            session=session,
+            decisions=decisions,
+            date=BASE_TEXT,
+            json=True,
+        )
+        return closeout.run(args, today=BASE)
+
+    @staticmethod
+    def codes(payload):
+        return {finding["code"] for finding in payload["errors"]}
+
+    def assert_plan_error(self, decisions, code):
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual(False, payload["ok"])
+        self.assertIn(code, self.codes(payload), msg=payload["errors"])
+        self.assertIsNone(payload["manifest"])
+        self.assertEqual("", payload["checklist_markdown"])
+        return payload
+
+
+class PlanValidationTest(CloseoutTestBase):
+    def test_item_missing_field(self):
+        decisions = self.decisions(
+            [{"source": SESSION_REL + "/思路.md", "target": None, "disposal": DRAFT}],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        payload = self.assert_plan_error(decisions, "ITEM_FIELDS_MISSING")
+        self.assertIn("become", payload["errors"][0]["message"])
+
+    def test_disposal_invalid(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/思路.md", disposal="搬运")],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "DISPOSAL_INVALID")
+
+    def test_target_missing(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target="研判/01-专题研判/不存在的目录",
+                    become="2026-11-29-第一轮分析.md",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "TARGET_MISSING")
+
+    def test_no_topic_target_when_topic_is_null(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=TOPIC_FOLDER,
+                    become="2026-11-29-第一轮分析.md",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=None,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "NO_TOPIC_TARGET")
+
+    def test_no_topic_target_when_same_name_a_file_is_missing(self):
+        os.remove(project_path(self.root, TOPIC_FILE))
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=TOPIC_FOLDER,
+                    become="2026-11-29-第一轮分析.md",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "NO_TOPIC_TARGET")
+
+    def test_no_topic_target_when_target_belongs_to_another_topic(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=OTHER_TOPIC_FOLDER,
+                    become="2026-11-29-第一轮分析.md",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "NO_TOPIC_TARGET")
+
+    def test_target_duplicate(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=TOPIC_FOLDER,
+                    become="2026-11-29-同名.md",
+                    disposal=ARCHIVE,
+                ),
+                item(
+                    SESSION_REL + "/思路.md",
+                    target=TOPIC_FOLDER,
+                    become="2026-11-29-同名.md",
+                    disposal=ARCHIVE,
+                ),
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "TARGET_DUPLICATE")
+
+    def test_material_suspect_archived_is_error(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/旧流水.xlsx",
+                    target=TOPIC_FOLDER,
+                    become="2026-11-29-旧流水.xlsx",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "MATERIAL_SUSPECT")
+
+    def test_material_suspect_draft_is_warning_only(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/旧流水.xlsx", disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(True, payload["ok"])
+        self.assertIn(
+            "MATERIAL_SUSPECT",
+            {finding["code"] for finding in payload["warnings"]},
+        )
+        self.assertEqual([], payload["errors"])
+
+    def test_material_target_forbidden(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=MATERIAL_DIR,
+                    become="2026-11-29-第一轮分析.md",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "MATERIAL_TARGET_FORBIDDEN")
+
+    def test_summary_missing_when_decisions_provided(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/思路.md", disposal=DRAFT)],
+            topic=TOPIC,
+        )
+        self.assert_plan_error(decisions, "SUMMARY_MISSING")
+
+    def test_session_missing(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/思路.md", disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions, session="不存在的会话")
+        self.assertEqual(2, status)
+        self.assertIn("SESSION_MISSING", self.codes(payload))
+
+    def test_archive_file_requires_become(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=TOPIC_FOLDER,
+                    become=None,
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "ITEM_FIELDS_MISSING")
+
+
+class PlanOutputTest(CloseoutTestBase):
+    def _full_decisions(self):
+        return self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=TOPIC_FOLDER,
+                    become="2026-11-29-第一轮分析.md",
+                    disposal=ARCHIVE,
+                ),
+                item(
+                    SESSION_REL + "/李四账户截图",
+                    target=TOPIC_FOLDER + "/图表",
+                    become=None,
+                    disposal=ARCHIVE,
+                ),
+                item(SESSION_REL + "/旧流水.xlsx", disposal=DRAFT),
+                item(SESSION_REL + "/思路.md", disposal=DELETE),
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+
+    def test_manifest_shape(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        status, payload = self.call_plan(self._full_decisions())
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual([], payload["errors"])
+        manifest = payload["manifest"]
+        self.assertEqual(1, manifest["version"])
+        self.assertEqual(BASE_TEXT, manifest["date"])
+        self.assertEqual(SESSION, manifest["session"])
+        self.assertEqual(TOPIC, manifest["topic"])
+        self.assertEqual([], manifest["confirm_delete"])
+        self.assertEqual(4, len(manifest["items"]))
+        self.assertEqual(
+            [
+                SESSION_REL + "/第一轮分析.md",
+                SESSION_REL + "/李四账户截图",
+                SESSION_REL + "/旧流水.xlsx",
+                SESSION_REL + "/思路.md",
+            ],
+            [entry["source"] for entry in manifest["items"]],
+        )
+        self.assertEqual(
+            [ARCHIVE, ARCHIVE, DRAFT, DELETE],
+            [entry["disposal"] for entry in manifest["items"]],
+        )
+        self.assertIsNone(manifest["items"][1]["become"])
+        self.assertIsNone(manifest["items"][2]["target"])
+        self.assertIsNone(manifest["items"][2]["become"])
+
+    def test_snapshot_hashes_file_and_directory(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        status, payload = self.call_plan(self._full_decisions())
+        self.assertEqual(0, status, msg=payload)
+        snapshot = payload["manifest"]["snapshot"]
+        self.assertEqual(
+            [
+                SESSION_REL + "/思路.md",
+                SESSION_REL + "/旧流水.xlsx",
+                SESSION_REL + "/李四账户截图",
+                SESSION_REL + "/第一轮分析.md",
+            ],
+            [entry["path"] for entry in snapshot],
+        )
+        by_path = {entry["path"]: entry["sha256"] for entry in snapshot}
+        expected = hashlib.sha256("分析\n".encode("utf-8")).hexdigest()
+        self.assertEqual(expected, by_path[SESSION_REL + "/第一轮分析.md"])
+        for value in by_path.values():
+            self.assertRegex(value, r"^[0-9a-f]{64}$")
+
+    def test_checklist_markdown(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        status, payload = self.call_plan(self._full_decisions())
+        self.assertEqual(0, status, msg=payload)
+        markdown = payload["checklist_markdown"]
+        self.assertIn("| 文件 | 去向 | 成为 | 处置 |", markdown)
+        self.assertIn("处理 4 项（归档 2 / 留草稿 1 / 删除 1）", markdown)
+        self.assertIn("删除需单独确认", markdown)
+        self.assertIn("疑似原始材料", markdown)
+
+    def test_plan_is_zero_write(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        before = tree_snapshot(self.root)
+        status, payload = self.call_plan(self._full_decisions())
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_directory_archive_with_null_become_is_ok(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/李四账户截图",
+                    target=TOPIC_FOLDER,
+                    become=None,
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        self.assertIsNone(payload["manifest"]["items"][0]["become"])
+
+    def test_draft_mode_without_decisions(self):
+        before = tree_snapshot(self.root)
+        status, payload = self.call_plan(None)
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(True, payload["ok"])
+        self.assertIsNone(payload["manifest"]["topic"])
+        self.assertEqual(
+            [
+                SESSION_REL + "/思路.md",
+                SESSION_REL + "/旧流水.xlsx",
+                SESSION_REL + "/李四账户截图/流水.png",
+                SESSION_REL + "/第一轮分析.md",
+            ],
+            [entry["source"] for entry in payload["manifest"]["items"]],
+        )
+        for entry in payload["manifest"]["items"]:
+            self.assertEqual(DRAFT, entry["disposal"])
+            self.assertIsNone(entry["target"])
+            self.assertIsNone(entry["become"])
+        self.assertIn(
+            "SUMMARY_MISSING",
+            {finding["code"] for finding in payload["warnings"]},
+        )
+        self.assertIn(
+            "MATERIAL_SUSPECT",
+            {finding["code"] for finding in payload["warnings"]},
+        )
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_windows_separators_are_normalized(self):
+        decisions = self.decisions(
+            [
+                item(
+                    "00-工作区\\" + SESSION + "\\第一轮分析.md",
+                    target=TOPIC_FOLDER.replace("/", "\\"),
+                    become="2026-11-29-第一轮分析.md",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic={"id": "A001", "theme": "张三资金去向", "folder": TOPIC_FOLDER.replace("/", "\\")},
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        entry = payload["manifest"]["items"][0]
+        self.assertEqual(SESSION_REL + "/第一轮分析.md", entry["source"])
+        self.assertEqual(TOPIC_FOLDER, entry["target"])
+        self.assertEqual(TOPIC_FOLDER, payload["manifest"]["topic"]["folder"])
+        self.assertEqual(
+            SESSION_REL + "/第一轮分析.md",
+            payload["manifest"]["snapshot"][0]["path"],
+        )
+
+    def test_cli_plan_json(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/思路.md", disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = closeout.main(
+                [
+                    "plan",
+                    "--root",
+                    self.root,
+                    "--session",
+                    SESSION,
+                    "--decisions",
+                    decisions,
+                    "--date",
+                    BASE_TEXT,
+                    "--json",
+                ]
+            )
+        self.assertEqual(0, status, msg=err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual(SESSION, payload["manifest"]["session"])
+
+
+if __name__ == "__main__":
+    unittest.main()
