@@ -2436,6 +2436,23 @@ class ApplyIndexRealTest(ApplyTestBase):
         os.makedirs(project_path(self.root, TOPIC_FOLDER))
         write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
 
+    def test_real_validation_failure_in_step_six_is_reported(self):
+        # F5：动作 6 的两个子调用走真实现。A001 文件在、A 台账没有对应行，
+        # 校验器真报 REF_MISSING ⇒ apply 以 VALIDATE_FAILED 停在第六步，前五步保留。
+        manifest = self.make_manifest(
+            items=[item(SESSION_REL + "/草稿.md", disposal=DRAFT)], ledger=[]
+        )
+        status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("索引与校验", payload["failed"]["step"])
+        self.assertEqual("VALIDATE_FAILED", payload["failed"]["code"])
+        self.assertEqual(5, len(payload["done"]))
+        self.assertEqual(["索引与校验"], payload["pending"])
+        # 失败信息来自真校验器（非 mock）：索引已重生，校验报 A001 无台账行。
+        self.assertTrue(os.path.exists(project_path(self.root, digest.INDEX)))
+        self.assertIn("REF_MISSING", payload["failed"]["message"])
+        self.assertIn("A001", payload["failed"]["message"])
+
     def test_regenerates_index_and_second_apply_is_idempotent(self):
         manifest = self.make_manifest(
             items=[
