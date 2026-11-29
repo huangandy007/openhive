@@ -48,7 +48,8 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 
 | 代码 | 退出码 | 条件 |
 |---|---|---|
-| `SESSION_MISSING` | 2 | `00-工作区/<session>` 不存在或不是目录；`--root` 不存在或不是目录 |
+| `SESSION_MISSING` | 2 | `00-工作区/<session>` 不存在或不是目录；`--session` 不是 `00-工作区/` 下一级单段目录名（含 `/`、`.`、`..`）；`--root` 不存在或不是目录 |
+| `SYMLINK_OUTSIDE` | 2 | 项目内存在解析后指向项目根之外的符号链接 / junction（与 `init_case.find_symlinks_outside` 同一实现；`plan` 零写入） |
 | `DECISIONS_INVALID` | 2 | `--decisions` 读不成 JSON，或顶层不是对象 |
 | `DATE_INVALID` | 2 | `--date` 不是 `YYYY-MM-DD` |
 | `COMMAND_UNSUPPORTED` | 2 | 子命令不是 `plan` / `apply` |
@@ -90,10 +91,12 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | 1 | `--confirm` 存在 | `NOT_CONFIRMED` | 1 |
 | 2 | manifest `version == 1` | `MANIFEST_VERSION` | 1 |
 | 3 | 所有 `disposal=删除` 都在 `confirm_delete ∪ --confirm-delete` 中 | `DELETE_NOT_CONFIRMED` | 1 |
-| 4 | 条目结构复检（同 `plan`，含 `session` / `topic` / `ledger` / `confirm_delete` 形状） | 同 §2.3 | 2 |
+| 4 | 条目结构复检（同 `plan`，含 `session` / `date` / `topic` / `ledger` / `confirm_delete` 形状） | 同 §2.3 | 2 |
+| 4b | 项目内无指向根外的链接（`init_case.find_symlinks_outside`） | `SYMLINK_OUTSIDE` | 2 |
 | 5 | 快照与当前工作区一致（见 §3.4） | `WORKSPACE_CHANGED` | 1 |
 
 - 第 0–5 任一失败都 **零写入**；
+- manifest `date` 必须是规范化 `YYYY-MM-DD`（`isinstance(str)`、能被 `validate_case._parse_date` 解析，且与 `date.isoformat()` 逐字相等），否则结构复检报 `MANIFEST_INVALID`；`session` 必须是 `00-工作区/` 下一级单段目录名（无 `/`、非 `.` / `..`），否则同样报 `MANIFEST_INVALID`；
 - 预检失败（`NOT_CONFIRMED` / `MANIFEST_VERSION` / `DELETE_NOT_CONFIRMED` / `WORKSPACE_CHANGED`）退出码 1；
 - 结构复检失败退出码 2；manifest 读取失败、顶层不是对象也归这里。
 
@@ -101,10 +104,10 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 
 | 序 | 动作 | 实现要点 |
 |---|---|---|
-| 1 | 归位 | 文件 `os.replace`；目录：单层文件逐个 `os.replace` 并入去向目录，成功后删除空源目录；目录内目标同名先整体拒绝（`TARGET_EXISTS`，一件不搬） |
+| 1 | 归位 | 文件 `os.replace`；目录：单层文件逐个 `os.replace` 并入去向目录，成功后删除空源目录；目录内目标同名先整体拒绝（`TARGET_EXISTS`，一件不搬）；搬动任何文件前对 `target` 目录与最终落点做 `realpath` containment（越界 `PATH_OUTSIDE`、首段落 `材料/` 为 `MATERIAL_TARGET_FORBIDDEN`） |
 | 2 | 编号 | 需新编号时 `ids.allocate_id(prefix, read_text)`；编号与主题写入 manifest 的执行记录 |
 | 3 | 台账草稿 | `tables.append_row` 追加到 A/L/E/T 台账；状态只取受控值 |
-| 4 | A 速览与修订 | **只**在 A 文件「研判溯源」块的「修订记录」单元格追加 `YYYY-MM-DD <摘要>`，多条以 `<br>` 分隔；**不新建、不改写 `## 速览`**（速览块属第二批，见 spec 第 43/168 行），其余八行与正文一字不动 |
+| 4 | A 速览与修订 | **只**在 A 文件「研判溯源」块的「修订记录」单元格追加 `YYYY-MM-DD <摘要>`，多条以 `<br>` 分隔；**不新建、不改写 `## 速览`**（速览块属第二批，见 spec 第 43/168 行），其余八行与正文一字不动；读写前对 A 文件路径做同一 `realpath` containment |
 | 5 | 收口单 | 追加 `## 收口` 块到 `专案协同/01-每日动态/<date>-每日动态.md`（文件不存在则按模板建）；摘要、标题、正文先经单行化（换行 / `<br>` / 竖线净化），「会话文件夹」「留草稿」两行机器字段可精确解析 |
 | 6 | 索引与校验 | 调 `digest.run`；调 `validate_case`（warning 不阻断） |
 
@@ -148,8 +151,10 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 
 | 码 | 出现处 | 退出码 | 触发条件 |
 |---|---|---|---|
-| `MANIFEST_INVALID` | run / 前置 / 动作 5、6 | 2 | `--manifest` 缺失或读不成 JSON / 顶层非对象；`session` 非字符串；`confirm_delete` 非数组；动作 5、6 缺 `date` / `session` |
+| `MANIFEST_INVALID` | run / 前置 / 动作 5、6 | 2 | `--manifest` 缺失或读不成 JSON / 顶层非对象；`session` 非字符串或不是 `00-工作区/` 下一级单段目录名（含 `/`、`.`、`..`）；`date` 缺失 / 非字符串 / 非规范化 `YYYY-MM-DD`；`confirm_delete` 非数组；动作 5、6 缺 `date` / `session` |
 | `SESSION_MISSING` | 结构复检 | 2 | manifest 的会话目录不存在；`--root` 不存在 |
+| `SYMLINK_OUTSIDE` | 结构复检 | 2 | 项目内存在解析后指向项目根之外的链接（`init_case.find_symlinks_outside`，含平台技能挂载白名单）；早于台账读取，零写入 |
+| `PATH_OUTSIDE` | 动作 1 / 动作 4 逐写守卫 | 2 | 去向目录 / 最终文件 / A 文件路径经 `os.path.realpath` 解析后越出项目根；在写盘前失败 |
 | `NOT_CONFIRMED` | 前置 1 | 1 | 缺 `--confirm` |
 | `MANIFEST_VERSION` | 前置 2 | 1 | `version != 1` |
 | `DELETE_NOT_CONFIRMED` | 前置 3 | 1 | 删除项未被 `confirm_delete` / `--confirm-delete` 覆盖 |
@@ -167,11 +172,11 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | `SUMMARY_MISSING` | 动作 4 / 5 | 2 | 动作 5：manifest 无 `summary`。动作 4：`did` / `got` 都为空时把字面量 `SUMMARY_MISSING` 写进修订记录，**不失败** |
 | `DAILY_FILE_INVALID` | 动作 5 | 2 | 当日每日动态读 / 写失败 |
 | `DAILY_TEMPLATE_MISSING` | 动作 5 | 2 | `assets/每日动态.template.md` 读不到 |
-| `INDEX_FAILED` | 动作 6 | 2 | `digest.run` 抛 OSError 或返回非 0 |
+| `INDEX_FAILED` | 动作 6 | 2 | `digest.run` 抛 OSError 或返回非 0（含输出路径 realpath 越界时的 `SYMLINK_OUTSIDE`） |
 | `VALIDATE_FAILED` | 动作 6 | 2 | `validate_case.run` 抛 OSError 或返回非 0/1 |
 | `DATE_INVALID` | run 前置 | 2 | `--date` 非法 |
 | `COMMAND_UNSUPPORTED` | run | 2 | 未知子命令 |
-| `INTERNAL_ERROR` | main 兜底 | 2 | 未预期异常统一转成该码 |
+| `INTERNAL_ERROR` | 动作循环 / main 兜底 | 2 | 未预期异常（非 `StepFailure`）统一转成该码；`apply` 保留已完成 `done`、失败步及其后 `pending`，输出收口失败格式（不冒用 `plan` 的「归档清单生成失败」） |
 
 - 结构复检阶段可能出现的 `TOPIC_INVALID` / `PATH_OUTSIDE` / `SOURCE_DUPLICATE` 等码，触发条件同 §2.3；
 - 失败 payload 的 `failed.code` 取该步抛出的码（`StepFailure.code`）；`errors[]` 保留完整 finding 列表。
@@ -187,6 +192,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
   }
   ```
 - 脚本只做格式拼装与固定两行（`会话文件夹`、`留草稿`），不生成语义内容；
+- `date` 与 `session` 同摘要字段一样先经 `_single_line`（换行 / `<br>` / 竖线净化），标题与「会话文件夹」行都只会出现一次；`date` 另在结构复检处以规范化 `YYYY-MM-DD` 校验（见 §3.1）；
 - `summary` 缺失 ⇒ `SUMMARY_MISSING`，`plan` 即报错，不让 `apply` 到第 5 步才失败。
 
 ---
@@ -200,7 +206,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | `digest` | `apply` 第 6 步调用 `run(args)`；原子写复用 `lib/fsops` |
 | `sync_docs` | 不调用；材料类移动由 AI 调平台 `move_material`，不在此脚本 |
 
-**硬边界**: `closeout.py` 不得写入 `材料/` 下任何路径；去向目录或最终文件名落在 `材料/` 下 ⇒ `MATERIAL_TARGET_FORBIDDEN`（`plan` 结构校验报错，`apply` 动作 1 再兜底）。
+**硬边界**: `closeout.py` 不得写入 `材料/` 下任何路径；去向目录或最终文件名落在 `材料/` 下 ⇒ `MATERIAL_TARGET_FORBIDDEN`（`plan` 结构校验报错，`apply` 动作 1 再兜底）；链接解析后首段为 `材料/` 同样按该码拒绝。`digest` 写两份派生视图前对输出路径做 `realpath` containment：解析后越出项目根 ⇒ `SYMLINK_OUTSIDE`（退出 2，两份都不写）。
 
 ---
 

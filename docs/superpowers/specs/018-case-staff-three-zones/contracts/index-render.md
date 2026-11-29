@@ -135,6 +135,7 @@ python scripts/digest.py [--root DIR] [--date YYYY-MM-DD] [--open] [--json]
 ## 7. 全有或全无
 
 - 先完成两份渲染字符串，再逐个 `atomic_write`；
+- 写盘前对两份输出路径做 `realpath` containment：输出目录若是指向项目根之外的链接 ⇒ `SYMLINK_OUTSIDE`（退出码 2，两份都不写，旧文件保持完整）；
 - 任一渲染失败 ⇒ 两份都不写，退出码 2，旧文件保持完整；
 - 写第一份成功、第二份失败 ⇒ 第二份保持旧版；两份文件各自完整（不出现半份）。
 

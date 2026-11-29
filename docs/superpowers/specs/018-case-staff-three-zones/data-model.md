@@ -141,7 +141,7 @@
 ```
 
 - `案件名称` 取自 `案件信息.md` 的「案件名称」单元格；缺失时用「未命名案件」并 warning；
-- `数据基准` = 本次运行的基准时刻（`run(args, today)` 注入）。
+- 页头两栏由同一个 `stamp` 渲染：`run(args, today)` 注入 `today` 时用注入值（`date` 型为 `YYYY-MM-DD 00:00`，`datetime` 型到分钟），否则用 `digest` 运行时刻；`--date` 只改统计基准日（看板口径）与每日动态文件名，**不改页头**（否则生成即过期）。因此 `apply` 动作 6 传 `--date=<manifest date>` 时，「生成于」「数据基准」仍是 apply 运行时刻，不是 manifest date；时间注入只走 `run(..., today=)`。
 
 ### 4.2 区块与行（顺序固定，FR-014/015）
 
@@ -172,7 +172,8 @@
 
 ### 4.5 过期判定
 
-- `INDEX_STALE` warning：任一存在台账的 `mtime` 晚于页头 `数据基准`；
+- `INDEX_STALE` warning：任一存在台账的 `mtime`（截断到分钟）晚于页头 `数据基准`；
+- 页头只到分钟 ⇒ 比较前把 `mtime` 截断到分钟：同一分钟内不报（`apply` 后立即校验不误报），跨分钟仍报；
 - 页头解析失败：`INDEX_HEADER_UNREADABLE` warning，不判 stale；
 - 默认调用下两者都不改变退出码（FR-018）；`--strict` 是调用方显式选择「警告即失败」（`validate_case.run` 既有语义），此时所有 warning 一律退出码 1，`INDEX_STALE` 不例外。FR-018 的「退出码仍 0」按默认调用解释。
 
@@ -266,7 +267,7 @@
 | 字段 | 约束 |
 |---|---|
 | `version` | 固定 `1`；未知版本 → 拒绝 |
-| `session` | 必须是 `00-工作区/` 下一级目录名 |
+| `session` | 必须是 `00-工作区/` 下一级目录名，且为**单段**：不含 `/`，不得是 `.` / `..` |
 | `topic` | 可为 `null`；非空时 `folder` 必须存在且与 `id` 前缀一致 |
 | `items[].source` | 相对项目根；必须位于 `00-工作区/<session>/` 或项目根（散落文件） |
 | `items[].disposal` | 三值枚举 |
