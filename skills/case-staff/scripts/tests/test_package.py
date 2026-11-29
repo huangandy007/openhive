@@ -11,6 +11,7 @@ import re
 import unittest
 
 from scripts import init_case
+from scripts.lib import constants, tables
 
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REFERENCES_DIR = os.path.join(SKILL_DIR, "references")
@@ -251,6 +252,109 @@ class AssetPathTest(unittest.TestCase):
         self.assertEqual(
             {}, offenders, "模板引用了 init_case 未创建的路径：%r" % offenders
         )
+
+
+class Phase2DocGuardTest(unittest.TestCase):
+    """019 T017：摘录流程、代办约定、收口登记核对与两份 references 的文档守护。
+
+    断言逐字句而不是「含某标题」：每条都断整句（``#006-22``），
+    句子在文档里各写一行，避免换行把整句拼成子串巧合（``#005-18``）。
+    """
+
+    def setUp(self):
+        self.skill = _read("SKILL.md")
+        self.workflow = _read(os.path.join("references", "内勤工作流.md"))
+        self.init_reference = _read(os.path.join("references", "初始化.md"))
+        self.naming = _read(os.path.join("references", "命名与编号.md"))
+
+    def test_skill_md_documents_excerpt_draft_and_verified_rules(self):
+        # FR-014/FR-015/FR-019：AI 摘、人核对；草稿与已核对两条口径。
+        self.assertIn("摘录/00-材料摘录台账.md", self.skill)
+        self.assertIn("AI 起草、人核对", self.skill)
+        self.assertIn("先按「草稿」入账，人核对后才把状态改成「已核对」", self.skill)
+        self.assertIn(
+            "「已核对」行必须有要点（事实）与原文定位，草稿缺原文定位只报警告",
+            self.skill,
+        )
+        self.assertIn("资金流水与话单是结构化数据，不进摘录台账", self.skill)
+
+    def test_skill_md_documents_ingest_proxy_conventions(self):
+        # US6：发现未解析先问；批量前列清单。
+        self.assertIn(
+            "分析中发现某份材料还没有解析、要代为发起解析（`enqueue_ingest`）时，先问人",
+            self.skill,
+        )
+        self.assertIn(
+            "一次要办多份时先列清单（文件 + 当前解析状态）给人确认，再逐份执行，不擅自批量发起",
+            self.skill,
+        )
+
+    def test_skill_md_closeout_checks_each_topic_artifact_registration(self):
+        # FR-035：收口时逐个核对专题产物是否已登记。
+        self.assertIn("逐个专题产物核对是否已登记", self.skill)
+        self.assertIn("对每份专题产物调用 `register_artifact`", self.skill)
+        self.assertIn("未登记的当场补登记", self.skill)
+
+    def test_skill_md_closeout_mentions_board_html(self):
+        # T014 已落盘 01-展示区/看板.html，说明必须与索引、协同台账一起提。
+        self.assertIn(
+            "刷新展示区索引、协同台账与看板 `01-展示区/看板.html`",
+            self.skill,
+        )
+
+    def test_workflow_closeout_has_artifact_registration_step(self):
+        self.assertIn("逐个专题产物核对是否已登记", self.workflow)
+        self.assertIn("`register_artifact`", self.workflow)
+        self.assertIn("未登记的产物当场补登记", self.workflow)
+
+    def test_workflow_closeout_reports_all_three_derived_files(self):
+        self.assertIn(
+            "整份重生 `01-展示区/案件索引.md`、`专案协同/00-协同台账.md`"
+            " 与看板 `01-展示区/看板.html`",
+            self.workflow,
+        )
+
+    def test_init_reference_counts_and_excerpt_rows(self):
+        # 目录 42 / 模板 25 / assets 32 / 落盘 51；表里必须有摘录行。
+        self.assertIn("初始化精确创建 **42 个目录**", self.init_reference)
+        self.assertIn(
+            "| 顶层（10） | `00-工作区/` `01-展示区/` `材料/` `证据/` `研判/`"
+            " `专案协同/` `侦查/` `文书/` `法律适用/` `摘录/` |",
+            self.init_reference,
+        )
+        self.assertIn("初始化精确写入 **25 个模板文件**", self.init_reference)
+        self.assertIn(
+            "| `摘录/00-材料摘录台账.md` | `材料摘录台账.template.md` |",
+            self.init_reference,
+        )
+        self.assertIn(
+            "`assets/` 共 **32 份模板** = 初始化写盘 25 份 + "
+            "**仅做模板、初始化不写盘** 7 份",
+            self.init_reference,
+        )
+        self.assertIn("42 个目录与「目录清单」精确一致", self.init_reference)
+        self.assertIn("25 个模板文件与「文件清单」精确一致", self.init_reference)
+        self.assertIn(
+            "`created_files` 合计 51 个（25 份模板 + 26 份 `.gitkeep`）",
+            self.init_reference,
+        )
+
+    def test_naming_reference_has_twelve_prefixes_including_z(self):
+        section = self.naming.split("## 编号系统", 1)[1].split("\n## ", 1)[0]
+        rows = [
+            line
+            for line in section.splitlines()
+            if line.startswith("| ") and not line.startswith("| 前缀 |") and not line.startswith("|---")
+        ]
+        self.assertEqual(12, len(rows), msg=rows)
+        self.assertIn("| Z | 摘录 | 摘录台账 | Z 号只在表里，不另建单文件 |", rows)
+
+    def test_excerpt_ledger_template_header_matches_constants(self):
+        # 模板与 constants.Z_HEADER 同源（模板是写盘台账的唯一来源）。
+        template = _read(os.path.join("assets", "材料摘录台账.template.md"))
+        table = tables.require_table(template, constants.Z_HEADER)
+        self.assertEqual(constants.Z_HEADER, table.header)
+        self.assertEqual(9, len(table.header))
 
 
 if __name__ == "__main__":
