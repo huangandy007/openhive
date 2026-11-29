@@ -36,7 +36,7 @@ TODAY = datetime.date(2026, 11, 27)
 
 ARREST_FILE = "专案协同/07-抓捕筹备/00-抓捕对象清单.md"
 ARREST_END = "<!-- AUTO:END 抓捕对象 -->"
-ARREST_RECORD = "侦查/收网抓捕/00-收网记录.md"
+ARREST_RECORD = "侦查/02-收网抓捕/00-收网记录.md"
 INBOX_DIR = "材料/00-待归档/"
 ORIGINAL_RECORDS = "专案协同/00-原始记录/"
 
@@ -97,7 +97,7 @@ class NamingTest(ValidateTestBase):
     def test_uncommon_file_name_in_rule_directory_is_allowed(self):
         # 未自证类型（无前缀/关键词）⇒ 只查硬规则，不套目录正则（评审 #7）。
         write_text(
-            project_path(self.root, "侦查/询问讯问/讯问提纲-张三.md"),
+            project_path(self.root, "侦查/03-询问讯问/讯问提纲-张三.md"),
             "提纲\n",
         )
         self.run_clean()
@@ -231,9 +231,9 @@ class NamingTest(ValidateTestBase):
         self.assertEqual("图表/", payload["errors"][0]["file"])
 
     def test_chart_directory_at_third_level_is_allowed(self):
-        # §4.2 只允许恰为三级：`侦查/落地侦查/图表/` 合法。
+        # §4.2 只允许恰为三级：`侦查/01-落地侦查/图表/` 合法。
         write_text(
-            project_path(self.root, "侦查/落地侦查/图表/关系图.png"),
+            project_path(self.root, "侦查/01-落地侦查/图表/关系图.png"),
             "x",
         )
         self.run_clean()

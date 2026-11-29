@@ -1,7 +1,7 @@
 """``init_case.py`` 的行为测试（T004 / TR-002、TR-003）。
 
 断言对象是「行为与集合」而不是文案措辞（TR-011）：
-- 精确集合：41 目录 / 22 模板文件 / 28 ``.gitkeep``（data-model §1）；
+- 精确集合：41 目录 / 22 模板文件 / 26 ``.gitkeep``（data-model §1）；
 - 幂等：第二次 ``created_*`` 为空、既有文件内容哈希不变；
 - 非覆盖：已存在文件记入 ``kept_files``、内容一字不改；
 - ``--dry-run`` 磁盘零改动；
@@ -36,6 +36,8 @@ ASSETS_DIR = os.path.join(os.path.dirname(SCRIPTS_DIR), "assets")
 
 # data-model §1.1：41 个目录（父目录与子目录都列）。
 EXPECTED_DIRECTORIES = {
+    "00-工作区",
+    "01-展示区",
     "材料",
     "材料/00-待归档",
     "材料/01-接报案",
@@ -64,14 +66,12 @@ EXPECTED_DIRECTORIES = {
     "专案协同/07-抓捕筹备",
     "专案协同/07-抓捕筹备/04-对象资料",
     "侦查",
-    "侦查/落地侦查",
-    "侦查/收网抓捕",
-    "侦查/收网抓捕/01-到案经过",
-    "侦查/收网抓捕/02-现场笔录",
-    "侦查/收网抓捕/03-扣押移交",
-    "侦查/收网抓捕/04-案后处理",
-    "侦查/询问讯问",
-    "侦查/沟通对接",
+    "侦查/01-落地侦查",
+    "侦查/02-收网抓捕",
+    "侦查/02-收网抓捕/01-到案经过",
+    "侦查/02-收网抓捕/04-案后处理",
+    "侦查/03-询问讯问",
+    "侦查/04-沟通对接",
     "文书",
     "文书/报捕",
     "文书/起诉",
@@ -98,14 +98,14 @@ EXPECTED_TEMPLATE_FILES = {
     "专案协同/07-抓捕筹备/01-抓捕方案.md",
     "专案协同/07-抓捕筹备/02-编组与保障.md",
     "专案协同/07-抓捕筹备/03-资料发放清单.md",
-    "侦查/收网抓捕/00-收网记录.md",
-    "侦查/询问讯问/00-讯问计划.md",
+    "侦查/02-收网抓捕/00-收网记录.md",
+    "侦查/03-询问讯问/00-讯问计划.md",
     "文书/00-文书登记表.md",
     "法律适用/README.md",
     "法律适用/00-索引.md",
 }
 
-# data-model §1.3：28 个空叶子目录。
+# data-model §1.3：26 个空叶子目录。
 EXPECTED_GITKEEP_DIRECTORIES = {
     "材料/00-待归档",
     "材料/01-接报案",
@@ -126,12 +126,10 @@ EXPECTED_GITKEEP_DIRECTORIES = {
     "专案协同/04-线索流转",
     "专案协同/05-印证核实",
     "专案协同/07-抓捕筹备/04-对象资料",
-    "侦查/落地侦查",
-    "侦查/收网抓捕/01-到案经过",
-    "侦查/收网抓捕/02-现场笔录",
-    "侦查/收网抓捕/03-扣押移交",
-    "侦查/收网抓捕/04-案后处理",
-    "侦查/沟通对接",
+    "侦查/01-落地侦查",
+    "侦查/02-收网抓捕/01-到案经过",
+    "侦查/02-收网抓捕/04-案后处理",
+    "侦查/04-沟通对接",
     "文书/报捕",
     "文书/起诉",
     "文书/内部审批",
@@ -523,6 +521,12 @@ class CreationSetTest(InitCaseTestBase):
             full = os.path.join(self.root, *rel.split("/"))
             self.assertTrue(os.path.isdir(full), msg=rel)
 
+    def test_top_two_directories_are_workspace_and_display(self):
+        payload = self.init_ok()
+        self.assertEqual(
+            ["00-工作区", "01-展示区"], payload["created_directories"][:2]
+        )
+
     def test_exact_template_file_set_is_created(self):
         payload = self.init_ok(case_name="张三案", case_no="A2026-001")
         created = set(payload["created_files"])
@@ -533,25 +537,25 @@ class CreationSetTest(InitCaseTestBase):
         payload = self.init_ok()
         created = set(payload["created_files"])
         self.assertEqual(EXPECTED_GITKEEP_FILES, created & EXPECTED_GITKEEP_FILES)
-        self.assertEqual(28, len(created & EXPECTED_GITKEEP_FILES))
+        self.assertEqual(26, len(created & EXPECTED_GITKEEP_FILES))
 
-    def test_created_files_total_is_50_and_sorted(self):
+    def test_created_files_total_is_48_and_sorted(self):
         payload = self.init_ok()
         self.assertEqual(EXPECTED_FILES, set(payload["created_files"]))
-        self.assertEqual(50, len(payload["created_files"]))
+        self.assertEqual(48, len(payload["created_files"]))
         self.assertEqual(sorted(payload["created_files"]), payload["created_files"])
         self.assertEqual(
             sorted(payload["created_directories"]), payload["created_directories"]
         )
         self.assertEqual([], payload["kept_files"])
 
-    def test_root_snapshot_keys_are_exactly_41_dirs_and_50_files(self):
+    def test_root_snapshot_keys_are_exactly_41_dirs_and_48_files(self):
         self.init_ok()
         keys = set(snapshot(self.root))
         expected = {directory + "/" for directory in EXPECTED_DIRECTORIES}
         expected |= EXPECTED_FILES
         self.assertEqual(expected, keys)
-        self.assertEqual(91, len(keys))
+        self.assertEqual(89, len(keys))
 
     def test_upload_dependency_structures_exist(self):
         self.init_ok()
@@ -708,7 +712,7 @@ class DryRunTest(InitCaseTestBase):
         payload = self.init_ok(dry_run=True)
         self.assertEqual([], payload["created_directories"])
         self.assertEqual(["证据/证据索引.md"], payload["created_files"])
-        self.assertEqual(49, len(payload["kept_files"]))
+        self.assertEqual(47, len(payload["kept_files"]))
         self.assertEqual(before, snapshot(self.root))
 
     def test_dry_run_with_unrelated_file_still_rejects(self):

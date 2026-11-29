@@ -33,10 +33,10 @@ ARREST = "专案协同/07-抓捕筹备/00-抓捕对象清单.md"
 PLAN = "专案协同/07-抓捕筹备/01-抓捕方案.md"
 GROUP = "专案协同/07-抓捕筹备/02-编组与保障.md"
 LEGAL = "文书/起诉/起诉意见书草稿.md"
-SIGNED = "侦查/收网抓捕/00-收网记录.md"
+SIGNED = "侦查/02-收网抓捕/00-收网记录.md"
 ISSUED = "专案协同/07-抓捕筹备/2026-11-27-抓捕对象清单-发放版.md"
 REPORT = "研判/01-专题研判/A001-测试研判.md"
-QUESTION = "侦查/询问讯问/00-讯问计划.md"
+QUESTION = "侦查/03-询问讯问/00-讯问计划.md"
 
 P_HEADER = sync_docs.P_HEADER
 A_HEADER = sync_docs.A_HEADER

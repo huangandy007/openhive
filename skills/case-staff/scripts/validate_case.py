@@ -160,7 +160,7 @@ ARREST_ROLE = ARREST_HEADER[3]
 INBOX_DIR = "材料/00-待归档/"
 ORIGINAL_RECORDS_DIR = "专案协同/00-原始记录/"
 ORIGINAL_RECORD_MARKER = "已整理"
-ARREST_RECORD = "侦查/收网抓捕/00-收网记录.md"
+ARREST_RECORD = "侦查/02-收网抓捕/00-收网记录.md"
 SUMMARY_TOTAL_KEY = "对象总数"
 SUMMARY_ARRIVED_KEY = "到案人数"
 SUMMARY_AT_LARGE_KEY = "在逃人数"
@@ -214,8 +214,8 @@ FILE_NAME_RULES = {
     "专案协同/07-抓捕筹备/04-对象资料": (NAME_PERSON_RE, lambda name: _claims_id(name, "P")),
     "研判/01-专题研判": (NAME_ANALYSIS_RE, lambda name: _claims_id(name, "A")),
     "研判/02-综合研判": (NAME_ANALYSIS_RE, lambda name: _claims_id(name, "A")),
-    "侦查/询问讯问": (NAME_TRANSCRIPT_RE, lambda name: _claims_keyword(name, "笔录")),
-    "侦查/收网抓捕/04-案后处理": (
+    "侦查/03-询问讯问": (NAME_TRANSCRIPT_RE, lambda name: _claims_keyword(name, "笔录")),
+    "侦查/02-收网抓捕/04-案后处理": (
         NAME_POST_CASE_RE,
         lambda name: _claims_keyword(name, "案后处理清单"),
     ),
