@@ -3,7 +3,7 @@
 契约见 ``docs/superpowers/specs/017-case-staff/contracts/case-staff-commands.md`` §1，
 精确清单见 ``docs/superpowers/specs/017-case-staff/data-model.md`` §1：
 
-- 41 个目录、22 份模板文件、26 份 ``.gitkeep``（合计 48 个文件）；
+- 41 个目录、24 份模板文件、26 份 ``.gitkeep``（合计 50 个文件）；
 - 只把新建 ``案件信息.md`` 中的 ``{{案名}}`` / ``{{案号}}`` 替换成入参，其余模板原样复制；
 - 幂等：已存在文件一律保留、不覆盖，第二次运行 ``created_*`` 为空；
 - 预检失败（退出码 1）与 ``--dry-run`` 都**磁盘零改动**；内部异常退出码 2；
@@ -68,8 +68,10 @@ DIRECTORIES = (
     "法律适用",
 )
 
-# data-model §1.2：初始化写盘的 22 份模板（目标路径，模板文件名）。
+# data-model §1.2：初始化写盘的 24 份模板（目标路径，模板文件名）。
 TEMPLATE_FILES = (
+    ("00-工作区/README.md", "00-工作区-README.template.md"),
+    ("01-展示区/案件索引.md", "案件索引.template.md"),
     ("案件信息.md", "案件信息.template.md"),
     ("AGENTS.md", "AGENTS.template.md"),
     ("变更日志.md", "变更日志.template.md"),

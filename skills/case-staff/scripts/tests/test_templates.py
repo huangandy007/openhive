@@ -1,7 +1,7 @@
-"""29 份案件工作区模板（T002）的结构测试。
+"""31 份案件工作区模板（T002 / T004）的结构测试。
 
 断言对象是「结构」而不是文案（TR-011）：
-- ``assets/`` 精确是 29 份 ``*.template.md``（22 份初始化 + 7 份按需）；
+- ``assets/`` 精确是 31 份 ``*.template.md``（24 份初始化 + 7 份按需）；
 - 每份 UTF-8、无 BOM、非空、有且仅有一个 H1；
 - 关键表头逐列精确相等（列序、标点、全半角都钉住）；
 - 四段式日报、溯源块九项、抓捕对象 12 列、D 表 9 列、阶段看板 8 列；
@@ -19,8 +19,10 @@ import unittest
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ASSETS_DIR = os.path.join(SKILL_DIR, "assets")
 
-# data-model §1.2：初始化时写盘的 22 份模板。
+# data-model §1.2：初始化时写盘的 24 份模板。
 INIT_TEMPLATES = {
+    "00-工作区-README.template.md",
+    "案件索引.template.md",
     "案件信息.template.md",
     "AGENTS.template.md",
     "变更日志.template.md",
@@ -283,12 +285,12 @@ def _block_text(text, name):
 
 
 class TemplateSetTest(unittest.TestCase):
-    def test_assets_contains_exactly_the_29_templates(self):
+    def test_assets_contains_exactly_the_31_templates(self):
         _require_assets_dir()
         self.assertEqual(EXPECTED_TEMPLATES, set(os.listdir(ASSETS_DIR)))
 
-    def test_templates_partition_into_22_init_and_7_on_demand(self):
-        self.assertEqual(22, len(INIT_TEMPLATES))
+    def test_templates_partition_into_24_init_and_7_on_demand(self):
+        self.assertEqual(24, len(INIT_TEMPLATES))
         self.assertEqual(7, len(ON_DEMAND_TEMPLATES))
         self.assertEqual(set(), INIT_TEMPLATES & ON_DEMAND_TEMPLATES)
         self.assertEqual(EXPECTED_TEMPLATES, INIT_TEMPLATES | ON_DEMAND_TEMPLATES)
@@ -431,6 +433,67 @@ class TransferChecklistTest(unittest.TestCase):
     def test_transfer_checklist_has_the_five_groups(self):
         headings = _headings(_read("移送前自检清单.template.md"))
         self.assertEqual({"文书", "证据", "手续", "涉案财物", "在逃人员"}, set(headings))
+
+
+class ThreeZoneTemplatesTest(unittest.TestCase):
+    """T004：工作区 README 与展示区索引占位版的结构。"""
+
+    WORKSPACE_ILLEGAL_CHARS = '\\/:*?"<>|()（）#'
+
+    def test_workspace_readme_explains_the_three_zones(self):
+        text = _read("00-工作区-README.template.md")
+        self.assertEqual(
+            {"三区怎么用", "默认落点", "草稿自由，但有两条硬边界", "收口时才整理"},
+            set(_headings(text)),
+        )
+        rows = _table_after_header(text, ("区", "位置", "放什么", "什么时候动"))
+        self.assertIsNotNone(rows, "三区表缺失")
+        self.assertEqual({"工作区", "展示区", "存放区"}, {row[0] for row in rows})
+        self.assertIn("`00-工作区/`", _section_text(text, "默认落点"))
+
+    def test_workspace_readme_names_the_two_hard_boundaries(self):
+        section = _section_text(
+            _read("00-工作区-README.template.md"), "草稿自由，但有两条硬边界"
+        )
+        for character in self.WORKSPACE_ILLEGAL_CHARS:
+            self.assertIn(character, section, "缺非法字符：%r" % character)
+        self.assertIn("[[fact:", section)
+
+    def test_case_index_uses_the_fixed_five_sections(self):
+        text = _read("案件索引.template.md")
+        self.assertEqual(
+            {
+                "一、家里有什么",
+                "二、要你处理",
+                "三、专题主线",
+                "四、最近变动（按日期倒序，最多 10 条）",
+                "五、人员速览",
+            },
+            set(_headings(text)),
+        )
+        self.assertTrue(text.startswith("# 案件索引 · "))
+
+    def test_case_index_has_the_three_key_tables_and_nine_rows(self):
+        text = _read("案件索引.template.md")
+        overview = _table_after_header(text, ("区", "数量", "构成", "入口"))
+        self.assertIsNotNone(overview, "「一、家里有什么」表缺失")
+        self.assertEqual(
+            ["材料", "证据", "研判", "线索", "印证", "任务", "人员", "文书", "工作区"],
+            [row[0] for row in overview],
+        )
+        self.assertIsNotNone(
+            _table_after_header(text, ("专题", "目的", "状态", "产物", "最近")),
+            "「三、专题主线」表缺失",
+        )
+        self.assertIsNotNone(
+            _table_after_header(text, ("人", "状态", "关联 E", "关联 L")),
+            "「五、人员速览」表缺失",
+        )
+
+    def test_case_index_says_digest_regenerates_it_wholesale(self):
+        text = _read("案件索引.template.md")
+        self.assertIn("整份重生", text)
+        self.assertIn("scripts/digest.py", text)
 
 
 if __name__ == "__main__":

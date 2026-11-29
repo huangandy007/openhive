@@ -1,7 +1,7 @@
 """``init_case.py`` 的行为测试（T004 / TR-002、TR-003）。
 
 断言对象是「行为与集合」而不是文案措辞（TR-011）：
-- 精确集合：41 目录 / 22 模板文件 / 26 ``.gitkeep``（data-model §1）；
+- 精确集合：41 目录 / 24 模板文件 / 26 ``.gitkeep``（data-model §1）；
 - 幂等：第二次 ``created_*`` 为空、既有文件内容哈希不变；
 - 非覆盖：已存在文件记入 ``kept_files``、内容一字不改；
 - ``--dry-run`` 磁盘零改动；
@@ -79,8 +79,10 @@ EXPECTED_DIRECTORIES = {
     "法律适用",
 }
 
-# data-model §1.2：初始化写盘的 22 份模板。
+# data-model §1.2：初始化写盘的 24 份模板。
 EXPECTED_TEMPLATE_FILES = {
+    "00-工作区/README.md",
+    "01-展示区/案件索引.md",
     "案件信息.md",
     "AGENTS.md",
     "变更日志.md",
@@ -531,7 +533,7 @@ class CreationSetTest(InitCaseTestBase):
         payload = self.init_ok(case_name="张三案", case_no="A2026-001")
         created = set(payload["created_files"])
         self.assertEqual(EXPECTED_TEMPLATE_FILES, created & EXPECTED_TEMPLATE_FILES)
-        self.assertEqual(22, len(created & EXPECTED_TEMPLATE_FILES))
+        self.assertEqual(24, len(created & EXPECTED_TEMPLATE_FILES))
 
     def test_exact_gitkeep_file_set_is_created(self):
         payload = self.init_ok()
@@ -539,23 +541,23 @@ class CreationSetTest(InitCaseTestBase):
         self.assertEqual(EXPECTED_GITKEEP_FILES, created & EXPECTED_GITKEEP_FILES)
         self.assertEqual(26, len(created & EXPECTED_GITKEEP_FILES))
 
-    def test_created_files_total_is_48_and_sorted(self):
+    def test_created_files_total_is_50_and_sorted(self):
         payload = self.init_ok()
         self.assertEqual(EXPECTED_FILES, set(payload["created_files"]))
-        self.assertEqual(48, len(payload["created_files"]))
+        self.assertEqual(50, len(payload["created_files"]))
         self.assertEqual(sorted(payload["created_files"]), payload["created_files"])
         self.assertEqual(
             sorted(payload["created_directories"]), payload["created_directories"]
         )
         self.assertEqual([], payload["kept_files"])
 
-    def test_root_snapshot_keys_are_exactly_41_dirs_and_48_files(self):
+    def test_root_snapshot_keys_are_exactly_41_dirs_and_50_files(self):
         self.init_ok()
         keys = set(snapshot(self.root))
         expected = {directory + "/" for directory in EXPECTED_DIRECTORIES}
         expected |= EXPECTED_FILES
         self.assertEqual(expected, keys)
-        self.assertEqual(89, len(keys))
+        self.assertEqual(91, len(keys))
 
     def test_upload_dependency_structures_exist(self):
         self.init_ok()
@@ -592,7 +594,7 @@ class PlaceholderTest(InitCaseTestBase):
     def test_all_templates_are_copied_or_substituted_byte_for_byte(self):
         name, case_no = "张三案", "A2026-001"
         self.init_ok(case_name=name, case_no=case_no)
-        self.assertEqual(22, len(init_case.TEMPLATE_FILES))
+        self.assertEqual(24, len(init_case.TEMPLATE_FILES))
         for target, template in init_case.TEMPLATE_FILES:
             with self.subTest(target=target):
                 expected = read_bytes(os.path.join(ASSETS_DIR, template))
@@ -712,7 +714,7 @@ class DryRunTest(InitCaseTestBase):
         payload = self.init_ok(dry_run=True)
         self.assertEqual([], payload["created_directories"])
         self.assertEqual(["证据/证据索引.md"], payload["created_files"])
-        self.assertEqual(47, len(payload["kept_files"]))
+        self.assertEqual(49, len(payload["kept_files"]))
         self.assertEqual(before, snapshot(self.root))
 
     def test_dry_run_with_unrelated_file_still_rejects(self):
