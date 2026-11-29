@@ -10,9 +10,15 @@ import os
 import re
 import unittest
 
+from scripts import init_case
+
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REFERENCES_DIR = os.path.join(SKILL_DIR, "references")
 SKILL_MD = os.path.join(SKILL_DIR, "SKILL.md")
+ASSETS_DIR = os.path.join(SKILL_DIR, "assets")
+
+# 模板里用反引号写的项目内路径字面量（只查 `侦查/` 开头的）。
+BACKTICK_PATH = re.compile(r"`(侦查/[^`]+)`")
 
 EXPECTED_REFERENCES = {
     "初始化.md",
@@ -191,6 +197,43 @@ class ReferencesTest(unittest.TestCase):
         for name in sorted(EXPECTED_REFERENCES):
             with self.subTest(reference=name):
                 self.assertTrue(_read(os.path.join("references", name)).strip())
+
+
+class AssetPathTest(unittest.TestCase):
+    """模板里的 `侦查/…` 路径字面量必须指向 init_case 实际创建的目录。
+
+    只比较前两段（如 `侦查/02-收网抓捕`），前缀集合从 ``init_case.DIRECTORIES``
+    派生，不另抄一份清单（``#002-06``）。含 ``<…>`` 的占位路径无法做前缀断言，
+    按规则跳过。
+    """
+
+    @staticmethod
+    def _created_prefixes():
+        prefixes = set()
+        for relative in init_case.DIRECTORIES:
+            parts = relative.split("/")
+            if len(parts) >= 2:
+                prefixes.add("/".join(parts[:2]))
+        return prefixes
+
+    def test_template_shenzhen_paths_point_to_created_directories(self):
+        prefixes = self._created_prefixes()
+        offenders = {}
+        for name in sorted(os.listdir(ASSETS_DIR)):
+            if not name.endswith(".template.md"):
+                continue
+            text = _read(os.path.join("assets", name))
+            for literal in BACKTICK_PATH.findall(text):
+                if "<" in literal or ">" in literal:
+                    continue
+                head = "/".join(literal.split("/")[:2])
+                if head not in prefixes:
+                    offenders.setdefault(head, []).append(
+                        "%s: %s" % (name, literal)
+                    )
+        self.assertEqual(
+            {}, offenders, "模板引用了 init_case 未创建的目录前缀：%r" % offenders
+        )
 
 
 if __name__ == "__main__":
