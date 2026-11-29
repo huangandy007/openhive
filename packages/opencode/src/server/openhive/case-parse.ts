@@ -1,7 +1,5 @@
 export * as OpenhiveCaseParse from "./case-parse"
 
-import { readFile, stat } from "node:fs/promises"
-import { basename } from "node:path"
 import { projectDirectory } from "@opencode-ai/auth/workspace"
 import { Database } from "@opencode-ai/core/database/database"
 import { User } from "@opencode-ai/core/user"
@@ -16,7 +14,7 @@ import { applyParseAction, createMaterial, getMaterial, getMaterialByPath, inTra
 import { 读模板行 } from "./case-card-template-store"
 import { 是用户模板id } from "./case-card-template"
 import { 人工解析动作, 该动作可用, isRunning, nextStatus } from "./case-status"
-import { 入队材料, inside, LINK_ESCAPE, realInside } from "./file"
+import { 入队材料, 读项目内文件 } from "./file"
 import { 材料视图 } from "./case-materials"
 import { OpenhivePg } from "./pg"
 import { 成员角色 as 成员角色共享, 项目属主 } from "./project-actor"
@@ -115,43 +113,6 @@ function 是项目内相对路径(path: string): boolean {
   if (path.startsWith("/") || path.startsWith("//") || /^[a-zA-Z]:/.test(path)) return false
   const 段 = path.split("/")
   return 段.every((片) => 片 !== "" && 片 !== "." && 片 !== "..")
-}
-
-interface 磁盘文件 {
-  readonly 绝对: string
-  readonly 字节: Buffer
-  readonly 文件名: string
-}
-
-/**
- * 按需读盘：只有「入队 / 重新解析 / 跳过一份还没有记录的文件」需要字节。
- *
- * 取消与「跳过已有记录」**不碰盘**：文件已经被删了，用户仍然要能取消排队、仍然要能把
- * 一条旧记录标成跳过——把读盘放在动作之前会让这两种操作凭空失败。
- */
-function 读盘文件(
-  deps: Deps,
-  /** 项目的**落点属主**（不是调用者）：共享项目里成员读的是属主那份目录。 */
-  userId: string,
-  projectId: string,
-  path: string,
-): Effect.Effect<磁盘文件 | { readonly 错误: string; readonly code: string; readonly status: number }> {
-  return Effect.gen(function* () {
-    const 项目 = projectDirectory(deps.root, userId, projectId)
-    const 绝对 = inside(项目, path)
-    if (绝对 === undefined) return { 错误: "path 越出了项目目录", code: "bad_request", status: 400 }
-
-    const 信息 = yield* Effect.promise(() => stat(绝对).catch(() => undefined))
-    if (信息 === undefined || !信息.isFile())
-      return { 错误: "盘上找不到这个文件", code: "file_missing", status: 404 }
-
-    if (!(yield* realInside(项目, 绝对)))
-      return { 错误: LINK_ESCAPE, code: "bad_request", status: 400 }
-
-    const 字节 = yield* Effect.promise(() => readFile(绝对).catch(() => undefined))
-    if (字节 === undefined) return { 错误: "盘上找不到这个文件", code: "file_missing", status: 404 }
-    return { 绝对, 字节, 文件名: basename(path) }
-  })
 }
 
 /** 把 `解析冲突` 收成一句话，其余错误照常抛成 500（不吞）。 */
@@ -267,7 +228,7 @@ function handleParse(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
         return ok({ ok: true, status: "已跳过" })
       }
 
-      const 读 = yield* 读盘文件(deps, 属主, projectId, path)
+      const 读 = yield* 读项目内文件(deps.root, 属主, projectId, path)
       if ("错误" in 读) return fail(读.status, 读.错误, 读.code)
 
       const 冲突 = yield* Effect.promise(() =>
@@ -299,7 +260,7 @@ function handleParse(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
     // PDF / 图片 / 音视频仍不在这里（R1）；文本类从计划 4 起走同一个入口。
     if (!可解析材料(path)) return fail(409, "这类文件的解析在后续计划", "not_parseable")
 
-    const 读 = yield* 读盘文件(deps, 属主, projectId, path)
+    const 读 = yield* 读项目内文件(deps.root, 属主, projectId, path)
     if ("错误" in 读) return fail(读.status, 读.错误, 读.code)
 
     const 结果 = yield* Effect.promise(() =>

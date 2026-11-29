@@ -144,6 +144,7 @@ export * as OpenhiveFile from "./file"
  */
 
 import { ownersOf } from "@opencode-ai/auth/project-member"
+import { projectDirectory } from "@opencode-ai/auth/workspace"
 import { User } from "@opencode-ai/core/user"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { Cause, Config as EffectConfig, Effect, Option, Schema } from "effect"
@@ -609,6 +610,53 @@ export function realInside(project: string, existing: string) {
     ])
     if (真项目 === undefined || 真路径 === undefined) return false
     return 真路径 === join(真项目, relative(project, existing))
+  })
+}
+
+interface 磁盘文件 {
+  readonly 绝对: string
+  readonly 字节: Buffer
+  readonly 文件名: string
+}
+
+/**
+ * 项目内相对路径 → **已过三道闸**的文件字节（002 起 `case-parse.ts` 的私有 `读盘文件`，
+ * 2026-11-29 提取到这里供 MCP 工具复用，`LEARNINGS #002-06`：同一前提不写两遍）。
+ *
+ * **按需读盘**：只有「入队 / 重新解析 / 跳过一份还没有记录的文件」需要字节。取消与「跳过已有
+ * 记录」**不碰盘**——文件已经删了，用户仍要能取消排队、仍要能把一条旧记录标成跳过；把读盘放在
+ * 动作之前会让这两种操作凭空失败。所以调用方自己决定何时调它，本函数不预读。
+ *
+ * 闸的顺序是判据的一部分，不许调换：
+ * ① `inside` 纯词法 → 越界 `400 bad_request`；② `stat` 必须是普通文件 → 否则 `404 file_missing`；
+ * ③ `realInside` 真身仍在项目里 → 链接越界 `400 LINK_ESCAPE`；最后才 `readFile`。
+ * ② 排在 ③ 之前：`realpath` 解不出不存在的路径，先 `stat` 才能让「不存在」说它自己那句话。
+ *
+ * 回参二选一：成功是 `{绝对, 字节, 文件名}`，失败是 `{错误, code, status}`——调用方用
+ * `"错误" in 读` 分。`错误` 是给人看的中文句子，`code`/`status` 是 HTTP/MCP 侧的机器判据。
+ */
+export function 读项目内文件(
+  root: string,
+  /** 项目的**落点属主**（不是调用者）：共享项目里成员读的是属主那份目录。 */
+  userId: string,
+  projectId: string,
+  path: string,
+): Effect.Effect<磁盘文件 | { readonly 错误: string; readonly code: string; readonly status: number }> {
+  return Effect.gen(function* () {
+    const 项目 = projectDirectory(root, userId, projectId)
+    const 绝对 = inside(项目, path)
+    if (绝对 === undefined) return { 错误: "path 越出了项目目录", code: "bad_request", status: 400 }
+
+    const 信息 = yield* Effect.promise(() => stat(绝对).catch(() => undefined))
+    if (信息 === undefined || !信息.isFile())
+      return { 错误: "盘上找不到这个文件", code: "file_missing", status: 404 }
+
+    if (!(yield* realInside(项目, 绝对)))
+      return { 错误: LINK_ESCAPE, code: "bad_request", status: 400 }
+
+    const 字节 = yield* Effect.promise(() => readFile(绝对).catch(() => undefined))
+    if (字节 === undefined) return { 错误: "盘上找不到这个文件", code: "file_missing", status: 404 }
+    return { 绝对, 字节, 文件名: basename(path) }
   })
 }
 
