@@ -52,6 +52,12 @@ L_LEDGER = "专案协同/04-线索流转/00-线索台账.md"
 V_LEDGER = "专案协同/05-印证核实/00-印证台账.md"
 P_LEDGER = "专案协同/06-人员与组织/00-人员台账.md"
 D_LEDGER = "文书/00-文书登记表.md"
+# FR-018：展示区索引（路径在本文件内定义，不反向导入 digest 的实现细节）。
+INDEX_FILE = "01-展示区/案件索引.md"
+# 页头第二行固定为 `> 生成于 … ｜ 数据基准 YYYY-MM-DD HH:MM ｜ …`（research R10）。
+INDEX_BASELINE_RE = re.compile(r"数据基准\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})")
+# 新项目占位模板的「数据基准」是 `—`：尚未生成，静默跳过（data-model §8「占位版不误报」）。
+INDEX_PLACEHOLDER_RE = re.compile(r"数据基准\s+—")
 
 M_HEADER = ("M编号", "原文件名", "当前路径", "材料类型", "上传时间", "关联E", "状态", "备注")
 E_HEADER = (
@@ -1421,6 +1427,68 @@ def check_cross_document(ctx, data):
     _check_summary_numbers(ctx, arrest, data)
 
 
+def check_index_freshness(ctx, data):
+    """FR-018 / data-model §4.5：任一台账 mtime 晚于索引页头「数据基准」⇒ 过期 warning。
+
+    只 warning，默认调用不改变退出码（``--strict`` 的既有语义照旧）。
+    页头解析失败只报 ``INDEX_HEADER_UNREADABLE``，不再判 stale；
+    占位模板（``数据基准 —``）是新项目尚未生成的状态，静默跳过（data-model §8）。
+    """
+    if not ctx.ws.isfile(INDEX_FILE):
+        return
+    text = ctx.ws.read(INDEX_FILE)
+    lines = text.splitlines() if text is not None else []
+    header = lines[1] if len(lines) > 1 else ""
+    match = INDEX_BASELINE_RE.search(header)
+    if match is None:
+        # 占位模板的标题与页头之间有空行（页头在第 3 行），故在顶部几行内找占位标记。
+        if any(INDEX_PLACEHOLDER_RE.search(line) for line in lines[:5]):
+            return
+        ctx.add_warning(
+            INDEX_FILE,
+            2,
+            "INDEX_HEADER_UNREADABLE",
+            "索引页头缺「数据基准 YYYY-MM-DD HH:MM」，无法判断是否过期",
+        )
+        return
+    try:
+        baseline = datetime.datetime.strptime(match.group(1), "%Y-%m-%d %H:%M")
+    except ValueError:
+        ctx.add_warning(
+            INDEX_FILE,
+            2,
+            "INDEX_HEADER_UNREADABLE",
+            "索引页头「数据基准」不是合法时间：%s" % match.group(1),
+        )
+        return
+
+    newest_rel = None
+    newest_time = None
+    for rel in REQUIRED_FILES:
+        path = ctx.ws.rel_path(rel)
+        if not os.path.isfile(path):
+            continue
+        try:
+            mtime = datetime.datetime.fromtimestamp(os.path.getmtime(path))
+        except (OSError, OverflowError, ValueError):
+            continue
+        if mtime > baseline and (newest_time is None or mtime > newest_time):
+            newest_rel = rel
+            newest_time = mtime
+    if newest_rel is not None:
+        ctx.add_warning(
+            INDEX_FILE,
+            2,
+            "INDEX_STALE",
+            "索引过期：数据基准 %s，最新台账 %s 修改于 %s"
+            % (
+                baseline.strftime("%Y-%m-%d %H:%M"),
+                newest_rel,
+                newest_time.strftime("%Y-%m-%d %H:%M"),
+            ),
+        )
+
+
 CHECKS = (
     check_required_files,
     check_references,
@@ -1440,6 +1508,7 @@ CHECKS = (
     check_backlog,
     check_overdue,
     check_cross_document,
+    check_index_freshness,
 )
 
 

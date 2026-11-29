@@ -827,5 +827,124 @@ class WarningContractTest(ValidateTestBase):
         )
 
 
+class IndexFreshnessTest(ValidateTestBase):
+    """FR-018 / data-model §4.5：索引页头「数据基准」vs 台账 mtime，只 warning。
+
+    口径：任一存在台账的 ``mtime`` 严格晚于数据基准 ⇒ **恰好一条** ``INDEX_STALE``；
+    页头解析失败 ⇒ ``INDEX_HEADER_UNREADABLE`` 且不判 stale；索引缺失 ⇒ 不报；
+    新项目占位模板（``数据基准 —``）尚未生成 ⇒ 静默跳过（data-model §8「占位版不误报」）。
+    """
+
+    INDEX_FILE = "01-展示区/案件索引.md"
+    BASELINE = datetime.datetime(2026, 11, 29, 10, 0, 0)
+
+    def _write_index_header(self, header_line):
+        write_text(
+            project_path(self.root, self.INDEX_FILE),
+            "# 案件索引 · 测试案件\n"
+            "%s\n"
+            "> 任一台账比本页新 → 说「刷新索引」，先刷新再看\n" % header_line,
+        )
+
+    def _write_generated_header(self, baseline=None):
+        baseline = baseline or self.BASELINE
+        text = baseline.strftime("%Y-%m-%d %H:%M")
+        self._write_index_header(
+            "> 生成于 %s ｜ 数据基准 %s ｜ 由 scripts/digest.py 生成，请勿手改"
+            % (text, text)
+        )
+
+    def _set_required_mtimes(self, when):
+        for rel in validate_case.REQUIRED_FILES:
+            path = project_path(self.root, rel)
+            os.utime(path, (when.timestamp(), when.timestamp()))
+
+    def _touch(self, relative, when):
+        os.utime(
+            project_path(self.root, relative),
+            (when.timestamp(), when.timestamp()),
+        )
+
+    @staticmethod
+    def _freshness_warnings(payload):
+        return [
+            item
+            for item in payload["warnings"]
+            if item["code"] in ("INDEX_STALE", "INDEX_HEADER_UNREADABLE")
+        ]
+
+    def test_newer_ledger_reports_exactly_one_stale_warning_exit_zero(self):
+        self._set_required_mtimes(datetime.datetime(2026, 11, 29, 9, 0, 0))
+        # 两份都更新，仍只许一条（最新那行进 message）。
+        self._touch(M_LEDGER, datetime.datetime(2026, 11, 29, 10, 30, 0))
+        self._touch(T_LEDGER, datetime.datetime(2026, 11, 29, 11, 0, 0))
+        self._write_generated_header()
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code, msg=payload)
+        self.assertEqual([], payload["errors"])
+        found = self._freshness_warnings(payload)
+        self.assertEqual(1, len(found), payload["warnings"])
+        self.assertEqual("INDEX_STALE", found[0]["code"])
+        self.assertEqual(self.INDEX_FILE, found[0]["file"])
+        self.assertEqual(2, found[0]["line"])
+        self.assertIn("2026-11-29 10:00", found[0]["message"])
+        self.assertIn(T_LEDGER, found[0]["message"])
+        self.assertIn("11:00", found[0]["message"])
+
+    def test_broken_header_is_unreadable_and_not_stale(self):
+        self._touch(T_LEDGER, datetime.datetime(2026, 12, 1, 8, 0, 0))
+        self._write_index_header("> 生成于 x")
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code, msg=payload)
+        self.assertEqual([], payload["errors"])
+        found = self._freshness_warnings(payload)
+        self.assertEqual(1, len(found), payload["warnings"])
+        self.assertEqual("INDEX_HEADER_UNREADABLE", found[0]["code"])
+        self.assertEqual(self.INDEX_FILE, found[0]["file"])
+        self.assertEqual(2, found[0]["line"])
+        self.assertNotIn("INDEX_STALE", codes_of(payload["warnings"]))
+
+    def test_invalid_baseline_date_is_unreadable(self):
+        self._write_index_header(
+            "> 生成于 2026-11-29 09:00 ｜ 数据基准 2026-13-40 10:00 ｜ 由 scripts/digest.py 生成，请勿手改"
+        )
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code, msg=payload)
+        self.assertEqual([], payload["errors"])
+        found = self._freshness_warnings(payload)
+        self.assertEqual(1, len(found), payload["warnings"])
+        self.assertEqual("INDEX_HEADER_UNREADABLE", found[0]["code"])
+        self.assertNotIn("INDEX_STALE", codes_of(payload["warnings"]))
+
+    def test_missing_index_reports_nothing(self):
+        os.remove(project_path(self.root, self.INDEX_FILE))
+        self._touch(T_LEDGER, datetime.datetime(2026, 12, 1, 8, 0, 0))
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code, msg=payload)
+        self.assertEqual([], payload["errors"])
+        self.assertEqual([], self._freshness_warnings(payload))
+
+    def test_all_ledgers_older_than_baseline_is_clean(self):
+        self._set_required_mtimes(datetime.datetime(2026, 11, 29, 9, 0, 0))
+        self._write_generated_header()
+        self.run_clean()
+
+    def test_mtime_equal_to_baseline_is_not_stale(self):
+        self._set_required_mtimes(self.BASELINE)
+        self._write_generated_header()
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code, msg=payload)
+        self.assertEqual([], payload["errors"])
+        self.assertEqual([], self._freshness_warnings(payload))
+
+    def test_placeholder_header_is_silent(self):
+        # 新项目占位模板（`数据基准 —`）尚未生成：即使台账更新也不误报（data-model §8）。
+        self._touch(T_LEDGER, datetime.datetime(2099, 1, 1, 0, 0, 0))
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code, msg=payload)
+        self.assertEqual([], payload["errors"])
+        self.assertEqual([], self._freshness_warnings(payload))
+
+
 if __name__ == "__main__":
     unittest.main()
