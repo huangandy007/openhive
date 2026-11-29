@@ -146,6 +146,9 @@ UNLABELED_REASON = "未标注"
 RECENT_LIMIT = 10
 # D 表没有「类型」列，分类只认「路径」的二级目录（契约 §4）。
 DOCUMENT_PURPOSES = ("报捕", "起诉", "内部审批")
+# data-model §4.3 是硬不变量：空状态与畸形路径也必须进桶，不能静默丢弃。
+UNFILLED_STATUS = "未填写"
+UNCLASSIFIED_DOCUMENT = "未分类"
 
 # (行名, 台账前缀, 状态列, 受控状态, 入口路径)；顺序即展示顺序（契约 §4.2）。
 INDEX_ROW_SPECS = (
@@ -196,14 +199,13 @@ def _split_topic(theme):
 
 
 def _histogram(ledger, column, statuses):
-    """状态直方图；受控状态先按展示顺序置零，未知非空值也如实计数（不猜）。"""
+    """状态直方图；受控状态先按展示顺序置零，空值记「未填写」，未知非空值如实计数。"""
     counts = {status: 0 for status in statuses}
     if ledger is None:
         return counts
     for entry in ledger.entries:
-        value = entry.row.get(column, "").strip()
-        if value:
-            counts[value] = counts.get(value, 0) + 1
+        value = entry.row.get(column, "").strip() or UNFILLED_STATUS
+        counts[value] = counts.get(value, 0) + 1
     return counts
 
 
@@ -220,9 +222,8 @@ def _document_histogram(ledger):
     if ledger is None:
         return counts
     for entry in ledger.entries:
-        purpose = _document_purpose(entry.row.get("路径", ""))
-        if purpose:
-            counts[purpose] = counts.get(purpose, 0) + 1
+        purpose = _document_purpose(entry.row.get("路径", "")) or UNCLASSIFIED_DOCUMENT
+        counts[purpose] = counts.get(purpose, 0) + 1
     return counts
 
 

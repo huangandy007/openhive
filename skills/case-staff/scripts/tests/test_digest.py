@@ -295,6 +295,26 @@ class DigestIndexRowsTest(IndexCollectTestBase):
                 msg="%s 行构成之和必须等于总数" % name,
             )
 
+    def test_empty_status_is_bucketed_as_unfilled(self):
+        """空状态不得静默丢弃：显式记入「未填写」，保证构成之和 == 总数。"""
+        append_row(self.root, M_LEDGER, m_row_at("M001", "2026-11-25", "已归档"))
+        append_row(self.root, M_LEDGER, m_row_at("M002", "2026-11-26", ""))
+        rows = self.collect()["index_rows"]
+        self.assertEqual(1, rows["材料"]["构成"]["未填写"])
+        self.assertEqual(2, rows["材料"]["总"])
+        self.assertEqual(2, sum(rows["材料"]["构成"].values()))
+
+    def test_unparseable_document_path_is_bucketed_as_unclassified(self):
+        """畸形 D 路径不得静默丢弃：显式记入「未分类」，保证构成之和 == 总数。"""
+        append_row(self.root, D_LEDGER, d_row_at("D001", "文书/起诉/起诉意见书.md"))
+        append_row(self.root, D_LEDGER, d_row_at("D002", "报捕/提请批准逮捕书.md"))
+        append_row(self.root, D_LEDGER, d_row_at("D003", ""))
+        rows = self.collect()["index_rows"]
+        self.assertEqual(1, rows["文书"]["构成"]["起诉"])
+        self.assertEqual(2, rows["文书"]["构成"]["未分类"])
+        self.assertEqual(3, rows["文书"]["总"])
+        self.assertEqual(3, sum(rows["文书"]["构成"].values()))
+
     def test_composition_value_details(self):
         self.seed()
         rows = self.collect()["index_rows"]
@@ -451,7 +471,11 @@ class DigestRecentTest(IndexCollectTestBase):
         append_row(self.root, L_LEDGER, l_row_at("L001", "2026-11-15"))
         append_row(self.root, V_LEDGER, v_row_at("V001", "2026-11-16"))
         append_row(self.root, D_LEDGER, d_row_at("D001", "文书/起诉/起诉意见书.md", "2026-11-17"))
-        append_row(self.root, T_LEDGER, t_row("T001", "待办", "2026-11-30"))
+        append_row(
+            self.root,
+            T_LEDGER,
+            t_row("T001", status="待办", deadline="2026-11-30"),
+        )
         append_row(self.root, P_LEDGER, p_row_at("P001", "张三", "在逃"))
         recent = self.collect()["recent"]
         self.assertEqual(
