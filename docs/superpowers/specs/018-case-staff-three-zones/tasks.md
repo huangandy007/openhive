@@ -173,7 +173,7 @@ description: "Task list for 018-case-staff-three-zones"
 
 - [x] T015 [US4] 在 `scripts/closeout.py` 实现动作 4–5（A 速览与修订记录 / 收口单追加每日动态）与幂等
   - 入参：manifest（含 `topic`、`summary`）
-  - 出参：A 文件速览块 + 修订行；每日动态追加 `## 收口` 块（含「会话文件夹」「留草稿」两行 + 五问）
+  - 出参：A 文件「修订记录」行（**不写**速览块，速览属第二批）；每日动态追加 `## 收口` 块（含「会话文件夹」「留草稿」两行 + 五问）
   - 验证：`test_closeout.py` —— 五问标题齐全；两个机器行格式可被正则解析；同 manifest 二次 apply 不重复追加；已确认结论文字一字未改
   - 依赖：T014
   - ≈5 min

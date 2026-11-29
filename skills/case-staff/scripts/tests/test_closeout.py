@@ -688,10 +688,27 @@ class PlanOutputTest(CloseoutTestBase):
         self.assertEqual(True, payload["ok"])
         self.assertEqual([], payload["errors"])
         manifest = payload["manifest"]
+        # data-model §6.1/§6.2：字段集合固定，summary 与 ledger 是契约的一部分。
+        self.assertEqual(
+            {
+                "version",
+                "date",
+                "session",
+                "topic",
+                "summary",
+                "items",
+                "confirm_delete",
+                "ledger",
+                "snapshot",
+            },
+            set(manifest),
+        )
         self.assertEqual(1, manifest["version"])
         self.assertEqual(BASE_TEXT, manifest["date"])
         self.assertEqual(SESSION, manifest["session"])
         self.assertEqual(TOPIC, manifest["topic"])
+        self.assertEqual(SUMMARY, manifest["summary"])
+        self.assertEqual([], manifest["ledger"])
         self.assertEqual([], manifest["confirm_delete"])
         self.assertEqual(4, len(manifest["items"]))
         self.assertEqual(

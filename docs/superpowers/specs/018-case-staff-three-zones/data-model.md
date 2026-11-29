@@ -74,7 +74,7 @@
 ### 2.2 约束（脚本可断言）
 
 1. 同一清单内 `文件` 不重复；
-2. `处置=归档` ⇒ `去向` 必须是存在的目录，且 `成为` 非 `—`；
+2. `处置=归档` ⇒ `去向` 必须是存在的目录；文件归档的 `成为` 非 `—`，目录归档的 `成为` 为 `—`（目录内单层文件逐个并入去向目录）；
 3. `处置=留草稿` ⇒ `去向`、`成为` 均为 `—`；
 4. `处置=删除` ⇒ 需要**单独确认**：`apply` 的 `--confirm-delete <source>` 必须覆盖该条（manifest 的 `confirm_delete` 与命令行取并集）；
 5. 无同名 A 专题 ⇒ `处置=归档` 一律拒绝（`NO_TOPIC_TARGET`）；
@@ -228,6 +228,13 @@
     "theme": "张三资金去向",
     "folder": "研判/01-专题研判/A001-张三资金去向"
   },
+  "summary": {
+    "did": "追了 3 层资金",
+    "got": "A001 结论（置信度中）",
+    "missing": ["3 月 5 日另 18 万去向未追"],
+    "decisions": ["是否就李四调一次话单"],
+    "next": "先核李四身份"
+  },
   "items": [
     {
       "source": "00-工作区/2026-11-29-张三资金分析/第一轮分析.md",
@@ -249,6 +256,9 @@
     }
   ],
   "confirm_delete": [],
+  "ledger": [
+    {"ledger": "A", "fields": {"日期": "2026-11-29", "主题/问题": "李四资金流向"}}
+  ],
   "snapshot": [
     {"path": "00-工作区/2026-11-29-张三资金分析/第一轮分析.md", "sha256": "…"},
     {
@@ -269,9 +279,11 @@
 | `version` | 固定 `1`；未知版本 → 拒绝 |
 | `session` | 必须是 `00-工作区/` 下一级目录名，且为**单段**：不含 `/`，不得是 `.` / `..` |
 | `topic` | 可为 `null`；非空时 `folder` 必须存在且与 `id` 前缀一致 |
+| `summary` | 五问对象 `{did, got, missing[], decisions[], next}`；给了 `--decisions` 而缺它 ⇒ `SUMMARY_MISSING`（草稿模式只记 warning）；动作 4 / 5 消费 |
 | `items[].source` | 相对项目根；必须位于 `00-工作区/<session>/` 或项目根（散落文件） |
 | `items[].disposal` | 三值枚举 |
 | `confirm_delete` | 已单独确认删除的 source 列表；`apply` 时与 `--confirm-delete` 取并集，并集必须覆盖全部 `disposal=删除` 条目 |
+| `ledger` | 待追加的台账草稿行数组，每项 `{ledger, fields}`；`ledger` ∈ `A/L/E/T`，`fields` 的键必须在对应表头内、不得手填编号列；动作 2 / 3 消费 |
 | `snapshot` | `plan` 生成时对每个 source 的 `sha256`（文件）或目录内容哈希（目录）；目录条目另带 `files`：目录内文件相对路径（`/` 分隔）+ sha256 的数组，按 `path` 排序，供 `apply` 在目录已展开归位后逐文件核对 |
 
 ### 6.3 `apply` 的六动作与写入物
@@ -281,7 +293,7 @@
 | 1 | 归位 | 文件：`os.replace` 移动；目录：目录内单层文件逐个 `os.replace` 并入去向目录，成功后删空源目录；目录内目标同名先整体拒绝（`TARGET_EXISTS`，一件不搬） | 文件：源不存在 + 目标同哈希；目录：源不存在 + snapshot `files` 每项在 `target/<path>` 同哈希（空 `files` 不算完成） |
 | 2 | 编号 | 需要新编号时用 `ids.allocate_id`（读→重读）；写入台账同上 | 台账已有该行内容 |
 | 3 | 台账草稿 | 追加 A/L/E/T 行（状态受控值） | 同上 |
-| 4 | A 速览与修订 | 写 A 文件「速览」块 + 修订记录行 | 同日期同摘要已存在 ⇒ 跳过 |
+| 4 | A 速览与修订 | **只**在 A 文件「研判溯源」块的「修订记录」单元格追加 `YYYY-MM-DD <摘要>`；**不**新建、不改写 `## 速览`（速览块属第二批） | 同日期同摘要已存在 ⇒ 跳过 |
 | 5 | 收口单 | 追加 `## 收口` 块到当日每日动态 | 同日同 session 的块已存在 ⇒ 跳过 |
 | 6 | 索引与校验 | 调 `digest.run` 重生成；调 `validate_case` | 索引照常重生成（幂等天然成立） |
 
@@ -312,6 +324,7 @@
 | `INDEX_STALE` | warning | 任一台账 mtime > 索引页头数据基准 | FR-018 |
 | `INDEX_HEADER_UNREADABLE` | warning | 索引存在但页头解析失败 | 新项目占位版不误报 |
 | `WORKSPACE_FACT_MARKER` | warning | `00-工作区/` 下文件正文含 `[[fact:` | FR-010；`00-工作区/README.md` 豁免（见下） |
+| `CASE_NAME_MISSING` | warning | `案件信息.md` 基本信息缺「案件名称」或为空 | 索引标题回落「未命名案件」；`digest._case_name` 产生 |
 | `SYMLINK_OUTSIDE` | error | 项目内（含 `00-工作区/`）存在指向项目根之外的符号链接 / junction | FR-008；与 `init_case.find_symlinks_outside` 同一实现 |
 | `NAME_ILLEGAL` | error | 工作区仍拦非法字符与 win32 保留名（不查白名单 / 禁用词 / 编号规则）；专题文件夹内产物须 `YYYY-MM-DD-内容.md`、非 `.md` 须进 `图表/` | FR-008 / FR-040；复用既有码 |
 | `LEGACY_LAYOUT` | warning | 检测到旧布局目录（`侦查/落地侦查` 等 6 个） | FR-058，第三批，**当前未实现** |
