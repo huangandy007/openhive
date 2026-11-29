@@ -228,6 +228,9 @@ ILLEGAL_NAME_CHARS = frozenset(' \\/:*?"<>|()（）#')
 # 命名上只保留非法字符与 Windows 保留名；越界符号链接由 ``check_symlinks`` 全线拦截。
 WORKSPACE_DIR = "00-工作区"
 
+# FR-010：平台事实标记只该出现在最终位置；工作区草稿里出现只提示，不阻断。
+WORKSPACE_FACT_MARKER = "[[fact:"
+
 DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -1166,6 +1169,33 @@ def check_naming(ctx, data):
             _check_file_name(ctx, rel_dir, name)
 
 
+def check_workspace_markers(ctx, data):
+    """FR-010：工作区正文含 `[[fact:` ⇒ 每个命中文件一条非阻断 warning。
+
+    工作区允许随手落笔，但平台事实标记只该出现在最终位置；这里只提示，
+    按既有语义由 ``--strict`` 判失败。读不成 UTF-8 的二进制文件静默跳过。
+    """
+    base = ctx.ws.rel_path(WORKSPACE_DIR)
+    # 工作区 README 是 init 生成的规则说明，正文含示例 `[[fact:`（FR-004 / plan:170），
+    # 与引用扫描豁免 README 同理，不算草稿。
+    readme = WORKSPACE_DIR + "/README.md"
+    for full in _walk_files(base):
+        if os.path.basename(full).startswith("."):
+            continue
+        rel = _project_relative(full, ctx.ws.root)
+        if rel == readme:
+            continue
+        text = ctx.ws.read(rel)
+        if text is None or WORKSPACE_FACT_MARKER not in text:
+            continue
+        ctx.add_warning(
+            rel,
+            0,
+            "WORKSPACE_FACT_MARKER",
+            "工作区正文含 %s 标记，收口时请迁到最终位置" % WORKSPACE_FACT_MARKER,
+        )
+
+
 def _count_inbox_files(ctx):
     count = 0
     base = ctx.ws.rel_path(INBOX_DIR.rstrip("/"))
@@ -1406,6 +1436,7 @@ CHECKS = (
     check_stages,
     check_symlinks,
     check_naming,
+    check_workspace_markers,
     check_backlog,
     check_overdue,
     check_cross_document,

@@ -363,6 +363,78 @@ class WorkspaceExemptionTest(ValidateTestBase):
         self.run_clean()
 
 
+class WorkspaceFactMarkerTest(ValidateTestBase):
+    """FR-010 / data-model §8：工作区正文的 `[[fact:` 只出非阻断 warning。"""
+
+    SESSION = "00-工作区/2026-11-29-张三资金分析/"
+    MARKER = "[[fact:张三-2026-03-05-取现40万]]"
+
+    @staticmethod
+    def _marker_warnings(payload):
+        return [
+            item
+            for item in payload["warnings"]
+            if item["code"] == "WORKSPACE_FACT_MARKER"
+        ]
+
+    def test_marker_in_workspace_is_one_warning_and_exit_zero(self):
+        rel = self.SESSION + "第一轮分析.md"
+        write_text(project_path(self.root, rel), "正文\n" + self.MARKER + "\n")
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code)
+        self.assertEqual([], payload["errors"])
+        found = self._marker_warnings(payload)
+        self.assertEqual(1, len(found), payload["warnings"])
+        self.assertEqual(rel, found[0]["file"])
+        self.assertEqual(0, found[0]["line"])
+
+    def test_workspace_without_marker_is_clean(self):
+        write_text(project_path(self.root, self.SESSION + "思路.md"), "随手记。\n")
+        self.run_clean()
+
+    def test_generated_workspace_readme_is_not_flagged(self):
+        # README 是 init 生成的规则说明，正文含示例 `[[fact:`（FR-004 / plan:170）。
+        self.assertTrue(os.path.isfile(project_path(self.root, "00-工作区/README.md")))
+        self.run_clean()
+
+    def test_each_hit_file_gets_one_warning(self):
+        first = self.SESSION + "甲.md"
+        second = self.SESSION + "乙/乙.md"
+        write_text(project_path(self.root, first), self.MARKER + "\n" + self.MARKER + "\n")
+        write_text(project_path(self.root, second), "前文\n" + self.MARKER + "\n")
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code)
+        self.assertEqual(2, len(self._marker_warnings(payload)), payload["warnings"])
+
+    def test_marker_warning_fails_strict_mode(self):
+        write_text(
+            project_path(self.root, self.SESSION + "第一轮分析.md"),
+            self.MARKER + "\n",
+        )
+        code, payload, _ = call_json(self.root, ["--strict"])
+        self.assertEqual(1, code)
+        self.assertEqual([], payload["errors"])
+        self.assertEqual(1, len(self._marker_warnings(payload)))
+
+    def test_marker_outside_workspace_is_not_reported(self):
+        # 存放区正文的 `[[fact:` 不属于本规则；用例同时钉住它不误报。
+        write_text(project_path(self.root, "材料/99-其他/说明.txt"), self.MARKER + "\n")
+        append_row(self.root, M_LEDGER, m_row())
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code)
+        self.assertEqual([], payload["errors"])
+        self.assertEqual([], self._marker_warnings(payload))
+
+    def test_binary_workspace_file_is_skipped_silently(self):
+        path = project_path(self.root, self.SESSION + "截图.bin")
+        directory = os.path.dirname(path)
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+        with open(path, "wb") as handle:
+            handle.write(b"\xff\xfe" + self.MARKER.encode("utf-8"))
+        self.run_clean()
+
+
 class SymlinkCheckTest(ValidateTestBase):
     """FR-008：校验器必须拦指向项目根之外的符号链接（SYMLINK_OUTSIDE）。"""
 
