@@ -1745,10 +1745,53 @@ class ApplySnapshotTest(ApplyTestBase):
 
     def test_snapshot_paths_with_windows_separators_are_normalized(self):
         manifest = self.make_manifest()
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
         for entry in manifest["snapshot"]:
             entry["path"] = entry["path"].replace("/", "\\")
+        with mock.patch.object(
+            closeout.digest, "run", return_value=(0, {"ok": True})
+        ), mock.patch.object(
+            closeout.validate_case, "run", return_value=(0, {"ok": True})
+        ):
+            status, first = self.call_apply(manifest)
+        self.assertEqual(0, status, msg=first)
+        # 同口径必须贯穿动作 1 的幂等判据：二次 apply 不得报 TARGET_EXISTS。
+        with mock.patch.object(
+            closeout.digest, "run", return_value=(0, {"ok": True})
+        ), mock.patch.object(
+            closeout.validate_case, "run", return_value=(0, {"ok": True})
+        ):
+            status, second = self.call_apply(manifest)
+        self.assertEqual(0, status, msg=second)
+        self.assertIsNone(second["failed"])
+        self.assertEqual(
+            ["A 速览与修订（已完成）", "收口单（已完成）", "索引与校验（通过）"],
+            second["done"][3:],
+        )
+
+    def test_mixed_structure_error_wins_over_changed_hash(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        manifest = self.make_manifest(
+            items=[
+                self.archive_item(),
+                item(
+                    SESSION_REL + "/李四账户截图",
+                    target=TOPIC_FOLDER + "/图表",
+                    become=None,
+                    disposal=ARCHIVE,
+                ),
+            ]
+        )
+        manifest["items"][1]["target"] = "../x"
+        write_text(
+            project_path(self.root, SESSION_REL + "/第一轮分析.md"), "分析被改了\n"
+        )
+        before = tree_snapshot(self.root)
         status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
-        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("清单复检", payload["failed"]["step"])
+        self.assertEqual("PATH_OUTSIDE", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
 
 
 class ApplyIndexStepTest(ApplyTestBase):

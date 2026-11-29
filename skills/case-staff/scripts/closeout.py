@@ -816,7 +816,12 @@ def _confirmation_set(raw):
 
 
 def _snapshot_hashes(manifest):
-    """manifest.snapshot → ``{path: sha256}``；结构不合法时按空表（T016 会复检）。"""
+    """manifest.snapshot → ``{path: sha256}``；结构不合法时按空表（T016 会复检）。
+
+    路径与 ``_snapshot_problem`` 同口径归一（``\\`` → ``/``），否则 manifest
+    里带反斜杠的 snapshot 会让动作 1 的幂等判据查不到哈希，二次 apply 误报
+    ``TARGET_EXISTS``。
+    """
     hashes = {}
     raw = manifest.get("snapshot")
     if not isinstance(raw, list):
@@ -824,9 +829,9 @@ def _snapshot_hashes(manifest):
     for entry in raw:
         if not isinstance(entry, dict):
             continue
-        path = entry.get("path")
+        path = _normalize_ref(entry.get("path"))
         value = entry.get("sha256")
-        if isinstance(path, str) and isinstance(value, str):
+        if path and isinstance(value, str):
             hashes[path] = value
     return hashes
 
