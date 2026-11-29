@@ -31,6 +31,7 @@ import {
 import type { BackupJob, BackupPreview, BackupSnapshot, BackupSnapshotDetail } from "@/project/openhive-backup"
 import { type ProjectData } from "@/project/project-data"
 import {
+  文件清单请求,
   请求文件清单,
   set文件清单请求,
   setProjectFiles,
@@ -7149,5 +7150,69 @@ describe("016 组件接进工作台（T021 / R3b 注入缝）", () => {
       setCurrentProject(undefined)
       setProjectFiles(undefined)
     }
+  })
+})
+
+/**
+ * **首页槽接案件概览**（019 US1 / T005，契约 `frontend-seams.md` §2）。
+ *
+ * 判据只有一条：`是案件项目(清单)`（清单含 `案件信息.md`）。这一节钉的是**接线**：
+ * 传送进来的上游路由页在中栏**不再出现**（不是被盖住、藏起来），普通项目则一字不动。
+ *
+ * ⚠️ 清单是**模块级缝**：`setCurrentProject` 必须**先**写（换项目那一刻 effect 会清一次清单），
+ * 之后才 `setProjectFiles`——顺序反过来会被清掉（同本文件 822 行那条注释）。
+ */
+describe("首页槽接案件概览（019 T005）", () => {
+  beforeEach(() => {
+    setCurrentProject(undefined)
+    setProjectFiles(undefined)
+    set文件清单请求(0)
+  })
+
+  /** 概览在不在？——返回**布尔**（`#013-12`：断节点会把整轮测试挂哑）。 */
+  const 概览在 = (host: HTMLElement) => host.querySelector("[data-component='case-overview']") !== null
+  const 有文本 = (host: HTMLElement, 文本: string) => (host.textContent ?? "").includes(文本)
+
+  test("首页可见 + 清单含「案件信息.md」⇒ 中栏换成案件概览，上游页面不再出现", async () => {
+    const host = mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["案件信息.md", "01-展示区/案件索引.md"])
+    await 冲一遍()
+
+    expect(概览在(host)).toBe(true)
+    expect(有文本(host, "上游路由页")).toBe(false)
+  })
+
+  test("普通项目（清单不含「案件信息.md」）⇒ 中栏保持上游页面", async () => {
+    const host = mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["资料/话单.csv"])
+    await 冲一遍()
+
+    expect(概览在(host)).toBe(false)
+    expect(有文本(host, "上游路由页")).toBe(true)
+  })
+
+  test("清单未回 + 首页可见 ⇒ 上游页面原样，并拨一次清单请求", async () => {
+    const 之前 = 文件清单请求()
+    const host = mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)
+    await 冲一遍()
+
+    expect(概览在(host)).toBe(false)
+    expect(有文本(host, "上游路由页")).toBe(true)
+    expect(文件清单请求() - 之前).toBe(1)
+  })
+
+  test("不传 首页可见 ⇒ 与今天一致：上游页面原样，不出现案件概览", async () => {
+    const host = mount(() => <WorkspaceEntry>上游路由页</WorkspaceEntry>)
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["案件信息.md", "01-展示区/案件索引.md"])
+    await 冲一遍()
+
+    expect(概览在(host)).toBe(false)
+    expect(有文本(host, "上游路由页")).toBe(true)
   })
 })

@@ -55,6 +55,7 @@ import {
   项目文件被截断,
   文件清单请求,
   projectFiles,
+  请求文件清单,
   setProjectFiles,
   set项目文件被截断,
 } from "@/project/project-files"
@@ -65,6 +66,7 @@ import { 安装预热, 造预热 } from "@/project/tree-warm"
 import { SidebarTabs, type SidebarTabKey } from "@/project/sidebar-tabs"
 import { RAIL_ENTRIES } from "@/rail/entries"
 import { Rail } from "@/rail/rail"
+import { CaseOverview, 是案件项目 } from "./case-overview"
 import { currentUser } from "./current-user"
 import { ThreePane } from "./three-pane"
 import { workspaceView } from "./workspace-view"
@@ -164,6 +166,20 @@ export interface WorkspaceEntryProps {
    * 传现成的 boolean 会把中栏冻在首次渲染那一刻的判断上。
    */
   routePageVisible?: () => boolean
+  /**
+   * 当前路由是不是**首页**（`/`）；省略 = 不是。用来决定中栏 children 槽画什么（019 T005）。
+   *
+   * 判据（契约 `019-case-staff-phase2/contracts/frontend-seams.md` §2）：首页可见 **且**
+   * 清单证明是案件项目（`是案件项目(清单)`）⇒ 槽里换成案件概览；其余一律是上游路由页原样。
+   * 清单还没回来（`undefined`）时**保持原样**、不闪「普通项目」的判断，同时拨一次
+   * `请求文件清单()`——那正是首页这条路径没人看文件树、按需取数会把它饿成空列表的场景。
+   *
+   * **为什么判定算在外面**（与 `routePageVisible` 同因）：本组件被 `workspace-entry.test.tsx`
+   * **裸挂**（无 Router），在它里面 `useLocation()` 会当场抛。生产入口是 `pages/layout-new.tsx`。
+   *
+   * **形状是访问器**（同 `routePageVisible`）：切换路由时要能变。
+   */
+  首页可见?: () => boolean
   /**
    * 图标栏底部「系统设置」被点时的动作：**开设置对话框**（2026-10-09 用户下达的 #3）。
    *
@@ -285,6 +301,19 @@ export function WorkspaceEntry(props: ParentProps<WorkspaceEntryProps>) {
 function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
   const center = useCenterTabs()
   const 问大文件 = useBigFileAsk()
+  /**
+   * 首页槽要展示的案件（019 T005）：只在「正看着首页」且清单证明是案件项目时才有值。
+   *
+   * 清单未回（`undefined`）⇒ `是案件项目` 返回 `false` ⇒ 保持上游页面原样，不闪判断
+   * （契约 §2 的表格第三行）。`id` 必须真的在：没有它取不了索引，宁可不动（同「无项目不替换」）。
+   */
+  const 首页案件 = () => {
+    if (props.首页可见?.() !== true) return undefined
+    const 项目 = currentProject()
+    if (!项目?.id) return undefined
+    if (!是案件项目(projectFiles())) return undefined
+    return { id: 项目.id }
+  }
   /**
    * 左栏文件树的「打开」（2026-10-12）：闸门在 `center/open-file.ts`（纯模块、单测覆盖），
    * 这里只把真实的四件依赖接上去。三条闭包**在每次调用时读一次 `activePane()`**，
@@ -746,6 +775,20 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
       set项目文件被截断(结果.truncated)
       set文件清单态("ready")
     })
+  })
+
+  /**
+   * 首页可见、清单却还没回来 ⇒ 拨一次「现在就要清单」（019 T005）。
+   *
+   * 首页槽要判「这个项目是不是案件项目」只能靠清单；而按需取数只在文件页签可见 / 目标选择器
+   * 开着 / 组件外有人要时才发（上面的文件 effect）——首页路径不一定停在文件页签，不拨这一下
+   * 就会被饿成 `undefined`，首页永远判不出「是案件项目」。
+   *
+   * 只读**两个**信号：`props.首页可见?.()` 与 `projectFiles()`。**刻意不读 `文件清单请求()`**：
+   * 下面就是拨它的地方，读了就自己触发自己。清单回来后本 effect 再跑一次，条件不再成立。
+   */
+  createEffect(() => {
+    if (props.首页可见?.() === true && projectFiles() === undefined) 请求文件清单()
   })
 
   /**
@@ -2559,7 +2602,22 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                 </div>
               }
             >
-              {props.children}
+              {/* 首页槽（019 T005）：首页 + 案件项目 ⇒ 直接看索引；其余（含清单未回）⇒ 上游页面原样。
+                  判据只有 `是案件项目` 一处（`case-overview.tsx`），这里不另写 `includes("案件信息.md")`。 */}
+              {(() => {
+                const 案件 = 首页案件()
+                if (!案件) return props.children
+                return (
+                  <CaseOverview
+                    projectId={案件.id}
+                    索引存在={projectFiles()?.includes("01-展示区/案件索引.md") === true}
+                    load={props.loadFile}
+                    onOpen={(路径) =>
+                      center.open({ module: center.module() ?? "project", title: 末段(路径), path: 路径 })
+                    }
+                  />
+                )
+              })()}
             </CenterSplit>
           )}
         </ThreePane>

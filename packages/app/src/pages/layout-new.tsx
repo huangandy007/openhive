@@ -229,6 +229,10 @@ export default function NewLayout(props: ParentProps) {
             // `routeSessionID` 只认生产那一种形态（`/server/<key>/session/<id>`），其余路由一律
             // `undefined` ⇒ 中栏照旧露上游页面，行为与加这一行之前逐字相同。
             routePageVisible={() => routeSessionID(location.pathname) === undefined}
+            // 【保留的定制 · 同步上游时不要丢】（019 T005）：中栏首页槽。路由是 `/` 时
+            // `WorkspaceEntry` 自己判「是不是案件项目」并换成案件概览；普通项目照旧露上游页面。
+            // 判据只在这里算——`WorkspaceEntry` 不读 Router（同 `routePageVisible` 那条）。
+            首页可见={() => location.pathname === "/"}
             // ⚠️ openhive 定制（2026-10-09 #3 设置迁到 rail）：这是要保留的定制。
             // 图标栏底部那颗「系统设置」的动作——在本层取（要 Router ＋ DialogProvider），
             // 往里只传值（`WorkspaceEntry` 不读 Router）。
