@@ -39,6 +39,8 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 1. 读 `references/内勤工作流.md` 的「收口：一次分析结束」。
 2. 先 `plan`：`python scripts/closeout.py plan --root <项目根> --session <00-工作区 下的会话文件夹> [--decisions decisions.json] [--date YYYY-MM-DD] --json`。
    `plan` **零写入**，只产出归档清单与 manifest；清单先给人看，人确认后才进入下一步。
+   没有同名 A 专题时，清单给「留草稿 / 先立 A / 删除」三选项（不直接给目录去向）；
+   选「先立 A」时按 `references/内勤工作流.md` 的步骤新建 A 正本与同名文件夹，再重跑 `plan`。
 3. 再 `apply`：`python scripts/closeout.py apply --root <项目根> --manifest <manifest.json> --confirm [--confirm-delete <source> …] --date YYYY-MM-DD --json`。
    六个动作顺序固定（归位 → 编号 → 台账草稿 → 修订记录 → 收口单 → 索引与校验），失败即停、不自动回滚。
 4. `处置=删除` 的每一项都必须经人**单独确认**后传 `--confirm-delete`；未覆盖即 `DELETE_NOT_CONFIRMED`，零写入退出。

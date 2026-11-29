@@ -476,6 +476,18 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_
         summary = None
 
     topic_ready = _topic_ready(ws, topic)
+    if not topic_ready and not topic_broken:
+        # FR-027：本次工作没有同名 A 专题 ⇒ 处置只给 留草稿 / 先立 A / 删除，
+        # 清单必须把「先立 A」作为选项说出来（R2-1）。建 A 正本与目录由人确认后
+        # 执行，plan 本身仍零写入。
+        warnings.append(
+            _finding(
+                "NO_TOPIC_OPTIONS",
+                topic["folder"] if topic else WORKSPACE_ROOT + "/" + session_name,
+                "无同名 A 专题：处置可选 留草稿 / 先立 A / 删除；"
+                "先立 A 请先建 A 正本与同名文件夹后重跑 plan",
+            )
+        )
     raw_items = decisions.get("items")
     if not isinstance(raw_items, list):
         errors.append(
@@ -833,6 +845,12 @@ def _render_checklist(session_name, date_text, topic, items, warnings):
             ),
         ]
     )
+    no_topic = [
+        finding for finding in warnings if finding["code"] == "NO_TOPIC_OPTIONS"
+    ]
+    if no_topic:
+        # 与 warnings 共用同一句（`#002-06`：同一前提只写一份措辞）。
+        lines.append(no_topic[0]["message"])
     deletes = [item["source"] for item in items if item["disposal"] == DELETE]
     if deletes:
         lines.append("删除需单独确认：%s" % "、".join(deletes))

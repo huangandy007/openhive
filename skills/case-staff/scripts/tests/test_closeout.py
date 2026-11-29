@@ -638,6 +638,49 @@ class PlanOutputTest(CloseoutTestBase):
             summary=SUMMARY,
         )
 
+    def test_checklist_offers_create_topic_option_without_topic(self):
+        # FR-027 / R2-1：无同名 A 专题时，清单必须给出「先立 A」选项。
+        decisions = self.decisions(
+            [
+                item(SESSION_REL + "/思路.md", disposal=DRAFT),
+                item(SESSION_REL + "/第一轮分析.md", disposal=DRAFT),
+            ],
+            topic=None,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        self.assertIn("先立 A", payload["checklist_markdown"])
+        self.assertTrue(
+            any(w.startswith("NO_TOPIC_OPTIONS：") for w in payload["warnings"]),
+            msg=payload["warnings"],
+        )
+
+    def test_checklist_offers_create_topic_option_when_same_name_a_missing(self):
+        os.remove(project_path(self.root, TOPIC_FILE))
+        decisions = self.decisions(
+            [item(SESSION_REL + "/第一轮分析.md", disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        self.assertIn("先立 A", payload["checklist_markdown"])
+
+    def test_checklist_omits_create_topic_option_when_topic_ready(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/思路.md", disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        self.assertNotIn("先立 A", payload["checklist_markdown"])
+        self.assertFalse(
+            any(w.startswith("NO_TOPIC_OPTIONS：") for w in payload["warnings"]),
+            msg=payload["warnings"],
+        )
+
     def test_manifest_shape(self):
         os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
         status, payload = self.call_plan(self._full_decisions())
