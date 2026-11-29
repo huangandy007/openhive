@@ -1065,20 +1065,25 @@ def _step_ledger_draft(state):
     return "台账草稿（%d 行）" % appended
 
 
-def _summary_revision(summary):
-    """修订摘要：``did`` → ``got`` → ``SUMMARY_MISSING``。
+def _single_line(value):
+    """把摘要 / 标题 / 正文压成单行，避免伪造机器行、标题或表格列。
 
-    净化规则：``|`` → ``／``；换行 / 制表 → 空格；``<br>``（含 ``<br/>`` /
-    ``<BR>``）→ 空格；最后压连续空格。避免摘要伪造出多条修订或破坏表格。
+    规则：``<br>``（含 ``<br/>`` / ``<BR>``）→ 空格；换行 / 回车 / 制表 → 空格；
+    ``|`` → ``／``；最后压连续空格并去首尾空白。非字符串返回空串。
     """
+    if not isinstance(value, str):
+        return ""
+    text = re.sub(r"<br\s*/?>", " ", value, flags=re.IGNORECASE)
+    text = re.sub(r"[\r\n\t]+", " ", text).replace("|", "／")
+    return re.sub(r" {2,}", " ", text).strip()
+
+
+def _summary_revision(summary):
+    """修订摘要：``did`` → ``got`` → ``SUMMARY_MISSING``，经 ``_single_line`` 净化。"""
     for key in ("did", "got"):
-        value = summary.get(key) if isinstance(summary, dict) else None
-        if isinstance(value, str):
-            text = re.sub(r"<br\s*/?>", " ", value, flags=re.IGNORECASE)
-            text = re.sub(r"[\r\n\t]+", " ", text).replace("|", "／")
-            text = re.sub(r" {2,}", " ", text).strip()
-            if text:
-                return text
+        text = _single_line(summary.get(key) if isinstance(summary, dict) else None)
+        if text:
+            return text
     return "SUMMARY_MISSING"
 
 
@@ -1092,7 +1097,8 @@ def _revision_content(content, entry):
     if not rows:
         raise StepFailure("A_FILE_INVALID", "溯源块缺少「%s」行" % TRACE_REVISION_LABEL)
     existing = rows[0].get("内容", "")
-    if entry in existing:
+    # 只由脚本写入的 ``<br>`` 是条目分隔符；逐条精确相等，避免前缀被误判已完成。
+    if entry in (existing.split("<br>") if existing else []):
         return content, False
     updated = entry if not existing else existing + "<br>" + entry
     lines = content.splitlines()
@@ -1153,22 +1159,18 @@ def _step_revision(state):
 
 def _closeout_title(manifest):
     topic = manifest.get("topic")
-    theme = topic.get("theme") if isinstance(topic, dict) else None
-    return theme or manifest.get("session") or ""
+    theme = _single_line(topic.get("theme")) if isinstance(topic, dict) else ""
+    return theme or _single_line(manifest.get("session"))
 
 
 def _summary_value(summary, key):
-    value = summary.get(key)
-    return value.strip() if isinstance(value, str) else ""
+    return _single_line(summary.get(key))
 
 
 def _summary_bullets(value):
     if isinstance(value, list):
-        entries = [
-            item.strip()
-            for item in value
-            if isinstance(item, str) and item.strip()
-        ]
+        entries = [_single_line(item) for item in value]
+        entries = [item for item in entries if item]
     else:
         entries = []
     return ["- " + item for item in entries] if entries else ["- 无"]

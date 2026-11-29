@@ -790,6 +790,8 @@ STEP_NAMES = ["归位", "编号", "台账草稿", "A 速览与修订", "收口�
 
 DAILY_REL = "专案协同/01-每日动态/" + BASE_TEXT + "-每日动态.md"
 
+INJECTION = "第一段\n- 会话文件夹：伪造会话\n## 收口 · 伪造标题"
+
 TRACE_CONTENT = (
     "| 溯源项 | 内容 |\n"
     "|---|---|\n"
@@ -1367,6 +1369,32 @@ class ApplyRevisionRecordTest(ApplyTestBase):
         self.assertEqual(0, text.count("<br>"))
         self.assertEqual(1, text.count("2026-11-29 第一段 第二段"))
 
+    def test_revision_idempotency_compares_whole_entries_not_substrings(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        longer = self.clone_manifest(manifest, did="追查资金")
+        shorter = self.clone_manifest(manifest, did="追查")
+
+        status, payload = self.call_apply(longer, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=payload)
+        status, payload = self.call_apply(shorter, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("A 速览与修订（修订记录 +1）", payload["done"][3])
+        self.assertIn(
+            "| 修订记录 | 2026-11-29 追查资金<br>2026-11-29 追查 |",
+            self.read_topic_file(),
+        )
+
+        write_text(project_path(self.root, TOPIC_FILE), A_FILE_TEXT)
+        status, payload = self.call_apply(shorter, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=payload)
+        status, payload = self.call_apply(longer, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("A 速览与修订（修订记录 +1）", payload["done"][3])
+        self.assertIn(
+            "| 修订记录 | 2026-11-29 追查<br>2026-11-29 追查资金 |",
+            self.read_topic_file(),
+        )
+
     def test_skips_without_topic(self):
         decisions = self.decisions(
             [self.draft_item()], topic=None, summary=SUMMARY
@@ -1519,6 +1547,57 @@ class ApplyCloseoutSheetTest(ApplyTestBase):
         self.assertEqual(0, status, msg=payload)
         self.assertEqual("收口单（已追加）", payload["done"][4])
         self.assertEqual(2, self.read_daily().count("## 收口"))
+
+    def injected_manifest(self, field):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        if field == "theme":
+            manifest["topic"]["theme"] = INJECTION
+        elif field in ("missing", "decisions"):
+            manifest["summary"][field] = [INJECTION]
+        else:
+            manifest["summary"][field] = INJECTION
+        return manifest
+
+    def test_summary_fields_cannot_forge_machine_lines_or_headings(self):
+        for field in ("did", "got", "next", "missing", "decisions", "theme"):
+            with self.subTest(field=field):
+                daily = project_path(self.root, DAILY_REL)
+                if os.path.exists(daily):
+                    os.remove(daily)
+                manifest = self.injected_manifest(field)
+                status, first = self.call_apply(manifest, steps=closeout.STEPS[:5])
+                self.assertEqual(0, status, msg=first)
+                status, second = self.call_apply(manifest, steps=closeout.STEPS[:5])
+                self.assertEqual(0, status, msg=second)
+                text = self.read_daily()
+                self.assertEqual(
+                    1,
+                    len(
+                        [
+                            line
+                            for line in text.splitlines()
+                            if line.startswith("- 会话文件夹：")
+                        ]
+                    ),
+                    msg=text,
+                )
+                # 只数行首标题；净化后的正文里可能残留子串。
+                self.assertEqual(
+                    1,
+                    len(
+                        [
+                            line
+                            for line in text.splitlines()
+                            if line.startswith("## 收口")
+                        ]
+                    ),
+                    msg=text,
+                )
+                self.assertEqual(
+                    5,
+                    len([line for line in text.splitlines() if line.startswith("### ")]),
+                    msg=text,
+                )
 
     def test_title_falls_back_to_session_without_topic(self):
         decisions = self.decisions([self.draft_item()], topic=None, summary=SUMMARY)
