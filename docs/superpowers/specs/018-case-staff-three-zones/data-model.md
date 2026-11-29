@@ -239,11 +239,24 @@
       "target": null,
       "become": null,
       "disposal": "留草稿"
+    },
+    {
+      "source": "00-工作区/2026-11-29-张三资金分析/李四账户截图",
+      "target": "研判/01-专题研判/A001-张三资金去向/图表",
+      "become": null,
+      "disposal": "归档"
     }
   ],
   "confirm_delete": [],
   "snapshot": [
-    {"path": "00-工作区/2026-11-29-张三资金分析/第一轮分析.md", "sha256": "…"}
+    {"path": "00-工作区/2026-11-29-张三资金分析/第一轮分析.md", "sha256": "…"},
+    {
+      "path": "00-工作区/2026-11-29-张三资金分析/李四账户截图",
+      "sha256": "…",
+      "files": [
+        {"path": "2026-11-29-流水.png", "sha256": "…"}
+      ]
+    }
   ]
 }
 ```
@@ -258,7 +271,7 @@
 | `items[].source` | 相对项目根；必须位于 `00-工作区/<session>/` 或项目根（散落文件） |
 | `items[].disposal` | 三值枚举 |
 | `confirm_delete` | 已单独确认删除的 source 列表；`apply` 时与 `--confirm-delete` 取并集，并集必须覆盖全部 `disposal=删除` 条目 |
-| `snapshot` | `plan` 生成时对每个 source 的 `sha256`（文件）或目录内容哈希（目录） |
+| `snapshot` | `plan` 生成时对每个 source 的 `sha256`（文件）或目录内容哈希（目录）；目录条目另带 `files`：目录内文件相对路径（`/` 分隔）+ sha256 的数组，按 `path` 排序，供 `apply` 在目录已展开归位后逐文件核对 |
 
 ### 6.3 `apply` 的六动作与写入物
 

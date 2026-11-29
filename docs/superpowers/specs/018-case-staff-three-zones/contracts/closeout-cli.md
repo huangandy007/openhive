@@ -61,7 +61,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | `SOURCE_MISSING` | 2 | `plan` 时 `source` 不存在 |
 | `MATERIAL_SUSPECT` | 2 / warning | 数据类扩展名（`.xlsx/.xls/.csv/.pdf`）文件被标记归档/删除 → error；若为留草稿 → warning |
 | `BECOME_INVALID` | 2 | `处置=归档` 时「成为」不是裸文件名，也不是「并入 Axxx 修订记录」 |
-| `ITEM_SHAPE_INVALID` | 2 | `处置=归档` 的文件缺「成为」；或 `留草稿 / 删除` 时去向、成为不为 null |
+| `ITEM_SHAPE_INVALID` | 2 | `处置=归档` 的文件缺「成为」；目录归档带「成为」、目录为空、或目录含子目录（只支持单层文件）；或 `留草稿 / 删除` 时去向、成为不为 null |
 | `TARGET_MISSING` | 2 | `处置=归档` 缺去向，或去向目录不存在 |
 | `MATERIAL_TARGET_FORBIDDEN` | 2 | 去向目录落在 `材料/` 下 |
 | `NO_TOPIC_TARGET` | 2 | 无同名 A 专题却给归档去向，或去向不在专题文件夹内 |
@@ -101,7 +101,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 
 | 序 | 动作 | 实现要点 |
 |---|---|---|
-| 1 | 归位 | 文件 `os.replace`；目录整体 `shutil.move`；目标已存在 → `TARGET_EXISTS` 失败 |
+| 1 | 归位 | 文件 `os.replace`；目录：单层文件逐个 `os.replace` 并入去向目录，成功后删除空源目录；目录内目标同名先整体拒绝（`TARGET_EXISTS`，一件不搬） |
 | 2 | 编号 | 需新编号时 `ids.allocate_id(prefix, read_text)`；编号与主题写入 manifest 的执行记录 |
 | 3 | 台账草稿 | `tables.append_row` 追加到 A/L/E/T 台账；状态只取受控值 |
 | 4 | A 速览与修订 | **只**在 A 文件「研判溯源」块的「修订记录」单元格追加 `YYYY-MM-DD <摘要>`，多条以 `<br>` 分隔；**不新建、不改写 `## 速览`**（速览块属第二批，见 spec 第 43/168 行），其余八行与正文一字不动 |
@@ -127,7 +127,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 
 | 动作 | 幂等判据 |
 |---|---|
-| 归位 | 源不存在且目标存在且哈希（文件 sha256 / 目录内容哈希）== snapshot ⇒ 视为已完成；`删除` 源不存在即视为已完成 |
+| 归位 | 源不存在且目标存在且哈希（文件 sha256 / 目录内容哈希）== snapshot ⇒ 视为已完成；目录条目缺源时改为**逐文件核对**：`snapshot.files` 每项在 `target/<path>` 存在且 sha256 相等 ⇒ 已完成；`删除` 源不存在即视为已完成 |
 | 编号 | 台账已有「除编号列外各列与请求一致」的行 ⇒ 复用其编号，不再分配 |
 | 台账草稿 | 只追加本次新分配编号的行；已存在的行不重复追加 |
 | A 修订 | 「修订记录」单元格按 `<br>` 切分后已有同一 `YYYY-MM-DD <摘要>` 条目 ⇒ 跳过（精确相等，不做前缀判断） |
@@ -139,9 +139,10 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 **快照口径**：
 
 - `snapshot[].path` 先归一化（`\` → `/`）再与 `items[].source` 比对；
+- 目录条目含 `files`（目录内文件相对路径 + sha256，按 `path` 排序）；文件条目只有 `path` / `sha256`；
 - 只按 `items[].source` 驱动核对，`snapshot` 中多余条目忽略；
-- `snapshot` 结构坏（不是数组 / 条目缺 `path` 或 `sha256`）按预检 `WORKSPACE_CHANGED` 退出码 1；
-- 缺源豁免：`删除` 视为已删除；`归档`（非「并入 Axxx 修订记录」）要求目标存在且哈希一致；其余缺源（含留草稿与「并入」）一律视为工作区已变化。
+- `snapshot` 结构坏（不是数组 / 条目缺 `path` 或 `sha256`；`files` 不是数组、条目不是对象、缺 `path` / `sha256`、`path` 为空或越界）按预检 `WORKSPACE_CHANGED` 退出码 1；
+- 缺源豁免：`删除` 视为已删除；`归档`（非「并入 Axxx 修订记录」）要求目标存在且哈希一致——目录条目要求 target 目录存在、`files` 每项在 `target/<path>` 存在且 sha256 相等；其余缺源（含留草稿与「并入」）一律视为工作区已变化。
 
 ### 3.5 `apply` 错误码总表
 
@@ -153,8 +154,8 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | `MANIFEST_VERSION` | 前置 2 | 1 | `version != 1` |
 | `DELETE_NOT_CONFIRMED` | 前置 3 | 1 | 删除项未被 `confirm_delete` / `--confirm-delete` 覆盖 |
 | `WORKSPACE_CHANGED` | 前置 5 | 1 | snapshot 缺失或结构坏，或 source 内容 / 可确认落点与快照不一致 |
-| `TARGET_EXISTS` | 动作 1 | 2 | 源仍存在且目标已存在即报，不比较哈希；源不存在时目标哈希与 snapshot 不符也报 |
-| `MOVE_FAILED` | 动作 1 | 2 | `os.replace` / `shutil.move` 失败 |
+| `TARGET_EXISTS` | 动作 1 | 2 | 源仍存在且目标已存在即报，不比较哈希（目录条目按目录内每个文件名预检，同名即整体拒绝）；源不存在时目标哈希与 snapshot 不符也报，目录条目按 `files` 逐文件核对，不一致即报 |
+| `MOVE_FAILED` | 动作 1 | 2 | 文件 `os.replace`、目录内文件逐个 `os.replace` 或删除空源目录失败 |
 | `DELETE_FAILED` | 动作 1 | 2 | 删除源失败 |
 | `SOURCE_INVALID` | 动作 1 | 2 | source 实际路径（realpath）越出项目根或等于项目根 |
 | `SOURCE_MISSING` | 动作 1 | 2 | 源与目标都不存在 |
