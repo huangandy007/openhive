@@ -1066,11 +1066,17 @@ def _step_ledger_draft(state):
 
 
 def _summary_revision(summary):
-    """修订摘要：``did`` → ``got`` → ``SUMMARY_MISSING``；换行压空格、``|`` 换 ``／``。"""
+    """修订摘要：``did`` → ``got`` → ``SUMMARY_MISSING``。
+
+    净化规则：``|`` → ``／``；换行 / 制表 → 空格；``<br>``（含 ``<br/>`` /
+    ``<BR>``）→ 空格；最后压连续空格。避免摘要伪造出多条修订或破坏表格。
+    """
     for key in ("did", "got"):
         value = summary.get(key) if isinstance(summary, dict) else None
         if isinstance(value, str):
-            text = re.sub(r"[\r\n]+", " ", value).replace("|", "／").strip()
+            text = re.sub(r"<br\s*/?>", " ", value, flags=re.IGNORECASE)
+            text = re.sub(r"[\r\n\t]+", " ", text).replace("|", "／")
+            text = re.sub(r" {2,}", " ", text).strip()
             if text:
                 return text
     return "SUMMARY_MISSING"

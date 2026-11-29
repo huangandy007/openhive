@@ -1349,6 +1349,24 @@ class ApplyRevisionRecordTest(ApplyTestBase):
             "| 修订记录 | 2026-11-29 SUMMARY_MISSING |", self.read_topic_file()
         )
 
+    def test_summary_br_is_sanitized_so_one_revision_never_forges_many(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        manifest["summary"] = {"did": "第一段<br>第二段", "got": "x"}
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=payload)
+        text = self.read_topic_file()
+        self.assertIn("| 修订记录 | 2026-11-29 第一段 第二段 |", text)
+        self.assertEqual(0, text.count("<br>"))
+        # 只数修订条目本身（frontmatter 的 updated 也含日期，不能整文计数）。
+        self.assertEqual(1, text.count("2026-11-29 第一段 第二段"))
+
+        status, second = self.call_apply(manifest, steps=closeout.STEPS[:4])
+        self.assertEqual(0, status, msg=second)
+        self.assertEqual("A 速览与修订（已完成）", second["done"][3])
+        text = self.read_topic_file()
+        self.assertEqual(0, text.count("<br>"))
+        self.assertEqual(1, text.count("2026-11-29 第一段 第二段"))
+
     def test_skips_without_topic(self):
         decisions = self.decisions(
             [self.draft_item()], topic=None, summary=SUMMARY
