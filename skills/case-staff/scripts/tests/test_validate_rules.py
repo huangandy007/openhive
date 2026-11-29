@@ -15,10 +15,12 @@ from unittest import mock
 
 from scripts import validate_case
 from scripts.tests.validate_fixtures import (
+    A_LEDGER,
     M_LEDGER,
     P_LEDGER,
     T_LEDGER,
     ValidateTestBase,
+    a_row,
     append_row,
     arrest_row,
     call_json,
@@ -276,6 +278,76 @@ class NamingTest(ValidateTestBase):
             if item["code"] == "NAME_ILLEGAL"
         ]
         self.assertEqual([], flagged)
+
+
+TOPIC_PARENTS = ("研判/01-专题研判", "研判/02-综合研判")
+
+
+class TopicFolderTest(ValidateTestBase):
+    """FR-038 ~ FR-041 / research R3：专题文件夹白名单 + 「有主」检查。"""
+
+    def _assert_absent(self, payload, expected):
+        found = codes_of(payload["errors"]) | codes_of(payload["warnings"])
+        self.assertFalse(expected & found, msg=payload)
+
+    def _owned_topic(self, parent, name):
+        """建同名 A 正本与文件夹，并在 A 台账登记（reverse 校验要求成对）。"""
+        rel = parent + "/" + name
+        write_text(project_path(self.root, rel + ".md"), "# 速览\n")
+        append_row(self.root, A_LEDGER, a_row(aid=name.split("-", 1)[0]))
+        return rel
+
+    def test_folder_with_master_md_is_clean(self):
+        rel = self._owned_topic(TOPIC_PARENTS[0], "A001-张三资金去向")
+        write_text(project_path(self.root, rel + "/2026-11-29-第一轮分析.md"), "分析\n")
+        payload = self.run_ok()
+        self._assert_absent(payload, {"TOPIC_FOLDER_ORPHAN", "NAME_ILLEGAL"})
+
+    def test_orphan_folder_is_reported_once(self):
+        rel = TOPIC_PARENTS[0] + "/A002-孤立"
+        write_text(project_path(self.root, rel + "/2026-11-29-分析.md"), "x\n")
+        payload = self.run_with_errors()
+        self.assertEqual({"TOPIC_FOLDER_ORPHAN"}, codes_of(payload["errors"]))
+        self.assertEqual([rel + "/"], [item["file"] for item in payload["errors"]])
+        self.assertEqual(1, len(payload["errors"]))
+
+    def test_chart_directory_inside_topic_folder_is_allowed(self):
+        rel = self._owned_topic(TOPIC_PARENTS[0], "A001-张三资金去向")
+        write_text(project_path(self.root, rel + "/图表/资金流向.png"), "x")
+        payload = self.run_ok()
+        self._assert_absent(payload, {"TOPIC_FOLDER_ORPHAN", "NAME_ILLEGAL"})
+
+    def test_directory_below_chart_is_illegal(self):
+        rel = self._owned_topic(TOPIC_PARENTS[0], "A001-张三资金去向")
+        deep = rel + "/图表/子目录"
+        write_text(project_path(self.root, deep + "/图.png"), "x")
+        payload = self.run_with_errors()
+        self.assertEqual({"NAME_ILLEGAL"}, codes_of(payload["errors"]))
+        self.assertEqual([deep + "/"], [item["file"] for item in payload["errors"]])
+
+    def test_forbidden_word_inside_topic_folder_is_illegal(self):
+        rel = self._owned_topic(TOPIC_PARENTS[0], "A001-张三资金去向")
+        write_text(project_path(self.root, rel + "/最终版.md"), "x\n")
+        payload = self.run_with_errors()
+        self.assertEqual({"NAME_ILLEGAL"}, codes_of(payload["errors"]))
+        self.assertEqual([rel + "/最终版.md"], [item["file"] for item in payload["errors"]])
+        self.assertIn("禁用词", payload["errors"][0]["message"])
+
+    def test_four_digit_topic_folder_is_allowed(self):
+        rel = self._owned_topic(TOPIC_PARENTS[1], "A0002-主题")
+        write_text(project_path(self.root, rel + "/2026-11-29-分析.md"), "x\n")
+        payload = self.run_ok()
+        self._assert_absent(payload, {"TOPIC_FOLDER_ORPHAN", "NAME_ILLEGAL"})
+
+    def test_both_topic_parents_are_checked(self):
+        files = []
+        for parent in TOPIC_PARENTS:
+            rel = parent + "/A003-无主"
+            write_text(project_path(self.root, rel + "/2026-11-29-分析.md"), "x\n")
+            files.append(rel + "/")
+        payload = self.run_with_errors()
+        self.assertEqual({"TOPIC_FOLDER_ORPHAN"}, codes_of(payload["errors"]))
+        self.assertEqual(sorted(files), sorted(item["file"] for item in payload["errors"]))
 
 
 class WorkspaceNamingTest(ValidateTestBase):

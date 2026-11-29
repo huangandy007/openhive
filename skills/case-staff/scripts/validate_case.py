@@ -177,7 +177,7 @@ NAME_COMMUNICATION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-沟通记录-.+\.md$")
 NAME_MEETING_RE = re.compile(r"^C\d{3}-\d{4}-\d{2}-\d{2}-.+\.md$")
 NAME_TASK_RE = re.compile(r"^T\d{3}-.+\.md$")
 NAME_CLUE_RE = re.compile(r"^L\d{3}-.+\.md$")
-NAME_ANALYSIS_RE = re.compile(r"^A\d{3}-.+\.md$")
+NAME_ANALYSIS_RE = re.compile(r"^A\d{3,}-.+\.md$")
 NAME_VERIFY_RE = re.compile(r"^V\d{3}-.+\.md$")
 NAME_PERSON_RE = re.compile(r"^P\d{3}-.+\.md$")
 NAME_DOCUMENT_RE = re.compile(r"^D\d{3}-.+-P\d{3}-\d{4}-\d{2}-\d{2}\.md$")
@@ -186,6 +186,10 @@ NAME_POST_CASE_RE = re.compile(r"^P\d{3}-案后处理清单\.md$")
 NAME_RELEASE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-.+-发放版\.md$")
 NAME_PERSON_DIR_RE = re.compile(r"^[PO]\d{3}-.+$")
 CHART_DIRECTORY = "图表"
+
+# FR-038 / FR-039：专题文件夹只允许位于两个专题研判目录下，三级目录名为 A 编号 + 主题。
+TOPIC_PARENT_DIRS = ("研判/01-专题研判", "研判/02-综合研判")
+TOPIC_FOLDER_RE = re.compile(r"^A\d{3,}-.+$")
 
 # `材料/06-话单与资金` 下按类、按人分目录（2026-11-27 修订）：固定两个三级分类目录，
 # 四级是纯人名目录（一份多人落 `多人/`，人名不明落 `待确认/`）。
@@ -1088,6 +1092,17 @@ def _directory_allowed(rel, name):
         and parts[2] in BILL_DIRECTORIES
     ):
         return True
+    # FR-038 / FR-039：两个专题研判目录下，三级 `A###-主题/` 与四级 `图表/` 是固定例外；
+    # 更深的层级仍报白名单外（专题产物只允许图表进 `图表/`）。
+    if len(parts) in (3, 4) and "/".join(parts[:2]) in TOPIC_PARENT_DIRS:
+        if len(parts) == 3 and TOPIC_FOLDER_RE.match(name) is not None:
+            return True
+        if (
+            len(parts) == 4
+            and TOPIC_FOLDER_RE.match(parts[2]) is not None
+            and name == CHART_DIRECTORY
+        ):
+            return True
     return False
 
 
@@ -1173,6 +1188,31 @@ def check_naming(ctx, data):
             if name.startswith("."):
                 continue
             _check_file_name(ctx, rel_dir, name)
+
+
+def check_topic_folders(ctx, data):
+    """FR-039：专题文件夹必须有同名 `.md` 正本，无主则报错。"""
+    for parent in TOPIC_PARENT_DIRS:
+        base = ctx.ws.rel_path(parent)
+        if not os.path.isdir(base):
+            continue
+        with os.scandir(base) as scanned:
+            folders = sorted(
+                entry.name
+                for entry in scanned
+                if entry.is_dir()
+                and not entry.name.startswith(".")
+                and TOPIC_FOLDER_RE.match(entry.name) is not None
+            )
+        for name in folders:
+            if os.path.isfile(os.path.join(base, name + ".md")):
+                continue
+            ctx.add(
+                parent + "/" + name + "/",
+                0,
+                "TOPIC_FOLDER_ORPHAN",
+                "专题文件夹缺少同名 .md 主文件",
+            )
 
 
 def check_workspace_markers(ctx, data):
@@ -1509,6 +1549,7 @@ CHECKS = (
     check_overdue,
     check_cross_document,
     check_index_freshness,
+    check_topic_folders,
 )
 
 
