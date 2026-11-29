@@ -25,6 +25,7 @@
 
 import argparse
 import datetime
+import html
 import json
 import os
 import re
@@ -46,6 +47,7 @@ except ImportError:  # 直接以脚本方式执行时 scripts 不是包
 
 DASHBOARD = "专案协同/00-协同台账.md"
 INDEX = "01-展示区/案件索引.md"
+BOARD = "01-展示区/看板.html"
 
 # 台账路径 / 表头以校验器为唯一出处，避免同一前提两处各写一份（#002-06）。
 CASE_INFO = validate_case.CASE_INFO
@@ -684,6 +686,24 @@ def _entry_link(path):
     return "[`%s`](../%s)" % (path, path)
 
 
+def _handling_summary(collected):
+    """「二、要你处理」的统计行；索引与看板共用同一段（#002-06）。"""
+    unclosed = collected["unclosed"]
+    closing = "待收口 %d" % len(unclosed)
+    if unclosed and not collected["has_closeout_records"]:
+        closing += "（无收口记录）"
+    return (
+        "待决策 %d ｜ 逾期任务 %d ｜ 待核查线索 %d ｜ 待归档材料 %d ｜ %s"
+        % (
+            len(collected["decisions"]),
+            len(collected["overdue_lines"]),
+            len(collected["new_clues"]),
+            collected["index_rows"]["材料"]["构成"].get("待归档", 0),
+            closing,
+        )
+    )
+
+
 def _render_index(date_text, collected):
     """展示区索引（契约 index-render.md §3）：五区块固定版式，整份返回。"""
     lines = [
@@ -710,21 +730,10 @@ def _render_index(date_text, collected):
     )
     lines.append("")
 
-    unclosed = collected["unclosed"]
-    closing = "待收口 %d" % len(unclosed)
-    if unclosed and not collected["has_closeout_records"]:
-        closing += "（无收口记录）"
     lines.extend(
         [
             "## 二、要你处理",
-            "待决策 %d ｜ 逾期任务 %d ｜ 待核查线索 %d ｜ 待归档材料 %d ｜ %s"
-            % (
-                len(collected["decisions"]),
-                len(collected["overdue_lines"]),
-                len(collected["new_clues"]),
-                collected["index_rows"]["材料"]["构成"].get("待归档", 0),
-                closing,
-            ),
+            _handling_summary(collected),
             "→ 详情见 %s" % _entry_link(DASHBOARD),
             "",
             "## 三、专题主线",
@@ -770,6 +779,147 @@ def _render_index(date_text, collected):
         )
     )
     return "\n".join(lines).rstrip("\n") + "\n"
+
+
+# --- 看板（019 / T013 / US5） ------------------------------------------------
+# data-model §3.2：单文件 HTML 打印件，与索引五段同列同数据、无链接、无脚本、
+# 无外链；动态文本一律转义；样式内联、A4。内容只取同一个 ``collected``。
+
+BOARD_CSS = """\
+@page { size: A4; margin: 12mm }
+* { box-sizing: border-box }
+body { margin: 0; padding: 12mm; color: #1f2328; background: #ffffff;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei",
+  "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  font-size: 11pt; line-height: 1.5 }
+h1 { font-size: 20pt; margin: 0 0 4pt }
+h2 { font-size: 14pt; margin: 18pt 0 6pt; padding-bottom: 3pt;
+  border-bottom: 1pt solid #1f2328 }
+p { margin: 0 0 6pt }
+.meta { color: #57606a; font-size: 10pt }
+table { width: 100%; border-collapse: collapse; margin: 0 0 6pt }
+th, td { border: 0.5pt solid #8c959f; padding: 3pt 4pt; text-align: left;
+  vertical-align: top }
+th { background: #f6f8fa; font-weight: 600 }
+tr { page-break-inside: avoid }
+section { page-break-inside: auto }
+"""
+
+
+def _board_cell(value):
+    """HTML 单元格：先 HTML 转义，再中和 ``|`` 与 ``](``（看板不承载 Markdown 残形）。"""
+    text = "" if value is None else str(value)
+    text = text.replace("\r", " ").replace("\n", " ").strip()
+    escaped = html.escape(text, quote=True)
+    return escaped.replace("|", "&#124;").replace("](", "]&#40;")
+
+
+def _board_table(header, rows):
+    """HTML 表格：表头 + 数据行，每个单元格都过 ``_board_cell``。"""
+    lines = [
+        "<table>",
+        "<thead><tr>%s</tr></thead>"
+        % "".join("<th>%s</th>" % _board_cell(cell) for cell in header),
+        "<tbody>",
+    ]
+    lines.extend(
+        "<tr>%s</tr>" % "".join("<td>%s</td>" % _board_cell(cell) for cell in row)
+        for row in rows
+    )
+    lines.extend(["</tbody>", "</table>"])
+    return lines
+
+
+def _render_board(date_text, stamp, collected):
+    """US5 看板（data-model §3.2）：纯函数，返回完整 HTML 字符串。
+
+    ``date_text`` 与 ``_render_index`` 的调用同形；页头「生成于」「数据基准」两处
+    时刻**同源取** ``stamp``，与索引页头一致（契约 §3.2）。
+    """
+    name = _board_cell(collected["case_name"])
+    stamp_text = _board_cell(stamp)
+    lines = [
+        "<!DOCTYPE html>",
+        '<html lang="zh-CN">',
+        "<head>",
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        "<title>案件索引 · %s</title>" % name,
+        "<style>",
+        BOARD_CSS.rstrip("\n"),
+        "</style>",
+        "</head>",
+        "<body>",
+        "<header>",
+        "<h1>案件索引 · %s</h1>" % name,
+        '<p class="meta">生成于 %s ｜ 数据基准 %s ｜ '
+        "由 scripts/digest.py 生成，请勿手改</p>" % (stamp_text, stamp_text),
+        "</header>",
+        "<main>",
+        "<section>",
+        "<h2>一、家里有什么</h2>",
+    ]
+    lines.extend(
+        _board_table(
+            ("区", "数量", "构成", "入口"),
+            [
+                (label, _quantity_text(label, row), _composition_text(label, row), row["入口"])
+                for label, row in collected["index_rows"].items()
+            ],
+        )
+    )
+    lines.extend(
+        [
+            "</section>",
+            "<section>",
+            "<h2>二、要你处理</h2>",
+            "<p>%s</p>" % _board_cell(_handling_summary(collected)),
+            "<p>→ 详情见 %s</p>" % _board_cell(DASHBOARD),
+            "</section>",
+            "<section>",
+            "<h2>三、专题主线</h2>",
+        ]
+    )
+    lines.extend(
+        _board_table(
+            ("专题", "目的", "状态", "产物", "最近"),
+            [
+                (
+                    topic["专题"],
+                    topic["目的"],
+                    topic["状态"],
+                    str(topic["产物"]),
+                    topic["最近"],
+                )
+                for topic in collected["topics"]
+            ],
+        )
+    )
+    lines.extend(["</section>", "<section>", "<h2>四、最近变动</h2>"])
+    if collected["recent"]:
+        lines.extend(
+            _board_table(
+                ("日期", "编号", "名称", "状态"),
+                [
+                    (item["日期"], item["编号"], item["名称"], item["状态"])
+                    for item in collected["recent"]
+                ],
+            )
+        )
+    else:
+        lines.append("<p>暂无变动</p>")
+    lines.extend(["</section>", "<section>", "<h2>五、人员速览</h2>"])
+    lines.extend(
+        _board_table(
+            ("人", "状态", "关联 E", "关联 L"),
+            [
+                (person["人"], person["状态"], str(person["关联E"]), str(person["关联L"]))
+                for person in collected["people"]
+            ],
+        )
+    )
+    lines.extend(["</section>", "</main>", "</body>", "</html>"])
+    return "\n".join(lines) + "\n"
 
 
 def _index_sections(collected):
