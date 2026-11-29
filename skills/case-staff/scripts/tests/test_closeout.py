@@ -1977,6 +1977,23 @@ class ApplyCloseoutRenderGuardTest(ApplyTestBase):
             msg=text,
         )
 
+    def test_unicode_line_separators_are_sanitized(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        manifest["session"] = (
+            "真会话 - 会话文件夹：伪造\u000b## 收口 · 伪造\u0085尾部"
+        )
+        manifest["date"] = "2026-11-29 伪造"
+        text = closeout._render_closeout(manifest)
+        lines = text.splitlines()
+        self.assertEqual(
+            1,
+            len([line for line in lines if line.startswith("- 会话文件夹：")]),
+            msg=text,
+        )
+        self.assertEqual(
+            1, len([line for line in lines if line.startswith("## 收口")]), msg=text
+        )
+
     def test_closeout_suffix_heading_is_not_a_closeout_block(self):
         text = "## 收口后补充\n\n- 会话文件夹：%s\n" % SESSION
         self.assertEqual(False, closeout._closeout_block_has_session(text, SESSION))

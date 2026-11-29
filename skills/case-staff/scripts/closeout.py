@@ -1429,13 +1429,14 @@ def _step_ledger_draft(state):
 def _single_line(value):
     """把摘要 / 标题 / 正文压成单行，避免伪造机器行、标题或表格列。
 
-    规则：``<br>``（含 ``<br/>`` / ``<BR>``）→ 空格；换行 / 回车 / 制表 → 空格；
-    ``|`` → ``／``；最后压连续空格并去首尾空白。非字符串返回空串。
+    规则：``<br>``（含 ``<br/>`` / ``<BR>``）→ 空格；全部 Unicode 行边界
+    （``str.splitlines()`` 认的 ``\\n \\r \\v \\f \\x1c-\\x1e \\x85 \\u2028 \\u2029``）
+    与制表 → 空格；``|`` → ``／``；最后压连续空格并去首尾空白。非字符串返回空串。
     """
     if not isinstance(value, str):
         return ""
     text = re.sub(r"<br\s*/?>", " ", value, flags=re.IGNORECASE)
-    text = re.sub(r"[\r\n\t]+", " ", text).replace("|", "／")
+    text = " ".join(text.splitlines()).replace("\t", " ").replace("|", "／")
     return re.sub(r" {2,}", " ", text).strip()
 
 

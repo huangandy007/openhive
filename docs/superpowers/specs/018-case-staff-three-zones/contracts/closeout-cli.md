@@ -91,8 +91,8 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | 1 | `--confirm` 存在 | `NOT_CONFIRMED` | 1 |
 | 2 | manifest `version == 1` | `MANIFEST_VERSION` | 1 |
 | 3 | 所有 `disposal=删除` 都在 `confirm_delete ∪ --confirm-delete` 中 | `DELETE_NOT_CONFIRMED` | 1 |
-| 4 | 条目结构复检（同 `plan`，含 `session` / `date` / `topic` / `ledger` / `confirm_delete` 形状） | 同 §2.3 | 2 |
-| 4b | 项目内无指向根外的链接（`init_case.find_symlinks_outside`） | `SYMLINK_OUTSIDE` | 2 |
+| 4a | 项目内无指向根外的链接（`init_case.find_symlinks_outside`；先于下列结构检查，同时存在时优先报此码） | `SYMLINK_OUTSIDE` | 2 |
+| 4b | 条目结构复检（同 `plan`，含 `session` / `date` / `topic` / `ledger` / `confirm_delete` 形状） | 同 §2.3 | 2 |
 | 5 | 快照与当前工作区一致（见 §3.4） | `WORKSPACE_CHANGED` | 1 |
 
 - 第 0–5 任一失败都 **零写入**；
