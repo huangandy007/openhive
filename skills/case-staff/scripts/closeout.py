@@ -1180,12 +1180,12 @@ def apply(root, manifest, args, steps=None):
         try:
             result = function(state)
         except StepNotImplemented as exc:
-            pending = [pending_name for pending_name, _ in step_pairs[index + 1:]]
+            pending = [pending_name for pending_name, _ in step_pairs[index:]]
             return 2, _apply_failure(
                 done, pending, name, "STEP_NOT_IMPLEMENTED", str(exc)
             )
         except StepFailure as exc:
-            pending = [pending_name for pending_name, _ in step_pairs[index + 1:]]
+            pending = [pending_name for pending_name, _ in step_pairs[index:]]
             return 2, _apply_failure(done, pending, name, exc.code, exc.message)
         done.append(result if isinstance(result, str) and result else name)
 
@@ -1206,7 +1206,7 @@ def run(args, today=None):
     if date_error is not None:
         if command == "apply":
             return 2, _apply_failure(
-                [], STEP_NAMES, "预检", date_error["code"], date_error["message"]
+                [], STEP_NAMES, "前置检查", date_error["code"], date_error["message"]
             )
         return 2, _error_payload([date_error], [])
 

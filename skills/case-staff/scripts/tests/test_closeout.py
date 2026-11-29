@@ -908,8 +908,8 @@ class ApplyOrderTest(ApplyTestBase):
         self.assertEqual(False, payload["ok"])
         self.assertEqual("编号", payload["failed"]["step"])
         self.assertEqual("BOOM", payload["failed"]["code"])
-        # F6：pending 取注入 steps 自身的后续名称，不含失败步。
-        self.assertEqual(["台账草稿"], payload["pending"])
+        # 契约 §3.3：pending 含失败步本身，且取注入 steps 自身的名称。
+        self.assertEqual(["编号", "台账草稿"], payload["pending"])
         self.assertEqual(["归位"], payload["done"])
 
     def test_failure_pending_uses_injected_step_names(self):
@@ -925,7 +925,7 @@ class ApplyOrderTest(ApplyTestBase):
         self.assertEqual(2, status, msg=payload)
         self.assertEqual(["甲"], calls)
         self.assertEqual("乙", payload["failed"]["step"])
-        self.assertEqual(["丙", "丁"], payload["pending"])
+        self.assertEqual(["乙", "丙", "丁"], payload["pending"])
 
     def test_placeholder_steps_are_not_reported_done(self):
         manifest = self.make_manifest(items=[self.draft_item()])
@@ -936,8 +936,8 @@ class ApplyOrderTest(ApplyTestBase):
         self.assertTrue(payload["done"][0].startswith("归位（"))
         self.assertTrue(payload["done"][1].startswith("编号（"))
         self.assertTrue(payload["done"][2].startswith("台账草稿（"))
-        # F6：pending 只含失败步之后的步骤。
-        self.assertEqual(STEP_NAMES[4:], payload["pending"])
+        # 契约 §3.3：pending 含失败步本身。
+        self.assertEqual(STEP_NAMES[3:], payload["pending"])
 
 
 class ApplyRelocationTest(ApplyTestBase):
@@ -1070,7 +1070,7 @@ class ApplySafetyTest(ApplyTestBase):
         self.assertEqual(2, status, msg=payload)
         self.assertEqual("编号", payload["failed"]["step"])
         self.assertEqual("LEDGER_ROW_INVALID", payload["failed"]["code"])
-        self.assertEqual(STEP_NAMES[2:], payload["pending"])
+        self.assertEqual(STEP_NAMES[1:], payload["pending"])
         with io.open(project_path(self.root, rel), "r", encoding="utf-8", newline="") as handle:
             self.assertEqual(broken, handle.read())
 
@@ -1251,7 +1251,7 @@ class ApplyCliTest(ApplyTestBase):
             )
         self.assertEqual(2, status)
         self.assertIn("DATE_INVALID", err.getvalue())
-        self.assertIn("收口执行失败", err.getvalue())
+        self.assertIn("收口执行失败：前置检查", err.getvalue())
         self.assertNotIn("归档清单生成失败", err.getvalue())
 
     def test_cli_apply_json_reports_placeholder_failure(self):
