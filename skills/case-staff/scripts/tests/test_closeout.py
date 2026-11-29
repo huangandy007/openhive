@@ -1906,6 +1906,22 @@ class ApplyCloseoutSheetTest(ApplyTestBase):
         self.assertIn("- 是否就李四调一次话单", text)
         self.assertIn("先核李四身份", text)
 
+    def test_hand_edited_path_form_session_counts_as_same(self):
+        # 「已收口」判据必须与 digest 同一条：会话名取 basename。
+        # 否则人把「会话文件夹」手写成带路径形式时，digest 说已收口，
+        # closeout 却再追加一个块（#002-06：同一前提只写一处）。
+        write_text(
+            project_path(self.root, DAILY_REL),
+            "# 每日动态\n\n## 收口 · 2026-11-29 手工\n\n"
+            "- 会话文件夹：00-工作区/" + SESSION + "\n"
+            "- 留草稿：0 条（）\n",
+        )
+        manifest = self.make_manifest(items=[])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual("当日动态（已完成）", payload["done"][4])
+        self.assertEqual(1, self.read_daily().count("- 会话文件夹："))
+
     def test_zero_drafts_and_empty_lists_render_none(self):
         manifest = self.make_manifest(items=[self.archive_item()])
         manifest["summary"] = {

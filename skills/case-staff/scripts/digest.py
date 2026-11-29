@@ -213,7 +213,6 @@ _TAG_RE = re.compile(r"^\[([^\]]+)\]\s*")
 _LEADING_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 _TOPIC_FOLDER_RE = re.compile(r"^(A\d+)-")
 _RELATED_ID_RE = re.compile(r"[EL]\d+")
-_CLOSEOUT_LINE_RE = re.compile(r"^\s*-\s*会话文件夹\s*[:：]\s*(.+?)\s*$")
 
 
 def _cell_date(value):
@@ -464,22 +463,8 @@ def _closed_sessions(root):
                 text = handle.read()
         except (OSError, UnicodeError):
             continue
-        in_block = False
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("## "):
-                # M5：与 closeout 共用同一条判定（`blocks` 单点，`#002-06`）。
-                in_block = blocks.is_closeout_heading(stripped)
-                continue
-            if not in_block:
-                continue
-            match = _CLOSEOUT_LINE_RE.match(line)
-            if match is None:
-                continue
-            value = match.group(1).strip().rstrip("/")
-            value = re.split(r"[\\/]", value)[-1].strip()
-            if value:
-                closed.add(value)
+        # M5：块标题与「会话文件夹」行都与 closeout 共用同一实现（`blocks`，`#002-06`）。
+        closed |= blocks.closeout_sessions(text)
     return closed
 
 

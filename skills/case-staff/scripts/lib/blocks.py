@@ -18,11 +18,39 @@ END_RE = re.compile(r"^<!--\s*AUTO:END\s+(\S+)\s*-->$")
 # 「收口」块是二级标题 ``## 收口``（可带 `` · 标题`` 后缀），不是「收口后补充」之类。
 # digest（判定已收口）与 closeout（追加前查重）共用这一条，避免两处口径分叉（#002-06）。
 CLOSEOUT_HEADING_RE = re.compile(r"^##\s+收口(?:\s|·|$)")
+# closeout 写入的机器行；两侧同样共用，避免「digest 说已收口、closeout 再追加」。
+CLOSEOUT_SESSION_RE = re.compile(r"^\s*-\s*会话文件夹\s*[:：]\s*(.+?)\s*$")
 
 
 def is_closeout_heading(line):
     """该行是否为 ``## 收口`` 块的标题（只认二级标题与精确的「收口」字样）。"""
     return CLOSEOUT_HEADING_RE.match(line) is not None
+
+
+def closeout_session_name(value):
+    """「会话文件夹」值归一成会话目录名：去空白与尾斜杠，取最后一段。"""
+    name = (value or "").strip().rstrip("/\\")
+    return re.split(r"[\\/]", name)[-1].strip()
+
+
+def closeout_sessions(text):
+    """``## 收口`` 块内全部「会话文件夹」会话名集合；块外与下一个二级标题之后不算。"""
+    inside = False
+    found = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            inside = is_closeout_heading(stripped)
+            continue
+        if not inside:
+            continue
+        match = CLOSEOUT_SESSION_RE.match(line)
+        if match is None:
+            continue
+        name = closeout_session_name(match.group(1))
+        if name:
+            found.add(name)
+    return found
 
 
 class BlockError(ValueError):

@@ -64,7 +64,6 @@ TRACE_REVISION_LABEL = "修订记录"
 DAILY_DIR = "专案协同/01-每日动态"
 DAILY_TEMPLATE_REL = "assets/每日动态.template.md"
 SKILL_ROOT = os.path.dirname(_SCRIPTS_DIR)
-CLOSEOUT_SESSION_RE = re.compile(r"^-\s*会话文件夹：\s*(.+)$")
 
 # 控制者裁定（T014）：台账草稿只允许这四本，状态只取 data-model §7 的草稿值。
 LEDGER_KEYS = ("A", "L", "E", "T")
@@ -1619,21 +1618,8 @@ def _render_closeout(manifest):
 
 
 def _closeout_block_has_session(text, session):
-    """只在 ``## 收口`` 块内找 ``- 会话文件夹：<session>``，不拿全文模糊匹配。"""
-    inside = False
-    for line in text.splitlines():
-        if blocks.is_closeout_heading(line):
-            inside = True
-            continue
-        if line.startswith("## "):
-            inside = False
-            continue
-        if not inside:
-            continue
-        match = CLOSEOUT_SESSION_RE.match(line.strip())
-        if match and match.group(1).strip() == session:
-            return True
-    return False
+    """``## 收口`` 块内是否已有本会话；与 digest 判定已收口同一实现（#002-06）。"""
+    return blocks.closeout_session_name(session) in blocks.closeout_sessions(text)
 
 
 def _append_markdown(existing, block):

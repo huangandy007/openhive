@@ -165,6 +165,29 @@ BLOCK_TEXT = """# 抓捕对象清单
 """
 
 
+class CloseoutSessionsTest(unittest.TestCase):
+    """digest 判定已收口与 closeout 追加前查重共用的一条解析（#002-06）。"""
+
+    def test_session_values_are_normalized_to_names(self):
+        text = (
+            "## 收口 · 2026-11-29\n\n"
+            "- 会话文件夹：00-工作区/会话甲/\n"
+            "- 会话文件夹: 会话乙\\\n"
+            "- 会话文件夹：会话丙\n"
+        )
+        self.assertEqual(
+            {"会话甲", "会话乙", "会话丙"}, blocks.closeout_sessions(text)
+        )
+
+    def test_only_closeout_blocks_count(self):
+        text = (
+            "## 今日工作\n\n- 会话文件夹：块外\n\n"
+            "## 收口后补充\n\n- 会话文件夹：伪块\n\n"
+            "## 收口\n\n- 会话文件夹：真块\n\n## 另一节\n\n- 会话文件夹：后续\n"
+        )
+        self.assertEqual({"真块"}, blocks.closeout_sessions(text))
+
+
 class BlockParseTest(unittest.TestCase):
     def test_parse_blocks_returns_name_and_inner_content(self):
         parsed = blocks.parse_blocks(BLOCK_TEXT)
