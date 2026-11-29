@@ -21,6 +21,11 @@ import { useCommand } from "@/context/command"
 import { GovernanceConsoleConnected } from "@/governance/console-connected"
 import { useLayout } from "@/context/layout"
 import { usePlatform } from "@/context/platform"
+// 【保留的定制 · 同步上游时不要丢】（019 T009）：左栏案件动作条要「开一张已绑定当前项目的
+// 新会话」，落点在这两个既有 provider（`TabsProvider` / `ServerProvider` 都在本组件之上，
+// `app.tsx` 的 router root）——本层只取 `newDraft` 与服务器 key，**不新增 provider**。
+import { useServer } from "@/context/server"
+import { useTabs } from "@/context/tabs"
 // ⚠️ openhive 定制（2026-10-13 用户实报）：这是要保留的定制 —— 合并上游时两侧都留着。
 // 「AI 会话改了中栏打开着的文件」⇒ 那张 tab 上打标记、点一下才换新。挂在**这一层**的
 // 理由（要 `useServerSDK()`，而 `WorkspaceEntry` 被测试裸挂、挂不了 provider）见那个模块的文件头。
@@ -59,7 +64,7 @@ import { createCaseDetailApi } from "@/center/case-detail-api"
 import { TopbarConnected } from "@/topbar/topbar-connected"
 import { useTitlebarHostMount } from "@/topbar/titlebar-host"
 import { WorkspaceEntry } from "@/workspace/workspace-entry"
-import { setV2Toast, ToastRegion } from "@/utils/toast"
+import { setV2Toast, showToast, ToastRegion } from "@/utils/toast"
 
 /** 案件视图的取数客户端（计划 7）。无状态，模块级一份即可。 */
 const CASE_DETAIL_API = createCaseDetailApi()
@@ -92,6 +97,30 @@ export default function NewLayout(props: ParentProps) {
    */
   const openSettings = useSettingsDialog()
   const titlebarHost = useTitlebarHostMount()
+  // 【保留的定制 · 同步上游时不要丢】（019 T009 / US3）：左栏动作条的「开案件会话」。
+  // `server` / `tabs` 都取本层既有的 context（本组件在 `TabsProvider` 与 `ServerProvider`
+  // 之内，见 `app.tsx` 的 router root）——新增的只是**读**，不是 provider。
+  const server = useServer()
+  const tabs = useTabs()
+  /**
+   * 点左栏那句「收口 / 归档 / 刷新索引」⇒ 开一张**已绑定当前项目**的新会话，
+   * 把话术填进输入框（**只预填、不发送**，发送仍由民警确认）。
+   *
+   * 话术由 `WorkspaceEntry` 交来（它读 `@/project/case-actions` 的常量），本层不 import
+   * 那些常量：这一层只负责「哪张草稿、哪个目录」，文案的真相只有那一份（`#002-06`）。
+   *
+   * 目录取不到（项目清单还没回来 / 这一行没有可用目录）⇒ 一句可读 toast，**不静默**
+   * （FR-037）；也不退化成「在当前目录开会话」——那会绑错项目。
+   */
+  const 开案件会话 = (话术: string) => {
+    // `projectList()` 为 `undefined` ＝ 清单还没回来（不是「一个项目都没有」），按目录缺失处理。
+    const 目录 = projectList()?.find((项目) => 项目.id === currentProject()?.id)?.directory
+    if (!目录) {
+      showToast("找不到这个项目的目录，请重新选择项目")
+      return
+    }
+    void tabs.newDraft({ server: server.key, directory: 目录 }, 话术) // 第三参数 model 不传
+  }
   const [state, setState] = createStore({ debugTools: true })
   // ⚠️ openhive 定制（010 T001）：这是要保留的定制。开合状态放在外壳这一层，
   // 顶栏只负责喊「打开」，覆盖层只负责画与关（`@/governance/console-host`）。
@@ -233,6 +262,10 @@ export default function NewLayout(props: ParentProps) {
             // `WorkspaceEntry` 自己判「是不是案件项目」并换成案件概览；普通项目照旧露上游页面。
             // 判据只在这里算——`WorkspaceEntry` 不读 Router（同 `routePageVisible` 那条）。
             首页可见={() => location.pathname === "/"}
+            // 【保留的定制 · 同步上游时不要丢】（019 T009 / US3）：左栏动作条点一下 ⇒
+            // 开一张已绑定当前项目的新会话（只预填话术、不发送）。动作在本层取
+            // （要 `useTabs()` / `useServer()`），往里只传回调。
+            caseAction={开案件会话}
             // ⚠️ openhive 定制（2026-10-09 #3 设置迁到 rail）：这是要保留的定制。
             // 图标栏底部那颗「系统设置」的动作——在本层取（要 Router ＋ DialogProvider），
             // 往里只传值（`WorkspaceEntry` 不读 Router）。
