@@ -46,12 +46,22 @@ DASHBOARD = "专案协同/00-协同台账.md"
 
 # 台账路径 / 表头以校验器为唯一出处，避免同一前提两处各写一份（#002-06）。
 CASE_INFO = validate_case.CASE_INFO
-L_LEDGER = validate_case.L_LEDGER
-L_HEADER = validate_case.L_HEADER
-T_LEDGER = validate_case.T_LEDGER
-T_HEADER = validate_case.T_HEADER
 M_LEDGER = validate_case.M_LEDGER
 M_HEADER = validate_case.M_HEADER
+E_LEDGER = validate_case.E_LEDGER
+E_HEADER = validate_case.E_HEADER
+A_LEDGER = validate_case.A_LEDGER
+A_HEADER = validate_case.A_HEADER
+L_LEDGER = validate_case.L_LEDGER
+L_HEADER = validate_case.L_HEADER
+V_LEDGER = validate_case.V_LEDGER
+V_HEADER = validate_case.V_HEADER
+T_LEDGER = validate_case.T_LEDGER
+T_HEADER = validate_case.T_HEADER
+P_LEDGER = validate_case.P_LEDGER
+P_HEADER = validate_case.P_HEADER
+D_LEDGER = validate_case.D_LEDGER
+D_HEADER = validate_case.D_HEADER
 STAGE_HEADER = validate_case.STAGE_HEADER
 
 # 从 data-model §9 的单一字面量表派生，不另写一份状态清单。
@@ -96,12 +106,17 @@ def _section(title, body):
 
 
 def _load_sources(vctx):
-    """读取 L / T / M / 阶段看板；返回 ``(ledgers, stages)``，错误记进 ``vctx``。"""
+    """读取 8 张台账（M/E/A/L/V/T/P/D）与阶段看板；返回 ``(ledgers, stages)``，错误记进 ``vctx``。"""
     ledgers = {}
     for prefix, rel, header in (
-        ("L", L_LEDGER, L_HEADER),
-        ("T", T_LEDGER, T_HEADER),
         ("M", M_LEDGER, M_HEADER),
+        ("E", E_LEDGER, E_HEADER),
+        ("A", A_LEDGER, A_HEADER),
+        ("L", L_LEDGER, L_HEADER),
+        ("V", V_LEDGER, V_HEADER),
+        ("T", T_LEDGER, T_HEADER),
+        ("P", P_LEDGER, P_HEADER),
+        ("D", D_LEDGER, D_HEADER),
     ):
         ledger = validate_case.load_ledger(vctx, rel, header)
         if ledger is not None:

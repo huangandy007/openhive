@@ -20,19 +20,30 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from scripts import digest
+from scripts import validate_case
 from scripts.lib import tables
 from scripts.tests.validate_fixtures import (
+    A_LEDGER,
     CASE_INFO,
+    D_LEDGER,
+    E_LEDGER,
     L_LEDGER,
     M_LEDGER,
+    P_LEDGER,
     T_LEDGER,
+    V_LEDGER,
+    a_row,
     append_row,
     call_init,
+    d_row,
+    e_row,
     l_row,
     m_row,
+    p_row,
     project_path,
     read_text,
     t_row,
+    v_row,
     write_text,
 )
 
@@ -253,6 +264,51 @@ class DigestItemsTest(DigestTestBase):
         overdue = [line for line in task_lines if line.rstrip().endswith("| 是 |")]
         self.assertEqual(1, len(overdue))
         self.assertIn("T001", overdue[0])
+
+
+class DigestLoadSourcesTest(DigestTestBase):
+    """``_load_sources`` 取数范围：8 张台账（T007 / US3）。"""
+
+    def seed_eight_ledgers(self):
+        append_row(self.root, M_LEDGER, m_row(mid="M001"))
+        append_row(self.root, M_LEDGER, m_row(mid="M002"))
+        append_row(self.root, E_LEDGER, e_row(eid="E001"))
+        append_row(self.root, A_LEDGER, a_row(aid="A001"))
+        append_row(self.root, L_LEDGER, l_row(lid="L001"))
+        append_row(self.root, L_LEDGER, l_row(lid="L002"))
+        append_row(self.root, V_LEDGER, v_row(vid="V001"))
+        append_row(self.root, T_LEDGER, t_row(tid="T001"))
+        append_row(self.root, P_LEDGER, p_row(pid="P001"))
+        append_row(self.root, D_LEDGER, d_row(did="D001"))
+
+    def load(self):
+        vctx = validate_case.Context(self.root, BASE)
+        return digest._load_sources(vctx), vctx
+
+    def test_loads_all_eight_ledgers_with_row_counts(self):
+        self.seed_eight_ledgers()
+        (ledgers, stages), _vctx = self.load()
+        self.assertEqual({"M", "E", "A", "L", "V", "T", "P", "D"}, set(ledgers))
+        self.assertEqual(
+            {"M": 2, "E": 1, "A": 1, "L": 2, "V": 1, "T": 1, "P": 1, "D": 1},
+            {prefix: len(ledger.entries) for prefix, ledger in ledgers.items()},
+        )
+        self.assertIsNotNone(stages)
+
+    def test_missing_ledger_key_absent_without_raising(self):
+        self.seed_eight_ledgers()
+        os.remove(project_path(self.root, A_LEDGER))
+        (ledgers, stages), vctx = self.load()
+        self.assertNotIn("A", ledgers)
+        self.assertEqual({"M", "E", "L", "V", "T", "P", "D"}, set(ledgers))
+        self.assertIsNotNone(stages)
+        self.assertTrue(
+            any(
+                item["code"] == "FILE_MISSING" and item["file"] == A_LEDGER
+                for item in vctx.errors
+            ),
+            msg=vctx.errors,
+        )
 
 
 class DigestReadOnlyTest(DigestTestBase):
