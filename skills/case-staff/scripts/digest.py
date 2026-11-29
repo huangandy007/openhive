@@ -65,6 +65,8 @@ P_LEDGER = validate_case.P_LEDGER
 P_HEADER = validate_case.P_HEADER
 D_LEDGER = validate_case.D_LEDGER
 D_HEADER = validate_case.D_HEADER
+Z_LEDGER = validate_case.Z_LEDGER
+Z_HEADER = validate_case.Z_HEADER
 STAGE_HEADER = validate_case.STAGE_HEADER
 
 # 从 data-model §9 的单一字面量表派生，不另写一份状态清单。
@@ -109,7 +111,7 @@ def _section(title, body):
 
 
 def _load_sources(vctx):
-    """读取 8 张台账（M/E/A/L/V/T/P/D）与阶段看板；返回 ``(ledgers, stages)``，错误记进 ``vctx``。"""
+    """读取 9 张台账（M/E/A/L/V/T/P/D/Z）与阶段看板；返回 ``(ledgers, stages)``，错误记进 ``vctx``。"""
     ledgers = {}
     for prefix, rel, header in (
         ("M", M_LEDGER, M_HEADER),
@@ -120,6 +122,7 @@ def _load_sources(vctx):
         ("T", T_LEDGER, T_HEADER),
         ("P", P_LEDGER, P_HEADER),
         ("D", D_LEDGER, D_HEADER),
+        ("Z", Z_LEDGER, Z_HEADER),
     ):
         ledger = validate_case.load_ledger(vctx, rel, header)
         if ledger is not None:
@@ -183,6 +186,7 @@ INDEX_ROW_UNITS = {
     "任务": "条",
     "人员": "人",
     "文书": "份",
+    "摘录": "条",
 }
 CASE_NAME_LABEL = "案件名称"
 CASE_NAME_FALLBACK = "未命名案件"
@@ -196,6 +200,7 @@ INDEX_ROW_SPECS = (
     ("印证", "V", "结果", constants.V_RESULTS, "专案协同/05-印证核实/00-印证台账.md"),
     ("任务", "T", "状态", constants.T_STATUSES, "专案协同/03-任务盯办/00-任务台账.md"),
     ("人员", "P", "状态", constants.P_STATUSES, "专案协同/06-人员与组织/00-人员台账.md"),
+    ("摘录", "Z", "状态", constants.Z_STATUSES, "摘录/00-材料摘录台账.md"),
 )
 
 # 最近变动的六个来源（契约 §6）；T/P 无日期列，不参与。
@@ -264,7 +269,7 @@ def _document_histogram(ledger):
 
 
 def _index_rows(ledgers, workspace_dirs, unclosed):
-    """九行统计：八行 ``{总, 构成, 入口}``，工作区行 ``{文件夹数, 构成, 入口}``。"""
+    """十行统计：九行 ``{总, 构成, 入口}``，工作区行 ``{文件夹数, 构成, 入口}``。"""
     unclosed_names = set(unclosed)
     rows = {}
     for label, prefix, column, statuses, entry_path in INDEX_ROW_SPECS:
@@ -768,7 +773,7 @@ def _render_index(date_text, collected):
 
 
 def _index_sections(collected):
-    """payload 的 ``index_sections``（契约 §2）：八个台账行 + 工作区 + 待收口。"""
+    """payload 的 ``index_sections``（契约 §2）：九个台账行 + 工作区 + 待收口。"""
     result = {}
     for label, row in collected["index_rows"].items():
         if label == "工作区":
