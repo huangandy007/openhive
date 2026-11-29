@@ -585,6 +585,16 @@ class PlaceholderTest(InitCaseTestBase):
         self.assertEqual(False, "{{案名}}" in text)
         self.assertEqual(False, "{{案号}}" in text)
 
+    def test_index_title_substitutes_case_name(self):
+        # 索引模板是「占位版」，落盘时标题必须已换成真案名：
+        # 否则民警第一眼看到的是 `{{案名}}`，且要到首次 digest 才被覆盖。
+        self.init_ok(case_name="张三盗窃案")
+        text = read_text(os.path.join(self.root, "01-展示区", "案件索引.md"))
+        self.assertIn("# 案件索引 · 张三盗窃案", text)
+        self.assertEqual(False, "{{" in text)
+        template = read_text(os.path.join(ASSETS_DIR, "案件索引.template.md"))
+        self.assertIn("{{案名}}", template)
+
     def test_missing_case_no_leaves_blank_cell(self):
         self.init_ok(case_name="张三案", case_no="")
         text = read_text(os.path.join(self.root, "案件信息.md"))
@@ -598,7 +608,7 @@ class PlaceholderTest(InitCaseTestBase):
         for target, template in init_case.TEMPLATE_FILES:
             with self.subTest(target=target):
                 expected = read_bytes(os.path.join(ASSETS_DIR, template))
-                if target == init_case.CASE_INFO_FILE:
+                if target in init_case.IDENTITY_TEMPLATE_FILES:
                     expected = (
                         expected.decode("utf-8")
                         .replace("{{案名}}", name)

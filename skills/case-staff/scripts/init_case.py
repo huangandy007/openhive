@@ -4,7 +4,8 @@
 精确清单见 ``docs/superpowers/specs/018-case-staff-three-zones/data-model.md`` §1：
 
 - 41 个目录、24 份模板文件、26 份 ``.gitkeep``（合计 50 个文件）；
-- 只把新建 ``案件信息.md`` 中的 ``{{案名}}`` / ``{{案号}}`` 替换成入参，其余模板原样复制；
+- 只把新建身份文件（``案件信息.md``、``01-展示区/案件索引.md``）中的 ``{{案名}}`` / ``{{案号}}``
+  替换成入参，其余模板原样复制；
 - 幂等：已存在文件一律保留、不覆盖，第二次运行 ``created_*`` 为空；
 - 预检失败（退出码 1）与 ``--dry-run`` 都**磁盘零改动**；内部异常退出码 2；
 - ``--json`` 只向 stdout 打一个 JSON 对象，日志走 stderr；路径一律项目相对、``/`` 分隔、字典序。
@@ -131,6 +132,8 @@ GITKEEP_FILES = tuple(directory + "/.gitkeep" for directory in GITKEEP_DIRECTORI
 
 CASE_INFO_FILE = "案件信息.md"
 AGENTS_FILE = "AGENTS.md"
+# FR-004：模板是占位版；落盘时只替换「身份文件」里的案名 / 案号，其余模板原样复制。
+IDENTITY_TEMPLATE_FILES = (CASE_INFO_FILE, "01-展示区/案件索引.md")
 
 # 项目基础项：这些顶层条目不视为「无关文件」；其余以 ``.`` 开头的顶层条目也算本机配置。
 PROJECT_BASE_ENTRIES = (".git", ".gitignore", ".opencode", "opencode.json")
@@ -397,7 +400,7 @@ def apply_plan(root, created_directories, created_files, case_name, case_no):
         else:
             template = TEMPLATE_BY_TARGET[relative]
             data = _read_bytes(os.path.join(ASSETS_DIR, template))
-            if relative == CASE_INFO_FILE:
+            if relative in IDENTITY_TEMPLATE_FILES:
                 text = data.decode("utf-8")
                 text = PLACEHOLDER_PATTERN.sub(
                     lambda match: values[match.group(1)], text
