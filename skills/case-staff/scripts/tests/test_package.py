@@ -349,6 +349,15 @@ class Phase2DocGuardTest(unittest.TestCase):
         self.assertEqual(12, len(rows), msg=rows)
         self.assertIn("| Z | 摘录 | 摘录台账 | Z 号只在表里，不另建单文件 |", rows)
 
+    def test_top_level_directory_count_matches_code_in_skill_docs(self):
+        # 期望值从 init_case.DIRECTORIES 派生（#002-06），不再写死 7 / 10。
+        top_level = [name for name in init_case.DIRECTORIES if "/" not in name]
+        self.assertGreater(len(top_level), 0, "顶层目录派生为空，守护失效")
+        sentence = "顶层 %d 个目录固定，AI 永不新建" % len(top_level)
+        for relative in ("references/命名与编号.md", "assets/AGENTS.template.md"):
+            with self.subTest(file=relative):
+                self.assertIn(sentence, _read(relative))
+
     def test_excerpt_ledger_template_header_matches_constants(self):
         # 模板与 constants.Z_HEADER 同源（模板是写盘台账的唯一来源）。
         template = _read(os.path.join("assets", "材料摘录台账.template.md"))
