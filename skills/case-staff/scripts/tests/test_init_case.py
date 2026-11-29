@@ -300,7 +300,11 @@ class PrecheckTest(InitCaseTestBase):
 
     def test_chinese_case_name_is_legal(self):
         payload = self.init_ok(case_name="张三盗窃案", case_no="")
-        self.assertTrue(payload["created_files"])
+        self.assertEqual(EXPECTED_FILES, set(payload["created_files"]))
+        self.assertIn(
+            "| 案件名称 | 张三盗窃案 |",
+            read_text(os.path.join(self.root, "案件信息.md")),
+        )
 
     def test_illegal_case_no_is_rejected(self):
         for bad in ["A:1", "A/1", "A|1", "CON", "x\ny"]:
@@ -796,6 +800,13 @@ class JsonContractTest(InitCaseTestBase):
             ["--root", self.root, "--case-name", "测试案件"]
         )
         self.assertEqual(0, code)
+        # 空 stdout 也会让 json.loads 抛 ValueError，所以必须先钉住人读输出存在。
+        lines = stdout.splitlines()
+        self.assertNotEqual([], lines, "非 JSON 模式必须输出人读文本")
+        self.assertEqual("案件工作区初始化完成", lines[0])
+        self.assertIn("根目录：%s" % os.path.abspath(self.root), lines)
+        self.assertIn("新建目录：%d 个" % len(EXPECTED_DIRECTORIES), lines)
+        self.assertIn("新建文件：%d 个" % len(EXPECTED_FILES), lines)
         with self.assertRaises(ValueError):
             json.loads(stdout)
 

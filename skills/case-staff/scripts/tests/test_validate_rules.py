@@ -616,7 +616,7 @@ class BacklogTest(ValidateTestBase):
         ]
         self.assertEqual(1, len(items))
         self.assertEqual("M_PENDING", items[0]["code"])
-        self.assertIn("1", items[0]["message"])
+        self.assertEqual("收件箱还有 1 份未归档", items[0]["message"])
 
     def test_material_row_pending_classification(self):
         write_text(project_path(self.root, "材料/99-其他/说明.txt"), "说明\n")

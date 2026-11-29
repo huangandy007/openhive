@@ -291,7 +291,8 @@ class ApplyTest(SyncTestBase):
         code, payload, stderr = self.call("--apply")
         self.assertEqual(0, code, msg=stderr)
         self.assertEqual([], payload["errors"])
-        self.assertTrue(payload["affected"] or payload["suggestions"] or payload["changelog"])
+        # 只有抓捕对象清单（D003）依赖人员台账里的角色列。
+        self.assertEqual(["D003"], [item["doc"] for item in payload["affected"]])
 
         code, payload, stderr = self.call("--dry-run")
         self.assertEqual(0, code, msg=stderr)

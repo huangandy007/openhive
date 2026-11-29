@@ -393,9 +393,12 @@ class ArrestPreparationTest(unittest.TestCase):
     def test_arrest_list_has_twelve_columns_inside_its_block(self):
         text = _read("抓捕对象清单.template.md")
         block = _block_text(text, ARREST_BLOCK)
-        rows = _table_after_header(block, EXPECTED_HEADERS["抓捕对象清单.template.md"])
-        self.assertIsNotNone(rows, "抓捕对象主表不在托管块内")
-        self.assertEqual(12, len(EXPECTED_HEADERS["抓捕对象清单.template.md"]))
+        tables = _table_blocks(block)
+        self.assertEqual(1, len(tables), "托管块内应恰有一张表")
+        header, _separator, _rows = tables[0]
+        # 12 列从模板实际表头解析得出，而不是拿常量自比（原断言是同义反复）。
+        self.assertEqual(12, len(header))
+        self.assertEqual(list(EXPECTED_HEADERS["抓捕对象清单.template.md"]), header)
 
     def test_arrest_plan_covers_all_action_elements(self):
         text = _read("抓捕方案.template.md")
@@ -475,19 +478,22 @@ class ThreeZoneTemplatesTest(unittest.TestCase):
 
     def test_case_index_has_the_three_key_tables_and_nine_rows(self):
         text = _read("案件索引.template.md")
+        # 表缺失时 `or []` 让断言报出空列表，而不是 None 迭代的 TypeError。
         overview = _table_after_header(text, ("区", "数量", "构成", "入口"))
-        self.assertIsNotNone(overview, "「一、家里有什么」表缺失")
         self.assertEqual(
             ["材料", "证据", "研判", "线索", "印证", "任务", "人员", "文书", "工作区"],
-            [row[0] for row in overview],
+            [row[0] for row in overview or []],
         )
-        self.assertIsNotNone(
+        # 另两张表是占位表头：模板阶段必须 0 行，数据由 digest 重新生成。
+        self.assertEqual(
+            [],
             _table_after_header(text, ("专题", "目的", "状态", "产物", "最近")),
-            "「三、专题主线」表缺失",
+            "「三、专题主线」表缺失或不是空占位表",
         )
-        self.assertIsNotNone(
+        self.assertEqual(
+            [],
             _table_after_header(text, ("人", "状态", "关联 E", "关联 L")),
-            "「五、人员速览」表缺失",
+            "「五、人员速览」表缺失或不是空占位表",
         )
 
     def test_case_index_says_digest_regenerates_it_wholesale(self):

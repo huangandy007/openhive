@@ -739,7 +739,8 @@ class DigestLoadSourcesTest(DigestTestBase):
             {"M": 2, "E": 1, "A": 1, "L": 2, "V": 1, "T": 1, "P": 1, "D": 1},
             {prefix: len(ledger.entries) for prefix, ledger in ledgers.items()},
         )
-        self.assertIsNotNone(stages)
+        self.assertEqual(STAGE_HEADER, stages.header)
+        self.assertEqual(7, len(stages.entries))
 
     def test_missing_ledger_key_absent_without_raising(self):
         self.seed_eight_ledgers()
@@ -747,7 +748,8 @@ class DigestLoadSourcesTest(DigestTestBase):
         (ledgers, stages), vctx = self.load()
         self.assertNotIn("A", ledgers)
         self.assertEqual({"M", "E", "L", "V", "T", "P", "D"}, set(ledgers))
-        self.assertIsNotNone(stages)
+        self.assertEqual(STAGE_HEADER, stages.header)
+        self.assertEqual(7, len(stages.entries))
         self.assertTrue(
             any(
                 item["code"] == "FILE_MISSING" and item["file"] == A_LEDGER
