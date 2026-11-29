@@ -134,7 +134,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | 收口单 | 当日文件中已有 `## 收口` 块、且块内「会话文件夹」等于本次 session ⇒ 跳过 |
 | 索引 | 整份重生，天然幂等 |
 
-**断言**：同一 manifest 连续 `apply` 两次，第二次 `done` 全部命中「已完成」，台账行数不增。
+**断言**：同一 manifest 连续 `apply` 两次，第二次归位不重复搬动；编号记「均已存在」、台账草稿 0 行、A 修订与收口单「已完成」、索引与校验「通过」，台账行数不增。
 
 **快照口径**：
 
@@ -153,7 +153,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | `MANIFEST_VERSION` | 前置 2 | 1 | `version != 1` |
 | `DELETE_NOT_CONFIRMED` | 前置 3 | 1 | 删除项未被 `confirm_delete` / `--confirm-delete` 覆盖 |
 | `WORKSPACE_CHANGED` | 前置 5 | 1 | snapshot 缺失或结构坏，或 source 内容 / 可确认落点与快照不一致 |
-| `TARGET_EXISTS` | 动作 1 | 2 | 目标已存在且哈希不同，或源不存在且无法确认已完成 |
+| `TARGET_EXISTS` | 动作 1 | 2 | 源仍存在且目标已存在即报，不比较哈希；源不存在时目标哈希与 snapshot 不符也报 |
 | `MOVE_FAILED` | 动作 1 | 2 | `os.replace` / `shutil.move` 失败 |
 | `DELETE_FAILED` | 动作 1 | 2 | 删除源失败 |
 | `SOURCE_INVALID` | 动作 1 | 2 | source 实际路径（realpath）越出项目根或等于项目根 |

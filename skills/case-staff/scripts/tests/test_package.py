@@ -19,6 +19,8 @@ ASSETS_DIR = os.path.join(SKILL_DIR, "assets")
 
 # 模板里用反引号写的项目内路径字面量（只查 `侦查/` 开头的）。
 BACKTICK_PATH = re.compile(r"`(侦查/[^`]+)`")
+# 含 `<…>` 的占位路径无法静态断言，按字面规则跳过。
+PLACEHOLDER = re.compile(r"<[^<>]+>")
 
 EXPECTED_REFERENCES = {
     "初始化.md",
@@ -200,39 +202,54 @@ class ReferencesTest(unittest.TestCase):
 
 
 class AssetPathTest(unittest.TestCase):
-    """模板里的 `侦查/…` 路径字面量必须指向 init_case 实际创建的目录。
+    """模板里的 `侦查/…` 路径字面量必须完整指向 init_case 创建的位置。
 
-    只比较前两段（如 `侦查/02-收网抓捕`），前缀集合从 ``init_case.DIRECTORIES``
-    派生，不另抄一份清单（``#002-06``）。含 ``<…>`` 的占位路径无法做前缀断言，
-    按规则跳过。
+    规则（清单全部从 ``init_case`` 派生，不另抄一份，``#002-06``）：
+
+    1. 含 ``<…>`` 的占位路径无法静态断言，跳过；
+    2. 去掉尾 ``/`` 后整条路径命中 ``init_case.DIRECTORIES`` 或模板 / `.gitkeep`
+       目标集合 ⇒ 通过；
+    3. 目录字面量（尾 ``/``）必须精确命中目录集合，不回退父目录；
+    4. 文件字面量的父目录必须命中目录集合——文件名允许是运行期按人 / 按案
+       生成的实例文件（如 ``02-案后处理/P001-案后处理清单.md``），init_case 不预建。
     """
 
     @staticmethod
-    def _created_prefixes():
-        prefixes = set()
-        for relative in init_case.DIRECTORIES:
-            parts = relative.split("/")
-            if len(parts) >= 2:
-                prefixes.add("/".join(parts[:2]))
-        return prefixes
+    def _created_paths():
+        directories = set(init_case.DIRECTORIES)
+        files = set(init_case.TEMPLATE_BY_TARGET) | set(init_case.GITKEEP_FILES)
+        return directories, files
 
     def test_template_shenzhen_paths_point_to_created_directories(self):
-        prefixes = self._created_prefixes()
+        directories, files = self._created_paths()
+        templates = 0
+        matched = 0
         offenders = {}
         for name in sorted(os.listdir(ASSETS_DIR)):
             if not name.endswith(".template.md"):
                 continue
+            templates += 1
             text = _read(os.path.join("assets", name))
             for literal in BACKTICK_PATH.findall(text):
-                if "<" in literal or ">" in literal:
+                if PLACEHOLDER.search(literal):
                     continue
-                head = "/".join(literal.split("/")[:2])
-                if head not in prefixes:
-                    offenders.setdefault(head, []).append(
-                        "%s: %s" % (name, literal)
-                    )
+                matched += 1
+                path = literal.rstrip("/")
+                if path in directories or path in files:
+                    continue
+                if literal.endswith("/"):
+                    problem = "目录未创建"
+                elif path.rpartition("/")[0] in directories:
+                    continue
+                else:
+                    problem = "父目录未创建"
+                offenders.setdefault(path, []).append(
+                    "%s: %s（%s）" % (name, literal, problem)
+                )
+        self.assertGreater(templates, 0, "assets 下没有 .template.md，扫描为空")
+        self.assertGreater(matched, 0, "模板里没有 `侦查/…` 路径字面量，扫描为空")
         self.assertEqual(
-            {}, offenders, "模板引用了 init_case 未创建的目录前缀：%r" % offenders
+            {}, offenders, "模板引用了 init_case 未创建的路径：%r" % offenders
         )
 
 

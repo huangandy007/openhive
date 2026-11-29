@@ -42,8 +42,8 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 3. 再 `apply`：`python scripts/closeout.py apply --root <项目根> --manifest <manifest.json> --confirm [--confirm-delete <source> …] --date YYYY-MM-DD --json`。
    六个动作顺序固定（归位 → 编号 → 台账草稿 → 修订记录 → 收口单 → 索引与校验），失败即停、不自动回滚。
 4. `处置=删除` 的每一项都必须经人**单独确认**后传 `--confirm-delete`；未覆盖即 `DELETE_NOT_CONFIRMED`，零写入退出。
-5. 语义判断（去向选择、是否合并、收口单五问措辞）由 AI 在会话内完成；脚本只做机械层。缺 `summary` 五问时 `plan` 直接报 `SUMMARY_MISSING`。
-6. 按返回的 `done` / `pending` / `failed` 向人报告；同一 manifest 可重跑（幂等），已完成的动作按「已完成」跳过。
+5. 语义判断（去向选择、是否合并、收口单五问措辞）由 AI 在会话内完成；脚本只做机械层。给 `--decisions` 且缺 `summary` 五问时，`plan` 直接报 `SUMMARY_MISSING`。
+6. 按返回的 `done` / `pending` / `failed` 向人报告；同一 manifest 可重跑（幂等），已完成的动作以「已完成」标记并跳过，不重复写盘。
 
 ## 无脚本步骤索引
 
@@ -76,7 +76,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 - 研判结论只写事实说明了什么，不写罪名认定；研判不能当证据使用。
 - 已签发/已发放文档与发放版一律不改原文，变更只进 `变更日志.md`。
 - 台账是唯一源、文档是视图；派生内容只改托管块，块外人工叙述不覆盖。
-- 归档移动只能走平台移动接口，禁止用 shell 移动（shell 不会同步材料路径）。
+- 归档移动只能走平台移动接口，禁止用 shell 移动——此禁令限于 `材料/` 下的材料移动；工作区 → 专题的归档归位由 `closeout.py` 执行（shell 不会同步材料路径）。
   平台没有 `move_material` 时停止归档并报告；不得退化成 shell 移动。
 - 收口脚本 `closeout.py` 不得写入 `材料/` 下任何路径：去向目录或最终文件名落在 `材料/` 下直接报 `MATERIAL_TARGET_FORBIDDEN`，不建目录、不搬文件。
 - 材料只读：不改名、不拆批、不复制；`材料/` 内唯一可写文件是 `00-材料登记表.md`。

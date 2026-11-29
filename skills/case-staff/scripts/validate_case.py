@@ -227,7 +227,7 @@ FILE_NAME_RULES = {
     "研判/01-专题研判": (NAME_ANALYSIS_RE, lambda name: _claims_id(name, "A")),
     "研判/02-综合研判": (NAME_ANALYSIS_RE, lambda name: _claims_id(name, "A")),
     "侦查/03-询问讯问": (NAME_TRANSCRIPT_RE, lambda name: _claims_keyword(name, "笔录")),
-    "侦查/02-收网抓捕/04-案后处理": (
+    "侦查/02-收网抓捕/02-案后处理": (
         NAME_POST_CASE_RE,
         lambda name: _claims_keyword(name, "案后处理清单"),
     ),
