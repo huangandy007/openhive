@@ -33,6 +33,7 @@ import { type ProjectData } from "@/project/project-data"
 import {
   文件清单请求,
   请求文件清单,
+  projectFiles,
   set文件清单请求,
   setProjectFiles,
   set项目文件被截断,
@@ -7198,6 +7199,8 @@ describe("首页槽接案件概览（019 T005）", () => {
   test("清单未回 + 首页可见 ⇒ 上游页面原样，并拨一次清单请求", async () => {
     const 之前 = 文件清单请求()
     const host = mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)
+    // 有当前项目才拨号（fix round 1 的项目守卫）：没有项目时清单取来也没处放。
+    setCurrentProject({ id: "p1", name: "专案" })
     await 冲一遍()
 
     expect(概览在(host)).toBe(false)
@@ -7214,5 +7217,141 @@ describe("首页槽接案件概览（019 T005）", () => {
 
     expect(概览在(host)).toBe(false)
     expect(有文本(host, "上游路由页")).toBe(true)
+  })
+
+  /**
+   * **Critical 回归（fix round 1）**：首页拨号让清单 effect 在**同一键**上重跑时，不许把这一份
+   * 在飞的树回包作废。
+   *
+   * 旧判据是「effect 重跑 ⇒ 上一轮回包作废」（effect 内的 `onCleanup`）。真实链：
+   * 切到 p2 ⇒ 文件 effect 为 p2 注册请求 ⇒ T005 首页看到 `projectFiles === undefined` 拨号
+   * （`文件清单请求()+1`）⇒ 文件 effect 在同一键上再跑一遍：cleanup 先置 `作废=true`，随后
+   * `这一份 === 上次取的清单` 提前 return（不重发）⇒ **p2 自己的回包被自己这一趟掐死**，
+   * `projectFiles` 永远 `undefined`。
+   *
+   * 这里用可控的 `首页可见` 信号把拨号放进**独立批次**（挂载时 false、请求在飞后置 true），
+   * 避免依赖「同一个 signal 的两个 effect 谁先跑」这种调度顺序——那种写法实测会因时序时红时绿。
+   * 新判据是「键是否仍最新」：键变（切项目 / 重取）才丢回包，同键重跑不丢。
+   */
+  test("Critical 回归：首页拨号触发的同键重跑不掐死在飞的 p2 清单", async () => {
+    const [首页, set首页] = createSignal(false)
+    const 回包 = new Map<string, (树: { paths: readonly string[]; truncated: boolean }) => void>()
+    const { data, 记 } = 假数据源({
+      tree: (id) =>
+        new Promise((resolve) => {
+          回包.set(id, resolve)
+        }),
+    })
+    const host = mount(() => (
+      <WorkspaceEntry projectData={data} 首页可见={() => 首页()}>
+        上游路由页
+      </WorkspaceEntry>
+    ))
+    // ⚠️ 必须**离开「文件」页签**：停在文件页签时按需取数本来就发（`要看` 的第一支为真、短路掉
+    // `文件清单请求()` 的读取），本 effect 不会订阅拨号信号 ⇒ 复现不出真实链（实测恒绿）。
+    // 首页路径的常态正是「不在文件页签」，清单只能靠 T005 这一拨。
+    host.querySelector<HTMLElement>("[data-slot='sidebar-tab'][data-tab='session']")!.click()
+    await 冲一遍()
+
+    setCurrentProject({ id: "p1", name: "甲" })
+    await 冲一遍()
+    // 不在文件页签 ⇒ 进门那一下不发；首页此时才可见 ⇒ 拨号 ⇒ 文件 effect 为 p1 发请求。
+    set首页(true)
+    await 冲一遍()
+    expect(记.files).toEqual(["p1"]) // 前置：p1 的树请求确实发出去了
+    回包.get("p1")!({ paths: ["甲.txt"], truncated: false })
+    await 冲一遍()
+    expect(projectFiles()).toEqual(["甲.txt"]) // 前置：p1 清单已落地
+
+    setCurrentProject({ id: "p2", name: "乙" })
+    await 冲一遍()
+    // 前置：切项目后 p2 也发了请求，且清单被清空（首页拨号的前提）。
+    expect(记.files).toEqual(["p1", "p2"])
+    expect(projectFiles()).toBeUndefined()
+
+    // 清空清单那一下让 T005 在同一批次里再拨一次号（`首页可见` 仍真、清单已 undefined），
+    // 文件 effect 因此在**同一键**上重跑：旧实现在这里先把 p2 的回包作废，再提前 return。
+    回包.get("p2")!({ paths: ["乙.txt"], truncated: false })
+    await 冲一遍()
+
+    expect(记.files).toEqual(["p1", "p2"]) // 同键 ⇒ 不重发（旧实现也一样，不能只断这个）
+    expect(projectFiles()).toEqual(["乙.txt"])
+  })
+
+  /**
+   * **不重挂**（fix round 1）：清单落地不得重跑 children 取值。
+   *
+   * 普通项目停在首页时，`首页可见` 恒真、清单会从 `undefined` 变成实体；旧写法把 IIFE 直接放在
+   * 槽里，children getter 因此订阅了 `projectFiles` ⇒ 每次清单变化都新建一次 `<计数子/>` ⇒ 重挂。
+   * keyed `Show` 的 `when` 是**稳定 id**（普通项目恒 `undefined`），清单变化不触发 children。
+   */
+  test("普通项目：清单从 undefined 落地不重挂 children", async () => {
+    let 挂载次数 = 0
+    const 计数子 = () => {
+      onMount(() => {
+        挂载次数 += 1
+      })
+      return <div>上游路由页</div>
+    }
+    const host = mount(() => (
+      <WorkspaceEntry 首页可见={() => true}>
+        <计数子 />
+      </WorkspaceEntry>
+    ))
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    const 初 = 挂载次数
+    expect(初).toBe(1) // 前置：只挂了一次
+
+    setProjectFiles(["资料/话单.csv"])
+    await 冲一遍()
+
+    expect(挂载次数).toBe(初)
+    expect(有文本(host, "上游路由页")).toBe(true)
+  })
+
+  /**
+   * **接线（端到端）**：首页读到真索引（`loadFile` 注入）⇒ 就绪；点相对链接 ⇒ 中栏开出 tab。
+   *
+   * 这条把 T004（四态与渲染）、T006（相对链接回调）与 T005（槽位接线）串起来钉一次——单条
+   * 用例各自绿过，接线断了仍可能全绿。
+   */
+  test("案件项目首页：索引就绪后点相对链接 ⇒ 中栏开出该文件 tab", async () => {
+    const loadFile = async (path: string) => {
+      if (path === "01-展示区/案件索引.md") {
+        return { type: "text" as const, content: "# 案件索引\n\n[材料](../材料/x.md)" }
+      }
+      return undefined
+    }
+    const host = mount(() => (
+      <WorkspaceEntry 首页可见={() => true} loadFile={loadFile}>
+        上游路由页
+      </WorkspaceEntry>
+    ))
+    setCurrentProject({ id: "p1", name: "专案" })
+    setProjectFiles(["案件信息.md", "01-展示区/案件索引.md", "材料/x.md"])
+
+    const 概览态 = () => host.querySelector("[data-component='case-overview']")?.getAttribute("data-state")
+    await 等到(() => 概览态() === "就绪")
+    expect(概览态()).toBe("就绪")
+    expect(有文本(host, "上游路由页")).toBe(false)
+
+    await 等到(() => host.querySelector("[data-component='case-overview'] a") !== null)
+    const 链接 = [...host.querySelectorAll<HTMLAnchorElement>("[data-component='case-overview'] a")].find(
+      (a) => a.textContent === "材料",
+    )
+    expect(链接 !== undefined).toBe(true) // 护栏：链接在，后面的点击才说明问题
+    链接!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 冲一遍()
+
+    expect(tabTitles(host)).toContain("x.md")
+  })
+
+  test("无当前项目 + 首页可见 ⇒ 不拨清单请求", async () => {
+    const 之前 = 文件清单请求()
+    mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)
+    await 冲一遍()
+
+    expect(文件清单请求() - 之前).toBe(0)
   })
 })
