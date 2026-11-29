@@ -1,8 +1,10 @@
-"""生成指挥员一页协同台账（017-case-staff / FR-084 / US6-7）。
+"""生成指挥员一页协同台账与展示区案件索引（017-case-staff / FR-084 / US6-7）。
 
-契约见 ``docs/superpowers/specs/017-case-staff/contracts/case-staff-commands.md`` §4，
+契约见 ``docs/superpowers/specs/017-case-staff/contracts/case-staff-commands.md`` §4、
+``docs/superpowers/specs/018-case-staff-three-zones/contracts/index-render.md`` §1–§7，
 数据模型见 ``docs/superpowers/specs/017-case-staff/data-model.md`` §3.12 / §6.3 / §7：
-``专案协同/00-协同台账.md`` 是**派生视图**，整文件重生，固定六段（顺序固定）：
+一次运行整份重生两份**派生视图**：``专案协同/00-协同台账.md``（固定六段，顺序固定）
+与 ``01-展示区/案件索引.md``（五区块，版式固定）。看板六段：
 
 1. 新增线索 —— 线索台账中状态为「待核查」的条目（尚未进入核查；规范未定义日期窗口，
    故不引入「最近 N 天」之类的自创口径）；
@@ -15,8 +17,8 @@
 6. 待归档与待归类积压 —— 直接复用 ``validate_case.check_backlog`` 产出的警告
    （收件箱文件 / 状态 `待归类` 的 M 行 / 原始记录缺「已整理」标记）。
 
-只读约束（TR-006）：除看板文件外不写任何文件；读取失败或表格解析失败退出码 2，
-**不写半份**（先在内存拼好整份，再原子替换）。
+只读约束（TR-006）：除看板与索引两份派生文件外不写任何文件；读取失败或表格解析失败
+退出码 2，**不写半份**（先在内存拼好两份整份，再各自原子替换；任一渲染失败则两份都不写）。
 
 只依赖 Python 3 标准库，不联网，不写项目根以外。
 """
@@ -43,6 +45,7 @@ except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     import validate_case
 
 DASHBOARD = "专案协同/00-协同台账.md"
+INDEX = "01-展示区/案件索引.md"
 
 # 台账路径 / 表头以校验器为唯一出处，避免同一前提两处各写一份（#002-06）。
 CASE_INFO = validate_case.CASE_INFO
@@ -771,6 +774,18 @@ def _render_index(date_text, collected):
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+def _index_sections(collected):
+    """payload 的 ``index_sections``（契约 §2）：八个台账行 + 工作区 + 待收口。"""
+    result = {}
+    for label, row in collected["index_rows"].items():
+        if label == "工作区":
+            result[label] = {"文件夹数": row["文件夹数"]}
+        else:
+            result[label] = {"总": row["总"], "构成": dict(row["构成"])}
+    result["待收口"] = len(collected["unclosed"])
+    return result
+
+
 # 原子写已下沉到 ``lib/fsops``（research R7），保留原名以免改动调用点。
 _atomic_write = fsops.atomic_write
 
@@ -790,13 +805,19 @@ def _error_payload(date_text, errors):
 
 
 def run(args, today=None):
-    """返回 ``(退出码, payload)``；成功时已原子写好看板。"""
+    """返回 ``(退出码, payload)``；成功时已原子写好协同台账与案件索引。"""
     root = os.path.abspath(args.root)
     date_text = None
     if today is not None:
         base_date = today
         date_text = base_date.isoformat()
+        if isinstance(today, datetime.datetime):
+            stamp = today.strftime("%Y-%m-%d %H:%M")
+        else:
+            stamp = today.isoformat() + " 00:00"
     else:
+        # 页头时刻取运行时刻；``--date`` 只改统计基准日，不改页头（否则生成即过期）。
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         raw_date = getattr(args, "date", None)
         if raw_date is None:
             base_date = datetime.date.today()
@@ -838,18 +859,21 @@ def run(args, today=None):
         return 2, _error_payload(date_text, validate_case._sorted(vctx.errors))
 
     target = os.path.join(root, *DASHBOARD.split("/"))
-    if not os.path.isdir(os.path.dirname(target)):
-        return 2, _error_payload(
-            date_text,
-            [
-                {
-                    "file": DASHBOARD,
-                    "line": 0,
-                    "code": "FILE_MISSING",
-                    "message": "缺少目录：专案协同",
-                }
-            ],
-        )
+    index_target = os.path.join(root, *INDEX.split("/"))
+    for relative, destination in ((DASHBOARD, target), (INDEX, index_target)):
+        directory = relative.split("/")[0]
+        if not os.path.isdir(os.path.dirname(destination)):
+            return 2, _error_payload(
+                date_text,
+                [
+                    {
+                        "file": relative,
+                        "line": 0,
+                        "code": "FILE_MISSING",
+                        "message": "缺少目录：%s" % directory,
+                    }
+                ],
+            )
 
     sections = {
         "新增线索": len(collected["new_clues"]),
@@ -859,13 +883,18 @@ def run(args, today=None):
         "收网准备度": collected["send_off"],
         "积压": len(collected["backlog_items"]),
     }
+    # 契约 §7 全有或全无：两份都先在内存渲染，再逐个原子写。
     content = _render(date_text, collected)
+    index_content = _render_index(stamp, collected)
     _atomic_write(target, content)
+    _atomic_write(index_target, index_content)
     return 0, {
         "ok": True,
         "path": DASHBOARD,
+        "index": INDEX,
         "date": date_text,
         "sections": sections,
+        "index_sections": _index_sections(collected),
     }
 
 
@@ -894,6 +923,7 @@ def emit(payload, as_json):
             sys.stdout,
             "协同台账已生成：%s（基准日 %s）\n"
             "新增线索 %d / 逾期任务 %d / 待决策 %d / 风险 %d / 收网准备度 %s / 积压 %d\n"
+            "案件索引已生成：%s\n"
             % (
                 payload["path"],
                 payload["date"],
@@ -903,6 +933,7 @@ def emit(payload, as_json):
                 sections["风险"],
                 sections["收网准备度"],
                 sections["积压"],
+                payload["index"],
             ),
         )
         return

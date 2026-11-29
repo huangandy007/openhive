@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -51,6 +52,7 @@ from scripts.tests.validate_fixtures import (
 BASE = datetime.date(2026, 11, 27)
 BASE_TEXT = "2026-11-27"
 DASHBOARD = "专案协同/00-协同台账.md"
+INDEX = "01-展示区/案件索引.md"
 STAGE_HEADER = (
     "阶段",
     "状态",
@@ -71,15 +73,15 @@ SECTION_TITLES = [
 ]
 
 
-def snapshot(root, skip=None):
-    """返回 ``{项目相对路径: sha256}``；``skip`` 为要排除的相对路径。"""
+def snapshot(root, skip=()):
+    """返回 ``{项目相对路径: sha256}``；``skip`` 为要排除的相对路径序列。"""
     result = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
             relative = os.path.relpath(full, root).replace(os.sep, "/")
-            if relative == skip:
+            if relative in skip:
                 continue
             with open(full, "rb") as handle:
                 result[relative] = hashlib.sha256(handle.read()).hexdigest()
@@ -604,7 +606,11 @@ class DigestSectionsTest(DigestTestBase):
 
     def test_success_json_shape_is_exact(self):
         _code, payload, _stderr = self.payload()
-        self.assertEqual({"ok", "path", "date", "sections"}, set(payload))
+        self.assertEqual(
+            {"ok", "path", "index", "date", "sections", "index_sections"},
+            set(payload),
+        )
+        self.assertEqual(INDEX, payload["index"])
         self.assertEqual(
             {"新增线索", "逾期任务", "待决策", "风险", "收网准备度", "积压"},
             set(payload["sections"]),
@@ -742,13 +748,14 @@ class DigestReadOnlyTest(DigestTestBase):
     def test_main_data_hashes_unchanged(self):
         write_text(project_path(self.root, "材料/00-待归档/未归档.txt"), "待归档\n")
         append_row(self.root, T_LEDGER, t_row(tid="T001", status="待办", deadline="2026-11-20"))
-        before = snapshot(self.root, skip=DASHBOARD)
+        before = snapshot(self.root, skip=(DASHBOARD, INDEX))
         code, payload, _stderr = self.payload()
         self.assertEqual(0, code)
         self.assertTrue(payload["ok"])
-        after = snapshot(self.root, skip=DASHBOARD)
+        after = snapshot(self.root, skip=(DASHBOARD, INDEX))
         self.assertEqual(before, after, msg="主数据文件哈希必须精确不变")
         self.assertTrue(os.path.isfile(project_path(self.root, DASHBOARD)))
+        self.assertTrue(os.path.isfile(project_path(self.root, INDEX)))
 
     def test_second_run_is_byte_identical(self):
         self.payload()
@@ -803,6 +810,172 @@ class DigestOpenTest(DigestTestBase):
         self.assertTrue(payload["ok"])
         self.assertIn("警告", stderr)
         self.assertTrue(os.path.isfile(project_path(self.root, DASHBOARD)))
+
+
+class DigestDualWriteTest(DigestTestBase):
+    """T010：一次运行整份重生看板 + 展示区索引（契约 index-render.md §1/§2/§7）。"""
+
+    def read_index(self):
+        with io.open(
+            project_path(self.root, INDEX), "r", encoding="utf-8", newline=""
+        ) as handle:
+            return handle.read()
+
+    def index_bytes(self):
+        with open(project_path(self.root, INDEX), "rb") as handle:
+            return handle.read()
+
+    def test_success_writes_both_files_from_their_renderers(self):
+        with mock.patch.object(
+            digest, "_render", return_value="DASH-SENTINEL\n"
+        ) as dash, mock.patch.object(
+            digest, "_render_index", return_value="INDEX-SENTINEL\n"
+        ) as index:
+            code, payload, _stderr = self.payload()
+        self.assertEqual(0, code)
+        self.assertTrue(payload["ok"])
+        self.assertEqual("DASH-SENTINEL\n", self.read_dashboard())
+        self.assertEqual("INDEX-SENTINEL\n", self.read_index())
+        self.assertEqual(1, dash.call_count)
+        self.assertEqual(1, index.call_count)
+        self.assertIn("case_name", index.call_args.args[1])
+
+    def test_both_files_hold_real_render_output(self):
+        code, _payload, _stderr = self.payload()
+        self.assertEqual(0, code)
+        dashboard = self.read_dashboard()
+        self.assertEqual("# 协同台账", dashboard.splitlines()[0])
+        self.assertIn("基准日：%s" % BASE_TEXT, dashboard)
+        index = self.read_index()
+        self.assertEqual("# 案件索引 · 测试案件", index.splitlines()[0])
+        self.assertIn("## 一、家里有什么", index)
+        self.assertIn("## 五、人员速览", index)
+        self.assertNotIn("占位版", index, msg="模板占位内容必须被整份替换")
+        self.assertTrue(index.endswith("\n"))
+
+    def test_payload_keeps_sections_and_adds_index_sections(self):
+        append_row(self.root, M_LEDGER, m_row(mid="M001", status="已归档"))
+        code, payload, _stderr = self.payload()
+        self.assertEqual(0, code)
+        self.assertEqual(
+            {"新增线索", "逾期任务", "待决策", "风险", "收网准备度", "积压"},
+            set(payload["sections"]),
+        )
+        self.assertEqual(INDEX, payload["index"])
+        index_sections = payload["index_sections"]
+        self.assertEqual(
+            [
+                "材料",
+                "证据",
+                "研判",
+                "线索",
+                "印证",
+                "任务",
+                "人员",
+                "文书",
+                "工作区",
+                "待收口",
+            ],
+            list(index_sections),
+        )
+        self.assertEqual(
+            {"总": 1, "构成": {"待归档": 0, "已归档": 1, "待归类": 0}},
+            index_sections["材料"],
+        )
+        self.assertEqual({"文件夹数": 0}, index_sections["工作区"])
+        self.assertEqual(0, index_sections["待收口"])
+        for label in ("证据", "研判", "线索", "印证", "任务", "人员", "文书"):
+            self.assertEqual({"总", "构成"}, set(index_sections[label]), msg=label)
+
+    def test_render_failure_writes_neither_and_keeps_old_files(self):
+        self.assertEqual(0, self.payload()[0])
+        # 预置可辨识的旧文件：任何一次重写都会让断言变红（同内容重写也能抓到）。
+        write_text(project_path(self.root, DASHBOARD), "OLD-DASHBOARD\n")
+        write_text(project_path(self.root, INDEX), "OLD-INDEX\n")
+        old_dashboard = self.dashboard_bytes()
+        old_index = self.index_bytes()
+        for target in ("_render", "_render_index"):
+            with self.subTest(target=target):
+                with mock.patch.object(digest, target, side_effect=RuntimeError("boom")):
+                    code, payload, _stderr = self.payload()
+                self.assertEqual(2, code)
+                self.assertEqual(False, payload["ok"])
+                self.assertEqual(old_dashboard, self.dashboard_bytes())
+                self.assertEqual(old_index, self.index_bytes())
+
+    def test_second_write_failure_keeps_new_dashboard_and_old_index(self):
+        write_text(project_path(self.root, INDEX), "OLD-INDEX\n")
+        real_write = digest._atomic_write
+        calls = {"count": 0}
+
+        def flaky(path, text):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise OSError("disk full")
+            real_write(path, text)
+
+        with mock.patch.object(digest, "_atomic_write", side_effect=flaky):
+            code, payload, _stderr = self.payload()
+        self.assertEqual(2, code)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual("# 协同台账", self.read_dashboard().splitlines()[0])
+        self.assertEqual("OLD-INDEX\n", self.read_index())
+
+    def test_missing_index_directory_exits_2_without_writing_dashboard(self):
+        shutil.rmtree(project_path(self.root, "01-展示区"))
+        code, payload, _stderr = self.payload()
+        self.assertEqual(2, code)
+        self.assertEqual(False, payload["ok"])
+        self.assertIn("FILE_MISSING", [item["code"] for item in payload["errors"]])
+        self.assertFalse(os.path.isfile(project_path(self.root, DASHBOARD)))
+        self.assertFalse(os.path.isfile(project_path(self.root, INDEX)))
+
+    def test_plain_output_keeps_two_lines_and_adds_index_path(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = digest.main(["--root", self.root, "--date", BASE_TEXT])
+        self.assertEqual(0, code)
+        self.assertEqual("", err.getvalue())
+        lines = out.getvalue().splitlines()
+        self.assertEqual(3, len(lines))
+        self.assertTrue(lines[0].startswith("协同台账已生成："))
+        self.assertIn("新增线索", lines[1])
+        self.assertIn(INDEX, lines[2])
+
+    def run_injected(self, today):
+        args = digest.build_parser().parse_args(["--root", self.root])
+        return digest.run(args, today=today)
+
+    def test_injected_date_uses_midnight_stamp(self):
+        code, payload = self.run_injected(datetime.date(2026, 11, 29))
+        self.assertEqual(0, code)
+        self.assertEqual("2026-11-29", payload["date"])
+        self.assertEqual(
+            "> 生成于 2026-11-29 00:00 ｜ 数据基准 2026-11-29 00:00 "
+            "｜ 由 scripts/digest.py 生成，请勿手改",
+            self.read_index().splitlines()[1],
+        )
+        self.assertIn("基准日：2026-11-29", self.read_dashboard())
+
+    def test_injected_datetime_uses_minute_stamp(self):
+        code, _payload = self.run_injected(datetime.datetime(2026, 11, 29, 10, 5))
+        self.assertEqual(0, code)
+        self.assertEqual(
+            "> 生成于 2026-11-29 10:05 ｜ 数据基准 2026-11-29 10:05 "
+            "｜ 由 scripts/digest.py 生成，请勿手改",
+            self.read_index().splitlines()[1],
+        )
+
+    def test_date_option_does_not_change_head_stamp(self):
+        code, payload, _stderr = self.payload(date="2026-11-20")
+        self.assertEqual(0, code)
+        self.assertEqual("2026-11-20", payload["date"])
+        header = self.read_index().splitlines()[1]
+        self.assertRegex(
+            header, r"^> 生成于 \d{4}-\d{2}-\d{2} \d{2}:\d{2} ｜ 数据基准 "
+        )
+        self.assertNotIn("2026-11-20 00:00", header)
+        self.assertIn("基准日：2026-11-20", self.read_dashboard())
 
 
 class DigestIndexRenderTest(IndexCollectTestBase):
