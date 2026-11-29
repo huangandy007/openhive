@@ -16,6 +16,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import sys
 
 # ``python -I`` 不把脚本目录放进 sys.path；直接执行脚本时靠这一行导入同目录模块。
@@ -41,6 +42,11 @@ ITEM_FIELDS = ("source", "target", "become", "disposal")
 
 # data-model §2.2 #6：工作区里的数据类文件只允许留草稿，走平台上传口。
 MATERIAL_EXTENSIONS = (".xlsx", ".xls", ".csv", ".pdf")
+
+# data-model §6.2：专题文件夹只能落在两个专题目录下。
+TOPIC_PARENTS = ("研判/01-专题研判", "研判/02-综合研判")
+# data-model §2.1：「成为」的第二种合法取值。
+BECOME_MERGED_RE = re.compile(r"^并入 .+ 修订记录$")
 
 
 def _finding(code, file, message, line=0):
@@ -156,6 +162,40 @@ def _source_allowed(source, session_name):
     return "/" not in source
 
 
+def _become_invalid(value):
+    """「成为」只允许裸文件名或「并入 Axxx 修订记录」（data-model §2.1）。"""
+    if BECOME_MERGED_RE.match(value):
+        return False
+    drive, _rest = os.path.splitdrive(value)
+    if drive or os.path.isabs(value):
+        return True
+    if "/" in value or "\\" in value:
+        return True
+    return value in ("", ".", "..")
+
+
+def _topic_structure_ok(ws, topic):
+    """data-model §6.2：folder 存在且是目录、位于专题目录下、basename 以 id 开头。"""
+    folder = topic.get("folder")
+    topic_id = topic.get("id")
+    if not folder or not os.path.isdir(ws.rel_path(folder)):
+        return False
+    parent = next(
+        (
+            candidate
+            for candidate in TOPIC_PARENTS
+            if folder.startswith(candidate + "/")
+            and folder.count("/") == candidate.count("/") + 1
+        ),
+        None,
+    )
+    if parent is None:
+        return False
+    if not topic_id or not os.path.basename(folder).startswith(topic_id):
+        return False
+    return True
+
+
 def _normalize_topic(raw):
     if not isinstance(raw, dict):
         return None
@@ -195,16 +235,33 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
     ws = validate_case.Workspace(root)
 
     topic = _normalize_topic(decisions.get("topic"))
-    if topic and topic.get("folder") and _path_outside(topic["folder"]):
-        errors.append(
-            _finding(
-                "PATH_OUTSIDE",
-                decisions_ref,
-                "专题文件夹越界：%s" % topic["folder"],
+    topic_broken = False
+    if topic is not None:
+        folder = topic.get("folder")
+        if folder is None:
+            errors.append(_finding("TOPIC_INVALID", decisions_ref, "topic.folder 为空"))
+            topic_broken = True
+        elif _path_outside(folder):
+            errors.append(
+                _finding(
+                    "PATH_OUTSIDE",
+                    decisions_ref,
+                    "专题文件夹越界：%s" % folder,
+                )
             )
-        )
-        # 不再读越界路径；归档条目会因专题不可用另报 NO_TOPIC_TARGET。
-        topic["folder"] = None
+            topic_broken = True
+        elif not _topic_structure_ok(ws, topic):
+            errors.append(
+                _finding(
+                    "TOPIC_INVALID",
+                    decisions_ref,
+                    "专题文件夹不合法：%s" % folder,
+                )
+            )
+            topic_broken = True
+        if topic_broken:
+            # 不再读越界/非法路径；也不再叠加 NO_TOPIC_TARGET 噪声。
+            topic = None
     summary = decisions.get("summary")
     if not isinstance(summary, dict):
         if draft_mode:
@@ -230,6 +287,7 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
         return [], summary, topic, errors, warnings
 
     items = []
+    seen_sources = set()
     seen_targets = {}
     for index, raw in enumerate(raw_items):
         label = "第 %d 条" % (index + 1)
@@ -257,6 +315,12 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
         if _path_outside(source) or not _source_allowed(source, session_name):
             errors.append(_finding("PATH_OUTSIDE", source, "源路径越界：%s" % source))
             continue
+        if source in seen_sources:
+            errors.append(
+                _finding("SOURCE_DUPLICATE", source, "同一清单内文件重复：%s" % source)
+            )
+            continue
+        seen_sources.add(source)
         disposal = raw.get("disposal")
         if disposal not in DISPOSALS:
             errors.append(
@@ -268,12 +332,14 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
             )
             continue
 
-        target = _normalize_ref(raw.get("target"))
+        target = _normalize_ref(raw.get("target")) or None
         raw_become = raw.get("become")
-        if isinstance(raw_become, str):
-            become = raw_become.replace("\\", "/").strip() or None
-        else:
+        if raw_become is None:
             become = None
+        elif isinstance(raw_become, str):
+            become = raw_become.strip() or None
+        else:
+            become = raw_become  # 非字符串非 null，留给结构校验报 BECOME_INVALID
 
         source_path = ws.rel_path(source)
         exists = os.path.exists(source_path)
@@ -297,6 +363,26 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
                 )
 
         if disposal == ARCHIVE:
+            if become is not None and (
+                not isinstance(become, str) or _become_invalid(become)
+            ):
+                errors.append(
+                    _finding(
+                        "BECOME_INVALID",
+                        source,
+                        "「成为」只能是文件名或「并入 Axxx 修订记录」：%r" % (become,),
+                    )
+                )
+                continue
+            if is_file and become is None:
+                errors.append(
+                    _finding(
+                        "ITEM_SHAPE_INVALID",
+                        source,
+                        "归档文件必须给出「成为」文件名",
+                    )
+                )
+                continue
             if target is None:
                 errors.append(_finding("TARGET_MISSING", source, "归档条目缺少去向"))
             elif _path_outside(target):
@@ -316,27 +402,20 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
                         _finding("TARGET_MISSING", source, "去向目录不存在：%s" % target)
                     )
                 if not topic_ready:
-                    errors.append(
-                        _finding(
-                            "NO_TOPIC_TARGET",
-                            source,
-                            "无同名 A 专题，归档条目必须留在草稿",
+                    if not topic_broken:
+                        errors.append(
+                            _finding(
+                                "NO_TOPIC_TARGET",
+                                source,
+                                "无同名 A 专题，归档条目必须留在草稿",
+                            )
                         )
-                    )
                 elif not _within(target, topic["folder"]):
                     errors.append(
                         _finding(
                             "NO_TOPIC_TARGET",
                             source,
                             "去向不属于专题文件夹：%s" % topic["folder"],
-                        )
-                    )
-                if is_file and become is None:
-                    errors.append(
-                        _finding(
-                            "ITEM_FIELDS_MISSING",
-                            source,
-                            "归档文件必须给出「成为」文件名",
                         )
                     )
                 key = (target, become if become is not None else os.path.basename(source))
@@ -351,7 +430,16 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
                 else:
                     seen_targets[key] = source
         else:
-            # 留草稿 / 删除：去向与成为无意义，统一记 null（data-model §2.2 #3）。
+            # 留草稿 / 删除：去向与成为必须为 null（data-model §2.2 #3）。
+            if target is not None or become is not None:
+                errors.append(
+                    _finding(
+                        "ITEM_SHAPE_INVALID",
+                        source,
+                        "处置=%s 时去向与成为必须为 null" % disposal,
+                    )
+                )
+                continue
             target = None
             become = None
 

@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
+from unittest import mock
 
 from scripts import closeout
 
@@ -340,7 +341,124 @@ class PlanValidationTest(CloseoutTestBase):
             topic=TOPIC,
             summary=SUMMARY,
         )
-        self.assert_plan_error(decisions, "ITEM_FIELDS_MISSING")
+        self.assert_plan_error(decisions, "ITEM_SHAPE_INVALID")
+
+    def test_become_path_traversal(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=TOPIC_FOLDER,
+                    become="../../evil.md",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "BECOME_INVALID")
+
+    def test_become_merged_record_form_is_allowed(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target=TOPIC_FOLDER,
+                    become="并入 A001 修订记录",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+
+    def test_source_duplicate(self):
+        decisions = self.decisions(
+            [
+                item(SESSION_REL + "/思路.md", disposal=DRAFT),
+                item(SESSION_REL + "/思路.md", disposal=DRAFT),
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "SOURCE_DUPLICATE")
+
+    def test_topic_invalid_folder_missing(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/思路.md", disposal=DRAFT)],
+            topic={"id": "A001", "theme": "x", "folder": "研判/01-专题研判/A001-不存在"},
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "TOPIC_INVALID")
+
+    def test_topic_invalid_not_under_topic_directories(self):
+        os.makedirs(
+            project_path(self.root, MATERIAL_DIR + "/A001-越界"), exist_ok=True
+        )
+        decisions = self.decisions(
+            [item(SESSION_REL + "/思路.md", disposal=DRAFT)],
+            topic={"id": "A001", "theme": "x", "folder": MATERIAL_DIR + "/A001-越界"},
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "TOPIC_INVALID")
+
+    def test_topic_invalid_id_prefix_mismatch(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/思路.md", disposal=DRAFT)],
+            topic={"id": "A001", "theme": "x", "folder": OTHER_TOPIC_FOLDER},
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "TOPIC_INVALID")
+
+    def test_draft_item_with_target_is_shape_invalid(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/思路.md", target=TOPIC_FOLDER, disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "ITEM_SHAPE_INVALID")
+
+    def test_delete_item_with_become_is_shape_invalid(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/思路.md",
+                    become="2026-11-29-思路.md",
+                    disposal=DELETE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "ITEM_SHAPE_INVALID")
+
+    def test_material_suspect_deleted_is_error(self):
+        decisions = self.decisions(
+            [item(SESSION_REL + "/旧流水.xlsx", disposal=DELETE)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "MATERIAL_SUSPECT")
+
+    def test_source_absolute_path_outside(self):
+        absolute = project_path(self.root, SESSION_REL + "/思路.md")
+        decisions = self.decisions(
+            [item(absolute, disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "PATH_OUTSIDE")
+
+    @unittest.skipUnless(os.name == "nt", "盘符相对路径仅 Windows 语义")
+    def test_source_drive_relative_path_outside(self):
+        decisions = self.decisions(
+            [item("C:outside.md", disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "PATH_OUTSIDE")
 
 
 class PlanOutputTest(CloseoutTestBase):
@@ -504,6 +622,105 @@ class PlanOutputTest(CloseoutTestBase):
             SESSION_REL + "/第一轮分析.md",
             payload["manifest"]["snapshot"][0]["path"],
         )
+
+    def test_target_duplicate_null_become_different_basenames_is_ok(self):
+        write_text(
+            project_path(self.root, SESSION_REL + "/截图A/流水.png"), "a\n"
+        )
+        write_text(
+            project_path(self.root, SESSION_REL + "/截图B/流水2.png"), "b\n"
+        )
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/截图A",
+                    target=TOPIC_FOLDER,
+                    become=None,
+                    disposal=ARCHIVE,
+                ),
+                item(
+                    SESSION_REL + "/截图B",
+                    target=TOPIC_FOLDER,
+                    become=None,
+                    disposal=ARCHIVE,
+                ),
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+
+    def test_target_duplicate_null_become_same_basename(self):
+        write_text(
+            project_path(self.root, SESSION_REL + "/甲/图表/流水.png"), "a\n"
+        )
+        write_text(
+            project_path(self.root, SESSION_REL + "/乙/图表/流水.png"), "b\n"
+        )
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/甲/图表",
+                    target=TOPIC_FOLDER,
+                    become=None,
+                    disposal=ARCHIVE,
+                ),
+                item(
+                    SESSION_REL + "/乙/图表",
+                    target=TOPIC_FOLDER,
+                    become=None,
+                    disposal=ARCHIVE,
+                ),
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "TARGET_DUPLICATE")
+
+    def test_directory_hash_is_stable_and_order_independent(self):
+        write_text(
+            project_path(self.root, SESSION_REL + "/截图集/1.png"), "1\n"
+        )
+        write_text(
+            project_path(self.root, SESSION_REL + "/截图集/sub/2.png"), "2\n"
+        )
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/截图集",
+                    target=TOPIC_FOLDER,
+                    become=None,
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        first = payload["manifest"]["snapshot"][0]["sha256"]
+
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(first, payload["manifest"]["snapshot"][0]["sha256"])
+
+        real_walk = os.walk
+
+        def reversed_walk(top, *args, **kwargs):
+            entries = list(real_walk(top, *args, **kwargs))
+            entries.reverse()
+            return iter(
+                [
+                    (dirpath, list(reversed(dirnames)), list(reversed(filenames)))
+                    for dirpath, dirnames, filenames in entries
+                ]
+            )
+
+        with mock.patch.object(closeout.os, "walk", side_effect=reversed_walk):
+            status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(first, payload["manifest"]["snapshot"][0]["sha256"])
 
     def test_cli_plan_json(self):
         decisions = self.decisions(
