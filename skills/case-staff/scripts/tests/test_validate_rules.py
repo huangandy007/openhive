@@ -290,6 +290,10 @@ class TopicFolderTest(ValidateTestBase):
         found = codes_of(payload["errors"]) | codes_of(payload["warnings"])
         self.assertFalse(expected & found, msg=payload)
 
+    def _assert_single_error(self, payload, code, file):
+        self.assertEqual({code}, codes_of(payload["errors"]))
+        self.assertEqual([file], [item["file"] for item in payload["errors"]])
+
     def _owned_topic(self, parent, name):
         """建同名 A 正本与文件夹，并在 A 台账登记（reverse 校验要求成对）。"""
         rel = parent + "/" + name
@@ -348,6 +352,54 @@ class TopicFolderTest(ValidateTestBase):
         payload = self.run_with_errors()
         self.assertEqual({"TOPIC_FOLDER_ORPHAN"}, codes_of(payload["errors"]))
         self.assertEqual(sorted(files), sorted(item["file"] for item in payload["errors"]))
+
+    # ---- 白名单作用域：专题目录形态只在两个专题父目录下放行 ----
+
+    def test_topic_folder_shape_outside_topic_parents_is_illegal(self):
+        # 同为合法二级目录，但其下不允许出现 `A###-主题/`（白名单限定两个专题父目录）。
+        rel = "侦查/01-落地侦查/A001-主题"
+        write_text(project_path(self.root, rel + "/2026-11-29-分析.md"), "x\n")
+        payload = self.run_with_errors()
+        self._assert_single_error(payload, "NAME_ILLEGAL", rel + "/")
+
+    def test_non_chart_subdirectory_inside_topic_folder_is_illegal(self):
+        # 四级只放行 `图表/`：`A001-主题/文档/` 仍报白名单外。
+        rel = self._owned_topic(TOPIC_PARENTS[0], "A001-张三资金去向")
+        deep = rel + "/文档"
+        write_text(project_path(self.root, deep + "/说明.md"), "x\n")
+        payload = self.run_with_errors()
+        self._assert_single_error(payload, "NAME_ILLEGAL", deep + "/")
+
+    def test_same_number_different_name_does_not_own_folder(self):
+        # 「有主」只认同名 `.md`：编号相同、主题不同不算有主。
+        parent = TOPIC_PARENTS[0]
+        rel = parent + "/A002-孤立"
+        write_text(project_path(self.root, rel + "/2026-11-29-分析.md"), "x\n")
+        write_text(project_path(self.root, parent + "/A002-另一个.md"), "x\n")
+        append_row(self.root, A_LEDGER, a_row(aid="A002"))
+        payload = self.run_with_errors()
+        self._assert_single_error(payload, "TOPIC_FOLDER_ORPHAN", rel + "/")
+
+    # ---- FR-040：专题文件夹内产物命名 ----
+
+    def test_topic_product_without_date_prefix_is_illegal(self):
+        rel = self._owned_topic(TOPIC_PARENTS[0], "A001-张三资金去向")
+        write_text(project_path(self.root, rel + "/随手.md"), "x\n")
+        payload = self.run_with_errors()
+        self._assert_single_error(payload, "NAME_ILLEGAL", rel + "/随手.md")
+
+    def test_topic_product_with_date_prefix_is_allowed(self):
+        rel = self._owned_topic(TOPIC_PARENTS[0], "A001-张三资金去向")
+        write_text(project_path(self.root, rel + "/2026-11-29-第一轮.md"), "x\n")
+        payload = self.run_ok()
+        self._assert_absent(payload, {"TOPIC_FOLDER_ORPHAN", "NAME_ILLEGAL"})
+
+    def test_non_markdown_at_topic_folder_root_is_illegal(self):
+        # 图表必须进 `图表/`，不得直接放在专题文件夹根目录。
+        rel = self._owned_topic(TOPIC_PARENTS[0], "A001-张三资金去向")
+        write_text(project_path(self.root, rel + "/资金流向.png"), "x")
+        payload = self.run_with_errors()
+        self._assert_single_error(payload, "NAME_ILLEGAL", rel + "/资金流向.png")
 
 
 class WorkspaceNamingTest(ValidateTestBase):

@@ -190,6 +190,8 @@ CHART_DIRECTORY = "图表"
 # FR-038 / FR-039：专题文件夹只允许位于两个专题研判目录下，三级目录名为 A 编号 + 主题。
 TOPIC_PARENT_DIRS = ("研判/01-专题研判", "研判/02-综合研判")
 TOPIC_FOLDER_RE = re.compile(r"^A\d{3,}-.+$")
+# FR-040：专题文件夹内产物必须是 `YYYY-MM-DD-内容.md`；图表走 `图表/` 子目录。
+NAME_TOPIC_PRODUCT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-.+\.md$")
 
 # `材料/06-话单与资金` 下按类、按人分目录（2026-11-27 修订）：固定两个三级分类目录，
 # 四级是纯人名目录（一份多人落 `多人/`，人名不明落 `待确认/`）。
@@ -1116,6 +1118,16 @@ def _file_name_rule(rel_dir):
     return None
 
 
+def _is_topic_folder(rel_dir):
+    """``rel_dir`` 是否恰为专题文件夹（两个专题父目录下的三级 `A###-主题`）。"""
+    parts = rel_dir.split("/")
+    return (
+        len(parts) == 3
+        and "/".join(parts[:2]) in TOPIC_PARENT_DIRS
+        and TOPIC_FOLDER_RE.match(parts[2]) is not None
+    )
+
+
 def _check_directory_name(ctx, rel, name):
     if _is_workspace_path(rel):
         # 工作区任意深度目录均放行，只查非法字符与 Windows 保留名（不查白名单/禁用词）。
@@ -1151,6 +1163,18 @@ def _check_file_name(ctx, rel_dir, name):
     if _is_external_path(rel_dir):
         # `材料/` 下原件与外部来件保留原文件名（FR-082），只豁免文件名；
         # 目录白名单照样检查（评审 #3）。
+        return
+    if _is_topic_folder(rel_dir):
+        # FR-040：专题文件夹内产物须为 `YYYY-MM-DD-内容.md`；图表进 `图表/`，
+        # 非 `.md` 文件不得直接放在专题文件夹根目录。
+        issues = _name_issues(name)
+        if name.endswith(".md"):
+            if NAME_TOPIC_PRODUCT_RE.match(name) is None:
+                issues.append("专题产物须命名为 YYYY-MM-DD-内容.md")
+        else:
+            issues.append("专题文件夹根目录只放 .md 产物，图表请进 图表/")
+        if issues:
+            ctx.add(rel, 0, "NAME_ILLEGAL", "文件名不合规：%s" % "；".join(issues))
         return
     issues = _name_issues(name)
     rule = _file_name_rule(rel_dir)
