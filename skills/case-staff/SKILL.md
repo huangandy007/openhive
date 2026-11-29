@@ -32,7 +32,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
    归档后用 `sync_material_path` 复核材料记录仍指向新路径，回执写明「已入库 / 未入库」。
    归档移动后平台会自动清掉 `材料/00-待归档/` 里被搬空的子目录（有文件或 `.gitkeep` 的保留）。
 4. 任何写入台账前先给出「编号 + 一句摘要 + 来源」的入账清单，人确认后再落；推断只能进线索或研判输入。
-5. 收尾跑 `scripts/validate_case.py`；需要给指挥员看时跑 `scripts/digest.py`。
+5. 收尾先跑 `scripts/digest.py` 刷新展示区索引与协同台账，再跑 `scripts/validate_case.py`。
 
 ## 入口三：收口
 
