@@ -532,6 +532,21 @@ class PlanValidationTest(CloseoutTestBase):
             msg=payload["errors"],
         )
 
+    def test_directory_delete_with_nested_material_file_is_material_suspect(self):
+        write_text(
+            project_path(self.root, SESSION_REL + "/嵌套/sub/明细.xlsx"), "x\n"
+        )
+        decisions = self.decisions(
+            [item(SESSION_REL + "/嵌套", disposal=DELETE)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        payload = self.assert_plan_error(decisions, "MATERIAL_SUSPECT")
+        self.assertTrue(
+            any("目录不能整体删除" in finding["message"] for finding in payload["errors"]),
+            msg=payload["errors"],
+        )
+
     def test_directory_delete_with_material_file_is_material_suspect(self):
         write_text(
             project_path(self.root, SESSION_REL + "/李四账户截图/明细.xlsx"), "x\n"
@@ -1250,6 +1265,67 @@ class ApplyRelocationTest(ApplyTestBase):
     def test_directory_delete_without_material_is_executed(self):
         os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
         relative = SESSION_REL + "/李四账户截图"
+        manifest = self.make_manifest(items=[item(relative, disposal=DELETE)])
+        status, payload = self.call_apply(
+            manifest, steps=closeout.STEPS[:3], confirm_delete=[relative]
+        )
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(False, os.path.exists(project_path(self.root, relative)))
+
+    def relocate_missing_directory(self, manifest):
+        """删掉目录 source（模拟已展开归档），返回其条目。"""
+        entry = manifest["items"][0]
+        source_dir = project_path(self.root, SESSION_REL + "/李四账户截图")
+        os.remove(os.path.join(source_dir, "流水.png"))
+        os.rmdir(source_dir)
+        return entry
+
+    def test_relocate_missing_directory_without_target_is_source_missing(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        manifest = self.make_manifest(items=[self.directory_archive_item()])
+        entry = self.relocate_missing_directory(manifest)
+        os.rmdir(project_path(self.root, TOPIC_FOLDER + "/图表"))
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._relocate_item(self.root, entry, {})
+        self.assertEqual("SOURCE_MISSING", ctx.exception.code)
+
+    def test_relocate_missing_directory_without_snapshot_evidence_is_target_exists(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        manifest = self.make_manifest(items=[self.directory_archive_item()])
+        entry = self.relocate_missing_directory(manifest)
+        # target 目录在，但快照没有任何 files 证据 ⇒ 不能视为已完成。
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._relocate_item(self.root, entry, {})
+        self.assertEqual("TARGET_EXISTS", ctx.exception.code)
+        # 快照有 files 但 target 文件哈希不符 ⇒ 同样报 TARGET_EXISTS。
+        write_text(
+            project_path(self.root, TOPIC_FOLDER + "/图表/流水.png"), "别的\n"
+        )
+        recorded = {
+            "path": entry["source"],
+            "sha256": "a" * 64,
+            "files": [{"path": "流水.png", "sha256": "b" * 64}],
+        }
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._relocate_item(self.root, entry, {entry["source"]: recorded})
+        self.assertEqual("TARGET_EXISTS", ctx.exception.code)
+
+    def test_relocate_missing_directory_with_empty_files_is_target_exists(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        manifest = self.make_manifest(items=[self.directory_archive_item()])
+        entry = self.relocate_missing_directory(manifest)
+        recorded = {
+            "path": entry["source"],
+            "sha256": "a" * 64,
+            "files": [],
+        }
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._relocate_item(self.root, entry, {entry["source"]: recorded})
+        self.assertEqual("TARGET_EXISTS", ctx.exception.code)
+
+    def test_directory_delete_with_nested_image_tree_is_executed(self):
+        relative = SESSION_REL + "/嵌套"
+        write_text(project_path(self.root, relative + "/sub/图.png"), "png\n")
         manifest = self.make_manifest(items=[item(relative, disposal=DELETE)])
         status, payload = self.call_apply(
             manifest, steps=closeout.STEPS[:3], confirm_delete=[relative]
@@ -2067,6 +2143,34 @@ class ApplySnapshotTest(ApplyTestBase):
                 self.assertEqual(1, status, msg=payload)
                 self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
                 self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_directory_snapshot_with_backslash_file_path_is_workspace_changed(self):
+        manifest = self.directory_manifest()
+        for path in ("..\\x", "a\\..\\..\\x"):
+            with self.subTest(path=path):
+                clone = json.loads(json.dumps(manifest, ensure_ascii=False))
+                clone["snapshot"][0]["files"] = [{"path": path, "sha256": "a" * 64}]
+                before = tree_snapshot(self.root)
+                status, payload = self.call_apply(clone, steps=closeout.STEPS[:1])
+                self.assertEqual(1, status, msg=payload)
+                self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+                self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_directory_snapshot_with_empty_files_is_workspace_changed(self):
+        manifest = self.directory_manifest()
+        source_dir = project_path(self.root, SESSION_REL + "/李四账户截图")
+        target_dir = project_path(self.root, TOPIC_FOLDER + "/图表")
+        # 模拟目录已展开归档，但快照 files 为空 ⇒ 无法确认已处理。
+        os.replace(
+            os.path.join(source_dir, "流水.png"), os.path.join(target_dir, "流水.png")
+        )
+        os.rmdir(source_dir)
+        manifest["snapshot"][0]["files"] = []
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
 
 
 class ApplyIndexStepTest(ApplyTestBase):
