@@ -1,14 +1,16 @@
-"""收口机械层（018-case-staff-three-zones / T013）。
+"""收口机械层（018-case-staff-three-zones / T013 / T014）。
 
-本阶段只实现 ``plan`` 子命令：读 ``--decisions``（AI 在会话内产出的决策 JSON）
-或按工作区自动列草稿候选，做**结构校验**并渲染归档清单与 manifest；
-**零写入**——运行前后工作区（乃至整个项目根）的「路径 + sha256」必须完全一致。
+``plan`` 子命令：读 ``--decisions``（AI 在会话内产出的决策 JSON）或按工作区
+自动列草稿候选，做**结构校验**并渲染归档清单与 manifest；**零写入**。
 
-语义判断（去向选择、合并判断、收口单措辞）由 AI 完成，本脚本不实现分类器。
+``apply`` 子命令（T014）实现六动作中的前三个——归位 / 编号 / 台账草稿——
+顺序固定、失败即停；动作 4–6 先抛 ``StepNotImplemented``（T015 / T016 替换），
+不谎报完成。语义判断（去向选择、合并判断、收口单措辞）由 AI 完成。
+
 契约见 ``docs/superpowers/specs/018-case-staff-three-zones/contracts/closeout-cli.md``
-§2 / §4 / §5 / §6，字段口径见 ``data-model.md`` §2 / §6。
+§1–§5，字段口径见 ``data-model.md`` §2 / §6 / §7。
 
-只依赖 Python 3 标准库，不联网，不写任何文件。
+只依赖 Python 3 标准库，不联网。
 """
 
 import argparse
@@ -17,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 
 # ``python -I`` 不把脚本目录放进 sys.path；直接执行脚本时靠这一行导入同目录模块。
@@ -26,8 +29,10 @@ if _SCRIPTS_DIR not in sys.path:
 
 try:
     from scripts import validate_case
+    from scripts.lib import fsops, ids, tables
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     import validate_case
+    from lib import fsops, ids, tables
 
 MANIFEST_VERSION = 1
 
@@ -47,6 +52,22 @@ MATERIAL_EXTENSIONS = (".xlsx", ".xls", ".csv", ".pdf")
 TOPIC_PARENTS = ("研判/01-专题研判", "研判/02-综合研判")
 # data-model §2.1：「成为」的第二种合法取值。
 BECOME_MERGED_RE = re.compile(r"^并入 .+ 修订记录$")
+
+# 控制者裁定（T014）：台账草稿只允许这四本，状态只取 data-model §7 的草稿值。
+LEDGER_KEYS = ("A", "L", "E", "T")
+LEDGER_STATUS_COLUMN = "状态"
+LEDGER_DEFAULT_STATUS = {"A": "新发现", "L": "待核查", "E": "草稿", "T": "待办"}
+LEDGER_DRAFT_STATUSES = {
+    "A": ("新发现", "分析中"),
+    "L": ("待核查",),
+    "E": ("草稿",),
+    "T": ("待办",),
+}
+_LEDGER_BY_KEY = {
+    prefix: (rel, header, id_column)
+    for prefix, rel, header, id_column in validate_case.LEDGER_SPECS
+    if prefix in LEDGER_KEYS
+}
 
 
 def _finding(code, file, message, line=0):
@@ -219,6 +240,120 @@ def _read_decisions(path):
     return data, None
 
 
+def _plan_ledger(decisions, decisions_ref, draft_mode):
+    """校验并归一化 ``decisions.ledger``（T014 裁定 1/2），返回 ``(rows, errors)``。
+
+    只做机械校验：台账键、列名、编号列不可手填、状态受控值；语义内容由 AI 提供。
+    草稿模式（无 ``--decisions``）一律空列表。
+    """
+    if draft_mode:
+        return [], []
+    raw = decisions.get("ledger")
+    if raw is None:
+        return [], []
+    if not isinstance(raw, list):
+        return [], [_finding("LEDGER_ROW_INVALID", decisions_ref, "ledger 必须是数组")]
+    rows = []
+    errors = []
+    for index, entry in enumerate(raw):
+        label = "ledger 第 %d 条" % (index + 1)
+        if not isinstance(entry, dict):
+            errors.append(
+                _finding("LEDGER_ROW_INVALID", decisions_ref, label + "不是对象")
+            )
+            continue
+        key = entry.get("ledger")
+        spec = _LEDGER_BY_KEY.get(key) if isinstance(key, str) else None
+        if spec is None:
+            errors.append(
+                _finding(
+                    "LEDGER_ROW_INVALID",
+                    decisions_ref,
+                    label + "的台账必须是 A/L/E/T：%r" % (key,),
+                )
+            )
+            continue
+        _rel, header, id_column = spec
+        fields = entry.get("fields")
+        if not isinstance(fields, dict):
+            errors.append(
+                _finding(
+                    "LEDGER_ROW_INVALID", decisions_ref, label + "的 fields 必须是对象"
+                )
+            )
+            continue
+        resolved = {}
+        broken = False
+        for column, value in fields.items():
+            if not isinstance(column, str) or column not in header:
+                errors.append(
+                    _finding(
+                        "LEDGER_ROW_INVALID",
+                        decisions_ref,
+                        "%s 的字段不在 %s 表头：%r" % (label, key, column),
+                    )
+                )
+                broken = True
+                continue
+            if column == id_column:
+                errors.append(
+                    _finding(
+                        "LEDGER_ROW_INVALID",
+                        decisions_ref,
+                        "%s 不能手填编号列 %s（由脚本分配）" % (label, column),
+                    )
+                )
+                broken = True
+                continue
+            if not isinstance(value, str):
+                errors.append(
+                    _finding(
+                        "LEDGER_ROW_INVALID",
+                        decisions_ref,
+                        "%s 的字段 %s 值必须是字符串" % (label, column),
+                    )
+                )
+                broken = True
+                continue
+            text = value.strip()
+            if "|" in text or "\n" in text or "\r" in text:
+                errors.append(
+                    _finding(
+                        "LEDGER_ROW_INVALID",
+                        decisions_ref,
+                        "%s 的字段 %s 值不能包含 | 或换行" % (label, column),
+                    )
+                )
+                broken = True
+                continue
+            resolved[column] = text
+        if broken:
+            continue
+        status = resolved.get(LEDGER_STATUS_COLUMN)
+        if not status:
+            resolved[LEDGER_STATUS_COLUMN] = LEDGER_DEFAULT_STATUS[key]
+        elif status not in LEDGER_DRAFT_STATUSES[key]:
+            errors.append(
+                _finding(
+                    "LEDGER_ROW_INVALID",
+                    decisions_ref,
+                    "%s 的状态只允许：%s（实得 %r）"
+                    % (key, "、".join(LEDGER_DRAFT_STATUSES[key]), status),
+                )
+            )
+            continue
+        # 按表头顺序输出，提交给 action 3 时缺列补空串（裁定 4）。
+        rows.append(
+            {
+                "ledger": key,
+                "fields": {
+                    column: resolved[column] for column in header if column in resolved
+                },
+            }
+        )
+    return rows, errors
+
+
 def _draft_items(root, session_name):
     """无 ``--decisions``：会话内全部文件列候选，处置默认留草稿，供人补全。"""
     base = os.path.join(root, *("%s/%s" % (WORKSPACE_ROOT, session_name)).split("/"))
@@ -228,8 +363,12 @@ def _draft_items(root, session_name):
     ]
 
 
-def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
-    """结构校验 + 归一化，返回 ``(items, summary, topic, errors, warnings)``。"""
+def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_fs=True):
+    """结构校验 + 归一化，返回 ``(items, summary, topic, errors, warnings)``。
+
+    ``check_fs=False`` 供 ``apply`` 复检：不要求 source 仍存在（首次 apply 已归位后
+    重跑需要幂等），其余规则与 ``plan`` 相同。
+    """
     errors = []
     warnings = []
     ws = validate_case.Workspace(root)
@@ -342,11 +481,10 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
             become = raw_become  # 非字符串非 null，留给结构校验报 BECOME_INVALID
 
         source_path = ws.rel_path(source)
-        exists = os.path.exists(source_path)
-        is_file = os.path.isfile(source_path)
-        if not exists:
+        if check_fs and not os.path.exists(source_path):
             errors.append(_finding("SOURCE_MISSING", source, "源不存在：%s" % source))
             continue
+        is_file = os.path.isfile(source_path)
 
         suffix = os.path.splitext(source)[1].lower()
         if is_file and suffix in MATERIAL_EXTENSIONS:
@@ -564,6 +702,8 @@ def plan(root, session_arg, decisions_path, date_text):
     )
     errors.extend(item_errors)
     warnings.extend(item_warnings)
+    ledger_rows, ledger_errors = _plan_ledger(decisions, decisions_ref, draft_mode)
+    errors.extend(ledger_errors)
     if errors:
         return 2, _error_payload(errors, warnings)
 
@@ -575,6 +715,7 @@ def plan(root, session_arg, decisions_path, date_text):
         "summary": summary,
         "items": items,
         "confirm_delete": [],
+        "ledger": ledger_rows,
         "snapshot": _snapshot(root, items),
     }
     return 0, {
@@ -588,6 +729,421 @@ def plan(root, session_arg, decisions_path, date_text):
     }
 
 
+class StepNotImplemented(Exception):
+    """动作 4–6 尚未实现（T015 / T016 替换），失败码 ``STEP_NOT_IMPLEMENTED``。"""
+
+    def __init__(self, name):
+        super().__init__("%s：尚未实现" % name)
+        self.name = name
+
+
+class StepFailure(Exception):
+    """apply 某一步的受控失败：``code`` 进 ``failed.code``，消息原样上报。"""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _apply_failure(done, pending, step, code, message, errors=None):
+    findings = errors if errors is not None else [_finding(code, "", message)]
+    return {
+        "ok": False,
+        "done": list(done),
+        "pending": list(pending),
+        "failed": {"step": step, "code": code, "message": message},
+        "errors": _sorted(findings),
+    }
+
+
+def _read_manifest(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError, UnicodeError) as exc:
+        return None, "无法读取 manifest：%s: %s" % (type(exc).__name__, exc)
+    if not isinstance(data, dict):
+        return None, "manifest 顶层必须是对象"
+    return data, None
+
+
+def _confirmation_set(raw):
+    """``confirm_delete`` / ``--confirm-delete`` 归一化成集合；非数组按空集处理。"""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return set()
+    values = set()
+    for entry in raw:
+        value = _normalize_ref(entry)
+        if value:
+            values.add(value)
+    return values
+
+
+def _snapshot_hashes(manifest):
+    """manifest.snapshot → ``{path: sha256}``；结构不合法时按空表（T016 会复检）。"""
+    hashes = {}
+    raw = manifest.get("snapshot")
+    if not isinstance(raw, list):
+        return hashes
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        value = entry.get("sha256")
+        if isinstance(path, str) and isinstance(value, str):
+            hashes[path] = value
+    return hashes
+
+
+def _first_segment(value):
+    return value.split("/", 1)[0] if value else ""
+
+
+def _material_target_forbidden(target, final_relative):
+    return (
+        _first_segment(target) == MATERIAL_ROOT
+        or _first_segment(final_relative) == MATERIAL_ROOT
+    )
+
+
+def _relocate_item(root, entry, hashes):
+    """动作 1 单条：返回 True 表示「已处理/已完成」，留草稿返回 False。"""
+    disposal = entry["disposal"]
+    if disposal == DRAFT:
+        return False
+    source = entry["source"]
+    source_path = os.path.join(root, *source.split("/"))
+
+    if disposal == DELETE:
+        if not os.path.exists(source_path):
+            return True  # 幂等判据：源已不存在 ⇒ 视为已完成
+        try:
+            if os.path.isdir(source_path):
+                shutil.rmtree(source_path)
+            else:
+                os.remove(source_path)
+        except OSError as exc:
+            raise StepFailure("DELETE_FAILED", "删除失败：%s（%s）" % (source, exc))
+        return True
+
+    target = entry.get("target")
+    become = entry.get("become")
+    if not target:
+        raise StepFailure("TARGET_MISSING", "归档条目缺少去向：%s" % source)
+    target_path = os.path.join(root, *target.split("/"))
+    final_name = become if become is not None else os.path.basename(source)
+    final_path = os.path.join(target_path, final_name)
+    final_relative = os.path.relpath(final_path, root).replace(os.sep, "/")
+    if _material_target_forbidden(target, final_relative):
+        raise StepFailure(
+            "MATERIAL_TARGET_FORBIDDEN",
+            "不得写入 %s/ 目录：%s" % (MATERIAL_ROOT, final_relative),
+        )
+
+    source_exists = os.path.exists(source_path)
+    if not source_exists:
+        if not os.path.exists(final_path):
+            raise StepFailure(
+                "SOURCE_MISSING", "源与目标都不存在：%s" % source
+            )
+        expected = hashes.get(source)
+        if expected is not None and _content_hash(final_path) == expected:
+            return True  # 幂等判据：源不存在 + 目标同哈希 ⇒ 视为已完成
+        raise StepFailure("TARGET_EXISTS", "目标已存在，未覆盖：%s" % final_relative)
+
+    if os.path.exists(final_path):
+        raise StepFailure("TARGET_EXISTS", "目标已存在，未覆盖：%s" % final_relative)
+    try:
+        if os.path.isdir(source_path):
+            shutil.move(source_path, final_path)
+        else:
+            os.replace(source_path, final_path)
+    except OSError as exc:
+        raise StepFailure("MOVE_FAILED", "归位失败：%s（%s）" % (source, exc))
+    return True
+
+
+def _step_relocate(state):
+    hashes = _snapshot_hashes(state["manifest"])
+    count = 0
+    for entry in state["manifest"].get("items") or []:
+        if _relocate_item(state["root"], entry, hashes):
+            count += 1
+    return "归位（%d 项）" % count
+
+
+def _read_ledger_text(path):
+    with open(path, "r", encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def _ledger_rows_or_fail(text, header, rel):
+    try:
+        return tables.require_table(text, header).rows
+    except tables.TableError as exc:
+        raise StepFailure("LEDGER_ROW_INVALID", "台账表头不合法：%s（%s）" % (rel, exc))
+
+
+def _ledger_fields_match(row, fields, header, id_column):
+    """除编号列外所有单元格与请求一致 ⇒ 同一行（裁定 3 的幂等判据）。"""
+    for column in header:
+        if column == id_column:
+            continue
+        if row.get(column, "") != fields.get(column, ""):
+            return False
+    return True
+
+
+def _allocate_ledger_id(prefix, path, reserved):
+    """``ids.allocate_id`` 的两次读均重新读文件；reserved 让同批多行连续取号。"""
+
+    def read_text():
+        text = _read_ledger_text(path)
+        if reserved:
+            return text + "\n" + "\n".join(reserved) + "\n"
+        return text
+
+    try:
+        return ids.allocate_id(prefix, read_text)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise StepFailure(
+            "LEDGER_ROW_INVALID", "台账取号失败：%s（%s）" % (path, exc)
+        )
+
+
+def _step_number(state):
+    entries = state["manifest"].get("ledger") or []
+    records = []
+    reserved = {}
+    for entry in entries:
+        key = entry["ledger"]
+        rel, header, id_column = _LEDGER_BY_KEY[key]
+        path = os.path.join(state["root"], *rel.split("/"))
+        try:
+            text = _read_ledger_text(path)
+        except OSError as exc:
+            raise StepFailure(
+                "LEDGER_ROW_INVALID", "无法读取台账：%s（%s）" % (rel, exc)
+            )
+        rows = _ledger_rows_or_fail(text, header, rel)
+        fields = entry.get("fields") or {}
+        existing = next(
+            (
+                row
+                for row in rows
+                if _ledger_fields_match(row, fields, header, id_column)
+            ),
+            None,
+        )
+        if existing is not None:
+            id_value = existing.get(id_column, "")
+            is_new = False
+        else:
+            reserved.setdefault(rel, [])
+            id_value = _allocate_ledger_id(key, path, reserved[rel])
+            reserved[rel].append(id_value)
+            is_new = True
+        records.append(
+            {
+                "rel": rel,
+                "header": header,
+                "id_column": id_column,
+                "fields": fields,
+                "id": id_value,
+                "new": is_new,
+            }
+        )
+    state["numbered"] = records
+    if not records:
+        return "编号（无）"
+    new_ids = [record["id"] for record in records if record["new"]]
+    if not new_ids:
+        return "编号（均已存在）"
+    return "编号（%s）" % "、".join(new_ids)
+
+
+def _step_ledger_draft(state):
+    grouped = {}
+    for record in state.get("numbered") or []:
+        if record["new"]:
+            grouped.setdefault(record["rel"], []).append(record)
+    appended = 0
+    for rel, records in grouped.items():
+        path = os.path.join(state["root"], *rel.split("/"))
+        try:
+            text = _read_ledger_text(path)
+        except OSError as exc:
+            raise StepFailure(
+                "LEDGER_ROW_INVALID", "无法读取台账：%s（%s）" % (rel, exc)
+            )
+        for record in records:
+            cells = [
+                record["id"]
+                if column == record["id_column"]
+                else record["fields"].get(column, "")
+                for column in record["header"]
+            ]
+            try:
+                text = tables.append_row(text, record["header"], cells)
+            except tables.TableError as exc:
+                raise StepFailure(
+                    "LEDGER_ROW_INVALID", "台账追加失败：%s（%s）" % (rel, exc)
+                )
+        try:
+            fsops.atomic_write(path, text)
+        except OSError as exc:
+            raise StepFailure(
+                "LEDGER_ROW_INVALID", "台账写入失败：%s（%s）" % (rel, exc)
+            )
+        appended += len(records)
+    return "台账草稿（%d 行）" % appended
+
+
+def _pending_step(name):
+    def step(state):
+        raise StepNotImplemented(name)
+
+    return step
+
+
+# 契约 §3.2：顺序固定，不可交换。动作 4–6 留占位，T015 / T016 替换。
+STEPS = (
+    ("归位", _step_relocate),
+    ("编号", _step_number),
+    ("台账草稿", _step_ledger_draft),
+    ("A 速览与修订", _pending_step("A 速览与修订")),
+    ("收口单", _pending_step("收口单")),
+    ("索引与校验", _pending_step("索引与校验")),
+)
+STEP_NAMES = tuple(name for name, _step in STEPS)
+
+
+def _recheck_manifest(root, manifest, manifest_ref):
+    """apply 前置结构复检（同 plan 规则），返回 ``(items, topic, ledger, errors)``。"""
+    errors = []
+    session_raw = manifest.get("session")
+    session = _normalize_ref(session_raw) if isinstance(session_raw, str) else None
+    session = (session or "").strip("/")
+    if not session:
+        errors.append(
+            _finding("MANIFEST_INVALID", manifest_ref, "session 必须是字符串")
+        )
+    else:
+        session_path = os.path.join(root, WORKSPACE_ROOT, *session.split("/"))
+        if not os.path.isdir(session_path):
+            errors.append(
+                _finding(
+                    "SESSION_MISSING",
+                    WORKSPACE_ROOT + "/" + session,
+                    "会话目录不存在：%s" % session,
+                )
+            )
+    items, _summary, topic, item_errors, _warnings = _plan_items(
+        root, session, manifest, manifest_ref, False, check_fs=False
+    )
+    errors.extend(item_errors)
+    ledger_rows, ledger_errors = _plan_ledger(
+        {"ledger": manifest.get("ledger")}, manifest_ref, False
+    )
+    errors.extend(ledger_errors)
+    confirm_delete = manifest.get("confirm_delete")
+    if confirm_delete is not None and not isinstance(confirm_delete, list):
+        errors.append(
+            _finding("MANIFEST_INVALID", manifest_ref, "confirm_delete 必须是数组")
+        )
+    return items, topic, ledger_rows, errors
+
+
+def apply(root, manifest, args, steps=None):
+    """执行 manifest：前置检查 → 六动作（顺序固定、失败即停）。
+
+    返回 ``(退出码, payload)``。前置检查失败退出码 1、结构复检失败 2，均零写入；
+    动作失败退出码 2，``done`` 保留已完成动作、``pending`` 含失败步及其后各步。
+    """
+    if steps is None:
+        steps = STEPS
+    step_list = list(steps)
+    manifest_ref = getattr(args, "manifest", "") or ""
+
+    if not isinstance(manifest, dict):
+        return 2, _apply_failure(
+            [], STEP_NAMES, "清单复检", "MANIFEST_INVALID", "manifest 顶层必须是对象"
+        )
+    if not getattr(args, "confirm", False):
+        return 1, _apply_failure(
+            [], STEP_NAMES, "前置检查", "NOT_CONFIRMED", "缺少 --confirm"
+        )
+    if manifest.get("version") != MANIFEST_VERSION:
+        return 1, _apply_failure(
+            [],
+            STEP_NAMES,
+            "前置检查",
+            "MANIFEST_VERSION",
+            "manifest version 必须为 %d：%r"
+            % (MANIFEST_VERSION, manifest.get("version")),
+        )
+
+    confirmed = _confirmation_set(manifest.get("confirm_delete")) | _confirmation_set(
+        getattr(args, "confirm_delete", None)
+    )
+    for entry in manifest.get("items") or []:
+        if not isinstance(entry, dict) or entry.get("disposal") != DELETE:
+            continue
+        source = _normalize_ref(entry.get("source"))
+        if source and source not in confirmed:
+            return 1, _apply_failure(
+                [],
+                STEP_NAMES,
+                "前置检查",
+                "DELETE_NOT_CONFIRMED",
+                "删除未单独确认：%s" % source,
+            )
+
+    items, topic, ledger_rows, errors = _recheck_manifest(root, manifest, manifest_ref)
+    if errors:
+        first = _sorted(errors)[0]
+        return 2, _apply_failure(
+            [], STEP_NAMES, "清单复检", first["code"], first["message"], errors
+        )
+
+    clean = dict(manifest)
+    clean["items"] = items
+    clean["topic"] = topic
+    clean["ledger"] = ledger_rows
+    state = {"root": root, "manifest": clean, "args": args, "numbered": []}
+
+    done = []
+    for index, step_entry in enumerate(step_list):
+        if isinstance(step_entry, tuple) and len(step_entry) == 2:
+            name, function = step_entry
+        else:
+            name = getattr(step_entry, "__name__", str(step_entry))
+            function = step_entry
+        try:
+            result = function(state)
+        except StepNotImplemented as exc:
+            pending = STEP_NAMES[index:] if index < len(STEP_NAMES) else ()
+            return 2, _apply_failure(
+                done, pending, name, "STEP_NOT_IMPLEMENTED", str(exc)
+            )
+        except StepFailure as exc:
+            pending = STEP_NAMES[index:] if index < len(STEP_NAMES) else ()
+            return 2, _apply_failure(done, pending, name, exc.code, exc.message)
+        done.append(result if isinstance(result, str) and result else name)
+
+    pending = STEP_NAMES[len(step_list):]
+    return 0, {
+        "ok": True,
+        "done": done,
+        "pending": list(pending),
+        "failed": None,
+        "errors": [],
+    }
+
+
 def run(args, today=None):
     """返回 ``(退出码, payload)``；``plan`` 零写入。"""
     command = getattr(args, "command", "plan")
@@ -595,21 +1151,37 @@ def run(args, today=None):
     if date_error is not None:
         return 2, _error_payload([date_error], [])
 
-    if command != "plan":
-        return 2, _error_payload(
-            [_finding("COMMAND_UNSUPPORTED", "", "未知子命令：%r" % (command,))], []
-        )
-
     root = os.path.abspath(getattr(args, "root", None) or os.getcwd())
     if not os.path.isdir(root):
-        return 2, _error_payload(
-            [_finding("SESSION_MISSING", "", "项目根不存在或不是目录：%s" % root)], []
+        finding = _finding("SESSION_MISSING", "", "项目根不存在或不是目录：%s" % root)
+        if command == "apply":
+            return 2, _apply_failure(
+                [], STEP_NAMES, "前置检查", "SESSION_MISSING", finding["message"]
+            )
+        return 2, _error_payload([finding], [])
+
+    if command == "plan":
+        return plan(
+            root,
+            getattr(args, "session", None),
+            getattr(args, "decisions", None),
+            date_text,
         )
-    return plan(
-        root,
-        getattr(args, "session", None),
-        getattr(args, "decisions", None),
-        date_text,
+    if command == "apply":
+        manifest_arg = getattr(args, "manifest", None)
+        if not manifest_arg:
+            return 2, _apply_failure(
+                [], STEP_NAMES, "前置检查", "MANIFEST_INVALID", "缺少 --manifest"
+            )
+        manifest, message = _read_manifest(manifest_arg)
+        if manifest is None:
+            return 2, _apply_failure(
+                [], STEP_NAMES, "前置检查", "MANIFEST_INVALID", message
+            )
+        return apply(root, manifest, args)
+
+    return 2, _error_payload(
+        [_finding("COMMAND_UNSUPPORTED", "", "未知子命令：%r" % (command,))], []
     )
 
 
@@ -633,9 +1205,23 @@ def emit(payload, as_json):
         )
         return
     if payload.get("ok"):
-        _write_stream(sys.stdout, payload["checklist_markdown"])
+        if payload.get("checklist_markdown") is not None:
+            _write_stream(sys.stdout, payload["checklist_markdown"])
+        else:
+            for line in payload.get("done", []):
+                _write_stream(sys.stdout, "- %s\n" % line)
+            for name in payload.get("pending", []):
+                _write_stream(sys.stdout, "- 待执行：%s\n" % name)
         return
-    _write_stream(sys.stderr, "归档清单生成失败（退出码 2）\n")
+    if payload.get("failed") is not None:
+        failed = payload["failed"]
+        _write_stream(
+            sys.stderr,
+            "收口执行失败：%s [%s] %s\n"
+            % (failed.get("step", ""), failed.get("code", ""), failed.get("message", "")),
+        )
+    else:
+        _write_stream(sys.stderr, "归档清单生成失败（退出码 2）\n")
     for item in payload.get("errors", []):
         _write_stream(
             sys.stderr,
@@ -645,7 +1231,7 @@ def emit(payload, as_json):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="closeout.py", description="收口机械层：生成归档清单（零写入）"
+        prog="closeout.py", description="收口机械层：生成归档清单 / 执行收口"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     plan_parser = subparsers.add_parser("plan", help="生成归档清单与 manifest（零写入）")
@@ -654,6 +1240,22 @@ def build_parser():
     plan_parser.add_argument("--decisions", default=None, help="AI 产出的决策 JSON")
     plan_parser.add_argument("--date", default=None, help="基准日 YYYY-MM-DD，默认今天")
     plan_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
+    apply_parser = subparsers.add_parser("apply", help="按 manifest 执行收口（动作 1–3）")
+    apply_parser.add_argument("--root", default=None, help="项目根，默认当前目录")
+    apply_parser.add_argument("--manifest", required=True, help="plan 产出的 manifest JSON")
+    apply_parser.add_argument(
+        "--confirm", action="store_true", help="确认执行（缺失即 NOT_CONFIRMED）"
+    )
+    apply_parser.add_argument(
+        "--confirm-delete",
+        action="append",
+        default=[],
+        dest="confirm_delete",
+        metavar="PATH",
+        help="单独确认的删除项，可重复",
+    )
+    apply_parser.add_argument("--date", default=None, help="基准日 YYYY-MM-DD，默认今天")
+    apply_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
     return parser
 
 

@@ -20,7 +20,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
 
-from scripts import closeout
+from scripts import closeout, validate_case
 
 BASE = datetime.date(2026, 11, 29)
 BASE_TEXT = "2026-11-29"
@@ -97,12 +97,14 @@ class CloseoutTestBase(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def decisions(self, items, topic=_OMIT, summary=_OMIT, name="decisions.json"):
+    def decisions(self, items, topic=_OMIT, summary=_OMIT, ledger=_OMIT, name="decisions.json"):
         payload = {"items": items}
         if topic is not _OMIT:
             payload["topic"] = topic
         if summary is not _OMIT:
             payload["summary"] = summary
+        if ledger is not _OMIT:
+            payload["ledger"] = ledger
         path = os.path.join(self._tmp.name, name)
         write_text(path, json.dumps(payload, ensure_ascii=False))
         return path
@@ -748,6 +750,383 @@ class PlanOutputTest(CloseoutTestBase):
         payload = json.loads(out.getvalue())
         self.assertEqual(True, payload["ok"])
         self.assertEqual(SESSION, payload["manifest"]["session"])
+
+
+LEDGER_FILES = {
+    "A": validate_case.A_LEDGER,
+    "L": validate_case.L_LEDGER,
+    "E": validate_case.E_LEDGER,
+    "T": validate_case.T_LEDGER,
+}
+LEDGER_HEADERS = {
+    "A": validate_case.A_HEADER,
+    "L": validate_case.L_HEADER,
+    "E": validate_case.E_HEADER,
+    "T": validate_case.T_HEADER,
+}
+STEP_NAMES = ["归位", "编号", "台账草稿", "A 速览与修订", "收口单", "索引与校验"]
+
+
+def ledger_row(header, id_column, id_value, **cells):
+    return [
+        id_value if column == id_column else cells.get(column, "")
+        for column in header
+    ]
+
+
+def ledger_spec(key):
+    for prefix, rel, header, id_column in validate_case.LEDGER_SPECS:
+        if prefix == key:
+            return rel, header, id_column
+    raise AssertionError("未知台账：%s" % key)
+
+
+class ApplyTestBase(CloseoutTestBase):
+    """apply 用例共用：四本空台账 + 从 ``plan`` 真清单推进。"""
+
+    def setUp(self):
+        super().setUp()
+        for key in ("A", "L", "E", "T"):
+            self.write_ledger(key)
+
+    def write_ledger(self, key, rows=()):
+        rel, header, _id_column = ledger_spec(key)
+        lines = [
+            "| " + " | ".join(header) + " |",
+            "|" + "|".join(["---"] * len(header)) + "|",
+        ]
+        for row in rows:
+            lines.append("| " + " | ".join(row) + " |")
+        write_text(project_path(self.root, rel), "\n".join(lines) + "\n")
+        return rel
+
+    def read_ledger_rows(self, key):
+        rel, header, _id_column = ledger_spec(key)
+        with io.open(project_path(self.root, rel), "r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+        return closeout.tables.require_table(text, header).rows
+
+    def archive_item(self):
+        return item(
+            SESSION_REL + "/第一轮分析.md",
+            target=TOPIC_FOLDER,
+            become="2026-11-29-第一轮分析.md",
+            disposal=ARCHIVE,
+        )
+
+    def draft_item(self):
+        return item(SESSION_REL + "/旧流水.xlsx", disposal=DRAFT)
+
+    def delete_item(self):
+        return item(SESSION_REL + "/思路.md", disposal=DELETE)
+
+    def make_manifest(self, items=None, ledger=_OMIT):
+        if items is None:
+            items = [self.archive_item()]
+        path = self.decisions(items, topic=TOPIC, summary=SUMMARY, ledger=ledger)
+        status, payload = self.call_plan(path)
+        self.assertEqual(0, status, msg=payload)
+        return payload["manifest"]
+
+    def call_apply(self, manifest, steps=None, confirm=True, confirm_delete=None):
+        args = SimpleNamespace(
+            command="apply",
+            root=self.root,
+            manifest=os.path.join(self._tmp.name, "manifest.json"),
+            confirm=confirm,
+            confirm_delete=list(confirm_delete or []),
+            date=BASE_TEXT,
+            json=True,
+        )
+        return closeout.apply(self.root, manifest, args, steps=steps)
+
+    @staticmethod
+    def recorder(calls, name):
+        def step(state):
+            calls.append(name)
+            return name
+
+        return (name, step)
+
+    @staticmethod
+    def failing(name, code):
+        def step(state):
+            raise closeout.StepFailure(code, "注入失败")
+
+        return (name, step)
+
+
+class ApplyOrderTest(ApplyTestBase):
+    def test_actions_run_in_order(self):
+        calls = []
+        manifest = self.make_manifest()
+        steps = [
+            self.recorder(calls, "归位"),
+            self.recorder(calls, "编号"),
+            self.recorder(calls, "台账草稿"),
+        ]
+        status, payload = self.call_apply(manifest, steps=steps)
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(["归位", "编号", "台账草稿"], calls)
+        self.assertEqual(True, payload["ok"])
+        self.assertIsNone(payload["failed"])
+        self.assertEqual(STEP_NAMES[3:], payload["pending"])
+
+    def test_failure_stops_following_steps(self):
+        calls = []
+        manifest = self.make_manifest()
+        steps = [
+            self.recorder(calls, "归位"),
+            self.failing("编号", "BOOM"),
+            self.recorder(calls, "台账草稿"),
+        ]
+        status, payload = self.call_apply(manifest, steps=steps)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual(["归位"], calls)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual("编号", payload["failed"]["step"])
+        self.assertEqual("BOOM", payload["failed"]["code"])
+        # 失败步自身也在 pending 里（契约 §3.3 示例口径）。
+        self.assertEqual(STEP_NAMES[1:], payload["pending"])
+        self.assertEqual(["归位"], payload["done"])
+
+    def test_placeholder_steps_are_not_reported_done(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("STEP_NOT_IMPLEMENTED", payload["failed"]["code"])
+        self.assertEqual(3, len(payload["done"]), msg=payload["done"])
+        self.assertTrue(payload["done"][0].startswith("归位（"))
+        self.assertTrue(payload["done"][1].startswith("编号（"))
+        self.assertTrue(payload["done"][2].startswith("台账草稿（"))
+        self.assertEqual(STEP_NAMES[3:], payload["pending"])
+
+
+class ApplyRelocationTest(ApplyTestBase):
+    def test_archive_and_delete_side_effects(self):
+        manifest = self.make_manifest(
+            items=[self.archive_item(), self.delete_item(), self.draft_item()]
+        )
+        status, payload = self.call_apply(
+            manifest,
+            steps=closeout.STEPS[:3],
+            confirm_delete=[SESSION_REL + "/思路.md"],
+        )
+        self.assertEqual(0, status, msg=payload)
+        target = project_path(self.root, TOPIC_FOLDER + "/2026-11-29-第一轮分析.md")
+        self.assertEqual(True, os.path.isfile(target))
+        self.assertEqual(False, os.path.exists(project_path(self.root, SESSION_REL + "/第一轮分析.md")))
+        self.assertEqual(False, os.path.exists(project_path(self.root, SESSION_REL + "/思路.md")))
+        self.assertEqual(True, os.path.exists(project_path(self.root, SESSION_REL + "/旧流水.xlsx")))
+        self.assertTrue(payload["done"][0].startswith("归位（2 项）"), msg=payload["done"])
+
+    def test_target_exists_not_overwritten(self):
+        target = project_path(self.root, TOPIC_FOLDER + "/2026-11-29-第一轮分析.md")
+        write_text(target, "已有内容\n")
+        manifest = self.make_manifest()
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("TARGET_EXISTS", payload["failed"]["code"])
+        with io.open(target, "r", encoding="utf-8") as handle:
+            self.assertEqual("已有内容\n", handle.read())
+        self.assertEqual(
+            True, os.path.exists(project_path(self.root, SESSION_REL + "/第一轮分析.md"))
+        )
+
+    def test_material_target_forbidden(self):
+        manifest = self.make_manifest()
+        manifest["items"][0]["target"] = MATERIAL_DIR
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(2, status, msg=payload)
+        self.assertIn("MATERIAL_TARGET_FORBIDDEN", self.codes(payload))
+        self.assertEqual(before, tree_snapshot(self.root))
+
+
+class ApplyPrecheckTest(ApplyTestBase):
+    def test_not_confirmed_zero_write(self):
+        manifest = self.make_manifest()
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3], confirm=False)
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("NOT_CONFIRMED", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_manifest_version_mismatch_zero_write(self):
+        manifest = self.make_manifest()
+        manifest["version"] = 2
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("MANIFEST_VERSION", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_delete_not_confirmed_zero_write(self):
+        manifest = self.make_manifest(items=[self.delete_item()])
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(
+            manifest, steps=closeout.STEPS[:3], confirm=True, confirm_delete=[]
+        )
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("DELETE_NOT_CONFIRMED", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_confirm_delete_from_manifest_union_is_accepted(self):
+        manifest = self.make_manifest(items=[self.delete_item()])
+        manifest["confirm_delete"] = [SESSION_REL + "/思路.md"]
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(
+            False, os.path.exists(project_path(self.root, SESSION_REL + "/思路.md"))
+        )
+
+
+class LedgerPlanTest(ApplyTestBase):
+    def ledger_decision(self, key, **fields):
+        return {"ledger": key, "fields": fields}
+
+    def test_plan_carries_resolved_ledger_rows(self):
+        manifest = self.make_manifest(
+            items=[self.draft_item()],
+            ledger=[
+                self.ledger_decision("A", 日期=BASE_TEXT, **{"主题/问题": "李四资金去向"}),
+                self.ledger_decision("L", 线索内容="李四有第二账户"),
+            ],
+        )
+        rows = manifest["ledger"]
+        self.assertEqual(["A", "L"], [row["ledger"] for row in rows])
+        self.assertEqual("新发现", rows[0]["fields"]["状态"])
+        self.assertEqual("待核查", rows[1]["fields"]["状态"])
+
+    def test_plan_allows_explicit_draft_status(self):
+        manifest = self.make_manifest(
+            items=[self.draft_item()],
+            ledger=[
+                self.ledger_decision("A", 状态="分析中", **{"主题/问题": "x"}),
+                self.ledger_decision("E", 状态="草稿", 证据名称="转账截图"),
+                self.ledger_decision("T", 状态="待办", 任务="核李四身份"),
+            ],
+        )
+        self.assertEqual(
+            ["分析中", "草稿", "待办"],
+            [row["fields"]["状态"] for row in manifest["ledger"]],
+        )
+
+    def test_plan_draft_mode_has_empty_ledger(self):
+        status, payload = self.call_plan(None)
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual([], payload["manifest"]["ledger"])
+
+    def test_plan_rejects_uncontrolled_status(self):
+        for key, status_text in (("A", "已证实"), ("L", "核查中"), ("E", "已确认"), ("T", "已完成")):
+            with self.subTest(key=key):
+                decisions = self.decisions(
+                    [self.draft_item()],
+                    topic=TOPIC,
+                    summary=SUMMARY,
+                    ledger=[self.ledger_decision(key, 状态=status_text)],
+                )
+                self.assert_plan_error(decisions, "LEDGER_ROW_INVALID")
+
+    def test_plan_rejects_invalid_ledger_entry(self):
+        cases = [
+            {"ledger": "M", "fields": {}},
+            {"ledger": "A", "fields": {"不存在的列": "x"}},
+            {"ledger": "A", "fields": {"A编号": "A009"}},
+            {"ledger": "A", "fields": []},
+            {"ledger": "Z", "fields": {}},
+        ]
+        for entry in cases:
+            with self.subTest(entry=entry):
+                decisions = self.decisions(
+                    [self.draft_item()], topic=TOPIC, summary=SUMMARY, ledger=[entry]
+                )
+                self.assert_plan_error(decisions, "LEDGER_ROW_INVALID")
+
+
+class LedgerApplyTest(ApplyTestBase):
+    def ledger_decision(self, key, **fields):
+        return {"ledger": key, "fields": fields}
+
+    def test_apply_appends_rows_with_continuous_ids(self):
+        rel_a, header_a, id_a = ledger_spec("A")
+        self.write_ledger(
+            "A", [ledger_row(header_a, id_a, "A001", 日期=BASE_TEXT, **{"主题/问题": "旧主题", "状态": "新发现"})]
+        )
+        manifest = self.make_manifest(
+            items=[self.archive_item()],
+            ledger=[
+                self.ledger_decision("A", 日期=BASE_TEXT, **{"主题/问题": "李四资金流向"}),
+                self.ledger_decision("A", 日期=BASE_TEXT, **{"主题/问题": "王五账户"}),
+                self.ledger_decision("L", 线索内容="李四有第二账户"),
+            ],
+        )
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(0, status, msg=payload)
+
+        rows_a = self.read_ledger_rows("A")
+        self.assertEqual(["A001", "A002", "A003"], [row[id_a] for row in rows_a])
+        self.assertEqual(["新发现", "新发现", "新发现"], [row["状态"] for row in rows_a])
+        self.assertEqual(
+            ["旧主题", "李四资金流向", "王五账户"],
+            [row["主题/问题"] for row in rows_a],
+        )
+        rows_l = self.read_ledger_rows("L")
+        self.assertEqual(["L001"], [row["L编号"] for row in rows_l])
+        self.assertEqual(["待核查"], [row["状态"] for row in rows_l])
+
+    def test_second_apply_is_idempotent(self):
+        manifest = self.make_manifest(
+            items=[self.archive_item(), self.delete_item()],
+            ledger=[self.ledger_decision("E", 证据名称="转账截图")],
+        )
+        confirm_delete = [SESSION_REL + "/思路.md"]
+        status, first = self.call_apply(
+            manifest, steps=closeout.STEPS[:3], confirm_delete=confirm_delete
+        )
+        self.assertEqual(0, status, msg=first)
+        rows = self.read_ledger_rows("E")
+        self.assertEqual(1, len(rows))
+
+        status, second = self.call_apply(
+            manifest, steps=closeout.STEPS[:3], confirm_delete=confirm_delete
+        )
+        self.assertEqual(0, status, msg=second)
+        self.assertEqual(1, len(self.read_ledger_rows("E")))
+        self.assertEqual(rows, self.read_ledger_rows("E"))
+        self.assertTrue(second["done"][0].startswith("归位（2 项）"), msg=second["done"])
+        self.assertEqual("台账草稿（0 行）", second["done"][2])
+
+
+class ApplyCliTest(ApplyTestBase):
+    def test_cli_apply_json_reports_placeholder_failure(self):
+        manifest = self.make_manifest(items=[self.delete_item()])
+        manifest_path = os.path.join(self._tmp.name, "manifest.json")
+        write_text(manifest_path, json.dumps(manifest, ensure_ascii=False))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = closeout.main(
+                [
+                    "apply",
+                    "--root",
+                    self.root,
+                    "--manifest",
+                    manifest_path,
+                    "--confirm",
+                    "--confirm-delete",
+                    SESSION_REL + "/思路.md",
+                    "--date",
+                    BASE_TEXT,
+                    "--json",
+                ]
+            )
+        self.assertEqual(2, status, msg=err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual("STEP_NOT_IMPLEMENTED", payload["failed"]["code"])
+        self.assertTrue(payload["done"][0].startswith("归位（1 项）"), msg=payload["done"])
+        self.assertEqual(
+            False, os.path.exists(project_path(self.root, SESSION_REL + "/思路.md"))
+        )
 
 
 if __name__ == "__main__":
