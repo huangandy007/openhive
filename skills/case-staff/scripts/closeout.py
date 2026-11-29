@@ -54,12 +54,19 @@ def _sorted(findings):
     )
 
 
+def _warning_texts(warnings):
+    """契约 §2.2：``warnings`` 是字符串数组，``CODE：message`` 前缀保留机器可读码。"""
+    return sorted(
+        "%s：%s" % (finding["code"], finding["message"]) for finding in warnings
+    )
+
+
 def _error_payload(errors, warnings):
     return {
         "ok": False,
         "manifest": None,
         "checklist_markdown": "",
-        "warnings": _sorted(warnings),
+        "warnings": _warning_texts(warnings),
         "errors": _sorted(errors),
     }
 
@@ -132,6 +139,23 @@ def _within(path, folder):
     return path == folder or path.startswith(folder + "/")
 
 
+def _path_outside(value):
+    """含 ``..`` 段、盘符或绝对路径 ⇒ 越出项目根（data-model §6.2）。
+
+    Windows 上 ``C:x`` 是盘符相对路径（``os.path.isabs`` 为假），交给
+    ``splitdrive`` 兜住，避免 ``os.path.join`` 丢掉项目根。
+    """
+    drive, _rest = os.path.splitdrive(value)
+    return bool(drive) or os.path.isabs(value) or ".." in value.split("/")
+
+
+def _source_allowed(source, session_name):
+    """source 只允许在 ``00-工作区/<session>/`` 下，或是项目根的单文件。"""
+    if source.startswith("%s/%s/" % (WORKSPACE_ROOT, session_name)):
+        return True
+    return "/" not in source
+
+
 def _normalize_topic(raw):
     if not isinstance(raw, dict):
         return None
@@ -164,13 +188,23 @@ def _draft_items(root, session_name):
     ]
 
 
-def _plan_items(root, decisions, decisions_ref, draft_mode):
+def _plan_items(root, session_name, decisions, decisions_ref, draft_mode):
     """结构校验 + 归一化，返回 ``(items, summary, topic, errors, warnings)``。"""
     errors = []
     warnings = []
     ws = validate_case.Workspace(root)
 
     topic = _normalize_topic(decisions.get("topic"))
+    if topic and topic.get("folder") and _path_outside(topic["folder"]):
+        errors.append(
+            _finding(
+                "PATH_OUTSIDE",
+                decisions_ref,
+                "专题文件夹越界：%s" % topic["folder"],
+            )
+        )
+        # 不再读越界路径；归档条目会因专题不可用另报 NO_TOPIC_TARGET。
+        topic["folder"] = None
     summary = decisions.get("summary")
     if not isinstance(summary, dict):
         if draft_mode:
@@ -220,6 +254,9 @@ def _plan_items(root, decisions, decisions_ref, draft_mode):
                 _finding("ITEM_FIELDS_MISSING", decisions_ref, label + "的 source 为空")
             )
             continue
+        if _path_outside(source) or not _source_allowed(source, session_name):
+            errors.append(_finding("PATH_OUTSIDE", source, "源路径越界：%s" % source))
+            continue
         disposal = raw.get("disposal")
         if disposal not in DISPOSALS:
             errors.append(
@@ -262,6 +299,9 @@ def _plan_items(root, decisions, decisions_ref, draft_mode):
         if disposal == ARCHIVE:
             if target is None:
                 errors.append(_finding("TARGET_MISSING", source, "归档条目缺少去向"))
+            elif _path_outside(target):
+                errors.append(_finding("PATH_OUTSIDE", source, "去向越界：%s" % target))
+                continue
             else:
                 if target == MATERIAL_ROOT or target.startswith(MATERIAL_ROOT + "/"):
                     errors.append(
@@ -432,7 +472,7 @@ def plan(root, session_arg, decisions_path, date_text):
         draft_mode = True
 
     items, summary, topic, item_errors, item_warnings = _plan_items(
-        root, decisions, decisions_ref, draft_mode
+        root, session_name, decisions, decisions_ref, draft_mode
     )
     errors.extend(item_errors)
     warnings.extend(item_warnings)
@@ -455,7 +495,7 @@ def plan(root, session_arg, decisions_path, date_text):
         "checklist_markdown": _render_checklist(
             session_name, date_text, topic, items, warnings
         ),
-        "warnings": _sorted(warnings),
+        "warnings": _warning_texts(warnings),
         "errors": [],
     }
 

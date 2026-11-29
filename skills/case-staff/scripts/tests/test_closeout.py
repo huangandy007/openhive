@@ -255,9 +255,11 @@ class PlanValidationTest(CloseoutTestBase):
         status, payload = self.call_plan(decisions)
         self.assertEqual(0, status, msg=payload)
         self.assertEqual(True, payload["ok"])
-        self.assertIn(
-            "MATERIAL_SUSPECT",
-            {finding["code"] for finding in payload["warnings"]},
+        for warning in payload["warnings"]:
+            self.assertIsInstance(warning, str)
+        self.assertTrue(
+            any(w.startswith("MATERIAL_SUSPECT：") for w in payload["warnings"]),
+            msg=payload["warnings"],
         )
         self.assertEqual([], payload["errors"])
 
@@ -282,6 +284,38 @@ class PlanValidationTest(CloseoutTestBase):
             topic=TOPIC,
         )
         self.assert_plan_error(decisions, "SUMMARY_MISSING")
+
+    def test_source_path_outside(self):
+        decisions = self.decisions(
+            [item("../outside.md", disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "PATH_OUTSIDE")
+
+    def test_target_path_outside(self):
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/第一轮分析.md",
+                    target="../outside",
+                    become="2026-11-29-第一轮分析.md",
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "PATH_OUTSIDE")
+
+    def test_source_outside_session(self):
+        write_text(project_path(self.root, "00-工作区/别的会话/文件.md"), "x\n")
+        decisions = self.decisions(
+            [item("00-工作区/别的会话/文件.md", disposal=DRAFT)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        self.assert_plan_error(decisions, "PATH_OUTSIDE")
 
     def test_session_missing(self):
         decisions = self.decisions(
@@ -435,13 +469,15 @@ class PlanOutputTest(CloseoutTestBase):
             self.assertEqual(DRAFT, entry["disposal"])
             self.assertIsNone(entry["target"])
             self.assertIsNone(entry["become"])
-        self.assertIn(
-            "SUMMARY_MISSING",
-            {finding["code"] for finding in payload["warnings"]},
+        for warning in payload["warnings"]:
+            self.assertIsInstance(warning, str)
+        self.assertTrue(
+            any(w.startswith("SUMMARY_MISSING：") for w in payload["warnings"]),
+            msg=payload["warnings"],
         )
-        self.assertIn(
-            "MATERIAL_SUSPECT",
-            {finding["code"] for finding in payload["warnings"]},
+        self.assertTrue(
+            any(w.startswith("MATERIAL_SUSPECT：") for w in payload["warnings"]),
+            msg=payload["warnings"],
         )
         self.assertEqual(before, tree_snapshot(self.root))
 
