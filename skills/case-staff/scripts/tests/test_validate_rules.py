@@ -11,6 +11,7 @@
 import datetime
 import os
 import unittest
+from unittest import mock
 
 from scripts import validate_case
 from scripts.tests.validate_fixtures import (
@@ -326,6 +327,13 @@ class WorkspaceNamingTest(ValidateTestBase):
         self.assertEqual(["NAME_ILLEGAL"], [item["code"] for item in ctx.errors])
         self.assertIn("保留名", ctx.errors[0]["message"])
 
+    def test_reserved_name_check_is_workspace_only(self):
+        # 保留名检查只在工作区分支执行，不扩大到存放区（评审 fix round 1 第 2 项）。
+        outside = validate_case._name_issues("CON.md", False)
+        self.assertFalse(any("保留名" in issue for issue in outside), outside)
+        inside = validate_case._name_issues("CON.md", True)
+        self.assertTrue(any("保留名" in issue for issue in inside), inside)
+
     def test_workspace_files_do_not_enter_any_ledger(self):
         # 文件名自带 M/E/A/L/V/T/P/D 编号也不进台账、不参与编号/人员/文书检查。
         names = (
@@ -341,6 +349,49 @@ class WorkspaceNamingTest(ValidateTestBase):
         for name in names:
             write_text(project_path(self.root, self.SESSION + name), "草稿，不登记。\n")
         self.run_clean()
+
+
+class WorkspaceExemptionTest(ValidateTestBase):
+    """FR-008：工作区「校验只拦非法字符与越界符号链接」，引用扫描也不进工作区。"""
+
+    def test_workspace_references_are_not_scanned(self):
+        # 草稿正文写 E999 不报 REF_MISSING（评审 fix round 1 第 3 项）。
+        write_text(
+            project_path(self.root, "00-工作区/2026-11-29-草稿/引用.md"),
+            "草稿里提到 E999，但工作区不参与引用校验。\n",
+        )
+        self.run_clean()
+
+
+class SymlinkCheckTest(ValidateTestBase):
+    """FR-008：校验器必须拦指向项目根之外的符号链接（SYMLINK_OUTSIDE）。"""
+
+    def test_symlink_outside_is_reported(self):
+        with mock.patch(
+            "scripts.init_case.find_symlinks_outside",
+            return_value=["00-工作区/leak.md"],
+        ):
+            payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"SYMLINK_OUTSIDE"})
+        self.assertEqual(1, len(payload["errors"]))
+        self.assertEqual("00-工作区/leak.md", payload["errors"][0]["file"])
+        self.assertEqual(0, payload["errors"][0]["line"])
+        self.assertIn("项目根之外", payload["errors"][0]["message"])
+
+    def test_real_symlink_outside_is_reported(self):
+        outside = os.path.join(self._tmp.name, "outside")
+        if not os.path.isdir(outside):
+            os.mkdir(outside)
+        write_text(os.path.join(outside, "secret.md"), "外部文件\n")
+        link = project_path(self.root, "00-工作区/leak")
+        try:
+            os.symlink(outside, link, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("本机无法创建符号链接：%s: %s" % (type(exc).__name__, exc))
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"SYMLINK_OUTSIDE"})
+        self.assertEqual(1, len(payload["errors"]))
+        self.assertEqual("00-工作区/leak", payload["errors"][0]["file"])
 
 
 class BacklogTest(ValidateTestBase):

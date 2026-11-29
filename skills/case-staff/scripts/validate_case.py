@@ -225,7 +225,7 @@ FILE_NAME_RULES = {
 ILLEGAL_NAME_CHARS = frozenset(' \\/:*?"<>|()（）#')
 
 # data-model §8 / FR-008：`00-工作区/` 是随手落笔区，任意深度目录与自由文件名都放行，
-# 只保留非法字符、Windows 保留名与越界链接三条硬规则。
+# 命名上只保留非法字符与 Windows 保留名；越界符号链接由 ``check_symlinks`` 全线拦截。
 WORKSPACE_DIR = "00-工作区"
 
 DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -432,7 +432,10 @@ def check_references(ctx, data):
         dirnames[:] = sorted(
             name
             for name in dirnames
-            if not name.startswith(".") and not _is_excluded_directory(dirpath, name, root)
+            if not name.startswith(".")
+            and not _is_excluded_directory(dirpath, name, root)
+            # FR-008：工作区是随手落笔区，草稿里的 E999 之类不参与引用校验。
+            and not _is_workspace_path(_project_relative(os.path.join(dirpath, name), root))
         )
         for name in sorted(filenames):
             if not name.endswith(".md") or name in EXCLUDED_BASENAMES:
@@ -1036,23 +1039,24 @@ def _is_workspace_path(rel):
 
 
 def _name_issues(name, skip_reserved=False):
-    """硬规则：非法字符 / Windows 保留名；``skip_reserved`` 时再跳过禁用词。
+    """非法字符始终检查；``skip_reserved=True``（工作区）跳过禁用词、额外查保留名。
 
-    工作区（``skip_reserved=True``）只保留这两条硬规则：禁用词与编号命名规则属于
+    工作区只保留非法字符与 Windows 保留名两条硬规则；禁用词与编号命名规则属于
     存放区规范，随手落笔不该被拦（data-model §8 / FR-008）。
     """
     issues = []
     bad = sorted(set(char for char in name if char in ILLEGAL_NAME_CHARS))
     if bad:
         issues.append("含非法字符 %s" % "、".join(bad))
-    if not skip_reserved:
+    if skip_reserved:
+        # 与 init_case._validate_value 同一口径：去扩展名与尾部空格后比对设备名。
+        base = name.split(".", 1)[0].rstrip(" ").upper()
+        if base in init_case.RESERVED_NAMES:
+            issues.append("是 win32 保留名 %s" % base)
+    else:
         words = [word for word in constants.FORBIDDEN_FILENAME_WORDS if word in name]
         if words:
             issues.append("含禁用词 %s" % "、".join(words))
-    # 与 init_case._validate_value 同一口径：去掉扩展名与尾部空格后比对设备名。
-    base = name.split(".", 1)[0].rstrip(" ").upper()
-    if base in init_case.RESERVED_NAMES:
-        issues.append("是 win32 保留名 %s" % base)
     return issues
 
 
@@ -1132,6 +1136,15 @@ def _check_file_name(ctx, rel_dir, name):
             issues.append("不符合该目录的文件命名规则")
     if issues:
         ctx.add(rel, 0, "NAME_ILLEGAL", "文件名不合规：%s" % "；".join(issues))
+
+
+def check_symlinks(ctx, data):
+    """FR-008：指向项目根之外的符号链接一律报错（含工作区）。
+
+    复用初始化预检的同一实现（已跳过平台技能挂载），避免校验器与 init 口径分叉。
+    """
+    for rel in init_case.find_symlinks_outside(ctx.ws.root):
+        ctx.add(rel, 0, "SYMLINK_OUTSIDE", "符号链接指向项目根之外")
 
 
 def check_naming(ctx, data):
@@ -1391,6 +1404,7 @@ CHECKS = (
     check_materials,
     check_bill_layout,
     check_stages,
+    check_symlinks,
     check_naming,
     check_backlog,
     check_overdue,
