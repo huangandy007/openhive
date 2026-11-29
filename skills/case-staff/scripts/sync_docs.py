@@ -710,38 +710,11 @@ def _changelog_has(rows, rel, fingerprint):
 
 def _append_changelog_row(text, row):
     """把一行追加到变更日志表格末尾（表格之后若还有正文，插在正文前）。"""
-    lines = text.splitlines(True)
-    out = []
-    index = 0
-    inserted = False
-    while index < len(lines):
-        cells = tables.split_cells(lines[index])
-        if (
-            not inserted
-            and cells == CHANGELOG_HEADER
-            and index + 1 < len(lines)
-            and tables.is_separator(lines[index + 1])
-        ):
-            out.append(lines[index])
-            out.append(lines[index + 1])
-            index += 2
-            while index < len(lines):
-                data_cells = tables.split_cells(lines[index])
-                if data_cells is None or tables.is_separator(lines[index]):
-                    break
-                out.append(lines[index])
-                index += 1
-            newline = "\r\n" if out[-1].endswith("\r\n") else "\n"
-            if not out[-1].endswith(("\n", "\r")):
-                out[-1] += newline
-            out.append("| " + " | ".join(row) + " |" + newline)
-            inserted = True
-            continue
-        out.append(lines[index])
-        index += 1
-    if not inserted:
+    try:
+        return tables.append_row(text, CHANGELOG_HEADER, row)
+    except tables.TableError:
+        # 保持既有错误码与文案，调用方（及契约）不感知共享实现的异常类型。
         raise SyncError("TABLE_INVALID", "找不到变更日志表头", file=CHANGELOG)
-    return "".join(out)
 
 
 # --------------------------------------------------------------------------- #

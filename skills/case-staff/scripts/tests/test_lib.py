@@ -397,6 +397,68 @@ class AtomicWriteTest(unittest.TestCase):
         self.assertEqual(["00-协同台账.md"], os.listdir(self.directory))
 
 
+CHANGELOG_HEADER = ("日期", "变更内容", "影响文件", "操作人", "备注")
+
+LOG_TEXT = """# 变更日志
+
+| 日期 | 变更内容 | 影响文件 | 操作人 | 备注 |
+|---|---|---|---|---|
+| 2026-01-01 | 旧记录 | 旧.md | ai | 指纹 1 |
+
+## 后续正文
+
+正文内容。
+"""
+
+LOG_TEXT_WITH_NEW_ROW = """# 变更日志
+
+| 日期 | 变更内容 | 影响文件 | 操作人 | 备注 |
+|---|---|---|---|---|
+| 2026-01-01 | 旧记录 | 旧.md | ai | 指纹 1 |
+| 2026-01-02 | 新记录 | 新.md | ai | 指纹 2 |
+
+## 后续正文
+
+正文内容。
+"""
+
+
+class TableAppendRowTest(unittest.TestCase):
+    """``append_row``：插到目标表格末尾（后续正文之前），换行风格随原文。
+
+    表头缺失 / 不唯一抛 ``TableError``，不猜目标表（与 ``require_table`` 同口径）。
+    """
+
+    def _row(self):
+        return ["2026-01-02", "新记录", "新.md", "ai", "指纹 2"]
+
+    def test_append_row_inserts_after_last_row_before_following_body(self):
+        result = tables.append_row(LOG_TEXT, CHANGELOG_HEADER, self._row())
+        self.assertEqual(LOG_TEXT_WITH_NEW_ROW, result)
+        self.assertGreater(result.index("新记录"), result.index("旧记录"))
+        self.assertLess(result.index("新记录"), result.index("## 后续正文"))
+
+    def test_append_row_preserves_crlf(self):
+        text = LOG_TEXT.replace("\n", "\r\n")
+        result = tables.append_row(text, CHANGELOG_HEADER, self._row())
+        new_row = "| 2026-01-02 | 新记录 | 新.md | ai | 指纹 2 |\r\n"
+        self.assertIn(new_row, result)
+        self.assertNotIn("\n", result.replace("\r\n", ""))
+
+    def test_append_row_missing_header_raises_table_error(self):
+        with self.assertRaises(tables.TableError):
+            tables.append_row("# 无表格\n\n正文。\n", CHANGELOG_HEADER, self._row())
+
+    def test_append_row_duplicate_header_raises_table_error(self):
+        text = LOG_TEXT + "\n| 日期 | 变更内容 | 影响文件 | 操作人 | 备注 |\n|---|---|---|---|---|\n| 2026-01-01 | 重复表 | 旧.md | ai | 指纹 1 |\n"
+        with self.assertRaises(tables.TableError):
+            tables.append_row(text, CHANGELOG_HEADER, self._row())
+
+    def test_append_row_rejects_row_with_wrong_cell_count(self):
+        with self.assertRaises(tables.TableError):
+            tables.append_row(LOG_TEXT, CHANGELOG_HEADER, ["2026-01-02", "新记录"])
+
+
 class DigestAtomicWriteDelegationTest(unittest.TestCase):
     """``digest`` 保留 ``_atomic_write`` 这个名字，绑定到共享实现。"""
 

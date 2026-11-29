@@ -117,3 +117,52 @@ def require_table(text, header):
 def parse_rows(text, header):
     """``require_table(...).rows`` 的便捷入口：返回行字典列表。"""
     return require_table(text, header).rows
+
+
+def append_row(text, header, row):
+    """把 ``row`` 追加到表头为 ``header`` 的唯一表格末尾，返回新的整份文本。
+
+    表格之后若还有正文，新行插在正文之前；换行风格跟随表格最后一行
+    （CRLF 文件保持 CRLF）。表头缺失 / 不唯一抛 ``TableError``；
+    ``row`` 的单元格数与 ``header`` 不一致同样抛 ``TableError``。
+    """
+    expected = tuple(header)
+    cells = list(row)
+    if len(cells) != len(expected):
+        raise TableError(
+            "新行有 %d 列，表头 %r 有 %d 列"
+            % (len(cells), expected, len(expected))
+        )
+    # 复用唯一性判定：缺失或不唯一都抛 TableError，不按位置猜目标表。
+    require_table(text, expected)
+
+    lines = text.splitlines(True)
+    out = []
+    index = 0
+    inserted = False
+    while index < len(lines):
+        line_cells = split_cells(lines[index])
+        if (
+            not inserted
+            and line_cells == expected
+            and index + 1 < len(lines)
+            and is_separator(lines[index + 1])
+        ):
+            out.append(lines[index])
+            out.append(lines[index + 1])
+            index += 2
+            while index < len(lines):
+                data_cells = split_cells(lines[index])
+                if data_cells is None or is_separator(lines[index]):
+                    break
+                out.append(lines[index])
+                index += 1
+            newline = "\r\n" if out[-1].endswith("\r\n") else "\n"
+            if not out[-1].endswith(("\n", "\r")):
+                out[-1] += newline
+            out.append("| " + " | ".join(cells) + " |" + newline)
+            inserted = True
+            continue
+        out.append(lines[index])
+        index += 1
+    return "".join(out)
