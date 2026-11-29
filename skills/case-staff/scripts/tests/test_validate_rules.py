@@ -43,6 +43,23 @@ ARREST_END = "<!-- AUTO:END 抓捕对象 -->"
 ARREST_RECORD = "侦查/02-收网抓捕/00-收网记录.md"
 INBOX_DIR = "材料/00-待归档/"
 ORIGINAL_RECORDS = "专案协同/00-原始记录/"
+Z_LEDGER = "摘录/00-材料摘录台账.md"
+
+
+def z_row(
+    zid="Z001",
+    m_ref="M001",
+    ztype="言词",
+    time="2026-11-27",
+    subject="张三",
+    fact="张三称当日收到转账",
+    locator="询问笔录第3页第2段",
+    evidence="待评估",
+    status="草稿",
+):
+    """一整行 Markdown 台账原文（`#013-07`：夹具喂真行，不喂片段）。"""
+    cells = [zid, m_ref, ztype, time, subject, fact, locator, evidence, status]
+    return "| " + " | ".join(cells) + " |"
 
 
 class NamingTest(ValidateTestBase):
@@ -1096,6 +1113,168 @@ class IndexFreshnessTest(ValidateTestBase):
         self.assertEqual(0, code, msg=payload)
         self.assertEqual([], payload["errors"])
         self.assertEqual([], self._freshness_warnings(payload))
+
+
+class ExcerptLedgerTest(ValidateTestBase):
+    """US4 / FR-018 / FR-019：摘录台账 Z 的逐行校验（data-model §2.4）。
+
+    每码一条用例，喂完整 Markdown 行原文；同一行多个越界必须各报各的。
+    """
+
+    def _append_z(self, row):
+        append_row(self.root, Z_LEDGER, row)
+        lines = read_text(project_path(self.root, Z_LEDGER)).splitlines()
+        return lines.index(row) + 1
+
+    def _single_z_error(self, row, code):
+        self.seed_basic()
+        line = self._append_z(row)
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {code})
+        found = payload["errors"][0]
+        self.assertEqual(Z_LEDGER, found["file"])
+        self.assertEqual(line, found["line"])
+        return found
+
+    def test_empty_ledger_is_clean(self):
+        # 只有表头、无数据行 ⇒ 零错误零警告（spec Edge Case）。
+        self.run_clean()
+
+    def test_valid_draft_row_is_clean(self):
+        self.seed_basic()
+        self._append_z(z_row())
+        self.run_clean()
+
+    def test_valid_verified_row_is_clean(self):
+        self.seed_basic()
+        self._append_z(
+            z_row(fact="张三称当日收到转账", locator="询问笔录第3页第2段", status="已核对")
+        )
+        self.run_clean()
+
+    def test_blank_controlled_cells_are_not_out_of_range(self):
+        # 空单元格按「空」处理：不报越界；定位非空 ⇒ 也不进草稿警告。
+        self.seed_basic()
+        self._append_z(z_row(ztype="", evidence="", status="", locator="询问笔录第1页"))
+        self.run_clean()
+
+    def test_unknown_m_reference(self):
+        found = self._single_z_error(z_row(m_ref="M999"), "Z_M_REF_UNKNOWN")
+        self.assertIn("M999", found["message"])
+
+    def test_empty_m_reference(self):
+        self._single_z_error(z_row(m_ref=""), "Z_M_REF_UNKNOWN")
+
+    def test_invalid_material_type(self):
+        found = self._single_z_error(z_row(ztype="笔录"), "Z_TYPE_INVALID")
+        self.assertIn("笔录", found["message"])
+
+    def test_invalid_evidence_flag(self):
+        found = self._single_z_error(
+            z_row(locator="询问笔录第1页", evidence="可能"), "Z_EVIDENCE_INVALID"
+        )
+        self.assertIn("可能", found["message"])
+
+    def test_invalid_status(self):
+        found = self._single_z_error(
+            z_row(locator="询问笔录第1页", status="已核"), "Z_STATUS_INVALID"
+        )
+        self.assertIn("已核", found["message"])
+
+    def test_verified_row_requires_fact(self):
+        found = self._single_z_error(
+            z_row(fact="", locator="询问笔录第3页第2段", status="已核对"),
+            "Z_FACT_MISSING",
+        )
+        self.assertIn("要点", found["message"])
+
+    def test_verified_row_requires_locator(self):
+        found = self._single_z_error(
+            z_row(fact="张三称当日收到转账", locator="", status="已核对"),
+            "Z_LOCATOR_MISSING",
+        )
+        self.assertIn("原文定位", found["message"])
+
+    def test_draft_without_locator_only_warns(self):
+        self.seed_basic()
+        line = self._append_z(z_row(locator="", status="草稿"))
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code)
+        self.assertEqual([], payload["errors"])
+        self.assertEqual({"Z_LOCATOR_DRAFT"}, codes_of(payload["warnings"]))
+        found = payload["warnings"][0]
+        self.assertEqual(Z_LEDGER, found["file"])
+        self.assertEqual(line, found["line"])
+
+    def test_empty_status_without_locator_only_warns(self):
+        self.seed_basic()
+        self._append_z(z_row(locator="", status=""))
+        code, payload, _ = call_json(self.root)
+        self.assertEqual(0, code)
+        self.assertEqual([], payload["errors"])
+        self.assertEqual({"Z_LOCATOR_DRAFT"}, codes_of(payload["warnings"]))
+
+    def test_draft_warning_fails_only_under_strict(self):
+        self.seed_basic()
+        self._append_z(z_row(locator="", status="草稿"))
+        code, payload, _ = call_json(self.root, ["--strict"])
+        self.assertEqual(1, code)
+        self.assertEqual([], payload["errors"])
+        self.assertEqual({"Z_LOCATOR_DRAFT"}, codes_of(payload["warnings"]))
+
+    def test_multiple_violations_on_same_row_are_all_reported(self):
+        # 不短路：M 引用 + 类型 + 可作证据 + 状态各报各的（定位非空，避开草稿警告）。
+        self.seed_basic()
+        line = self._append_z(
+            z_row(
+                m_ref="M999",
+                ztype="笔录",
+                evidence="可能",
+                status="已核",
+                locator="询问笔录第1页",
+            )
+        )
+        payload = self.run_with_errors()
+        self.assertEqual(
+            {
+                "Z_M_REF_UNKNOWN",
+                "Z_TYPE_INVALID",
+                "Z_EVIDENCE_INVALID",
+                "Z_STATUS_INVALID",
+            },
+            codes_of(payload["errors"]),
+        )
+        for item in payload["errors"]:
+            self.assertEqual(Z_LEDGER, item["file"])
+            self.assertEqual(line, item["line"])
+
+    def test_unknown_m_reference_when_material_ledger_missing(self):
+        # data-model §2.4：材料台账缺失时 Z_M_REF_UNKNOWN 照报，同时 FILE_MISSING 也在。
+        self.seed_basic()
+        line = self._append_z(z_row(m_ref="M001"))
+        os.remove(project_path(self.root, M_LEDGER))
+        payload = self.run_with_errors()
+        self.assertEqual(
+            {"FILE_MISSING", "Z_M_REF_UNKNOWN"}, codes_of(payload["errors"])
+        )
+        missing = [item for item in payload["errors"] if item["code"] == "FILE_MISSING"]
+        self.assertEqual([M_LEDGER], [item["file"] for item in missing])
+        found = [
+            item for item in payload["errors"] if item["code"] == "Z_M_REF_UNKNOWN"
+        ]
+        self.assertEqual(1, len(found))
+        self.assertEqual(Z_LEDGER, found[0]["file"])
+        self.assertEqual(line, found[0]["line"])
+
+    def test_broken_header_reports_table_invalid(self):
+        text = read_text(project_path(self.root, Z_LEDGER))
+        write_text(
+            project_path(self.root, Z_LEDGER),
+            text.replace("| 摘录号 |", "| 摘录好 |", 1),
+        )
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"TABLE_INVALID"})
+        self.assertEqual(Z_LEDGER, payload["errors"][0]["file"])
 
 
 if __name__ == "__main__":
