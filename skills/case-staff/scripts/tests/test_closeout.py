@@ -1032,9 +1032,26 @@ LEDGER_HEADERS = {
     "E": validate_case.E_HEADER,
     "T": validate_case.T_HEADER,
 }
-STEP_NAMES = ["归位", "编号", "台账草稿", "A 速览与修订", "收口单", "索引与校验"]
+STEP_NAMES = ["归位", "编号", "台账草稿", "A 速览与修订", "当日动态", "索引刷新与校验"]
 
 DAILY_REL = "专案协同/01-每日动态/" + BASE_TEXT + "-每日动态.md"
+
+
+class StepNamesTest(CloseoutTestBase):
+    def test_step_names_follow_spec_fr031(self):
+        # FR-031 的六个动作名是规范用词；done / pending / failed.step 直接给人看，
+        # 不能与 spec 各叫一套（动作 5 写当日动态、动作 6 刷索引再校验）。
+        self.assertEqual(
+            (
+                "归位",
+                "编号",
+                "台账草稿",
+                "A 速览与修订",
+                "当日动态",
+                "索引刷新与校验",
+            ),
+            tuple(closeout.STEP_NAMES),
+        )
 
 INJECTION = "第一段\n- 会话文件夹：伪造会话\n## 收口 · 伪造标题"
 
@@ -1218,8 +1235,8 @@ class ApplyOrderTest(ApplyTestBase):
         self.assertTrue(payload["done"][1].startswith("编号（"))
         self.assertTrue(payload["done"][2].startswith("台账草稿（"))
         self.assertTrue(payload["done"][3].startswith("A 速览与修订（"))
-        self.assertTrue(payload["done"][4].startswith("收口单（"))
-        self.assertEqual("索引与校验（通过）", payload["done"][5])
+        self.assertTrue(payload["done"][4].startswith("当日动态（"))
+        self.assertEqual("索引刷新与校验（通过）", payload["done"][5])
         self.assertEqual([], payload["pending"])
 
 
@@ -1867,8 +1884,8 @@ class ApplyCloseoutSheetTest(ApplyTestBase):
             confirm_delete=[SESSION_REL + "/思路.md"],
         )
         self.assertEqual(0, status, msg=payload)
-        self.assertEqual("收口单（已追加）", payload["done"][4])
-        self.assertEqual(["索引与校验"], payload["pending"])
+        self.assertEqual("当日动态（已追加）", payload["done"][4])
+        self.assertEqual(["索引刷新与校验"], payload["pending"])
 
         text = self.read_daily()
         self.assertIn("## 收口 · 2026-11-29 张三资金去向", text)
@@ -1932,7 +1949,7 @@ class ApplyCloseoutSheetTest(ApplyTestBase):
         self.assertEqual(0, status, msg=first)
         status, second = self.call_apply(manifest, steps=closeout.STEPS[:5])
         self.assertEqual(0, status, msg=second)
-        self.assertEqual("收口单（已完成）", second["done"][4])
+        self.assertEqual("当日动态（已完成）", second["done"][4])
         text = self.read_daily()
         self.assertEqual(1, text.count("## 收口"))
         self.assertEqual(1, text.count("- 会话文件夹：2026-11-29-张三资金分析"))
@@ -1945,7 +1962,7 @@ class ApplyCloseoutSheetTest(ApplyTestBase):
         manifest = self.make_manifest(items=[self.draft_item()])
         status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
         self.assertEqual(0, status, msg=payload)
-        self.assertEqual("收口单（已追加）", payload["done"][4])
+        self.assertEqual("当日动态（已追加）", payload["done"][4])
         self.assertEqual(1, self.read_daily().count("## 收口"))
 
     def test_same_day_other_session_appends_second_block(self):
@@ -1956,7 +1973,7 @@ class ApplyCloseoutSheetTest(ApplyTestBase):
         manifest = self.make_manifest(items=[self.draft_item()])
         status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
         self.assertEqual(0, status, msg=payload)
-        self.assertEqual("收口单（已追加）", payload["done"][4])
+        self.assertEqual("当日动态（已追加）", payload["done"][4])
         self.assertEqual(2, self.read_daily().count("## 收口"))
 
     def injected_manifest(self, field):
@@ -2111,7 +2128,7 @@ class ApplyCloseoutRenderGuardTest(ApplyTestBase):
         manifest = self.make_manifest(items=[self.draft_item()])
         status, payload = self.call_apply(manifest, steps=closeout.STEPS[:5])
         self.assertEqual(0, status, msg=payload)
-        self.assertEqual("收口单（已追加）", payload["done"][4])
+        self.assertEqual("当日动态（已追加）", payload["done"][4])
         self.assertEqual(
             1,
             len(
@@ -2254,7 +2271,7 @@ class ApplySnapshotTest(ApplyTestBase):
         self.assertEqual(0, status, msg=second)
         self.assertIsNone(second["failed"])
         self.assertEqual(
-            ["A 速览与修订（已完成）", "收口单（已完成）", "索引与校验（通过）"],
+            ["A 速览与修订（已完成）", "当日动态（已完成）", "索引刷新与校验（通过）"],
             second["done"][3:],
         )
 
@@ -2395,7 +2412,7 @@ class ApplyIndexStepTest(ApplyTestBase):
         self.assertEqual(["digest", "validate"], [call[0] for call in calls])
         self.assertEqual((self.root, BASE_TEXT, False), calls[0][1:])
         self.assertEqual((self.root, BASE_TEXT, False), calls[1][1:])
-        self.assertEqual("索引与校验（通过）", payload["done"][5])
+        self.assertEqual("索引刷新与校验（通过）", payload["done"][5])
         self.assertEqual([], payload["pending"])
 
     def test_validate_warning_exit_one_is_accepted(self):
@@ -2410,7 +2427,7 @@ class ApplyIndexStepTest(ApplyTestBase):
         ):
             status, payload = self.call_apply(manifest)
         self.assertEqual(0, status, msg=payload)
-        self.assertEqual("索引与校验（通过）", payload["done"][5])
+        self.assertEqual("索引刷新与校验（通过）", payload["done"][5])
 
     def test_digest_failure_stops_with_index_failed(self):
         manifest = self.make_manifest(items=[self.draft_item()])
@@ -2441,11 +2458,11 @@ class ApplyIndexStepTest(ApplyTestBase):
             status, payload = self.call_apply(manifest)
         self.assertEqual(2, status, msg=payload)
         self.assertEqual(["digest"], called)
-        self.assertEqual("索引与校验", payload["failed"]["step"])
+        self.assertEqual("索引刷新与校验", payload["failed"]["step"])
         self.assertEqual("INDEX_FAILED", payload["failed"]["code"])
         self.assertIn("FILE_MISSING", payload["failed"]["message"])
         self.assertEqual(5, len(payload["done"]))
-        self.assertEqual(["索引与校验"], payload["pending"])
+        self.assertEqual(["索引刷新与校验"], payload["pending"])
 
     def test_validate_error_stops_with_validate_failed(self):
         manifest = self.make_manifest(items=[self.draft_item()])
@@ -2475,9 +2492,9 @@ class ApplyIndexStepTest(ApplyTestBase):
             status, payload = self.call_apply(manifest)
         self.assertEqual(2, status, msg=payload)
         self.assertEqual("VALIDATE_FAILED", payload["failed"]["code"])
-        self.assertEqual("索引与校验", payload["failed"]["step"])
+        self.assertEqual("索引刷新与校验", payload["failed"]["step"])
         self.assertEqual(5, len(payload["done"]))
-        self.assertEqual(["索引与校验"], payload["pending"])
+        self.assertEqual(["索引刷新与校验"], payload["pending"])
 
 
 class ApplyIndexRealTest(ApplyTestBase):
@@ -2504,10 +2521,10 @@ class ApplyIndexRealTest(ApplyTestBase):
         )
         status, payload = self.call_apply(manifest)
         self.assertEqual(2, status, msg=payload)
-        self.assertEqual("索引与校验", payload["failed"]["step"])
+        self.assertEqual("索引刷新与校验", payload["failed"]["step"])
         self.assertEqual("VALIDATE_FAILED", payload["failed"]["code"])
         self.assertEqual(5, len(payload["done"]))
-        self.assertEqual(["索引与校验"], payload["pending"])
+        self.assertEqual(["索引刷新与校验"], payload["pending"])
         # 失败信息来自真校验器（非 mock）：索引已重生，校验报 A001 无台账行。
         self.assertTrue(os.path.exists(project_path(self.root, digest.INDEX)))
         self.assertIn("REF_MISSING", payload["failed"]["message"])
@@ -2532,7 +2549,7 @@ class ApplyIndexRealTest(ApplyTestBase):
 
         status, first = self.call_apply(manifest, confirm_delete=confirm_delete)
         self.assertEqual(0, status, msg=first)
-        self.assertEqual("索引与校验（通过）", first["done"][5])
+        self.assertEqual("索引刷新与校验（通过）", first["done"][5])
         self.assertEqual([], first["pending"])
         self.assertGreater(os.stat(index_path).st_mtime_ns, before_ns)
         rows_a = self.read_ledger_rows("A")
@@ -2542,7 +2559,7 @@ class ApplyIndexRealTest(ApplyTestBase):
         second_before_ns = os.stat(index_path).st_mtime_ns
         status, second = self.call_apply(manifest, confirm_delete=confirm_delete)
         self.assertEqual(0, status, msg=second)
-        self.assertEqual("索引与校验（通过）", second["done"][5])
+        self.assertEqual("索引刷新与校验（通过）", second["done"][5])
         self.assertGreater(os.stat(index_path).st_mtime_ns, second_before_ns)
         self.assertEqual(rows_a, self.read_ledger_rows("A"))
         with io.open(
@@ -2606,7 +2623,7 @@ class ApplyCliTest(ApplyTestBase):
         self.assertEqual(2, status, msg=err.getvalue())
         payload = json.loads(out.getvalue())
         self.assertEqual("INDEX_FAILED", payload["failed"]["code"])
-        self.assertEqual("索引与校验", payload["failed"]["step"])
+        self.assertEqual("索引刷新与校验", payload["failed"]["step"])
         self.assertTrue(payload["done"][0].startswith("归位（1 项）"), msg=payload["done"])
         self.assertEqual(
             False, os.path.exists(project_path(self.root, SESSION_REL + "/思路.md"))

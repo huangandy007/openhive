@@ -3,8 +3,8 @@
 ``plan`` 子命令：读 ``--decisions``（AI 在会话内产出的决策 JSON）或按工作区
 自动列草稿候选，做**结构校验**并渲染归档清单与 manifest；**零写入**。
 
-``apply`` 子命令实现六动作——归位 / 编号 / 台账草稿 / A 速览与修订 / 收口单 /
-索引与校验——顺序固定、失败即停。语义判断（去向选择、合并判断、收口单措辞）
+``apply`` 子命令实现六动作——归位 / 编号 / 台账草稿 / A 速览与修订 / 当日动态 /
+索引刷新与校验——顺序固定、失败即停。语义判断（去向选择、合并判断、收口单措辞）
 由 AI 完成。
 
 契约见 ``docs/superpowers/specs/018-case-staff-three-zones/contracts/closeout-cli.md``
@@ -1672,7 +1672,7 @@ def _step_closeout(state):
                 "DAILY_FILE_INVALID", "无法读取每日动态：%s（%s）" % (rel, exc)
             )
         if _closeout_block_has_session(existing, session):
-            return "收口单（已完成）"
+            return "当日动态（已完成）"
     else:
         template_path = os.path.join(SKILL_ROOT, DAILY_TEMPLATE_REL)
         try:
@@ -1694,7 +1694,7 @@ def _step_closeout(state):
         fsops.atomic_write(path, _append_markdown(existing, block))
     except OSError as exc:
         raise StepFailure("DAILY_FILE_INVALID", "每日动态写入失败：%s（%s）" % (rel, exc))
-    return "收口单（已追加）"
+    return "当日动态（已追加）"
 
 
 def _payload_error_text(payload):
@@ -1742,7 +1742,7 @@ def _step_index_and_validate(state):
         raise StepFailure(
             "VALIDATE_FAILED", "校验失败（%s）" % _payload_error_text(payload)
         )
-    return "索引与校验（通过）"
+    return "索引刷新与校验（通过）"
 
 
 # 契约 §3.2：顺序固定，不可交换。
@@ -1751,8 +1751,8 @@ STEPS = (
     ("编号", _step_number),
     ("台账草稿", _step_ledger_draft),
     ("A 速览与修订", _step_revision),
-    ("收口单", _step_closeout),
-    ("索引与校验", _step_index_and_validate),
+    ("当日动态", _step_closeout),
+    ("索引刷新与校验", _step_index_and_validate),
 )
 STEP_NAMES = tuple(name for name, _step in STEPS)
 

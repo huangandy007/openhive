@@ -109,8 +109,8 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | 2 | 编号 | 需新编号时 `ids.allocate_id(prefix, read_text)`；编号与主题写入 manifest 的执行记录 |
 | 3 | 台账草稿 | `tables.append_row` 追加到 A/L/E/T 台账；状态只取受控值 |
 | 4 | A 速览与修订 | **只**在 A 文件「研判溯源」块的「修订记录」单元格追加 `YYYY-MM-DD <摘要>`，多条以 `<br>` 分隔；**不新建、不改写 `## 速览`**（速览块属第二批，见 spec 第 43/168 行），其余八行与正文一字不动；读写前对 A 文件路径做同一 `realpath` containment |
-| 5 | 收口单 | 追加 `## 收口` 块到 `专案协同/01-每日动态/<date>-每日动态.md`（文件不存在则按模板建）；摘要、标题、正文先经单行化（换行 / `<br>` / 竖线净化），「会话文件夹」「留草稿」两行机器字段可精确解析 |
-| 6 | 索引与校验 | 调 `digest.run`；调 `validate_case`（warning 不阻断） |
+| 5 | 当日动态 | 追加 `## 收口` 块到 `专案协同/01-每日动态/<date>-每日动态.md`（文件不存在则按模板建）；摘要、标题、正文先经单行化（换行 / `<br>` / 竖线净化），「会话文件夹」「留草稿」两行机器字段可精确解析 |
+| 6 | 索引刷新与校验 | 调 `digest.run`；调 `validate_case`（warning 不阻断） |
 
 ### 3.3 失败输出
 
@@ -118,7 +118,7 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 {
   "ok": false,
   "done": ["归位（3 项）", "编号（A001）"],
-  "pending": ["台账草稿", "A 速览与修订", "收口单", "索引与校验"],
+  "pending": ["台账草稿", "A 速览与修订", "当日动态", "索引刷新与校验"],
   "failed": {"step": "台账草稿", "code": "LEDGER_ROW_INVALID", "message": "…"},
   "errors": [{"code": "…", "file": "…", "line": 0, "message": "…"}]
 }
@@ -135,10 +135,10 @@ python scripts/closeout.py apply --root DIR --manifest FILE --confirm
 | 编号 | 台账已有「除编号列外各列与请求一致」的行 ⇒ 复用其编号，不再分配 |
 | 台账草稿 | 只追加本次新分配编号的行；已存在的行不重复追加 |
 | A 修订 | 「修订记录」单元格按 `<br>` 切分后已有同一 `YYYY-MM-DD <摘要>` 条目 ⇒ 跳过（精确相等，不做前缀判断） |
-| 收口单 | 当日文件中已有 `## 收口` 块、且块内「会话文件夹」等于本次 session ⇒ 跳过 |
-| 索引 | 整份重生，天然幂等 |
+| 当日动态 | 当日文件中已有 `## 收口` 块、且块内「会话文件夹」等于本次 session ⇒ 跳过 |
+| 索引刷新与校验 | 整份重生，天然幂等 |
 
-**断言**：同一 manifest 连续 `apply` 两次，第二次归位不重复搬动；编号记「均已存在」、台账草稿 0 行、A 修订与收口单「已完成」、索引与校验「通过」，台账行数不增。
+**断言**：同一 manifest 连续 `apply` 两次，第二次归位不重复搬动；编号记「均已存在」、台账草稿 0 行、A 修订与当日动态「已完成」、索引刷新与校验「通过」，台账行数不增。
 
 **快照口径**：
 

@@ -42,7 +42,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
    没有同名 A 专题时，清单给「留草稿 / 先立 A / 删除」三选项（不直接给目录去向）；
    选「先立 A」时按 `references/内勤工作流.md` 的步骤新建 A 正本与同名文件夹，再重跑 `plan`。
 3. 再 `apply`：`python scripts/closeout.py apply --root <项目根> --manifest <manifest.json> --confirm [--confirm-delete <source> …] --date YYYY-MM-DD --json`。
-   六个动作顺序固定（归位 → 编号 → 台账草稿 → 修订记录 → 收口单 → 索引与校验），失败即停、不自动回滚。
+   六个动作顺序固定（归位 → 编号 → 台账草稿 → 修订记录 → 当日动态 → 索引刷新与校验），失败即停、不自动回滚。
 4. `处置=删除` 的每一项都必须经人**单独确认**后传 `--confirm-delete`；未覆盖即 `DELETE_NOT_CONFIRMED`，零写入退出。
 5. 语义判断（去向选择、是否合并、收口单五问措辞）由 AI 在会话内完成；脚本只做机械层。给 `--decisions` 且缺 `summary` 五问时，`plan` 直接报 `SUMMARY_MISSING`。
 6. 按返回的 `done` / `pending` / `failed` 向人报告；同一 manifest 可重跑（幂等），已完成的动作以「已完成」标记并跳过，不重复写盘。
