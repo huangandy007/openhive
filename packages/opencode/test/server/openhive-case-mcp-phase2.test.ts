@@ -568,6 +568,10 @@ test("T16a · 研判/ 下文本产物带 1 条有效引用 ⇒ 登记 1、case_c
   }
   expect(结果.缺口).toEqual([])
   expect(结果.空原因).toBeNull()
+  // 契约 §5.2 修复：出处 `代表` 是产物材料 id，`可下钻` 恒 null（材料 id 不是 get_citation 的事实 id）。
+  expect(结果.出处).toHaveLength(1)
+  expect(结果.出处[0]?.代表).toBe(数据.材料id!)
+  expect(结果.出处[0]?.可下钻).toBeNull()
 })
 
 test("T16b · 同路径同内容再登记 ⇒ 幂等：登记不增长、引用数不变", async () => {
@@ -711,6 +715,8 @@ test("T16i · 正文没有任何标记 ⇒ 登记 0、仍成功（数据非空�
   const projectId = "p-登记-有效"
   const 根 = 项目根(projectId)
   写文件(根, "研判/无标记报告.md", "# 报告\n\n这份正文没有引用任何事实。\n")
+  // 取调用前的值，不依赖别的用例先跑（`#005-18`：别让断言吃执行顺序）。
+  const 前 = await 引用数(projectId)
 
   const 结果 = await register_artifact(工具ctx({ userId: 属主, projectId }), { 产物: "研判/无标记报告.md" })
 
@@ -718,6 +724,6 @@ test("T16i · 正文没有任何标记 ⇒ 登记 0、仍成功（数据非空�
   expect(数据).toEqual({ 登记: 0, 删除: 0, 跳过: [] })
   expect(结果.摘要).toBe("没有可登记的引用标记")
   expect(结果.空原因).toBeNull()
-  // 不建产物行：没有引用就没有可复核的回链（T16a 那条引用仍在）。
-  expect(await 引用数(projectId)).toBe(1)
+  // 不建产物行：没有引用就没有可复核的回链。
+  expect(await 引用数(projectId)).toBe(前)
 })
