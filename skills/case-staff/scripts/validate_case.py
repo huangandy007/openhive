@@ -194,9 +194,11 @@ TOPIC_FOLDER_RE = re.compile(r"^A\d{3,}-.+$")
 NAME_TOPIC_PRODUCT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-.+\.md$")
 
 # `材料/06-话单与资金` 下按类、按人分目录（2026-11-27 修订）：固定两个三级分类目录，
-# 四级是纯人名目录（一份多人落 `多人/`，人名不明落 `待确认/`）。
+# 四级是纯人名目录（一份多人落 `多人/`）。户名/机主无法确定时不建 `待确认/`：
+# FR-050 要求进 `材料/99-其他/`、台账记「待归类」，MUST NOT 猜。
 BILL_PARENT_DIRECTORY = "材料/06-话单与资金"
 BILL_DIRECTORIES = ("资金", "话单")
+BILL_UNDETERMINED_DIRECTORY = "待确认"
 
 # 自证类型：类型字母**后接**数字、`-` 或 `_` 即算（`T001-` 与 `T-任务` 都自证），
 # 否则 `T-任务.md` 这类缺编号的文件会漏报（修复轮 2）。
@@ -1092,6 +1094,7 @@ def _directory_allowed(rel, name):
         len(parts) == 4
         and "/".join(parts[:2]) == BILL_PARENT_DIRECTORY
         and parts[2] in BILL_DIRECTORIES
+        and name != BILL_UNDETERMINED_DIRECTORY
     ):
         return True
     # FR-038 / FR-039：两个专题研判目录下，三级 `A###-主题/` 与四级 `图表/` 是固定例外；

@@ -154,12 +154,21 @@ class NamingTest(ValidateTestBase):
         append_row(self.root, M_LEDGER, m_row(path=path, status="已归档"))
         self.run_clean()
 
-    def test_bill_multi_person_and_unknown_directories_are_allowed(self):
-        for mid, name in (("M001", "多人"), ("M002", "待确认")):
-            path = "材料/06-话单与资金/资金/%s/汇总流水.xlsx" % name
-            write_text(project_path(self.root, path), "x")
-            append_row(self.root, M_LEDGER, m_row(mid=mid, path=path, status="已归档"))
+    def test_bill_multi_person_directory_is_allowed(self):
+        path = "材料/06-话单与资金/资金/多人/汇总流水.xlsx"
+        write_text(project_path(self.root, path), "x")
+        append_row(self.root, M_LEDGER, m_row(mid="M001", path=path, status="已归档"))
         self.run_clean()
+
+    def test_bill_undetermined_person_directory_is_illegal(self):
+        # FR-050：户名/机主无法确定 ⇒ 材料进 `材料/99-其他/`、台账「待归类」；
+        # 不得在话单与资金下造 `待确认/` 人名目录（MUST NOT 猜）。
+        path = "材料/06-话单与资金/资金/待确认/汇总流水.xlsx"
+        write_text(project_path(self.root, path), "x")
+        append_row(self.root, M_LEDGER, m_row(mid="M001", path=path, status="已归档"))
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"NAME_ILLEGAL"})
+        self.assertEqual("材料/06-话单与资金/资金/待确认/", payload["errors"][0]["file"])
 
     def test_bill_unknown_class_directory_is_illegal(self):
         # 06 下只允许 `资金/`、`话单/` 两个分类目录，`流水/` 不在白名单。
