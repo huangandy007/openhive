@@ -53,6 +53,7 @@ BASE = datetime.date(2026, 11, 27)
 BASE_TEXT = "2026-11-27"
 DASHBOARD = "专案协同/00-协同台账.md"
 INDEX = "01-展示区/案件索引.md"
+BOARD = "01-展示区/看板.html"
 STAGE_HEADER = (
     "阶段",
     "状态",
@@ -697,7 +698,7 @@ class DigestSectionsTest(DigestTestBase):
     def test_success_json_shape_is_exact(self):
         _code, payload, _stderr = self.payload()
         self.assertEqual(
-            {"ok", "path", "index", "date", "sections", "index_sections"},
+            {"ok", "path", "index", "board", "date", "sections", "index_sections"},
             set(payload),
         )
         self.assertEqual(INDEX, payload["index"])
@@ -858,11 +859,11 @@ class DigestReadOnlyTest(DigestTestBase):
     def test_main_data_hashes_unchanged(self):
         write_text(project_path(self.root, "材料/00-待归档/未归档.txt"), "待归档\n")
         append_row(self.root, T_LEDGER, t_row(tid="T001", status="待办", deadline="2026-11-20"))
-        before = snapshot(self.root, skip=(DASHBOARD, INDEX))
+        before = snapshot(self.root, skip=(DASHBOARD, INDEX, BOARD))
         code, payload, _stderr = self.payload()
         self.assertEqual(0, code)
         self.assertTrue(payload["ok"])
-        after = snapshot(self.root, skip=(DASHBOARD, INDEX))
+        after = snapshot(self.root, skip=(DASHBOARD, INDEX, BOARD))
         self.assertEqual(before, after, msg="主数据文件哈希必须精确不变")
         self.assertTrue(os.path.isfile(project_path(self.root, DASHBOARD)))
         self.assertTrue(os.path.isfile(project_path(self.root, INDEX)))

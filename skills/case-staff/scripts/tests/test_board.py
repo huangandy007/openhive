@@ -1,17 +1,31 @@
-"""US5 看板 ``_render_board``（T013 / data-model §3.2）。
+"""US5 看板 ``_render_board``（T013 / data-model §3.2）与三份全有或全无（T014 / §3.3）。
 
 看板是**纯函数**产出的一份单文件 HTML 打印件：五段与索引同列同数据、无链接、
 无脚本、无外链、所有动态文本转义、单文件 < 300 KB、内联 ``BOARD_CSS``（A4）。
 
-每条用例只钉一条契约（TR-011）。本文件不碰 ``run()`` / 写盘 / ``--json``（T014）。
+``run()`` 侧：一次运行写三份（协同台账 + 索引 + 看板）；顺序见 §3.3——
+解析失败 ⇒ 三份都不写；三路径逐一预检；三份内存渲染完再写；``--json`` 增 ``board``；
+``--open`` 只开索引。第 4 步三步之间被强杀仍可能只落前两份（已知边界，本文件不钉）。
+
+每条用例只钉一条契约（TR-011）。
 """
 
+import datetime
+import hashlib
+import io
+import os
 import re
+import shutil
 import unittest
+from unittest import mock
 
 from scripts import digest
 from scripts.tests.test_digest import (
+    BASE_TEXT,
+    DASHBOARD,
+    INDEX,
     Z_LEDGER,
+    DigestTestBase,
     IndexCollectTestBase,
     a_row_at,
     d_row_at,
@@ -19,6 +33,8 @@ from scripts.tests.test_digest import (
     l_row_at,
     m_row_at,
     p_row_at,
+    set_file_mtime,
+    snapshot,
     v_row_at,
     z_row_at,
 )
@@ -240,6 +256,191 @@ class BoardRenderTest(IndexCollectTestBase):
             self.make_workspace_dir("2026-11-29-会话%03d" % index)
         text = self.render()
         self.assertLess(len(text.encode("utf-8")), 300 * 1024)
+
+
+# --- T014：把看板接进 run()，三份全有或全无（data-model §3.3） -----------------
+
+INJECTED_STAMP = datetime.datetime(2026, 11, 29, 10, 5)
+INJECTED_STAMP_TEXT = "2026-11-29 10:05"
+ARTIFACTS = (DASHBOARD, INDEX, digest.BOARD)
+
+
+def fingerprint(path):
+    """``(sha256, mtime_ns)``：判断「有没有写」不看内容猜测，看字节与时间戳。"""
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest(), os.stat(path).st_mtime_ns
+
+
+class BoardRunTest(DigestTestBase):
+    """T014：``run()`` 一次运行写三份派生文件。"""
+
+    def board_path(self):
+        return project_path(self.root, digest.BOARD)
+
+    def read_board(self):
+        with io.open(self.board_path(), "r", encoding="utf-8", newline="") as handle:
+            return handle.read()
+
+    def run_injected(self, today):
+        args = digest.build_parser().parse_args(["--root", self.root])
+        return digest.run(args, today=today)
+
+    def assert_three_absent(self):
+        for relative in ARTIFACTS:
+            self.assertFalse(
+                os.path.isfile(project_path(self.root, relative)), msg=relative
+            )
+
+    # --- 成功路径 ----------------------------------------------------------
+
+    def test_one_run_rewrites_all_three_with_same_stamp(self):
+        # 预置可辨识旧内容 + 2000 年的 mtime：三份里任何一份没被重写都会红。
+        for relative in ARTIFACTS:
+            write_text(project_path(self.root, relative), "OLD-SENTINEL\n")
+            set_file_mtime(
+                project_path(self.root, relative), datetime.date(2000, 1, 1)
+            )
+        old_mtimes = {
+            relative: os.stat(project_path(self.root, relative)).st_mtime_ns
+            for relative in ARTIFACTS
+        }
+
+        code, payload = self.run_injected(INJECTED_STAMP)
+
+        self.assertEqual(0, code, msg=payload)
+        self.assertTrue(payload["ok"])
+        for relative in ARTIFACTS:
+            self.assertGreater(
+                os.stat(project_path(self.root, relative)).st_mtime_ns,
+                old_mtimes[relative],
+                msg="未被重写：%s" % relative,
+            )
+
+        dashboard = self.read_dashboard()
+        self.assertEqual("# 协同台账", dashboard.splitlines()[0])
+        with io.open(
+            project_path(self.root, INDEX), "r", encoding="utf-8", newline=""
+        ) as handle:
+            index = handle.read()
+        self.assertEqual("# 案件索引 · 测试案件", index.splitlines()[0])
+        board = self.read_board()
+        self.assertTrue(board.startswith("<!DOCTYPE html>\n"))
+        self.assertIn("<h1>案件索引 · 测试案件</h1>", board)
+        self.assertNotIn("OLD-SENTINEL", board)
+
+        # 页头 stamp 同源：索引第二行与看板 meta 行的两处时刻逐字相同。
+        index_match = re.match(
+            r"^> 生成于 (.+?) ｜ 数据基准 (.+?) ｜", index.splitlines()[1]
+        )
+        header_match = re.search(
+            r'<p class="meta">生成于 (.+?) ｜ 数据基准 (.+?) ｜', board
+        )
+        self.assertIsNotNone(index_match)
+        self.assertIsNotNone(header_match)
+        self.assertEqual(
+            (INJECTED_STAMP_TEXT, INJECTED_STAMP_TEXT), index_match.groups()
+        )
+        self.assertEqual(index_match.groups(), header_match.groups())
+
+    def test_json_payload_board_is_verbatim_contract_path(self):
+        code, payload, _stderr = self.payload()
+        self.assertEqual(0, code)
+        self.assertEqual("01-展示区/看板.html", payload["board"])
+        self.assertEqual(DASHBOARD, payload["path"])
+        self.assertEqual(INDEX, payload["index"])
+
+    # --- 第 1 步：解析台账失败 ⇒ 三份都不写 --------------------------------
+
+    def test_broken_source_header_exits_2_and_leaves_three_untouched(self):
+        self.assertEqual(0, self.payload()[0])
+        before = {relative: fingerprint(project_path(self.root, relative)) for relative in ARTIFACTS}
+
+        ledger_path = project_path(self.root, "材料/00-材料登记表.md")
+        text = read_text(ledger_path)
+        broken = text.replace("| M编号 |", "| 坏表头 |", 1)
+        self.assertNotEqual(text, broken, msg="夹具必须真的改坏 M 台账表头")
+        write_text(ledger_path, broken)
+
+        code, payload, _stderr = self.payload()
+
+        self.assertEqual(2, code)
+        self.assertEqual(False, payload["ok"])
+        self.assertIn(
+            "TABLE_INVALID", {item["code"] for item in payload["errors"]}
+        )
+        after = {relative: fingerprint(project_path(self.root, relative)) for relative in ARTIFACTS}
+        self.assertEqual(before, after, msg="解析失败不得写半份")
+
+    # --- 第 2 步：三路径逐一预检 ------------------------------------------
+
+    def test_missing_output_directory_exits_2_without_writing_any_file(self):
+        shutil.rmtree(project_path(self.root, "01-展示区"))
+        code, payload, _stderr = self.payload()
+        self.assertEqual(2, code)
+        self.assertEqual(False, payload["ok"])
+        self.assertIn("FILE_MISSING", {item["code"] for item in payload["errors"]})
+        self.assert_three_absent()
+
+    def test_board_path_link_outside_root_is_rejected_without_write(self):
+        outside = os.path.join(self._tmp.name, "outside_board")
+        os.mkdir(outside)
+        outside_file = os.path.join(outside, "看板.html")
+        with io.open(outside_file, "w", encoding="utf-8", newline="") as handle:
+            handle.write("OUTSIDE\n")
+        try:
+            os.symlink(outside_file, self.board_path())
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("本机不能创建符号链接：%s" % exc)
+
+        before = snapshot(self.root)
+        code, payload, _stderr = self.payload()
+
+        self.assertEqual(2, code, msg=payload)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual(
+            [digest.BOARD],
+            [
+                item["file"]
+                for item in payload["errors"]
+                if item["code"] == "SYMLINK_OUTSIDE"
+            ],
+            msg="第三份（看板）的越界预检必须单独成立",
+        )
+        with io.open(outside_file, "r", encoding="utf-8", newline="") as handle:
+            self.assertEqual("OUTSIDE\n", handle.read())
+        self.assertEqual(before, snapshot(self.root))
+
+    # --- 第 3 步：三份内存渲染完再写 --------------------------------------
+
+    def test_board_render_failure_writes_none_of_the_three(self):
+        self.assertEqual(0, self.payload()[0])
+        for relative in ARTIFACTS:
+            write_text(project_path(self.root, relative), "OLD-SENTINEL\n")
+            set_file_mtime(
+                project_path(self.root, relative), datetime.date(2000, 1, 1)
+            )
+        before = {relative: fingerprint(project_path(self.root, relative)) for relative in ARTIFACTS}
+
+        with mock.patch.object(
+            digest, "_render_board", side_effect=RuntimeError("boom")
+        ):
+            code, payload, _stderr = self.payload()
+
+        self.assertEqual(2, code)
+        self.assertEqual(False, payload["ok"])
+        after = {relative: fingerprint(project_path(self.root, relative)) for relative in ARTIFACTS}
+        self.assertEqual(before, after, msg="看板渲染失败时前两份也不得落盘")
+
+    # --- --open 行为不变 ---------------------------------------------------
+
+    def test_open_still_opens_index_only(self):
+        with mock.patch.object(digest, "_open_path") as opener:
+            code, payload, _stderr = self.payload(extra=["--open"])
+        self.assertEqual(0, code)
+        self.assertTrue(payload["ok"])
+        opener.assert_called_once_with(project_path(self.root, DASHBOARD))
+        self.assertNotEqual(self.board_path(), opener.call_args.args[0])
+        self.assertTrue(os.path.isfile(self.board_path()))
 
 
 if __name__ == "__main__":

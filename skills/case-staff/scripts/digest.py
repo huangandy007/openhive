@@ -17,8 +17,9 @@
 6. 待归档与待归类积压 —— 直接复用 ``validate_case.check_backlog`` 产出的警告
    （收件箱文件 / 状态 `待归类` 的 M 行 / 原始记录缺「已整理」标记）。
 
-只读约束（TR-006）：除看板与索引两份派生文件外不写任何文件；读取失败或表格解析失败
-退出码 2，**不写半份**（先在内存拼好两份整份，再各自原子替换；任一渲染失败则两份都不写）。
+只读约束（TR-006）：除协同台账、索引与看板三份派生文件外不写任何文件；读取失败或表格
+解析失败退出码 2，**不写半份**（先在内存拼好三份整份，再依次原子替换；任一渲染失败则
+三份都不写）。第 4 步三次原子写之间进程被强杀仍可能只落前两份，属已知边界（§3.3）。
 
 只依赖 Python 3 标准库，不联网，不写项目根以外。
 """
@@ -953,7 +954,7 @@ def _error_payload(date_text, errors):
 
 
 def run(args, today=None):
-    """返回 ``(退出码, payload)``；成功时已原子写好协同台账与案件索引。"""
+    """返回 ``(退出码, payload)``；成功时已原子写好协同台账、案件索引与看板。"""
     root = os.path.abspath(args.root)
     date_text = None
     if today is not None:
@@ -1008,7 +1009,12 @@ def run(args, today=None):
 
     target = os.path.join(root, *DASHBOARD.split("/"))
     index_target = os.path.join(root, *INDEX.split("/"))
-    for relative, destination in ((DASHBOARD, target), (INDEX, index_target)):
+    board_target = os.path.join(root, *BOARD.split("/"))
+    for relative, destination in (
+        (DASHBOARD, target),
+        (INDEX, index_target),
+        (BOARD, board_target),
+    ):
         directory = relative.split("/")[0]
         if not os.path.isdir(os.path.dirname(destination)):
             return 2, _error_payload(
@@ -1022,7 +1028,7 @@ def run(args, today=None):
                     }
                 ],
             )
-        # I1：输出目录可能是指向根外的链接；两份都核完才写（全有或全无）。
+        # I1：输出路径可能是指向根外的链接；三份都核完才写（全有或全无）。
         if not fsops.realpath_within(root, destination):
             return 2, _error_payload(
                 date_text,
@@ -1044,15 +1050,18 @@ def run(args, today=None):
         "收网准备度": collected["send_off"],
         "积压": len(collected["backlog_items"]),
     }
-    # 契约 §7 全有或全无：两份都先在内存渲染，再逐个原子写。
+    # data-model §3.3 全有或全无：三份都先在内存渲染，再依次原子写。
     content = _render(date_text, collected)
     index_content = _render_index(stamp, collected)
+    board_content = _render_board(date_text, stamp, collected)
     _atomic_write(target, content)
     _atomic_write(index_target, index_content)
+    _atomic_write(board_target, board_content)
     return 0, {
         "ok": True,
         "path": DASHBOARD,
         "index": INDEX,
+        "board": BOARD,
         "date": date_text,
         "sections": sections,
         "index_sections": _index_sections(collected),
