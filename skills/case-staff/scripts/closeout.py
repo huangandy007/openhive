@@ -126,25 +126,49 @@ def _sha256_file(path):
     return digest.hexdigest()
 
 
+def _file_digests(root):
+    """``root`` 子树下每个文件的 ``(相对路径, sha256)``，按路径排序。
+
+    目录内容哈希与 manifest ``snapshot[].files`` 共用这一份取数口径
+    （``#002-06``：同一前提只写一处）。
+    """
+    rows = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            relative = os.path.relpath(full, root).replace(os.sep, "/")
+            rows.append((relative, _sha256_file(full)))
+    rows.sort()
+    return rows
+
+
 def _content_hash(path):
     """文件取内容 sha256；目录取「(相对路径, 文件 sha256) 排序后拼接」的 sha256。"""
     if os.path.isfile(path):
         return _sha256_file(path)
-    rows = []
-    for dirpath, dirnames, filenames in os.walk(path):
-        dirnames.sort()
-        for name in sorted(filenames):
-            full = os.path.join(dirpath, name)
-            relative = os.path.relpath(full, path).replace(os.sep, "/")
-            rows.append((relative, _sha256_file(full)))
-    rows.sort()
     digest = hashlib.sha256()
-    for relative, value in rows:
+    for relative, value in _file_digests(path):
         digest.update(relative.encode("utf-8"))
         digest.update(b"\0")
         digest.update(value.encode("ascii"))
         digest.update(b"\n")
     return digest.hexdigest()
+
+
+def _find_material_file(path):
+    """递归找目录内第一个数据类扩展名文件（相对路径）；没有返回 None。
+
+    目录删除允许嵌套子目录，故与需要哈希的 ``_file_digests`` 分开：这里只扫
+    扩展名，不读文件内容。
+    """
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if os.path.splitext(name)[1].lower() in MATERIAL_EXTENSIONS:
+                full = os.path.join(dirpath, name)
+                return os.path.relpath(full, path).replace(os.sep, "/")
+    return None
 
 
 def _iter_files(root, base):
@@ -526,6 +550,7 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_
             errors.append(_finding("SOURCE_MISSING", source, "源不存在：%s" % source))
             continue
         is_file = os.path.isfile(source_path)
+        is_dir = os.path.isdir(source_path)
 
         suffix = os.path.splitext(source)[1].lower()
         if is_file and suffix in MATERIAL_EXTENSIONS:
@@ -542,26 +567,83 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_
                 )
 
         if disposal == ARCHIVE:
-            if become is not None and (
-                not isinstance(become, str) or _become_invalid(become)
-            ):
-                errors.append(
-                    _finding(
-                        "BECOME_INVALID",
-                        source,
-                        "「成为」只能是文件名或「并入 Axxx 修订记录」：%r" % (become,),
+            directory_files = None
+            if is_dir:
+                # 目录归档 = 目录内单层文件逐个并入去向目录（contracts §3.2）。
+                if become is not None:
+                    errors.append(
+                        _finding(
+                            "ITEM_SHAPE_INVALID",
+                            source,
+                            "目录归档不能指定成为：%s" % source,
+                        )
                     )
-                )
-                continue
-            if is_file and become is None:
-                errors.append(
-                    _finding(
-                        "ITEM_SHAPE_INVALID",
-                        source,
-                        "归档文件必须给出「成为」文件名",
+                    continue
+                directory_files = sorted(os.listdir(source_path))
+                if not directory_files:
+                    errors.append(
+                        _finding(
+                            "ITEM_SHAPE_INVALID",
+                            source,
+                            "目录为空，无法归档：%s" % source,
+                        )
                     )
+                    continue
+                subdirectories = [
+                    name
+                    for name in directory_files
+                    if os.path.isdir(os.path.join(source_path, name))
+                ]
+                if subdirectories:
+                    errors.append(
+                        _finding(
+                            "ITEM_SHAPE_INVALID",
+                            source,
+                            "目录归档只支持单层文件：%s（子目录 %s）"
+                            % (source, subdirectories[0]),
+                        )
+                    )
+                    continue
+                material = next(
+                    (
+                        name
+                        for name in directory_files
+                        if os.path.splitext(name)[1].lower() in MATERIAL_EXTENSIONS
+                    ),
+                    None,
                 )
-                continue
+                if material is not None:
+                    errors.append(
+                        _finding(
+                            "MATERIAL_SUSPECT",
+                            source,
+                            "疑似原始材料：%s（请走上传口，未搬动）；目录不能整体归档"
+                            % material,
+                        )
+                    )
+                    continue
+            else:
+                if become is not None and (
+                    not isinstance(become, str) or _become_invalid(become)
+                ):
+                    errors.append(
+                        _finding(
+                            "BECOME_INVALID",
+                            source,
+                            "「成为」只能是文件名或「并入 Axxx 修订记录」：%r"
+                            % (become,),
+                        )
+                    )
+                    continue
+                if is_file and become is None:
+                    errors.append(
+                        _finding(
+                            "ITEM_SHAPE_INVALID",
+                            source,
+                            "归档文件必须给出「成为」文件名",
+                        )
+                    )
+                    continue
             if target is None:
                 errors.append(_finding("TARGET_MISSING", source, "归档条目缺少去向"))
             elif _path_outside(target):
@@ -597,17 +679,32 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_
                             "去向不属于专题文件夹：%s" % topic["folder"],
                         )
                     )
-                key = (target, _archive_final_name(source, become))
-                if key in seen_targets:
+                if is_dir:
+                    keys = [(target, name) for name in directory_files]
+                elif become is None and not is_file:
+                    # 缺源目录条目（二次 apply）：源已被展开归位，跳过落点计算。
+                    keys = []
+                else:
+                    keys = [(target, _archive_final_name(source, become))]
+                duplicate = next(
+                    (
+                        (key, seen_targets[key])
+                        for key in keys
+                        if key in seen_targets
+                    ),
+                    None,
+                )
+                if duplicate is not None:
                     errors.append(
                         _finding(
                             "TARGET_DUPLICATE",
                             source,
-                            "与 %s 落到同一「去向 + 成为」" % seen_targets[key],
+                            "与 %s 落到同一「去向 + 成为」" % duplicate[1],
                         )
                     )
                 else:
-                    seen_targets[key] = source
+                    for key in keys:
+                        seen_targets[key] = source
         else:
             # 留草稿 / 删除：去向与成为必须为 null（data-model §2.2 #3）。
             if target is not None or become is not None:
@@ -621,6 +718,17 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_
                 continue
             target = None
             become = None
+            if disposal == DELETE and is_dir:
+                material = _find_material_file(source_path)
+                if material is not None:
+                    errors.append(
+                        _finding(
+                            "MATERIAL_SUSPECT",
+                            source,
+                            "疑似原始材料：%s（请走上传口，未搬动）；目录不能整体删除"
+                            % material,
+                        )
+                    )
 
         items.append(
             {
@@ -634,16 +742,24 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_
 
 
 def _snapshot(root, items):
-    """每个 source 的「路径 + sha256」；按路径排序，供 ``apply`` 比对（零写入）。"""
-    hashes = {}
+    """每个 source 的「路径 + sha256」；目录另附文件清单，按路径排序（零写入）。
+
+    目录条目带 ``files``（目录内文件相对路径 + sha256），供 ``apply`` 在源已被
+    展开归位后逐文件确认（契约 §3.4）。文件条目维持只有 ``path`` / ``sha256``。
+    """
+    entries = {}
     for item in items:
         path = os.path.join(root, *item["source"].split("/"))
-        if os.path.exists(path):
-            hashes[item["source"]] = _content_hash(path)
-    return [
-        {"path": path, "sha256": hashes[path]}
-        for path in sorted(hashes)
-    ]
+        if not os.path.exists(path):
+            continue
+        entry = {"path": item["source"], "sha256": _content_hash(path)}
+        if os.path.isdir(path):
+            entry["files"] = [
+                {"path": relative, "sha256": value}
+                for relative, value in _file_digests(path)
+            ]
+        entries[item["source"]] = entry
+    return [entries[path] for path in sorted(entries)]
 
 
 def _render_checklist(session_name, date_text, topic, items, warnings):
@@ -816,11 +932,12 @@ def _confirmation_set(raw):
 
 
 def _snapshot_hashes(manifest):
-    """manifest.snapshot → ``{path: sha256}``；结构不合法时按空表（T016 会复检）。
+    """manifest.snapshot → ``{path: entry}``；结构不合法时按空表（T016 会复检）。
 
-    路径与 ``_snapshot_problem`` 同口径归一（``\\`` → ``/``），否则 manifest
-    里带反斜杠的 snapshot 会让动作 1 的幂等判据查不到哈希，二次 apply 误报
-    ``TARGET_EXISTS``。
+    entry 是整条快照记录：文件只有 ``sha256``，目录另带 ``files``。动作 1 的
+    幂等判据要按目录逐文件确认，故这里不再只取哈希。路径与
+    ``_snapshot_problem`` 同口径归一（``\\`` → ``/``），否则 manifest 里带
+    反斜杠的 snapshot 会让二次 apply 误报 ``TARGET_EXISTS``。
     """
     hashes = {}
     raw = manifest.get("snapshot")
@@ -830,10 +947,41 @@ def _snapshot_hashes(manifest):
         if not isinstance(entry, dict):
             continue
         path = _normalize_ref(entry.get("path"))
-        value = entry.get("sha256")
-        if path and isinstance(value, str):
-            hashes[path] = value
+        if path and isinstance(entry.get("sha256"), str):
+            hashes[path] = entry
     return hashes
+
+
+def _snapshot_files_problem(files, label):
+    """``snapshot[].files`` 结构校验；合法返回 None，否则返回说明字符串。"""
+    if not isinstance(files, list):
+        return "%s的 files 不是数组" % label
+    for position, item in enumerate(files, 1):
+        if not isinstance(item, dict):
+            return "%s files 第 %d 项不是对象" % (label, position)
+        relative = item.get("path")
+        value = item.get("sha256")
+        if not isinstance(relative, str) or not relative or _path_outside(relative):
+            return "%s files 第 %d 项缺少合法 path" % (label, position)
+        if not isinstance(value, str):
+            return "%s files 第 %d 项缺少 sha256" % (label, position)
+    return None
+
+
+def _directory_archived(root, target, files):
+    """源已不存在时，确认目录内容已按快照逐文件落进 target 目录。"""
+    if not target:
+        return False
+    target_path = os.path.join(root, *target.split("/"))
+    if not os.path.isdir(target_path):
+        return False
+    for item in files:
+        final_path = os.path.join(target_path, *item["path"].split("/"))
+        if not os.path.isfile(final_path):
+            return False
+        if _content_hash(final_path) != item["sha256"]:
+            return False
+    return True
 
 
 def _snapshot_problem(root, manifest):
@@ -843,7 +991,8 @@ def _snapshot_problem(root, manifest):
     只核对 snapshot 列出的 source，不扫整棵 ``00-工作区`` 子树。
 
     缺源豁免（二次 apply 幂等所需）：``删除`` 视为已删除；``归档`` 要求目标
-    存在且哈希相同。其余缺源（含 ``留草稿`` 与「并入 Axxx 修订记录」）一律
+    存在且哈希相同——目录条目（带 ``files``）改为逐文件核对 target 下的
+    ``files[].path``。其余缺源（含 ``留草稿`` 与「并入 Axxx 修订记录」）一律
     视为工作区已变化。
     """
     raw = manifest.get("snapshot")
@@ -853,18 +1002,24 @@ def _snapshot_problem(root, manifest):
     for index, entry in enumerate(raw):
         if not isinstance(entry, dict):
             return "snapshot 第 %d 项不是对象" % (index + 1)
+        label = "snapshot 第 %d 项" % (index + 1)
         path = _normalize_ref(entry.get("path"))
         value = entry.get("sha256")
         if not path or not isinstance(value, str):
-            return "snapshot 第 %d 项缺少 path 或 sha256" % (index + 1)
-        recorded[path] = value
+            return label + "缺少 path 或 sha256"
+        if "files" in entry:
+            problem = _snapshot_files_problem(entry["files"], label)
+            if problem is not None:
+                return problem
+        recorded[path] = entry
     for entry in manifest.get("items") or []:
         if not isinstance(entry, dict):
             continue
         source = entry.get("source")
-        expected = recorded.get(source)
-        if expected is None:
+        recorded_entry = recorded.get(source)
+        if recorded_entry is None:
             return "snapshot 缺少 source：%s" % (source,)
+        expected = recorded_entry.get("sha256")
         path = os.path.join(root, *source.split("/"))
         if os.path.exists(path):
             if _content_hash(path) != expected:
@@ -877,7 +1032,11 @@ def _snapshot_problem(root, manifest):
             become = entry.get("become")
             if not (isinstance(become, str) and BECOME_MERGED_RE.match(become)):
                 target = entry.get("target")
-                if target:
+                files = recorded_entry.get("files")
+                if files is not None:
+                    if _directory_archived(root, target, files):
+                        continue
+                elif target:
                     final_name = _archive_final_name(source, become)
                     final_path = os.path.join(
                         root, *target.split("/"), final_name
@@ -927,6 +1086,42 @@ def _source_within_root(root, source_path):
         return False
 
 
+def _relocate_directory(source, source_path, target, target_path):
+    """目录归位：单层文件逐个 ``os.replace`` 并入 target，成功后删空源目录。
+
+    目标同名整体预检在前（一件都不搬），再查 plan 之后新增的子目录；
+    任一步 OSError ⇒ ``MOVE_FAILED``，不做回滚。
+    """
+    if not os.path.isdir(target_path):
+        raise StepFailure("TARGET_MISSING", "去向目录不存在：%s" % target)
+    names = sorted(os.listdir(source_path))
+    for name in names:
+        if os.path.exists(os.path.join(target_path, name)):
+            raise StepFailure(
+                "TARGET_EXISTS", "目标已存在，未覆盖：%s/%s" % (target, name)
+            )
+    for name in names:
+        if os.path.isdir(os.path.join(source_path, name)):
+            raise StepFailure(
+                "ITEM_SHAPE_INVALID",
+                "目录归档只支持单层文件：%s（子目录 %s）" % (source, name),
+            )
+    for name in names:
+        try:
+            os.replace(
+                os.path.join(source_path, name), os.path.join(target_path, name)
+            )
+        except OSError as exc:
+            raise StepFailure(
+                "MOVE_FAILED", "归位失败：%s（%s）" % (source, exc)
+            )
+    try:
+        os.rmdir(source_path)
+    except OSError as exc:
+        raise StepFailure("MOVE_FAILED", "归位失败：%s（%s）" % (source, exc))
+    return True
+
+
 def _relocate_item(root, entry, hashes):
     """动作 1 单条：返回 True 表示「已处理/已完成」，留草稿返回 False。"""
     disposal = entry["disposal"]
@@ -970,22 +1165,39 @@ def _relocate_item(root, entry, hashes):
 
     source_exists = os.path.exists(source_path)
     if not source_exists:
+        if become is None:
+            # 目录归档条目（目录不给「成为」）：按快照 files 逐文件确认已展开。
+            recorded = hashes.get(source)
+            if not isinstance(recorded, dict) or not isinstance(
+                recorded.get("files"), list
+            ):
+                raise StepFailure(
+                    "TARGET_EXISTS", "目标已存在，未覆盖：%s" % target
+                )
+            if not os.path.isdir(target_path):
+                raise StepFailure(
+                    "SOURCE_MISSING", "源与目标都不存在：%s" % source
+                )
+            if _directory_archived(root, target, recorded["files"]):
+                return True  # 幂等判据：源不存在 + 每个文件在 target 同哈希
+            raise StepFailure("TARGET_EXISTS", "目标已存在，未覆盖：%s" % target)
         if not os.path.exists(final_path):
             raise StepFailure(
                 "SOURCE_MISSING", "源与目标都不存在：%s" % source
             )
-        expected = hashes.get(source)
+        recorded = hashes.get(source)
+        expected = recorded.get("sha256") if isinstance(recorded, dict) else None
         if expected is not None and _content_hash(final_path) == expected:
             return True  # 幂等判据：源不存在 + 目标同哈希 ⇒ 视为已完成
         raise StepFailure("TARGET_EXISTS", "目标已存在，未覆盖：%s" % final_relative)
 
+    if os.path.isdir(source_path):
+        return _relocate_directory(source, source_path, target, target_path)
+
     if os.path.exists(final_path):
         raise StepFailure("TARGET_EXISTS", "目标已存在，未覆盖：%s" % final_relative)
     try:
-        if os.path.isdir(source_path):
-            shutil.move(source_path, final_path)
-        else:
-            os.replace(source_path, final_path)
+        os.replace(source_path, final_path)
     except OSError as exc:
         raise StepFailure("MOVE_FAILED", "归位失败：%s（%s）" % (source, exc))
     return True

@@ -467,6 +467,86 @@ class PlanValidationTest(CloseoutTestBase):
         )
         self.assert_plan_error(decisions, "MATERIAL_SUSPECT")
 
+    def archive_directory_decision(self, relative, target=TOPIC_FOLDER, become=None):
+        return self.decisions(
+            [item(relative, target=target, become=become, disposal=ARCHIVE)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+
+    def test_directory_archive_with_nested_subdirectory_is_shape_invalid(self):
+        os.makedirs(project_path(self.root, SESSION_REL + "/嵌套/sub"), exist_ok=True)
+        write_text(
+            project_path(self.root, SESSION_REL + "/嵌套/sub/1.png"), "1\n"
+        )
+        payload = self.assert_plan_error(
+            self.archive_directory_decision(SESSION_REL + "/嵌套"),
+            "ITEM_SHAPE_INVALID",
+        )
+        self.assertTrue(
+            any(
+                "只支持单层文件" in finding["message"]
+                and "sub" in finding["message"]
+                for finding in payload["errors"]
+            ),
+            msg=payload["errors"],
+        )
+
+    def test_empty_directory_archive_is_shape_invalid(self):
+        os.makedirs(project_path(self.root, SESSION_REL + "/空目录"), exist_ok=True)
+        payload = self.assert_plan_error(
+            self.archive_directory_decision(SESSION_REL + "/空目录"),
+            "ITEM_SHAPE_INVALID",
+        )
+        self.assertTrue(
+            any("目录为空" in finding["message"] for finding in payload["errors"]),
+            msg=payload["errors"],
+        )
+
+    def test_directory_archive_with_become_is_shape_invalid(self):
+        payload = self.assert_plan_error(
+            self.archive_directory_decision(
+                SESSION_REL + "/李四账户截图", become="2026-11-29-截图"
+            ),
+            "ITEM_SHAPE_INVALID",
+        )
+        self.assertTrue(
+            any("目录归档不能指定成为" in finding["message"] for finding in payload["errors"]),
+            msg=payload["errors"],
+        )
+
+    def test_directory_archive_with_material_file_is_material_suspect(self):
+        write_text(
+            project_path(self.root, SESSION_REL + "/李四账户截图/明细.xlsx"), "x\n"
+        )
+        payload = self.assert_plan_error(
+            self.archive_directory_decision(SESSION_REL + "/李四账户截图"),
+            "MATERIAL_SUSPECT",
+        )
+        self.assertTrue(
+            any(
+                "明细.xlsx" in finding["message"]
+                and "目录不能整体归档" in finding["message"]
+                for finding in payload["errors"]
+            ),
+            msg=payload["errors"],
+        )
+
+    def test_directory_delete_with_material_file_is_material_suspect(self):
+        write_text(
+            project_path(self.root, SESSION_REL + "/李四账户截图/明细.xlsx"), "x\n"
+        )
+        decisions = self.decisions(
+            [item(SESSION_REL + "/李四账户截图", disposal=DELETE)],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        payload = self.assert_plan_error(decisions, "MATERIAL_SUSPECT")
+        self.assertTrue(
+            any("目录不能整体删除" in finding["message"] for finding in payload["errors"]),
+            msg=payload["errors"],
+        )
+
     def test_source_absolute_path_outside(self):
         absolute = project_path(self.root, SESSION_REL + "/思路.md")
         decisions = self.decisions(
@@ -553,11 +633,62 @@ class PlanOutputTest(CloseoutTestBase):
             ],
             [entry["path"] for entry in snapshot],
         )
-        by_path = {entry["path"]: entry["sha256"] for entry in snapshot}
+        by_path = {entry["path"]: entry for entry in snapshot}
         expected = hashlib.sha256("分析\n".encode("utf-8")).hexdigest()
-        self.assertEqual(expected, by_path[SESSION_REL + "/第一轮分析.md"])
-        for value in by_path.values():
-            self.assertRegex(value, r"^[0-9a-f]{64}$")
+        self.assertEqual(
+            expected, by_path[SESSION_REL + "/第一轮分析.md"]["sha256"]
+        )
+        for entry in snapshot:
+            self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+        # 文件条目没有 files；目录条目的 files 是目录内文件相对路径 + sha256。
+        self.assertNotIn("files", by_path[SESSION_REL + "/第一轮分析.md"])
+        self.assertEqual(
+            [
+                {
+                    "path": "流水.png",
+                    "sha256": hashlib.sha256("png\n".encode("utf-8")).hexdigest(),
+                }
+            ],
+            by_path[SESSION_REL + "/李四账户截图"]["files"],
+        )
+
+    def test_directory_archive_snapshot_lists_sorted_files(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        write_text(
+            project_path(self.root, SESSION_REL + "/李四账户截图/2026-11-29-流水.png"),
+            "png2\n",
+        )
+        decisions = self.decisions(
+            [
+                item(
+                    SESSION_REL + "/李四账户截图",
+                    target=TOPIC_FOLDER + "/图表",
+                    become=None,
+                    disposal=ARCHIVE,
+                )
+            ],
+            topic=TOPIC,
+            summary=SUMMARY,
+        )
+        status, payload = self.call_plan(decisions)
+        self.assertEqual(0, status, msg=payload)
+        entry = payload["manifest"]["snapshot"][0]
+        self.assertEqual(entry["path"], SESSION_REL + "/李四账户截图")
+        self.assertEqual(
+            [
+                "2026-11-29-流水.png",
+                "流水.png",
+            ],
+            [item_entry["path"] for item_entry in entry["files"]],
+        )
+        self.assertEqual(
+            [
+                hashlib.sha256("png2\n".encode("utf-8")).hexdigest(),
+                hashlib.sha256("png\n".encode("utf-8")).hexdigest(),
+            ],
+            [item_entry["sha256"] for item_entry in entry["files"]],
+        )
+        self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
 
     def test_checklist_markdown(self):
         os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
@@ -704,11 +835,12 @@ class PlanOutputTest(CloseoutTestBase):
         self.assert_plan_error(decisions, "TARGET_DUPLICATE")
 
     def test_directory_hash_is_stable_and_order_independent(self):
+        # 目录归档只支持单层文件；哈希仍须与 walk 顺序无关。
         write_text(
             project_path(self.root, SESSION_REL + "/截图集/1.png"), "1\n"
         )
         write_text(
-            project_path(self.root, SESSION_REL + "/截图集/sub/2.png"), "2\n"
+            project_path(self.root, SESSION_REL + "/截图集/2.png"), "2\n"
         )
         decisions = self.decisions(
             [
@@ -1041,6 +1173,89 @@ class ApplyRelocationTest(ApplyTestBase):
         self.assertEqual(2, status, msg=payload)
         self.assertIn("MATERIAL_TARGET_FORBIDDEN", self.codes(payload))
         self.assertEqual(before, tree_snapshot(self.root))
+
+    def directory_archive_item(self, relative=SESSION_REL + "/李四账户截图"):
+        return item(
+            relative,
+            target=TOPIC_FOLDER + "/图表",
+            become=None,
+            disposal=ARCHIVE,
+        )
+
+    def test_directory_archive_expands_into_target(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        write_text(
+            project_path(self.root, SESSION_REL + "/李四账户截图/2026-11-29-流水.png"),
+            "png2\n",
+        )
+        manifest = self.make_manifest(items=[self.directory_archive_item()])
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(0, status, msg=payload)
+        self.assertTrue(payload["done"][0].startswith("归位（1 项）"), msg=payload["done"])
+        chart = TOPIC_FOLDER + "/图表"
+        self.assertEqual(
+            True, os.path.isfile(project_path(self.root, chart + "/2026-11-29-流水.png"))
+        )
+        self.assertEqual(True, os.path.isfile(project_path(self.root, chart + "/流水.png")))
+        # 不落成非法五级目录。
+        self.assertEqual(
+            False,
+            os.path.exists(project_path(self.root, chart + "/李四账户截图")),
+        )
+        self.assertEqual(
+            False,
+            os.path.exists(project_path(self.root, SESSION_REL + "/李四账户截图")),
+        )
+
+    def test_second_apply_with_directory_is_idempotent(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        manifest = self.make_manifest(
+            items=[self.directory_archive_item()],
+            ledger=[{"ledger": "E", "fields": {"证据名称": "转账截图"}}],
+        )
+        status, first = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(0, status, msg=first)
+        rows = self.read_ledger_rows("E")
+        self.assertEqual(1, len(rows))
+
+        status, second = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(0, status, msg=second)
+        self.assertIsNone(second["failed"])
+        self.assertTrue(second["done"][0].startswith("归位（1 项）"), msg=second["done"])
+        self.assertEqual("台账草稿（0 行）", second["done"][2])
+        self.assertEqual(rows, self.read_ledger_rows("E"))
+
+    def test_directory_archive_target_conflict_moves_nothing(self):
+        chart = project_path(self.root, TOPIC_FOLDER + "/图表")
+        os.makedirs(chart, exist_ok=True)
+        write_text(os.path.join(chart, "流水.png"), "已有\n")
+        write_text(
+            project_path(self.root, SESSION_REL + "/李四账户截图/2026-11-29-流水.png"),
+            "png2\n",
+        )
+        manifest = self.make_manifest(items=[self.directory_archive_item()])
+        source_dir = project_path(self.root, SESSION_REL + "/李四账户截图")
+        before_source = tree_snapshot(source_dir)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("TARGET_EXISTS", payload["failed"]["code"])
+        # 一件都不搬：源目录原封不动，未冲突的那件也没进 target。
+        self.assertEqual(before_source, tree_snapshot(source_dir))
+        self.assertEqual(
+            False, os.path.exists(os.path.join(chart, "2026-11-29-流水.png"))
+        )
+        with io.open(os.path.join(chart, "流水.png"), "r", encoding="utf-8") as handle:
+            self.assertEqual("已有\n", handle.read())
+
+    def test_directory_delete_without_material_is_executed(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        relative = SESSION_REL + "/李四账户截图"
+        manifest = self.make_manifest(items=[item(relative, disposal=DELETE)])
+        status, payload = self.call_apply(
+            manifest, steps=closeout.STEPS[:3], confirm_delete=[relative]
+        )
+        self.assertEqual(0, status, msg=payload)
+        self.assertEqual(False, os.path.exists(project_path(self.root, relative)))
 
 
 class ApplySourceGuardTest(ApplyTestBase):
@@ -1792,6 +2007,66 @@ class ApplySnapshotTest(ApplyTestBase):
         self.assertEqual("清单复检", payload["failed"]["step"])
         self.assertEqual("PATH_OUTSIDE", payload["failed"]["code"])
         self.assertEqual(before, tree_snapshot(self.root))
+
+    def directory_manifest(self):
+        os.makedirs(project_path(self.root, TOPIC_FOLDER + "/图表"), exist_ok=True)
+        return self.make_manifest(
+            items=[
+                item(
+                    SESSION_REL + "/李四账户截图",
+                    target=TOPIC_FOLDER + "/图表",
+                    become=None,
+                    disposal=ARCHIVE,
+                )
+            ]
+        )
+
+    def test_changed_directory_file_is_workspace_changed(self):
+        manifest = self.directory_manifest()
+        write_text(
+            project_path(self.root, SESSION_REL + "/李四账户截图/流水.png"), "改了\n"
+        )
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_missing_directory_source_with_changed_target_is_workspace_changed(self):
+        manifest = self.directory_manifest()
+        source_dir = project_path(self.root, SESSION_REL + "/李四账户截图")
+        target_dir = project_path(self.root, TOPIC_FOLDER + "/图表")
+        # 模拟目录已按新行为展开归档，但目标内容与快照不符。
+        os.replace(
+            os.path.join(source_dir, "流水.png"), os.path.join(target_dir, "流水.png")
+        )
+        os.rmdir(source_dir)
+        write_text(os.path.join(target_dir, "流水.png"), "被改了\n")
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:1])
+        self.assertEqual(1, status, msg=payload)
+        self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_directory_snapshot_with_broken_files_is_workspace_changed(self):
+        manifest = self.directory_manifest()
+        cases = (
+            "x",
+            [{"path": "流水.png"}],
+            [{"path": "", "sha256": "a" * 64}],
+            [{"path": "../越界.png", "sha256": "a" * 64}],
+            [{"path": 1, "sha256": "a" * 64}],
+            ["流水.png"],
+        )
+        for files in cases:
+            with self.subTest(files=files):
+                clone = json.loads(json.dumps(manifest, ensure_ascii=False))
+                clone["snapshot"][0]["files"] = files
+                before = tree_snapshot(self.root)
+                status, payload = self.call_apply(clone, steps=closeout.STEPS[:1])
+                self.assertEqual(1, status, msg=payload)
+                self.assertEqual("WORKSPACE_CHANGED", payload["failed"]["code"])
+                self.assertEqual(before, tree_snapshot(self.root))
 
 
 class ApplyIndexStepTest(ApplyTestBase):
