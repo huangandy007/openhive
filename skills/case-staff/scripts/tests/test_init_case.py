@@ -717,6 +717,22 @@ class DryRunTest(InitCaseTestBase):
         self.assertEqual(49, len(payload["kept_files"]))
         self.assertEqual(before, snapshot(self.root))
 
+    def test_human_output_lists_every_planned_item(self):
+        # FR-006：只预演时人读输出必须给出「将创建 / 将保留清单」，
+        # 不是只给计数（`--json` 不是民警的默认视角）。
+        code, stdout, _ = call_main(
+            ["--root", self.root, "--case-name", "测试案件", "--dry-run"]
+        )
+        self.assertEqual(0, code)
+        lines = stdout.splitlines()
+        self.assertIn("将创建目录：", lines)
+        self.assertIn("将创建文件：", lines)
+        self.assertIn("将保留文件：", lines)
+        for path in sorted(EXPECTED_DIRECTORIES):
+            self.assertIn("- " + path, lines)
+        for path in sorted(EXPECTED_FILES):
+            self.assertIn("- " + path, lines)
+
     def test_dry_run_with_unrelated_file_still_rejects(self):
         with open(os.path.join(self.root, "extra.md"), "w", encoding="utf-8") as handle:
             handle.write("x\n")

@@ -482,6 +482,15 @@ def emit(payload, as_json):
         if payload["warnings"]:
             lines.append("警告：")
             lines.extend("- " + item for item in payload["warnings"])
+        if payload["dry_run"]:
+            # FR-006：只预演时必须给出逐项清单，人读输出不能只给计数。
+            for title, key in (
+                ("将创建目录：", "created_directories"),
+                ("将创建文件：", "created_files"),
+                ("将保留文件：", "kept_files"),
+            ):
+                lines.append(title)
+                lines.extend("- " + item for item in payload[key])
         _write_stream(sys.stdout, "\n".join(lines) + "\n")
     else:
         lines = ["初始化失败（磁盘未改动）"]
