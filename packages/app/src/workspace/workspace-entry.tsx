@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup, onMount, Show, type JSX, type ParentProps } from "solid-js"
+import { createEffect, createSignal, For, onCleanup, onMount, Show, type JSX, type ParentProps } from "solid-js"
 import { AssetCenter } from "@/ai-assets/asset-center"
 import type { AssetCatalog } from "@/ai-assets/asset-catalog"
 import type { ProjectEnablement } from "@/ai-assets/enable-state"
@@ -19,6 +19,7 @@ import { contentTabKey } from "@/center/tab-store"
 import { viewRegistry } from "@/center/views"
 import { 清空草稿 } from "@/center/views/richtext/draft-store"
 import { archiveName, type ArchiveKind } from "@/project/archive-name"
+import { 案件动作列表 } from "@/project/case-actions"
 import { 入库并提交, 提交审核 } from "@/project/capability-action-api"
 import { CapabilityPanel } from "@/project/capability-panel"
 import { CapabilitySubmitDialog } from "@/project/capability-submit-dialog"
@@ -180,6 +181,18 @@ export interface WorkspaceEntryProps {
    * **形状是访问器**（同 `routePageVisible`）：切换路由时要能变。
    */
   首页可见?: () => boolean
+  /**
+   * 左栏案件动作条被点时的动作：把一句预设话术交给「开一张已绑定当前项目的新会话」
+   * （019 T008 / US3，契约 `019-case-staff-phase2/contracts/frontend-seams.md` §2）。
+   *
+   * **注入而不 import**：生产那份要 `useTabs()` / `useServer()`（六层 provider 之下才有），
+   * 本组件被 `workspace-entry.test.tsx` 裸挂，自己取 context 就再也跑不成离线
+   * （同 `loadFile` / `projectData` 的规矩）。生产入口是 `pages/layout-new.tsx`（T009 接线）。
+   *
+   * 省略 = **动作条不画**（裸挂测试与无注入场景）。本组件只负责画三个按钮并回传话术，
+   * 不发请求、不写 store、也不自己开会话（契约同节：「点击只调 `props.caseAction?.(话术)`」）。
+   */
+  caseAction?: (话术: string) => void
   /**
    * 图标栏底部「系统设置」被点时的动作：**开设置对话框**（2026-10-09 用户下达的 #3）。
    *
@@ -1973,6 +1986,29 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                   // 那一份已经在了（`project-panel.tsx` 的 `起名`）——两份状态就得再定谁先谁后。
                   onCreate={() => setPanelOpen(true)}
                 />
+                {/* 案件动作条（019 T008 / US3，FR-010）：三个「一句话」按钮。
+                    - **只在案件项目 + 注入了 `caseAction` 时画**；判据复用 `是案件项目`（`case-overview.tsx`
+                      的唯一判据），这里不另写 `includes("案件信息.md")`（`#002-06`）。
+                    - **位置**：锚点行之后、`SidebarTabs`（文件树 pane 的 `overflow-y-auto`）**之外**——
+                      打开文件、滚动文件树时它仍常驻（FR-010 的「始终可见」）。
+                    - 点击只把话术交给注入回调：本组件不发请求、不写 store（契约 §2）。省略回调 ⇒ 一条不画，
+                      既有裸挂用例逐字原样。 */}
+                <Show when={props.caseAction && 是案件项目(projectFiles())}>
+                  <div data-component="case-actions" class="flex w-full shrink-0 flex-wrap gap-1 px-1 py-1">
+                    <For each={案件动作列表}>
+                      {(动作) => (
+                        <button
+                          type="button"
+                          data-action={动作.dataAction}
+                          class="cursor-pointer rounded-[4px] border border-v2-border-border-base px-1.5 py-0.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+                          onClick={() => props.caseAction?.(动作.话术)}
+                        >
+                          {动作.文字}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
                 <Show when={panelOpen()}>
                   {/*
                     槽**自己**给出高度上限（2026-10-11 用户实报「三个 tab 没有滚动条」）。

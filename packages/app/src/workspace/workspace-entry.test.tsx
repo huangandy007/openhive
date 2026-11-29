@@ -7355,3 +7355,86 @@ describe("首页槽接案件概览（019 T005）", () => {
     expect(文件清单请求() - 之前).toBe(0)
   })
 })
+
+/**
+ * 左栏案件动作条（019 T008 / US3，契约 `frontend-seams.md` §2）。
+ *
+ * 三件事必须一起成立，缺一件就是「看着有、其实不对」：
+ * ① 只在**案件项目**（清单含 `案件信息.md`，判据复用 `是案件项目`）且**注入了 `caseAction`** 时画；
+ * ② 三个按钮的 `data-action` / 文字 / 回调话术都来自 `case-actions.ts` 的唯一出处；
+ * ③ 位置在锚点行之后、**任何滚动容器之外**——打开文件后动作条仍常驻（FR-010）。
+ *
+ * ⚠️ 清单是模块级缝：先 `setCurrentProject`、冲刷（换项目会清一次清单），再 `setProjectFiles`
+ * （顺序同上面 T005 那一节）。
+ */
+describe("左栏案件动作条（019 T008）", () => {
+  beforeEach(() => {
+    setCurrentProject(undefined)
+    setProjectFiles(undefined)
+  })
+
+  const 动作条 = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-component='case-actions']")
+  const 按钮们 = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLButtonElement>("[data-component='case-actions'] [data-action]")]
+
+  /** 把左栏摆成「案件项目」：先有项目、冲刷，再写清单（换项目那一下会清清单）。 */
+  async function 摆成案件项目() {
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["案件信息.md", "资料/话单.csv"])
+    await 冲一遍()
+  }
+
+  test("案件项目 + caseAction ⇒ 三个按钮按序出现，data-action 与文字正确", async () => {
+    const host = mount(() => <WorkspaceEntry caseAction={() => {}}>中栏</WorkspaceEntry>)
+    await 摆成案件项目()
+
+    expect(动作条(host) === null).toBe(false)
+    expect(按钮们(host).map((按钮) => 按钮.dataset.action)).toEqual(["收口", "归档", "刷新索引"])
+    expect(按钮们(host).map((按钮) => 按钮.textContent?.trim())).toEqual(["收口", "归档", "刷新索引"])
+  })
+
+  test("逐个点击 ⇒ 回调恰好一次、参数是常量话术（归档带 材料/00-待归档/）", async () => {
+    const 收到: string[] = []
+    const host = mount(() => <WorkspaceEntry caseAction={(话术) => 收到.push(话术)}>中栏</WorkspaceEntry>)
+    await 摆成案件项目()
+
+    for (const 按钮 of 按钮们(host)) 按钮.click()
+    await 冲一遍()
+
+    expect(收到).toEqual(["收口", "归档 材料/00-待归档/", "刷新索引"])
+  })
+
+  test("普通项目（清单不含「案件信息.md」）⇒ 不出现动作条", async () => {
+    const host = mount(() => <WorkspaceEntry caseAction={() => {}}>中栏</WorkspaceEntry>)
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["资料/话单.csv"])
+    await 冲一遍()
+
+    expect(动作条(host) === null).toBe(true)
+  })
+
+  test("caseAction 省略 ⇒ 案件项目也不画动作条（裸挂/无注入零影响）", async () => {
+    const host = mount(() => <WorkspaceEntry>中栏</WorkspaceEntry>)
+    await 摆成案件项目()
+
+    expect(动作条(host) === null).toBe(true)
+  })
+
+  test("动作条在 project-sidebar 内、锚点行之后、且不是任何滚动容器的后代", async () => {
+    const host = mount(() => <WorkspaceEntry caseAction={() => {}}>中栏</WorkspaceEntry>)
+    await 摆成案件项目()
+
+    const 条 = 动作条(host)
+    // 护栏：存在性先立住，后面的归属断言才有意义（`#013-12`：节点断言用布尔比较）。
+    expect(条 === null).toBe(false)
+    const 侧栏 = host.querySelector<HTMLElement>("[data-component='project-sidebar']")
+    const 锚点 = host.querySelector<HTMLElement>("[data-component='project-anchor']")
+    expect(侧栏?.contains(条) === true).toBe(true)
+    const 层 = [...(侧栏?.children ?? [])]
+    expect(层.indexOf(条!)).toBeGreaterThan(层.indexOf(锚点!))
+    // 文件树 pane 是 `overflow-y-auto`；动作条不得落在任何滚动容器里，否则滚走就看不见了。
+    expect(条!.closest(".overflow-y-auto") === null).toBe(true)
+  })
+})
