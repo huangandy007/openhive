@@ -23,13 +23,11 @@
 
 import argparse
 import datetime
-import io
 import json
 import os
 import re
 import subprocess
 import sys
-import tempfile
 
 # ``python -I``（隔离模式）不把脚本目录放进 sys.path；直接执行脚本时靠这一行
 # 才能导入同目录的 ``lib/`` 与 ``validate_case``。以 ``scripts.digest`` 导入时首行即可命中。
@@ -38,10 +36,10 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 try:
-    from scripts.lib import constants
+    from scripts.lib import constants, fsops
     from scripts import validate_case
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
-    from lib import constants
+    from lib import constants, fsops
     import validate_case
 
 DASHBOARD = "专案协同/00-协同台账.md"
@@ -295,24 +293,8 @@ def _render(date_text, collected):
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
-def _atomic_write(path, text):
-    """先写同目录临时文件，再 ``os.replace``；任何异常都清掉临时文件。"""
-    directory = os.path.dirname(path)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=".00-协同台账.", suffix=".tmp", dir=directory
-    )
-    try:
-        with io.open(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except Exception:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+# 原子写已下沉到 ``lib/fsops``（research R7），保留原名以免改动调用点。
+_atomic_write = fsops.atomic_write
 
 
 def _open_path(path):

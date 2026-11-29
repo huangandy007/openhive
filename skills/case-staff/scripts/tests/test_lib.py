@@ -1,6 +1,6 @@
 """脚本共用件（``scripts/lib/``）的行为测试。
 
-四个模块各钉住一组行为，断言用精确集合 / 布尔比较（``#013-12``），
+五个模块各钉住一组行为，断言用精确集合 / 布尔比较（``#013-12``），
 不断言自由文本措辞（TR-011）：
 
 - ``tables``：表头逐列精确匹配，不一致/缺失抛 ``TableError``，不猜列序；
@@ -9,16 +9,22 @@
 - ``blocks``：只认 ``<!-- AUTO:BEGIN 名称 -->`` / ``<!-- AUTO:END 名称 -->``，
   同名唯一、不嵌套、成对且顺序正确；``replace_block`` 只换块内；
 - ``fingerprint``：§5.2 规范化后取 sha256 前 16 位小写十六进制；按源顺序，
-  同一输入稳定，输入顺序不同则指纹不同。
+  同一输入稳定，输入顺序不同则指纹不同；
+- ``fsops``：``atomic_write`` 整份写入 UTF-8，失败时旧文件不变、目录内无
+  ``.tmp`` 残留；临时文件名按目标文件名生成（research R7）。
 
 指纹的期望值是用规范文字独立算出的金标准（不是从实现回读），
 规范见 ``docs/superpowers/specs/017-case-staff/data-model.md`` §5.2。
 """
 
 import hashlib
+import io
+import os
+import tempfile
 import unittest
+from unittest import mock
 
-from scripts.lib import blocks, fingerprint, ids, tables
+from scripts.lib import blocks, fingerprint, fsops, ids, tables
 
 
 PEOPLE_TEXT = """# 人员台账
@@ -325,6 +331,79 @@ class SourceDigestTest(unittest.TestCase):
             fingerprint.source_digest(["| P001 | 张三 |"]),
             fingerprint.source_digest(["  |  P001  |   张三   |  "]),
         )
+
+
+class AtomicWriteTest(unittest.TestCase):
+    """``fsops.atomic_write``：整份写入、失败清理、临时文件按目标名命名。"""
+
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.directory = self._directory.name
+
+    def tearDown(self):
+        self._directory.cleanup()
+
+    def _target(self, name="00-协同台账.md"):
+        return os.path.join(self.directory, name)
+
+    def _read(self, path):
+        with io.open(path, "r", encoding="utf-8", newline="") as handle:
+            return handle.read()
+
+    def _tmp_entries(self):
+        return [name for name in os.listdir(self.directory) if name.endswith(".tmp")]
+
+    def test_atomic_write_writes_exact_utf8_text(self):
+        path = self._target()
+        text = "# 协同台账\n\n| 甲 | 乙 |\n|---|---|\n| 1 | 张三 |\n"
+        self.assertIsNone(fsops.atomic_write(path, text))
+        self.assertEqual(text, self._read(path))
+        self.assertEqual([], self._tmp_entries())
+
+    def test_atomic_write_replaces_existing_content(self):
+        path = self._target()
+        fsops.atomic_write(path, "旧内容\n")
+        fsops.atomic_write(path, "新内容\n")
+        self.assertEqual("新内容\n", self._read(path))
+        self.assertEqual(["00-协同台账.md"], os.listdir(self.directory))
+
+    def test_atomic_write_names_temp_file_after_target(self):
+        path = self._target()
+        captured = {}
+        real_mkstemp = tempfile.mkstemp
+
+        def spy(*args, **kwargs):
+            captured.update(kwargs)
+            return real_mkstemp(*args, **kwargs)
+
+        with mock.patch("scripts.lib.fsops.tempfile.mkstemp", side_effect=spy):
+            fsops.atomic_write(path, "内容\n")
+
+        self.assertEqual(".00-协同台账.md.", captured.get("prefix"))
+        self.assertEqual(".tmp", captured.get("suffix"))
+        self.assertEqual(self.directory, captured.get("dir"))
+
+    def test_atomic_write_failure_keeps_old_file_and_cleans_temp(self):
+        path = self._target()
+        fsops.atomic_write(path, "旧内容\n")
+        # 目标被锁时 os.replace 抛 PermissionError（OSError 子类），异常原样上抛。
+        error = PermissionError("目标被锁")
+        with mock.patch("scripts.lib.fsops.os.replace", side_effect=error):
+            with self.assertRaises(PermissionError) as caught:
+                fsops.atomic_write(path, "新内容\n")
+        self.assertIs(error, caught.exception)
+        self.assertEqual("旧内容\n", self._read(path))
+        self.assertEqual([], self._tmp_entries())
+        self.assertEqual(["00-协同台账.md"], os.listdir(self.directory))
+
+
+class DigestAtomicWriteDelegationTest(unittest.TestCase):
+    """``digest`` 保留 ``_atomic_write`` 这个名字，绑定到共享实现。"""
+
+    def test_digest_private_name_binds_to_shared_implementation(self):
+        from scripts import digest
+
+        self.assertIs(fsops.atomic_write, digest._atomic_write)
 
 
 if __name__ == "__main__":
