@@ -1487,6 +1487,21 @@ class ApplySourceGuardTest(ApplyTestBase):
         self.assertEqual("SOURCE_INVALID", ctx.exception.code)
         self.assertEqual(True, os.path.exists(source))
 
+    def test_relocate_real_symlink_to_root_is_rejected(self):
+        # 上一条用 mock 证明判据走 realpath；这一条用真链接证明场景可达（Minor⑥）。
+        manifest = self.make_manifest()
+        entry = manifest["items"][0]
+        source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
+        os.remove(source)
+        try:
+            os.symlink(self.root, source, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("本机无法创建符号链接：%s: %s" % (type(exc).__name__, exc))
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._relocate_item(self.root, entry, {})
+        self.assertEqual("SOURCE_INVALID", ctx.exception.code)
+        self.assertEqual(True, os.path.islink(source))
+
 
 class ApplySafetyTest(ApplyTestBase):
     def test_target_traversal_rejected_zero_write(self):
