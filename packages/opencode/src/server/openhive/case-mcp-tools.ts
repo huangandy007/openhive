@@ -1,7 +1,7 @@
 import { sql, type SQL } from "drizzle-orm"
 import { Effect } from "effect"
 import { link, lstat, readFile, stat, unlink } from "node:fs/promises"
-import { basename, dirname, join, relative, sep } from "node:path"
+import { basename, dirname, extname, join, relative, sep } from "node:path"
 import { projectDirectory } from "@opencode-ai/auth/workspace"
 import { rowsOf } from "@opencode-ai/auth/migrate"
 import { archiveStatesOf, rolesOf } from "@opencode-ai/auth/project-member"
@@ -18,8 +18,9 @@ import {
 } from "./case-envelope"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { getMaterial, getMaterialByFingerprint, 迁移材料路径, type Queryable } from "./case-store"
-import { 材料目录名 } from "./case-parseable"
-import { GIT_LOCKED, inside, inGitOf, LINK_ESCAPE, realInside, 清理归档空目录 } from "./file"
+import { 材料目录名, 解析方式 } from "./case-parseable"
+import { GIT_LOCKED, inside, inGitOf, LINK_ESCAPE, realInside, 清理归档空目录, 入队材料 } from "./file"
+import { 该走哪个动作 } from "./case-ingest"
 import { 项目属主 } from "./project-actor"
 import { 解析出处 } from "./citation"
 import type { 调用身份 } from "./case-mcp-identity"
@@ -3179,6 +3180,133 @@ export async function move_material(
           },
         ],
   }
+}
+
+interface 入队结果数据 {
+  结果: "已入队" | "已解析" | "排队中" | "不能解析"
+  说明?: string
+  材料id?: string
+}
+
+/** `enqueue_ingest` 的七字段信封（数据是对象 ⇒ `空原因` 恒 `null`，`数据` 非空）。 */
+function 入队信封(数据: 入队结果数据, 摘要: string, 文件名: string): 工具结果 {
+  return {
+    摘要,
+    数据,
+    口径: "与界面「解析入库」同一条入队路径；代办不置顶；解析状态以平台队列为准",
+    缺口: [],
+    空原因: null,
+    出处:
+      数据.材料id === undefined
+        ? []
+        : [{ 事实: `材料「${文件名}」：${数据.结果}`, 代表: 数据.材料id, 可下钻: "query_rows" }],
+    下一步: [],
+  }
+}
+
+function 不能解析结果(说明: string): 工具结果 {
+  return 入队信封({ 结果: "不能解析", 说明 }, `不能解析：${说明}`, "")
+}
+
+/**
+ * 把「材料/」下一份材料送入解析队列（019 FR-026～FR-030）。
+ *
+ * 与界面「解析入库」共用 `file.ts` 的 `入队材料`（状态机、指纹、留痕全由它决定）；
+ * 本函数只做归属 / 冻结 / 可读性闸与结果措辞，**不另写一套入队矩阵**（`#002-06`）。
+ *
+ * - **不传 `置顶`**：置顶只属于人工点的那一下，代办保持 FIFO（FR-027）。
+ * - **`by = 身份.userId`**：共享项目里 `queued_by` 是**操作人**，不是目录属主（FR-028）。
+ * - **不可解析扩展名是正常结果**（`不能解析` + 可读原因），不是系统错（FR-030）。
+ *
+ * 本工具**有意不加入** `写工具名`：HTTP 的「解析入库」（`case-parse.ts` 用 `成员角色`）是
+ * 成员级；加入属主门会造出「界面能点、AI 不能办」的第二套口径（同 `move_material` 的
+ * 有意例外）。`写工具名` 注释里「新增写工具必须加一行」**不**适用于它。
+ */
+export async function enqueue_ingest(
+  ctx: 工具上下文,
+  args: { 材料: string; 强制?: boolean },
+): Promise<工具结果> {
+  // ① 归档冻结：在任何文件系统访问之前（`archiveStatesOf` 的键缺席 = 未归档；`frozen` 只有一处判据）。
+  const 归档 = await archiveStatesOf(ctx.db, [ctx.身份.projectId])
+  if (ProjectMembership.frozen(归档.get(ctx.身份.projectId)?.archived ?? false)) {
+    throw new 工具错误("forbidden", "项目已归档，不能改动")
+  }
+
+  // ② 项目根恒按**属主**拼：共享项目的文件在属主沙箱里，按调用者拼会找不到。
+  const 属主 = await 项目属主(ctx.db, ctx.身份.userId, ctx.身份.projectId)
+  const 项目根 = projectDirectory(移动沙箱根(ctx), 属主, ctx.身份.projectId)
+
+  // ③ 词法越界（不把绝对路径回显给模型）。
+  const 绝对 = inside(项目根, args.材料)
+  if (绝对 === undefined) throw new 工具错误("bad_input", "路径越出项目目录")
+  const 项目相对 = 归一相对(项目根, 绝对)
+
+  // ④ 顶层必须是「材料/」。
+  if ((项目相对.split(/[\\/]/)[0] ?? "") !== 材料目录名)
+    throw new 工具错误("bad_input", `只能对「${材料目录名}/」下的文件发起解析`)
+
+  // ⑤ 解析方式必须在白名单里：不是错误，是可读的「不能解析」（FR-030）。
+  if (解析方式(项目相对) === undefined) {
+    const 扩展 = extname(项目相对) || "无扩展名"
+    return 不能解析结果(`这类文件不支持解析（${扩展}）`)
+  }
+
+  // ⑥ `lstat` 普通文件（不跟链接）：符号链接 / 目录 / 不存在都落在这一条之外。
+  const 信息 = await lstat(绝对).catch(() => undefined)
+  if (信息 === undefined || !信息.isFile())
+    throw new 工具错误("bad_input", "文件不存在或不是普通文件")
+
+  // ⑦ 真身也要在项目里：父目录经链接伸到项目外时拒绝（`realInside` 要已存在路径，故排在 ⑥ 后）。
+  if (!(await Effect.runPromise(realInside(项目根, 绝对))))
+    throw new 工具错误("bad_input", LINK_ESCAPE)
+
+  // ⑧ 最后才读字节。
+  const 字节 = await readFile(绝对).catch(() => undefined)
+  if (字节 === undefined) throw new 工具错误("bad_input", "文件读不出来（可能已被移走）")
+
+  // 「重新解析」的措辞：判据复用 `该走哪个动作`（不在这里重写状态机）。只用于说明；
+  // 是否入队由 `入队材料` 内部按同一份判据决定。
+  const 原 = await getMaterialByFingerprint(ctx.db, ctx.身份.projectId, Hash.sha256(字节))
+
+  const 入队 = await 入队材料(ctx.db, {
+    root: 移动沙箱根(ctx),
+    project: 项目根,
+    target: 绝对,
+    bytes: 字节,
+    fileName: basename(项目相对),
+    by: ctx.身份.userId,
+    ...(args.强制 === true ? { force: true } : {}),
+    // 不传 `置顶`：代办不插队（FR-027）。
+  })
+  const 文件名 = basename(项目相对)
+  if (入队 === undefined) return 不能解析结果("平台没有把它认成可解析材料（项目归属或扩展名不满足）")
+
+  if (入队.enqueued) {
+    const 重新解析 = 原 !== undefined && 该走哪个动作(原.parseStatus, args.强制 === true) === "重新解析"
+    return 入队信封(
+      {
+        结果: "已入队",
+        材料id: 入队.materialId,
+        ...(重新解析 ? { 说明: `原状态为${原.parseStatus}，已按重新解析入队` } : {}),
+      },
+      `已入队：${文件名}`,
+      文件名,
+    )
+  }
+
+  // `enqueued:false` 时读回真实状态（四种结果的唯一判据，不猜）。
+  const 实际 = await getMaterial(ctx.db, ctx.身份.projectId, 入队.materialId)
+  if (实际 === undefined) throw new 工具错误("not_found", "入队后读不到这份材料")
+
+  if (实际.parseStatus === "已解析")
+    return 入队信封({ 结果: "已解析", 材料id: 实际.id }, `已解析：${文件名}`, 文件名)
+  if (实际.parseStatus === "排队中" || 实际.parseStatus === "解析中")
+    return 入队信封({ 结果: "排队中", 材料id: 实际.id }, `${实际.parseStatus}：${文件名}`, 文件名)
+  return 入队信封(
+    { 结果: "排队中", 说明: `当前状态：${实际.parseStatus}`, 材料id: 实际.id },
+    `排队中（当前状态：${实际.parseStatus}）：${文件名}`,
+    文件名,
+  )
 }
 
 /**

@@ -20,6 +20,7 @@ import { 解析调用身份, 身份错误, type 调用身份 } from "./case-mcp-
 import {
   aggregate_money,
   build_source_profile,
+  enqueue_ingest,
   explore_entity,
   find_crossings,
   get_citation,
@@ -96,6 +97,8 @@ export const 工具名 = [
   "move_material",
   // 017 修复：平台外移动后的材料行重关联（写库、不搬盘；同 move_material 的成员级口径）。
   "sync_material_path",
+  // 019 T015：解析代办（写工具；**有意不入** `写工具名`，口径见 case-mcp-tools.ts 的同名注释）。
+  "enqueue_ingest",
 ] as const
 
 export type 工具名 = (typeof 工具名)[number]
@@ -641,6 +644,27 @@ const TOOLS: readonly Tool[] = [
       required: ["路径"],
     },
   },
+  {
+    name: "enqueue_ingest",
+    description:
+      "把项目「材料/」下一份尚未解析的材料送入解析队列（代办「解析入库」）。" +
+      "什么时候用：分析时发现某份材料还没解析，用户说「把它解析了」。一次一份。" +
+      "什么时候别用：解析图片 / PDF / 音视频（平台不支持）；批量入队（先列清单让用户确认，逐份调）；" +
+      "项目外的路径；想置顶（置顶只属于界面上的「解析入库」）。" +
+      "返回结果只有四种：已入队 / 已解析 / 排队中 / 不能解析。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        材料: {
+          type: "string",
+          description:
+            "项目内相对路径，必须在「材料/」下，例如 材料/06-话单与资金/资金/张三建行流水.xlsx",
+        },
+        强制: { type: "boolean", description: "已解析的材料是否重新解析；默认 false（不重跑已解析的）" },
+      },
+      required: ["材料"],
+    },
+  },
 ]
 
 /**
@@ -750,6 +774,8 @@ export const 分发表: Record<
     move_material(ctx, 收参数<Parameters<typeof move_material>[1]>(args, ["路径", "目标目录"], [], [])),
   sync_material_path: (ctx, args) =>
     sync_material_path(ctx, 收参数<Parameters<typeof sync_material_path>[1]>(args, ["路径"], [], [])),
+  enqueue_ingest: (ctx, args) =>
+    enqueue_ingest(ctx, 收参数<Parameters<typeof enqueue_ingest>[1]>(args, ["材料"], [], ["强制"])),
 }
 
 /**
