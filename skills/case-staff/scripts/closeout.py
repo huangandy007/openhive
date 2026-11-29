@@ -446,14 +446,42 @@ def _plan_items(root, session_name, decisions, decisions_ref, draft_mode, check_
             )
             continue
         source = _normalize_ref(raw.get("source"))
-        if not source:
+        # F1：source 只能是「会话内部路径」或「项目根普通文件」，任何根级目录 /
+        # 会话文件夹本身 / '.' 都会让动作 1 删除或搬走整棵子树，必须前置拦下。
+        if not source or source == ".":
             errors.append(
-                _finding("ITEM_FIELDS_MISSING", decisions_ref, label + "的 source 为空")
+                _finding(
+                    "SOURCE_INVALID",
+                    decisions_ref,
+                    "%s的 source 无效：%r" % (label, raw.get("source")),
+                )
+            )
+            continue
+        if source == WORKSPACE_ROOT + "/" + session_name:
+            errors.append(
+                _finding(
+                    "SOURCE_INVALID",
+                    source,
+                    "source 必须是会话文件夹内部路径：%s" % source,
+                )
             )
             continue
         if _path_outside(source) or not _source_allowed(source, session_name):
             errors.append(_finding("PATH_OUTSIDE", source, "源路径越界：%s" % source))
             continue
+        if "/" not in source:
+            root_level_path = ws.rel_path(source)
+            # 幂等：根级 source 不存在时放行（二次 apply 场景）；存在却不是普通文件
+            # ⇒ 根级目录，禁止。
+            if os.path.exists(root_level_path) and not os.path.isfile(root_level_path):
+                errors.append(
+                    _finding(
+                        "SOURCE_INVALID",
+                        source,
+                        "根级 source 必须是普通文件：%s" % source,
+                    )
+                )
+                continue
         if source in seen_sources:
             errors.append(
                 _finding("SOURCE_DUPLICATE", source, "同一清单内文件重复：%s" % source)
@@ -809,6 +837,22 @@ def _material_target_forbidden(target, final_relative):
     )
 
 
+def _source_within_root(root, source_path):
+    """动作 1 兜底：用 ``realpath`` 判定 source 实际位置在项目根内且不等于根。
+
+    字符串判断（``_path_outside``）只看字面，链接 / 特殊路径可能绕过；
+    这里以解析后的真实路径为准，宁严勿宽。
+    """
+    root_real = os.path.realpath(root)
+    source_real = os.path.realpath(source_path)
+    if source_real == root_real:
+        return False
+    try:
+        return os.path.commonpath([root_real, source_real]) == root_real
+    except ValueError:  # 不同盘符
+        return False
+
+
 def _relocate_item(root, entry, hashes):
     """动作 1 单条：返回 True 表示「已处理/已完成」，留草稿返回 False。"""
     disposal = entry["disposal"]
@@ -816,6 +860,10 @@ def _relocate_item(root, entry, hashes):
         return False
     source = entry["source"]
     source_path = os.path.join(root, *source.split("/"))
+    if not _source_within_root(root, source_path):
+        raise StepFailure(
+            "SOURCE_INVALID", "source 越出项目根或等于项目根：%s" % source
+        )
 
     if disposal == DELETE:
         if not os.path.exists(source_path):
@@ -1118,22 +1166,26 @@ def apply(root, manifest, args, steps=None):
     clean["ledger"] = ledger_rows
     state = {"root": root, "manifest": clean, "args": args, "numbered": []}
 
-    done = []
-    for index, step_entry in enumerate(step_list):
+    step_pairs = []
+    for step_entry in step_list:
         if isinstance(step_entry, tuple) and len(step_entry) == 2:
-            name, function = step_entry
+            step_pairs.append((step_entry[0], step_entry[1]))
         else:
-            name = getattr(step_entry, "__name__", str(step_entry))
-            function = step_entry
+            step_pairs.append(
+                (getattr(step_entry, "__name__", str(step_entry)), step_entry)
+            )
+
+    done = []
+    for index, (name, function) in enumerate(step_pairs):
         try:
             result = function(state)
         except StepNotImplemented as exc:
-            pending = STEP_NAMES[index:] if index < len(STEP_NAMES) else ()
+            pending = [pending_name for pending_name, _ in step_pairs[index + 1:]]
             return 2, _apply_failure(
                 done, pending, name, "STEP_NOT_IMPLEMENTED", str(exc)
             )
         except StepFailure as exc:
-            pending = STEP_NAMES[index:] if index < len(STEP_NAMES) else ()
+            pending = [pending_name for pending_name, _ in step_pairs[index + 1:]]
             return 2, _apply_failure(done, pending, name, exc.code, exc.message)
         done.append(result if isinstance(result, str) and result else name)
 
@@ -1152,6 +1204,10 @@ def run(args, today=None):
     command = getattr(args, "command", "plan")
     _base_date, date_text, date_error = _resolve_date(args, today)
     if date_error is not None:
+        if command == "apply":
+            return 2, _apply_failure(
+                [], STEP_NAMES, "预检", date_error["code"], date_error["message"]
+            )
         return 2, _error_payload([date_error], [])
 
     root = os.path.abspath(getattr(args, "root", None) or os.getcwd())

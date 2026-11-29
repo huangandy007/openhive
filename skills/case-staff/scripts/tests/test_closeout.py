@@ -59,10 +59,14 @@ def write_text(path, text):
 
 
 def tree_snapshot(root):
-    """项目根下全部文件的 ``相对路径 → sha256``，用于零写入断言。"""
+    """项目根下全部路径的指纹，用于零写入断言（目录也计入，空目录增删可见）。"""
     rows = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
+        for name in dirnames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            rows[rel + "/"] = "<dir>"
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
@@ -319,6 +323,24 @@ class PlanValidationTest(CloseoutTestBase):
             summary=SUMMARY,
         )
         self.assert_plan_error(decisions, "PATH_OUTSIDE")
+
+    def test_source_invalid_shapes(self):
+        cases = (
+            ("", DRAFT),
+            (".", DELETE),
+            ("材料", DELETE),
+            ("00-工作区", DELETE),
+            (SESSION_REL, DRAFT),
+            (SESSION_REL + "/", DRAFT),
+        )
+        for source, disposal in cases:
+            with self.subTest(source=source):
+                decisions = self.decisions(
+                    [item(source, disposal=disposal)],
+                    topic=TOPIC,
+                    summary=SUMMARY,
+                )
+                self.assert_plan_error(decisions, "SOURCE_INVALID")
 
     def test_session_missing(self):
         decisions = self.decisions(
@@ -886,9 +908,24 @@ class ApplyOrderTest(ApplyTestBase):
         self.assertEqual(False, payload["ok"])
         self.assertEqual("编号", payload["failed"]["step"])
         self.assertEqual("BOOM", payload["failed"]["code"])
-        # 失败步自身也在 pending 里（契约 §3.3 示例口径）。
-        self.assertEqual(STEP_NAMES[1:], payload["pending"])
+        # F6：pending 取注入 steps 自身的后续名称，不含失败步。
+        self.assertEqual(["台账草稿"], payload["pending"])
         self.assertEqual(["归位"], payload["done"])
+
+    def test_failure_pending_uses_injected_step_names(self):
+        calls = []
+        manifest = self.make_manifest(items=[self.draft_item()])
+        steps = [
+            self.recorder(calls, "甲"),
+            self.failing("乙", "BOOM"),
+            self.recorder(calls, "丙"),
+            self.recorder(calls, "丁"),
+        ]
+        status, payload = self.call_apply(manifest, steps=steps)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual(["甲"], calls)
+        self.assertEqual("乙", payload["failed"]["step"])
+        self.assertEqual(["丙", "丁"], payload["pending"])
 
     def test_placeholder_steps_are_not_reported_done(self):
         manifest = self.make_manifest(items=[self.draft_item()])
@@ -899,7 +936,8 @@ class ApplyOrderTest(ApplyTestBase):
         self.assertTrue(payload["done"][0].startswith("归位（"))
         self.assertTrue(payload["done"][1].startswith("编号（"))
         self.assertTrue(payload["done"][2].startswith("台账草稿（"))
-        self.assertEqual(STEP_NAMES[3:], payload["pending"])
+        # F6：pending 只含失败步之后的步骤。
+        self.assertEqual(STEP_NAMES[4:], payload["pending"])
 
 
 class ApplyRelocationTest(ApplyTestBase):
@@ -960,6 +998,81 @@ class ApplyRelocationTest(ApplyTestBase):
         self.assertEqual(2, status, msg=payload)
         self.assertIn("MATERIAL_TARGET_FORBIDDEN", self.codes(payload))
         self.assertEqual(before, tree_snapshot(self.root))
+
+
+class ApplySourceGuardTest(ApplyTestBase):
+    def test_apply_rejects_dot_source_delete(self):
+        manifest = self.make_manifest(items=[self.delete_item()])
+        manifest["items"][0]["source"] = "."
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(
+            manifest, steps=closeout.STEPS[:3], confirm_delete=["."]
+        )
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("SOURCE_INVALID", payload["failed"]["code"])
+        self.assertEqual(before, tree_snapshot(self.root))
+        self.assertEqual(True, os.path.isdir(self.root))
+
+    def test_apply_rejects_material_root_source(self):
+        manifest = self.make_manifest(items=[self.delete_item()])
+        manifest["items"][0]["source"] = "材料"
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(
+            manifest, steps=closeout.STEPS[:3], confirm_delete=["材料"]
+        )
+        self.assertEqual(2, status, msg=payload)
+        self.assertIn("SOURCE_INVALID", self.codes(payload))
+        self.assertEqual(before, tree_snapshot(self.root))
+        self.assertEqual(True, os.path.isdir(project_path(self.root, MATERIAL_DIR)))
+
+    def test_relocate_realpath_root_is_rejected(self):
+        manifest = self.make_manifest()
+        entry = manifest["items"][0]
+        source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
+        root_real = os.path.realpath(self.root)
+        with mock.patch.object(
+            closeout.os.path, "realpath", side_effect=lambda path: root_real
+        ):
+            with self.assertRaises(closeout.StepFailure) as ctx:
+                closeout._relocate_item(self.root, entry, {})
+        self.assertEqual("SOURCE_INVALID", ctx.exception.code)
+        self.assertEqual(True, os.path.exists(source))
+
+
+class ApplySafetyTest(ApplyTestBase):
+    def test_target_traversal_rejected_zero_write(self):
+        manifest = self.make_manifest()
+        manifest["items"][0]["target"] = "../x"
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(2, status, msg=payload)
+        self.assertIn("PATH_OUTSIDE", self.codes(payload))
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_become_traversal_rejected_zero_write(self):
+        manifest = self.make_manifest()
+        manifest["items"][0]["become"] = "sub/x.md"
+        before = tree_snapshot(self.root)
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(2, status, msg=payload)
+        self.assertIn("BECOME_INVALID", self.codes(payload))
+        self.assertEqual(before, tree_snapshot(self.root))
+
+    def test_broken_ledger_header_stops_before_ledger_draft(self):
+        manifest = self.make_manifest(
+            items=[self.archive_item()],
+            ledger=[{"ledger": "A", "fields": {"主题/问题": "李四资金流向"}}],
+        )
+        rel, _header, _id_column = ledger_spec("A")
+        broken = "| 坏表头 |\n|---|\n"
+        write_text(project_path(self.root, rel), broken)
+        status, payload = self.call_apply(manifest)
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("编号", payload["failed"]["step"])
+        self.assertEqual("LEDGER_ROW_INVALID", payload["failed"]["code"])
+        self.assertEqual(STEP_NAMES[2:], payload["pending"])
+        with io.open(project_path(self.root, rel), "r", encoding="utf-8", newline="") as handle:
+            self.assertEqual(broken, handle.read())
 
 
 class ApplyPrecheckTest(ApplyTestBase):
@@ -1118,6 +1231,29 @@ class LedgerApplyTest(ApplyTestBase):
 
 
 class ApplyCliTest(ApplyTestBase):
+    def test_cli_apply_invalid_date_uses_apply_payload(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        manifest_path = os.path.join(self._tmp.name, "manifest.json")
+        write_text(manifest_path, json.dumps(manifest, ensure_ascii=False))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = closeout.main(
+                [
+                    "apply",
+                    "--root",
+                    self.root,
+                    "--manifest",
+                    manifest_path,
+                    "--confirm",
+                    "--date",
+                    "2026-13-01",
+                ]
+            )
+        self.assertEqual(2, status)
+        self.assertIn("DATE_INVALID", err.getvalue())
+        self.assertIn("收口执行失败", err.getvalue())
+        self.assertNotIn("归档清单生成失败", err.getvalue())
+
     def test_cli_apply_json_reports_placeholder_failure(self):
         manifest = self.make_manifest(items=[self.delete_item()])
         manifest_path = os.path.join(self._tmp.name, "manifest.json")
