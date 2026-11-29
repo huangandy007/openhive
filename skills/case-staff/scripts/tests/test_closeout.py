@@ -140,6 +140,15 @@ class CloseoutTestBase(unittest.TestCase):
 
 
 class PlanValidationTest(CloseoutTestBase):
+    def test_unreadable_decisions_json_is_rejected(self):
+        # 评审 Minor⑧：DECISIONS_INVALID 原来没有任何用例。
+        for content in ["{不是 JSON", "[]"]:
+            with self.subTest(content=content):
+                path = os.path.join(self._tmp.name, "bad-decisions.json")
+                write_text(path, content)
+                payload = self.assert_plan_error(path, "DECISIONS_INVALID")
+                self.assertEqual([], payload["warnings"])
+
     def test_item_missing_field(self):
         decisions = self.decisions(
             [{"source": SESSION_REL + "/思路.md", "target": None, "disposal": DRAFT}],
@@ -1503,6 +1512,74 @@ class ApplySourceGuardTest(ApplyTestBase):
         self.assertEqual(True, os.path.islink(source))
 
 
+class RelocateFailureCodeTest(ApplyTestBase):
+    """动作 1 的 MOVE_FAILED / DELETE_FAILED 失败码（评审 Minor⑧）。"""
+
+    def test_archive_move_error_is_move_failed(self):
+        manifest = self.make_manifest()
+        entry = manifest["items"][0]
+        source = project_path(self.root, SESSION_REL + "/第一轮分析.md")
+        with mock.patch.object(closeout.os, "replace", side_effect=OSError("目标被锁")):
+            with self.assertRaises(closeout.StepFailure) as ctx:
+                closeout._relocate_item(self.root, entry, {})
+        self.assertEqual("MOVE_FAILED", ctx.exception.code)
+        self.assertEqual(True, os.path.exists(source))
+
+    def test_delete_error_is_delete_failed(self):
+        manifest = self.make_manifest(items=[self.delete_item()])
+        entry = manifest["items"][0]
+        source = project_path(self.root, SESSION_REL + "/思路.md")
+        with mock.patch.object(closeout.os, "remove", side_effect=OSError("目标被锁")):
+            with self.assertRaises(closeout.StepFailure) as ctx:
+                closeout._relocate_item(self.root, entry, {})
+        self.assertEqual("DELETE_FAILED", ctx.exception.code)
+        self.assertEqual(True, os.path.exists(source))
+
+
+class CloseoutDailyFailureTest(ApplyTestBase):
+    """动作 5 的 DAILY_FILE_INVALID / DAILY_TEMPLATE_MISSING（评审 Minor⑧）。"""
+
+    def _state(self):
+        manifest = self.make_manifest(items=[self.draft_item()])
+        return {"root": self.root, "manifest": manifest}
+
+    def _daily_path(self):
+        return project_path(
+            self.root,
+            closeout.DAILY_DIR + "/" + BASE_TEXT + "-每日动态.md",
+        )
+
+    def test_unreadable_daily_file_is_daily_file_invalid(self):
+        state = self._state()
+        path = self._daily_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(b"\xff\xfe\x00")
+        with self.assertRaises(closeout.StepFailure) as ctx:
+            closeout._step_closeout(state)
+        self.assertEqual("DAILY_FILE_INVALID", ctx.exception.code)
+        self.assertIn("无法读取每日动态", ctx.exception.message)
+
+    def test_missing_daily_template_is_reported(self):
+        state = self._state()
+        with mock.patch.object(
+            closeout, "SKILL_ROOT", os.path.join(self.root, "不存在的技能目录")
+        ):
+            with self.assertRaises(closeout.StepFailure) as ctx:
+                closeout._step_closeout(state)
+        self.assertEqual("DAILY_TEMPLATE_MISSING", ctx.exception.code)
+
+    def test_daily_write_error_is_daily_file_invalid(self):
+        state = self._state()
+        with mock.patch.object(
+            closeout.fsops, "atomic_write", side_effect=OSError("磁盘已满")
+        ):
+            with self.assertRaises(closeout.StepFailure) as ctx:
+                closeout._step_closeout(state)
+        self.assertEqual("DAILY_FILE_INVALID", ctx.exception.code)
+        self.assertIn("写入失败", ctx.exception.message)
+
+
 class ApplySafetyTest(ApplyTestBase):
     def test_target_traversal_rejected_zero_write(self):
         manifest = self.make_manifest()
@@ -2606,6 +2683,29 @@ class ApplyIndexRealTest(ApplyTestBase):
 
 
 class ApplyCliTest(ApplyTestBase):
+    def test_emit_plain_text_success_lists_done_and_pending(self):
+        # 评审 Minor⑧：apply 成功的人读输出原来没有用例（只有 JSON 路径）。
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            closeout.emit(
+                {"ok": True, "done": ["归位（1 项）", "编号"], "pending": ["台账草稿"]},
+                False,
+            )
+        self.assertEqual("- 归位（1 项）\n- 编号\n- 待执行：台账草稿\n", out.getvalue())
+        self.assertEqual("", err.getvalue())
+
+    def test_run_unknown_command_is_rejected(self):
+        # argparse 的 required 子命令拦住了 CLI 未知子命令；这条只钉程序化入口 run()。
+        args = SimpleNamespace(
+            command="bogus", root=self.root, date=BASE_TEXT, json=True
+        )
+        status, payload = closeout.run(args)
+        self.assertEqual(2, status)
+        self.assertEqual(
+            ["COMMAND_UNSUPPORTED"], [item["code"] for item in payload["errors"]]
+        )
+        self.assertEqual("", payload["checklist_markdown"])
+
     def test_cli_apply_invalid_date_uses_apply_payload(self):
         manifest = self.make_manifest(items=[self.draft_item()])
         manifest_path = os.path.join(self._tmp.name, "manifest.json")

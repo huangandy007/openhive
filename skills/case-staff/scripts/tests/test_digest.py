@@ -759,6 +759,23 @@ class DigestLoadSourcesTest(DigestTestBase):
         )
 
 
+class DigestStageMissingTest(DigestTestBase):
+    """评审 Minor⑧：阶段看板缺「收网抓捕」行必须记 STAGE_MISSING。"""
+
+    def test_missing_send_off_stage_is_reported(self):
+        path = project_path(self.root, CASE_INFO)
+        text = read_text(path)
+        row = "| 收网抓捕 |"
+        self.assertIn(row, text)
+        lines = [line for line in text.splitlines() if not line.startswith(row)]
+        write_text(path, "\n".join(lines) + "\n")
+        vctx = validate_case.Context(self.root, BASE)
+        ledgers, stages = digest._load_sources(vctx)
+        self.assertIsNotNone(stages)
+        digest._collect(ledgers, stages, vctx)
+        self.assertEqual(["STAGE_MISSING"], [item["code"] for item in vctx.errors])
+
+
 class DigestReadOnlyTest(DigestTestBase):
     def test_main_data_hashes_unchanged(self):
         write_text(project_path(self.root, "材料/00-待归档/未归档.txt"), "待归档\n")
