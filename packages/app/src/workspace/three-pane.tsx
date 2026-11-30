@@ -1,5 +1,6 @@
 import { ResizeHandle } from "@opencode-ai/ui/resize-handle"
 import { createMemo, createSignal, Show, type JSX, type ParentProps } from "solid-js"
+import { useDragShield } from "@/components/drag-shield"
 
 /** 左项目侧栏默认宽度（DESIGN.md §4.1：280px）。 */
 export const LEFT_PANE_DEFAULT = 280
@@ -127,6 +128,13 @@ export function ThreePane(props: ParentProps<ThreePaneProps>) {
   const 有左栏 = createMemo(() => props.left !== undefined && !props.leftCollapsed)
   const 有右栏 = createMemo(() => props.right !== undefined && !props.rightCollapsed)
 
+  /**
+   * 拖拽期全屏遮罩：中栏是 iframe（`看板.html` 预览）时，指针一进去父文档就收不到
+   * mousemove / mouseup（真栈实测：20 次 move 只到 2 次、mouseup 0 次、松手后还在变宽）。
+   * 遮罩把拖拽期的指针锁在父文档里。见 `components/drag-shield.tsx` 顶部。
+   */
+  const 拖拽盾 = useDragShield()
+
   /** 中栏两侧看邻居：有邻居 ⇒ 内缝（2.5px）；没有 ⇒ 那一侧是外层边，回到 8px。 */
   const 中栏底 = () => `${栏底} ${有左栏() ? 内缝左 : 外缝左} ${有右栏() ? 内缝右 : 外缝右}`
 
@@ -149,7 +157,11 @@ export function ThreePane(props: ParentProps<ThreePaneProps>) {
     // happy-dom 没有 CSS 引擎、量不出几何，故由 `three-pane.test.tsx` 里那条结构不变量钉住。
     <div data-component="three-pane" class="flex-1 min-h-0 min-w-0 w-full flex">
       <Show when={有左栏()}>
-        <div data-slot="three-pane-left-group" class="relative flex shrink-0 min-h-0">
+        <div
+          data-slot="three-pane-left-group"
+          class="relative flex shrink-0 min-h-0"
+          onMouseDown={拖拽盾.onMouseDown}
+        >
           <aside
             data-slot="three-pane-left"
             class={`shrink-0 min-h-0 overflow-hidden ${左栏底}`}
@@ -181,7 +193,11 @@ export function ThreePane(props: ParentProps<ThreePaneProps>) {
         </div>
       </div>
       <Show when={有右栏()}>
-        <div data-slot="three-pane-right-group" class="relative flex shrink-0 min-h-0">
+        <div
+          data-slot="three-pane-right-group"
+          class="relative flex shrink-0 min-h-0"
+          onMouseDown={拖拽盾.onMouseDown}
+        >
           <ResizeHandle
             direction="horizontal"
             edge="start"
@@ -202,6 +218,7 @@ export function ThreePane(props: ParentProps<ThreePaneProps>) {
           </aside>
         </div>
       </Show>
+      <拖拽盾.Shield />
     </div>
   )
 }

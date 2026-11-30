@@ -33,6 +33,7 @@ import type { LoadFileContent, SaveFileContent } from "./file-content"
 import { TabBar } from "./tab-bar"
 import { useCenterTabs } from "./tab-context"
 import type { ViewRegistry } from "./view-registry"
+import { useDragShield } from "@/components/drag-shield"
 
 /** 分屏后左/上那栏的**初始**尺寸（px）。真栈上用户第一件事就是拖到自己要的位置。 */
 const 左右默认 = 480
@@ -67,6 +68,9 @@ export interface CenterSplitProps {
 
 export function CenterSplit(props: CenterSplitProps): JSX.Element {
   const center = useCenterTabs()
+  /** 拖拽期全屏遮罩：分屏的一栏若是 `看板.html` 预览（sandbox iframe），指针进去后父文档
+   *  收不到 mouseup ⇒ 隔板冻结、监听器泄漏（真栈实测；成因见 `components/drag-shield.tsx`）。 */
+  const 拖拽盾 = useDragShield()
   const [左右宽, set左右宽] = createSignal(左右默认)
   const [上下高, set上下高] = createSignal(上下默认)
   /** 右栏挂没挂过（一旦为真就是永真，见文件头 ②）。 */
@@ -96,7 +100,12 @@ export function CenterSplit(props: CenterSplitProps): JSX.Element {
   return (
     <内容菜单>
       {/* `relative` 只为右下角那条浮条定位（`selection-bar.tsx`）：中栏是它唯一合理的参照。 */}
-      <div data-slot="center-split" ref={set中栏根} class={`relative ${容器()}`}>
+      <div
+        data-slot="center-split"
+        ref={set中栏根}
+        class={`relative ${容器()}`}
+        onMouseDown={拖拽盾.onMouseDown}
+      >
         <div
           data-slot="center-pane"
           data-pane="0"
@@ -185,6 +194,7 @@ export function CenterSplit(props: CenterSplitProps): JSX.Element {
         </Show>
         <浮动选区条 根={中栏根} />
       </div>
+      <拖拽盾.Shield />
     </内容菜单>
   )
 }

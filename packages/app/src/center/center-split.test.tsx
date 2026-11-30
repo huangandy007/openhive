@@ -306,3 +306,40 @@ describe("CenterSplit", () => {
     区.removeAllRanges()
   })
 })
+
+/**
+ * 拖拽遮罩（2026-12-01）：分屏的分隔条与中栏 `看板.html` 预览（sandbox iframe）相邻，
+ * 指针一进 iframe，父文档就收不到 mousemove / mouseup ⇒ 分隔条冻结、监听器泄漏。
+ * 真栈复现与成因见 `components/drag-shield.tsx` 顶部；`three-pane.test.tsx` 有同族两条。
+ */
+describe("CenterSplit 拖拽遮罩", () => {
+  const 取遮罩 = () => document.querySelector<HTMLElement>('[data-slot="drag-shield"]')
+
+  test("左右分屏：按在手柄上铺遮罩（col-resize），mouseup 撤掉", async () => {
+    const 宿主 = await 备好("左右")
+    const 柄 = 宿主.querySelector<HTMLElement>("[data-component='resize-handle']")!
+    expect(取遮罩() === null).toBe(true)
+
+    柄.dispatchEvent(new MouseEvent("mousedown", { clientX: 300, bubbles: true }))
+
+    const 遮罩 = 取遮罩()
+    expect(遮罩 === null).toBe(false)
+    expect(遮罩!.style.cursor).toBe("col-resize")
+
+    document.dispatchEvent(new MouseEvent("mouseup"))
+    expect(取遮罩() === null).toBe(true)
+  })
+
+  test("上下分屏：光标是 row-resize", async () => {
+    const 宿主 = await 备好("上下")
+    const 柄 = 宿主.querySelector<HTMLElement>("[data-component='resize-handle']")!
+    柄.dispatchEvent(new MouseEvent("mousedown", { clientY: 300, bubbles: true }))
+
+    const 遮罩 = 取遮罩()
+    expect(遮罩 === null).toBe(false)
+    expect(遮罩!.style.cursor).toBe("row-resize")
+
+    document.dispatchEvent(new MouseEvent("mouseup"))
+    expect(取遮罩() === null).toBe(true)
+  })
+})

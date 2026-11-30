@@ -375,3 +375,99 @@ describe("ThreePane 视觉分层：栏底灰、栏内白卡", () => {
     expect(分层(宿主, "right").卡.textContent).toBe("右内容")
   })
 })
+
+/**
+ * 拖拽期间的全屏遮罩（2026-12-01 真栈实测定根因）。
+ *
+ * `ResizeHandle` 把 `mousemove` / `mouseup` 挂在**父文档**上；中栏 `看板.html` 是
+ * `sandbox="allow-scripts"` 的 iframe ⇒ 指针一进中栏，父文档就收不到这两个事件：
+ * 拖拽当场冻结，`mouseup` 也丢在 iframe 里 ⇒ 监听器与 `body` 上的
+ * `userSelect:none` / `overflow:hidden` 一起泄漏，之后再动鼠标面板还在变宽。
+ *
+ * 真栈对照（同一 4203 节点重会话）：中栏 `.md` 时 21 次 move 全到、mouseup 收到 1 次、
+ * 松手后宽度不动；中栏 `看板.html` 时 20 次 move 只到 2 次、mouseup 0 次、松手后空移鼠标
+ * 宽度 560→440。故修法是从**本侧**铺一层全屏遮罩（不动上游 `resize-handle.tsx`，第一号约束），
+ * 拖拽期指针永远落在父文档里。
+ *
+ * happy-dom 没有布局引擎、也没有真 iframe 事件模型 ⇒ 这里只钉可测的那半：遮罩**存在**、
+ * 挂在 `document.body`、四边为 0、光标随方向；松手撤掉且 `body` 样式还原。真栈那半由
+ * 复现脚本验证（见交付说明）。
+ */
+describe("拖拽遮罩：指针进入中栏 iframe 也不丢 mouseup", () => {
+  const 取遮罩 = () => document.querySelector<HTMLElement>('[data-slot="drag-shield"]')
+
+  test("按在手柄上铺全屏遮罩；mouseup 撤掉并还原 body 样式", () => {
+    const 宿主 = mount(() => (
+      <ThreePane right={<div>右栏</div>}>
+        <iframe title="看板" />
+      </ThreePane>
+    ))
+    const 手柄 = 宿主.querySelector<HTMLElement>('[data-component="resize-handle"]')!
+    expect(取遮罩() === null).toBe(true)
+
+    手柄.dispatchEvent(new MouseEvent("mousedown", { clientX: 500, bubbles: true }))
+
+    const 遮罩 = 取遮罩()
+    expect(遮罩 === null).toBe(false)
+    expect(document.body.contains(遮罩)).toBe(true)
+    expect(遮罩!.style.position).toBe("fixed")
+    expect(遮罩!.style.top).toBe("0px")
+    expect(遮罩!.style.left).toBe("0px")
+    expect(遮罩!.style.right).toBe("0px")
+    expect(遮罩!.style.bottom).toBe("0px")
+    expect(遮罩!.style.cursor).toBe("col-resize")
+    expect(document.body.style.userSelect).toBe("none")
+
+    document.dispatchEvent(new MouseEvent("mouseup"))
+
+    expect(取遮罩() === null).toBe(true)
+    expect(document.body.style.userSelect).toBe("")
+    expect(document.body.style.overflow).toBe("")
+  })
+
+  test("窗口失焦按松手收尾：遮罩撤掉、body 样式还原（不留上游监听器）", () => {
+    const 宿主 = mount(() => (
+      <ThreePane right={<div>右栏</div>}>
+        <div>中栏</div>
+      </ThreePane>
+    ))
+    const 手柄 = 宿主.querySelector<HTMLElement>('[data-component="resize-handle"]')!
+    手柄.dispatchEvent(new MouseEvent("mousedown", { clientX: 500, bubbles: true }))
+    expect(取遮罩() === null).toBe(false)
+
+    window.dispatchEvent(new Event("blur"))
+
+    expect(取遮罩() === null).toBe(true)
+    expect(document.body.style.userSelect).toBe("")
+    expect(document.body.style.overflow).toBe("")
+    // 收尾之后空移鼠标不再改宽度（上游监听器确实摘了）
+    const 宽度 = 宿主.querySelector<HTMLElement>('[data-slot="three-pane-right"]')!.style.width
+    document.dispatchEvent(new MouseEvent("mousemove", { clientX: 900 }))
+    expect(宿主.querySelector<HTMLElement>('[data-slot="three-pane-right"]')!.style.width).toBe(宽度)
+  })
+
+  test("拖左栏手柄同样起遮罩（同一条缝、同一个吞事件问题）", () => {
+    const 宿主 = mount(() => (
+      <ThreePane left={<div>左栏</div>}>
+        <div>中栏</div>
+      </ThreePane>
+    ))
+    const 手柄 = 宿主.querySelector<HTMLElement>('[data-component="resize-handle"]')!
+    手柄.dispatchEvent(new MouseEvent("mousedown", { clientX: 300, bubbles: true }))
+    expect(取遮罩() === null).toBe(false)
+    document.dispatchEvent(new MouseEvent("mouseup"))
+    expect(取遮罩() === null).toBe(true)
+  })
+
+  test("对照：点在中栏内容上不铺遮罩（普通点击不被挡）", () => {
+    const 宿主 = mount(() => (
+      <ThreePane right={<div>右栏</div>}>
+        <div data-slot="中栏内容">中栏</div>
+      </ThreePane>
+    ))
+    宿主
+      .querySelector('[data-slot="中栏内容"]')!
+      .dispatchEvent(new MouseEvent("mousedown", { clientX: 10, bubbles: true }))
+    expect(取遮罩() === null).toBe(true)
+  })
+})
