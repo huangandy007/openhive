@@ -43,7 +43,7 @@ caseAction?: (话术: string) => void
 
 - `projectId` 从既有 `currentProject()` 取值（`WorkspaceEntry` 已依赖它）；无项目 ⇒ 不替换。
 - `索引存在 = projectFiles()!.includes("01-展示区/案件索引.md")`。
-- `onOpen` 实现：`const 路径 = resolveOpen(索引路径, 相对目标, projectFiles() ?? [])`，非空则 `center.open({ module: center.module() ?? "project", title: 末段(路径), path: 路径 })`。`CaseOverview` 拿到的 `href` 来自渲染器（渲染器已把 href 解成项目相对路径，见 §3.2），故这里 `当前文件 = 索引路径` 再解一次是恒等映射——**保留这一次调用**是为了让「渲染器回调」与「点击处理」共用同一判据，而不是两处各自信任。
+- `onOpen` 实现：`const 路径 = resolveOpen("", 相对目标, projectFiles() ?? [])`，非空则 `center.open({ module: center.module() ?? "project", title: 末段(路径), path: 路径 })`。`CaseOverview` 拿到的 `href` 来自渲染器（渲染器已把 href 解成项目相对路径，见 §3.2），**已经是项目根相对**；若以 `索引路径`（`01-展示区/案件索引.md`）为基准再解一次，会被二次解析成 `01-展示区/材料/…`，清单闸恒拒、合法链接全打不开。故基准取**项目根** `""`（这一步才是恒等映射）——**保留这一次调用**是为了让「渲染器回调」与「点击处理」共用同一判据，而不是两处各自信任；**清单闸仍在这一层**（不存在 / 目录不跳）。
 
 动作条：
 
@@ -92,7 +92,7 @@ return 路径
 ```text
 锚点 / 无 href          → 交浏览器
 协议 URL                → window.open（现状）
-onOpenRelative 已给      → preventDefault；onOpenRelative(引用路径(path, href) ?? href)
+onOpenRelative 已给      → preventDefault；引用路径解出 ⇒ onOpenRelative(解出的路径)；解不出 ⇒ 同「其他」分支 warn
 其他                    → preventDefault + console.warn（现状）
 ```
 
@@ -172,13 +172,15 @@ createEffect(projectId, 可见轮次):
 
 ```ts
 const 清理 = await 造Markdown渲染器({ path: 索引路径, load, onOpenRelative: (路径) => {
-  const 目标 = resolveOpen(索引路径, 路径, projectFiles() ?? [])
+  // 渲染器交来的已是项目根相对路径；以 "" 为基准才是恒等映射（以索引路径为基准会二次解析）。
+  // 清单闸仍在这一层：不存在 / 目录不跳。
+  const 目标 = resolveOpen("", 路径, projectFiles() ?? [])
   if (目标) props.onOpen?.(目标)
 } })(new TextEncoder().encode(正文()), 容器)
 onCleanup(清理)
 ```
 
-- 渲染失败（marked 抛错）⇒ 状态置「读取失败」并显示可读一句话；不留半个 DOM（先 `replaceChildren`）。
+- 渲染失败（marked 抛错）⇒ 状态置「读取失败」并显示可读一句话（独立成句，不复用「索引读取失败：<路径>」前缀）；不留半个 DOM（先 `replaceChildren`）。
 - 非就绪态渲染一句提示 + 路径，不挂渲染器。
 - 全程零写请求。
 

@@ -1,7 +1,7 @@
 import { sql, type SQL } from "drizzle-orm"
 import { Effect } from "effect"
 import { link, lstat, readFile, stat, unlink } from "node:fs/promises"
-import { basename, dirname, join, relative, sep } from "node:path"
+import { basename, dirname, extname, join, relative, sep } from "node:path"
 import { projectDirectory } from "@opencode-ai/auth/workspace"
 import { rowsOf } from "@opencode-ai/auth/migrate"
 import { archiveStatesOf, rolesOf } from "@opencode-ai/auth/project-member"
@@ -18,8 +18,10 @@ import {
 } from "./case-envelope"
 import { Hash } from "@opencode-ai/core/util/hash"
 import { getMaterial, getMaterialByFingerprint, 迁移材料路径, type Queryable } from "./case-store"
-import { 材料目录名 } from "./case-parseable"
-import { GIT_LOCKED, inside, inGitOf, LINK_ESCAPE, realInside, 清理归档空目录 } from "./file"
+import { 材料目录名, 解析方式 } from "./case-parseable"
+import { GIT_LOCKED, inside, inGitOf, LINK_ESCAPE, realInside, 清理归档空目录, 入队材料, 读项目内文件 } from "./file"
+import { 该走哪个动作 } from "./case-ingest"
+import { 登记产物引用 } from "./case-artifact-citations"
 import { 项目属主 } from "./project-actor"
 import { 解析出处 } from "./citation"
 import type { 调用身份 } from "./case-mcp-identity"
@@ -3178,6 +3180,245 @@ export async function move_material(
             为什么: "确认平台是否已按新路径登记",
           },
         ],
+  }
+}
+
+interface 入队结果数据 {
+  结果: "已入队" | "已解析" | "排队中" | "不能解析"
+  说明?: string
+  材料id?: string
+}
+
+/** `enqueue_ingest` 的七字段信封（数据是对象 ⇒ `空原因` 恒 `null`，`数据` 非空）。 */
+function 入队信封(数据: 入队结果数据, 摘要: string, 文件名: string): 工具结果 {
+  return {
+    摘要,
+    数据,
+    口径: "与界面「解析入库」同一条入队路径；代办不置顶；解析状态以平台队列为准",
+    缺口: [],
+    空原因: null,
+    出处:
+      数据.材料id === undefined
+        ? []
+        : [{ 事实: `材料「${文件名}」：${数据.结果}`, 代表: 数据.材料id, 可下钻: "query_rows" }],
+    下一步: [],
+  }
+}
+
+function 不能解析结果(说明: string): 工具结果 {
+  return 入队信封({ 结果: "不能解析", 说明 }, `不能解析：${说明}`, "")
+}
+
+/**
+ * 把「材料/」下一份材料送入解析队列（019 FR-026～FR-030）。
+ *
+ * 与界面「解析入库」共用 `file.ts` 的 `入队材料`（状态机、指纹、留痕全由它决定）；
+ * 本函数只做归属 / 冻结 / 可读性闸与结果措辞，**不另写一套入队矩阵**（`#002-06`）。
+ *
+ * - **不传 `置顶`**：置顶只属于人工点的那一下，代办保持 FIFO（FR-027）。
+ * - **`by = 身份.userId`**：共享项目里 `queued_by` 是**操作人**，不是目录属主（FR-028）。
+ * - **不可解析扩展名是正常结果**（`不能解析` + 可读原因），不是系统错（FR-030）。
+ *
+ * 本工具**有意不加入** `写工具名`：HTTP 的「解析入库」（`case-parse.ts` 用 `成员角色`）是
+ * 成员级；加入属主门会造出「界面能点、AI 不能办」的第二套口径（同 `move_material` 的
+ * 有意例外）。`写工具名` 注释里「新增写工具必须加一行」**不**适用于它。
+ */
+export async function enqueue_ingest(
+  ctx: 工具上下文,
+  args: { 材料: string; 强制?: boolean },
+): Promise<工具结果> {
+  // ① 归档冻结：在任何文件系统访问之前（`archiveStatesOf` 的键缺席 = 未归档；`frozen` 只有一处判据）。
+  const 归档 = await archiveStatesOf(ctx.db, [ctx.身份.projectId])
+  if (ProjectMembership.frozen(归档.get(ctx.身份.projectId)?.archived ?? false)) {
+    throw new 工具错误("forbidden", "项目已归档，不能改动")
+  }
+
+  // ② 项目根恒按**属主**拼：共享项目的文件在属主沙箱里，按调用者拼会找不到。
+  const 属主 = await 项目属主(ctx.db, ctx.身份.userId, ctx.身份.projectId)
+  const 项目根 = projectDirectory(移动沙箱根(ctx), 属主, ctx.身份.projectId)
+
+  // ③ 词法越界（不把绝对路径回显给模型）。
+  const 绝对 = inside(项目根, args.材料)
+  if (绝对 === undefined) throw new 工具错误("bad_input", "路径越出项目目录")
+  const 项目相对 = 归一相对(项目根, 绝对)
+
+  // ④ 顶层必须是「材料/」。
+  if ((项目相对.split(/[\\/]/)[0] ?? "") !== 材料目录名)
+    throw new 工具错误("bad_input", `只能对「${材料目录名}/」下的文件发起解析`)
+
+  // ⑤ 解析方式必须在白名单里：不是错误，是可读的「不能解析」（FR-030）。
+  if (解析方式(项目相对) === undefined) {
+    const 扩展 = extname(项目相对) || "无扩展名"
+    return 不能解析结果(`这类文件不支持解析（${扩展}）`)
+  }
+
+  // ⑥–⑧ 读盘闸复用 `file.ts` 的同一条 helper（`#002-06`）：`不跟链接` 保住「链接本身不是
+  // 普通文件」，`原因` 只在失败时用来映射措辞——lstat / realInside / readFile 的顺序与判据
+  // 不再在工具层写第二份。
+  const 读 = await Effect.runPromise(
+    读项目内文件(移动沙箱根(ctx), 属主, ctx.身份.projectId, args.材料, { 不跟链接: true }),
+  )
+  if ("错误" in 读) {
+    if (读.原因 === "非普通文件") throw new 工具错误("bad_input", "文件不存在或不是普通文件")
+    if (读.错误 === LINK_ESCAPE) throw new 工具错误("bad_input", LINK_ESCAPE)
+    if (读.原因 === "读失败") throw new 工具错误("bad_input", "文件读不出来（可能已被移走）")
+    // 理论上到不了：③ 与 helper 的 `inside` 是同一判据；留 fail-closed 兜底，不臆造新文案。
+    throw new 工具错误("bad_input", 读.错误)
+  }
+  const 字节 = 读.字节
+
+  // 「重新解析」的措辞：判据复用 `该走哪个动作`（不在这里重写状态机）。只用于说明；
+  // 是否入队由 `入队材料` 内部按同一份判据决定。
+  const 原 = await getMaterialByFingerprint(ctx.db, ctx.身份.projectId, Hash.sha256(字节))
+
+  const 入队 = await 入队材料(ctx.db, {
+    root: 移动沙箱根(ctx),
+    project: 项目根,
+    target: 读.绝对,
+    bytes: 字节,
+    fileName: basename(项目相对),
+    by: ctx.身份.userId,
+    ...(args.强制 === true ? { force: true } : {}),
+    // 不传 `置顶`：代办不插队（FR-027）。
+  })
+  const 文件名 = basename(项目相对)
+  if (入队 === undefined) return 不能解析结果("平台没有把它认成可解析材料（项目归属或扩展名不满足）")
+
+  if (入队.enqueued) {
+    const 重新解析 = 原 !== undefined && 该走哪个动作(原.parseStatus, args.强制 === true) === "重新解析"
+    return 入队信封(
+      {
+        结果: "已入队",
+        材料id: 入队.materialId,
+        ...(重新解析 ? { 说明: `原状态为${原.parseStatus}，已按重新解析入队` } : {}),
+      },
+      `已入队：${文件名}`,
+      文件名,
+    )
+  }
+
+  // `enqueued:false` 时读回真实状态（四种结果的唯一判据，不猜）。
+  const 实际 = await getMaterial(ctx.db, ctx.身份.projectId, 入队.materialId)
+  if (实际 === undefined) throw new 工具错误("not_found", "入队后读不到这份材料")
+
+  if (实际.parseStatus === "已解析")
+    return 入队信封({ 结果: "已解析", 材料id: 实际.id }, `已解析：${文件名}`, 文件名)
+  if (实际.parseStatus === "排队中" || 实际.parseStatus === "解析中")
+    return 入队信封({ 结果: "排队中", 材料id: 实际.id }, `${实际.parseStatus}：${文件名}`, 文件名)
+  return 入队信封(
+    { 结果: "排队中", 说明: `当前状态：${实际.parseStatus}`, 材料id: 实际.id },
+    `排队中（当前状态：${实际.parseStatus}）：${文件名}`,
+    文件名,
+  )
+}
+
+/**
+ * 严格 UTF-8 + 无 NUL 的文本判定（019 FR-034）。**不是文本就返回 `undefined`**，由调用方
+ * 映射成 `bad_input`——产物登记不碰二进制，也不许让解码异常冒成 `tool_failed`。
+ */
+function 严格文本(字节: Buffer): string | undefined {
+  try {
+    const 正文 = new TextDecoder("utf-8", { fatal: true }).decode(字节)
+    return 正文.includes("\u0000") ? undefined : 正文
+  } catch {
+    return undefined
+  }
+}
+
+interface 登记产物数据 {
+  登记: number
+  删除: number
+  跳过: Array<{ 原文: string; 原因: string }>
+  材料id?: string
+}
+
+/**
+ * 把 AI 产出的成品正文里的 `[[fact:…]]` 引用登记进 `case_citation`（019 FR-031～FR-034）。
+ *
+ * 与界面「保存产物」共用 `case-artifact-citations.ts` 的 `登记产物引用`（指纹、删旧重建、
+ * 跳过语义全由它决定）；本函数只做归属 / 冻结 / 可读性 / 文本闸，**不另写一套登记矩阵**
+ * （`LEARNINGS #002-06`）。
+ *
+ * - 产物可以在项目内**任意位置**（`研判/`、`侦查/`……），不像 `enqueue_ingest` 要求 `材料/`。
+ * - 读盘复用 `file.ts` 的 `读项目内文件(…, { 不跟链接: true })`：lstat / realInside / readFile
+ *   的顺序与文案不在工具层再写一份（`#002-06`）。
+ * - 无法识别的事实进 `跳过`、整体仍成功（FR-033）；非文本才是 `bad_input`（FR-034）。
+ * - **不加入 `写工具名`**：与 HTTP 产物登记出口同口径（成员级），理由同 `enqueue_ingest`。
+ */
+export async function register_artifact(
+  ctx: 工具上下文,
+  args: { 产物: string },
+): Promise<工具结果> {
+  // ① 归档冻结：在任何文件系统访问之前。
+  const 归档 = await archiveStatesOf(ctx.db, [ctx.身份.projectId])
+  if (ProjectMembership.frozen(归档.get(ctx.身份.projectId)?.archived ?? false)) {
+    throw new 工具错误("forbidden", "项目已归档，不能改动")
+  }
+
+  // ② 项目根恒按**属主**拼（共享项目的文件在属主沙箱里，按调用者拼会找不到）。
+  const 属主 = await 项目属主(ctx.db, ctx.身份.userId, ctx.身份.projectId)
+  const 项目根 = projectDirectory(移动沙箱根(ctx), 属主, ctx.身份.projectId)
+
+  // ③ 词法越界（不把绝对路径回显给模型）。
+  const 绝对 = inside(项目根, args.产物)
+  if (绝对 === undefined) throw new 工具错误("bad_input", "路径越出项目目录")
+  const 项目相对 = 归一相对(项目根, 绝对)
+
+  // ⑥–⑧ 读盘闸复用 `file.ts` 的同一条 helper（`#002-06`），映射文案与 `enqueue_ingest` 逐字一致。
+  const 读 = await Effect.runPromise(
+    读项目内文件(移动沙箱根(ctx), 属主, ctx.身份.projectId, args.产物, { 不跟链接: true }),
+  )
+  if ("错误" in 读) {
+    if (读.原因 === "非普通文件") throw new 工具错误("bad_input", "文件不存在或不是普通文件")
+    if (读.错误 === LINK_ESCAPE) throw new 工具错误("bad_input", LINK_ESCAPE)
+    if (读.原因 === "读失败") throw new 工具错误("bad_input", "文件读不出来（可能已被移走）")
+    // 理论上到不了：③ 与 helper 的 `inside` 是同一判据；留 fail-closed 兜底，不臆造新文案。
+    throw new 工具错误("bad_input", 读.错误)
+  }
+
+  // 4′ 文本闸：严格 UTF-8 解码成功且不含 NUL。放在读盘之后（要先有字节才能判），
+  // 但仍在本函数里、在写库之前——非文本不碰库。
+  const 正文 = 严格文本(读.字节)
+  if (正文 === undefined) throw new 工具错误("bad_input", "只登记文本产物（这份文件不是可读文本）")
+
+  // 登记复用既有出口：幂等（同路径同内容 ⇒ 删旧重建）、跳过语义都由它保证。
+  const 登记结果 = await 登记产物引用(ctx.db, {
+    projectId: ctx.身份.projectId,
+    path: 项目相对,
+    content: 正文,
+  })
+
+  const 文件名 = basename(项目相对)
+  const 跳过 = 登记结果.跳过.map((条) => ({ 原文: 条.原文, 原因: 条.原因 }))
+  const 数据: 登记产物数据 = {
+    登记: 登记结果.登记,
+    删除: 登记结果.删除,
+    跳过,
+    ...(登记结果.材料id === null ? {} : { 材料id: 登记结果.材料id }),
+  }
+  // 契约 §5.2：正文一个标记都没有时仍是成功（数据非空、空原因 null），摘要说清「没得登记」。
+  const 摘要 =
+    登记结果.材料id === null && 登记结果.登记 === 0 && 跳过.length === 0
+      ? "没有可登记的引用标记"
+      : `已登记 ${登记结果.登记} 条引用，清理旧引用 ${登记结果.删除} 条，跳过 ${跳过.length} 条`
+
+  return {
+    摘要,
+    数据,
+    口径: "同一路径同一正文幂等；旧引用先清后建；跳过项不影响整体成功",
+    缺口: [],
+    空原因: null,
+    // 契约 §5.2：`登记产物引用` 只回材料 id、不提供事实 id，而 `get_citation` 的入参是
+    // `{事实类型, 事实id}` ⇒ 这里**不指向它**（否则是给模型的 `not_found` 陷阱）。
+    // `代表` 留材料 id 作为线索（没有产物行时留空串），`可下钻` 恒 null（`#002-06` 同源判据）。
+    出处: [
+      {
+        事实: `产物「${文件名}」登记了 ${登记结果.登记} 条事实引用`,
+        代表: 登记结果.材料id ?? "",
+        可下钻: null,
+      },
+    ],
+    下一步: [],
   }
 }
 

@@ -31,7 +31,9 @@ import {
 import type { BackupJob, BackupPreview, BackupSnapshot, BackupSnapshotDetail } from "@/project/openhive-backup"
 import { type ProjectData } from "@/project/project-data"
 import {
+  文件清单请求,
   请求文件清单,
+  projectFiles,
   set文件清单请求,
   setProjectFiles,
   set项目文件被截断,
@@ -7149,5 +7151,346 @@ describe("016 组件接进工作台（T021 / R3b 注入缝）", () => {
       setCurrentProject(undefined)
       setProjectFiles(undefined)
     }
+  })
+})
+
+/**
+ * **首页槽接案件概览**（019 US1 / T005，契约 `frontend-seams.md` §2）。
+ *
+ * 判据只有一条：`是案件项目(清单)`（清单含 `案件信息.md`）。这一节钉的是**接线**：
+ * 传送进来的上游路由页在中栏**不再出现**（不是被盖住、藏起来），普通项目则一字不动。
+ *
+ * ⚠️ 清单是**模块级缝**：`setCurrentProject` 必须**先**写（换项目那一刻 effect 会清一次清单），
+ * 之后才 `setProjectFiles`——顺序反过来会被清掉（同本文件 822 行那条注释）。
+ */
+describe("首页槽接案件概览（019 T005）", () => {
+  beforeEach(() => {
+    setCurrentProject(undefined)
+    setProjectFiles(undefined)
+    set文件清单请求(0)
+  })
+
+  /** 概览在不在？——返回**布尔**（`#013-12`：断节点会把整轮测试挂哑）。 */
+  const 概览在 = (host: HTMLElement) => host.querySelector("[data-component='case-overview']") !== null
+  const 有文本 = (host: HTMLElement, 文本: string) => (host.textContent ?? "").includes(文本)
+
+  test("首页可见 + 清单含「案件信息.md」⇒ 中栏换成案件概览，上游页面不再出现", async () => {
+    const host = mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["案件信息.md", "01-展示区/案件索引.md"])
+    await 冲一遍()
+
+    expect(概览在(host)).toBe(true)
+    expect(有文本(host, "上游路由页")).toBe(false)
+  })
+
+  test("普通项目（清单不含「案件信息.md」）⇒ 中栏保持上游页面", async () => {
+    const host = mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["资料/话单.csv"])
+    await 冲一遍()
+
+    expect(概览在(host)).toBe(false)
+    expect(有文本(host, "上游路由页")).toBe(true)
+  })
+
+  test("清单未回 + 首页可见 ⇒ 上游页面原样，并拨一次清单请求", async () => {
+    const 之前 = 文件清单请求()
+    const host = mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)
+    // 有当前项目才拨号（fix round 1 的项目守卫）：没有项目时清单取来也没处放。
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+
+    expect(概览在(host)).toBe(false)
+    expect(有文本(host, "上游路由页")).toBe(true)
+    expect(文件清单请求() - 之前).toBe(1)
+  })
+
+  test("不传 首页可见 ⇒ 与今天一致：上游页面原样，不出现案件概览", async () => {
+    const host = mount(() => <WorkspaceEntry>上游路由页</WorkspaceEntry>)
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["案件信息.md", "01-展示区/案件索引.md"])
+    await 冲一遍()
+
+    expect(概览在(host)).toBe(false)
+    expect(有文本(host, "上游路由页")).toBe(true)
+  })
+
+  /**
+   * **Critical 回归（fix round 1）**：首页拨号让清单 effect 在**同一键**上重跑时，不许把这一份
+   * 在飞的树回包作废。
+   *
+   * 旧判据是「effect 重跑 ⇒ 上一轮回包作废」（effect 内的 `onCleanup`）。真实链：
+   * 切到 p2 ⇒ 文件 effect 为 p2 注册请求 ⇒ T005 首页看到 `projectFiles === undefined` 拨号
+   * （`文件清单请求()+1`）⇒ 文件 effect 在同一键上再跑一遍：cleanup 先置 `作废=true`，随后
+   * `这一份 === 上次取的清单` 提前 return（不重发）⇒ **p2 自己的回包被自己这一趟掐死**，
+   * `projectFiles` 永远 `undefined`。
+   *
+   * 这里用可控的 `首页可见` 信号把拨号放进**独立批次**（挂载时 false、请求在飞后置 true），
+   * 避免依赖「同一个 signal 的两个 effect 谁先跑」这种调度顺序——那种写法实测会因时序时红时绿。
+   * 新判据是「键是否仍最新」：键变（切项目 / 重取）才丢回包，同键重跑不丢。
+   */
+  test("Critical 回归：首页拨号触发的同键重跑不掐死在飞的 p2 清单", async () => {
+    const [首页, set首页] = createSignal(false)
+    const 回包 = new Map<string, (树: { paths: readonly string[]; truncated: boolean }) => void>()
+    const { data, 记 } = 假数据源({
+      tree: (id) =>
+        new Promise((resolve) => {
+          回包.set(id, resolve)
+        }),
+    })
+    const host = mount(() => (
+      <WorkspaceEntry projectData={data} 首页可见={() => 首页()}>
+        上游路由页
+      </WorkspaceEntry>
+    ))
+    // ⚠️ 必须**离开「文件」页签**：停在文件页签时按需取数本来就发（`要看` 的第一支为真、短路掉
+    // `文件清单请求()` 的读取），本 effect 不会订阅拨号信号 ⇒ 复现不出真实链（实测恒绿）。
+    // 首页路径的常态正是「不在文件页签」，清单只能靠 T005 这一拨。
+    host.querySelector<HTMLElement>("[data-slot='sidebar-tab'][data-tab='session']")!.click()
+    await 冲一遍()
+
+    setCurrentProject({ id: "p1", name: "甲" })
+    await 冲一遍()
+    // 不在文件页签 ⇒ 进门那一下不发；首页此时才可见 ⇒ 拨号 ⇒ 文件 effect 为 p1 发请求。
+    set首页(true)
+    await 冲一遍()
+    expect(记.files).toEqual(["p1"]) // 前置：p1 的树请求确实发出去了
+    回包.get("p1")!({ paths: ["甲.txt"], truncated: false })
+    await 冲一遍()
+    expect(projectFiles()).toEqual(["甲.txt"]) // 前置：p1 清单已落地
+
+    setCurrentProject({ id: "p2", name: "乙" })
+    await 冲一遍()
+    // 前置：切项目后 p2 也发了请求，且清单被清空（首页拨号的前提）。
+    expect(记.files).toEqual(["p1", "p2"])
+    expect(projectFiles()).toBeUndefined()
+
+    // 清空清单那一下让 T005 在同一批次里再拨一次号（`首页可见` 仍真、清单已 undefined），
+    // 文件 effect 因此在**同一键**上重跑：旧实现在这里先把 p2 的回包作废，再提前 return。
+    回包.get("p2")!({ paths: ["乙.txt"], truncated: false })
+    await 冲一遍()
+
+    expect(记.files).toEqual(["p1", "p2"]) // 同键 ⇒ 不重发（旧实现也一样，不能只断这个）
+    expect(projectFiles()).toEqual(["乙.txt"])
+  })
+
+  /**
+   * **不重挂**（fix round 1）：清单落地不得重跑 children 取值。
+   *
+   * 普通项目停在首页时，`首页可见` 恒真、清单会从 `undefined` 变成实体；旧写法把 IIFE 直接放在
+   * 槽里，children getter 因此订阅了 `projectFiles` ⇒ 每次清单变化都新建一次 `<计数子/>` ⇒ 重挂。
+   * keyed `Show` 的 `when` 是**稳定 id**（普通项目恒 `undefined`），清单变化不触发 children。
+   */
+  test("普通项目：清单从 undefined 落地不重挂 children", async () => {
+    let 挂载次数 = 0
+    const 计数子 = () => {
+      onMount(() => {
+        挂载次数 += 1
+      })
+      return <div>上游路由页</div>
+    }
+    const host = mount(() => (
+      <WorkspaceEntry 首页可见={() => true}>
+        <计数子 />
+      </WorkspaceEntry>
+    ))
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    const 初 = 挂载次数
+    expect(初).toBe(1) // 前置：只挂了一次
+
+    setProjectFiles(["资料/话单.csv"])
+    await 冲一遍()
+
+    expect(挂载次数).toBe(初)
+    expect(有文本(host, "上游路由页")).toBe(true)
+  })
+
+  /**
+   * **接线（端到端）**：首页读到真索引（`loadFile` 注入）⇒ 就绪；点相对链接 ⇒ 中栏开出 tab。
+   *
+   * 这条把 T004（四态与渲染）、T006（相对链接回调）与 T005（槽位接线）串起来钉一次——单条
+   * 用例各自绿过，接线断了仍可能全绿。
+   */
+  test("案件项目首页：索引就绪后点相对链接 ⇒ 中栏开出该文件 tab", async () => {
+    const loadFile = async (path: string) => {
+      if (path === "01-展示区/案件索引.md") {
+        return { type: "text" as const, content: "# 案件索引\n\n[材料](../材料/x.md)" }
+      }
+      return undefined
+    }
+    const host = mount(() => (
+      <WorkspaceEntry 首页可见={() => true} loadFile={loadFile}>
+        上游路由页
+      </WorkspaceEntry>
+    ))
+    setCurrentProject({ id: "p1", name: "专案" })
+    setProjectFiles(["案件信息.md", "01-展示区/案件索引.md", "材料/x.md"])
+
+    const 概览态 = () => host.querySelector("[data-component='case-overview']")?.getAttribute("data-state")
+    await 等到(() => 概览态() === "就绪")
+    expect(概览态()).toBe("就绪")
+    expect(有文本(host, "上游路由页")).toBe(false)
+
+    await 等到(() => host.querySelector("[data-component='case-overview'] a") !== null)
+    const 链接 = [...host.querySelectorAll<HTMLAnchorElement>("[data-component='case-overview'] a")].find(
+      (a) => a.textContent === "材料",
+    )
+    expect(链接 !== undefined).toBe(true) // 护栏：链接在，后面的点击才说明问题
+    链接!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 冲一遍()
+
+    expect(tabTitles(host)).toContain("x.md")
+  })
+
+  /**
+   * **Windows 真栈形态**：内核 `filesystem.ts:101` 用 `path.sep` 上交清单项，
+   * `openhive-project-tree.test.ts:305` 已用 `dist\\` / `sub\\话单.txt` 钉住该契约。
+   * 首页的 `索引存在` 与链接的清单闸都必须按同一份清单判，不能要求 `/`——
+   * 上面那几条用 `/` 的夹具只是测试假设，覆盖不到部署 OS。
+   */
+  test("案件项目首页（Windows 形清单）：索引在 ⇒ 就绪，不再误报未生成", async () => {
+    const loadFile = async () => ({ type: "text" as const, content: "# 案件索引\n" })
+    const host = mount(() => (
+      <WorkspaceEntry 首页可见={() => true} loadFile={loadFile}>
+        上游路由页
+      </WorkspaceEntry>
+    ))
+    setCurrentProject({ id: "p1", name: "专案" })
+    setProjectFiles(["案件信息.md", "01-展示区\\案件索引.md"])
+
+    const 概览态 = () => host.querySelector("[data-component='case-overview']")?.getAttribute("data-state")
+    await 等到(() => 概览态() === "就绪")
+    expect(概览态()).toBe("就绪")
+    // 反向守卫：不是「不存在」那一态的文案（`#013-12`：DOM 判断用布尔，不靠节点相等）。
+    expect(有文本(host, "还没有生成索引")).toBe(false)
+  })
+
+  test("案件项目首页（Windows 形清单）：点相对链接 ⇒ 中栏开出 tab", async () => {
+    const loadFile = async (path: string) => {
+      if (path === "01-展示区/案件索引.md") {
+        return { type: "text" as const, content: "# 案件索引\n\n[材料](../材料/x.md)" }
+      }
+      return undefined
+    }
+    const host = mount(() => (
+      <WorkspaceEntry 首页可见={() => true} loadFile={loadFile}>
+        上游路由页
+      </WorkspaceEntry>
+    ))
+    setCurrentProject({ id: "p1", name: "专案" })
+    setProjectFiles(["案件信息.md", "01-展示区\\案件索引.md", "材料\\x.md"])
+
+    const 概览态 = () => host.querySelector("[data-component='case-overview']")?.getAttribute("data-state")
+    await 等到(() => 概览态() === "就绪")
+    expect(概览态()).toBe("就绪")
+
+    await 等到(() => host.querySelector("[data-component='case-overview'] a") !== null)
+    const 链接 = [...host.querySelectorAll<HTMLAnchorElement>("[data-component='case-overview'] a")].find(
+      (a) => a.textContent === "材料",
+    )
+    // 护栏：链接在，后面的点击才说明问题（不在就先红在护栏上，而不是静默跳过）。
+    expect(链接 !== undefined).toBe(true)
+    链接!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 冲一遍()
+
+    expect(tabTitles(host)).toContain("x.md")
+  })
+
+  test("无当前项目 + 首页可见 ⇒ 不拨清单请求", async () => {
+    const 之前 = 文件清单请求()
+    mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)
+    await 冲一遍()
+
+    expect(文件清单请求() - 之前).toBe(0)
+  })
+})
+
+/**
+ * 左栏案件动作条（019 T008 / US3，契约 `frontend-seams.md` §2）。
+ *
+ * 三件事必须一起成立，缺一件就是「看着有、其实不对」：
+ * ① 只在**案件项目**（清单含 `案件信息.md`，判据复用 `是案件项目`）且**注入了 `caseAction`** 时画；
+ * ② 三个按钮的 `data-action` / 文字 / 回调话术都来自 `case-actions.ts` 的唯一出处；
+ * ③ 位置在锚点行之后、**任何滚动容器之外**——打开文件后动作条仍常驻（FR-010）。
+ *
+ * ⚠️ 清单是模块级缝：先 `setCurrentProject`、冲刷（换项目会清一次清单），再 `setProjectFiles`
+ * （顺序同上面 T005 那一节）。
+ */
+describe("左栏案件动作条（019 T008）", () => {
+  beforeEach(() => {
+    setCurrentProject(undefined)
+    setProjectFiles(undefined)
+  })
+
+  const 动作条 = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-component='case-actions']")
+  const 按钮们 = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLButtonElement>("[data-component='case-actions'] [data-action]")]
+
+  /** 把左栏摆成「案件项目」：先有项目、冲刷，再写清单（换项目那一下会清清单）。 */
+  async function 摆成案件项目() {
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["案件信息.md", "资料/话单.csv"])
+    await 冲一遍()
+  }
+
+  test("案件项目 + caseAction ⇒ 三个按钮按序出现，data-action 与文字正确", async () => {
+    const host = mount(() => <WorkspaceEntry caseAction={() => {}}>中栏</WorkspaceEntry>)
+    await 摆成案件项目()
+
+    expect(动作条(host) === null).toBe(false)
+    expect(按钮们(host).map((按钮) => 按钮.dataset.action)).toEqual(["收口", "归档", "刷新索引"])
+    expect(按钮们(host).map((按钮) => 按钮.textContent?.trim())).toEqual(["收口", "归档", "刷新索引"])
+  })
+
+  test("逐个点击 ⇒ 回调恰好一次、参数是常量话术（归档带 材料/00-待归档/）", async () => {
+    const 收到: string[] = []
+    const host = mount(() => <WorkspaceEntry caseAction={(话术) => 收到.push(话术)}>中栏</WorkspaceEntry>)
+    await 摆成案件项目()
+
+    for (const 按钮 of 按钮们(host)) 按钮.click()
+    await 冲一遍()
+
+    expect(收到).toEqual(["收口", "归档 材料/00-待归档/", "刷新索引"])
+  })
+
+  test("普通项目（清单不含「案件信息.md」）⇒ 不出现动作条", async () => {
+    const host = mount(() => <WorkspaceEntry caseAction={() => {}}>中栏</WorkspaceEntry>)
+    setCurrentProject({ id: "p1", name: "专案" })
+    await 冲一遍()
+    setProjectFiles(["资料/话单.csv"])
+    await 冲一遍()
+
+    expect(动作条(host) === null).toBe(true)
+  })
+
+  test("caseAction 省略 ⇒ 案件项目也不画动作条（裸挂/无注入零影响）", async () => {
+    const host = mount(() => <WorkspaceEntry>中栏</WorkspaceEntry>)
+    await 摆成案件项目()
+
+    expect(动作条(host) === null).toBe(true)
+  })
+
+  test("动作条在 project-sidebar 内、锚点行之后、且不是任何滚动容器的后代", async () => {
+    const host = mount(() => <WorkspaceEntry caseAction={() => {}}>中栏</WorkspaceEntry>)
+    await 摆成案件项目()
+
+    const 条 = 动作条(host)
+    // 护栏：存在性先立住，后面的归属断言才有意义（`#013-12`：节点断言用布尔比较）。
+    expect(条 === null).toBe(false)
+    const 侧栏 = host.querySelector<HTMLElement>("[data-component='project-sidebar']")
+    const 锚点 = host.querySelector<HTMLElement>("[data-component='project-anchor']")
+    // 锚点存在性也先立住：缺失时 `indexOf` 返回 -1，下面的次序断言会恒真（`#013-12`）。
+    expect(锚点 === null).toBe(false)
+    expect(侧栏?.contains(条) === true).toBe(true)
+    const 层 = [...(侧栏?.children ?? [])]
+    expect(层.indexOf(条!)).toBeGreaterThan(层.indexOf(锚点!))
+    // 文件树 pane 是 `overflow-y-auto`；动作条不得落在任何滚动容器里，否则滚走就看不见了。
+    expect(条!.closest(".overflow-y-auto") === null).toBe(true)
   })
 })

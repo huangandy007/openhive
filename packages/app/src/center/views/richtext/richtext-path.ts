@@ -24,7 +24,8 @@ export function 引用路径(当前文件: string, href: string): string | undef
 
   const 从根 = 路径.startsWith("/")
   const 去点 = (从根 ? 路径.slice(1) : 路径).replace(/^\.\//, "").replace(/\\/g, "/")
-  const 目录 = 从根 ? "" : 当前文件.split("/").slice(0, -1).join("/")
+  // `当前文件` 可能原样来自服务端清单（Windows 上 `path.sep` ⇒ `\`），基准目录同样要归一。
+  const 目录 = 从根 ? "" : 当前文件.replace(/\\/g, "/").split("/").slice(0, -1).join("/")
   const 段 = [...(目录 === "" ? [] : 目录.split("/")), ...去点.split("/")]
   const 结果: string[] = []
   for (const 一 of 段) {
@@ -47,7 +48,8 @@ export function 引用路径(当前文件: string, href: string): string | undef
  * `卷宗/卷宗/附件/图.png`。插入引用时在这里反算一次，写下去的就是 `附件/图.png`。
  */
 export function 相对引用(当前文件: string, 目标: string): string {
-  const 段 = (path: string) => path.split("/").filter((一) => 一 !== "" && 一 !== ".")
+  // 两侧都可能原样来自 Windows 清单（`\`）；输出固定是 Markdown 的 `/` 写法。
+  const 段 = (path: string) => path.split(/[\\/]/).filter((一) => 一 !== "" && 一 !== ".")
   const 目录 = 段(当前文件).slice(0, -1)
   const 目标段 = 段(目标)
   let 同 = 0

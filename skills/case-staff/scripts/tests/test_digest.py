@@ -53,6 +53,7 @@ BASE = datetime.date(2026, 11, 27)
 BASE_TEXT = "2026-11-27"
 DASHBOARD = "专案协同/00-协同台账.md"
 INDEX = "01-展示区/案件索引.md"
+BOARD = "01-展示区/看板.html"
 STAGE_HEADER = (
     "阶段",
     "状态",
@@ -182,6 +183,25 @@ def d_row_at(did, path, review_time="", status="已签发", name="文书"):
     return "| " + " | ".join(cells) + " |"
 
 
+Z_LEDGER = "摘录/00-材料摘录台账.md"
+
+
+def z_row_at(zid, status="草稿"):
+    """Z 行：九列顺序与 ``constants.Z_HEADER`` 一致（`#013-07` 喂真行原文）。"""
+    cells = [
+        zid,
+        "M001",
+        "言词",
+        "2026-11-27",
+        "张三",
+        "张三称当日收到转账",
+        "询问笔录第3页第2段",
+        "待评估",
+        status,
+    ]
+    return "| " + " | ".join(cells) + " |"
+
+
 def set_file_mtime(path, date):
     """把文件 mtime 固定到某日中午（避开时区跨日）。"""
     stamp = datetime.datetime(date.year, date.month, date.day, 12, 0).timestamp()
@@ -246,7 +266,7 @@ class IndexCollectTestBase(DigestTestBase):
 
 
 class DigestIndexRowsTest(IndexCollectTestBase):
-    """T008：九行数量、八行构成之和、人员四值、文书按路径二级目录。"""
+    """T008/T012：十行数量、九行构成之和、人员四值、文书按路径二级目录。"""
 
     def seed(self):
         append_row(self.root, M_LEDGER, m_row_at("M001", "2026-11-25", "已归档"))
@@ -266,17 +286,17 @@ class DigestIndexRowsTest(IndexCollectTestBase):
         append_row(self.root, D_LEDGER, d_row_at("D003", "文书/内部审批/审批表.md"))
         self.make_workspace_dir("2026-11-29-会话甲")
 
-    def test_nine_rows_with_fixture_counts(self):
+    def test_ten_rows_with_fixture_counts(self):
         self.seed()
         collected = self.collect()
         rows = collected["index_rows"]
         self.assertEqual(
-            ["材料", "证据", "研判", "线索", "印证", "任务", "人员", "文书", "工作区"],
+            ["材料", "证据", "研判", "线索", "印证", "任务", "人员", "摘录", "文书", "工作区"],
             list(rows),
         )
         self.assertEqual(
             {"材料": 2, "证据": 2, "研判": 1, "线索": 1, "印证": 1, "任务": 1,
-             "人员": 4, "文书": 3},
+             "人员": 4, "摘录": 0, "文书": 3},
             {name: rows[name]["总"] for name in rows if name != "工作区"},
         )
         self.assertEqual(1, rows["工作区"]["文件夹数"])
@@ -288,10 +308,10 @@ class DigestIndexRowsTest(IndexCollectTestBase):
         self.assertEqual("材料/00-材料登记表.md", rows["材料"]["入口"])
         self.assertEqual("文书/00-文书登记表.md", rows["文书"]["入口"])
 
-    def test_composition_sums_equal_totals_for_eight_rows(self):
+    def test_composition_sums_equal_totals_for_nine_rows(self):
         self.seed()
         rows = self.collect()["index_rows"]
-        for name in ("材料", "证据", "研判", "线索", "印证", "任务", "人员", "文书"):
+        for name in ("材料", "证据", "研判", "线索", "印证", "任务", "人员", "摘录", "文书"):
             self.assertEqual(
                 rows[name]["总"],
                 sum(rows[name]["构成"].values()),
@@ -392,6 +412,64 @@ class DigestIndexRowsTest(IndexCollectTestBase):
             "unclosed",
         ):
             self.assertIn(key, collected)
+
+
+class DigestExcerptIndexTest(IndexCollectTestBase):
+    """T012 / US4：索引统计接摘录台账 Z（data-model §2.5）。"""
+
+    def seed_z(self, count=5):
+        for index in range(1, count + 1):
+            append_row(self.root, Z_LEDGER, z_row_at("Z%03d" % index))
+
+    def test_index_row_after_people_with_total_and_composition(self):
+        self.seed_z()
+        rows = self.collect()["index_rows"]
+        labels = list(rows)
+        self.assertEqual("人员", labels[labels.index("摘录") - 1])
+        self.assertEqual("文书", labels[labels.index("摘录") + 1])
+        self.assertEqual(
+            {
+                "总": 5,
+                "构成": {"草稿": 5, "已核对": 0},
+                "入口": Z_LEDGER,
+            },
+            rows["摘录"],
+        )
+
+    def test_render_index_shows_excerpt_row_in_units_of_entries(self):
+        self.seed_z()
+        collected = self.collect()
+        body = digest._render_index("2026-11-29 10:00", collected).splitlines()
+        self.assertIn(
+            "| 摘录 | 5 条 | 草稿 5 / 已核对 0 "
+            "| [`摘录/00-材料摘录台账.md`](../摘录/00-材料摘录台账.md) |",
+            body,
+        )
+
+    def test_json_index_section_derives_excerpt_total(self):
+        self.seed_z()
+        code, payload, _stderr = self.payload()
+        self.assertEqual(0, code)
+        self.assertEqual(
+            {"总": 5, "构成": {"草稿": 5, "已核对": 0}},
+            payload["index_sections"]["摘录"],
+        )
+
+    def test_missing_z_exits_2_and_leaves_both_artifacts_untouched(self):
+        os.remove(project_path(self.root, Z_LEDGER))
+        write_text(project_path(self.root, DASHBOARD), "OLD-DASHBOARD\n")
+        write_text(project_path(self.root, INDEX), "OLD-INDEX\n")
+        before = snapshot(self.root)
+        code, payload, _stderr = self.payload()
+        self.assertEqual(2, code)
+        self.assertEqual(False, payload["ok"])
+        missing = [
+            item
+            for item in payload["errors"]
+            if item["code"] == "FILE_MISSING" and item["file"] == Z_LEDGER
+        ]
+        self.assertEqual(1, len(missing))
+        self.assertEqual(before, snapshot(self.root))
 
 
 class DigestTopicsTest(IndexCollectTestBase):
@@ -620,7 +698,7 @@ class DigestSectionsTest(DigestTestBase):
     def test_success_json_shape_is_exact(self):
         _code, payload, _stderr = self.payload()
         self.assertEqual(
-            {"ok", "path", "index", "date", "sections", "index_sections"},
+            {"ok", "path", "index", "board", "date", "sections", "index_sections"},
             set(payload),
         )
         self.assertEqual(INDEX, payload["index"])
@@ -713,9 +791,9 @@ class DigestItemsTest(DigestTestBase):
 
 
 class DigestLoadSourcesTest(DigestTestBase):
-    """``_load_sources`` 取数范围：8 张台账（T007 / US3）。"""
+    """``_load_sources`` 取数范围：9 张台账（T007/T012 / US3 / US4）。"""
 
-    def seed_eight_ledgers(self):
+    def seed_nine_ledgers(self):
         append_row(self.root, M_LEDGER, m_row(mid="M001"))
         append_row(self.root, M_LEDGER, m_row(mid="M002"))
         append_row(self.root, E_LEDGER, e_row(eid="E001"))
@@ -726,28 +804,29 @@ class DigestLoadSourcesTest(DigestTestBase):
         append_row(self.root, T_LEDGER, t_row(tid="T001"))
         append_row(self.root, P_LEDGER, p_row(pid="P001"))
         append_row(self.root, D_LEDGER, d_row(did="D001"))
+        append_row(self.root, Z_LEDGER, z_row_at("Z001"))
 
     def load(self):
         vctx = validate_case.Context(self.root, BASE)
         return digest._load_sources(vctx), vctx
 
-    def test_loads_all_eight_ledgers_with_row_counts(self):
-        self.seed_eight_ledgers()
+    def test_loads_all_nine_ledgers_with_row_counts(self):
+        self.seed_nine_ledgers()
         (ledgers, stages), _vctx = self.load()
-        self.assertEqual({"M", "E", "A", "L", "V", "T", "P", "D"}, set(ledgers))
+        self.assertEqual({"M", "E", "A", "L", "V", "T", "P", "D", "Z"}, set(ledgers))
         self.assertEqual(
-            {"M": 2, "E": 1, "A": 1, "L": 2, "V": 1, "T": 1, "P": 1, "D": 1},
+            {"M": 2, "E": 1, "A": 1, "L": 2, "V": 1, "T": 1, "P": 1, "D": 1, "Z": 1},
             {prefix: len(ledger.entries) for prefix, ledger in ledgers.items()},
         )
         self.assertEqual(STAGE_HEADER, stages.header)
         self.assertEqual(7, len(stages.entries))
 
     def test_missing_ledger_key_absent_without_raising(self):
-        self.seed_eight_ledgers()
+        self.seed_nine_ledgers()
         os.remove(project_path(self.root, A_LEDGER))
         (ledgers, stages), vctx = self.load()
         self.assertNotIn("A", ledgers)
-        self.assertEqual({"M", "E", "L", "V", "T", "P", "D"}, set(ledgers))
+        self.assertEqual({"M", "E", "L", "V", "T", "P", "D", "Z"}, set(ledgers))
         self.assertEqual(STAGE_HEADER, stages.header)
         self.assertEqual(7, len(stages.entries))
         self.assertTrue(
@@ -780,11 +859,11 @@ class DigestReadOnlyTest(DigestTestBase):
     def test_main_data_hashes_unchanged(self):
         write_text(project_path(self.root, "材料/00-待归档/未归档.txt"), "待归档\n")
         append_row(self.root, T_LEDGER, t_row(tid="T001", status="待办", deadline="2026-11-20"))
-        before = snapshot(self.root, skip=(DASHBOARD, INDEX))
+        before = snapshot(self.root, skip=(DASHBOARD, INDEX, BOARD))
         code, payload, _stderr = self.payload()
         self.assertEqual(0, code)
         self.assertTrue(payload["ok"])
-        after = snapshot(self.root, skip=(DASHBOARD, INDEX))
+        after = snapshot(self.root, skip=(DASHBOARD, INDEX, BOARD))
         self.assertEqual(before, after, msg="主数据文件哈希必须精确不变")
         self.assertTrue(os.path.isfile(project_path(self.root, DASHBOARD)))
         self.assertTrue(os.path.isfile(project_path(self.root, INDEX)))
@@ -904,6 +983,7 @@ class DigestDualWriteTest(DigestTestBase):
                 "印证",
                 "任务",
                 "人员",
+                "摘录",
                 "文书",
                 "工作区",
                 "待收口",
@@ -916,7 +996,7 @@ class DigestDualWriteTest(DigestTestBase):
         )
         self.assertEqual({"文件夹数": 0}, index_sections["工作区"])
         self.assertEqual(0, index_sections["待收口"])
-        for label in ("证据", "研判", "线索", "印证", "任务", "人员", "文书"):
+        for label in ("证据", "研判", "线索", "印证", "任务", "人员", "摘录", "文书"):
             self.assertEqual({"总", "构成"}, set(index_sections[label]), msg=label)
 
     def test_render_failure_writes_neither_and_keeps_old_files(self):
@@ -1086,30 +1166,31 @@ class DigestIndexRenderTest(IndexCollectTestBase):
         headings = [line[3:].strip() for line in text.splitlines() if line.startswith("## ")]
         self.assertEqual(self.INDEX_TITLES, headings)
 
-    def test_nine_rows_in_fixed_order_with_fixture_counts(self):
+    def test_ten_rows_in_fixed_order_with_fixture_counts(self):
         self.seed_full()
         body = self.block(self.render(), "一、家里有什么")
         self.assertEqual(
             [
                 "| 区 | 数量 | 构成 | 入口 |",
                 "|---|---|---|---|",
-                "| 材料 | 2 份 | 待归档 1 / 已归档 1 / 待归类 0 | `材料/00-材料登记表.md` |",
-                "| 证据 | 2 份 | 草稿 1 / 已确认 1 / 已排除 0 | `证据/证据索引.md` |",
-                "| 研判 | 1 条 | 新发现 0 / 分析中 1 / 已证实 0 / 已排除 0 / 待补证 0 | `研判/00-研判索引.md` |",
-                "| 线索 | 2 条 | 待核查 1 / 核查中 0 / 已证实 0 / 已排除 1 / 转研判 0 | `专案协同/04-线索流转/00-线索台账.md` |",
-                "| 印证 | 1 条 | 证实 1 / 证伪 0 / 部分证实 0 | `专案协同/05-印证核实/00-印证台账.md` |",
-                "| 任务 | 1 条 | 待办 1 / 进行中 0 / 已完成 0 / 已取消 0 | `专案协同/03-任务盯办/00-任务台账.md` |",
-                "| 人员 | 2 人 | 在逃 1 / 已到案 1 / 已处理 0 / 待定 0 | `专案协同/06-人员与组织/00-人员台账.md` |",
-                "| 文书 | 2 份 | 报捕 1 / 起诉 1 / 内部审批 0 | `文书/00-文书登记表.md` |",
+                "| 材料 | 2 份 | 待归档 1 / 已归档 1 / 待归类 0 | [`材料/00-材料登记表.md`](../材料/00-材料登记表.md) |",
+                "| 证据 | 2 份 | 草稿 1 / 已确认 1 / 已排除 0 | [`证据/证据索引.md`](../证据/证据索引.md) |",
+                "| 研判 | 1 条 | 新发现 0 / 分析中 1 / 已证实 0 / 已排除 0 / 待补证 0 | [`研判/00-研判索引.md`](../研判/00-研判索引.md) |",
+                "| 线索 | 2 条 | 待核查 1 / 核查中 0 / 已证实 0 / 已排除 1 / 转研判 0 | [`专案协同/04-线索流转/00-线索台账.md`](../专案协同/04-线索流转/00-线索台账.md) |",
+                "| 印证 | 1 条 | 证实 1 / 证伪 0 / 部分证实 0 | [`专案协同/05-印证核实/00-印证台账.md`](../专案协同/05-印证核实/00-印证台账.md) |",
+                "| 任务 | 1 条 | 待办 1 / 进行中 0 / 已完成 0 / 已取消 0 | [`专案协同/03-任务盯办/00-任务台账.md`](../专案协同/03-任务盯办/00-任务台账.md) |",
+                "| 人员 | 2 人 | 在逃 1 / 已到案 1 / 已处理 0 / 待定 0 | [`专案协同/06-人员与组织/00-人员台账.md`](../专案协同/06-人员与组织/00-人员台账.md) |",
+                "| 摘录 | 0 条 | 草稿 0 / 已核对 0 | [`摘录/00-材料摘录台账.md`](../摘录/00-材料摘录台账.md) |",
+                "| 文书 | 2 份 | 报捕 1 / 起诉 1 / 内部审批 0 | [`文书/00-文书登记表.md`](../文书/00-文书登记表.md) |",
                 "| 工作区 | 1 个文件夹 | 2026-11-29-会话甲（待归档） | `00-工作区/` |",
             ],
             body,
         )
 
-    def test_empty_project_keeps_nine_zero_rows(self):
+    def test_empty_project_keeps_ten_zero_rows(self):
         body = self.block(self.render(), "一、家里有什么")
         data_rows = body[2:]
-        self.assertEqual(9, len(data_rows))
+        self.assertEqual(10, len(data_rows))
         for row in data_rows:
             self.assertRegex(row, r"\| 0 (份|条|人|个文件夹) \|")
         self.assertIn("| 工作区 | 0 个文件夹 | 无 | `00-工作区/` |", body)
@@ -1125,13 +1206,72 @@ class DigestIndexRenderTest(IndexCollectTestBase):
             counts = [int(number) for number in re.findall(r"\d+", cells[2])]
             self.assertEqual(total, sum(counts), msg=row)
 
-    def test_every_entry_is_backticked_path_text(self):
+    def test_material_entry_cell_is_exact_relative_link(self):
+        """T007：材料行入口精确等于相对链接形态（契约 §5.3）。"""
+        self.seed_full()
+        body = self.block(self.render(), "一、家里有什么")
+        material = [
+            row for row in body[2:] if row.startswith("| 材料 |")
+        ]
+        self.assertEqual(1, len(material))
+        entry = [cell.strip() for cell in material[0].strip("|").split("|")][-1]
+        self.assertEqual(
+            "[`材料/00-材料登记表.md`](../材料/00-材料登记表.md)", entry
+        )
+
+    def test_seven_ledger_entries_are_relative_links(self):
+        """T007：七个台账行入口全是 ``../`` 形态（逐行断言）。"""
+        self.seed_full()
+        body = self.block(self.render(), "一、家里有什么")
+        entries = {
+            row.strip("|").split("|")[0].strip(): [
+                cell.strip() for cell in row.strip("|").split("|")
+            ][-1]
+            for row in body[2:]
+        }
+        for label, path in (
+            ("材料", "材料/00-材料登记表.md"),
+            ("证据", "证据/证据索引.md"),
+            ("研判", "研判/00-研判索引.md"),
+            ("线索", "专案协同/04-线索流转/00-线索台账.md"),
+            ("印证", "专案协同/05-印证核实/00-印证台账.md"),
+            ("任务", "专案协同/03-任务盯办/00-任务台账.md"),
+            ("人员", "专案协同/06-人员与组织/00-人员台账.md"),
+        ):
+            self.assertEqual("[`%s`](../%s)" % (path, path), entries[label], msg=label)
+
+    def test_workspace_entry_stays_plain_text(self):
+        """T007：工作区目录入口点不进，保持纯文本反引号（无 ``](``）。"""
+        self.seed_full()
+        body = self.block(self.render(), "一、家里有什么")
+        workspace = [
+            row for row in body[2:] if row.startswith("| 工作区 |")
+        ]
+        self.assertEqual(1, len(workspace))
+        entry = [cell.strip() for cell in workspace[0].strip("|").split("|")][-1]
+        self.assertEqual("`00-工作区/`", entry)
+        self.assertNotIn("](", entry)
+
+    def test_every_entry_is_link_or_plain_directory_text(self):
         self.seed_full()
         text = self.render()
         for row in self.block(text, "一、家里有什么")[2:]:
-            entry = [cell.strip() for cell in row.strip("|").split("|")][-1]
-            self.assertRegex(entry, r"^`[^`]+`$")
-        self.assertNotIn("](", text)
+            cells = [cell.strip() for cell in row.strip("|").split("|")]
+            entry = cells[-1]
+            if cells[0] == "工作区":
+                self.assertEqual("`00-工作区/`", entry)
+                self.assertNotIn("](", entry)
+            else:
+                self.assertRegex(entry, r"^\[`[^`]+`\]\(\.\./[^)]+\)$")
+
+    def test_block_two_dashboard_entry_is_relative_link(self):
+        """T007：第二段末行协同台账入口也走相对链接（前缀保留）。"""
+        self.seed_full()
+        body = self.block(self.render(), "二、要你处理")
+        self.assertIn(
+            "→ 详情见 [`专案协同/00-协同台账.md`](../专案协同/00-协同台账.md)",
+            body,
+        )
 
     def test_block_two_counts_and_closeout_annotation(self):
         self.seed_full()
@@ -1139,7 +1279,7 @@ class DigestIndexRenderTest(IndexCollectTestBase):
         self.assertEqual(
             [
                 "待决策 0 ｜ 逾期任务 0 ｜ 待核查线索 1 ｜ 待归档材料 1 ｜ 待收口 1（无收口记录）",
-                "→ 详情见 `专案协同/00-协同台账.md`",
+                "→ 详情见 [`专案协同/00-协同台账.md`](../专案协同/00-协同台账.md)",
             ],
             body,
         )

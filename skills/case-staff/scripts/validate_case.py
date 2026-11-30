@@ -37,7 +37,7 @@ except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     from lib import constants, tables
 
 # 目录白名单与「初始化模板文件」以初始化脚本的清单为唯一出处（data-model §1.1/§1.2），
-# 避免校验器里再抄一份 41 个目录。
+# 避免校验器里再抄一份 42 个目录。
 try:
     from scripts import init_case
 except ImportError:  # 直接以脚本方式执行
@@ -52,6 +52,10 @@ L_LEDGER = "专案协同/04-线索流转/00-线索台账.md"
 V_LEDGER = "专案协同/05-印证核实/00-印证台账.md"
 P_LEDGER = "专案协同/06-人员与组织/00-人员台账.md"
 D_LEDGER = "文书/00-文书登记表.md"
+# 019 data-model §2.4：摘录台账 Z（路径 / 表头 / 受控值以 constants 为唯一出处）。
+Z_LEDGER = constants.Z_LEDGER
+Z_HEADER = constants.Z_HEADER
+Z_ID = Z_HEADER[0]
 # FR-018：展示区索引（路径在本文件内定义，不反向导入 digest 的实现细节）。
 INDEX_FILE = "01-展示区/案件索引.md"
 # 页头第二行固定为 `> 生成于 … ｜ 数据基准 YYYY-MM-DD HH:MM ｜ …`（research R10）。
@@ -86,6 +90,7 @@ LEDGER_SPECS = (
     ("V", V_LEDGER, V_HEADER, "V编号"),
     ("P", P_LEDGER, P_HEADER, "P编号"),
     ("D", D_LEDGER, D_HEADER, "D编号"),
+    ("Z", Z_LEDGER, Z_HEADER, Z_ID),
 )
 
 REQUIRED_FILES = (
@@ -98,6 +103,7 @@ REQUIRED_FILES = (
     V_LEDGER,
     P_LEDGER,
     D_LEDGER,
+    Z_LEDGER,
 )
 
 STAGES = (
@@ -150,6 +156,15 @@ P_ID = P_HEADER[0]
 P_NAME = P_HEADER[1]
 P_ROLE = P_HEADER[3]
 P_STATUS = P_HEADER[5]
+# 摘录台账 Z 的列名同样从表头常量派生（#002-06：同一前提只留一处）。
+Z_M_REF = Z_HEADER[1]
+Z_TYPE = Z_HEADER[2]
+Z_FACT = Z_HEADER[5]
+Z_LOCATOR = Z_HEADER[6]
+Z_EVIDENCE_COLUMN = Z_HEADER[7]
+Z_STATUS = Z_HEADER[8]
+Z_STATUS_DRAFT = constants.Z_STATUSES[0]
+Z_STATUS_VERIFIED = constants.Z_STATUSES[1]
 
 # data-model §7「跨文档」：人员台账 ↔ 抓捕对象清单（12 列主表）。
 ARREST_LIST = "专案协同/07-抓捕筹备/00-抓捕对象清单.md"
@@ -994,6 +1009,91 @@ def check_bill_layout(ctx, data):
         )
 
 
+def check_excerpts(ctx, data):
+    """摘录台账 Z 的逐行校验（019 data-model §2.4 / FR-016 ~ FR-019）。
+
+    同一行多个越界各报各的（不短路）；空单元格按「空」处理，不参与越界判断。
+    已核对行必须齐「要点（事实）」与「原文定位」；草稿（或空状态）缺定位只记警告。
+    """
+    ledger = data.ledger("Z")
+    if ledger is None:
+        return
+    material = data.ledger("M")
+    material_ids = None if material is None else material.id_values(M_ID)
+    for entry in ledger.entries:
+        row = entry.row
+        zid = row.get(Z_ID, "").strip()
+
+        m_ref = row.get(Z_M_REF, "").strip()
+        if not m_ref:
+            ctx.add(
+                ledger.rel,
+                entry.line,
+                "Z_M_REF_UNKNOWN",
+                "%s 的 M编号为空" % zid,
+            )
+        elif material_ids is None or m_ref not in material_ids:
+            # 材料台账缺失时不放过：找不到 M 就报（data-model §2.4）。
+            ctx.add(
+                ledger.rel,
+                entry.line,
+                "Z_M_REF_UNKNOWN",
+                "%s 的 M编号 %s 不在材料台账" % (zid, m_ref),
+            )
+
+        ztype = row.get(Z_TYPE, "").strip()
+        if ztype and ztype not in constants.Z_TYPES:
+            ctx.add(
+                ledger.rel,
+                entry.line,
+                "Z_TYPE_INVALID",
+                "%s 的材料类型 %r 不在受控取值" % (zid, ztype),
+            )
+
+        evidence = row.get(Z_EVIDENCE_COLUMN, "").strip()
+        if evidence and evidence not in constants.Z_EVIDENCE:
+            ctx.add(
+                ledger.rel,
+                entry.line,
+                "Z_EVIDENCE_INVALID",
+                "%s 的可作证据 %r 不在受控取值" % (zid, evidence),
+            )
+
+        status = row.get(Z_STATUS, "").strip()
+        if status and status not in constants.Z_STATUSES:
+            ctx.add(
+                ledger.rel,
+                entry.line,
+                "Z_STATUS_INVALID",
+                "%s 的状态 %r 不在受控取值" % (zid, status),
+            )
+
+        fact = row.get(Z_FACT, "").strip()
+        locator = row.get(Z_LOCATOR, "").strip()
+        if status == Z_STATUS_VERIFIED:
+            if not fact:
+                ctx.add(
+                    ledger.rel,
+                    entry.line,
+                    "Z_FACT_MISSING",
+                    "%s 已核对但要点（事实）为空" % zid,
+                )
+            if not locator:
+                ctx.add(
+                    ledger.rel,
+                    entry.line,
+                    "Z_LOCATOR_MISSING",
+                    "%s 已核对但原文定位为空" % zid,
+                )
+        elif status in ("", Z_STATUS_DRAFT) and not locator:
+            ctx.add_warning(
+                ledger.rel,
+                entry.line,
+                "Z_LOCATOR_DRAFT",
+                "%s 是草稿且原文定位为空" % zid,
+            )
+
+
 def check_stages(ctx, data):
     ledger = data.stages
     if ledger is None:
@@ -1572,6 +1672,7 @@ CHECKS = (
     check_required_files,
     check_references,
     check_numbering,
+    check_excerpts,
     check_evidence,
     check_analysis,
     check_clues,

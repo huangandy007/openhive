@@ -12,6 +12,7 @@ import { DEPLOYED_DEFAULT_PASSWORD, restorePoint, startProductionDb } from "@ope
 import { signToken, type TokenSubject } from "@opencode-ai/auth/token"
 import { 材料视图 } from "../../src/server/openhive/case-materials"
 import { 建模板 } from "../../src/server/openhive/case-card-template-store"
+import { 读项目内文件, LINK_ESCAPE } from "../../src/server/openhive/file"
 import { UserIdentity } from "../../src/server/user-identity"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { testEffect } from "../lib/effect"
@@ -1003,5 +1004,26 @@ describe("POST /openhive/case/parse（评审遗留 R9 / R10）", () => {
       expect(响应.status).toBe(200)
       expect(yield* 读解析回包(响应)).toEqual({ ok: true, status: "已跳过" })
       expect((yield* Effect.promise(() => 材料行("资料/已删2.xlsx")))?.parse_status).toBe("已跳过")
+    }))
+})
+
+/** T003：读盘闸从 `case-parse.ts` 提取成 `file.ts` 的导出入（行为零变化，直测它本身）。 */
+describe("读项目内文件（file.ts 导出的读盘闸）", () => {
+  it("越界 ⇒ 400 bad_request；不存在 ⇒ 404 file_missing；链接越界 ⇒ LINK_ESCAPE；项目内 ⇒ 绝对/字节/文件名", () =>
+    Effect.gen(function* () {
+      const 越界 = yield* 读项目内文件(原始沙箱根, 我.id, 项目, "../外.xlsx")
+      expect(越界).toMatchObject({ 错误: "path 越出了项目目录", code: "bad_request", status: 400 })
+
+      const 不存在 = yield* 读项目内文件(原始沙箱根, 我.id, 项目, "资料/不存在.xlsx")
+      expect(不存在).toMatchObject({ 错误: "盘上找不到这个文件", code: "file_missing", status: 404 })
+
+      const 链接 = yield* 读项目内文件(原始沙箱根, 我.id, 项目, "资料/链接.xlsx")
+      expect(链接).toMatchObject({ 错误: LINK_ESCAPE, code: "bad_request", status: 400 })
+
+      const 正常 = yield* 读项目内文件(原始沙箱根, 我.id, 项目, "资料/话单.xlsx")
+      if ("错误" in 正常) throw new Error("项目内的普通文件不该失败")
+      expect(正常.绝对).toBe(join(项目根, "资料", "话单.xlsx"))
+      expect(正常.字节.toString()).toBe("话单内容")
+      expect(正常.文件名).toBe("话单.xlsx")
     }))
 })

@@ -54,10 +54,14 @@ const 标 = (format: "markdown" | "text", container: HTMLElement) => {
  * ① 相对图片路径经 `load` 取字节、换成 object URL（`<img src="附件/图.png">` 原样交给浏览器会
  *    去请求前门，而不是项目文件）；清理函数负责 revoke。
  * ② 点相对链接**不整页跳走**——这个工作区是一张 SPA，跳到别处等于把民警正在做的事丢了。
+ *    给了 `onOpenRelative` 就把「引用路径解出的项目内路径」交给它打开（打开成中栏 tab 由调用方
+ *    决定）；没给、或者没有 `path`（纯渲染入口没有基准）⇒ 仍只拦住并 `console.warn`。
  *
  * 图片取不到**不许**让整篇渲染失败：一篇纪要配图丢了，剩下几千字还得能看。
  */
-export function 造Markdown渲染器(选项: { path?: string; load?: LoadFileContent } = {}): BytesRenderer {
+export function 造Markdown渲染器(
+  选项: { path?: string; load?: LoadFileContent; onOpenRelative?: (路径: string) => void } = {},
+): BytesRenderer {
   return async (bytes, container) => {
     标("markdown", container)
     container.innerHTML = sanitizeHtml(await marked.parse(解码(bytes)))
@@ -78,8 +82,17 @@ export function 造Markdown渲染器(选项: { path?: string; load?: LoadFileCon
         window.open(href, "_blank", "noopener,noreferrer")
         return
       }
-      // 相对链接的基准是「当前文件所在目录」，不是页面 URL——打开它要另一条路由，
-      // 这里先不猜：拦住跳转，控制台留一句。
+      // 相对链接的基准是「当前文件所在目录」，不是页面 URL。有基准（`path`）且有回调时，
+      // 只在**解出项目内路径**时才交给调用方去打开；解不出（空串 / 坏编码 / 越过项目根）
+      // 一律不调回调——把原文交出去会让调用方开出一张目标为空 / 项目外的 tab（FR-008）。
+      if (选项.path && 选项.onOpenRelative) {
+        const 解出 = 引用路径(选项.path, href)
+        if (解出 !== undefined) {
+          选项.onOpenRelative(解出)
+          return
+        }
+      }
+      // 解不出，或者没有回调（纯渲染入口也没有基准）：拦住跳转，控制台留一句。
       console.warn(`[openhive] 预览里的相对链接没有打开（${href}）`)
     }
     container.addEventListener("click", 点击)
@@ -228,7 +241,9 @@ export const RichtextView: ViewComponent = (props) => {
   })
 
   const 渲染器 = createMemo<BytesRenderer>(() =>
-    extensionOf(props.path) === ".md" ? 造Markdown渲染器({ path: props.path, load: props.load }) : renderPlainText,
+    extensionOf(props.path) === ".md"
+      ? 造Markdown渲染器({ path: props.path, load: props.load, onOpenRelative: props.onOpenRelative })
+      : renderPlainText,
   )
 
   const 开始 = () => {

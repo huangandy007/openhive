@@ -1,7 +1,9 @@
 """``init_case.py`` 的行为测试（T004 / TR-002、TR-003）。
 
 断言对象是「行为与集合」而不是文案措辞（TR-011）：
-- 精确集合：41 目录 / 24 模板文件 / 26 ``.gitkeep``（data-model §1）；
+- 精确集合：42 目录 / 25 模板文件 / 26 ``.gitkeep``（019 data-model §1）；
+- 摘录台账 Z：由模板逐字节生成、表头与 ``constants.Z_HEADER`` 逐字一致；
+- 升级：旧项目补 ``摘录/`` 时只补 Z，既有文件 sha256 不变；
 - 幂等：第二次 ``created_*`` 为空、既有文件内容哈希不变；
 - 非覆盖：已存在文件记入 ``kept_files``、内容一字不改；
 - ``--dry-run`` 磁盘零改动；
@@ -28,13 +30,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from scripts import init_case
+from scripts.lib import constants, tables
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS_DIR = os.path.dirname(HERE)
 SCRIPT_PATH = os.path.join(SCRIPTS_DIR, "init_case.py")
 ASSETS_DIR = os.path.join(os.path.dirname(SCRIPTS_DIR), "assets")
 
-# data-model §1.1：41 个目录（父目录与子目录都列）。
+# 019 data-model §1.1：42 个目录（父目录与子目录都列）。
 EXPECTED_DIRECTORIES = {
     "00-工作区",
     "01-展示区",
@@ -77,9 +80,10 @@ EXPECTED_DIRECTORIES = {
     "文书/起诉",
     "文书/内部审批",
     "法律适用",
+    "摘录",
 }
 
-# data-model §1.2：初始化写盘的 24 份模板。
+# 019 data-model §1.2：初始化写盘的 25 份模板。
 EXPECTED_TEMPLATE_FILES = {
     "00-工作区/README.md",
     "01-展示区/案件索引.md",
@@ -105,9 +109,10 @@ EXPECTED_TEMPLATE_FILES = {
     "文书/00-文书登记表.md",
     "法律适用/README.md",
     "法律适用/00-索引.md",
+    "摘录/00-材料摘录台账.md",
 }
 
-# data-model §1.3：26 个空叶子目录。
+# 019 data-model §1.3：26 个空叶子目录。
 EXPECTED_GITKEEP_DIRECTORIES = {
     "材料/00-待归档",
     "材料/01-接报案",
@@ -522,7 +527,7 @@ class CreationSetTest(InitCaseTestBase):
     def test_exact_directory_set_is_created(self):
         payload = self.init_ok()
         self.assertEqual(EXPECTED_DIRECTORIES, set(payload["created_directories"]))
-        self.assertEqual(41, len(payload["created_directories"]))
+        self.assertEqual(42, len(payload["created_directories"]))
         for rel in payload["created_directories"]:
             full = os.path.join(self.root, *rel.split("/"))
             self.assertTrue(os.path.isdir(full), msg=rel)
@@ -537,7 +542,7 @@ class CreationSetTest(InitCaseTestBase):
         payload = self.init_ok(case_name="张三案", case_no="A2026-001")
         created = set(payload["created_files"])
         self.assertEqual(EXPECTED_TEMPLATE_FILES, created & EXPECTED_TEMPLATE_FILES)
-        self.assertEqual(24, len(created & EXPECTED_TEMPLATE_FILES))
+        self.assertEqual(25, len(created & EXPECTED_TEMPLATE_FILES))
 
     def test_exact_gitkeep_file_set_is_created(self):
         payload = self.init_ok()
@@ -545,23 +550,23 @@ class CreationSetTest(InitCaseTestBase):
         self.assertEqual(EXPECTED_GITKEEP_FILES, created & EXPECTED_GITKEEP_FILES)
         self.assertEqual(26, len(created & EXPECTED_GITKEEP_FILES))
 
-    def test_created_files_total_is_50_and_sorted(self):
+    def test_created_files_total_is_51_and_sorted(self):
         payload = self.init_ok()
         self.assertEqual(EXPECTED_FILES, set(payload["created_files"]))
-        self.assertEqual(50, len(payload["created_files"]))
+        self.assertEqual(51, len(payload["created_files"]))
         self.assertEqual(sorted(payload["created_files"]), payload["created_files"])
         self.assertEqual(
             sorted(payload["created_directories"]), payload["created_directories"]
         )
         self.assertEqual([], payload["kept_files"])
 
-    def test_root_snapshot_keys_are_exactly_41_dirs_and_50_files(self):
+    def test_root_snapshot_keys_are_exactly_42_dirs_and_51_files(self):
         self.init_ok()
         keys = set(snapshot(self.root))
         expected = {directory + "/" for directory in EXPECTED_DIRECTORIES}
         expected |= EXPECTED_FILES
         self.assertEqual(expected, keys)
-        self.assertEqual(91, len(keys))
+        self.assertEqual(93, len(keys))
 
     def test_upload_dependency_structures_exist(self):
         self.init_ok()
@@ -608,7 +613,7 @@ class PlaceholderTest(InitCaseTestBase):
     def test_all_templates_are_copied_or_substituted_byte_for_byte(self):
         name, case_no = "张三案", "A2026-001"
         self.init_ok(case_name=name, case_no=case_no)
-        self.assertEqual(24, len(init_case.TEMPLATE_FILES))
+        self.assertEqual(25, len(init_case.TEMPLATE_FILES))
         for target, template in init_case.TEMPLATE_FILES:
             with self.subTest(target=target):
                 expected = read_bytes(os.path.join(ASSETS_DIR, template))
@@ -621,6 +626,76 @@ class PlaceholderTest(InitCaseTestBase):
                     )
                 created = read_bytes(os.path.join(self.root, *target.split("/")))
                 self.assertEqual(expected, created)
+
+
+class ExcerptLedgerTest(InitCaseTestBase):
+    """T010：摘录台账 Z 的落盘契约（019 data-model §1 / §2.1）。"""
+
+    Z_LEDGER = "摘录/00-材料摘录台账.md"
+    Z_TEMPLATE = "材料摘录台账.template.md"
+
+    def test_z_ledger_is_generated_from_the_template_byte_for_byte(self):
+        self.init_ok()
+        created = read_bytes(os.path.join(self.root, *self.Z_LEDGER.split("/")))
+        template = read_bytes(os.path.join(ASSETS_DIR, self.Z_TEMPLATE))
+        self.assertEqual(template, created)
+        self.assertEqual(False, created.startswith(b"\xef\xbb\xbf"))
+
+    def test_z_template_matches_existing_line_endings_and_has_no_example_rows(self):
+        template = read_bytes(os.path.join(ASSETS_DIR, self.Z_TEMPLATE))
+        # 行尾与既有模板同一种风格（本机检出为 CRLF），不把宿主换行策略写死：
+        # 仓库 blob 统一 LF，checkout 是否转 CRLF 由 core.autocrlf 决定。
+        reference = read_bytes(os.path.join(ASSETS_DIR, "材料登记表.template.md"))
+        self.assertEqual(
+            reference.count(b"\r\n") == reference.count(b"\n"),
+            template.count(b"\r\n") == template.count(b"\n"),
+        )
+        text = template.decode("utf-8")
+        table = tables.require_table(text, constants.Z_HEADER)
+        self.assertEqual([], table.raw_rows)
+        self.assertEqual(False, "Z001" in text)
+
+    def test_z_header_matches_constants_exactly(self):
+        text = read_bytes(os.path.join(ASSETS_DIR, self.Z_TEMPLATE)).decode("utf-8")
+        table = tables.require_table(text, constants.Z_HEADER)
+        self.assertEqual(constants.Z_HEADER, table.header)
+        self.assertEqual(9, len(table.header))
+
+    def test_second_run_creates_nothing_and_changes_no_file_mtime(self):
+        self.init_ok()
+        before = {
+            rel: os.stat(os.path.join(self.root, *rel.split("/"))).st_mtime_ns
+            for rel in sorted(EXPECTED_FILES)
+        }
+        payload = self.init_ok()
+        self.assertEqual([], payload["created_directories"])
+        self.assertEqual([], payload["created_files"])
+        after = {
+            rel: os.stat(os.path.join(self.root, *rel.split("/"))).st_mtime_ns
+            for rel in sorted(EXPECTED_FILES)
+        }
+        self.assertEqual(before, after)
+
+    def test_old_project_backfills_only_z_and_keeps_existing_hashes(self):
+        self.init_ok(case_name="旧案", case_no="A001")
+        before = snapshot(self.root)
+        shutil.rmtree(os.path.join(self.root, "摘录"))
+        payload = self.init_ok(case_name="旧案", case_no="A001")
+        self.assertEqual(["摘录"], payload["created_directories"])
+        self.assertEqual([self.Z_LEDGER], payload["created_files"])
+        self.assertEqual(
+            sorted(EXPECTED_FILES - {self.Z_LEDGER}), payload["kept_files"]
+        )
+        after = snapshot(self.root)
+        self.assertEqual(set(before), set(after))
+        for rel, digest in before.items():
+            if rel in ("摘录/", self.Z_LEDGER):
+                continue
+            self.assertEqual(digest, after[rel], msg=rel)
+        self.assertEqual(
+            True,
+            os.path.isfile(os.path.join(self.root, *self.Z_LEDGER.split("/"))),
+        )
 
 
 class IdempotencyTest(InitCaseTestBase):
@@ -728,7 +803,7 @@ class DryRunTest(InitCaseTestBase):
         payload = self.init_ok(dry_run=True)
         self.assertEqual([], payload["created_directories"])
         self.assertEqual(["证据/证据索引.md"], payload["created_files"])
-        self.assertEqual(49, len(payload["kept_files"]))
+        self.assertEqual(50, len(payload["kept_files"]))
         self.assertEqual(before, snapshot(self.root))
 
     def test_human_output_lists_every_planned_item(self):

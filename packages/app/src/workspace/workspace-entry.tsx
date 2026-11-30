@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup, onMount, Show, type JSX, type ParentProps } from "solid-js"
+import { createEffect, createSignal, For, onCleanup, onMount, Show, type JSX, type ParentProps } from "solid-js"
 import { AssetCenter } from "@/ai-assets/asset-center"
 import type { AssetCatalog } from "@/ai-assets/asset-catalog"
 import type { ProjectEnablement } from "@/ai-assets/enable-state"
@@ -19,6 +19,7 @@ import { contentTabKey } from "@/center/tab-store"
 import { viewRegistry } from "@/center/views"
 import { 清空草稿 } from "@/center/views/richtext/draft-store"
 import { archiveName, type ArchiveKind } from "@/project/archive-name"
+import { 案件动作列表 } from "@/project/case-actions"
 import { 入库并提交, 提交审核 } from "@/project/capability-action-api"
 import { CapabilityPanel } from "@/project/capability-panel"
 import { CapabilitySubmitDialog } from "@/project/capability-submit-dialog"
@@ -55,6 +56,7 @@ import {
   项目文件被截断,
   文件清单请求,
   projectFiles,
+  请求文件清单,
   setProjectFiles,
   set项目文件被截断,
 } from "@/project/project-files"
@@ -65,6 +67,8 @@ import { 安装预热, 造预热 } from "@/project/tree-warm"
 import { SidebarTabs, type SidebarTabKey } from "@/project/sidebar-tabs"
 import { RAIL_ENTRIES } from "@/rail/entries"
 import { Rail } from "@/rail/rail"
+import { 清单含 } from "@/center/open-relative"
+import { CaseOverview, 是案件项目, 索引路径 } from "./case-overview"
 import { currentUser } from "./current-user"
 import { ThreePane } from "./three-pane"
 import { workspaceView } from "./workspace-view"
@@ -164,6 +168,32 @@ export interface WorkspaceEntryProps {
    * 传现成的 boolean 会把中栏冻在首次渲染那一刻的判断上。
    */
   routePageVisible?: () => boolean
+  /**
+   * 当前路由是不是**首页**（`/`）；省略 = 不是。用来决定中栏 children 槽画什么（019 T005）。
+   *
+   * 判据（契约 `019-case-staff-phase2/contracts/frontend-seams.md` §2）：首页可见 **且**
+   * 清单证明是案件项目（`是案件项目(清单)`）⇒ 槽里换成案件概览；其余一律是上游路由页原样。
+   * 清单还没回来（`undefined`）时**保持原样**、不闪「普通项目」的判断，同时拨一次
+   * `请求文件清单()`——那正是首页这条路径没人看文件树、按需取数会把它饿成空列表的场景。
+   *
+   * **为什么判定算在外面**（与 `routePageVisible` 同因）：本组件被 `workspace-entry.test.tsx`
+   * **裸挂**（无 Router），在它里面 `useLocation()` 会当场抛。生产入口是 `pages/layout-new.tsx`。
+   *
+   * **形状是访问器**（同 `routePageVisible`）：切换路由时要能变。
+   */
+  首页可见?: () => boolean
+  /**
+   * 左栏案件动作条被点时的动作：把一句预设话术交给「开一张已绑定当前项目的新会话」
+   * （019 T008 / US3，契约 `019-case-staff-phase2/contracts/frontend-seams.md` §2）。
+   *
+   * **注入而不 import**：生产那份要 `useTabs()` / `useServer()`（六层 provider 之下才有），
+   * 本组件被 `workspace-entry.test.tsx` 裸挂，自己取 context 就再也跑不成离线
+   * （同 `loadFile` / `projectData` 的规矩）。生产入口是 `pages/layout-new.tsx`（T009 接线）。
+   *
+   * 省略 = **动作条不画**（裸挂测试与无注入场景）。本组件只负责画三个按钮并回传话术，
+   * 不发请求、不写 store、也不自己开会话（契约同节：「点击只调 `props.caseAction?.(话术)`」）。
+   */
+  caseAction?: (话术: string) => void
   /**
    * 图标栏底部「系统设置」被点时的动作：**开设置对话框**（2026-10-09 用户下达的 #3）。
    *
@@ -285,6 +315,23 @@ export function WorkspaceEntry(props: ParentProps<WorkspaceEntryProps>) {
 function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
   const center = useCenterTabs()
   const 问大文件 = useBigFileAsk()
+  /**
+   * 首页槽要展示的案件 **id**（019 T005 / fix round 1）：只在「正看着首页」且清单证明是案件项目时才有值。
+   *
+   * 返回值做成**稳定 string**（而不是每次新造的对象）是为了喂 keyed `<Show>`：`when` 的相等性
+   * 决定 children 重挂与否。清单从 `undefined` 变成实体时，普通项目的 id 恒 `undefined` ⇒
+   * `Show` 不重跑 children getter，上游页面不会被重挂（旧写法每次清单变化都新建一次 children）。
+   *
+   * 清单未回（`undefined`）⇒ `是案件项目` 返回 `false` ⇒ 保持上游页面原样，不闪判断
+   * （契约 §2 的表格第三行）。`id` 必须真的在：没有它取不了索引，宁可不动（同「无项目不替换」）。
+   */
+  const 首页案件ID = () => {
+    if (props.首页可见?.() !== true) return undefined
+    const 项目 = currentProject()
+    if (!项目?.id) return undefined
+    if (!是案件项目(projectFiles())) return undefined
+    return 项目.id
+  }
   /**
    * 左栏文件树的「打开」（2026-10-12）：闸门在 `center/open-file.ts`（纯模块、单测覆盖），
    * 这里只把真实的四件依赖接上去。三条闭包**在每次调用时读一次 `activePane()`**，
@@ -671,8 +718,10 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
    * 三件事按顺序：**先清空**（`undefined` = 还不知道，不是「这个项目没有文件」；留着上一个项目的
    * 文件更糟——那看起来像**串项目**了）→ 去取 → 回来时确认自己还是最新的。
    * 第三件不是假想的竞态：取文件要一层层走（`openhive-files.ts`），大目录慢得多，
-   * 连点两下换项目就够触发。这道闸用 `onCleanup`（而不是上面那个代次计数器）是因为
-   * **这里有一个响应式的键**——每次重跑，Solid 自己就会跑上一轮的清理。
+   * 连点两下换项目就够触发。判据是**回包时那一次「键」是否仍是最新**（`上次取的清单 === 本次`）：
+   * 键变（换项目 / `清单重取`）才丢回包，**同键重跑不丢**——T005 首页拨号会让本 effect 在同一键上
+   * 再跑一遍，若拿 `onCleanup` 当判据就会掐死自己这一份在飞回包（fix round 1 的 Critical）。
+   * `onCleanup` 只留一件事：卸载后不许再写模块级缝（`已卸载`）。
    *
    * ⚠️ **清空只在「换了项目」那一趟做**（2026-10-10，「刷新」落地时收的尾）：上面那句「先清空」
    * 的**本意是防串项目**，可这个 effect 还被 `清单重取` 拨着重跑（同项目重取）。无条件清空落在
@@ -703,6 +752,16 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
    * `undefined`（还没决定过）与任何键都不等，所以按需取数的第一趟一定取得上。
    */
   let 上次取的清单: string | undefined
+  /**
+   * 本实例已经卸载——迟到的清单回包不能再往**模块级**缝里写（那会污染下一次挂载）。
+   *
+   * 这个判据必须与「键是否最新」分开：effect 的 `onCleanup` 在**每次重跑**时都会跑，
+   * 拿它当唯一作废判据就会把「同一键、自己这次」的在飞回包一起作废（fix round 1 的 Critical）。
+   */
+  let 已卸载 = false
+  onCleanup(() => {
+    已卸载 = true
+  })
   createEffect(() => {
     const id = currentProject()?.id
     const 重取 = 清单重取() // 读一下：文件动作办成之后拨它，清单就跟着重取（T020）——同一道闸、两处触发
@@ -728,14 +787,14 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
 
     const 这一份 = `${id}\n${重取}`
     if (这一份 === 上次取的清单) return
-    上次取的清单 = 这一份
+    const 本次 = 这一份
+    上次取的清单 = 本次
 
-    let 作废 = false
-    onCleanup(() => {
-      作废 = true
-    })
     void projectData.tree(id).then((结果) => {
-      if (作废) return
+      // **只认「键是否仍最新」**（fix round 1）：切项目 / `清单重取` ⇒ 键变，旧回包丢；
+      // 同一键下的重跑（T005 首页拨号、页签切换）不丢在飞的这一份——否则新项目这一次取数
+      // 会被它自己触发的重跑掐死、且同一键提前 return 永不重发。卸载另由 `已卸载` 判。
+      if (已卸载 || 上次取的清单 !== 本次) return
       if (结果 === undefined) {
         // 取不到：**有旧清单就留着**（刷新失败不能把已有的树抹掉——同 `FileTreeProps.status`
         // 的「旧清单优先」）；没有才如实说「取不到」，并让树给出重试。
@@ -746,6 +805,24 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
       set项目文件被截断(结果.truncated)
       set文件清单态("ready")
     })
+  })
+
+  /**
+   * 首页可见、清单却还没回来 ⇒ 拨一次「现在就要清单」（019 T005）。
+   *
+   * 首页槽要判「这个项目是不是案件项目」只能靠清单；而按需取数只在文件页签可见 / 目标选择器
+   * 开着 / 组件外有人要时才发（上面的文件 effect）——首页路径不一定停在文件页签，不拨这一下
+   * 就会被饿成 `undefined`，首页永远判不出「是案件项目」。
+   *
+   * 读**三个**信号：`currentProject()`（没有项目时清单取来也没处放，不拨）、`props.首页可见?.()`、
+   * `projectFiles()`。**刻意不读 `文件清单请求()`**：下面就是拨它的地方，读了就自己触发自己。
+   * 清单回来后本 effect 再跑一次，条件不再成立。
+   */
+  createEffect(() => {
+    // 没有当前项目时清单取来也没处放：不拨（`文件清单请求` 是**会话级**计数器，拨了就再没人收回）。
+    const 项目 = currentProject()
+    if (!项目?.id) return
+    if (props.首页可见?.() === true && projectFiles() === undefined) 请求文件清单()
   })
 
   /**
@@ -1910,6 +1987,29 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                   // 那一份已经在了（`project-panel.tsx` 的 `起名`）——两份状态就得再定谁先谁后。
                   onCreate={() => setPanelOpen(true)}
                 />
+                {/* 案件动作条（019 T008 / US3，FR-010）：三个「一句话」按钮。
+                    - **只在案件项目 + 注入了 `caseAction` 时画**；判据复用 `是案件项目`（`case-overview.tsx`
+                      的唯一判据），这里不另写 `includes("案件信息.md")`（`#002-06`）。
+                    - **位置**：锚点行之后、`SidebarTabs`（文件树 pane 的 `overflow-y-auto`）**之外**——
+                      打开文件、滚动文件树时它仍常驻（FR-010 的「始终可见」）。
+                    - 点击只把话术交给注入回调：本组件不发请求、不写 store（契约 §2）。省略回调 ⇒ 一条不画，
+                      既有裸挂用例逐字原样。 */}
+                <Show when={props.caseAction && 是案件项目(projectFiles())}>
+                  <div data-component="case-actions" class="flex w-full shrink-0 flex-wrap gap-1 px-1 py-1">
+                    <For each={案件动作列表}>
+                      {(动作) => (
+                        <button
+                          type="button"
+                          data-action={动作.dataAction}
+                          class="cursor-pointer rounded-[4px] border border-v2-border-border-base px-1.5 py-0.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+                          onClick={() => props.caseAction?.(动作.话术)}
+                        >
+                          {动作.文字}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
                 <Show when={panelOpen()}>
                   {/*
                     槽**自己**给出高度上限（2026-10-11 用户实报「三个 tab 没有滚动条」）。
@@ -2559,7 +2659,21 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                 </div>
               }
             >
-              {props.children}
+              {/* 首页槽（019 T005）：首页 + 案件项目 ⇒ 直接看索引；其余（含清单未回）⇒ 上游页面原样。
+                  keyed `Show` 的 `when` 是稳定 id：清单变化不会重跑 children（防重挂，fix round 1）；
+                  判据只有 `是案件项目` 一处（`case-overview.tsx`），这里不另写 `includes("案件信息.md")`。 */}
+              <Show keyed when={首页案件ID()} fallback={props.children}>
+                {(id) => (
+                  <CaseOverview
+                    projectId={id}
+                    索引存在={清单含(projectFiles() ?? [], 索引路径)}
+                    load={props.loadFile}
+                    onOpen={(路径) =>
+                      center.open({ module: center.module() ?? "project", title: 末段(路径), path: 路径 })
+                    }
+                  />
+                )}
+              </Show>
             </CenterSplit>
           )}
         </ThreePane>

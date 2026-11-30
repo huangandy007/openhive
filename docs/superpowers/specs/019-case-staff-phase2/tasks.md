@@ -212,7 +212,7 @@ description: "Task list for 019-case-staff-phase2"
 ## Phase 10: Polish & Cross-Cutting
 
 - [ ] T017 更新技能文档并加守护用例：`SKILL.md` 写摘录流程（AI 摘/人核对、草稿与已核对口径）、代办约定（分析发现未解析先问、批量前列清单）、收口步骤「逐个专题产物核对是否已登记」；`references/内勤工作流.md` 同步收口步骤
-  - 文件：`skills/case-staff/SKILL.md`、`skills/case-staff/references/内勤工作流.md`、`skills/case-staff/scripts/tests/test_package.py`（或既有文档守护用例）
+  - 文件：`skills/case-staff/SKILL.md`、`skills/case-staff/references/内勤工作流.md`、`skills/case-staff/references/初始化.md`、`skills/case-staff/references/命名与编号.md`、`skills/case-staff/scripts/tests/test_package.py`（或既有文档守护用例）
   - 用例（先红）：断言 `SKILL.md` 含「原文定位」「已核对」「逐个」「登记」关键步骤文本（FR-035 的文档守护）；断言台账表头与 `Z_HEADER` 一致（模板与常量同源）
   - 验收：`cd skills/case-staff && timeout 120 python -m unittest scripts.tests.test_package -v`
   - 依赖：T010（表头）＋ T016（登记称谓）

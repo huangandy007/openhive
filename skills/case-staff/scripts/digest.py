@@ -17,14 +17,16 @@
 6. 待归档与待归类积压 —— 直接复用 ``validate_case.check_backlog`` 产出的警告
    （收件箱文件 / 状态 `待归类` 的 M 行 / 原始记录缺「已整理」标记）。
 
-只读约束（TR-006）：除看板与索引两份派生文件外不写任何文件；读取失败或表格解析失败
-退出码 2，**不写半份**（先在内存拼好两份整份，再各自原子替换；任一渲染失败则两份都不写）。
+只读约束（TR-006）：除协同台账、索引与看板三份派生文件外不写任何文件；读取失败或表格
+解析失败退出码 2，**不写半份**（先在内存拼好三份整份，再依次原子替换；任一渲染失败则
+三份都不写）。第 4 步三次原子写之间进程被强杀仍可能只落前两份，属已知边界（§3.3）。
 
 只依赖 Python 3 标准库，不联网，不写项目根以外。
 """
 
 import argparse
 import datetime
+import html
 import json
 import os
 import re
@@ -46,6 +48,7 @@ except ImportError:  # 直接以脚本方式执行时 scripts 不是包
 
 DASHBOARD = "专案协同/00-协同台账.md"
 INDEX = "01-展示区/案件索引.md"
+BOARD = "01-展示区/看板.html"
 
 # 台账路径 / 表头以校验器为唯一出处，避免同一前提两处各写一份（#002-06）。
 CASE_INFO = validate_case.CASE_INFO
@@ -65,6 +68,8 @@ P_LEDGER = validate_case.P_LEDGER
 P_HEADER = validate_case.P_HEADER
 D_LEDGER = validate_case.D_LEDGER
 D_HEADER = validate_case.D_HEADER
+Z_LEDGER = validate_case.Z_LEDGER
+Z_HEADER = validate_case.Z_HEADER
 STAGE_HEADER = validate_case.STAGE_HEADER
 
 # 从 data-model §9 的单一字面量表派生，不另写一份状态清单。
@@ -109,7 +114,7 @@ def _section(title, body):
 
 
 def _load_sources(vctx):
-    """读取 8 张台账（M/E/A/L/V/T/P/D）与阶段看板；返回 ``(ledgers, stages)``，错误记进 ``vctx``。"""
+    """读取 9 张台账（M/E/A/L/V/T/P/D/Z）与阶段看板；返回 ``(ledgers, stages)``，错误记进 ``vctx``。"""
     ledgers = {}
     for prefix, rel, header in (
         ("M", M_LEDGER, M_HEADER),
@@ -120,6 +125,7 @@ def _load_sources(vctx):
         ("T", T_LEDGER, T_HEADER),
         ("P", P_LEDGER, P_HEADER),
         ("D", D_LEDGER, D_HEADER),
+        ("Z", Z_LEDGER, Z_HEADER),
     ):
         ledger = validate_case.load_ledger(vctx, rel, header)
         if ledger is not None:
@@ -183,6 +189,7 @@ INDEX_ROW_UNITS = {
     "任务": "条",
     "人员": "人",
     "文书": "份",
+    "摘录": "条",
 }
 CASE_NAME_LABEL = "案件名称"
 CASE_NAME_FALLBACK = "未命名案件"
@@ -196,6 +203,7 @@ INDEX_ROW_SPECS = (
     ("印证", "V", "结果", constants.V_RESULTS, "专案协同/05-印证核实/00-印证台账.md"),
     ("任务", "T", "状态", constants.T_STATUSES, "专案协同/03-任务盯办/00-任务台账.md"),
     ("人员", "P", "状态", constants.P_STATUSES, "专案协同/06-人员与组织/00-人员台账.md"),
+    ("摘录", "Z", "状态", constants.Z_STATUSES, "摘录/00-材料摘录台账.md"),
 )
 
 # 最近变动的六个来源（契约 §6）；T/P 无日期列，不参与。
@@ -264,7 +272,7 @@ def _document_histogram(ledger):
 
 
 def _index_rows(ledgers, workspace_dirs, unclosed):
-    """九行统计：八行 ``{总, 构成, 入口}``，工作区行 ``{文件夹数, 构成, 入口}``。"""
+    """十行统计：九行 ``{总, 构成, 入口}``，工作区行 ``{文件夹数, 构成, 入口}``。"""
     unclosed_names = set(unclosed)
     rows = {}
     for label, prefix, column, statuses, entry_path in INDEX_ROW_SPECS:
@@ -672,6 +680,31 @@ def _composition_text(label, row):
     return " / ".join(parts) if parts else "无"
 
 
+def _entry_link(path):
+    """索引里的入口：文件给相对链接，目录保持纯文本（目录点不进）。"""
+    if path.endswith("/"):
+        return "`%s`" % path
+    return "[`%s`](../%s)" % (path, path)
+
+
+def _handling_summary(collected):
+    """「二、要你处理」的统计行；索引与看板共用同一段（#002-06）。"""
+    unclosed = collected["unclosed"]
+    closing = "待收口 %d" % len(unclosed)
+    if unclosed and not collected["has_closeout_records"]:
+        closing += "（无收口记录）"
+    return (
+        "待决策 %d ｜ 逾期任务 %d ｜ 待核查线索 %d ｜ 待归档材料 %d ｜ %s"
+        % (
+            len(collected["decisions"]),
+            len(collected["overdue_lines"]),
+            len(collected["new_clues"]),
+            collected["index_rows"]["材料"]["构成"].get("待归档", 0),
+            closing,
+        )
+    )
+
+
 def _render_index(date_text, collected):
     """展示区索引（契约 index-render.md §3）：五区块固定版式，整份返回。"""
     lines = [
@@ -690,7 +723,7 @@ def _render_index(date_text, collected):
                     label,
                     _quantity_text(label, row),
                     _composition_text(label, row),
-                    "`%s`" % row["入口"],
+                    _entry_link(row["入口"]),
                 )
                 for label, row in collected["index_rows"].items()
             ],
@@ -698,22 +731,11 @@ def _render_index(date_text, collected):
     )
     lines.append("")
 
-    unclosed = collected["unclosed"]
-    closing = "待收口 %d" % len(unclosed)
-    if unclosed and not collected["has_closeout_records"]:
-        closing += "（无收口记录）"
     lines.extend(
         [
             "## 二、要你处理",
-            "待决策 %d ｜ 逾期任务 %d ｜ 待核查线索 %d ｜ 待归档材料 %d ｜ %s"
-            % (
-                len(collected["decisions"]),
-                len(collected["overdue_lines"]),
-                len(collected["new_clues"]),
-                collected["index_rows"]["材料"]["构成"].get("待归档", 0),
-                closing,
-            ),
-            "→ 详情见 `%s`" % DASHBOARD,
+            _handling_summary(collected),
+            "→ 详情见 %s" % _entry_link(DASHBOARD),
             "",
             "## 三、专题主线",
         ]
@@ -760,8 +782,149 @@ def _render_index(date_text, collected):
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+# --- 看板（019 / T013 / US5） ------------------------------------------------
+# data-model §3.2：单文件 HTML 打印件，与索引五段同列同数据、无链接、无脚本、
+# 无外链；动态文本一律转义；样式内联、A4。内容只取同一个 ``collected``。
+
+BOARD_CSS = """\
+@page { size: A4; margin: 12mm }
+* { box-sizing: border-box }
+body { margin: 0; padding: 12mm; color: #1f2328; background: #ffffff;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei",
+  "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  font-size: 11pt; line-height: 1.5 }
+h1 { font-size: 20pt; margin: 0 0 4pt }
+h2 { font-size: 14pt; margin: 18pt 0 6pt; padding-bottom: 3pt;
+  border-bottom: 1pt solid #1f2328 }
+p { margin: 0 0 6pt }
+.meta { color: #57606a; font-size: 10pt }
+table { width: 100%; border-collapse: collapse; margin: 0 0 6pt }
+th, td { border: 0.5pt solid #8c959f; padding: 3pt 4pt; text-align: left;
+  vertical-align: top }
+th { background: #f6f8fa; font-weight: 600 }
+tr { page-break-inside: avoid }
+section { page-break-inside: auto }
+"""
+
+
+def _board_cell(value):
+    """HTML 单元格：先 HTML 转义，再中和 ``|`` 与 ``](``（看板不承载 Markdown 残形）。"""
+    text = "" if value is None else str(value)
+    text = text.replace("\r", " ").replace("\n", " ").strip()
+    escaped = html.escape(text, quote=True)
+    return escaped.replace("|", "&#124;").replace("](", "]&#40;")
+
+
+def _board_table(header, rows):
+    """HTML 表格：表头 + 数据行，每个单元格都过 ``_board_cell``。"""
+    lines = [
+        "<table>",
+        "<thead><tr>%s</tr></thead>"
+        % "".join("<th>%s</th>" % _board_cell(cell) for cell in header),
+        "<tbody>",
+    ]
+    lines.extend(
+        "<tr>%s</tr>" % "".join("<td>%s</td>" % _board_cell(cell) for cell in row)
+        for row in rows
+    )
+    lines.extend(["</tbody>", "</table>"])
+    return lines
+
+
+def _render_board(date_text, stamp, collected):
+    """US5 看板（data-model §3.2）：纯函数，返回完整 HTML 字符串。
+
+    ``date_text`` 与 ``_render_index`` 的调用同形；页头「生成于」「数据基准」两处
+    时刻**同源取** ``stamp``，与索引页头一致（契约 §3.2）。
+    """
+    name = _board_cell(collected["case_name"])
+    stamp_text = _board_cell(stamp)
+    lines = [
+        "<!DOCTYPE html>",
+        '<html lang="zh-CN">',
+        "<head>",
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        "<title>案件索引 · %s</title>" % name,
+        "<style>",
+        BOARD_CSS.rstrip("\n"),
+        "</style>",
+        "</head>",
+        "<body>",
+        "<header>",
+        "<h1>案件索引 · %s</h1>" % name,
+        '<p class="meta">生成于 %s ｜ 数据基准 %s ｜ '
+        "由 scripts/digest.py 生成，请勿手改</p>" % (stamp_text, stamp_text),
+        "</header>",
+        "<main>",
+        "<section>",
+        "<h2>一、家里有什么</h2>",
+    ]
+    lines.extend(
+        _board_table(
+            ("区", "数量", "构成", "入口"),
+            [
+                (label, _quantity_text(label, row), _composition_text(label, row), row["入口"])
+                for label, row in collected["index_rows"].items()
+            ],
+        )
+    )
+    lines.extend(
+        [
+            "</section>",
+            "<section>",
+            "<h2>二、要你处理</h2>",
+            "<p>%s</p>" % _board_cell(_handling_summary(collected)),
+            "<p>→ 详情见 %s</p>" % _board_cell(DASHBOARD),
+            "</section>",
+            "<section>",
+            "<h2>三、专题主线</h2>",
+        ]
+    )
+    lines.extend(
+        _board_table(
+            ("专题", "目的", "状态", "产物", "最近"),
+            [
+                (
+                    topic["专题"],
+                    topic["目的"],
+                    topic["状态"],
+                    str(topic["产物"]),
+                    topic["最近"],
+                )
+                for topic in collected["topics"]
+            ],
+        )
+    )
+    lines.extend(["</section>", "<section>", "<h2>四、最近变动</h2>"])
+    if collected["recent"]:
+        lines.extend(
+            _board_table(
+                ("日期", "编号", "名称", "状态"),
+                [
+                    (item["日期"], item["编号"], item["名称"], item["状态"])
+                    for item in collected["recent"]
+                ],
+            )
+        )
+    else:
+        lines.append("<p>暂无变动</p>")
+    lines.extend(["</section>", "<section>", "<h2>五、人员速览</h2>"])
+    lines.extend(
+        _board_table(
+            ("人", "状态", "关联 E", "关联 L"),
+            [
+                (person["人"], person["状态"], str(person["关联E"]), str(person["关联L"]))
+                for person in collected["people"]
+            ],
+        )
+    )
+    lines.extend(["</section>", "</main>", "</body>", "</html>"])
+    return "\n".join(lines) + "\n"
+
+
 def _index_sections(collected):
-    """payload 的 ``index_sections``（契约 §2）：八个台账行 + 工作区 + 待收口。"""
+    """payload 的 ``index_sections``（契约 §2）：九个台账行 + 工作区 + 待收口。"""
     result = {}
     for label, row in collected["index_rows"].items():
         if label == "工作区":
@@ -791,7 +954,7 @@ def _error_payload(date_text, errors):
 
 
 def run(args, today=None):
-    """返回 ``(退出码, payload)``；成功时已原子写好协同台账与案件索引。"""
+    """返回 ``(退出码, payload)``；成功时已原子写好协同台账、案件索引与看板。"""
     root = os.path.abspath(args.root)
     date_text = None
     if today is not None:
@@ -846,7 +1009,12 @@ def run(args, today=None):
 
     target = os.path.join(root, *DASHBOARD.split("/"))
     index_target = os.path.join(root, *INDEX.split("/"))
-    for relative, destination in ((DASHBOARD, target), (INDEX, index_target)):
+    board_target = os.path.join(root, *BOARD.split("/"))
+    for relative, destination in (
+        (DASHBOARD, target),
+        (INDEX, index_target),
+        (BOARD, board_target),
+    ):
         directory = relative.split("/")[0]
         if not os.path.isdir(os.path.dirname(destination)):
             return 2, _error_payload(
@@ -860,7 +1028,7 @@ def run(args, today=None):
                     }
                 ],
             )
-        # I1：输出目录可能是指向根外的链接；两份都核完才写（全有或全无）。
+        # I1：输出路径可能是指向根外的链接；三份都核完才写（全有或全无）。
         if not fsops.realpath_within(root, destination):
             return 2, _error_payload(
                 date_text,
@@ -882,15 +1050,18 @@ def run(args, today=None):
         "收网准备度": collected["send_off"],
         "积压": len(collected["backlog_items"]),
     }
-    # 契约 §7 全有或全无：两份都先在内存渲染，再逐个原子写。
+    # data-model §3.3 全有或全无：三份都先在内存渲染，再依次原子写。
     content = _render(date_text, collected)
     index_content = _render_index(stamp, collected)
+    board_content = _render_board(date_text, stamp, collected)
     _atomic_write(target, content)
     _atomic_write(index_target, index_content)
+    _atomic_write(board_target, board_content)
     return 0, {
         "ok": True,
         "path": DASHBOARD,
         "index": INDEX,
+        "board": BOARD,
         "date": date_text,
         "sections": sections,
         "index_sections": _index_sections(collected),

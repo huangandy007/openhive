@@ -11,6 +11,7 @@ import { restorePoint, startProductionDb } from "@opencode-ai/auth/test-support"
 import {
   aggregate_money,
   build_source_profile,
+  enqueue_ingest,
   explore_entity,
   find_crossings,
   get_citation,
@@ -18,6 +19,7 @@ import {
   money_flow,
   move_material,
   query_entities,
+  register_artifact,
   query_events,
   query_relations,
   query_rows,
@@ -1858,6 +1860,27 @@ async function 同步一次(): Promise<工具结果> {
   )
 }
 
+/** 019 T015 守卫：真沙箱里放一份真 xlsx，走生产入队出口，返回真实信封（失败即抛）。 */
+async function 入队一次(): Promise<工具结果> {
+  const 身份入队 = { userId: "u-工具-甲", projectId: "p-工具-守卫-入队" }
+  const 项目根 = join(移动沙箱根, 身份入队.userId, 身份入队.projectId)
+  const 相对 = "材料/06-话单与资金/资金/入队守卫.xlsx"
+  mkdirSync(join(项目根, "材料", "06-话单与资金", "资金"), { recursive: true })
+  writeFileSync(join(项目根, 相对), 造工作簿([["交易时间", "交易金额"], ["2026-01-01 00:00:00", 100]], "Sheet1"))
+  return enqueue_ingest({ ...ctx(身份入队), workspaceRoot: 移动沙箱根 }, { 材料: 相对 })
+}
+
+/** 019 T016 守卫：真沙箱里放一份带有效引用的文本产物，走生产登记出口，返回真实信封。 */
+async function 登记一次(): Promise<工具结果> {
+  const 身份登记 = { userId: "u-工具-甲", projectId: "p-工具-守卫-登记" }
+  const 项目根 = join(移动沙箱根, 身份登记.userId, 身份登记.projectId)
+  const 相对 = "研判/登记守卫.md"
+  mkdirSync(join(项目根, "研判"), { recursive: true })
+  writeFileSync(join(项目根, 相对), "# 报告\n\n[[fact:entity:e-守卫-登记]]\n")
+  await 建实体(库(), { id: "e-守卫-登记", projectId: 身份登记.projectId, type: "人", value: "登记守卫" })
+  return register_artifact({ ...ctx(身份登记), workspaceRoot: 移动沙箱根 }, { 产物: 相对 })
+}
+
 test("所有工具返回的 下一步 / 出处.可下钻 都指向已注册的工具名", async () => {
   const 已注册 = new Set(工具名 as readonly string[])
   // 017 契约 §4：没有可执行的下一步时写 `（无）`——它不是工具名，但不许编造别的名字来绕过。
@@ -1953,6 +1976,10 @@ test("所有工具返回的 下一步 / 出处.可下钻 都指向已注册的�
     { 工具: "move_material", 结果: await 移动一次() },
     // 017 修复：平台外移动后的重关联（真沙箱 + 真文件 + 真材料行）。
     { 工具: "sync_material_path", 结果: await 同步一次() },
+    // 019 T015：`enqueue_ingest` 的真实成功返回（真沙箱 + 真 xlsx，走生产入队出口）。
+    { 工具: "enqueue_ingest", 结果: await 入队一次() },
+    // 019 T016：`register_artifact` 的真实成功返回（真沙箱 + 真产物正文，走生产登记出口）。
+    { 工具: "register_artifact", 结果: await 登记一次() },
   ]
   const 违规: string[] = []
   let 检查条数 = 0

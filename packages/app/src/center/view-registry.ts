@@ -21,6 +21,12 @@ export interface ViewProps {
    * 的工具栏渲染与否就只看它在不在）。
    */
   save?: SaveFileContent
+  /**
+   * 文件视图里的相对链接：通过判据后由中栏打开。省略 = 保持只拦下并 `console.warn`。
+   *
+   * 渲染器把 href 解成**项目内路径**再交过来（越界 / 解不出时给原文），这个入口不负责再解一次。
+   */
+  onOpenRelative?: (路径: string) => void
 }
 
 /** 中栏内容视图组件。 */

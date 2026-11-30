@@ -133,7 +133,7 @@ class IdAllocationTest(unittest.TestCase):
 
     def test_next_id_rejects_unknown_prefix(self):
         with self.assertRaises(ValueError):
-            ids.next_id("Z", "Z001")
+            ids.next_id("Q", "Q001")
 
     def test_allocate_id_rereads_before_write(self):
         # 第一次读到的文本最大号 T006（⇒ T007），写入前重读时外部已追加 T007
