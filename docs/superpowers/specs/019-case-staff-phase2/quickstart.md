@@ -49,11 +49,18 @@ timeout 300 bun run typecheck
 
 ```bash
 cd packages/opencode
-timeout 300 bun test test/server/openhive-case-mcp-phase2.test.ts
+timeout 300 bun test ./test/server/openhive-case-mcp-phase2.test.ts
+# 本期改过的既有回归文件（diff 里改了断言，必须一起跑）
+timeout 300 bun test ./test/server/openhive-case-materials.test.ts
+timeout 300 bun test ./test/server/openhive-case-mcp-server.test.ts
+timeout 300 bun test ./test/server/openhive-case-mcp-tools.test.ts
 timeout 300 bun run typecheck
 ```
 
-**期望**: 退出码 0；T1–T14 全绿。
+**期望**: 退出码 0；T1–T14 全绿；三个回归文件分别 44 / 36 / 83 pass。
+
+> 路径一律带 `./`：不带时 `bun test` 按**过滤器**解释，写错文件名会打「had no matches」
+> 却**退出码 0**，门禁会假绿。
 
 ### 1.4 静态检查（仓库根）
 

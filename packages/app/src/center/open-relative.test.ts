@@ -12,7 +12,7 @@
  */
 
 import { describe, expect, test } from "bun:test"
-import { resolveOpen } from "./open-relative"
+import { resolveOpen, 清单含 } from "./open-relative"
 
 const 当前 = "01-展示区/案件索引.md"
 
@@ -57,6 +57,36 @@ describe("resolveOpen：相对引用的唯一判据", () => {
   test("%20 编码经引用路径解码后能通过", () => {
     expect(resolveOpen(当前, "../材料/00-材料%20登记表.md", 清单)).toBe("材料/00-材料 登记表.md")
   })
+})
+
+/**
+ * Windows 上清单项的分隔符是 `\`：内核 `filesystem.ts:101` 用 `path.sep` 生成，
+ * `openhive-project-tree.test.ts:305` 以 `dist\\` / `sub\\话单.txt` 钉住该契约。
+ * 上面的夹具声明「`/` 分隔」只是测试假设，**不是**生产契约——这里按真实形态再钉一遍。
+ */
+describe("清单含：清单判据的唯一实现（分隔符两侧归一）", () => {
+  test("清单项是 `\\`、查询路径是 `/` ⇒ 命中", () => {
+    expect(清单含(["01-展示区\\案件索引.md"], "01-展示区/案件索引.md")).toBe(true)
+  })
+
+  test("两侧分隔符反过来也命中", () => {
+    expect(清单含(["材料/00-材料登记表.md"], "材料\\00-材料登记表.md")).toBe(true)
+  })
+
+  test("空目录项（尾部 `\\`）不会被当成同名文件", () => {
+    expect(清单含(["资料\\"], "资料")).toBe(false)
+  })
+
+  test("不在清单里 ⇒ false", () => {
+    expect(清单含(["a\\b.md"], "a/c.md")).toBe(false)
+  })
+})
+
+test("resolveOpen：Windows 形清单（服务端原样上交）也能通过清单闸", () => {
+  const win清单 = ["案件信息.md", "01-展示区\\案件索引.md", "材料\\00-材料登记表.md"] as const
+  expect(resolveOpen("01-展示区\\案件索引.md", "../材料/00-材料登记表.md", win清单)).toBe(
+    "材料/00-材料登记表.md",
+  )
 })
 
 /**

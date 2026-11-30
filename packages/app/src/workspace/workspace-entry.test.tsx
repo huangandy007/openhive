@@ -7347,6 +7347,60 @@ describe("首页槽接案件概览（019 T005）", () => {
     expect(tabTitles(host)).toContain("x.md")
   })
 
+  /**
+   * **Windows 真栈形态**：内核 `filesystem.ts:101` 用 `path.sep` 上交清单项，
+   * `openhive-project-tree.test.ts:305` 已用 `dist\\` / `sub\\话单.txt` 钉住该契约。
+   * 首页的 `索引存在` 与链接的清单闸都必须按同一份清单判，不能要求 `/`——
+   * 上面那几条用 `/` 的夹具只是测试假设，覆盖不到部署 OS。
+   */
+  test("案件项目首页（Windows 形清单）：索引在 ⇒ 就绪，不再误报未生成", async () => {
+    const loadFile = async () => ({ type: "text" as const, content: "# 案件索引\n" })
+    const host = mount(() => (
+      <WorkspaceEntry 首页可见={() => true} loadFile={loadFile}>
+        上游路由页
+      </WorkspaceEntry>
+    ))
+    setCurrentProject({ id: "p1", name: "专案" })
+    setProjectFiles(["案件信息.md", "01-展示区\\案件索引.md"])
+
+    const 概览态 = () => host.querySelector("[data-component='case-overview']")?.getAttribute("data-state")
+    await 等到(() => 概览态() === "就绪")
+    expect(概览态()).toBe("就绪")
+    // 反向守卫：不是「不存在」那一态的文案（`#013-12`：DOM 判断用布尔，不靠节点相等）。
+    expect(有文本(host, "还没有生成索引")).toBe(false)
+  })
+
+  test("案件项目首页（Windows 形清单）：点相对链接 ⇒ 中栏开出 tab", async () => {
+    const loadFile = async (path: string) => {
+      if (path === "01-展示区/案件索引.md") {
+        return { type: "text" as const, content: "# 案件索引\n\n[材料](../材料/x.md)" }
+      }
+      return undefined
+    }
+    const host = mount(() => (
+      <WorkspaceEntry 首页可见={() => true} loadFile={loadFile}>
+        上游路由页
+      </WorkspaceEntry>
+    ))
+    setCurrentProject({ id: "p1", name: "专案" })
+    setProjectFiles(["案件信息.md", "01-展示区\\案件索引.md", "材料\\x.md"])
+
+    const 概览态 = () => host.querySelector("[data-component='case-overview']")?.getAttribute("data-state")
+    await 等到(() => 概览态() === "就绪")
+    expect(概览态()).toBe("就绪")
+
+    await 等到(() => host.querySelector("[data-component='case-overview'] a") !== null)
+    const 链接 = [...host.querySelectorAll<HTMLAnchorElement>("[data-component='case-overview'] a")].find(
+      (a) => a.textContent === "材料",
+    )
+    // 护栏：链接在，后面的点击才说明问题（不在就先红在护栏上，而不是静默跳过）。
+    expect(链接 !== undefined).toBe(true)
+    链接!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 冲一遍()
+
+    expect(tabTitles(host)).toContain("x.md")
+  })
+
   test("无当前项目 + 首页可见 ⇒ 不拨清单请求", async () => {
     const 之前 = 文件清单请求()
     mount(() => <WorkspaceEntry 首页可见={() => true}>上游路由页</WorkspaceEntry>)

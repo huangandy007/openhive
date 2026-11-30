@@ -17,7 +17,7 @@
  */
 import { createEffect, createSignal, onCleanup, untrack } from "solid-js"
 import type { LoadFileContent } from "@/center/file-content"
-import { resolveOpen } from "@/center/open-relative"
+import { resolveOpen, 清单含 } from "@/center/open-relative"
 import { 造Markdown渲染器 } from "@/center/views/richtext-view"
 import { projectFiles } from "@/project/project-files"
 
@@ -41,7 +41,8 @@ export type CaseOverviewState = "不存在" | "读取失败" | "待载入" | "�
  * 调用方据此保持上游原样（不闪、不误判）。
  */
 export function 是案件项目(清单?: readonly string[]): boolean {
-  return 清单?.includes("案件信息.md") === true
+  if (清单 === undefined) return false
+  return 清单含(清单, "案件信息.md")
 }
 
 export interface CaseOverviewProps {

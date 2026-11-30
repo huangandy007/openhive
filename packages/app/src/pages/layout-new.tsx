@@ -37,6 +37,9 @@ import { 监听会话改过 } from "@/center/session-edits-wiring"
 import { useSettingsDialog } from "@/components/settings-dialog"
 // 【保留的定制 · 同步上游时不要丢】（2026-10-27 / Task 7）：当前项目是启用集合的绑定源。
 import { currentProject } from "@/project/current-project"
+// 【保留的定制 · 同步上游时不要丢】（019 修复轮）：动作条「开案件会话」的接线逻辑抽成可测模块；
+// 本层只注入四个读数与两个出口，行为不变。
+import { 造开案件会话 } from "@/project/case-session"
 // 【保留的定制 · 同步上游时不要丢】（2026-11-01 / skill 版本迭代）：项目清单是发起弹窗的候选项目源。
 // `undefined` = 还没有来源（不是「一个项目都没有」），弹窗按「只能选当前项目」处理。
 import { projectList } from "@/project/project-list"
@@ -112,15 +115,14 @@ export default function NewLayout(props: ParentProps) {
    * 目录取不到（项目清单还没回来 / 这一行没有可用目录）⇒ 一句可读 toast，**不静默**
    * （FR-037）；也不退化成「在当前目录开会话」——那会绑错项目。
    */
-  const 开案件会话 = (话术: string) => {
-    // `projectList()` 为 `undefined` ＝ 清单还没回来（不是「一个项目都没有」），按目录缺失处理。
-    const 目录 = projectList()?.find((项目) => 项目.id === currentProject()?.id)?.directory
-    if (!目录) {
-      showToast("找不到这个项目的目录，请重新选择项目")
-      return
-    }
-    void tabs.newDraft({ server: server.key, directory: 目录 }, 话术) // 第三参数 model 不传
-  }
+  const 开案件会话 = 造开案件会话({
+    server: () => server.key,
+    projectList,
+    currentProjectId: () => currentProject()?.id,
+    // 包一层保住方法调用语义；`newDraft` 的返回 Promise 不阻塞点击（`void` 接口丢弃返回值）。
+    newDraft: (草案, 话术) => tabs.newDraft(草案, 话术),
+    showToast,
+  })
   const [state, setState] = createStore({ debugTools: true })
   // ⚠️ openhive 定制（010 T001）：这是要保留的定制。开合状态放在外壳这一层，
   // 顶栏只负责喊「打开」，覆盖层只负责画与关（`@/governance/console-host`）。
