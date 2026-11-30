@@ -1,6 +1,9 @@
 # 契约 · 前端三处接缝（首页 / 相对链接 / 案件动作）
 
 **对应需求**: FR-001～FR-013（US1/US2/US3）
+**⚠️ 已过时（2026-11-30）**: 第 3 节「案件动作」的落点已由用户裁定**迁到右栏输入框上方**
+（`SessionPanel` 的 `快捷动作`），`caseAction` / `case-session` 已删除；现行口径见
+`../运行报告.md` §10。本文件其余两节（首页 / 相对链接）仍然有效。
 **落点**: `packages/app/src/{workspace,project,center,pages}` 的既有文件（新文件仅 `workspace/case-overview.tsx`、`project/case-actions.ts`、`center/open-relative.ts` 及各自用例）
 **纪律**: 只做「加可选 prop / 加一个渲染分支 / 多传一行」，不改 `CenterContent` 三档判据，不改 `center-split.tsx`。
 

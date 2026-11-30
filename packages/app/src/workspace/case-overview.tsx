@@ -35,7 +35,8 @@ const 占位标记 = /数据基准\s+—/
 export type CaseOverviewState = "不存在" | "读取失败" | "待载入" | "就绪"
 
 /**
- * 「这个项目是不是案件项目」——**唯一判据**（`WorkspaceEntry` 的首页槽与动作条共用）。
+ * 「这个项目是不是案件项目」——**唯一判据**（`WorkspaceEntry` 的首页槽与右栏快捷动作共用，
+ * 后者在 `ai-session/ai-session-slot.tsx` 接线）。
  *
  * 清单未取回（`undefined`）时返回 `false`：那一刻既判不了「是」也判不了「否」，
  * 调用方据此保持上游原样（不闪、不误判）。

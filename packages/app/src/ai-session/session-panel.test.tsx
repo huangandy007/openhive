@@ -9,6 +9,7 @@ import { createStore } from "solid-js/store"
 import { render } from "solid-js/web"
 import { ToastRegion } from "@/utils/toast"
 import { 内容菜单 } from "@/center/content-menu"
+import { 案件动作列表, type 案件动作定义 } from "@/project/case-actions"
 import { SessionPanel, type SessionPanelData } from "./session-panel"
 import { type 内建命令条 } from "./command-palette"
 import { GENERIC_MODULE, type CapabilityManifest, type SkillCapability } from "./capabilities"
@@ -1229,6 +1230,164 @@ describe("常用操作行 + 更多 skill 抽屉（T004 📥 / T006 📥 交来�
     宿主.querySelector<HTMLElement>('[aria-label="关闭更多 skill"]')!.click()
 
     expect(宿主.querySelector('[data-slot="skill-drawer"]')).toBeNull()
+  })
+})
+
+/**
+ * 案件快捷动作条（收口 / 归档 / 刷新索引）——2026-11-30 用户实报的三件事，各钉一条：
+ *
+ * ① **位置**：坐在右栏输入框上方（`session-tools` 那一行），案件项目里替代「▸ 更多 skill」——
+ *    用户原话「更多 skill 的预留区域应当让位给这种快捷输入」。
+ * ② **点按落点**：话术填进**右栏**输入框（只预填、不发送），不能再开中栏的 AI 会话输入框
+ *    （中栏是产物阅读区、右栏才是交互区）。
+ * ③ **悬停说明**：每个按钮各套一层 `TooltipV2`，说明与按钮文字分开（初次使用看不懂三个词）。
+ * ④ **带的样子**（2026-11-30 用户二次裁定）：这一行不是裸行，而是与上面「提醒条」
+ *    （`case-alert-entry`：`px-3 py-1 text-[12px] muted border-b muted`）同一种横带——
+ *    上沿、下沿各一条 muted 线，自成一带；按钮同 12px；按钮多了横向滚动。
+ *
+ * ⚠️ happy-dom 里 hover **打不开** Kobalte 浮层（`LEARNINGS #006-18`，与 `tab-bar.test.tsx`
+ * 同一口径）⇒ 这里钉的是**接线**（触发壳在不在、说明挂在哪个按钮上），「悬停真的弹出来」
+ * 只有真浏览器验得了。⚠️ 点按后的正文读 **DOM**（`输入框里的话`）不读 store：store 绿而 DOM
+ * 不更新正是 `#005-47` 的假绿形状。
+ */
+describe("案件快捷动作条（收口 / 归档 / 刷新索引）", () => {
+  const 摆好 = (选项: {
+    快捷动作?: readonly 案件动作定义[]
+    onSubmitPrompt?: (text: string) => Promise<boolean> | void
+  } = {}) =>
+    挂(() =>
+      原语环境(() => (
+        <SessionPanel
+          data={夹具数据()}
+          directory="/tmp/openhive-test"
+          sessionID="ses_1"
+          projection={空投影}
+          斜杠内建命令={{ 选项: () => [], 执行: () => {} }}
+          模型控件={<button data-probe="模型控件">右栏这一颗</button>}
+          showReasoningSummaries={false}
+          快捷动作={选项.快捷动作}
+          onSubmitPrompt={选项.onSubmitPrompt}
+        />
+      )),
+    )
+
+  /** 工具行里的三个动作钮（`data-slot="session-tools"` 就是输入框上方那一行）。 */
+  const 动作钮 = (宿主: HTMLElement) => [
+    ...宿主.querySelectorAll<HTMLButtonElement>(
+      "[data-slot='session-tools'] [data-component='case-actions'] [data-action]",
+    ),
+  ]
+
+  test("案件项目：三个按钮按序出现在输入框上方的工具行，文字来自唯一出处", () => {
+    const 宿主 = 摆好({ 快捷动作: 案件动作列表 })
+
+    expect(动作钮(宿主).map((按钮) => 按钮.dataset.action)).toEqual(["收口", "归档", "刷新索引"])
+    expect(动作钮(宿主).map((按钮) => 按钮.textContent?.trim())).toEqual(["收口", "归档", "刷新索引"])
+  })
+
+  test("案件项目：「▸ 更多 skill」让位（工具行里不再有它）", () => {
+    const 宿主 = 摆好({ 快捷动作: 案件动作列表 })
+
+    expect(宿主.querySelector("[data-slot='session-tools'] [data-slot='drawer-entry']") === null).toBe(true)
+  })
+
+  test("普通项目（省略快捷动作）：不画三个按钮，▸ 更多 skill 照旧", () => {
+    const 宿主 = 摆好()
+
+    expect(动作钮(宿主)).toHaveLength(0)
+    expect(宿主.querySelector("[data-slot='drawer-entry']") === null).toBe(false)
+  })
+
+  test("每个按钮各在一层提示壳里，按钮的可读名带着那句说明（悬停说明的接线）", () => {
+    const 宿主 = 摆好({ 快捷动作: 案件动作列表 })
+    const 钮们 = 动作钮(宿主)
+    // 护栏：三个都在，后面的逐条断言才有意义（`#013-12`：节点判断用布尔比较）。
+    expect(钮们).toHaveLength(3)
+
+    for (const 动作 of 案件动作列表) {
+      const 钮 = 钮们.find((候选) => 候选.dataset.action === 动作.dataAction)
+      expect(钮 === undefined).toBe(false)
+      // 单一提示源（与 `hgraph/toolbar.tsx` 同一口径）：不挂原生 title。
+      expect(钮!.hasAttribute("title")).toBe(false)
+      expect(钮!.getAttribute("aria-label")).toBe(`${动作.文字}：${动作.说明}`)
+      expect(钮!.closest("[data-component='tooltip-v2-trigger']") === null).toBe(false)
+    }
+  })
+
+  test("点「归档」：完整话术**替换**进右栏输入框，且一个字都不发送", () => {
+    const 已发送: string[] = []
+    const 宿主 = 摆好({
+      快捷动作: 案件动作列表,
+      onSubmitPrompt: (text) => {
+        已发送.push(text)
+      },
+    })
+    打字(宿主, "先打的半句")
+
+    动作钮(宿主)
+      .find((按钮) => 按钮.dataset.action === "归档")!
+      .click()
+
+    expect(输入框里的话(宿主)).toBe("归档 材料/00-待归档/")
+    expect(已发送).toEqual([])
+  })
+
+  test("三个按钮各点一次：各自把**自己的**话术填进去（不是写死一句）", () => {
+    for (const 动作 of 案件动作列表) {
+      const 宿主 = 摆好({ 快捷动作: 案件动作列表 })
+
+      动作钮(宿主)
+        .find((按钮) => 按钮.dataset.action === 动作.dataAction)!
+        .click()
+
+      expect(输入框里的话(宿主)).toBe(动作.话术)
+    }
+  })
+
+  /**
+   * ④ 带的样子。⚠️ happy-dom 不跑布局、不解析 Tailwind ⇒ 这里只断 class（`#005-07`）；
+   * 「真的等高、线真的一样」要真浏览器复核（缺口表）。类名一律经 `类集` 再 `toContain`：
+   * 子串匹配会被同族后缀满足（`#003-03`，本文件 `类集` 的注释）。
+   */
+  test("输入框上方自成一带：上下各一条 muted 线，与提醒条同高同边距同字号", () => {
+    const 宿主 = 摆好({ 快捷动作: 案件动作列表 })
+
+    const 类 = 类集(串(宿主, "session-tools"))
+    expect(类).toContain("border-y")
+    expect(类).toContain("border-v2-border-border-muted")
+    expect(类).toContain("px-3")
+    expect(类).toContain("py-1")
+    expect(类).toContain("text-[12px]")
+    expect(类).toContain("text-v2-text-text-muted")
+    // 旧形状（无线的裸行 `pt-2`）不许留：留着说明只加了线、没换成带。
+    expect(类).not.toContain("pt-2")
+  })
+
+  test("带上按钮与提醒条同字号；横排不缩，窄了横向滚动（更多按钮时）", () => {
+    const 宿主 = 摆好({ 快捷动作: 案件动作列表 })
+
+    const 带 = 类集(串(宿主, "session-tools"))
+    expect(带).toContain("overflow-x-auto")
+    expect(带).toContain("whitespace-nowrap")
+
+    const 钮们 = 动作钮(宿主)
+    expect(钮们).toHaveLength(3) // 护栏：后面逐条断言才有意义（`#013-12`）
+    for (const 钮 of 钮们) expect(类集(钮.className)).toContain("text-[12px]")
+
+    // 三个按钮装在同一个内层横排壳里；壳不缩，带才滚得起来。
+    const 壳 = 宿主.querySelector<HTMLElement>("[data-slot='session-tools'] [data-component='case-actions']")
+    expect(壳 === null).toBe(false)
+    expect(类集(壳!.className)).toContain("shrink-0")
+  })
+
+  test("普通项目的「▸ 更多 skill」也在同一条带里（同一个槽，不出现两种行高）", () => {
+    const 宿主 = 摆好()
+
+    expect(类集(串(宿主, "session-tools"))).toContain("border-y")
+    const 入口 = 宿主.querySelector<HTMLElement>("[data-slot='drawer-entry']")
+    expect(入口 === null).toBe(false)
+    expect(类集(入口!.className)).toContain("text-[12px]")
+    expect(类集(入口!.className)).toContain("shrink-0")
   })
 })
 

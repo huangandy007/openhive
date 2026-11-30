@@ -8,6 +8,7 @@ import {
 import { createPromptInputV2Controller } from "@opencode-ai/session-ui/v2/prompt-input/interaction"
 import { createPromptInputV2Store } from "@opencode-ai/session-ui/v2/prompt-input/store"
 import { createAutoScroll } from "@opencode-ai/ui/hooks"
+import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { 右栏选中命令, 右栏斜杠命令, 右栏斜杠源, type 内建命令条, type 服务端命令条 } from "./command-palette"
@@ -21,6 +22,7 @@ import { 会话重命名输入 } from "./session-rename"
 import { 最后回复文本 } from "./last-reply"
 import { 发送到会话, 发送失败提示, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
 import { SkillDrawer } from "./skill-drawer"
+import type { 案件动作定义 } from "@/project/case-actions"
 import { showToast } from "@/utils/toast"
 
 /**
@@ -194,6 +196,18 @@ export interface SessionPanelProps {
    * 省略 = 不渲染（既有用例因此不受影响）。
    */
   提醒入口?: JSX.Element
+  /**
+   * 案件快捷动作（收口 / 归档 / 刷新索引）。**由调用方判定是否案件项目**——本组件只画、
+   * 只把话术**填进输入框**（`setText`，与指令卡 `onPick` 同义：只预填、不发送）。
+   *
+   * ⚠️ 位置：坐在 `session-tools` 那一行（输入框正上方），**占用「▸ 更多 skill」的位置**
+   * ——2026-11-30 用户裁定「更多 skill 的预留区域应当让位给这种快捷输入」。给了这一项就
+   * 不画抽屉入口；抽屉本体照旧挂着（`SkillDrawer`），别处仍能打开。
+   *
+   * ⚠️ 每个钮套 `TooltipV2`（悬停一句说明）：用户实报初次使用看不懂这三个词。说明的
+   * 唯一出处是 `case-actions.ts` 的 `说明`，这里不另写字面量（`#002-06`）。
+   */
+  快捷动作?: readonly 案件动作定义[]
 }
 
 /**
@@ -972,17 +986,58 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
         {/* 待答的闸门（权限 / 提问）。位置与理由见 prop 上那段注释。 */}
         <Show when={props.dock}>{props.dock}</Show>
 
-        {/* ③ 抽屉入口（T006 📥 ③）。坐在**输入框旁边**——design-v2 §8.2 与
-            `2026-09-12-AI资产-design.md` 都这么画；`skill-drawer.tsx` 的文件头也写着
-            「钮的位置由容器决定，不是由面板决定」。 */}
-        <div data-slot="session-tools" class="flex w-full shrink-0 items-center px-3 pt-2">
-          <button
-            data-slot="drawer-entry"
-            class="cursor-pointer rounded px-1 py-0.5 text-[11px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
-            onClick={() => set抽屉开(true)}
+        {/* ③ 输入框正上方那一行：案件项目给**快捷动作**（收口 / 归档 / 刷新索引），
+            其余项目给**抽屉入口**（T006 📥 ③）。两者不并存——用户 2026-11-30 裁定
+            「更多 skill 的预留区域应当让位给这种快捷输入」。
+            位置理由：design-v2 §8.2 与 `2026-09-12-AI资产-design.md` 都把它画在**输入框旁边**；
+            `skill-drawer.tsx` 的文件头也写着「钮的位置由容器决定，不是由面板决定」。
+
+            **2026-11-30 二次裁定（带的样子）**：这一行要与上面「提醒条」
+            （`case-alert-entry`：`px-3 py-1 text-[12px] muted`）同一种横带——**上沿、下沿各一条
+            `border-border-muted` 线**，自成一带（用户要的是识别度，不是再一条裸行）。
+            高度对齐靠**让按钮不带纵向 padding**：带上 `py-1` ＋ 子项行高 18px ⇒ 26px，
+            与提醒条的 `py-1 + text-[12px]` 同高；按钮再加 `py-0.5` 会把带顶到 34px。
+            按钮多了要能横排：带自己 `overflow-x-auto`（只在溢出时出滚动条），内层壳与按钮
+            都 `shrink-0`，否则 flex 会把它们压扁而不是出滚动。 */}
+        <div
+          data-slot="session-tools"
+          class="flex w-full shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-y border-v2-border-border-muted px-3 py-1 text-[12px] text-v2-text-text-muted"
+        >
+          <Show
+            when={props.快捷动作 && props.快捷动作.length > 0 ? props.快捷动作 : undefined}
+            fallback={
+              <button
+                data-slot="drawer-entry"
+                class="shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+                onClick={() => set抽屉开(true)}
+              >
+                ▸ 更多 skill
+              </button>
+            }
           >
-            ▸ 更多 skill
-          </button>
+            {(动作表) => (
+              <div data-component="case-actions" class="flex shrink-0 items-center gap-1">
+                <For each={动作表()}>
+                  {(动作) => (
+                    <TooltipV2 value={动作.说明} placement="top" gutter={4}>
+                      <button
+                        data-action={动作.dataAction}
+                        aria-label={`${动作.文字}：${动作.说明}`}
+                        class="shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+                        onClick={() => {
+                          // 只**替换**输入框内容、把焦点交回输入框；不发送（发送仍由民警确认）。
+                          草稿操作.setText(动作.话术)
+                          controller.restoreFocus()
+                        }}
+                      >
+                        {动作.文字}
+                      </button>
+                    </TooltipV2>
+                  )}
+                </For>
+              </div>
+            )}
+          </Show>
         </div>
 
         {/* Hero 输入：钉在底部（`shrink-0`）——「对话优先」的视觉中心，§4.7.5 的表就这一条。 */}

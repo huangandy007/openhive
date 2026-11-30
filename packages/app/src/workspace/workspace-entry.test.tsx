@@ -7408,89 +7408,43 @@ describe("首页槽接案件概览（019 T005）", () => {
 
     expect(文件清单请求() - 之前).toBe(0)
   })
-})
 
-/**
- * 左栏案件动作条（019 T008 / US3，契约 `frontend-seams.md` §2）。
- *
- * 三件事必须一起成立，缺一件就是「看着有、其实不对」：
- * ① 只在**案件项目**（清单含 `案件信息.md`，判据复用 `是案件项目`）且**注入了 `caseAction`** 时画；
- * ② 三个按钮的 `data-action` / 文字 / 回调话术都来自 `case-actions.ts` 的唯一出处；
- * ③ 位置在锚点行之后、**任何滚动容器之外**——打开文件后动作条仍常驻（FR-010）。
- *
- * ⚠️ 清单是模块级缝：先 `setCurrentProject`、冲刷（换项目会清一次清单），再 `setProjectFiles`
- * （顺序同上面 T005 那一节）。
- */
-describe("左栏案件动作条（019 T008）", () => {
-  beforeEach(() => {
-    setCurrentProject(undefined)
+  /**
+   * 右栏的案件快捷动作条也要判「是不是案件项目」，判据只能靠文件清单（`是案件项目`）。
+   * 而会话路由下没人看文件页签 ⇒ 按需取数会把它饿成 `undefined`，三个按钮就永远不出现。
+   * 所以同一道闸（本组件里唯一拨 `请求文件清单()` 的地方）要把「会话可见」也算进来。
+   */
+  test("会话可见 + 清单未回 ⇒ 拨一次清单请求（右栏快捷动作要靠它判案件项目）", async () => {
     setProjectFiles(undefined)
-  })
-
-  const 动作条 = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-component='case-actions']")
-  const 按钮们 = (host: HTMLElement) =>
-    [...host.querySelectorAll<HTMLButtonElement>("[data-component='case-actions'] [data-action]")]
-
-  /** 把左栏摆成「案件项目」：先有项目、冲刷，再写清单（换项目那一下会清清单）。 */
-  async function 摆成案件项目() {
+    mount(() => (
+      <WorkspaceEntry 会话可见={() => true}>上游路由页</WorkspaceEntry>
+    ))
+    // ⚠️ 必须**挂载之后**才写当前项目：本组件 `onMount` 在没有 `projectData` 时会把当前项目
+    // 兜底清掉（`current-project.ts` 注释里那五个写入点之一）——先写后挂会被它抹掉，
+    // 这条用例就红成 0，看起来像「会话可见没接线」。
     setCurrentProject({ id: "p1", name: "专案" })
     await 冲一遍()
-    setProjectFiles(["案件信息.md", "资料/话单.csv"])
-    await 冲一遍()
-  }
+    const 之后 = 文件清单请求()
 
-  test("案件项目 + caseAction ⇒ 三个按钮按序出现，data-action 与文字正确", async () => {
-    const host = mount(() => <WorkspaceEntry caseAction={() => {}}>中栏</WorkspaceEntry>)
-    await 摆成案件项目()
-
-    expect(动作条(host) === null).toBe(false)
-    expect(按钮们(host).map((按钮) => 按钮.dataset.action)).toEqual(["收口", "归档", "刷新索引"])
-    expect(按钮们(host).map((按钮) => 按钮.textContent?.trim())).toEqual(["收口", "归档", "刷新索引"])
+    expect(之后).toBe(1)
   })
 
-  test("逐个点击 ⇒ 回调恰好一次、参数是常量话术（归档带 材料/00-待归档/）", async () => {
-    const 收到: string[] = []
-    const host = mount(() => <WorkspaceEntry caseAction={(话术) => 收到.push(话术)}>中栏</WorkspaceEntry>)
-    await 摆成案件项目()
-
-    for (const 按钮 of 按钮们(host)) 按钮.click()
-    await 冲一遍()
-
-    expect(收到).toEqual(["收口", "归档 材料/00-待归档/", "刷新索引"])
-  })
-
-  test("普通项目（清单不含「案件信息.md」）⇒ 不出现动作条", async () => {
-    const host = mount(() => <WorkspaceEntry caseAction={() => {}}>中栏</WorkspaceEntry>)
+  test("会话可见但清单已在 ⇒ 不拨清单请求（同一份清单不重取）", async () => {
+    mount(() => (
+      <WorkspaceEntry 会话可见={() => true}>上游路由页</WorkspaceEntry>
+    ))
+    // ⚠️ 顺序与上一条同因：先挂载、再写项目；而且**换项目那一下会把清单清空**（文件 effect 里
+    // `id !== 上次项目` 那一支），所以要等它清完再写清单。
     setCurrentProject({ id: "p1", name: "专案" })
     await 冲一遍()
-    setProjectFiles(["资料/话单.csv"])
+    const 之前 = 文件清单请求()
+    setProjectFiles(["案件信息.md"])
     await 冲一遍()
 
-    expect(动作条(host) === null).toBe(true)
-  })
-
-  test("caseAction 省略 ⇒ 案件项目也不画动作条（裸挂/无注入零影响）", async () => {
-    const host = mount(() => <WorkspaceEntry>中栏</WorkspaceEntry>)
-    await 摆成案件项目()
-
-    expect(动作条(host) === null).toBe(true)
-  })
-
-  test("动作条在 project-sidebar 内、锚点行之后、且不是任何滚动容器的后代", async () => {
-    const host = mount(() => <WorkspaceEntry caseAction={() => {}}>中栏</WorkspaceEntry>)
-    await 摆成案件项目()
-
-    const 条 = 动作条(host)
-    // 护栏：存在性先立住，后面的归属断言才有意义（`#013-12`：节点断言用布尔比较）。
-    expect(条 === null).toBe(false)
-    const 侧栏 = host.querySelector<HTMLElement>("[data-component='project-sidebar']")
-    const 锚点 = host.querySelector<HTMLElement>("[data-component='project-anchor']")
-    // 锚点存在性也先立住：缺失时 `indexOf` 返回 -1，下面的次序断言会恒真（`#013-12`）。
-    expect(锚点 === null).toBe(false)
-    expect(侧栏?.contains(条) === true).toBe(true)
-    const 层 = [...(侧栏?.children ?? [])]
-    expect(层.indexOf(条!)).toBeGreaterThan(层.indexOf(锚点!))
-    // 文件树 pane 是 `overflow-y-auto`；动作条不得落在任何滚动容器里，否则滚走就看不见了。
-    expect(条!.closest(".overflow-y-auto") === null).toBe(true)
+    // 护栏：项目与清单确实都在，这条 0 才是在说「清单已在 ⇒ 不重取」，而不是「项目被兜底清掉」
+    // （`#005-47`：默认值满足断言）。
+    expect(currentProject()?.id).toBe("p1")
+    expect(projectFiles()).toEqual(["案件信息.md"])
+    expect(文件清单请求() - 之前).toBe(0)
   })
 })

@@ -11,6 +11,9 @@ import { useServerSync, type ServerSync } from "@/context/server-sync"
 import { useSettings } from "@/context/settings"
 import { useTabs } from "@/context/tabs"
 import { CaseAlertEntryConnected } from "@/project/case-alert-entry-connected"
+import { 案件动作列表 } from "@/project/case-actions"
+import { projectFiles } from "@/project/project-files"
+import { 是案件项目 } from "@/workspace/case-overview"
 import { downloadSessionExport } from "@/utils/session-export"
 import { showToast } from "@/utils/toast"
 import { MANIFESTS } from "./capabilities"
@@ -353,6 +356,10 @@ function 右栏主体(props: { 源: 右栏源 }): JSX.Element {
           // 它自己从 `useLocal()` 里读「显示哪个、选中写哪」（`model-control.tsx` 文件头）。
           模型控件={<右栏模型控件 />}
           提醒入口={<CaseAlertEntryConnected />}
+          // 案件快捷动作（2026-11-30 用户裁定：坐在输入框上方、替代「更多 skill」）。
+          // 判据复用 `是案件项目`（唯一判据），清单走模块级信号——`undefined`（还没回来）⇒ 不给，
+          // 右栏保持「▸ 更多 skill」。清单什么时候拨由 `WorkspaceEntry` 的 `会话可见` 闸负责。
+          快捷动作={是案件项目(projectFiles()) ? 案件动作列表 : undefined}
           斜杠内建命令={{
             选项: () => command.options,
             执行: (id) => command.trigger(id, "slash"),
