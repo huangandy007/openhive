@@ -17,6 +17,7 @@ from scripts import validate_case
 from scripts.tests.validate_fixtures import (
     A_LEDGER,
     M_LEDGER,
+    O_LEDGER,
     P_LEDGER,
     T_LEDGER,
     ValidateTestBase,
@@ -29,6 +30,7 @@ from scripts.tests.validate_fixtures import (
     codes_of,
     insert_before,
     m_row,
+    o_row,
     p_row,
     project_path,
     read_text,
@@ -1275,6 +1277,69 @@ class ExcerptLedgerTest(ValidateTestBase):
         payload = self.run_with_errors()
         self.assert_only_codes(payload, {"TABLE_INVALID"})
         self.assertEqual(Z_LEDGER, payload["errors"][0]["file"])
+
+
+class OrganizationLedgerTest(ValidateTestBase):
+    """2026-11-30 探测 F1/F3：O 组织架构入控制面，P/O 引用参与校验。"""
+
+    def test_missing_organization_ledger_is_file_missing(self):
+        os.remove(project_path(self.root, O_LEDGER))
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"FILE_MISSING"})
+        self.assertEqual(O_LEDGER, payload["errors"][0]["file"])
+
+    def test_broken_organization_header_is_table_invalid(self):
+        text = read_text(project_path(self.root, O_LEDGER))
+        write_text(
+            project_path(self.root, O_LEDGER),
+            text.replace("| O编号 | 名称 |", "| O编号 | 组织名 |", 1),
+        )
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"TABLE_INVALID"})
+        self.assertEqual(O_LEDGER, payload["errors"][0]["file"])
+
+    def test_duplicate_organization_id_is_dup_id(self):
+        append_row(self.root, O_LEDGER, o_row(oid="O001", name="甲团伙"))
+        append_row(self.root, O_LEDGER, o_row(oid="O001", name="乙团伙"))
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"DUP_ID"})
+        self.assertEqual(O_LEDGER, payload["errors"][0]["file"])
+
+    def test_dangling_parent_organization_is_ref_missing(self):
+        append_row(self.root, O_LEDGER, o_row(oid="O001", parent="O999"))
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"REF_MISSING"})
+        self.assertIn("O999", payload["errors"][0]["message"])
+
+    def test_dangling_related_person_is_ref_missing(self):
+        append_row(self.root, O_LEDGER, o_row(oid="O001", people="P999"))
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"REF_MISSING"})
+        self.assertIn("P999", payload["errors"][0]["message"])
+
+    def test_valid_organization_references_are_clean(self):
+        append_row(self.root, P_LEDGER, p_row(pid="P001", name="李四", status="待定"))
+        append_row(
+            self.root,
+            O_LEDGER,
+            o_row(oid="O001", name="甲平台", kind="平台", people="P001"),
+        )
+        self.run_clean()
+
+    def test_person_reference_in_document_body_is_checked(self):
+        append_row(self.root, "变更日志.md", "| 2026-11-27 | 核对 P999 | | | |")
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"REF_MISSING"})
+        self.assertIn("P999", payload["errors"][0]["message"])
+
+    def test_person_reference_in_inline_code_is_example_not_reference(self):
+        # 模板里的 `P001-姓名/` 是目录示例，不是引用；行内代码不参与 P/O 引用校验。
+        append_row(
+            self.root,
+            "变更日志.md",
+            "| 2026-11-27 | 示例 `P999-姓名/`、`O999-团伙/` | | | |",
+        )
+        self.run_clean()
 
 
 if __name__ == "__main__":

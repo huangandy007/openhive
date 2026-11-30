@@ -258,6 +258,15 @@ class ClueVerificationTaskChecksTest(ValidateTestBase):
         payload = self.run_with_errors()
         self.assert_only_codes(payload, {"V_RESULT_INVALID"})
 
+    def test_verification_row_requires_clue_and_evidence(self):
+        # 印证行必须同时挂 L 与 E；前提只有一处（V_REQUIRED_COLUMNS），收口写入复用。
+        self.seed_basic()
+        append_row(self.root, L_LEDGER, l_row())
+        append_row(self.root, V_LEDGER, v_row(basis_e=""))
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"REF_MISSING"})
+        self.assertIn("依据E", payload["errors"][0]["message"])
+
     def test_task_status_must_be_controlled(self):
         append_row(self.root, T_LEDGER, t_row(status="逾期"))
         payload = self.run_with_errors()

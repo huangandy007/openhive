@@ -65,21 +65,36 @@ DAILY_DIR = "专案协同/01-每日动态"
 DAILY_TEMPLATE_REL = "assets/每日动态.template.md"
 SKILL_ROOT = os.path.dirname(_SCRIPTS_DIR)
 
-# 控制者裁定（T014）：台账草稿只允许这四本，状态只取 data-model §7 的草稿值。
-LEDGER_KEYS = ("A", "L", "E", "T")
+# 控制者裁定（T014；2026-11-30 扩 P/O/V）：台账草稿只允许这七本，状态只取 data-model §7 的草稿值。
+# P 只允许「待定」：到案/在逃是办案人的事实认定，AI 不写。
+# O 没有「状态」列（组织只编号、不建目录），按表头缺列处理，不填默认状态。
+# V 也没有「状态」列，受控的是「结果」；对应L/依据E 必填（前提与校验器同源，见 V_REQUIRED_COLUMNS）。
+LEDGER_KEYS = ("A", "L", "E", "T", "P", "O", "V")
 LEDGER_STATUS_COLUMN = "状态"
-LEDGER_DEFAULT_STATUS = {"A": "新发现", "L": "待核查", "E": "草稿", "T": "待办"}
+LEDGER_DEFAULT_STATUS = {
+    "A": "新发现",
+    "L": "待核查",
+    "E": "草稿",
+    "T": "待办",
+    "P": "待定",
+}
 LEDGER_DRAFT_STATUSES = {
     "A": ("新发现", "分析中"),
     "L": ("待核查",),
     "E": ("草稿",),
     "T": ("待办",),
+    "P": ("待定",),
 }
 _LEDGER_BY_KEY = {
     prefix: (rel, header, id_column)
     for prefix, rel, header, id_column in validate_case.LEDGER_SPECS
     if prefix in LEDGER_KEYS
 }
+
+# 没有「状态」列、改用别的受控值落闸的台账：列名 + 允许值（取值处唯一：constants）。
+LEDGER_RESULT_COLUMNS = {"V": ("结果", validate_case.constants.V_RESULTS)}
+# 这些台账的行必须带上的引用列（前提与校验器同源）。
+LEDGER_REQUIRED_COLUMNS = {"V": validate_case.V_REQUIRED_COLUMNS}
 
 
 def _finding(code, file, message, line=0):
@@ -297,11 +312,12 @@ def _read_decisions(path):
     return data, None
 
 
-def _plan_ledger(decisions, decisions_ref, draft_mode):
+def _plan_ledger(decisions, decisions_ref, draft_mode, root=None):
     """校验并归一化 ``decisions.ledger``（T014 裁定 1/2），返回 ``(rows, errors)``。
 
     只做机械校验：台账键、列名、编号列不可手填、状态受控值；语义内容由 AI 提供。
     草稿模式（无 ``--decisions``）一律空列表。
+    ``root`` 给出时加查 P 重名（见 ``_duplicate_people_errors``），plan 与 apply 复检共用。
     """
     if draft_mode:
         return [], []
@@ -326,7 +342,7 @@ def _plan_ledger(decisions, decisions_ref, draft_mode):
                 _finding(
                     "LEDGER_ROW_INVALID",
                     decisions_ref,
-                    label + "的台账必须是 A/L/E/T：%r" % (key,),
+                    label + "的台账必须是 %s：%r" % ("/".join(LEDGER_KEYS), key),
                 )
             )
             continue
@@ -386,16 +402,44 @@ def _plan_ledger(decisions, decisions_ref, draft_mode):
             resolved[column] = text
         if broken:
             continue
-        status = resolved.get(LEDGER_STATUS_COLUMN)
-        if not status:
-            resolved[LEDGER_STATUS_COLUMN] = LEDGER_DEFAULT_STATUS[key]
-        elif status not in LEDGER_DRAFT_STATUSES[key]:
+        if LEDGER_STATUS_COLUMN in header:
+            status = resolved.get(LEDGER_STATUS_COLUMN)
+            if not status:
+                resolved[LEDGER_STATUS_COLUMN] = LEDGER_DEFAULT_STATUS[key]
+            elif status not in LEDGER_DRAFT_STATUSES[key]:
+                errors.append(
+                    _finding(
+                        "LEDGER_ROW_INVALID",
+                        decisions_ref,
+                        "%s 的状态只允许：%s（实得 %r）"
+                        % (key, "、".join(LEDGER_DRAFT_STATUSES[key]), status),
+                    )
+                )
+                continue
+        if key in LEDGER_RESULT_COLUMNS:
+            result_column, allowed_results = LEDGER_RESULT_COLUMNS[key]
+            result = resolved.get(result_column)
+            if result not in allowed_results:
+                errors.append(
+                    _finding(
+                        "LEDGER_ROW_INVALID",
+                        decisions_ref,
+                        "%s 的%s只允许：%s（实得 %r）"
+                        % (key, result_column, "、".join(allowed_results), result),
+                    )
+                )
+                continue
+        missing_columns = [
+            column
+            for column in LEDGER_REQUIRED_COLUMNS.get(key, ())
+            if not resolved.get(column)
+        ]
+        if missing_columns:
             errors.append(
                 _finding(
                     "LEDGER_ROW_INVALID",
                     decisions_ref,
-                    "%s 的状态只允许：%s（实得 %r）"
-                    % (key, "、".join(LEDGER_DRAFT_STATUSES[key]), status),
+                    "%s 行缺必填列：%s" % (key, "、".join(missing_columns)),
                 )
             )
             continue
@@ -408,6 +452,7 @@ def _plan_ledger(decisions, decisions_ref, draft_mode):
                 },
             }
         )
+    errors.extend(_duplicate_people_errors(rows, root, decisions_ref))
     return rows, errors
 
 
@@ -934,7 +979,7 @@ def plan(root, session_arg, decisions_path, date_text):
     )
     errors.extend(item_errors)
     warnings.extend(item_warnings)
-    ledger_rows, ledger_errors = _plan_ledger(decisions, decisions_ref, draft_mode)
+    ledger_rows, ledger_errors = _plan_ledger(decisions, decisions_ref, draft_mode, root)
     errors.extend(ledger_errors)
     if errors:
         return 2, _error_payload(errors, warnings)
@@ -1359,6 +1404,72 @@ def _ledger_fields_match(row, fields, header, id_column):
         if row.get(column, "") != fields.get(column, ""):
             return False
     return True
+
+
+def _same_person(row, fields):
+    """同名判定：双方都填了「单位」且不同 ⇒ 视为同名不同人（规则：备注/单位区分）。"""
+    provided = (fields.get("单位") or "").strip()
+    existing = (row.get("单位") or "").strip()
+    if provided and existing and provided != existing:
+        return False
+    return True
+
+
+def _duplicate_people_errors(rows, root, decisions_ref):
+    """P 决策与台账/同批重名但不是整行同一行 ⇒ 拒绝（F2 / ``#002-06``）。
+
+    工具的去重判据是「整行相等」；规则承诺的「只补缺字段」不能靠再提交一行实现，
+    补字段应直接改台账那一行。否则会静默新建重复人员行。
+    """
+    people = [
+        record
+        for record in rows
+        if record["ledger"] == "P" and (record["fields"].get("姓名") or "").strip()
+    ]
+    if not people or root is None:
+        return []
+    spec = _LEDGER_BY_KEY.get("P")
+    if spec is None:
+        return []
+    rel, header, id_column = spec
+    try:
+        text = _read_ledger_text(os.path.join(root, *rel.split("/")))
+        existing_rows = tables.require_table(text, header).rows
+    except (OSError, tables.TableError):
+        return []
+    errors = []
+    seen = {}
+    for record in people:
+        fields = record["fields"]
+        name = fields["姓名"].strip()
+        for row in existing_rows:
+            if (row.get("姓名") or "").strip() != name:
+                continue
+            if _ledger_fields_match(row, fields, header, id_column):
+                break
+            if not _same_person(row, fields):
+                continue
+            errors.append(
+                _finding(
+                    "LEDGER_ROW_DUPLICATE",
+                    decisions_ref,
+                    "人员 %s 已在台账 %s；不要重复建行，要补字段请直接改那一行"
+                    % (name, (row.get(id_column) or "").strip() or "（无编号）"),
+                )
+            )
+            break
+        key = (name, (fields.get("单位") or "").strip())
+        if key in seen:
+            errors.append(
+                _finding(
+                    "LEDGER_ROW_DUPLICATE",
+                    decisions_ref,
+                    "同一批决策里重复提交人员 %s；合并成一行再提交" % name,
+                )
+            )
+        else:
+            seen[key] = fields
+    return errors
 
 
 def _allocate_ledger_id(prefix, path, reserved):
@@ -1790,7 +1901,7 @@ def _recheck_manifest(root, manifest, manifest_ref):
     )
     errors.extend(item_errors)
     ledger_rows, ledger_errors = _plan_ledger(
-        {"ledger": manifest.get("ledger")}, manifest_ref, False
+        {"ledger": manifest.get("ledger")}, manifest_ref, False, root
     )
     errors.extend(ledger_errors)
     confirm_delete = manifest.get("confirm_delete")

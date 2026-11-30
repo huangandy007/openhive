@@ -30,6 +30,7 @@ T_LEDGER = "专案协同/03-任务盯办/00-任务台账.md"
 L_LEDGER = "专案协同/04-线索流转/00-线索台账.md"
 V_LEDGER = "专案协同/05-印证核实/00-印证台账.md"
 P_LEDGER = "专案协同/06-人员与组织/00-人员台账.md"
+O_LEDGER = "专案协同/06-人员与组织/01-组织架构.md"
 D_LEDGER = "文书/00-文书登记表.md"
 CASE_INFO = "案件信息.md"
 
@@ -194,6 +195,11 @@ def t_row(tid="T001", status="待办", source="口头部署", deadline="持续")
 
 def p_row(pid="P001", name="张三", role="主犯", status="在逃", related=""):
     cells = [pid, name, "嫌疑人", role, "某单位", status, related, ""]
+    return "| " + " | ".join(cells) + " |"
+
+
+def o_row(oid="O001", name="测试团伙", kind="团伙", parent="", people="", note=""):
+    cells = [oid, name, kind, parent, people, note]
     return "| " + " | ".join(cells) + " |"
 
 

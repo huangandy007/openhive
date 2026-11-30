@@ -1697,13 +1697,176 @@ class LedgerPlanTest(ApplyTestBase):
             [row["fields"]["状态"] for row in manifest["ledger"]],
         )
 
+    def test_plan_accepts_people_ledger_draft(self):
+        # 2026-11-30 用户裁定：涉案/关系人一律先入 P 草稿；身份与角色只引原文。
+        manifest = self.make_manifest(
+            items=[self.draft_item()],
+            ledger=[
+                self.ledger_decision(
+                    "P",
+                    姓名="李四",
+                    身份="涉案人员（待定）",
+                    **{
+                        "角色/层级": "平台财务（原话）",
+                        "关联L/E": "L001",
+                        "备注": "身份证 430000000000000000；未实名核验",
+                    }
+                )
+            ],
+        )
+        rows = manifest["ledger"]
+        self.assertEqual(["P"], [row["ledger"] for row in rows])
+        self.assertEqual("待定", rows[0]["fields"]["状态"])
+        self.assertEqual("李四", rows[0]["fields"]["姓名"])
+        self.assertEqual("平台财务（原话）", rows[0]["fields"]["角色/层级"])
+
+    def test_plan_accepts_org_ledger_draft(self):
+        # 2026-11-30 探测 F1：O 组织架构也是控制面主数据，收口可写；O 无「状态」列。
+        manifest = self.make_manifest(
+            items=[self.draft_item()],
+            ledger=[
+                self.ledger_decision(
+                    "O", 名称="甲平台", 类型="平台", 备注="原文称「甲平台」"
+                )
+            ],
+        )
+        rows = manifest["ledger"]
+        self.assertEqual(["O"], [row["ledger"] for row in rows])
+        self.assertEqual("甲平台", rows[0]["fields"]["名称"])
+        self.assertNotIn("状态", rows[0]["fields"])
+
+    def test_plan_accepts_verification_ledger_draft(self):
+        # 2026-11-30 探测 F4：核实结果（V）也是本次会话产物，收口可追加；V 无「状态」列，
+        # 受控的是「结果」（证实/证伪/部分证实）。
+        manifest = self.make_manifest(
+            items=[self.draft_item()],
+            ledger=[
+                self.ledger_decision(
+                    "V",
+                    **{
+                        "日期": "2026-10-01",
+                        "对应L": "L001",
+                        "核实内容": "李四另有一张银行卡",
+                        "结果": "部分证实",
+                        "依据E": "E001",
+                    }
+                )
+            ],
+        )
+        rows = manifest["ledger"]
+        self.assertEqual(["V"], [row["ledger"] for row in rows])
+        self.assertEqual("部分证实", rows[0]["fields"]["结果"])
+        self.assertNotIn("状态", rows[0]["fields"])
+
+    def test_plan_rejects_verification_result_outside_controlled_values(self):
+        # 「已证实」不是印证结果受控取值（证实/证伪/部分证实），plan 阶段就拒收。
+        decisions = self.decisions(
+            [self.draft_item()],
+            topic=TOPIC,
+            summary=SUMMARY,
+            ledger=[
+                self.ledger_decision(
+                    "V",
+                    **{
+                        "日期": "2026-10-01",
+                        "对应L": "L001",
+                        "核实内容": "李四另有一张银行卡",
+                        "结果": "已证实",
+                        "依据E": "E001",
+                    }
+                )
+            ],
+        )
+        payload = self.assert_plan_error(decisions, "LEDGER_ROW_INVALID")
+        self.assertIn("结果", payload["errors"][0]["message"])
+
+    def test_plan_rejects_verification_without_evidence_ref(self):
+        # 印证行必须同时挂 L 与 E（与校验器同一条前提）；缺了就不许写入。
+        decisions = self.decisions(
+            [self.draft_item()],
+            topic=TOPIC,
+            summary=SUMMARY,
+            ledger=[
+                self.ledger_decision(
+                    "V",
+                    **{
+                        "日期": "2026-10-01",
+                        "对应L": "L001",
+                        "核实内容": "李四另有一张银行卡",
+                        "结果": "部分证实",
+                    }
+                )
+            ],
+        )
+        payload = self.assert_plan_error(decisions, "LEDGER_ROW_INVALID")
+        self.assertIn("依据E", payload["errors"][0]["message"])
+
+    def test_plan_rejects_duplicate_person_with_partial_fields(self):
+        # 规则要求「只补缺字段」，但工具只能整行幂等：同名不同字段必须拒绝，不许新建重复行。
+        rel, header, id_column = ledger_spec("P")
+        self.write_ledger(
+            "P",
+            [
+                ledger_row(
+                    header,
+                    id_column,
+                    "P001",
+                    姓名="李四",
+                    身份="涉案人员（待定）",
+                    **{"角色/层级": "平台财务", "状态": "待定"}
+                )
+            ],
+        )
+        decisions = self.decisions(
+            [self.draft_item()],
+            topic=TOPIC,
+            summary=SUMMARY,
+            ledger=[self.ledger_decision("P", 姓名="李四", 状态="待定")],
+        )
+        payload = self.assert_plan_error(decisions, "LEDGER_ROW_DUPLICATE")
+        self.assertIn("P001", payload["errors"][0]["message"])
+
+    def test_plan_allows_same_name_with_different_unit(self):
+        # 同名不同人：两边都填了单位且不同 ⇒ 允许另建一行。
+        rel, header, id_column = ledger_spec("P")
+        self.write_ledger(
+            "P",
+            [
+                ledger_row(
+                    header,
+                    id_column,
+                    "P001",
+                    姓名="李四",
+                    身份="涉案人员（待定）",
+                    单位="甲公司",
+                    状态="待定",
+                )
+            ],
+        )
+        manifest = self.make_manifest(
+            items=[self.draft_item()],
+            ledger=[
+                self.ledger_decision(
+                    "P", 姓名="李四", 身份="涉案人员（待定）", 单位="乙公司", 状态="待定"
+                )
+            ],
+        )
+        self.assertEqual("乙公司", manifest["ledger"][0]["fields"]["单位"])
+
     def test_plan_draft_mode_has_empty_ledger(self):
         status, payload = self.call_plan(None)
         self.assertEqual(0, status, msg=payload)
         self.assertEqual([], payload["manifest"]["ledger"])
 
     def test_plan_rejects_uncontrolled_status(self):
-        for key, status_text in (("A", "已证实"), ("L", "核查中"), ("E", "已确认"), ("T", "已完成")):
+        for key, status_text in (
+            ("A", "已证实"),
+            ("L", "核查中"),
+            ("E", "已确认"),
+            ("T", "已完成"),
+            # 到案/在逃是办案人的事实认定，AI 只能入「待定」草稿。
+            ("P", "在逃"),
+        ):
             with self.subTest(key=key):
                 decisions = self.decisions(
                     [self.draft_item()],
@@ -1781,6 +1944,99 @@ class LedgerApplyTest(ApplyTestBase):
         self.assertEqual(rows, self.read_ledger_rows("E"))
         self.assertTrue(second["done"][0].startswith("归位（2 项）"), msg=second["done"])
         self.assertEqual("台账草稿（0 行）", second["done"][2])
+
+    def test_apply_appends_people_ledger_draft_rows(self):
+        self.write_ledger("P")
+        manifest = self.make_manifest(
+            items=[self.archive_item()],
+            ledger=[
+                self.ledger_decision("P", 姓名="李四", 身份="涉案人员（待定）"),
+                self.ledger_decision(
+                    "P",
+                    姓名="王五",
+                    身份="涉案人员（待定）",
+                    **{"角色/层级": "资金通道"},
+                ),
+            ],
+        )
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(0, status, msg=payload)
+
+        rows = self.read_ledger_rows("P")
+        self.assertEqual(["P001", "P002"], [row["P编号"] for row in rows])
+        self.assertEqual(["李四", "王五"], [row["姓名"] for row in rows])
+        self.assertEqual(["待定", "待定"], [row["状态"] for row in rows])
+
+        # 同一 manifest 重跑不重复建行（同一人只占一行）。
+        status, second = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(0, status, msg=second)
+        self.assertEqual(rows, self.read_ledger_rows("P"))
+        self.assertEqual("台账草稿（0 行）", second["done"][2])
+
+    def test_apply_appends_org_ledger_row(self):
+        self.write_ledger("O")
+        manifest = self.make_manifest(
+            items=[self.archive_item()],
+            ledger=[self.ledger_decision("O", 名称="甲平台", 类型="平台")],
+        )
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(0, status, msg=payload)
+
+        rows = self.read_ledger_rows("O")
+        self.assertEqual(1, len(rows))
+        self.assertEqual("O001", rows[0]["O编号"])
+        self.assertEqual("甲平台", rows[0]["名称"])
+
+    def test_apply_appends_verification_ledger_row(self):
+        self.write_ledger("V")
+        manifest = self.make_manifest(
+            items=[self.archive_item()],
+            ledger=[
+                self.ledger_decision(
+                    "V",
+                    **{
+                        "日期": "2026-10-01",
+                        "对应L": "L001",
+                        "核实内容": "李四另有一张银行卡",
+                        "结果": "部分证实",
+                        "依据E": "E001",
+                    }
+                )
+            ],
+        )
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(0, status, msg=payload)
+
+        rows = self.read_ledger_rows("V")
+        self.assertEqual(1, len(rows))
+        self.assertEqual("V001", rows[0]["V编号"])
+        self.assertEqual("部分证实", rows[0]["结果"])
+
+    def test_apply_recheck_rejects_duplicate_person_without_writing(self):
+        # plan 之后台账被别人补了同一人：apply 复检必须零写入拒跑，不新建 P002。
+        manifest = self.make_manifest(
+            items=[self.draft_item()],
+            ledger=[self.ledger_decision("P", 姓名="李四", 状态="待定")],
+        )
+        rel, header, id_column = ledger_spec("P")
+        self.write_ledger(
+            "P",
+            [
+                ledger_row(
+                    header,
+                    id_column,
+                    "P001",
+                    姓名="李四",
+                    身份="涉案人员（待定）",
+                    **{"角色/层级": "平台财务", "状态": "待定"}
+                )
+            ],
+        )
+        status, payload = self.call_apply(manifest, steps=closeout.STEPS[:3])
+        self.assertEqual(2, status, msg=payload)
+        self.assertEqual("清单复检", payload["failed"]["step"])
+        self.assertEqual("LEDGER_ROW_DUPLICATE", payload["failed"]["code"])
+        self.assertEqual(["P001"], [row["P编号"] for row in self.read_ledger_rows("P")])
 
 
 class ApplyRevisionRecordTest(ApplyTestBase):

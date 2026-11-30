@@ -59,6 +59,7 @@ EXPECTED_SECTIONS = {
     "内勤工作流.md": {
         "入口与固定顺序",
         "口述入账",
+        "材料摘录（Z）与文书登记（D）",
         "归档：材料入来源目录",
         "原始记录整理",
         "收口：一次分析结束",
@@ -267,16 +268,18 @@ class Phase2DocGuardTest(unittest.TestCase):
         self.init_reference = _read(os.path.join("references", "初始化.md"))
         self.naming = _read(os.path.join("references", "命名与编号.md"))
 
-    def test_skill_md_documents_excerpt_draft_and_verified_rules(self):
+    def test_workflow_documents_excerpt_draft_and_verified_rules(self):
         # FR-014/FR-015/FR-019：AI 摘、人核对；草稿与已核对两条口径。
-        self.assertIn("摘录/00-材料摘录台账.md", self.skill)
-        self.assertIn("AI 起草、人核对", self.skill)
-        self.assertIn("先按「草稿」入账，人核对后才把状态改成「已核对」", self.skill)
+        # 2026-11-30 探测 F6：规则下沉到执行层（内勤工作流），SKILL.md 只留指针。
+        self.assertIn("摘录/00-材料摘录台账.md", self.workflow)
+        self.assertIn("AI 起草、人核对", self.workflow)
+        self.assertIn("先按「草稿」入账，人核对后才把状态改成「已核对」", self.workflow)
         self.assertIn(
             "「已核对」行必须有要点（事实）与原文定位，草稿缺原文定位只报警告",
-            self.skill,
+            self.workflow,
         )
-        self.assertIn("资金流水与话单是结构化数据，不进摘录台账", self.skill)
+        self.assertIn("资金流水与话单是结构化数据，不进摘录台账", self.workflow)
+        self.assertIn("「材料摘录（Z）与文书登记（D）」", self.skill)
 
     def test_skill_md_documents_ingest_proxy_conventions(self):
         # US6：发现未解析先问；批量前列清单。

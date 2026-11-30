@@ -51,6 +51,7 @@ T_LEDGER = "专案协同/03-任务盯办/00-任务台账.md"
 L_LEDGER = "专案协同/04-线索流转/00-线索台账.md"
 V_LEDGER = "专案协同/05-印证核实/00-印证台账.md"
 P_LEDGER = "专案协同/06-人员与组织/00-人员台账.md"
+O_LEDGER = "专案协同/06-人员与组织/01-组织架构.md"
 D_LEDGER = "文书/00-文书登记表.md"
 # 019 data-model §2.4：摘录台账 Z（路径 / 表头 / 受控值以 constants 为唯一出处）。
 Z_LEDGER = constants.Z_LEDGER
@@ -77,6 +78,9 @@ T_HEADER = ("T编号", "任务", "责任人", "期限", "状态", "来源", "反
 L_HEADER = ("L编号", "发现日期", "线索内容", "来源", "状态", "下一步", "转研判A", "备注")
 V_HEADER = ("V编号", "日期", "对应L", "核实内容", "结果", "依据E", "回写", "备注")
 P_HEADER = ("P编号", "姓名", "身份", "角色/层级", "单位", "状态", "关联L/E", "备注")
+O_HEADER = ("O编号", "名称", "类型", "上级O", "涉及人员P", "备注")
+# 印证行必须同时挂线索与证据；收口写入（closeout）复用这一条前提（#002-06）。
+V_REQUIRED_COLUMNS = ("对应L", "依据E")
 D_HEADER = ("D编号", "文档", "路径", "来源记录", "模板", "状态", "源版本（指纹）", "复核人", "复核时间")
 STAGE_HEADER = ("阶段", "状态", "开始日期", "法定期限或节点", "负责人", "下一步", "阻塞或风险", "完成标志")
 
@@ -89,6 +93,7 @@ LEDGER_SPECS = (
     ("L", L_LEDGER, L_HEADER, "L编号"),
     ("V", V_LEDGER, V_HEADER, "V编号"),
     ("P", P_LEDGER, P_HEADER, "P编号"),
+    ("O", O_LEDGER, O_HEADER, "O编号"),
     ("D", D_LEDGER, D_HEADER, "D编号"),
     ("Z", Z_LEDGER, Z_HEADER, Z_ID),
 )
@@ -102,6 +107,7 @@ REQUIRED_FILES = (
     L_LEDGER,
     V_LEDGER,
     P_LEDGER,
+    O_LEDGER,
     D_LEDGER,
     Z_LEDGER,
 )
@@ -121,8 +127,12 @@ LEGAL_DOCUMENT_PREFIXES = ("文书/报捕/", "文书/起诉/", "文书/内部审
 
 # 引用扫描的前缀（data-model §7「引用」组）：E/A/L/T；E/A 从索引取，L/T 从台账取。
 REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9])([EALT])(\d{3,})(?!\d)")
+# P/O 也是跨文档主数据（文书名、抓捕清单、O 的「涉及人员P」）：
+# 只认行内代码之外的编号——`P001-姓名/` 这类是目录/格式示例，不是引用。
+MEMBER_REF_RE = re.compile(r"(?<![A-Za-z0-9])([PO])(\d{3,})(?!\d)")
+INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 # 台账单元格里可能出现的全部编号前缀（来源记录 / 转研判 / 对应L 等）。
-ANY_ID_RE = re.compile(r"(?<![A-Za-z0-9])([MEALVTCDP])(\d{3,})(?!\d)")
+ANY_ID_RE = re.compile(r"(?<![A-Za-z0-9])([MEALVTCDPO])(\d{3,})(?!\d)")
 M_ID_RE = re.compile(r"(?<![A-Za-z0-9])M(\d{3,})(?!\d)")
 A_ID_RE = re.compile(r"(?<![A-Za-z0-9])A(\d{3,})(?!\d)")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -531,12 +541,19 @@ def _scan_references(ctx, data, rel):
         if in_fence:
             continue
         for match in REFERENCE_RE.finditer(raw):
-            prefix = match.group(1)
-            if prefix not in data.ids:
-                continue
-            ident = prefix + match.group(2)
-            if ident not in data.ids[prefix]:
-                ctx.add(rel, number, "REF_MISSING", "%s 不在对应台账" % ident)
+            _check_reference(ctx, data, rel, number, match)
+        plain = INLINE_CODE_RE.sub(lambda hit: " " * len(hit.group(0)), raw)
+        for match in MEMBER_REF_RE.finditer(plain):
+            _check_reference(ctx, data, rel, number, match)
+
+
+def _check_reference(ctx, data, rel, number, match):
+    prefix = match.group(1)
+    if prefix not in data.ids:
+        return
+    ident = prefix + match.group(2)
+    if ident not in data.ids[prefix]:
+        ctx.add(rel, number, "REF_MISSING", "%s 不在对应台账" % ident)
 
 
 def check_numbering(ctx, data):
@@ -863,7 +880,7 @@ def check_verifications(ctx, data):
                 "V_RESULT_INVALID",
                 "%s 的结果 %r 不在受控取值" % (vid, result),
             )
-        for column in ("对应L", "依据E"):
+        for column in V_REQUIRED_COLUMNS:
             if not row.get(column, "").strip():
                 ctx.add(
                     ledger.rel,
