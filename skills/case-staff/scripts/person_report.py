@@ -1,9 +1,10 @@
 """人员研判报告 CLI（020-person-report）。
 
 契约见 ``docs/superpowers/specs/020-person-report/contracts/person-report-cli.md``。
-本任务（T005）只实现 ``migrate`` 子命令：把《人员台账》的 8 列旧表头机械升级为
-10 列——改表头、给每行补 ``别名`` / ``对象页`` 两个空单元格，**不改语义、不填内容**。
-``check`` / ``render`` / ``finalize`` 由后续任务在同一子命令结构上补齐。
+``migrate``（T005）把《人员台账》的 8 列旧表头机械升级为 10 列——改表头、给每行补
+``别名`` / ``对象页`` 两个空单元格，**不改语义、不填内容**。``check``（T009）零写入
+预检：读台账 / 档案 / 抓捕清单 / E 索引，按契约 §1 分级为阻断项与缺口。
+``render`` / ``finalize`` 由后续任务在同一子命令结构上补齐。
 
 退出码：0 成功（含已是 10 列的 skipped）；2 输入 / 解析 / 环境错误（零写入）。
 
@@ -25,14 +26,42 @@ if _SCRIPTS_DIR not in sys.path:
 try:
     from scripts import validate_case
     from scripts.lib import fsops, tables
+    from scripts.lib.constants import ARCHIVE_DIR
+    from scripts.lib.person_report_model import (
+        LoadError,
+        compute_gaps,
+        load_arrest,
+        load_people,
+        parse_archive,
+    )
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     import validate_case
     from lib import fsops, tables
+    from lib.constants import ARCHIVE_DIR
+    from lib.person_report_model import (
+        LoadError,
+        compute_gaps,
+        load_arrest,
+        load_people,
+        parse_archive,
+    )
 
 # 台账路径 / 新表头以校验器的常量为唯一出处（#002-06），旧表头是迁移输入的字面量。
 P_LEDGER = validate_case.P_LEDGER
+ARREST_LIST = validate_case.ARREST_LIST
 HEADER_OLD = ("P编号", "姓名", "身份", "角色/层级", "单位", "状态", "关联L/E", "备注")
 HEADER_NEW = tuple(validate_case.P_HEADER)
+
+# 契约 §1：级别 1 的阻断码进 errors；其余（FIELD_MISSING / ARCHIVE_MISSING /
+# EVIDENCE_GAP / P_ARCHIVE_LINK_MISMATCH / AI_SUGGESTION_INCOMPLETE）一律缺口。
+BLOCKING_CODES = (
+    "ARREST_UNIT_MISSING",
+    "P_ID_DUPLICATE",
+    "P_NAME_AMBIGUOUS",
+    "ARCHIVE_SECTION_MISSING",
+    "ARCHIVE_TABLE_INVALID",
+    "ARCHIVE_ID_MISMATCH",
+)
 
 
 class LedgerError(Exception):
@@ -213,6 +242,224 @@ def run_migrate(args):
     }
 
 
+# ---------------------------------------------------------------------------
+# check：零写入预检（T009）
+# ---------------------------------------------------------------------------
+
+
+def _finding(code, file, line=0, field="", lookup="", message=""):
+    """check 的统一发现项；``message`` 只在阻断级输出，便于人读。"""
+    return {
+        "code": code,
+        "file": file,
+        "line": int(line),
+        "field": field,
+        "lookup": lookup,
+        "message": message,
+    }
+
+
+def _default_message(item):
+    if item.get("field"):
+        return "%s：%s" % (item["code"], item["field"])
+    return item["code"]
+
+
+def _classify(findings):
+    """按 ``BLOCKING_CODES`` 分流：阻断进 errors（带 message），其余进 warnings。"""
+    errors, warnings = [], []
+    for item in findings:
+        if item["code"] in BLOCKING_CODES:
+            error = {
+                "code": item["code"],
+                "file": item["file"],
+                "line": int(item["line"]),
+                "message": item.get("message") or _default_message(item),
+            }
+            if item.get("field"):
+                error["field"] = item["field"]
+            errors.append(error)
+        else:
+            warnings.append(
+                {
+                    "code": item["code"],
+                    "file": item["file"],
+                    "line": int(item["line"]),
+                    "field": item.get("field", ""),
+                    "lookup": item.get("lookup", ""),
+                }
+            )
+    return errors, warnings
+
+
+def _check_input_error(code, file, line, message):
+    """输入类错误（退出码 2、零写入）；载荷形状与 check 一致。"""
+    return {
+        "ok": False,
+        "errors": [
+            {"code": code, "file": file, "line": int(line), "message": message}
+        ],
+        "warnings": [],
+        "counts": {"errors": 1, "warnings": 0},
+    }
+
+
+def _evidence_ids(root):
+    """证据索引里的 E 编号集合；文件缺失或表坏 ⇒ 空集合（不另报输入错误）。"""
+    path = os.path.join(root, *validate_case.E_LEDGER.split("/"))
+    if not os.path.isfile(path):
+        return set()
+    try:
+        with io.open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError):
+        return set()
+    try:
+        table = tables.require_table(text, validate_case.E_HEADER)
+    except tables.TableError:
+        return set()
+    column = validate_case.E_HEADER[0]
+    ids = set()
+    for row in table.rows:
+        value = (row.get(column) or "").strip()
+        if value:
+            ids.add(value)
+    return ids
+
+
+def _archive_relative(person):
+    """档案的项目相对路径（与台账「对象页」同一文件名规则）。"""
+    return "%s/%s-%s.md" % (ARCHIVE_DIR, person.pid, person.name)
+
+
+def _arrest_findings(arrest):
+    """抓捕对象清单里缺「抓捕单位」的行 ⇒ 阻断。"""
+    findings = []
+    for pid, entry in arrest.by_pid.items():
+        if entry.get("unit_missing"):
+            findings.append(
+                _finding(
+                    "ARREST_UNIT_MISSING",
+                    ARREST_LIST,
+                    entry["line"],
+                    "抓捕单位",
+                    message="%s 缺抓捕单位" % pid,
+                )
+            )
+    return findings
+
+
+def _people_findings(people):
+    """台账级阻断：P 编号重复 / 重名且无别名与关联信息可区分。"""
+    findings = []
+    by_pid = {}
+    for person in people:
+        by_pid.setdefault(person.pid, []).append(person)
+    for pid, group in by_pid.items():
+        if len(group) > 1:
+            findings.append(
+                _finding(
+                    "P_ID_DUPLICATE",
+                    P_LEDGER,
+                    0,
+                    "P编号",
+                    message="P编号重复：%s（%d 行）" % (pid, len(group)),
+                )
+            )
+
+    by_name = {}
+    for person in people:
+        name = person.name.strip()
+        if name:
+            by_name.setdefault(name, []).append(person)
+    for name, group in by_name.items():
+        if len(group) > 1 and all(
+            person.alias.strip() == "" and person.related.strip() == ""
+            for person in group
+        ):
+            findings.append(
+                _finding(
+                    "P_NAME_AMBIGUOUS",
+                    P_LEDGER,
+                    0,
+                    "姓名",
+                    message="重名且无别名/关联信息可区分：%s" % name,
+                )
+            )
+    return findings
+
+
+def _archive_findings(root, person, evidence_ids):
+    """一个人的全部发现项；Ruling 18：有阻断级 warning 时跳过 ``compute_gaps``。"""
+    relative = _archive_relative(person)
+    path = os.path.join(root, *relative.split("/"))
+    if not os.path.isfile(path):
+        return compute_gaps(person, None, evidence_ids)
+
+    try:
+        with io.open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        return [
+            _finding(
+                "ARCHIVE_TABLE_INVALID",
+                relative,
+                0,
+                message="档案读取失败：%s" % exc,
+            )
+        ]
+
+    archive, warnings = parse_archive(text, relative)
+    findings = list(warnings)
+    if archive.pid != person.pid:
+        findings.append(
+            _finding(
+                "ARCHIVE_ID_MISMATCH",
+                relative,
+                1,
+                "P编号",
+                message="档案 H1 P编号 %r 与台账 %r 不一致"
+                % (archive.pid, person.pid),
+            )
+        )
+    if any(item["code"] in BLOCKING_CODES for item in findings):
+        return findings
+    findings.extend(compute_gaps(person, archive, evidence_ids))
+    return findings
+
+
+def run_check(args):
+    root = os.path.abspath(args.root or os.getcwd())
+    if not os.path.isdir(root):
+        return 2, _check_input_error(
+            "ROOT_MISSING", "", 0, "项目根不存在或不是目录：%s" % root
+        )
+
+    try:
+        people = load_people(root)
+    except LoadError as exc:
+        return 2, _check_input_error(exc.code, exc.file, exc.line, exc.message)
+    try:
+        arrest = load_arrest(root)
+    except LoadError as exc:
+        return 2, _check_input_error(exc.code, exc.file, exc.line, exc.message)
+
+    evidence_ids = _evidence_ids(root)
+    findings = []
+    findings.extend(_arrest_findings(arrest))
+    findings.extend(_people_findings(people))
+    for person in people:
+        findings.extend(_archive_findings(root, person, evidence_ids))
+
+    errors, warnings = _classify(findings)
+    return (1 if errors else 0), {
+        "ok": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "counts": {"errors": len(errors), "warnings": len(warnings)},
+    }
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="person_report.py", description="人员研判报告：台账迁移 / 预检 / 渲染"
@@ -226,11 +473,17 @@ def build_parser():
         "--dry-run", action="store_true", help="只报告将写哪些台账，不写盘"
     )
     migrate_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
+
+    check_parser = subparsers.add_parser(
+        "check", help="零写入预检：聚合阻断项与缺口"
+    )
+    check_parser.add_argument("--root", default=None, help="项目根，默认当前目录")
+    check_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
     return parser
 
 
-# 后续任务（T009 check / T011 render）在同一结构上追加，不改 main。
-_RUNNERS = {"migrate": run_migrate}
+# 后续任务（T011 render）在同一结构上追加，不改 main。
+_RUNNERS = {"migrate": run_migrate, "check": run_check}
 
 
 def _write_stream(stream, text):
@@ -246,11 +499,41 @@ def _write_stream(stream, text):
         stream.write(text)
 
 
+def _emit_check(payload):
+    """check 的文本回执：errors → stderr，warnings → stdout（每条都带定位）。"""
+    for item in payload["errors"]:
+        _write_stream(
+            sys.stderr,
+            "- [%s] %s:%d %s\n"
+            % (
+                item["code"],
+                item["file"],
+                int(item.get("line", 0)),
+                item.get("message", ""),
+            ),
+        )
+    for item in payload["warnings"]:
+        _write_stream(
+            sys.stdout,
+            "- [%s] %s:%d %s %s\n"
+            % (
+                item["code"],
+                item["file"],
+                int(item.get("line", 0)),
+                item.get("field", ""),
+                item.get("lookup", ""),
+            ),
+        )
+
+
 def emit(payload, as_json, dry_run=False):
     if as_json:
         _write_stream(
             sys.stdout, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
         )
+        return
+    if "warnings" in payload:
+        _emit_check(payload)
         return
     if payload["ok"]:
         for path in payload["written"]:

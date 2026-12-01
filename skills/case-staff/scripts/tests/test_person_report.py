@@ -1205,3 +1205,176 @@ class GapComputeTest(unittest.TestCase):
             ]
         )
         self.assertEqual(expected, [(gap["code"], gap["field"]) for gap in gaps])
+
+
+# --- T009：check 预检装配 -----------------------------------------------------
+
+
+def call_check(root, extra=None):
+    argv = ["check", "--root", root, "--json"]
+    if extra:
+        argv.extend(extra)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = person_report.main(argv)
+    return code, json.loads(out.getvalue()), err.getvalue()
+
+
+def _snapshot(root):
+    """目录快照：相对路径（含目录）→ 文件字节；新建空目录也能被钉住。"""
+    entries = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in dirnames:
+            path = os.path.join(dirpath, name)
+            entries[os.path.relpath(path, root).replace(os.sep, "/")] = None
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            entries[os.path.relpath(path, root).replace(os.sep, "/")] = _read_bytes(path)
+    return entries
+
+
+def _rewrite_arrest_row(root, pid, unit):
+    """把抓捕清单里 ``pid`` 行的「抓捕单位」改成 ``unit``（其余列不动）。"""
+    text = read(root, ARREST_LEDGER)
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        cells = tables.split_cells(line)
+        if cells is not None and len(cells) == 12 and cells[1] == pid:
+            cells = list(cells)
+            cells[6] = unit
+            lines[index] = _table_line(cells)
+            write_text(project_path(root, ARREST_LEDGER), "\n".join(lines) + "\n")
+            return
+    raise AssertionError("找不到 %s 的行：%s" % (pid, ARREST_LEDGER))
+
+
+class CheckCommandTest(unittest.TestCase):
+    """T009：``check`` 的阻断 / 缺口分级、退出码与零写入。"""
+
+    def test_check_blocks_missing_unit_zero_write(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _rewrite_arrest_row(root, "P001", "")
+        expected_line = _row_line_for_pid(root, ARREST_LEDGER, "P001")
+        self.assertGreater(expected_line, 0)
+        before = _snapshot(root)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(1, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        missing = [
+            item for item in payload["errors"] if item["code"] == "ARREST_UNIT_MISSING"
+        ]
+        self.assertEqual(1, len(missing), msg="errors=%r" % (payload["errors"],))
+        self.assertEqual(ARREST_LEDGER, missing[0]["file"])
+        self.assertEqual("抓捕单位", missing[0]["field"])
+        self.assertEqual(expected_line, missing[0]["line"])
+        # message 必须是人可读的非空串（布尔式，不靠子串匹配）。
+        self.assertEqual(False, missing[0]["message"] == "")
+        # 零写入：目录（含目录项）与全部文件字节前后相等。
+        self.assertEqual(before, _snapshot(root))
+
+    def test_check_gaps_exit0(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertIs(True, payload["ok"])
+        self.assertEqual([], payload["errors"])
+        self.assertNotEqual([], payload["warnings"])
+        # 具体缺口确实出现，而不是只凭「非空」判绿。
+        self.assertIn("FIELD_MISSING", {item["code"] for item in payload["warnings"]})
+        # 每条 warning 都带「找谁 / 去哪找」（SC-003）。
+        self.assertEqual([], [item for item in payload["warnings"] if not item.get("lookup")])
+        self.assertEqual(
+            {"errors": 0, "warnings": len(payload["warnings"])}, payload["counts"]
+        )
+
+    def test_check_root_missing_exit2(self):
+        parent = tempfile.mkdtemp(prefix="person-report-missing-")
+        self.addCleanup(shutil.rmtree, parent, True)
+        root = os.path.join(parent, "absent", "case")
+        self.assertEqual(False, os.path.exists(root))
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        # 列表逐项相等（#013-12：不用子串 / 空转断言）。
+        self.assertEqual(["ROOT_MISSING"], [item["code"] for item in payload["errors"]])
+        self.assertEqual([], payload["warnings"])
+        self.assertEqual({"errors": 1, "warnings": 0}, payload["counts"])
+        # 零写入：根与父目录都不得被创建。
+        self.assertEqual(False, os.path.exists(root))
+        self.assertEqual([], os.listdir(parent))
+
+    def test_check_duplicate_pid_blocks(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        append_row(root, P_LEDGER, p_row(pid="P001", name="张三"))
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(1, code, msg="stderr=%s" % stderr)
+        duplicates = [
+            item for item in payload["errors"] if item["code"] == "P_ID_DUPLICATE"
+        ]
+        self.assertEqual(1, len(duplicates), msg="errors=%r" % (payload["errors"],))
+        self.assertEqual(P_LEDGER, duplicates[0]["file"])
+        self.assertEqual("P编号", duplicates[0]["field"])
+        self.assertEqual(0, duplicates[0]["line"])
+
+    def test_check_archive_id_mismatch_blocks(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        relative = "%s/P001-张三.md" % ARCHIVE_DIR
+        text = read(root, relative)
+        broken = text.replace("# P001 张三", "# P002 张三", 1)
+        self.assertNotEqual(text, broken)
+        write_text(project_path(root, relative), broken)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(1, code, msg="stderr=%s" % stderr)
+        mismatches = [
+            item for item in payload["errors"] if item["code"] == "ARCHIVE_ID_MISMATCH"
+        ]
+        self.assertEqual(1, len(mismatches), msg="errors=%r" % (payload["errors"],))
+        self.assertEqual(relative, mismatches[0]["file"])
+        self.assertEqual(1, mismatches[0]["line"])
+        self.assertEqual("P编号", mismatches[0]["field"])
+
+    def test_check_blocking_suppresses_gaps(self):
+        # Ruling 18：档案已产生阻断级 warning ⇒ 跳过该人的 compute_gaps。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        relative = "%s/P001-张三.md" % ARCHIVE_DIR
+
+        # 对照：不断块时该人确有 FIELD_MISSING 缺口（证明用例不是空转）。
+        _code, baseline, _stderr = call_check(root)
+        baseline_gaps = [
+            item
+            for item in baseline["warnings"]
+            if item["file"] == relative and item["code"] == "FIELD_MISSING"
+        ]
+        self.assertNotEqual([], baseline_gaps)
+
+        text = read(root, relative)
+        broken = text.replace("## 三、支撑抓捕", "## 三、抓捕支撑", 1)
+        self.assertNotEqual(text, broken)
+        write_text(project_path(root, relative), broken)
+
+        code, payload, _stderr = call_check(root)
+
+        self.assertEqual(1, code)
+        person_errors = [
+            item["code"] for item in payload["errors"] if item["file"] == relative
+        ]
+        self.assertEqual(["ARCHIVE_SECTION_MISSING"], person_errors)
+        # 唯一一人，阻断后其 compute_gaps 被跳过 ⇒ 全案无缺口。
+        self.assertEqual([], payload["warnings"])
+        self.assertEqual({"errors": 1, "warnings": 0}, payload["counts"])
