@@ -60,8 +60,9 @@ AI_LOOKUP = "找：办案人 / 补全建议四要素"
 
 # `> 建议：…` 形式；全角 / 半角冒号都接受。
 ELEMENT_RE = re.compile(r"^(适用|建议|依据|推理|确认人)\s*[:：]\s*(.*)$")
-# 依据必须引用至少一个 E/A/L/M 编号（data-model §2.3）。
-REFERENCE_RE = re.compile(r"[EALM]\d{3,}")
+# 依据必须引用至少一个 E/A/L/M 编号（data-model §2.3）；边界同 ids.next_id，
+# 「PE003」这类左邻字母的串不算独立编号。
+REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9])[EALM]\d{3,}(?!\d)")
 
 
 @dataclass
@@ -121,7 +122,10 @@ def _heading_body(lines, heading):
 
 
 def _rows(lines, heading, header, source, warnings, fallback_line=0):
-    """按小节定位唯一表格并返回行字典；缺失 / 表头不符 ⇒ ARCHIVE_TABLE_INVALID。"""
+    """按小节定位唯一表格并返回行字典；缺失 / 表头不符 ⇒ ARCHIVE_TABLE_INVALID。
+
+    ``fallback_line`` 是小节标题缺失时回退的 1 基行号（所属大块标题行）。
+    """
     index = _find_heading(lines, heading)
     if index is None:
         warnings.append(
@@ -142,7 +146,10 @@ def _parse_ai_block(block, source):
 
     ``block`` 是 ``(行下标, 原文行)`` 列表；首行不含 ``【AI 建议`` 的块不解析。
     """
-    if "【AI 建议" not in block[0][1]:
+    first = block[0][1].strip()
+    if first.startswith(">"):
+        first = first[1:].strip()
+    if not first.startswith("【AI 建议"):
         return None, None
 
     values = {}
@@ -231,13 +238,14 @@ def parse_archive(text, source):
     warnings = []
     archive = Archive()
 
+    # 值是该大块标题的 1 基行号：小节标题缺失时作为告警行号回退值。
     section_lines = {}
     for title in SECTION_TITLES:
         index = _find_heading(lines, "## " + title)
         if index is None:
             warnings.append(_warning("ARCHIVE_SECTION_MISSING", source, 0, title))
         else:
-            section_lines[title] = index
+            section_lines[title] = index + 1
 
     if "一、人员信息" in section_lines:
         base = section_lines["一、人员信息"]

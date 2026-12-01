@@ -523,6 +523,23 @@ def _filled_archive():
             "| 字段/事项 | 找谁 / 去哪找 |\n|---|---|\n| 身份证号 | 找：户籍材料 / 办案人 |\n",
         ),
         (
+            "| P编号 | 姓名 | 关系/层级 | 资金往来 | 通讯频次 | 来源 |\n|---|---|---|---|---|---|\n",
+            "| P编号 | 姓名 | 关系/层级 | 资金往来 | 通讯频次 | 来源 |\n"
+            "|---|---|---|---|---|---|\n| P002 | 李四 | 同案 | 3 笔 | 12 次 | M002 |\n",
+        ),
+        (
+            "| 类别 | 重点 | 来源 |\n|---|---|---|\n",
+            "| 类别 | 重点 | 来源 |\n|---|---|---|\n| 物品 | 手机、银行卡 | 搜查笔录 |\n",
+        ),
+        (
+            "| L编号 | 一句话 | 来源 |\n|---|---|---|\n",
+            "| L编号 | 一句话 | 来源 |\n|---|---|---|\n| L001 | 核查收款账户 | 线索台账 |\n",
+        ),
+        (
+            "| 方向 | 依据 |\n|---|---|\n",
+            "| 方向 | 依据 |\n|---|---|\n| 银行流水补充 | E003 |\n",
+        ),
+        (
             "## AI 建议区\n\n## 溯源与置信度",
             "## AI 建议区\n\n" + _ai_block() + "\n\n## 溯源与置信度",
         ),
@@ -581,7 +598,19 @@ class ArchiveParseTest(unittest.TestCase):
             ],
             archive.family,
         )
-        self.assertEqual([], archive.accomplices)
+        self.assertEqual(
+            [
+                {
+                    "P编号": "P002",
+                    "姓名": "李四",
+                    "关系/层级": "同案",
+                    "资金往来": "3 笔",
+                    "通讯频次": "12 次",
+                    "来源": "M002",
+                }
+            ],
+            archive.accomplices,
+        )
 
         self.assertEqual("- 2026-08-01，……（E003、M002）", archive.facts_summary)
         self.assertEqual(
@@ -609,9 +638,18 @@ class ArchiveParseTest(unittest.TestCase):
         self.assertEqual("手机号", archive.contact[0]["类型"])
         self.assertEqual(4, len(archive.arrest_points))
         self.assertEqual("优先地点", archive.arrest_points[0]["项目"])
-        self.assertEqual([], archive.search_focus)
-        self.assertEqual([], archive.clue_checks)
-        self.assertEqual([], archive.supplement_dirs)
+        self.assertEqual(
+            [{"类别": "物品", "重点": "手机、银行卡", "来源": "搜查笔录"}],
+            archive.search_focus,
+        )
+        self.assertEqual(
+            [{"L编号": "L001", "一句话": "核查收款账户", "来源": "线索台账"}],
+            archive.clue_checks,
+        )
+        self.assertEqual(
+            [{"方向": "银行流水补充", "依据": "E003"}],
+            archive.supplement_dirs,
+        )
 
         self.assertEqual(
             [{"字段/事项": "身份证号", "找谁 / 去哪找": "找：户籍材料 / 办案人"}],
@@ -670,6 +708,20 @@ class ArchiveParseTest(unittest.TestCase):
         self.assertEqual([], archive.family)
         self.assertEqual(11, len(archive.identity))
 
+    def test_parse_archive_missing_subsection_line(self):
+        # 大块在、小节标题缺失：告警行号回退到该大块标题的 1 基行号。
+        text = _archive_text("P001", "张三", "主犯").replace(
+            "### 4.2 需同步核查的线索", "### 4.2 线索核查", 1
+        )
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual(1, len(warnings), msg="warnings=%r" % (warnings,))
+        warning = warnings[0]
+        self.assertEqual("ARCHIVE_TABLE_INVALID", warning["code"])
+        self.assertEqual("4.2 需同步核查的线索", warning["field"])
+        self.assertEqual(_heading_line(text, "## 四、支撑审讯"), warning["line"])
+        self.assertEqual([], archive.clue_checks)
+
     def test_ai_suggestion_requires_four_fields(self):
         text = _with_ai(
             _ai_block(reasoning=""),
@@ -710,3 +762,41 @@ class ArchiveParseTest(unittest.TestCase):
             ["可能涉嫌诈骗罪", "围绕资金去向讯问", "可能涉嫌洗钱罪"],
             [item["suggestion"] for item in archive.ai_suggestions],
         )
+
+    def test_ai_suggestion_basis_reference_boundary(self):
+        # 「见PE003」里的 E003 不是独立编号（左侧紧邻字母）⇒ 按缺「依据」处理。
+        text = _with_ai(_ai_block(basis="见PE003"))
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual([], archive.ai_suggestions)
+        self.assertEqual(1, len(warnings))
+        self.assertEqual("AI_SUGGESTION_INCOMPLETE", warnings[0]["code"])
+        self.assertEqual("依据", warnings[0]["field"])
+
+    def test_ai_suggestion_marker_must_start_block(self):
+        # 首行只有「以 【AI 建议 开头」才算建议块；普通引用里提到它不算。
+        marker_not_at_start = "\n".join(
+            [
+                "> 说明：【AI 建议 · 待确认】这是普通引用",
+                "> 建议：不应收录",
+                "> 依据：E003",
+                "> 推理：不应收录",
+                "> 确认人：不应收录",
+            ]
+        )
+        text = _with_ai(marker_not_at_start, _ai_block(suggestion="可能涉嫌诈骗罪"))
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual([], warnings)
+        self.assertEqual(1, len(archive.ai_suggestions))
+        self.assertEqual("可能涉嫌诈骗罪", archive.ai_suggestions[0]["suggestion"])
+
+    def test_ai_suggestion_missing_confirmer(self):
+        text = _with_ai(_ai_block(confirmer=None))
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual([], archive.ai_suggestions)
+        self.assertEqual(1, len(warnings))
+        self.assertEqual("AI_SUGGESTION_INCOMPLETE", warnings[0]["code"])
+        self.assertEqual("确认人", warnings[0]["field"])
+        self.assertEqual(_marker_lines(text)[0], warnings[0]["line"])
