@@ -1,10 +1,19 @@
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
-import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
-import { Dynamic } from "solid-js/web"
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
+import { Dynamic, Portal } from "solid-js/web"
+import { 发到会话 } from "@/center/ask-ai"
 import { DegradedView } from "@/center/degraded-view"
 import { decodeBytes } from "@/center/file-content"
 import type { ViewProps } from "@/center/view-registry"
 import { 加载代码编辑器, type CodeEditorComponent, type CodeEditorLoader } from "./code-view"
+import {
+  追加桥接脚本,
+  匹配输入框,
+  落在输入框,
+  解析桥接消息,
+  解析悬停消息,
+  解析松手消息,
+} from "./html-selection-bridge"
 
 export interface HtmlViewProps extends ViewProps {
   /** 源码模式的编辑器加载器。留这个口子同 `code-view`：真编辑器要 worker + 高亮器，happy-dom 里跑不起来。 */
@@ -44,6 +53,25 @@ export const HtmlView = (props: HtmlViewProps) => {
   const [编辑器, set编辑器] = createSignal<CodeEditorComponent | undefined>(undefined)
   const [编辑器加载中, set编辑器加载中] = createSignal(false)
   const [编辑器加载失败, set编辑器加载失败] = createSignal(false)
+
+  /**
+   * 预览 iframe 里起拖后的「拖拽中」状态（原因与链路见 `html-selection-bridge.ts` 顶部）。
+   * `文本` 是松手时要发的那段；`在框上` 只驱动遮罩光标。
+   */
+  const [拖拽文本, set拖拽文本] = createSignal<string>()
+  const [在框上, set在框上] = createSignal(false)
+  /** 指针在输入框上时，高亮层要画的矩形（父文档坐标）；不在框上 ⇒ `undefined`。 */
+  const [目标框, set目标框] = createSignal<{ left: number; top: number; width: number; height: number }>()
+  /**
+   * 拖拽中的指针位置（父文档坐标）：驱动跟随指针的「复制」徽标。
+   *
+   * 为什么不交给 CSS `cursor: copy`：真栈实测（2026-12-01）按住拖动全程系统光标句柄都是
+   * `arrow`——浏览器不采用遮罩上的 CSS 光标；`.md` 原生拖入那个带「+」的 copy 光标在取消
+   * 原生拖放后也拿不回来。用户要的「鼠标下方的小图标」只能自己画。
+   */
+  const [指针, set指针] = createSignal<{ x: number; y: number }>()
+  /** 认亲用：只认这个 iframe 发来的 message。 */
+  let 预览框: HTMLIFrameElement | undefined
 
   /**
    * 竞态令牌：`path` 一变就作废**进行中的那次读取**（写法同 `code-view.tsx`）。
@@ -122,6 +150,163 @@ export const HtmlView = (props: HtmlViewProps) => {
     }
   }
 
+  /** 摘掉拖拽期的全局监听器。收尾的第一步——先断事件，再撤界面。 */
+  const 摘监听 = () => {
+    window.removeEventListener("mousemove", 移动, true)
+    window.removeEventListener("mouseup", 松手, true)
+    window.removeEventListener("keydown", 按键, true)
+    window.removeEventListener("blur", 窗口失焦)
+  }
+
+  /** 收尾中标记：`mouseup` 与 `keydown` 可能连着来，只允许收尾一次。 */
+  let 收尾中 = false
+
+  /**
+   * 结束一次拖拽（幂等）。
+   *
+   * ⚠️ **监听器立即摘、遮罩推到微任务再撤**：收尾常常发生在事件派发途中（window 上的
+   * capture 监听），而 happy-dom 在派发中途摘 `Portal` 会抛内部错（真浏览器不抛，但也没有
+   * 理由在派发中途改这层 DOM）。监听器先摘掉 ⇒ 那一小段时间里也不会重复收尾。
+   *
+   * @returns 这一次是否真的由本调用收尾（已收过尾 / 无拖拽 ⇒ `false`）。松手发送必须看它：
+   * 两条松手路径（父文档 `mouseup`、iframe 松手消息）可能接连到达，只允许发一次。
+   */
+  const 收尾 = (): boolean => {
+    if (拖拽文本() === undefined || 收尾中) return false
+    收尾中 = true
+    摘监听()
+    queueMicrotask(() => {
+      set拖拽文本(undefined)
+      set在框上(false)
+      set目标框(undefined)
+      set指针(undefined)
+      收尾中 = false
+    })
+    return true
+  }
+
+  /**
+   * 指针位置变化：更新「在框上」与高亮层矩形。
+   *
+   * 两条来源都走这里：父文档自己的 `mousemove`（拖拽中可能只有零星几条）、iframe 转发的
+   * 悬停坐标（真实 OS 拖拽下稳定约 50ms 一条，见 `html-selection-bridge.ts` 顶部）。
+   * 矩形没变就不重复写信号——悬停消息 50ms 一条，没必要每一条都让高亮层重画。
+   */
+  const 更新目标 = (x: number, y: number) => {
+    // 徽标全程跟随指针（框外也要有），所以先记位置，再判落点。
+    set指针({ x, y })
+    const 框 = 匹配输入框(x, y)
+    set在框上(框 !== undefined)
+    if (框 === undefined) {
+      set目标框(undefined)
+      return
+    }
+    const 矩形 = 框.getBoundingClientRect()
+    const 旧 = 目标框()
+    if (
+      旧 !== undefined &&
+      旧.left === 矩形.left &&
+      旧.top === 矩形.top &&
+      旧.width === 矩形.width &&
+      旧.height === 矩形.height
+    ) {
+      return
+    }
+    set目标框({ left: 矩形.left, top: 矩形.top, width: 矩形.width, height: 矩形.height })
+  }
+
+  const 移动 = (事件: MouseEvent) => {
+    if (拖拽文本() === undefined) return
+    更新目标(事件.clientX, 事件.clientY)
+  }
+
+  /** 松手：父文档自己的 `mouseup` 与 iframe 转发的松手坐标都走这里（只认这两个字段）。 */
+  const 松手 = (坐标: Pick<MouseEvent, "clientX" | "clientY">) => {
+    const 文本 = 拖拽文本()
+    if (文本 === undefined) return
+    const 落在 = 落在输入框(坐标.clientX, 坐标.clientY)
+    // 另一条松手路径已经收过尾 ⇒ 这次什么都不做（两条路径不重复发送）。
+    if (!收尾()) return
+    // 落在框外 ⇒ 静默取消；落在框内 ⇒ 走中栏「问 AI」的**同一个出口**（trim / 50 行上限 /
+    // 失败提示 / 聚焦都在那边，不在这里另判一份）。
+    if (落在) 发到会话(文本)
+  }
+
+  /**
+   * 原生拖拽**没被取消**时的路径（`preventDefault()` 被环境忽略）：松手发的是落在遮罩上的
+   * `drop`，不是 `mouseup`——必须接住它。`dragover` 同样要 `preventDefault()`，否则浏览器
+   * 根本不允许 `drop` 落地。
+   *
+   * 松手的三条来源（iframe `mouseup` 转发 / 父文档 `mouseup` / 这里的 `drop`）互斥或幂等，
+   * 由 `收尾()` 的返回值保证只发送一次。
+   */
+  const 拖过遮罩 = (事件: DragEvent) => {
+    if (拖拽文本() === undefined) return
+    事件.preventDefault()
+    // 光标交给浏览器按落点画：输入框上「+」（copy），框外「禁止」（none）。
+    if (事件.dataTransfer) {
+      事件.dataTransfer.dropEffect = 落在输入框(事件.clientX, 事件.clientY) ? "copy" : "none"
+    }
+  }
+
+  const 放上遮罩 = (事件: DragEvent) => {
+    const 文本 = 拖拽文本()
+    if (文本 === undefined) return
+    事件.preventDefault()
+    const 落在 = 落在输入框(事件.clientX, 事件.clientY)
+    if (!收尾()) return
+    // 与 `松手` 同一个出口（trim / 50 行上限 / 失败提示 / 聚焦都在 `发到会话` 那边）。
+    if (落在) 发到会话(文本)
+  }
+
+  const 按键 = (事件: KeyboardEvent) => {
+    if (事件.key === "Escape") 收尾()
+  }
+
+  const 窗口失焦 = () => 收尾()
+
+  /** iframe 里的桥脚本发来的消息（`html-selection-bridge.ts`）。 */
+  const 收到消息 = (事件: MessageEvent) => {
+    if (事件.source !== 预览框?.contentWindow) return
+    // 松手坐标先认：iframe 内的坐标换算到父文档坐标，再走与 `window.mouseup`（`松手`）
+    // **同一条**落点判定。为什么需要：真实 OS 拖拽下 `mouseup` 被派发给按下点所在的 iframe
+    // 文档（隐式鼠标捕获），父文档收不到（见 `html-selection-bridge.ts` 顶部实测）。
+    const 松手点 = 解析松手消息(事件.data)
+    if (松手点 !== undefined) {
+      const 框 = 预览框?.getBoundingClientRect()
+      if (框) 松手({ clientX: 框.left + 松手点.x, clientY: 框.top + 松手点.y })
+      return
+    }
+    // 拖拽中的指针位置：iframe 转发上来，换算到父文档坐标后驱动光标与输入框高亮。
+    const 悬停点 = 解析悬停消息(事件.data)
+    if (悬停点 !== undefined) {
+      if (拖拽文本() === undefined) return
+      const 框 = 预览框?.getBoundingClientRect()
+      if (框) 更新目标(框.left + 悬停点.x, 框.top + 悬停点.y)
+      return
+    }
+    const 文本 = 解析桥接消息(事件.data)
+    if (文本 === undefined) return
+    // 已在拖拽中就忽略重复消息，免得监听器挂两遍。
+    if (拖拽文本() !== undefined) return
+    收尾中 = false
+    set拖拽文本(文本)
+    set在框上(false)
+    window.addEventListener("mousemove", 移动, true)
+    window.addEventListener("mouseup", 松手, true)
+    window.addEventListener("keydown", 按键, true)
+    window.addEventListener("blur", 窗口失焦)
+  }
+
+  onMount(() => {
+    window.addEventListener("message", 收到消息)
+  })
+  onCleanup(() => {
+    window.removeEventListener("message", 收到消息)
+    // 组件要走了：只摘全局监听器，遮罩随这棵树一起销毁（这里再改信号没有意义）。
+    摘监听()
+  })
+
   return (
     <div
       data-component="html-view"
@@ -165,14 +350,18 @@ export const HtmlView = (props: HtmlViewProps) => {
               /**
                * 只写 `allow-scripts` 这一个词：**不加** `allow-same-origin` / `allow-popups` /
                * `allow-modals` / `allow-top-navigation`（理由见组件头注释）。
-               * `srcdoc` 原样交给浏览器——这里的「原样」本身就是需求（页面不能被改写）。
+               *
+               * `srcdoc` 的正文仍**原样**交给浏览器（页面不能被净化 / 改写），只在末尾追加
+               * 一段受信任的拖拽桥脚本（见 `html-selection-bridge.ts`：没有它，sandbox 的
+               * opaque origin 会让父文档收不到任何跨文档 drag 事件）。
                */
               <iframe
                 data-slot="html-preview"
+                ref={(元素) => (预览框 = 元素)}
                 title={名字()}
                 sandbox="allow-scripts"
                 referrerpolicy="no-referrer"
-                srcdoc={html}
+                srcdoc={追加桥接脚本(html)}
                 class="h-full w-full border-0"
               />
             )}
@@ -204,6 +393,87 @@ export const HtmlView = (props: HtmlViewProps) => {
           <DegradedView reason="error" name={名字()} />
         </Show>
       </div>
+
+      {/* 拖拽遮罩：桥脚本取消原生拖拽**成功**时接管 mousemove/mouseup；取消**不生效**时
+          原生拖拽继续，松手是落在遮罩上的 `drop`（两条路径都接，见 `拖过遮罩` / `放上遮罩`）。
+          走 `Portal` 到 `body`（同 `components/drag-shield.tsx`），任何祖先的
+          `overflow:hidden` / `transform` 都裁不到它。 */}
+      <Show when={拖拽文本() !== undefined}>
+        <Portal mount={document.body}>
+          <div
+            data-slot="html-drag-shield"
+            onDragOver={拖过遮罩}
+            onDrop={放上遮罩}
+            style={{
+              position: "fixed",
+              top: "0px",
+              left: "0px",
+              right: "0px",
+              bottom: "0px",
+              "z-index": "2147483647",
+              cursor: 在框上() ? "copy" : "no-drop",
+            }}
+          />
+        </Portal>
+      </Show>
+
+      {/* 跟随指针的「复制」徽标：系统光标在按住拖动期间不认 CSS `cursor: copy`（真栈实测
+          句柄恒为 arrow），`.md` 原生拖入的 copy 光标也拿不回来——这里自己画一个。偏移 14px
+          避开指针热点，`pointer-events-none` 不挡遮罩的落点判定。 */}
+      <Show when={拖拽文本() !== undefined ? 指针() : undefined}>
+        {(点) => (
+          <Portal mount={document.body}>
+            <div
+              data-slot="html-drag-cursor"
+              class="pointer-events-none fixed flex items-center gap-1 rounded-md border border-v2-border-border-muted bg-v2-background-bg-base/95 px-1.5 py-1 text-[12px] font-[440] text-v2-text-text-base shadow-md"
+              style={{
+                left: `${点().x + 14}px`,
+                top: `${点().y + 14}px`,
+                "z-index": "2147483646",
+              }}
+            >
+              <svg
+                class="h-3.5 w-3.5 shrink-0 text-v2-icon-icon-info"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="9" y="9" width="13" height="13" rx="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              复制
+            </div>
+          </Portal>
+        )}
+      </Show>
+
+      {/* 拖入输入框的高亮：与 `.md` 拖入（prompt-input 的 `drag === "active"` 虚线框）同一种
+          视觉。指针位置由桥从 iframe 转发——真实 OS 拖拽下父文档收不到稳定的 `mousemove`。
+          放在遮罩下面一层：遮罩透明，高亮可见；光标仍由遮罩决定。 */}
+      <Show when={目标框()}>
+        {(矩形) => (
+          <Portal mount={document.body}>
+            <div
+              data-slot="html-drop-target"
+              class="pointer-events-none grid place-items-center rounded-xl border border-dashed border-v2-icon-icon-info bg-v2-background-bg-base/90 text-[13px] font-[440] text-v2-text-text-base"
+              style={{
+                position: "fixed",
+                left: `${矩形().left}px`,
+                top: `${矩形().top}px`,
+                width: `${矩形().width}px`,
+                height: `${矩形().height}px`,
+                "z-index": "2147483646",
+              }}
+            >
+              松手放入会话
+            </div>
+          </Portal>
+        )}
+      </Show>
     </div>
   )
 }
