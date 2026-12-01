@@ -190,7 +190,7 @@ class SkillFrontmatterTest(unittest.TestCase):
 
 
 class SkillRoutingTest(unittest.TestCase):
-    def test_skill_has_two_entry_routes_and_no_script_index(self):
+    def test_skill_has_entry_routes_and_no_script_index(self):
         headings = _level_two_headings(_read("SKILL.md"))
         self.assertEqual(len(headings), len(set(headings)), "SKILL.md 二级标题重复")
         self.assertEqual(EXPECTED_SKILL_SECTIONS, set(headings))
@@ -274,15 +274,6 @@ class PersonReportSkillDocTest(unittest.TestCase):
     不做「含某个词就算过」的宽断言。
     """
 
-    PERSON_REPORT_SECTIONS = {
-        "定位与何时用",
-        "生成流程",
-        "回执与退出码",
-        "错误码处置",
-        "无脚本兜底",
-        "生成物使用",
-    }
-
     def setUp(self):
         self.skill = _read("SKILL.md")
         self.reference = _read(os.path.join("references", "人员研判报告.md"))
@@ -326,7 +317,53 @@ class PersonReportSkillDocTest(unittest.TestCase):
     def test_reference_has_exact_level_two_sections(self):
         headings = _level_two_headings(self.reference)
         self.assertEqual(len(headings), len(set(headings)), "人员研判报告.md 二级标题重复")
-        self.assertEqual(self.PERSON_REPORT_SECTIONS, set(headings))
+        # 小节集合与 ReferencesTest 共用 EXPECTED_SECTIONS（#002-06）。
+        self.assertEqual(EXPECTED_SECTIONS["人员研判报告.md"], set(headings))
+
+    def test_person_report_sections_are_single_sourced(self):
+        # 不允许再单独定义一份小节集合，避免两处各写一遍（#002-06）。
+        self.assertFalse(
+            hasattr(type(self), "PERSON_REPORT_SECTIONS"),
+            "人员研判报告小节应复用 EXPECTED_SECTIONS",
+        )
+        self.assertIn("人员研判报告.md", EXPECTED_SECTIONS)
+
+    def test_person_report_trigger_and_exit_code_wording(self):
+        # FR-001：「收网对象资料」是 spec 明列的触发语。
+        self.assertIn("收网对象资料", self.skill)
+        self.assertIn("收网对象资料", self.reference)
+        # 退出码按代码事实分级：级别 1 阻断 ⇒ 1，级别 2 输入 ⇒ 2。
+        for label, text in (("SKILL.md", self.skill), ("人员研判报告.md", self.reference)):
+            with self.subTest(file=label):
+                self.assertIn("级别 1", text)
+                self.assertIn("级别 2", text)
+                self.assertIn("退出 2", text)
+        # 旧的「errors 非空即退出 1」口径不得残留。
+        self.assertNotIn("`errors`（阻断项）非空", self.reference)
+        self.assertNotIn("`errors` 非空", self.reference)
+        self.assertNotIn("`errors` 非空", self.skill)
+
+    def test_skill_migrate_skipped_wording(self):
+        # skipped 是 migrate 回执字段，check 没有这个字段。
+        self.assertIn("再跑一次 migrate 会进 `skipped`", self.skill)
+        self.assertNotIn("再重新 `check`（已是 10 列会 `skipped`）", self.skill)
+
+    def test_reference_no_script_fallback_is_interpreter_only(self):
+        fallback = self.reference.split("## 无脚本兜底", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("没有 Python 解释器", fallback)
+        # helper 缺失不属于「无脚本兜底」，render 已执行时不得宣称没跑脚本。
+        self.assertIn("Word helper 缺失不属于本节", fallback)
+        self.assertIn("`.md` 已生成、未导出 Word", fallback)
+
+    def test_reference_documents_migration_link_gap(self):
+        self.assertIn("P_ARCHIVE_LINK_MISMATCH", self.reference)
+        self.assertIn("填链接属语义判断", self.reference)
+
+    def test_workflow_expiry_section_states_mvp_and_second_cut(self):
+        section = self.workflow.split("## 报告过期提示（第二刀口径）", 1)[1]
+        self.assertIn("MVP 不检测", section)
+        self.assertIn("不自动重写", section)
+        self.assertIn("第二刀", section)
 
 
 class Phase2DocGuardTest(unittest.TestCase):

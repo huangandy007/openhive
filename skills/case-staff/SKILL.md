@@ -13,7 +13,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 - 项目还是空的（或只有 `.git/`、`.gitignore`、`.opencode/`、`opencode.json`），人说「建一个案件工作区」→ 走**入口一**。
 - 项目已是案件工作区（根目录有 `案件信息.md` 与 `AGENTS.md`），人说「记录今日动态」「归档」「整理原始记录」「校验一下」→ 走**入口二**。
 - 一次分析结束，人说「收口」「把工作区清了」「产物归到专题里」→ 走**入口三**。
-- 人说「生成人员研判报告」「出人员研判报告」「收网下发版」（指定对象时说「更新对象资料 P001」）→ 走**入口四**。
+- 人说「生成人员研判报告」「出人员研判报告」「收网对象资料」「收网下发版」（指定对象时说「更新对象资料 P001」）→ 走**入口四**。
 - 会话一开始先读项目根 `AGENTS.md`（办案规则合同），编号、命名、边界以该文件与本技能 references 为准，不依赖对话记忆。
 
 ## 入口一：建一个案件工作区
@@ -59,13 +59,13 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 
 ## 入口四：人员研判报告
 
-人说「生成人员研判报告」「出人员研判报告」「收网下发版」时走本入口；指定对象时说「更新对象资料 P001」。
+人说「生成人员研判报告」「出人员研判报告」「收网对象资料」「收网下发版」时走本入口；指定对象时说「更新对象资料 P001」。
 默认全案（全部对象页 + 主档，并同出同名 Word）；带 `--person` 只重渲该对象页，不产主档。
 
 1. 读 `references/人员研判报告.md`，按其中的固定顺序执行。
 2. 三步命令（逐字照抄，`<项目根>` 换成案件目录）：
-   1. `python scripts/person_report.py check --root <项目根> --json`——零写入；`errors` 非空退出 1，先补阻断，`warnings` 是缺口不阻断。
-   2. 台账仍是 8 列旧表头时先 `python scripts/person_report.py migrate --root <项目根> [--dry-run] --json`，再重新 `check`（已是 10 列会 `skipped`）。
+   1. `python scripts/person_report.py check --root <项目根> --json`——零写入；级别 1 阻断项退出 1，先补阻断；级别 2 输入错误退出 2（8 列旧台账即 `LEDGER_INVALID`，先 migrate）；`warnings` 是缺口不阻断。
+   2. 台账仍是 8 列旧表头时先 `python scripts/person_report.py migrate --root <项目根> [--dry-run] --json`，再重新 `check`；已是 10 列时再跑一次 migrate 会进 `skipped`。
    3. 无阻断后 `python scripts/person_report.py render --root <项目根> --date YYYY-MM-DD [--person P001] [--no-word] --json`。
 3. 产物固定为 `专案协同/07-抓捕筹备/04-对象资料/P001-姓名.md|.docx` 与 `专案协同/07-抓捕筹备/05-人员研判报告.md|.docx`。
 4. 默认同出 Word；缺辅助脚本时报 `WORD_HELPER_MISSING`（`.md` 已保留、零 `.docx`），按参考文件的三条出路处置
