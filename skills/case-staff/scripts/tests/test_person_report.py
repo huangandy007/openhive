@@ -26,6 +26,9 @@ T007 追加 ``LedgerLoadTest``：``load_people`` / ``load_arrest`` 按 data-mode
 T008 追加 ``GapComputeTest``：``compute_gaps`` 把档案空字段 / 空表 / 罪名无证据 /
 台账对象页链接不一致算成非阻断缺口，每条带「找谁 / 去哪找」；档案缺失只出
 ``ARCHIVE_MISSING`` 且不出阻断级 code。
+
+T016 追加 ``IdempotencyTest``：全案 render 跑两次，``written`` 与三份 Markdown
+逐字节相等，且顺序恰为台账行序（不是 pid 字典序）；``check`` 前后目录快照相等。
 """
 
 import io
@@ -2567,3 +2570,112 @@ class EmitTextModeTest(unittest.TestCase):
         self.assertNotEqual("", text)
         self.assertEqual(True, "[INTERNAL_ERROR]" in text)
         self.assertEqual(True, "boom" in text)
+
+
+# --- T016：幂等与零写入验收 --------------------------------------------------
+
+ORDER_DATE = "2026-12-09"
+LEDGER_ORDER = ("P003", "P001", "P002")
+MAIN_DOC = "专案协同/07-抓捕筹备/05-人员研判报告.md"
+
+
+def _reorder_people_rows(root, order):
+    """按 ``order`` 重排台账数据行（行文本原样，只换次序），返回实际 pid 序列。
+
+    表体按 10 列表头定位；``order`` 必须与现有数据行 pid 集合一致，否则直接报错，
+    避免用例在「少一行 / 多一行」的坏夹具上绿。
+    """
+    lines = read(root, P_LEDGER).splitlines()
+    header_index = None
+    for index, line in enumerate(lines):
+        cells = tables.split_cells(line)
+        if cells is not None and tuple(cells) == HEADER_10:
+            header_index = index
+            break
+    if header_index is None:
+        raise AssertionError("台账里找不到 10 列表头：%s" % P_LEDGER)
+
+    start = header_index + 2
+    stop = start
+    rows = []
+    while stop < len(lines):
+        cells = tables.split_cells(lines[stop])
+        if cells is None:
+            break
+        rows.append(lines[stop])
+        stop += 1
+
+    by_pid = {}
+    for line in rows:
+        pid = tables.split_cells(line)[0].strip()
+        if pid in by_pid:
+            raise AssertionError("台账里 P 编号重复：%s" % pid)
+        by_pid[pid] = line
+    if sorted(by_pid) != sorted(order):
+        raise AssertionError(
+            "重排顺序与台账行集合不一致：%r vs %r" % (order, sorted(by_pid))
+        )
+
+    reordered = [by_pid[pid] for pid in order]
+    lines[start:stop] = reordered
+    write_text(project_path(root, P_LEDGER), "\n".join(lines) + "\n")
+    return [tables.split_cells(line)[0].strip() for line in reordered]
+
+
+class IdempotencyTest(unittest.TestCase):
+    """T016：全案 render 可重入、顺序取台账、check 零写入。"""
+
+    def test_render_twice_bytes_identical(self):
+        root = make_case(people=3)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        # 台账序 ≠ pid 字典序：P003 在前，字典序排序会把 P001 顶到最前。
+        self.assertEqual(
+            list(LEDGER_ORDER), _reorder_people_rows(root, LEDGER_ORDER)
+        )
+        expected = [
+            OBJECT_DIR + "/P003-王五.md",
+            OBJECT_DIR + "/P001-张三.md",
+            OBJECT_DIR + "/P002-李四.md",
+            MAIN_DOC,
+        ]
+        args = ["--date", ORDER_DATE, "--no-word"]
+
+        code, first, stderr = call_render(root, args)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        # written 逐字、逐项等于台账序（对象页随台账行序，主档最后）。
+        self.assertEqual(expected, first["written"])
+        first_bytes = {
+            relative: _read_bytes(project_path(root, relative))
+            for relative in expected
+        }
+        # 固定 --date 必须原样进页脚 / 头行，防止实现改回「用今天」。
+        for relative in expected:
+            self.assertEqual(
+                True,
+                "生成时间：%s" % ORDER_DATE in read(root, relative),
+                msg=relative,
+            )
+
+        code, second, stderr = call_render(root, args)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual(first["written"], second["written"])
+        self.assertEqual(expected, second["written"])
+        # 逐文件字节相等：第二次渲染不得产生任何漂移（含换行 / 空格差异）。
+        for relative in expected:
+            self.assertEqual(
+                first_bytes[relative],
+                _read_bytes(project_path(root, relative)),
+                msg=relative,
+            )
+
+    def test_check_writes_nothing(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        before = _snapshot(root)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertIs(True, payload["ok"])
+        # 零写入：目录项与全部文件字节前后相等（含内容被改一个字节也会红）。
+        self.assertEqual(before, _snapshot(root))
