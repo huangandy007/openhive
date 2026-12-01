@@ -8,9 +8,13 @@
 
 T001 只钉夹具本身（``test_fixture_smoke``）：``init_case`` 退出 0、台账存在、
 追加一行后表体行数 +1。表头 10 列的断言归 T003/T004，本任务不做。
+
+T004 追加 ``test_fixture_archive_skeleton_matches_template``：``assets/人员档案.template.md``
+的标题行与表头行必须逐字出现在夹具生成的 ``P001-张三.md`` 里（模板与夹具同一骨架）。
 """
 
 import os
+import re
 import shutil
 import tempfile
 import unittest
@@ -31,6 +35,10 @@ from scripts.tests.validate_fixtures import (
 
 ARREST_LEDGER = "专案协同/07-抓捕筹备/00-抓捕对象清单.md"
 ARREST_BLOCK_END = "<!-- AUTO:END 抓捕对象 -->"
+
+SKILL_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ARCHIVE_TEMPLATE = os.path.join(SKILL_DIR, "assets", "人员档案.template.md")
+TABLE_SEPARATOR = re.compile(r"^\|(?: *:?-+:? *\|)+$")
 
 NAMES = ("张三", "李四", "王五", "赵六", "钱七", "孙八")
 
@@ -180,6 +188,30 @@ def read(root, relative):
     return read_text(project_path(root, relative))
 
 
+def _skeleton_lines(text):
+    """模板骨架：所有 `## `/`### ` 标题行与表头行（`|` 开头且下一行是分隔行）。"""
+    lines = text.splitlines()
+    skeleton = []
+    in_fence = False
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if stripped.startswith("## ") or stripped.startswith("### "):
+            skeleton.append(stripped)
+            continue
+        if (
+            stripped.startswith("|")
+            and index + 1 < len(lines)
+            and TABLE_SEPARATOR.match(lines[index + 1].strip())
+        ):
+            skeleton.append(stripped)
+    return skeleton
+
+
 def _people_rows(root):
     """台账里 P 编号表的行数（按表头找表，不依赖列数）。"""
     return sum(
@@ -221,3 +253,16 @@ class FixtureSmokeTest(unittest.TestCase):
 
         append_row(root, P_LEDGER, p_row(pid="P900", name="追加人员"))
         self.assertEqual(before + 1, _people_rows(root))
+
+    def test_fixture_archive_skeleton_matches_template(self):
+        # Ruling 6：模板与夹具必须是同一骨架；模板标题/表头在夹具里逐字出现。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+
+        skeleton = _skeleton_lines(read_text(ARCHIVE_TEMPLATE))
+        self.assertGreater(len(skeleton), 0, "模板骨架为空")
+        fixture_lines = {
+            line.strip() for line in read(root, "%s/P001-张三.md" % ARCHIVE_DIR).splitlines()
+        }
+        missing = [line for line in skeleton if line not in fixture_lines]
+        self.assertEqual([], missing, "模板骨架行不在夹具里：%r" % missing)

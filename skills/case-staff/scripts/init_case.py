@@ -25,7 +25,18 @@ import uuid
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(SKILL_DIR, "assets")
 
-# data-model §1.1：42 个目录（父目录与子目录都列）。
+# ``python -I``（隔离模式）不把脚本目录放进 sys.path；直接执行脚本时靠这一行
+# 才能导入同目录的 ``lib/``（与 validate_case 同一处理）。
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+try:
+    from scripts.lib import constants
+except ImportError:  # 直接以脚本方式执行时 scripts 不是包
+    from lib import constants
+
+# data-model §1.1 + 020-T004：44 个目录（父目录与子目录都列）。
 DIRECTORIES = (
     "00-工作区",
     "01-展示区",
@@ -54,8 +65,10 @@ DIRECTORIES = (
     "专案协同/04-线索流转",
     "专案协同/05-印证核实",
     "专案协同/06-人员与组织",
+    constants.ARCHIVE_DIR,
     "专案协同/07-抓捕筹备",
     "专案协同/07-抓捕筹备/04-对象资料",
+    constants.UNIT_BOOK_DIR,
     "侦查",
     "侦查/01-落地侦查",
     "侦查/02-收网抓捕",
@@ -101,7 +114,7 @@ TEMPLATE_FILES = (
     ("摘录/00-材料摘录台账.md", "材料摘录台账.template.md"),
 )
 
-# data-model §1.3：26 个初始化后为空的叶子目录（各放一个空 ``.gitkeep``）。
+# data-model §1.3 + 020-T004：28 个初始化后为空的叶子目录（各放一个空 ``.gitkeep``）。
 GITKEEP_DIRECTORIES = (
     "材料/00-待归档",
     "材料/01-接报案",
@@ -121,7 +134,9 @@ GITKEEP_DIRECTORIES = (
     "专案协同/02-专案会议",
     "专案协同/04-线索流转",
     "专案协同/05-印证核实",
+    constants.ARCHIVE_DIR,
     "专案协同/07-抓捕筹备/04-对象资料",
+    constants.UNIT_BOOK_DIR,
     "侦查/01-落地侦查",
     "侦查/02-收网抓捕/01-到案经过",
     "侦查/02-收网抓捕/02-案后处理",

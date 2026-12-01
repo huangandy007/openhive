@@ -211,6 +211,8 @@ NAME_CLUE_RE = re.compile(r"^L\d{3}-.+\.md$")
 NAME_ANALYSIS_RE = re.compile(r"^A\d{3,}-.+\.md$")
 NAME_VERIFY_RE = re.compile(r"^V\d{3}-.+\.md$")
 NAME_PERSON_RE = re.compile(r"^P\d{3}-.+\.md$")
+# 020 data-model §3/§4：单位分册 `YYYY-MM-DD-XX单位-分册.md`。
+NAME_UNIT_BOOK_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-.+-分册\.md$")
 NAME_DOCUMENT_RE = re.compile(r"^D\d{3}-.+-P\d{3}-\d{4}-\d{2}-\d{2}\.md$")
 NAME_TRANSCRIPT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-P\d{3}-笔录-\d{2}\.md$")
 NAME_POST_CASE_RE = re.compile(r"^P\d{3}-案后处理清单\.md$")
@@ -255,7 +257,12 @@ FILE_NAME_RULES = {
     "专案协同/04-线索流转": (NAME_CLUE_RE, lambda name: _claims_id(name, "L")),
     "专案协同/05-印证核实": (NAME_VERIFY_RE, lambda name: _claims_id(name, "V")),
     "专案协同/06-人员与组织": (NAME_PERSON_RE, lambda name: _claims_id(name, "P")),
+    constants.ARCHIVE_DIR: (NAME_PERSON_RE, lambda name: _claims_id(name, "P")),
     "专案协同/07-抓捕筹备": (NAME_RELEASE_RE, lambda name: _claims_keyword(name, "发放版")),
+    constants.UNIT_BOOK_DIR: (
+        NAME_UNIT_BOOK_RE,
+        lambda name: _claims_keyword(name, "分册"),
+    ),
     "专案协同/07-抓捕筹备/04-对象资料": (NAME_PERSON_RE, lambda name: _claims_id(name, "P")),
     "研判/01-专题研判": (NAME_ANALYSIS_RE, lambda name: _claims_id(name, "A")),
     "研判/02-综合研判": (NAME_ANALYSIS_RE, lambda name: _claims_id(name, "A")),

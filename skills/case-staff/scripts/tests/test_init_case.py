@@ -1,7 +1,7 @@
 """``init_case.py`` 的行为测试（T004 / TR-002、TR-003）。
 
 断言对象是「行为与集合」而不是文案措辞（TR-011）：
-- 精确集合：42 目录 / 25 模板文件 / 26 ``.gitkeep``（019 data-model §1）；
+- 精确集合：44 目录 / 25 模板文件 / 28 ``.gitkeep``（019 data-model §1 + 020-T004）；
 - 摘录台账 Z：由模板逐字节生成、表头与 ``constants.Z_HEADER`` 逐字一致；
 - 升级：旧项目补 ``摘录/`` 时只补 Z，既有文件 sha256 不变；
 - 幂等：第二次 ``created_*`` 为空、既有文件内容哈希不变；
@@ -37,7 +37,7 @@ SCRIPTS_DIR = os.path.dirname(HERE)
 SCRIPT_PATH = os.path.join(SCRIPTS_DIR, "init_case.py")
 ASSETS_DIR = os.path.join(os.path.dirname(SCRIPTS_DIR), "assets")
 
-# 019 data-model §1.1：42 个目录（父目录与子目录都列）。
+# 019 data-model §1.1 + 020-T004：44 个目录（父目录与子目录都列）。
 EXPECTED_DIRECTORIES = {
     "00-工作区",
     "01-展示区",
@@ -66,8 +66,10 @@ EXPECTED_DIRECTORIES = {
     "专案协同/04-线索流转",
     "专案协同/05-印证核实",
     "专案协同/06-人员与组织",
+    "专案协同/06-人员与组织/02-人员档案",
     "专案协同/07-抓捕筹备",
     "专案协同/07-抓捕筹备/04-对象资料",
+    "专案协同/07-抓捕筹备/06-单位分册",
     "侦查",
     "侦查/01-落地侦查",
     "侦查/02-收网抓捕",
@@ -112,7 +114,7 @@ EXPECTED_TEMPLATE_FILES = {
     "摘录/00-材料摘录台账.md",
 }
 
-# 019 data-model §1.3：26 个空叶子目录。
+# 019 data-model §1.3 + 020-T004：28 个空叶子目录。
 EXPECTED_GITKEEP_DIRECTORIES = {
     "材料/00-待归档",
     "材料/01-接报案",
@@ -132,7 +134,9 @@ EXPECTED_GITKEEP_DIRECTORIES = {
     "专案协同/02-专案会议",
     "专案协同/04-线索流转",
     "专案协同/05-印证核实",
+    "专案协同/06-人员与组织/02-人员档案",
     "专案协同/07-抓捕筹备/04-对象资料",
+    "专案协同/07-抓捕筹备/06-单位分册",
     "侦查/01-落地侦查",
     "侦查/02-收网抓捕/01-到案经过",
     "侦查/02-收网抓捕/02-案后处理",
@@ -527,7 +531,7 @@ class CreationSetTest(InitCaseTestBase):
     def test_exact_directory_set_is_created(self):
         payload = self.init_ok()
         self.assertEqual(EXPECTED_DIRECTORIES, set(payload["created_directories"]))
-        self.assertEqual(42, len(payload["created_directories"]))
+        self.assertEqual(44, len(payload["created_directories"]))
         for rel in payload["created_directories"]:
             full = os.path.join(self.root, *rel.split("/"))
             self.assertTrue(os.path.isdir(full), msg=rel)
@@ -548,25 +552,43 @@ class CreationSetTest(InitCaseTestBase):
         payload = self.init_ok()
         created = set(payload["created_files"])
         self.assertEqual(EXPECTED_GITKEEP_FILES, created & EXPECTED_GITKEEP_FILES)
-        self.assertEqual(26, len(created & EXPECTED_GITKEEP_FILES))
+        self.assertEqual(28, len(created & EXPECTED_GITKEEP_FILES))
 
-    def test_created_files_total_is_51_and_sorted(self):
+    def test_created_files_total_is_53_and_sorted(self):
         payload = self.init_ok()
         self.assertEqual(EXPECTED_FILES, set(payload["created_files"]))
-        self.assertEqual(51, len(payload["created_files"]))
+        self.assertEqual(53, len(payload["created_files"]))
         self.assertEqual(sorted(payload["created_files"]), payload["created_files"])
         self.assertEqual(
             sorted(payload["created_directories"]), payload["created_directories"]
         )
         self.assertEqual([], payload["kept_files"])
 
-    def test_root_snapshot_keys_are_exactly_42_dirs_and_51_files(self):
+    def test_root_snapshot_keys_are_exactly_44_dirs_and_53_files(self):
         self.init_ok()
         keys = set(snapshot(self.root))
         expected = {directory + "/" for directory in EXPECTED_DIRECTORIES}
         expected |= EXPECTED_FILES
         self.assertEqual(expected, keys)
-        self.assertEqual(93, len(keys))
+        self.assertEqual(97, len(keys))
+
+    def test_person_archive_dir_whitelisted(self):
+        # 020-T004：人员档案与单位分册是初始化即建的固定目录，各带一个 .gitkeep。
+        payload = self.init_ok()
+        for relative in (
+            "专案协同/06-人员与组织/02-人员档案",
+            "专案协同/07-抓捕筹备/06-单位分册",
+        ):
+            with self.subTest(directory=relative):
+                self.assertIn(relative, payload["created_directories"])
+                self.assertTrue(
+                    os.path.isdir(os.path.join(self.root, *relative.split("/")))
+                )
+                self.assertTrue(
+                    os.path.isfile(
+                        os.path.join(self.root, *relative.split("/"), ".gitkeep")
+                    )
+                )
 
     def test_upload_dependency_structures_exist(self):
         self.init_ok()
@@ -803,7 +825,7 @@ class DryRunTest(InitCaseTestBase):
         payload = self.init_ok(dry_run=True)
         self.assertEqual([], payload["created_directories"])
         self.assertEqual(["证据/证据索引.md"], payload["created_files"])
-        self.assertEqual(50, len(payload["kept_files"]))
+        self.assertEqual(52, len(payload["kept_files"]))
         self.assertEqual(before, snapshot(self.root))
 
     def test_human_output_lists_every_planned_item(self):

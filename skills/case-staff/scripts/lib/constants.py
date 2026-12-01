@@ -70,6 +70,8 @@ REPORT_DIR = "专案协同/07-抓捕筹备"
 OBJECT_DIR = "专案协同/07-抓捕筹备/04-对象资料"
 MAIN_DOC_NAME = "05-人员研判报告.md"
 ARCHIVE_DIR = "专案协同/06-人员与组织/02-人员档案"
+# 第二刀单位分册目录；init 与 validate 共用这一份字面量（Ruling 8）。
+UNIT_BOOK_DIR = "专案协同/07-抓捕筹备/06-单位分册"
 
 # 020 data-model §2.1/§2.4、research R13：档案空缺字段 →「找谁 / 去哪找」。
 # 渲染与 check 共用同一份，保证同一缺口每次同一句话（幂等）。
