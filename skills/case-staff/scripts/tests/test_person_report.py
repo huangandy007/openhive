@@ -31,6 +31,7 @@ T016 追加 ``IdempotencyTest``：全案 render 跑两次，``written`` 与三�
 逐字节相等，且顺序恰为台账行序（不是 pid 字典序）；``check`` 前后目录快照相等。
 """
 
+import datetime
 import io
 import json
 import os
@@ -2574,7 +2575,9 @@ class EmitTextModeTest(unittest.TestCase):
 
 # --- T016：幂等与零写入验收 --------------------------------------------------
 
-ORDER_DATE = "2026-12-09"
+# 远离当前时钟：若实现忽略 --date 改回「用今天」，固定日期断言必红（2099 不会被
+# 今天的日期巧合满足）；下面再叠一条「不得出现今日日期」的双保险。
+ORDER_DATE = "2099-12-31"
 LEDGER_ORDER = ("P003", "P001", "P002")
 MAIN_DOC = "专案协同/07-抓捕筹备/05-人员研判报告.md"
 
@@ -2623,7 +2626,26 @@ def _reorder_people_rows(root, order):
 
 
 class IdempotencyTest(unittest.TestCase):
-    """T016：全案 render 可重入、顺序取台账、check 零写入。"""
+    """T016：全案 render 可重入、顺序取台账、check 零写入。
+
+    覆盖边界：两条用例在同一进程、同一哈希种子下跑两次，只钉「同进程内可重入」；
+    跨进程 / 不同 PYTHONHASHSEED 的集合 / 字典序漂移不在本用例射程。
+    """
+
+    def setUp(self):
+        # 与 RenderCommandTest 同一隔离：本类只走 --no-word（在读取 Word 环境变量
+        # 之前短路），仍清掉 helper 相关环境变量，避免本机真路径经默认值混入回执。
+        self._saved_env = {key: os.environ.get(key) for key in WORD_ENV_KEYS}
+        for key in WORD_ENV_KEYS:
+            os.environ.pop(key, None)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
     def test_render_twice_bytes_identical(self):
         root = make_case(people=3)
@@ -2648,13 +2670,17 @@ class IdempotencyTest(unittest.TestCase):
             relative: _read_bytes(project_path(root, relative))
             for relative in expected
         }
-        # 固定 --date 必须原样进页脚 / 头行，防止实现改回「用今天」。
+        # 固定 --date 必须原样进页脚 / 头行，防止实现改回「用今天」；再用现算的
+        # 今日日期反向断言一次，2099 与今天同时命中才算「双保险」失效。
+        today = datetime.date.today().isoformat()
         for relative in expected:
+            content = read(root, relative)
             self.assertEqual(
                 True,
-                "生成时间：%s" % ORDER_DATE in read(root, relative),
+                "生成时间：%s" % ORDER_DATE in content,
                 msg=relative,
             )
+            self.assertNotIn("生成时间：%s" % today, content, msg=relative)
 
         code, second, stderr = call_render(root, args)
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
