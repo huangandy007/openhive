@@ -646,8 +646,23 @@ def _suggestion_text(item):
     )
 
 
+def _pending_row(subject, lookup):
+    """归一一条待核实行：空 subject 丢弃；空 lookup 按 constants 的约定兜底。
+
+    ``lib/constants.py`` 注明兜底由取用方给出（``GAP_LOOKUP.get(field,
+    "找办案人核实")``），保证「缺口都有找谁 / 去哪找」，无静默空白。
+    """
+    subject = _cell(subject).strip()
+    if not subject:
+        return None
+    lookup = _cell(lookup).strip()
+    if not lookup:
+        lookup = GAP_LOOKUP.get(subject, "找办案人核实")
+    return [subject, lookup]
+
+
 def _pending_lines(gaps, pending_rows):
-    """## 待核实清单：自动缺口在前，档案待核实行去重在后（Ruling F）。"""
+    """## 待核实清单：自动缺口在前，全部行先见去重、空 subject 丢弃（Ruling F）。"""
     lines = [
         _table_line(list(HEADER_PENDING)),
         _table_line(["---"] * len(HEADER_PENDING)),
@@ -656,15 +671,17 @@ def _pending_lines(gaps, pending_rows):
     seen = set()
     rows = []
     for gap in gaps:
-        subject = _cell(gap.get("field")).strip()
-        seen.add(subject)
-        rows.append([_cell(gap.get("field")), _cell(gap.get("lookup"))])
-    for row in pending_rows:
-        subject = _cell(row.get(subject_key)).strip()
-        if subject in seen:
+        row = _pending_row(gap.get("field"), gap.get("lookup"))
+        if row is None or row[0] in seen:
             continue
-        seen.add(subject)
-        rows.append([subject, _cell(row.get(lookup_key))])
+        seen.add(row[0])
+        rows.append(row)
+    for pending in pending_rows:
+        row = _pending_row(pending.get(subject_key), pending.get(lookup_key))
+        if row is None or row[0] in seen:
+            continue
+        seen.add(row[0])
+        rows.append(row)
     if not rows:
         lines.append("（无）")
     else:

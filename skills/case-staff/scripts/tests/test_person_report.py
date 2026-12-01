@@ -1528,11 +1528,11 @@ class ObjectPageRenderTest(unittest.TestCase):
         self.assertEqual(False, rendered.endswith("\n\n"))
 
     def test_object_page_blank_cell_is_pending(self):
-        # 骨架 + 一条与自动缺口同名的待核实行：验证自动缺口优先、去重。
+        # 骨架 + 一条同名但文案不同的待核实行：验证自动缺口优先、去重。
         text = _archive_text("P001", "张三", "主犯").replace(
             "| 字段/事项 | 找谁 / 去哪找 |\n|---|---|\n",
             "| 字段/事项 | 找谁 / 去哪找 |\n"
-            "|---|---|\n| 身份证号 | 找：户籍材料 / 办案人 |\n",
+            "|---|---|\n| 身份证号 | 找：办案人自填 |\n",
             1,
         )
         rendered = _render(text)
@@ -1560,8 +1560,8 @@ class ObjectPageRenderTest(unittest.TestCase):
             "（依据：E003（银行流水，证明资金汇集）；"
             "推理：① 资金汇入同一账户（E003）；确认人：待签）（待确认）"
         )
+        # 与被构造的完整建议行逐字相等（含四要素与「待确认」），不做同义自证。
         self.assertEqual(True, charge in lines)
-        self.assertEqual(True, charge.endswith("（待确认）"))
 
         bullet = (
             "- 重点问资金去向（依据：E003；"
@@ -1572,3 +1572,85 @@ class ObjectPageRenderTest(unittest.TestCase):
         bullet_index = lines.index(bullet)
         clue_index = lines.index("**需同步核查的线索**")
         self.assertEqual(True, label_index < bullet_index < clue_index)
+
+    def test_object_page_blank_lookup_falls_back(self):
+        # 档案待核实行与自动缺口都缺「找谁 / 去哪找」⇒ 统一兜底，无静默空白。
+        text = _archive_text("P001", "张三", "主犯").replace(
+            "| 字段/事项 | 找谁 / 去哪找 |\n|---|---|\n",
+            "| 字段/事项 | 找谁 / 去哪找 |\n"
+            "|---|---|\n| 照片 |  |\n| 无名项 |  |\n",
+            1,
+        )
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+        self.assertEqual([], warnings)
+        gap = {
+            "code": "FIELD_MISSING",
+            "file": "x",
+            "line": 0,
+            "field": "别名",
+            "lookup": "",
+        }
+        rendered = render_object_page(_gap_person(), archive, [gap], RENDER_DATE)
+        lines = rendered.splitlines()
+
+        # GAP_LOOKUP 命中项按其文案；未命中项用统一兜底文案。
+        self.assertEqual(True, "| 照片 | 找：户籍材料 / 办案人 |" in lines)
+        self.assertEqual(True, "| 无名项 | 找办案人核实 |" in lines)
+        self.assertEqual(True, "| 别名 | 找：户籍材料 / 办案人 |" in lines)
+
+    def test_object_page_pending_dedup_across_gaps(self):
+        # 1.1 两行同名空白字段 ⇒ 自动缺口之间也先见去重，清单里该事项只落一行。
+        text = _archive_text("P001", "张三", "主犯").replace(
+            "| 别名 |  |  |",
+            "| 别名 |  |  |\n| 别名 |  |  |",
+            1,
+        )
+        rendered = _render(text)
+        section = _pending_section(rendered)
+        self.assertEqual(1, len([line for line in section if "| 别名 |" in line]))
+
+    def test_object_page_subheadings_and_empty_table(self):
+        # Ruling 21(a)：1.1 / 1.2 / 1.3 三个 ### 小节逐字存在且顺序递增。
+        rendered = _render(_filled_archive())
+        lines = rendered.splitlines()
+        first = lines.index("### 1.1 身份信息")
+        second = lines.index("### 1.2 家庭成员")
+        third = lines.index("### 1.3 同案人员")
+        self.assertEqual(True, first < second < third)
+
+        # Ruling 21(b)：空表（骨架的家庭成员 / 同案人员）⇒ 小节下恰一行 - 待核实。
+        skeleton = _render(_archive_text("P001", "张三", "主犯"))
+        skel_lines = skeleton.splitlines()
+        start = skel_lines.index("### 1.2 家庭成员")
+        end = skel_lines.index("### 1.3 同案人员")
+        between = [line for line in skel_lines[start:end] if line.strip()]
+        self.assertEqual(["### 1.2 家庭成员", "- 待核实"], between)
+
+    def test_object_page_pending_empty_marker(self):
+        # Ruling 21(c)：无任何缺口与档案待核实行 ⇒ 清单下恰一行 （无）。
+        rendered = render_object_page(
+            Person(pid="P001", name="张三"), None, [], RENDER_DATE
+        )
+        section = _pending_section(rendered)
+        self.assertEqual(True, "（无）" in section)
+
+    def test_object_page_interrogation_cap(self):
+        # Ruling 21(d)：讯问要点最多 5 条，第 6 条不出现。
+        blocks = [
+            _ai_block(topic="讯问要点", suggestion="要点%d" % index, basis="E003")
+            for index in range(1, 7)
+        ]
+        rendered = _render(_with_ai(*blocks))
+        lines = rendered.splitlines()
+        start = lines.index("**讯问要点**")
+        end = lines.index("**需同步核查的线索**")
+        bullets = [line for line in lines[start:end] if line.startswith("- ")]
+        self.assertEqual(5, len(bullets))
+        for index in range(1, 6):
+            bullet = (
+                "- 要点%d（依据：E003；"
+                "推理：① 资金汇入同一账户（E003）；确认人：待签）（待确认）" % index
+            )
+            self.assertEqual(True, bullet in lines)
+        # 布尔断言：第 6 条在任何位置都不存在。
+        self.assertEqual(False, any("要点6" in line for line in lines))
