@@ -1654,3 +1654,164 @@ class ObjectPageRenderTest(unittest.TestCase):
             self.assertEqual(True, bullet in lines)
         # 布尔断言：第 6 条在任何位置都不存在。
         self.assertEqual(False, any("要点6" in line for line in lines))
+
+
+# --- T011：render 写对象页 --------------------------------------------------
+
+OBJECT_DIR = "专案协同/07-抓捕筹备/04-对象资料"
+
+
+def call_render(root, extra=None):
+    argv = ["render", "--root", root, "--json"]
+    if extra:
+        argv.extend(extra)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = person_report.main(argv)
+    return code, json.loads(out.getvalue()), err.getvalue()
+
+
+class RenderCommandTest(unittest.TestCase):
+    """T011：``render`` 隐式 check、原子写对象页、``--person`` 只写选中对象。"""
+
+    def test_render_person_writes_one_file(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        expected = "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md"
+
+        code, payload, stderr = call_render(
+            root, ["--person", "P001", "--date", RENDER_DATE]
+        )
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertIs(True, payload["ok"])
+        # 精确列表：只写 P001 一份，顺序与路径逐字。
+        self.assertEqual([expected], payload["written"])
+        self.assertEqual([], payload["skipped"])
+
+        path = project_path(root, expected)
+        self.assertEqual(True, os.path.isfile(path), msg=expected)
+        lines = read(root, expected).splitlines()
+        self.assertEqual("# P001 张三 研判对象页", lines[0])
+
+        # P002 的对象页不存在（布尔断言，不用空转/子串）。
+        self.assertEqual(
+            False,
+            os.path.exists(project_path(root, "%s/P002-李四.md" % OBJECT_DIR)),
+        )
+
+    def test_render_blocked_writes_nothing(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _rewrite_arrest_row(root, "P001", "")
+        before = _snapshot(root)
+
+        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+
+        self.assertEqual(1, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        self.assertEqual([], payload["written"])
+        # 完整 code 列表：阻断恰好一条，且零写入。
+        self.assertEqual(
+            ["ARREST_UNIT_MISSING"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+        self.assertEqual(before, _snapshot(root))
+
+    def test_render_date_used_in_footer(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+
+        code, payload, stderr = call_render(
+            root, ["--person", "P001", "--date", RENDER_DATE]
+        )
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual(
+            ["专案协同/07-抓捕筹备/04-对象资料/P001-张三.md"], payload["written"]
+        )
+        rendered = read(root, payload["written"][0])
+        non_empty = [line for line in rendered.splitlines() if line.strip()]
+        # 页脚逐字：--date 原样写进「生成时间」。
+        self.assertEqual(
+            "生成物，勿手改 ｜ 生成时间：2026-12-08", non_empty[-1]
+        )
+
+    def test_render_all_writes_every_object_page(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        expected = [
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md",
+            "专案协同/07-抓捕筹备/04-对象资料/P002-李四.md",
+        ]
+
+        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        # 台账顺序逐项相等，不靠集合。
+        self.assertEqual(expected, payload["written"])
+        for relative in expected:
+            self.assertEqual(True, os.path.isfile(project_path(root, relative)))
+
+    def test_render_unknown_person_exit2_zero_write(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        before = _snapshot(root)
+
+        code, payload, stderr = call_render(
+            root, ["--person", "P999", "--date", RENDER_DATE]
+        )
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        self.assertEqual([], payload["written"])
+        self.assertEqual("PERSON_NOT_FOUND", payload["errors"][0]["code"])
+        self.assertEqual(P_LEDGER, payload["errors"][0]["file"])
+        self.assertEqual(0, payload["errors"][0]["line"])
+        self.assertEqual(before, _snapshot(root))
+
+    def test_render_warnings_carry_gaps(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+
+        code, payload, stderr = call_render(root, ["--person", "P001"])
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        warnings = payload["warnings"]
+        self.assertNotEqual([], warnings)
+        # 每条 warning 都带 code / file（不是空壳）。
+        self.assertEqual([], [w for w in warnings if not w.get("code")])
+        self.assertEqual([], [w for w in warnings if not w.get("file")])
+        # 骨架档案的缺口确实在：FIELD_MISSING 且带 lookup。
+        missing = [w for w in warnings if w["code"] == "FIELD_MISSING"]
+        self.assertNotEqual([], missing)
+        self.assertEqual([], [w for w in missing if not w.get("lookup")])
+        # 阻断类不代表缺口，任何一条都不得混入 warnings。
+        blocking = {
+            "ARREST_UNIT_MISSING",
+            "P_ID_DUPLICATE",
+            "P_NAME_AMBIGUOUS",
+            "ARCHIVE_SECTION_MISSING",
+            "ARCHIVE_TABLE_INVALID",
+            "ARCHIVE_ID_MISMATCH",
+        }
+        self.assertEqual(True, all(w["code"] not in blocking for w in warnings))
+
+    def test_render_path_outside_root_exit2_zero_write(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _set_person_cells(root, "P001", **{"姓名": "../../../../../../../../hack"})
+        before = _snapshot(root)
+
+        code, payload, stderr = call_render(
+            root, ["--person", "P001", "--date", RENDER_DATE]
+        )
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        self.assertEqual([], payload["written"])
+        self.assertEqual("PATH_OUTSIDE_ROOT", payload["errors"][0]["code"])
+        self.assertEqual(0, payload["errors"][0]["line"])
+        # 零写入：目录（含目录项）与全部文件字节前后相等。
+        self.assertEqual(before, _snapshot(root))

@@ -4,7 +4,8 @@
 ``migrate``（T005）把《人员台账》的 8 列旧表头机械升级为 10 列——改表头、给每行补
 ``别名`` / ``对象页`` 两个空单元格，**不改语义、不填内容**。``check``（T009）零写入
 预检：读台账 / 档案 / 抓捕清单 / E 索引，按契约 §1 分级为阻断项与缺口。
-``render`` / ``finalize`` 由后续任务在同一子命令结构上补齐。
+``render``（T011）隐式跑同一遍 check，通过后原子写对象页 Markdown；``finalize``
+由后续任务在同一子命令结构上补齐。
 
 退出码：0 成功（含已是 10 列的 skipped、check 仅有缺口）；1 check 有阻断项；
 2 输入 / 解析 / 环境错误（零写入）。
@@ -13,6 +14,7 @@
 """
 
 import argparse
+import datetime
 import io
 import json
 import os
@@ -27,24 +29,28 @@ if _SCRIPTS_DIR not in sys.path:
 try:
     from scripts import validate_case
     from scripts.lib import fsops, tables
-    from scripts.lib.constants import ARCHIVE_DIR
+    from scripts.lib.constants import ARCHIVE_DIR, OBJECT_DIR
     from scripts.lib.person_report_model import (
         LoadError,
+        archive_file_name,
         compute_gaps,
         load_arrest,
         load_people,
         parse_archive,
+        render_object_page,
     )
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     import validate_case
     from lib import fsops, tables
-    from lib.constants import ARCHIVE_DIR
+    from lib.constants import ARCHIVE_DIR, OBJECT_DIR
     from lib.person_report_model import (
         LoadError,
+        archive_file_name,
         compute_gaps,
         load_arrest,
         load_people,
         parse_archive,
+        render_object_page,
     )
 
 # 台账路径 / 新表头以校验器的常量为唯一出处（#002-06），旧表头是迁移输入的字面量。
@@ -328,11 +334,6 @@ def _evidence_ids(root):
     return ids
 
 
-def _archive_relative(person):
-    """档案的项目相对路径（与台账「对象页」同一文件名规则）。"""
-    return "%s/%s-%s.md" % (ARCHIVE_DIR, person.pid, person.name)
-
-
 def _arrest_findings(arrest):
     """抓捕对象清单里缺「抓捕单位」的行 ⇒ 阻断。"""
     findings = []
@@ -409,17 +410,23 @@ def _people_findings(people):
 
 
 def _archive_findings(root, person, evidence_ids):
-    """一个人的全部发现项；Ruling 18：有阻断级 warning 时跳过 ``compute_gaps``。"""
-    relative = _archive_relative(person)
+    """返回 ``(archive_or_None, findings)``；Ruling 18：有阻断级 warning 时跳过缺口。
+
+    档案缺失 / 读不了时 ``archive`` 为 ``None``，``findings`` 仍按缺口口径给出。
+    """
+    relative = "%s/%s" % (
+        ARCHIVE_DIR,
+        archive_file_name(person.pid, person.name),
+    )
     path = os.path.join(root, *relative.split("/"))
     if not os.path.isfile(path):
-        return compute_gaps(person, None, evidence_ids)
+        return None, compute_gaps(person, None, evidence_ids)
 
     try:
         with io.open(path, "r", encoding="utf-8") as handle:
             text = handle.read()
     except (OSError, UnicodeDecodeError) as exc:
-        return [
+        return None, [
             _finding(
                 "ARCHIVE_TABLE_INVALID",
                 relative,
@@ -442,9 +449,31 @@ def _archive_findings(root, person, evidence_ids):
             )
         )
     if any(item["code"] in BLOCKING_CODES for item in findings):
-        return findings
+        return archive, findings
     findings.extend(compute_gaps(person, archive, evidence_ids))
-    return findings
+    return archive, findings
+
+
+def _analyze(root):
+    """唯一分析通道：读台账 / 清单，逐档案解析一次，返回 ``(people, states, findings)``。
+
+    ``states[pid] = (archive_or_None, person_findings)``。``check`` 与 ``render``
+    共用这一遍，避免同一档案被解析两次（同档案的 findings 也只有一份）。
+    ``LoadError`` 原样抛给调用方转退出码 2。
+    """
+    people = load_people(root)
+    arrest = load_arrest(root)
+    evidence_ids = _evidence_ids(root)
+
+    findings = []
+    findings.extend(_arrest_findings(arrest))
+    findings.extend(_people_findings(people))
+    states = {}
+    for person in people:
+        archive, person_findings = _archive_findings(root, person, evidence_ids)
+        states[person.pid] = (archive, person_findings)
+        findings.extend(person_findings)
+    return people, states, findings
 
 
 def run_check(args):
@@ -455,20 +484,9 @@ def run_check(args):
         )
 
     try:
-        people = load_people(root)
+        _people, _states, findings = _analyze(root)
     except LoadError as exc:
         return 2, _check_input_error(exc.code, exc.file, exc.line, exc.message)
-    try:
-        arrest = load_arrest(root)
-    except LoadError as exc:
-        return 2, _check_input_error(exc.code, exc.file, exc.line, exc.message)
-
-    evidence_ids = _evidence_ids(root)
-    findings = []
-    findings.extend(_arrest_findings(arrest))
-    findings.extend(_people_findings(people))
-    for person in people:
-        findings.extend(_archive_findings(root, person, evidence_ids))
 
     errors, warnings = _classify(findings)
     return (1 if errors else 0), {
@@ -477,6 +495,102 @@ def run_check(args):
         "warnings": warnings,
         "counts": {"errors": len(errors), "warnings": len(warnings)},
     }
+
+
+# ---------------------------------------------------------------------------
+# render：隐式 check 后原子写对象页（T011）
+# ---------------------------------------------------------------------------
+
+
+def _render_payload(ok, written, warnings, errors=()):
+    """Ruling 23 的 render 回执；成功时不含 ``errors`` 键。"""
+    payload = {
+        "ok": ok,
+        "written": list(written),
+        "skipped": [],
+        "warnings": list(warnings),
+    }
+    if not ok:
+        payload["errors"] = list(errors)
+    return payload
+
+
+def _render_error(code, file, message, line=0):
+    return _render_payload(
+        False,
+        [],
+        [],
+        [{"code": code, "file": file, "line": int(line), "message": message}],
+    )
+
+
+def _selected_people(people, requested):
+    """按台账顺序返回选中人员；``requested`` 为空 ⇒ 全案。未知 pid ⇒ ``None``。
+
+    先去重、先验全部 pid（Ruling 24：写盘前一个都不许漏验），再按台账顺序取。
+    """
+    if not requested:
+        return list(people)
+
+    by_pid = {}
+    for person in people:
+        by_pid.setdefault(person.pid, person)
+    wanted = set()
+    for pid in requested:
+        if pid not in by_pid:
+            return None
+        wanted.add(pid)
+    return [person for person in people if person.pid in wanted]
+
+
+def run_render(args):
+    root = os.path.abspath(args.root or os.getcwd())
+    if not os.path.isdir(root):
+        return 2, _render_error(
+            "ROOT_MISSING", "", "项目根不存在或不是目录：%s" % root
+        )
+
+    try:
+        people, states, findings = _analyze(root)
+    except LoadError as exc:
+        return 2, _render_error(exc.code, exc.file, exc.message, exc.line)
+
+    errors, _warnings = _classify(findings)
+    if errors:
+        # 案件级阻断：与选择无关，零写入（Ruling 24）。
+        return 1, _render_payload(False, [], [], errors)
+
+    selected = _selected_people(people, getattr(args, "person", None))
+    if selected is None:
+        return 2, _render_error(
+            "PERSON_NOT_FOUND", P_LEDGER, "台账里没有选中的 P 编号"
+        )
+
+    date = args.date or datetime.date.today().isoformat()
+    plans = []
+    warnings = []
+    for person in selected:
+        archive, person_findings = states[person.pid]
+        gaps = [item for item in person_findings if item["code"] not in BLOCKING_CODES]
+        warnings.extend(_classify(person_findings)[1])
+        relative = "%s/%s" % (
+            OBJECT_DIR,
+            archive_file_name(person.pid, person.name),
+        )
+        target = os.path.join(root, *relative.split("/"))
+        if not fsops.realpath_within(root, target):
+            return 2, _render_error(
+                "PATH_OUTSIDE_ROOT",
+                relative,
+                "对象页路径越出项目根：%s" % relative,
+            )
+        plans.append((relative, target, render_object_page(person, archive, gaps, date)))
+
+    written = []
+    for relative, target, text in plans:
+        fsops.atomic_write(target, text)
+        written.append(relative)
+    return 0, _render_payload(True, written, warnings)
 
 
 def build_parser():
@@ -498,11 +612,25 @@ def build_parser():
     )
     check_parser.add_argument("--root", default=None, help="项目根，默认当前目录")
     check_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
+
+    render_parser = subparsers.add_parser(
+        "render", help="隐式预检后原子写对象页（T011：Markdown）"
+    )
+    render_parser.add_argument("--root", default=None, help="项目根，默认当前目录")
+    render_parser.add_argument(
+        "--person",
+        action="append",
+        default=None,
+        help="只重渲该对象页（可重复，按台账顺序）；缺省全案",
+    )
+    render_parser.add_argument(
+        "--date", default=None, help="生成日期 YYYY-MM-DD，缺省当天（原样写入页脚）"
+    )
+    render_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
     return parser
 
 
-# 后续任务（T011 render）在同一结构上追加，不改 main。
-_RUNNERS = {"migrate": run_migrate, "check": run_check}
+_RUNNERS = {"migrate": run_migrate, "check": run_check, "render": run_render}
 
 
 def _write_stream(stream, text):
@@ -545,14 +673,43 @@ def _emit_check(payload):
         )
 
 
-def emit(payload, as_json, dry_run=False):
+def _emit_render(payload):
+    """render 的文本回执：已写路径 → stdout；errors / warnings → stderr。"""
+    for path in payload["written"]:
+        _write_stream(sys.stdout, "已生成：%s\n" % path)
+    for item in payload.get("errors", []):
+        _write_stream(
+            sys.stderr,
+            "- [%s] %s:%d %s\n"
+            % (
+                item["code"],
+                item["file"],
+                int(item.get("line", 0)),
+                item.get("message", ""),
+            ),
+        )
+    for item in payload.get("warnings", []):
+        field = item.get("field", "")
+        lookup = item.get("lookup", "")
+        if field or lookup:
+            line = "- [%s] %s %s\n" % (item["code"], field, lookup)
+        else:
+            line = "- [%s] %s\n" % (item["code"], item.get("message", ""))
+        _write_stream(sys.stderr, line)
+
+
+def emit(command, payload, as_json, dry_run=False):
+    # Ruling 24：按子命令显式分派，不靠载荷里有没有某个键来猜。
     if as_json:
         _write_stream(
             sys.stdout, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
         )
         return
-    if "warnings" in payload:
+    if command == "check":
         _emit_check(payload)
+        return
+    if command == "render":
+        _emit_render(payload)
         return
     if payload["ok"]:
         for path in payload["written"]:
@@ -582,7 +739,12 @@ def main(argv=None):
         payload = _error_payload(
             "INTERNAL_ERROR", "%s: %s" % (type(exc).__name__, exc)
         )
-    emit(payload, getattr(args, "json", False), getattr(args, "dry_run", False))
+    emit(
+        args.command,
+        payload,
+        getattr(args, "json", False),
+        getattr(args, "dry_run", False),
+    )
     return code
 
 

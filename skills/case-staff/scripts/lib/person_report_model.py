@@ -498,9 +498,17 @@ def load_arrest(root):
 # ---------------------------------------------------------------------------
 
 
+def archive_file_name(pid, name):
+    """档案 / 对象页的文件名（不含目录）：``P001-姓名.md``。
+
+    渲染、缺口与台账链接三处共用这一条规则（#002-06：同一前提只写一处）。
+    """
+    return "%s-%s.md" % (pid, name)
+
+
 def _archive_file(pid, name):
     """档案的项目相对路径（与台账「对象页」同一文件名规则）。"""
-    return "%s/%s-%s.md" % (ARCHIVE_DIR, pid, name)
+    return "%s/%s" % (ARCHIVE_DIR, archive_file_name(pid, name))
 
 
 def _row_gaps(rows, name_key, source):
@@ -549,7 +557,10 @@ def _evidence_gaps(archive, evidence_ids):
 
 def _link_gaps(person):
     """台账「对象页」列（相对台账目录）必须等于档案实际文件名。"""
-    expected = "%s/%s-%s.md" % (ARCHIVE_REL_DIR, person.pid, person.name)
+    expected = "%s/%s" % (
+        ARCHIVE_REL_DIR,
+        archive_file_name(person.pid, person.name),
+    )
     if person.archive_link.strip() == expected:
         return []
     return [
