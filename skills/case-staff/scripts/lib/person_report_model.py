@@ -51,6 +51,11 @@ P_ARCHIVE_LINK = P_HEADER[P_HEADER.index("对象页")]
 # data-model §1：台账「对象页」是相对**台账目录**的链接；档案目录相对台账目录的
 # 前缀由 ARCHIVE_DIR 派生（#002-06：同一前提只写一处）。
 LEDGER_DIR = P_LEDGER.rsplit("/", 1)[0]
+if not ARCHIVE_DIR.startswith(LEDGER_DIR + "/"):
+    raise ValueError(
+        "ARCHIVE_DIR 必须以台账目录为前缀：%r（台账目录 %r）"
+        % (ARCHIVE_DIR, LEDGER_DIR)
+    )
 ARCHIVE_REL_DIR = ARCHIVE_DIR[len(LEDGER_DIR) + 1 :]
 ARREST_P_ID = validate_case.ARREST_P_ID
 ARREST_UNIT = ARREST_HEADER[ARREST_HEADER.index("抓捕单位")]
@@ -488,9 +493,6 @@ def load_arrest(root):
 # 缺口计算（T008，纯函数）
 # ---------------------------------------------------------------------------
 
-ARCHIVE_MISSING_LOOKUP = "找：办案人 / 建人员档案"
-LINK_MISMATCH_LOOKUP = "找：办案人 / 更正台账对象页列"
-
 
 def _archive_file(pid, name):
     """档案的项目相对路径（与台账「对象页」同一文件名规则）。"""
@@ -552,7 +554,7 @@ def _link_gaps(person):
             P_LEDGER,
             0,
             "对象页",
-            LINK_MISMATCH_LOOKUP,
+            GAP_LOOKUP["对象页"],
         )
     ]
 
@@ -573,7 +575,7 @@ def compute_gaps(person, archive, evidence_ids):
                 _archive_file(person.pid, person.name),
                 0,
                 "人员档案",
-                ARCHIVE_MISSING_LOOKUP,
+                GAP_LOOKUP["人员档案"],
             )
         )
     else:

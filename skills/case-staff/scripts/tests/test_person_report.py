@@ -1109,7 +1109,8 @@ class GapComputeTest(unittest.TestCase):
         self.assertEqual(["ARCHIVE_MISSING"], [item["code"] for item in gaps])
 
     def test_gap_evidence_gap(self):
-        archive, warnings = parse_archive(_with_ai(_ai_block()), ARCHIVE_SOURCE)
+        text = _with_ai(_ai_block())
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
         self.assertEqual([], warnings)
 
         gaps = compute_gaps(_gap_person(), archive, {"E001"})
@@ -1119,6 +1120,8 @@ class GapComputeTest(unittest.TestCase):
         self.assertEqual("证据支撑", evidence[0]["field"])
         self.assertEqual(GAP_LOOKUP["证据支撑"], evidence[0]["lookup"])
         self.assertEqual(archive.source, evidence[0]["file"])
+        # 行号指向那条「可能涉嫌罪名」建议块的 1 基首行（不写字面量）。
+        self.assertEqual(_marker_lines(text)[0], evidence[0]["line"])
 
         # 证据表里有 E003 且合法集合含 E003 ⇒ 不出（布尔式空断言）。
         covered, _warnings = parse_archive(_filled_archive(), ARCHIVE_SOURCE)
