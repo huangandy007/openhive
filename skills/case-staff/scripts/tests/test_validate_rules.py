@@ -167,6 +167,62 @@ class NamingTest(ValidateTestBase):
         self.assert_only_codes(payload, {"NAME_ILLEGAL"})
         self.assertIn(bad, [item["file"] for item in payload["errors"]])
 
+    def test_object_page_docx_is_allowed(self):
+        # FR-026：对象页一并导出同名 `.docx`（同目录），命名规则必须两种扩展名都认。
+        append_row(self.root, P_LEDGER, p_row(pid="P001", name="张三"))
+        write_text(
+            project_path(self.root, constants.OBJECT_DIR + "/P001-张三.md"),
+            "# P001 张三 研判对象页\n",
+        )
+        write_text(
+            project_path(self.root, constants.OBJECT_DIR + "/P001-张三.docx"), ""
+        )
+        self.run_ok()
+
+    def test_archive_docx_is_still_illegal(self):
+        # 只有对象页目录放行 `.docx`；档案目录仍只认 `.md`（FR-007）。
+        append_row(self.root, P_LEDGER, p_row(pid="P001", name="张三"))
+        write_text(
+            project_path(self.root, constants.ARCHIVE_DIR + "/P001-张三.docx"), ""
+        )
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"NAME_ILLEGAL"})
+
+    def test_person_org_dir_docx_is_still_illegal(self):
+        # `06-人员与组织` 的规则不得被对象页的例外带偏。
+        write_text(
+            project_path(self.root, "专案协同/06-人员与组织/P001-张三.docx"), ""
+        )
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"NAME_ILLEGAL"})
+
+    def test_duplicate_person_in_same_directory_is_dup_id(self):
+        # C1 修复按父目录分作用域后，同一目录内同 P 两份仍是 DUP_ID。
+        append_row(self.root, P_LEDGER, p_row(pid="P001", name="张三"))
+        write_text(
+            project_path(self.root, constants.ARCHIVE_DIR + "/P001-张三.md"),
+            "# P001 张三\n",
+        )
+        write_text(
+            project_path(self.root, constants.ARCHIVE_DIR + "/P001-李四.md"),
+            "# P001 李四\n",
+        )
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"DUP_ID"})
+
+    def test_archive_and_object_page_sharing_pid_are_not_duplicate(self):
+        # FR-007 / FR-011：档案与对象页按规格同名同 P，跨目录不算重复。
+        append_row(self.root, P_LEDGER, p_row(pid="P001", name="张三"))
+        write_text(
+            project_path(self.root, constants.ARCHIVE_DIR + "/P001-张三.md"),
+            "# P001 张三\n",
+        )
+        write_text(
+            project_path(self.root, constants.OBJECT_DIR + "/P001-张三.md"),
+            "# P001 张三 研判对象页\n",
+        )
+        self.run_ok()
+
     def test_unit_book_file_name_rule(self):
         # 020 data-model §3/§4：单位分册 `YYYY-MM-DD-XX单位-分册.md`。
         rel = constants.UNIT_BOOK_DIR + "/2026-12-01-第一抓捕组-分册.md"

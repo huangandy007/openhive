@@ -40,8 +40,9 @@ import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
 
-from scripts import person_report
+from scripts import person_report, validate_case
 from scripts.lib import tables
 from scripts.lib.constants import ARCHIVE_DIR, GAP_LOOKUP
 from scripts.lib.person_report_model import (
@@ -2705,3 +2706,126 @@ class IdempotencyTest(unittest.TestCase):
         self.assertIs(True, payload["ok"])
         # 零写入：目录项与全部文件字节前后相等（含内容被改一个字节也会红）。
         self.assertEqual(before, _snapshot(root))
+
+
+# --- 终审修复：render 产物 ↔ validate_case 兼容 + finalize / --date 校验 ----
+
+def _validate_run(root):
+    """直接调 ``validate_case.run``（与 CLI 同一条路，不经过 JSON 解析）。"""
+    return validate_case.run(SimpleNamespace(root=root))
+
+
+class RenderValidateIntegrationTest(unittest.TestCase):
+    """I1：render 产物必须能原样交给 validate_case（FR-007 / FR-011 / FR-026）。
+
+    修复前两条用例分别被 C1（档案与对象页同名被判 DUP_ID）与 C2（同名 .docx
+    被 04-对象资料 的 .md 专属正则判 NAME_ILLEGAL）打红——见终审报告。
+    """
+
+    def test_render_output_passes_validate_case(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+
+        code, _payload, stderr = call_render(
+            root, ["--date", RENDER_DATE, "--no-word"]
+        )
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+
+        code, payload = _validate_run(root)
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual([], payload["errors"])
+
+    def test_render_docx_same_name_passes_validate_case(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+
+        code, _payload, stderr = call_render(
+            root, ["--date", RENDER_DATE, "--no-word"]
+        )
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        # FR-026：Word 与源 Markdown 同名同目录；这里放空文件即可（命名规则不读内容）。
+        for index in (1, 2):
+            relative = "%s/P%03d-%s.docx" % (OBJECT_DIR, index, _name_for(index))
+            write_text(project_path(root, relative), "")
+
+        code, payload = _validate_run(root)
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual([], payload["errors"])
+
+
+def call_finalize(root, extra=None, as_json=True):
+    argv = ["finalize", "--root", root]
+    if as_json:
+        argv.append("--json")
+    if extra:
+        argv.extend(extra)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = person_report.main(argv)
+    payload = json.loads(out.getvalue()) if as_json else None
+    return code, payload, err.getvalue()
+
+
+class FinalizeSubcommandTest(unittest.TestCase):
+    """M1：契约 §4——本期只保留子命令位，返回 NOT_IMPLEMENTED（退出码 2）。"""
+
+    def test_finalize_returns_not_implemented_exit2(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        before = _snapshot(root)
+
+        code, payload, stderr = call_finalize(root)
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        self.assertEqual(
+            ["NOT_IMPLEMENTED"], [item["code"] for item in payload["errors"]]
+        )
+        # 零写入：占位实现不得碰盘。
+        self.assertEqual(before, _snapshot(root))
+
+    def test_finalize_text_mode_reports_code(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+
+        code, _payload, stderr = call_finalize(root, as_json=False)
+
+        self.assertEqual(2, code)
+        self.assertIn("NOT_IMPLEMENTED", stderr)
+
+
+class DateValidationTest(unittest.TestCase):
+    """M2：``--date`` 必须是真实 ``YYYY-MM-DD``；非法值退出 2、零写入。"""
+
+    def _assert_date_invalid(self, bad):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        before = _snapshot(root)
+
+        code, payload, stderr = call_render(root, ["--date", bad, "--no-word"])
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        self.assertEqual(
+            ["DATE_INVALID"], [item["code"] for item in payload["errors"]]
+        )
+        self.assertEqual(before, _snapshot(root), msg=bad)
+
+    def test_slash_separated_date_is_invalid(self):
+        self._assert_date_invalid("2026/12/01")
+
+    def test_nonexistent_calendar_date_is_invalid(self):
+        self._assert_date_invalid("2026-02-30")
+
+    def test_iso_date_is_accepted(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+
+        code, payload, stderr = call_render(
+            root, ["--date", "2026-12-08", "--no-word"]
+        )
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertIs(True, payload["ok"])

@@ -211,6 +211,9 @@ NAME_CLUE_RE = re.compile(r"^L\d{3}-.+\.md$")
 NAME_ANALYSIS_RE = re.compile(r"^A\d{3,}-.+\.md$")
 NAME_VERIFY_RE = re.compile(r"^V\d{3}-.+\.md$")
 NAME_PERSON_RE = re.compile(r"^P\d{3}-.+\.md$")
+# FR-026：对象页要一并导出同名 `.docx`（同目录），目录规则必须同时认两种扩展名；
+# 档案目录（02-人员档案）与 ARCHIVE_DIR 仍只认 `.md`。
+NAME_OBJECT_PAGE_RE = re.compile(r"^P\d{3}-.+\.(?:md|docx)$")
 # 020 data-model §3/§4：单位分册 `YYYY-MM-DD-XX单位-分册.md`。
 NAME_UNIT_BOOK_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-.+-分册\.md$")
 NAME_DOCUMENT_RE = re.compile(r"^D\d{3}-.+-P\d{3}-\d{4}-\d{2}-\d{2}\.md$")
@@ -263,7 +266,7 @@ FILE_NAME_RULES = {
         NAME_UNIT_BOOK_RE,
         lambda name: _claims_keyword(name, "分册"),
     ),
-    "专案协同/07-抓捕筹备/04-对象资料": (NAME_PERSON_RE, lambda name: _claims_id(name, "P")),
+    "专案协同/07-抓捕筹备/04-对象资料": (NAME_OBJECT_PAGE_RE, lambda name: _claims_id(name, "P")),
     "研判/01-专题研判": (NAME_ANALYSIS_RE, lambda name: _claims_id(name, "A")),
     "研判/02-综合研判": (NAME_ANALYSIS_RE, lambda name: _claims_id(name, "A")),
     "侦查/03-询问讯问": (NAME_TRANSCRIPT_RE, lambda name: _claims_keyword(name, "笔录")),
@@ -654,11 +657,14 @@ def _check_person_files(ctx, data):
     if "P" not in data.ids:
         return
     ids = data.ids["P"]
-    seen = set()
     base = ctx.ws.rel_path("专案协同")
     if not os.path.isdir(base):
         return
     for dirpath, dirnames, filenames in os.walk(base):
+        # 去重按父目录分作用域：FR-007 的人员档案（02-人员档案）与 FR-011 的对象页
+        # （04-对象资料）按规格本就同名，整树共用一个 seen 会把合法的一对判成 DUP_ID。
+        # 同一目录内同 P 出现两次仍是重复。
+        seen = set()
         dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
         for name in dirnames:
             match = P_DIR_RE.match(name)

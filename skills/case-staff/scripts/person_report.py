@@ -8,7 +8,7 @@
 （T013）在对象页之后追加主档 ``REPORT_DIR/MAIN_DOC_NAME``，带 ``--person`` 只写
 选中对象页。Markdown 全写完后再进 Word 阶段（T015）：逐份调
 ``lib/word_export.export_docx`` 出同目录同名 ``.docx``，``--no-word`` 跳过。
-``finalize`` 由后续任务在同一子命令结构上补齐。
+``finalize`` 按契约 §4 本期只保留子命令位：不写盘，返回 ``NOT_IMPLEMENTED``（退出码 2）。
 
 退出码：0 成功（含已是 10 列的 skipped、check 仅有缺口）；1 check 有阻断项；
 2 输入 / 解析 / 环境错误（migrate / check 零写入；``render`` 的 Word 阶段失败时
@@ -22,6 +22,7 @@ import datetime
 import io
 import json
 import os
+import re
 import sys
 
 # ``python -I``（隔离模式）不把脚本目录放进 sys.path；直接执行脚本时靠这一行
@@ -585,12 +586,42 @@ def _case_name(root):
     return ""
 
 
+_DATE_ARG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _valid_date(value):
+    """``--date`` 只收 ``YYYY-MM-DD`` 的真实日历日期；非法返回 ``None``。
+
+    先卡形状再交给 ``date.fromisoformat``：Python 3.11+ 的 ``fromisoformat`` 还认
+    ``20261201`` / 周历日期，只靠它会把非 ``YYYY-MM-DD`` 的写法放进来。
+    """
+    if not _DATE_ARG_RE.match(value):
+        return None
+    try:
+        return datetime.date.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
+
+
 def run_render(args):
     root = os.path.abspath(args.root or os.getcwd())
     if not os.path.isdir(root):
         return 2, _render_error(
             "ROOT_MISSING", "", "项目根不存在或不是目录：%s" % root
         )
+
+    # 入口校验：非法日期必须零写入退出 2，不能把 `2026/12/01` 原样写进页脚（M2）。
+    date_arg = getattr(args, "date", None)
+    if date_arg is None:
+        date = datetime.date.today().isoformat()
+    else:
+        date = _valid_date(date_arg)
+        if date is None:
+            return 2, _render_error(
+                "DATE_INVALID",
+                "",
+                "生成日期须为 YYYY-MM-DD 的真实日期：%r" % date_arg,
+            )
 
     try:
         people, arrest, states, findings = _analyze(root)
@@ -609,7 +640,6 @@ def run_render(args):
             "PERSON_NOT_FOUND", P_LEDGER, "台账里没有选中的 P 编号"
         )
 
-    date = args.date or datetime.date.today().isoformat()
     plans = []
     pages_by_pid = {}
     for person in selected:
@@ -757,6 +787,15 @@ def run_render(args):
     return 0, _render_payload(True, written, warnings)
 
 
+def run_finalize(args):
+    """契约 §4：第二刀才实现；本期只保留子命令位，零写入、退出码 2。"""
+    return 2, _render_error(
+        "NOT_IMPLEMENTED",
+        "",
+        "finalize 留待第二刀实现（冻结发放版 / 单位分册 / 变更日志）",
+    )
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="person_report.py", description="人员研判报告：台账迁移 / 预检 / 渲染"
@@ -788,7 +827,9 @@ def build_parser():
         help="只重渲该对象页（可重复，按台账顺序）；缺省全案",
     )
     render_parser.add_argument(
-        "--date", default=None, help="生成日期 YYYY-MM-DD，缺省当天（原样写入页脚）"
+        "--date",
+        default=None,
+        help="生成日期 YYYY-MM-DD（须为真实日期），缺省当天，写入页脚",
     )
     render_parser.add_argument(
         "--no-word", action="store_true", help="只生成 Markdown，不导出 Word"
@@ -800,10 +841,26 @@ def build_parser():
         "--docx-formatter", default=None, help="覆盖 docx_formatter 脚本路径"
     )
     render_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
+
+    finalize_parser = subparsers.add_parser(
+        "finalize",
+        help="第二刀：冻结发放版 / 单位分册 / 变更日志（本期只保留子命令位）",
+    )
+    finalize_parser.add_argument("--root", default=None, help="项目根，默认当前目录")
+    finalize_parser.add_argument("--unit", default=None, help="只处理该单位（第二刀）")
+    finalize_parser.add_argument(
+        "--date", default=None, help="生成日期 YYYY-MM-DD（第二刀）"
+    )
+    finalize_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
     return parser
 
 
-_RUNNERS = {"migrate": run_migrate, "check": run_check, "render": run_render}
+_RUNNERS = {
+    "migrate": run_migrate,
+    "check": run_check,
+    "render": run_render,
+    "finalize": run_finalize,
+}
 
 
 def _write_stream(stream, text):
@@ -884,6 +941,9 @@ def emit(payload, as_json, dry_run=False, command=None):
         return
     if command == "render":
         _emit_render(payload)
+        return
+    if command == "finalize":
+        _emit_check(payload)
         return
     if payload["ok"]:
         for path in payload["written"]:
