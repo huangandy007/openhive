@@ -13,6 +13,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 - 项目还是空的（或只有 `.git/`、`.gitignore`、`.opencode/`、`opencode.json`），人说「建一个案件工作区」→ 走**入口一**。
 - 项目已是案件工作区（根目录有 `案件信息.md` 与 `AGENTS.md`），人说「记录今日动态」「归档」「整理原始记录」「校验一下」→ 走**入口二**。
 - 一次分析结束，人说「收口」「把工作区清了」「产物归到专题里」→ 走**入口三**。
+- 人说「生成人员研判报告」「出人员研判报告」「收网下发版」（指定对象时说「更新对象资料 P001」）→ 走**入口四**。
 - 会话一开始先读项目根 `AGENTS.md`（办案规则合同），编号、命名、边界以该文件与本技能 references 为准，不依赖对话记忆。
 
 ## 入口一：建一个案件工作区
@@ -56,6 +57,21 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 8. 收口完成后按 `references/内勤工作流.md` 的「阶段看板核对」对照一次 `案件信息.md` 阶段表，
    把不一致项与建议改动报给人；AI 不改阶段状态。
 
+## 入口四：人员研判报告
+
+人说「生成人员研判报告」「出人员研判报告」「收网下发版」时走本入口；指定对象时说「更新对象资料 P001」。
+默认全案（全部对象页 + 主档，并同出同名 Word）；带 `--person` 只重渲该对象页，不产主档。
+
+1. 读 `references/人员研判报告.md`，按其中的固定顺序执行。
+2. 三步命令（逐字照抄，`<项目根>` 换成案件目录）：
+   1. `python scripts/person_report.py check --root <项目根> --json`——零写入；`errors` 非空退出 1，先补阻断，`warnings` 是缺口不阻断。
+   2. 台账仍是 8 列旧表头时先 `python scripts/person_report.py migrate --root <项目根> [--dry-run] --json`，再重新 `check`（已是 10 列会 `skipped`）。
+   3. 无阻断后 `python scripts/person_report.py render --root <项目根> --date YYYY-MM-DD [--person P001] [--no-word] --json`。
+3. 产物固定为 `专案协同/07-抓捕筹备/04-对象资料/P001-姓名.md|.docx` 与 `专案协同/07-抓捕筹备/05-人员研判报告.md|.docx`。
+4. 默认同出 Word；缺辅助脚本时报 `WORD_HELPER_MISSING`（`.md` 已保留、零 `.docx`），按参考文件的三条出路处置
+   （启用/挂载技能、env `OPENHIVE_MD_TO_WORD` / `OPENHIVE_DOCX_FORMATTER`、`--no-word`），不谎称已导出 Word。
+5. 没有 Python 解释器时按 `references/人员研判报告.md` 的「无脚本兜底」处理，回执明说「未导出 Word」。
+
 ## 无脚本步骤索引
 
 没有 Python 解释器时，不假装脚本可用，按下列顺序用文件工具逐项落地并自检（详细清单见 `references/初始化.md` 的「无脚本步骤」）：
@@ -79,6 +95,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 | `references/时限参考.md` | 填期限字段、判断逾期、做提醒 |
 | `references/法律适用规范.md` | `法律适用/` 的存放、索引与保密要求 |
 | `references/专案协同规则.md` | 日报、会议、任务、线索、印证、人员组织、抓捕筹备、原始记录 |
+| `references/人员研判报告.md` | 入口四：预检/迁移/生成、Word 导出与错误码处置、无脚本兜底 |
 
 ## 硬边界
 

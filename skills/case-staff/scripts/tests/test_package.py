@@ -2,7 +2,7 @@
 
 断言对象是「包结构」而不是文案措辞：
 - SKILL.md 的 frontmatter 精确只有 name / description 两键；
-- references/ 精确是约定的 9 份文件；
+- references/ 精确是约定的 10 份文件；
 - 每份文件的二级标题精确等于约定小节（不做子串/存在性判断）。
 """
 
@@ -33,6 +33,7 @@ EXPECTED_REFERENCES = {
     "时限参考.md",
     "法律适用规范.md",
     "专案协同规则.md",
+    "人员研判报告.md",
 }
 
 EXPECTED_SKILL_SECTIONS = {
@@ -40,6 +41,7 @@ EXPECTED_SKILL_SECTIONS = {
     "入口一：建一个案件工作区",
     "入口二：记录今日动态",
     "入口三：收口",
+    "入口四：人员研判报告",
     "无脚本步骤索引",
     "按需加载的规则文件",
     "硬边界",
@@ -59,11 +61,13 @@ EXPECTED_SECTIONS = {
     "内勤工作流.md": {
         "入口与固定顺序",
         "口述入账",
+        "档案与台账双写",
         "材料摘录（Z）与文书登记（D）",
         "归档：材料入来源目录",
         "原始记录整理",
         "收口：一次分析结束",
         "收尾：校验与看板",
+        "报告过期提示（第二刀口径）",
     },
     "证据规则.md": {
         "定位",
@@ -128,6 +132,14 @@ EXPECTED_SECTIONS = {
         "抓捕筹备",
         "原始记录",
     },
+    "人员研判报告.md": {
+        "定位与何时用",
+        "生成流程",
+        "回执与退出码",
+        "错误码处置",
+        "无脚本兜底",
+        "生成物使用",
+    },
 }
 
 NUMBERING = re.compile(r"^\d+[.、]\s*")
@@ -185,7 +197,7 @@ class SkillRoutingTest(unittest.TestCase):
 
 
 class ReferencesTest(unittest.TestCase):
-    def test_references_are_exactly_the_nine_named_files(self):
+    def test_references_are_exactly_the_ten_named_files(self):
         self.assertEqual(EXPECTED_REFERENCES, set(os.listdir(REFERENCES_DIR)))
 
     def test_each_reference_has_the_agreed_sections(self):
@@ -253,6 +265,68 @@ class AssetPathTest(unittest.TestCase):
         self.assertEqual(
             {}, offenders, "模板引用了 init_case 未创建的路径：%r" % offenders
         )
+
+
+class PersonReportSkillDocTest(unittest.TestCase):
+    """020 T017：人员研判报告的入口、参考文件与双写/过期口径接线。
+
+    断言用精确字符串与精确小节集合（``#006-22`` / ``#005-18``），
+    不做「含某个词就算过」的宽断言。
+    """
+
+    PERSON_REPORT_SECTIONS = {
+        "定位与何时用",
+        "生成流程",
+        "回执与退出码",
+        "错误码处置",
+        "无脚本兜底",
+        "生成物使用",
+    }
+
+    def setUp(self):
+        self.skill = _read("SKILL.md")
+        self.reference = _read(os.path.join("references", "人员研判报告.md"))
+        self.workflow = _read(os.path.join("references", "内勤工作流.md"))
+
+    def test_skill_mentions_person_report(self):
+        self.assertIn("生成人员研判报告", self.skill)
+        self.assertIn("person_report.py", self.skill)
+        self.assertIn("references/人员研判报告.md", self.skill)
+        # 三步命令逐字可照抄（入口四）。
+        self.assertIn(
+            "python scripts/person_report.py check --root <项目根> --json",
+            self.skill,
+        )
+        self.assertIn(
+            "python scripts/person_report.py migrate --root <项目根> [--dry-run] --json",
+            self.skill,
+        )
+        self.assertIn(
+            "python scripts/person_report.py render --root <项目根> --date YYYY-MM-DD",
+            self.skill,
+        )
+
+    def test_reference_documents_helper_escape_and_commands(self):
+        for literal in ("WORD_HELPER_MISSING", "--no-word", "migrate", "render"):
+            with self.subTest(literal=literal):
+                self.assertIn(literal, self.reference)
+        for code in (
+            "ROOT_MISSING",
+            "WORD_EXPORT_FAILED",
+            "PERSON_NOT_FOUND",
+            "PATH_OUTSIDE_ROOT",
+            "WRITE_FAILED",
+            "FONT_FALLBACK",
+        ):
+            with self.subTest(code=code):
+                self.assertIn(code, self.reference)
+        self.assertIn("档案与台账双写", self.workflow)
+        self.assertIn("报告过期提示", self.workflow)
+
+    def test_reference_has_exact_level_two_sections(self):
+        headings = _level_two_headings(self.reference)
+        self.assertEqual(len(headings), len(set(headings)), "人员研判报告.md 二级标题重复")
+        self.assertEqual(self.PERSON_REPORT_SECTIONS, set(headings))
 
 
 class Phase2DocGuardTest(unittest.TestCase):
