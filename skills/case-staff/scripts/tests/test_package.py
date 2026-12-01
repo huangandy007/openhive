@@ -365,6 +365,12 @@ class PersonReportSkillDocTest(unittest.TestCase):
         self.assertIn("不自动重写", section)
         self.assertIn("第二刀", section)
 
+    def test_reference_snapshot_expiry_is_mvp_explicit(self):
+        # 与《内勤工作流》同一口径：MVP 不检测、不主动提示，人工重跑（#002-06）。
+        self.assertIn("MVP 不检测来源变更", self.reference)
+        self.assertIn("人工重跑", self.reference)
+        self.assertNotIn("「报告可能过期，建议重跑 render」", self.reference)
+
 
 class Phase2DocGuardTest(unittest.TestCase):
     """019 T017：摘录流程、代办约定、收口登记核对与两份 references 的文档守护。
