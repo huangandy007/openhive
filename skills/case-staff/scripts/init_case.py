@@ -4,7 +4,8 @@
 契约见 ``docs/superpowers/specs/018-case-staff-three-zones/contracts/init-case-cli.md`` §1，
 精确清单见 ``docs/superpowers/specs/019-case-staff-phase2/data-model.md`` §1：
 
-- 42 个目录、25 份模板文件、26 份 ``.gitkeep``（合计 51 个文件）；
+- 44 个目录、25 份初始化模板文件（``assets/`` 共 35 份 = 25 初始化 + 10 按需）、
+  28 份 ``.gitkeep``（合计 53 个文件）；
 - 只把新建身份文件（``案件信息.md``、``01-展示区/案件索引.md``）中的 ``{{案名}}`` / ``{{案号}}``
   替换成入参，其余模板原样复制；
 - 幂等：已存在文件一律保留、不覆盖，第二次运行 ``created_*`` 为空；

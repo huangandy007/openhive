@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from scripts import validate_case
+from scripts.lib import constants
 from scripts.tests.validate_fixtures import (
     A_LEDGER,
     M_LEDGER,
@@ -150,6 +151,37 @@ class NamingTest(ValidateTestBase):
 
     def test_person_prefix_without_number_is_illegal(self):
         write_text(project_path(self.root, "专案协同/06-人员与组织/P-张三.md"), "")
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"NAME_ILLEGAL"})
+
+    def test_person_archive_file_name_rule(self):
+        # 020 data-model §2：档案目录用 P 编号命名，正例通过、缺 `-` 的反例报错。
+        append_row(self.root, P_LEDGER, p_row(pid="P001", name="张三"))
+        rel = constants.ARCHIVE_DIR + "/P001-张三.md"
+        write_text(project_path(self.root, rel), "# P001 张三\n")
+        self.run_ok()
+
+        bad = constants.ARCHIVE_DIR + "/P001张三.md"
+        write_text(project_path(self.root, bad), "# P001 张三\n")
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"NAME_ILLEGAL"})
+        self.assertIn(bad, [item["file"] for item in payload["errors"]])
+
+    def test_unit_book_file_name_rule(self):
+        # 020 data-model §3/§4：单位分册 `YYYY-MM-DD-XX单位-分册.md`。
+        rel = constants.UNIT_BOOK_DIR + "/2026-12-01-第一抓捕组-分册.md"
+        write_text(project_path(self.root, rel), "# 第一抓捕组\n")
+        self.run_ok()
+
+        bad = constants.UNIT_BOOK_DIR + "/分册-第一组.md"
+        write_text(project_path(self.root, bad), "# 第一抓捕组\n")
+        payload = self.run_with_errors()
+        self.assert_only_codes(payload, {"NAME_ILLEGAL"})
+        self.assertIn(bad, [item["file"] for item in payload["errors"]])
+
+    def test_unit_book_rejects_wrong_date_format(self):
+        bad = constants.UNIT_BOOK_DIR + "/2026-12-1-第一抓捕组-分册.md"
+        write_text(project_path(self.root, bad), "# 第一抓捕组\n")
         payload = self.run_with_errors()
         self.assert_only_codes(payload, {"NAME_ILLEGAL"})
 

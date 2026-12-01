@@ -37,7 +37,7 @@ except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     from lib import constants, tables
 
 # 目录白名单与「初始化模板文件」以初始化脚本的清单为唯一出处（data-model §1.1/§1.2），
-# 避免校验器里再抄一份 42 个目录。
+# 避免校验器里再抄一份 44 个目录。
 try:
     from scripts import init_case
 except ImportError:  # 直接以脚本方式执行
