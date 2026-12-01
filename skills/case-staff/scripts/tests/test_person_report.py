@@ -14,6 +14,10 @@ T004 追加 ``test_fixture_archive_skeleton_matches_template``：``assets/人员
 
 T005 追加 ``Migrate8To10Test``：``migrate`` 把 8 列台账机械升级为 10 列（表头逐字、
 数据行只多两个空单元格）、二次运行 skipped 且字节不变、坏表头退出 2 零写入。
+
+T006 追加 ``ArchiveParseTest``：``lib.person_report_model.parse_archive`` 按 data-model
+§2 解析档案骨架——四大块齐全时各表/正文落到 ``Archive``；缺块、坏表头、AI 建议缺
+四要素各出对应 ``Warning``；``适用`` 缺省按「可能涉嫌罪名」。
 """
 
 import io
@@ -28,6 +32,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from scripts import person_report
 from scripts.lib import tables
 from scripts.lib.constants import ARCHIVE_DIR
+from scripts.lib.person_report_model import parse_archive
 from scripts.tests.validate_fixtures import (
     P_LEDGER,
     append_row,
@@ -460,3 +465,248 @@ class Migrate8To10Test(unittest.TestCase):
         self.assertEqual([], payload["skipped"])
         self.assertEqual([], payload["errors"])
         self.assertEqual(before, _read_bytes(ledger))
+
+
+# --- T006：档案解析 ---------------------------------------------------------
+
+ARCHIVE_SOURCE = "专案协同/06-人员与组织/02-人员档案/P001-张三.md"
+
+
+def _ai_block(topic=None, suggestion="可能涉嫌诈骗罪", basis="E003（银行流水，证明资金汇集）",
+              reasoning="① 资金汇入同一账户（E003）", confirmer="待签"):
+    """构造一条 ``>`` 引用建议块；参数为 ``None`` 时省略对应行。"""
+    lines = ["> 【AI 建议 · 待确认】"]
+    if topic is not None:
+        lines.append("> 适用：%s" % topic)
+    lines.append("> 建议：%s" % suggestion)
+    lines.append("> 依据：%s" % basis)
+    lines.append("> 推理：%s" % reasoning)
+    if confirmer is not None:
+        lines.append("> 确认人：%s" % confirmer)
+    return "\n".join(lines)
+
+
+def _with_ai(*blocks):
+    """在夹具骨架的 ``## AI 建议区`` 下插入若干引用块（空行分隔）。"""
+    text = _archive_text("P001", "张三", "主犯")
+    return text.replace(
+        "## AI 建议区\n\n## 溯源与置信度",
+        "## AI 建议区\n\n" + "\n\n".join(blocks) + "\n\n## 溯源与置信度",
+        1,
+    )
+
+
+def _filled_archive():
+    """夹具骨架 + 最小内容（各表一行、正文一行、一条完整 AI 建议）。"""
+    text = _archive_text("P001", "张三", "主犯")
+    replacements = (
+        (
+            "### 2.1 涉案事实摘要\n\n### 2.2 证据支撑",
+            "### 2.1 涉案事实摘要\n\n- 2026-08-01，……（E003、M002）\n\n### 2.2 证据支撑",
+        ),
+        (
+            "| 关系 | 姓名 | 身份证号 | 联系方式 | 是否同案 | 去向 | 来源 |\n|---|---|---|---|---|---|---|\n",
+            "| 关系 | 姓名 | 身份证号 | 联系方式 | 是否同案 | 去向 | 来源 |\n"
+            "|---|---|---|---|---|---|---|\n| 妻 | 李梅 |  | 13800000000 | 否 |  | 户籍 |\n",
+        ),
+        (
+            "| E编号 | 证据名称 | 证明目的 | 法定种类 |\n|---|---|---|---|\n",
+            "| E编号 | 证据名称 | 证明目的 | 法定种类 |\n|---|---|---|---|\n"
+            "| E003 | 银行流水 | 证明资金汇集 | 书证 |\n",
+        ),
+        (
+            "### 2.3 证据缺口\n\n## 三、支撑抓捕",
+            "### 2.3 证据缺口\n\n- 要证明「资金归集」的用途：缺 E 类证据；找：银行补充调取\n\n## 三、支撑抓捕",
+        ),
+        (
+            "| 字段/事项 | 找谁 / 去哪找 |\n|---|---|\n",
+            "| 字段/事项 | 找谁 / 去哪找 |\n|---|---|\n| 身份证号 | 找：户籍材料 / 办案人 |\n",
+        ),
+        (
+            "## AI 建议区\n\n## 溯源与置信度",
+            "## AI 建议区\n\n" + _ai_block() + "\n\n## 溯源与置信度",
+        ),
+    )
+    for old, new in replacements:
+        if old not in text:
+            raise AssertionError("夹具里找不到替换目标：%r" % old)
+        text = text.replace(old, new, 1)
+    return text
+
+
+def _heading_line(text, heading):
+    """``heading`` 在 ``text`` 中的 1 基行号。"""
+    for index, line in enumerate(text.splitlines()):
+        if line.strip() == heading:
+            return index + 1
+    raise AssertionError("找不到标题：%r" % heading)
+
+
+def _marker_lines(text):
+    """全部 ``【AI 建议`` 块的 1 基首行行号。"""
+    return [
+        index + 1
+        for index, line in enumerate(text.splitlines())
+        if "【AI 建议" in line
+    ]
+
+
+class ArchiveParseTest(unittest.TestCase):
+    """T006：``parse_archive`` 的形状与分级 warning。"""
+
+    def test_parse_archive_ok(self):
+        text = _filled_archive()
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual([], warnings)
+
+        self.assertEqual(11, len(archive.identity))
+        self.assertEqual(
+            {"字段": "姓名", "内容": "张三", "来源": "台账"}, archive.identity[0]
+        )
+        self.assertEqual("别名", archive.identity[1]["字段"])
+        self.assertEqual("", archive.identity[1]["内容"])
+
+        self.assertEqual(
+            [
+                {
+                    "关系": "妻",
+                    "姓名": "李梅",
+                    "身份证号": "",
+                    "联系方式": "13800000000",
+                    "是否同案": "否",
+                    "去向": "",
+                    "来源": "户籍",
+                }
+            ],
+            archive.family,
+        )
+        self.assertEqual([], archive.accomplices)
+
+        self.assertEqual("- 2026-08-01，……（E003、M002）", archive.facts_summary)
+        self.assertEqual(
+            [
+                {
+                    "E编号": "E003",
+                    "证据名称": "银行流水",
+                    "证明目的": "证明资金汇集",
+                    "法定种类": "书证",
+                }
+            ],
+            archive.evidence,
+        )
+        self.assertEqual(
+            "- 要证明「资金归集」的用途：缺 E 类证据；找：银行补充调取",
+            archive.evidence_gaps,
+        )
+
+        self.assertEqual(6, len(archive.trajectory))
+        self.assertEqual(
+            {"项目": "常住地", "内容": "", "来源": ""}, archive.trajectory[0]
+        )
+        self.assertEqual("常去场所", archive.trajectory[-1]["项目"])
+        self.assertEqual(4, len(archive.contact))
+        self.assertEqual("手机号", archive.contact[0]["类型"])
+        self.assertEqual(4, len(archive.arrest_points))
+        self.assertEqual("优先地点", archive.arrest_points[0]["项目"])
+        self.assertEqual([], archive.search_focus)
+        self.assertEqual([], archive.clue_checks)
+        self.assertEqual([], archive.supplement_dirs)
+
+        self.assertEqual(
+            [{"字段/事项": "身份证号", "找谁 / 去哪找": "找：户籍材料 / 办案人"}],
+            archive.pending_rows,
+        )
+
+        self.assertEqual(1, len(archive.ai_suggestions))
+        self.assertEqual(
+            {
+                "topic": "可能涉嫌罪名",
+                "suggestion": "可能涉嫌诈骗罪",
+                "basis": "E003（银行流水，证明资金汇集）",
+                "reasoning": "① 资金汇入同一账户（E003）",
+                "confirmer": "待签",
+                "line": _marker_lines(text)[0],
+            },
+            archive.ai_suggestions[0],
+        )
+
+    def test_parse_archive_missing_section(self):
+        text = _archive_text("P001", "张三", "主犯").replace(
+            "## 三、支撑抓捕", "## 三、抓捕支撑", 1
+        )
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual(1, len(warnings))
+        warning = warnings[0]
+        self.assertEqual("ARCHIVE_SECTION_MISSING", warning["code"])
+        self.assertEqual(ARCHIVE_SOURCE, warning["file"])
+        self.assertEqual(0, warning["line"])
+        self.assertEqual("三、支撑抓捕", warning["field"])
+        self.assertEqual("", warning["lookup"])
+
+        # 缺的块给空结构（下游可继续渲染「待核实」），其它块照常解析。
+        self.assertEqual([], archive.trajectory)
+        self.assertEqual([], archive.contact)
+        self.assertEqual([], archive.arrest_points)
+        self.assertEqual(11, len(archive.identity))
+
+    def test_parse_archive_bad_table(self):
+        text = _archive_text("P001", "张三", "主犯").replace(
+            "| 关系 | 姓名 | 身份证号 | 联系方式 | 是否同案 | 去向 | 来源 |",
+            "| 关系 | 姓名 | 身份证 | 联系方式 | 是否同案 | 去向 | 来源 |",
+            1,
+        )
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual(1, len(warnings), msg="warnings=%r" % (warnings,))
+        warning = warnings[0]
+        self.assertEqual("ARCHIVE_TABLE_INVALID", warning["code"])
+        self.assertEqual(ARCHIVE_SOURCE, warning["file"])
+        self.assertEqual(_heading_line(text, "### 1.2 家庭成员"), warning["line"])
+        self.assertEqual("1.2 家庭成员", warning["field"])
+        self.assertEqual("", warning["lookup"])
+
+        self.assertEqual([], archive.family)
+        self.assertEqual(11, len(archive.identity))
+
+    def test_ai_suggestion_requires_four_fields(self):
+        text = _with_ai(
+            _ai_block(reasoning=""),
+            _ai_block(basis="银行流水，未见编号"),
+        )
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual([], archive.ai_suggestions)
+        self.assertEqual(2, len(warnings))
+        markers = _marker_lines(text)
+        self.assertEqual(2, len(markers))
+
+        self.assertEqual("AI_SUGGESTION_INCOMPLETE", warnings[0]["code"])
+        self.assertEqual("推理", warnings[0]["field"])
+        self.assertEqual(markers[0], warnings[0]["line"])
+        self.assertEqual("找：办案人 / 补全建议四要素", warnings[0]["lookup"])
+
+        self.assertEqual("AI_SUGGESTION_INCOMPLETE", warnings[1]["code"])
+        self.assertEqual("依据", warnings[1]["field"])
+        self.assertEqual(markers[1], warnings[1]["line"])
+        self.assertEqual(ARCHIVE_SOURCE, warnings[1]["file"])
+
+    def test_ai_suggestion_topic_default(self):
+        text = _with_ai(
+            _ai_block(suggestion="可能涉嫌诈骗罪"),
+            _ai_block(topic="讯问要点", suggestion="围绕资金去向讯问"),
+            _ai_block(topic="资金分析", suggestion="可能涉嫌洗钱罪"),
+        )
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual([], warnings)
+        self.assertEqual(3, len(archive.ai_suggestions))
+        self.assertEqual(
+            ["可能涉嫌罪名", "讯问要点", "可能涉嫌罪名"],
+            [item["topic"] for item in archive.ai_suggestions],
+        )
+        self.assertEqual(
+            ["可能涉嫌诈骗罪", "围绕资金去向讯问", "可能涉嫌洗钱罪"],
+            [item["suggestion"] for item in archive.ai_suggestions],
+        )
