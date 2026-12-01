@@ -6,6 +6,7 @@
 由 CLI 转成 ``{ok:false, errors:[…]}`` 与退出码 2。``compute_gaps`` 从档案与台账行
 算非阻断缺口，每条都带 ``lookup``（找谁 / 去哪找）。``render_object_page``（T010）
 把台账行、档案与缺口渲染成对象页 Markdown——纯函数，不读写文件、不改入参。
+``render_main_doc``（T012）再把对象页正文内嵌进六段主档（去 H1 与页脚）。
 
 档案结构问题不抛异常，一律以 ``Warning`` 返回，由 ``check``
 按 code 分级：``ARCHIVE_SECTION_MISSING`` / ``ARCHIVE_TABLE_INVALID`` 阻断，
@@ -110,6 +111,9 @@ ELEMENT_RE = re.compile(r"^(适用|建议|依据|推理|确认人)\s*[:：]\s*(.
 # 依据必须引用至少一个 E/A/L/M 编号（data-model §2.3）；边界同 ids.next_id，
 # 「PE003」这类左邻字母的串不算独立编号。
 REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9])[EALM]\d{3,}(?!\d)")
+
+# 页脚固定文案（contract §2.2 / §2.3）：对象页与主档共用，主档内嵌时也用它识别。
+FOOTER_MARK = "生成物，勿手改"
 
 
 class LoadError(Exception):
@@ -700,6 +704,179 @@ def _pending_lines(gaps, pending_rows):
     return lines
 
 
+def _footer_lines(date):
+    """对象页 / 主档共用的页脚两行（分隔线 + 生成物标记）。"""
+    return ["---", "%s ｜ 生成时间：%s" % (FOOTER_MARK, date)]
+
+
+def _trim_blank_lines(lines):
+    """去掉两端空行（只按 strip 后为空判定，行内原文不动）。"""
+    start, end = 0, len(lines)
+    while start < end and lines[start].strip() == "":
+        start += 1
+    while end > start and lines[end - 1].strip() == "":
+        end -= 1
+    return lines[start:end]
+
+
+def _page_body_lines(page):
+    """对象页正文：去掉首行 H1 与末尾页脚（``---`` + 生成物行），两端空行修剪。
+
+    主档第四段内嵌这份正文（contract §2.3）。只认**最后一个** ``---``：其下
+    第一个非空行以 ``生成物，勿手改`` 开头才视为页脚，避免误删正文里的分隔线。
+    """
+    lines = page.splitlines()
+    if lines and lines[0].startswith("# "):
+        lines = lines[1:]
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].strip() != "---":
+            continue
+        below = [line for line in lines[index + 1 :] if line.strip()]
+        if below and below[0].strip().startswith(FOOTER_MARK):
+            lines = lines[:index]
+        break
+    return _trim_blank_lines(lines)
+
+
+def _unit_pids(arrest, unit, pages_by_pid):
+    """该单位**有对象页**的对象 P 编号，升序（第三段与第四段共用同一集合）。"""
+    return sorted(
+        pid
+        for pid, entry in arrest.by_pid.items()
+        if entry.get("unit") == unit and pid in pages_by_pid
+    )
+
+
+def _object_label(pid, entry):
+    return "%s %s" % (pid, _cell(entry.get("抓捕对象")))
+
+
+def _risk_summary(arrest, pids):
+    """这些对象 ``risk`` 非空值按 P 编号顺序去重；全空写 ``—``。"""
+    risks = []
+    seen = set()
+    for pid in pids:
+        risk = _cell(arrest.by_pid[pid].get("risk")).strip()
+        if risk and risk not in seen:
+            seen.add(risk)
+            risks.append(risk)
+    return "、".join(risks) if risks else "—"
+
+
+def render_main_doc(case_name, arrest, pages_by_pid, date):
+    """主档 Markdown 全文：六段 + 单位章节内嵌对象页正文 + 单一页脚。
+
+    ``pages_by_pid`` 是 ``{pid: 对象页全文}``；只有同时出现在 ``arrest.by_pid``
+    且有页面的 pid 才算「本单位对象」。单位顺序 = ``arrest.units``（清单首现
+    顺序），对象顺序 = P 编号升序。纯函数，不读写文件、不改入参。
+    """
+    case_name = case_name or ""
+    shown_name = case_name or "—"
+    lines = []
+    title = ("# %s人员研判报告" % case_name) if case_name else "# 人员研判报告"
+    lines.append(title)
+    lines.append("")
+    lines.append(
+        "> 案名：%s ｜ 生成时间：%s ｜ 密级：秘密★ ｜ 版本：第 1 版"
+        % (shown_name, date)
+    )
+    lines.append("")
+
+    # 一、封面与使用说明
+    lines.extend(["## 一、封面与使用说明", ""])
+    lines.extend(
+        [
+            "- 案名：%s" % shown_name,
+            "- 密级：秘密★",
+            "- 版本：第 1 版（生成时间：%s）" % date,
+            "- 发放范围：各抓捕单位（签收留档）",
+            "- 保密纪律：按涉密文件管理，不得外传、不得拍照截屏。",
+            "",
+        ]
+    )
+
+    # 二、行动概览
+    lines.extend(["## 二、行动概览", "", "（详见《抓捕方案》行动要素表。）", ""])
+
+    # 三、组织架构与对象总览
+    lines.extend(["## 三、组织架构与对象总览", ""])
+    lines.extend(["| 单位 | 负责对象 | 人数 | 重点提示 |", "|---|---|---|---|"])
+    unit_pids = {}
+    for unit in arrest.units:
+        pids = _unit_pids(arrest, unit, pages_by_pid)
+        unit_pids[unit] = pids
+        labels = "、".join(_object_label(pid, arrest.by_pid[pid]) for pid in pids)
+        lines.append(
+            "| %s | %s | %d | %s |"
+            % (unit, labels, len(pids), _risk_summary(arrest, pids))
+        )
+    lines.append("")
+
+    # 四、分单位章节（每单位 ###，内嵌本单位对象页正文）
+    lines.extend(["## 四、分单位章节", ""])
+    for position, unit in enumerate(arrest.units):
+        if position:
+            lines.append("")
+        pids = unit_pids[unit]
+        lines.extend(
+            [
+                "### %s" % unit,
+                "",
+                "本单位对象：%s"
+                % "、".join(_object_label(pid, arrest.by_pid[pid]) for pid in pids),
+            ]
+        )
+        for pid in pids:
+            lines.append("")
+            lines.extend(_page_body_lines(pages_by_pid[pid]))
+    lines.append("")
+
+    # 五、共性与风险
+    lines.extend(["## 五、共性与风险", ""])
+    lines.extend(["| P编号 | 姓名 | 单位 | 风险 |", "|---|---|---|---|"])
+    risk_pids = sorted(
+        pid
+        for pid, entry in arrest.by_pid.items()
+        if _cell(entry.get("risk")).strip()
+    )
+    if risk_pids:
+        for pid in risk_pids:
+            entry = arrest.by_pid[pid]
+            lines.append(
+                "| %s | %s | %s | %s |"
+                % (
+                    pid,
+                    _cell(entry.get("抓捕对象")),
+                    _cell(entry.get("unit")),
+                    _cell(entry.get("risk")).strip(),
+                )
+            )
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    # 六、附件索引：扫描一～五已产出的全部文本（含内嵌正文），只取 E 编号。
+    produced = "\n".join(lines)
+    references = []
+    seen = set()
+    for match in REFERENCE_RE.finditer(produced):
+        reference = match.group(0)
+        if not reference.startswith("E") or reference in seen:
+            continue
+        seen.add(reference)
+        references.append(reference)
+    lines.extend(["## 六、附件索引", ""])
+    if references:
+        lines.extend("- %s" % reference for reference in references)
+    else:
+        lines.append("（无）")
+    lines.append("")
+
+    # 页脚：主档自身只出现这一处（contract §2.3）。
+    lines.extend(_footer_lines(date))
+    return "\n".join(lines) + "\n"
+
+
 def render_object_page(person, archive, gaps, date):
     """对象页 Markdown 全文：四大块 + 待核实清单 + 页脚（纯函数，不读写文件）。
 
@@ -798,5 +975,5 @@ def render_object_page(person, archive, gaps, date):
     lines.append("")
 
     # 页脚（contract §2.2 / Ruling G）
-    lines.extend(["---", "生成物，勿手改 ｜ 生成时间：%s" % date])
+    lines.extend(_footer_lines(date))
     return "\n".join(lines) + "\n"

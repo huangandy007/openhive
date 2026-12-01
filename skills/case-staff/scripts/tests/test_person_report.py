@@ -41,12 +41,14 @@ from scripts import person_report
 from scripts.lib import tables
 from scripts.lib.constants import ARCHIVE_DIR, GAP_LOOKUP
 from scripts.lib.person_report_model import (
+    ArrestView,
     LoadError,
     Person,
     compute_gaps,
     load_arrest,
     load_people,
     parse_archive,
+    render_main_doc,
     render_object_page,
 )
 from scripts.tests.validate_fixtures import (
@@ -1654,6 +1656,158 @@ class ObjectPageRenderTest(unittest.TestCase):
             self.assertEqual(True, bullet in lines)
         # 布尔断言：第 6 条在任何位置都不存在。
         self.assertEqual(False, any("要点6" in line for line in lines))
+
+
+# --- T012：主档渲染 ---------------------------------------------------------
+
+MAIN_DATE = "2026-12-09"
+MAIN_CASE_NAME = "测试案件"
+
+MAIN_HEADINGS = [
+    "# 测试案件人员研判报告",
+    "## 一、封面与使用说明",
+    "## 二、行动概览",
+    "## 三、组织架构与对象总览",
+    "## 四、分单位章节",
+    "## 五、共性与风险",
+    "## 六、附件索引",
+]
+
+
+def _strip_page_scaffold(page):
+    """按契约独立实现「去 H1 与页脚」：返回对象页正文行列表。
+
+    与实现里的私有 helper 分开写，避免用被测代码自证；两端空行修剪。
+    """
+    lines = page.splitlines()
+    if lines and lines[0].startswith("# "):
+        lines = lines[1:]
+    last_rule = None
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].strip() == "---":
+            last_rule = index
+            break
+    if last_rule is not None:
+        below = [line for line in lines[last_rule + 1 :] if line.strip()]
+        if below and below[0].strip().startswith("生成物，勿手改"):
+            lines = lines[:last_rule]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def _contains_block(container, block):
+    """``block`` 是否作为**连续整行**出现在 ``container`` 里（不是子串比较）。"""
+    if not block:
+        return False
+    for start in range(len(container) - len(block) + 1):
+        if container[start : start + len(block)] == block:
+            return True
+    return False
+
+
+def _main_case_pages(root, date=MAIN_DATE):
+    """从真实案件根取 ``ArrestView`` 与按台账顺序生成的 ``{pid: 对象页全文}``。"""
+    people = load_people(root)
+    arrest = load_arrest(root)
+    pages = {}
+    for person in people:
+        source = "%s/%s-%s.md" % (ARCHIVE_DIR, person.pid, person.name)
+        archive, warnings = parse_archive(read(root, source), source)
+        if warnings:
+            raise AssertionError("夹具档案解析告警：%r" % (warnings,))
+        gaps = compute_gaps(person, archive, set())
+        pages[person.pid] = render_object_page(person, archive, gaps, date)
+    return arrest, pages
+
+
+def _main_section_headings(rendered):
+    """主档自身的 `# `/`## ` 标题行。
+
+    第四段内嵌的是整份对象页正文，它自带 `## 一、人员信息` 等标题，不能算主档
+    结构；按「第四段之前 + 第五段起」取，才是主档自己的 7 行。
+    """
+    lines = rendered.splitlines()
+    four = lines.index("## 四、分单位章节")
+    five = lines.index("## 五、共性与风险")
+    outside = lines[: four + 1] + lines[five:]
+    return [
+        line
+        for line in outside
+        if line.startswith("# ") or line.startswith("## ")
+    ]
+
+
+class MainDocRenderTest(unittest.TestCase):
+    """T012：主档六段、内嵌正文去 H1/页脚、单位按清单顺序。"""
+
+    def test_main_doc_six_sections(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        arrest, pages = _main_case_pages(root)
+        rendered = render_main_doc(MAIN_CASE_NAME, arrest, pages, MAIN_DATE)
+
+        # 逐字逐项：H1 + 六段标题，多一段/少一段/调序都会红。
+        self.assertEqual(MAIN_HEADINGS, _main_section_headings(rendered))
+
+        header = (
+            "> 案名：测试案件 ｜ 生成时间：2026-12-09"
+            " ｜ 密级：秘密★ ｜ 版本：第 1 版"
+        )
+        self.assertEqual(1, rendered.count(header))
+        self.assertEqual(1, rendered.count("生成物，勿手改 ｜ 生成时间：2026-12-09"))
+
+    def test_main_doc_embeds_same_text(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        arrest, pages = _main_case_pages(root)
+        rendered = render_main_doc(MAIN_CASE_NAME, arrest, pages, MAIN_DATE)
+
+        lines = rendered.splitlines()
+        start = lines.index("## 四、分单位章节")
+        end = lines.index("## 五、共性与风险")
+        section = lines[start:end]
+
+        # 每份对象页正文（去 H1 与页脚后）必须整行连续地出现在第四段里。
+        for pid in sorted(pages):
+            expected = _strip_page_scaffold(pages[pid])
+            self.assertEqual(True, _contains_block(section, expected), msg=pid)
+
+        # 页脚只在主档末尾出现一次（内嵌正文的页脚已去掉）。
+        self.assertEqual(1, rendered.count("生成物，勿手改"))
+
+    def test_main_doc_unit_order(self):
+        arrest = ArrestView(
+            units=["第二抓捕组", "第一抓捕组"],
+            by_pid={
+                "P001": {
+                    "抓捕对象": "张三",
+                    "unit": "第一抓捕组",
+                    "risk": "高风险",
+                    "unit_missing": False,
+                    "line": 1,
+                },
+                "P002": {
+                    "抓捕对象": "李四",
+                    "unit": "第二抓捕组",
+                    "risk": "",
+                    "unit_missing": False,
+                    "line": 2,
+                },
+            },
+        )
+        pages = {
+            "P001": "# P001 张三 研判对象页\n\n对象正文P001\n",
+            "P002": "# P002 李四 研判对象页\n\n对象正文P002\n",
+        }
+        rendered = render_main_doc(MAIN_CASE_NAME, arrest, pages, MAIN_DATE)
+        unit_headings = [
+            line for line in rendered.splitlines() if line.startswith("### ")
+        ]
+        # 单位顺序 = ArrestView.units（清单首现顺序），不是 sorted()。
+        self.assertEqual(["### 第二抓捕组", "### 第一抓捕组"], unit_headings)
 
 
 # --- T011：render 写对象页 --------------------------------------------------
