@@ -115,6 +115,9 @@ REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9])[EALM]\d{3,}(?!\d)")
 # 页脚固定文案（contract §2.2 / §2.3）：对象页与主档共用，主档内嵌时也用它识别。
 FOOTER_MARK = "生成物，勿手改"
 
+# P 编号排序只取数字部分：P1000 必须排在 P999 之后（字典序会反过来）。
+PID_SORT_RE = re.compile(r"^P(\d+)$")
+
 
 class LoadError(Exception):
     """台账 / 清单读取失败；属性与 CLI 错误载荷（``code/file/line/message``）对齐。"""
@@ -738,12 +741,23 @@ def _page_body_lines(page):
     return _trim_blank_lines(lines)
 
 
+def _pid_sort_key(pid):
+    """P 编号按数字升序；无法解析的排最后，靠稳定排序保留原相对次序。"""
+    match = PID_SORT_RE.match(pid)
+    if match is None:
+        return (1, 0)
+    return (0, int(match.group(1)))
+
+
 def _unit_pids(arrest, unit, pages_by_pid):
-    """该单位**有对象页**的对象 P 编号，升序（第三段与第四段共用同一集合）。"""
+    """该单位**有对象页**的对象 P 编号，按数字升序（第三段与第四段共用）。"""
     return sorted(
-        pid
-        for pid, entry in arrest.by_pid.items()
-        if entry.get("unit") == unit and pid in pages_by_pid
+        (
+            pid
+            for pid, entry in arrest.by_pid.items()
+            if entry.get("unit") == unit and pid in pages_by_pid
+        ),
+        key=_pid_sort_key,
     )
 
 
@@ -770,7 +784,7 @@ def render_main_doc(case_name, arrest, pages_by_pid, date):
     且有页面的 pid 才算「本单位对象」。单位顺序 = ``arrest.units``（清单首现
     顺序），对象顺序 = P 编号升序。纯函数，不读写文件、不改入参。
     """
-    case_name = case_name or ""
+    case_name = (case_name or "").strip()
     shown_name = case_name or "—"
     lines = []
     title = ("# %s人员研判报告" % case_name) if case_name else "# 人员研判报告"
@@ -835,9 +849,12 @@ def render_main_doc(case_name, arrest, pages_by_pid, date):
     lines.extend(["## 五、共性与风险", ""])
     lines.extend(["| P编号 | 姓名 | 单位 | 风险 |", "|---|---|---|---|"])
     risk_pids = sorted(
-        pid
-        for pid, entry in arrest.by_pid.items()
-        if _cell(entry.get("risk")).strip()
+        (
+            pid
+            for pid, entry in arrest.by_pid.items()
+            if _cell(entry.get("risk")).strip()
+        ),
+        key=_pid_sort_key,
     )
     if risk_pids:
         for pid in risk_pids:

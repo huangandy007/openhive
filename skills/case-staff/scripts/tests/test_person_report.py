@@ -1809,6 +1809,76 @@ class MainDocRenderTest(unittest.TestCase):
         # 单位顺序 = ArrestView.units（清单首现顺序），不是 sorted()。
         self.assertEqual(["### 第二抓捕组", "### 第一抓捕组"], unit_headings)
 
+    def test_main_doc_pid_numeric_order(self):
+        arrest = ArrestView(
+            units=["第一抓捕组"],
+            by_pid={
+                "P999": {
+                    "抓捕对象": "乙",
+                    "unit": "第一抓捕组",
+                    "risk": "中风险",
+                    "unit_missing": False,
+                    "line": 1,
+                },
+                "P1000": {
+                    "抓捕对象": "甲",
+                    "unit": "第一抓捕组",
+                    "risk": "低风险",
+                    "unit_missing": False,
+                    "line": 2,
+                },
+                "P101": {
+                    "抓捕对象": "丙",
+                    "unit": "第一抓捕组",
+                    "risk": "高风险",
+                    "unit_missing": False,
+                    "line": 3,
+                },
+            },
+        )
+        pages = {
+            "P999": "对象正文P999\n",
+            "P1000": "对象正文P1000\n",
+            "P101": "对象正文P101\n",
+        }
+        rendered = render_main_doc(MAIN_CASE_NAME, arrest, pages, MAIN_DATE)
+        lines = rendered.splitlines()
+
+        # 4 位号按数值排序：P101 < P999 < P1000（字典序会把 P1000 排到最前）。
+        self.assertEqual(
+            True,
+            "本单位对象：P101 丙、P999 乙、P1000 甲" in lines,
+        )
+        # 第五段风险表用同一数字升序。
+        risk_rows = [
+            line
+            for line in lines
+            if line.startswith("| P") and not line.startswith("| P编号")
+        ]
+        self.assertEqual(
+            [
+                "| P101 | 丙 | 第一抓捕组 | 高风险 |",
+                "| P999 | 乙 | 第一抓捕组 | 中风险 |",
+                "| P1000 | 甲 | 第一抓捕组 | 低风险 |",
+            ],
+            risk_rows,
+        )
+
+    def test_main_doc_blank_case_name(self):
+        arrest = ArrestView(units=[], by_pid={})
+        for name in ("", "   "):
+            with self.subTest(name=name):
+                rendered = render_main_doc(name, arrest, {}, MAIN_DATE)
+                lines = rendered.splitlines()
+                # 空 / 纯空白案名 ⇒ H1 无前缀空白，头行与封面案名一律「—」。
+                self.assertEqual("# 人员研判报告", lines[0])
+                self.assertEqual(
+                    True,
+                    "> 案名：— ｜ 生成时间：2026-12-09"
+                    " ｜ 密级：秘密★ ｜ 版本：第 1 版" in lines,
+                )
+                self.assertEqual(True, "- 案名：—" in lines)
+
 
 # --- T011：render 写对象页 --------------------------------------------------
 
