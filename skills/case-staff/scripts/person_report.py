@@ -6,10 +6,13 @@
 预检：读台账 / 档案 / 抓捕清单 / E 索引，按契约 §1 分级为阻断项与缺口。
 ``render``（T011）隐式跑同一遍 check，通过后原子写对象页 Markdown；全案渲染时
 （T013）在对象页之后追加主档 ``REPORT_DIR/MAIN_DOC_NAME``，带 ``--person`` 只写
-选中对象页。``finalize`` 由后续任务在同一子命令结构上补齐。
+选中对象页。Markdown 全写完后再进 Word 阶段（T015）：逐份调
+``lib/word_export.export_docx`` 出同目录同名 ``.docx``，``--no-word`` 跳过。
+``finalize`` 由后续任务在同一子命令结构上补齐。
 
 退出码：0 成功（含已是 10 列的 skipped、check 仅有缺口）；1 check 有阻断项；
-2 输入 / 解析 / 环境错误（零写入）。
+2 输入 / 解析 / 环境错误（migrate / check 零写入；``render`` 的 Word 阶段失败时
+已写出的 ``.md`` 保留，回执 ``written`` 如实列出）。
 
 只依赖 Python 3 标准库，不联网，不写 ``--root`` 以外。
 """
@@ -665,6 +668,92 @@ def run_render(args):
             )
         written.append(relative)
         warnings.extend(warnings_i)
+
+    # 行为 1：Markdown 阶段全部成功后才进 Word；--no-word 整段跳过。
+    if getattr(args, "no_word", False):
+        return 0, _render_payload(True, written, warnings)
+
+    # python-docx 按需导入：research R7 要求无 python-docx 时仍可用 --no-word。
+    try:
+        try:
+            from scripts.lib import word_export
+        except ImportError:
+            from lib import word_export
+    except ImportError as exc:
+        return 2, _render_payload(
+            False,
+            written,
+            warnings,
+            [
+                {
+                    "code": "WORD_EXPORT_FAILED",
+                    "file": "",
+                    "line": 0,
+                    "message": "Word 导出不可用：%s" % exc,
+                }
+            ],
+        )
+
+    # 行为 2/3：保持 written 顺序逐份导出；先全部 .md 再各 .docx，同 md 同序。
+    for relative, md_target, text, _warnings_i in plans:
+        docx_relative = os.path.splitext(relative)[0] + ".docx"
+        docx_target = os.path.join(root, *docx_relative.split("/"))
+        first_line = text.splitlines()[0] if text else ""
+        title = first_line[2:] if first_line.startswith("# ") else ""
+        try:
+            word_warnings = word_export.export_docx(
+                md_target,
+                title,
+                docx_target,
+                md_to_word=getattr(args, "md_to_word", None),
+                docx_formatter=getattr(args, "docx_formatter", None),
+            )
+        except word_export.WordHelperMissing as exc:
+            # 行为 4：缺 helper 退出 2；已写 .md 保留，磁盘零 docx。
+            return 2, _render_payload(
+                False,
+                written,
+                warnings,
+                [
+                    {
+                        "code": "WORD_HELPER_MISSING",
+                        "file": "",
+                        "line": 0,
+                        "message": str(exc),
+                    }
+                ],
+            )
+        except word_export.WordExportError as exc:
+            # 行为 5：helper 失败同样退出 2，定位到该份 docx。
+            return 2, _render_payload(
+                False,
+                written,
+                warnings,
+                [
+                    {
+                        "code": exc.code,
+                        "file": docx_relative,
+                        "line": 0,
+                        "message": str(exc),
+                    }
+                ],
+            )
+        except Exception as exc:  # noqa: BLE001 - 行为 6：其余异常按 WRITE_FAILED
+            return 2, _render_payload(
+                False,
+                written,
+                warnings,
+                [
+                    {
+                        "code": "WRITE_FAILED",
+                        "file": docx_relative,
+                        "line": 0,
+                        "message": "%s: %s" % (type(exc).__name__, exc),
+                    }
+                ],
+            )
+        written.append(docx_relative)
+        warnings.extend(word_warnings)
     return 0, _render_payload(True, written, warnings)
 
 
@@ -689,7 +778,7 @@ def build_parser():
     check_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
 
     render_parser = subparsers.add_parser(
-        "render", help="隐式预检后原子写对象页（T011：Markdown）"
+        "render", help="隐式预检后写对象页 / 主档并导出同名 Word（--no-word 只出 Markdown）"
     )
     render_parser.add_argument("--root", default=None, help="项目根，默认当前目录")
     render_parser.add_argument(
@@ -700,6 +789,15 @@ def build_parser():
     )
     render_parser.add_argument(
         "--date", default=None, help="生成日期 YYYY-MM-DD，缺省当天（原样写入页脚）"
+    )
+    render_parser.add_argument(
+        "--no-word", action="store_true", help="只生成 Markdown，不导出 Word"
+    )
+    render_parser.add_argument(
+        "--md-to-word", default=None, help="覆盖 md-to-word 脚本路径"
+    )
+    render_parser.add_argument(
+        "--docx-formatter", default=None, help="覆盖 docx_formatter 脚本路径"
     )
     render_parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
     return parser

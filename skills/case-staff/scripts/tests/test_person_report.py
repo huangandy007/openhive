@@ -1885,6 +1885,67 @@ class MainDocRenderTest(unittest.TestCase):
 
 OBJECT_DIR = "专案协同/07-抓捕筹备/04-对象资料"
 
+# T015：假 helper（写法照 test_word_export.py）——md_to_word 造真 docx，
+# docx_formatter 解析 `format` 子命令、复制到 `-o` 目标并按真实形状写字体报告。
+FAKE_MD_TO_WORD_SCRIPT = '''\
+import sys
+
+from docx import Document
+
+document = Document()
+document.add_heading("测试标题", level=1)
+document.add_paragraph("正文")
+table = document.add_table(rows=2, cols=2)
+for row in range(2):
+    for column in range(2):
+        table.cell(row, column).text = "R%dC%d" % (row, column)
+document.save(sys.argv[2])
+'''
+
+FAKE_DOCX_FORMATTER_SCRIPT = '''\
+import json
+import os
+import shutil
+import sys
+
+args = sys.argv[1:]
+if not args or args[0] != "format":
+    sys.stderr.write("unknown arguments: %r\\n" % (args,))
+    sys.exit(2)
+source = args[1]
+output = args[args.index("-o") + 1]
+report = args[args.index("--report") + 1]
+argv_path = os.environ.get("FAKE_ARGV_PATH")
+if argv_path:
+    title = args[args.index("--title") + 1] if "--title" in args else ""
+    with open(argv_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(
+            {"title": title, "output": os.path.basename(output)},
+            ensure_ascii=False,
+        ) + "\\n")
+shutil.copyfile(source, output)
+fonts = json.loads(os.environ.get(
+    "FAKE_RESOLVED_FONTS",
+    '{"仿宋_GB2312": {"used": "仿宋_GB2312", "installed": true}}',
+))
+with open(report, "w", encoding="utf-8") as handle:
+    json.dump({"resolved_fonts": fonts}, handle, ensure_ascii=False)
+'''
+
+FAKE_FAILING_MD_TO_WORD_SCRIPT = '''\
+import sys
+sys.stderr.write("中文错误：编码失败\\n")
+sys.exit(1)
+'''
+
+# 每个用例前后清掉这些键：避免本机真 helper 路径 / 字体注入污染缺 helper 用例。
+WORD_ENV_KEYS = (
+    "OPENHIVE_MD_TO_WORD",
+    "OPENHIVE_DOCX_FORMATTER",
+    "FAKE_RESOLVED_FONTS",
+    "FAKE_ARGV_PATH",
+)
+
 
 def call_render(root, extra=None):
     argv = ["render", "--root", root, "--json"]
@@ -1896,8 +1957,49 @@ def call_render(root, extra=None):
     return code, json.loads(out.getvalue()), err.getvalue()
 
 
+def _docx_files(root):
+    """项目根内全部 `.docx` 的绝对路径（用于「零 docx」断言）。"""
+    found = []
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            if name.endswith(".docx"):
+                found.append(os.path.join(dirpath, name))
+    return found
+
+
 class RenderCommandTest(unittest.TestCase):
     """T011：``render`` 隐式 check、原子写对象页、``--person`` 只写选中对象。"""
+
+    def setUp(self):
+        self._saved_env = {key: os.environ.get(key) for key in WORD_ENV_KEYS}
+        for key in WORD_ENV_KEYS:
+            os.environ.pop(key, None)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _word_helpers(self):
+        """写一对假 helper，返回 ``(md_to_word, docx_formatter)`` 路径。"""
+        directory = tempfile.mkdtemp(prefix="person-report-word-helpers-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        md_helper = os.path.join(directory, "md_to_word.py")
+        format_helper = os.path.join(directory, "docx_formatter.py")
+        for path, script in (
+            (md_helper, FAKE_MD_TO_WORD_SCRIPT),
+            (format_helper, FAKE_DOCX_FORMATTER_SCRIPT),
+        ):
+            with io.open(path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(script)
+        return md_helper, format_helper
+
+    @staticmethod
+    def _word_args(md_helper, format_helper):
+        return ["--md-to-word", md_helper, "--docx-formatter", format_helper]
 
     def test_render_person_writes_one_file(self):
         root = make_case(people=2)
@@ -1905,7 +2007,7 @@ class RenderCommandTest(unittest.TestCase):
         expected = "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md"
 
         code, payload, stderr = call_render(
-            root, ["--person", "P001", "--date", RENDER_DATE]
+            root, ["--person", "P001", "--date", RENDER_DATE, "--no-word"]
         )
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
@@ -1942,7 +2044,9 @@ class RenderCommandTest(unittest.TestCase):
         _rewrite_arrest_row(root, "P001", "")
         before = _snapshot(root)
 
-        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+        code, payload, stderr = call_render(
+            root, ["--date", RENDER_DATE, "--no-word"]
+        )
 
         self.assertEqual(1, code, msg="stderr=%s" % stderr)
         self.assertIs(False, payload["ok"])
@@ -1960,7 +2064,7 @@ class RenderCommandTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
 
         code, payload, stderr = call_render(
-            root, ["--person", "P001", "--date", RENDER_DATE]
+            root, ["--person", "P001", "--date", RENDER_DATE, "--no-word"]
         )
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
@@ -1982,7 +2086,9 @@ class RenderCommandTest(unittest.TestCase):
             "专案协同/07-抓捕筹备/04-对象资料/P002-李四.md",
         ]
 
-        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+        code, payload, stderr = call_render(
+            root, ["--date", RENDER_DATE, "--no-word"]
+        )
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
         # 台账顺序逐项相等，不靠集合；T013 起全案在对象页之后追加主档，
@@ -2003,7 +2109,9 @@ class RenderCommandTest(unittest.TestCase):
         ]
         before = _snapshot(root)
 
-        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+        code, payload, stderr = call_render(
+            root, ["--date", RENDER_DATE, "--no-word"]
+        )
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
         self.assertIs(True, payload["ok"])
@@ -2041,7 +2149,9 @@ class RenderCommandTest(unittest.TestCase):
             empty.rstrip("\n") + "\n\n| 案件名称 | 后置案名 |\n",
         )
 
-        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+        code, payload, stderr = call_render(
+            root, ["--date", RENDER_DATE, "--no-word"]
+        )
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
         main_text = read(root, "专案协同/07-抓捕筹备/05-人员研判报告.md")
@@ -2063,7 +2173,9 @@ class RenderCommandTest(unittest.TestCase):
             ),
         )
 
-        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+        code, payload, stderr = call_render(
+            root, ["--date", RENDER_DATE, "--no-word"]
+        )
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
         main_text = read(root, "专案协同/07-抓捕筹备/05-人员研判报告.md")
@@ -2079,7 +2191,9 @@ class RenderCommandTest(unittest.TestCase):
         ]
         main_relative = "专案协同/07-抓捕筹备/05-人员研判报告.md"
 
-        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+        code, payload, stderr = call_render(
+            root, ["--date", RENDER_DATE, "--no-word"]
+        )
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
         self.assertEqual(3, len(payload["written"]))
@@ -2101,7 +2215,7 @@ class RenderCommandTest(unittest.TestCase):
         before = _snapshot(root)
 
         code, payload, stderr = call_render(
-            root, ["--person", "P999", "--date", RENDER_DATE]
+            root, ["--person", "P999", "--date", RENDER_DATE, "--no-word"]
         )
 
         self.assertEqual(2, code, msg="stderr=%s" % stderr)
@@ -2118,7 +2232,9 @@ class RenderCommandTest(unittest.TestCase):
         # P002 无档案 ⇒ 它的 ARCHIVE_MISSING 不得混进 P001 的回执 warnings。
         os.remove(project_path(root, "%s/P002-李四.md" % ARCHIVE_DIR))
 
-        code, payload, stderr = call_render(root, ["--person", "P001"])
+        code, payload, stderr = call_render(
+            root, ["--person", "P001", "--no-word"]
+        )
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
         warnings = payload["warnings"]
@@ -2152,7 +2268,7 @@ class RenderCommandTest(unittest.TestCase):
         before = _snapshot(root)
 
         code, payload, stderr = call_render(
-            root, ["--person", "P001", "--date", RENDER_DATE]
+            root, ["--person", "P001", "--date", RENDER_DATE, "--no-word"]
         )
 
         self.assertEqual(2, code, msg="stderr=%s" % stderr)
@@ -2178,7 +2294,9 @@ class RenderCommandTest(unittest.TestCase):
 
         person_report.fsops.atomic_write = flaky
         try:
-            code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+            code, payload, stderr = call_render(
+                root, ["--date", RENDER_DATE, "--no-word"]
+            )
         finally:
             person_report.fsops.atomic_write = original
 
@@ -2190,6 +2308,186 @@ class RenderCommandTest(unittest.TestCase):
         # 精确列表：第 1 个已落盘并如实回执，第 2 个不出现。
         self.assertEqual([expected], payload["written"])
         self.assertEqual(True, os.path.isfile(project_path(root, expected)))
+
+    # --- T015：Markdown 写完后接 Word ---------------------------------------
+
+    def test_render_writes_docx_same_name(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        md_helper, format_helper = self._word_helpers()
+        md_expected = [
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md",
+            "专案协同/07-抓捕筹备/04-对象资料/P002-李四.md",
+            "专案协同/07-抓捕筹备/05-人员研判报告.md",
+        ]
+        docx_expected = [os.path.splitext(relative)[0] + ".docx" for relative in md_expected]
+        argv_path = os.path.join(os.path.dirname(md_helper), "argv.jsonl")
+        os.environ["FAKE_ARGV_PATH"] = argv_path
+
+        code, payload, stderr = call_render(
+            root,
+            ["--date", RENDER_DATE] + self._word_args(md_helper, format_helper),
+        )
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertIs(True, payload["ok"])
+        # 全局顺序：先全部 .md，再按 .md 同序各出同目录同名 .docx。
+        self.assertEqual(md_expected + docx_expected, payload["written"])
+        for relative in md_expected + docx_expected:
+            self.assertEqual(
+                True, os.path.isfile(project_path(root, relative)), msg=relative
+            )
+        # Ruling 2：title 取该 md 首行去掉 `# ` 前缀，逐份各调一次 formatter。
+        titles = []
+        with io.open(argv_path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    titles.append(json.loads(line)["title"])
+        self.assertEqual(
+            ["P001 张三 研判对象页", "P002 李四 研判对象页", "测试案件人员研判报告"],
+            titles,
+        )
+
+    def test_render_person_writes_docx_same_name(self):
+        # Ruling 7：带 --person 的对象页同样出 .docx。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        md_helper, format_helper = self._word_helpers()
+        relative = "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md"
+
+        code, payload, stderr = call_render(
+            root,
+            ["--person", "P001", "--date", RENDER_DATE]
+            + self._word_args(md_helper, format_helper),
+        )
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual([relative, os.path.splitext(relative)[0] + ".docx"], payload["written"])
+        self.assertEqual(1, len(_docx_files(root)))
+
+    def test_render_no_word_skips_docx(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        md_helper, format_helper = self._word_helpers()
+        expected = [
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md",
+            "专案协同/07-抓捕筹备/04-对象资料/P002-李四.md",
+            "专案协同/07-抓捕筹备/05-人员研判报告.md",
+        ]
+
+        code, payload, stderr = call_render(
+            root,
+            ["--date", RENDER_DATE, "--no-word"]
+            + self._word_args(md_helper, format_helper),
+        )
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertIs(True, payload["ok"])
+        self.assertEqual(expected, payload["written"])
+        self.assertEqual([], _docx_files(root))
+
+    def test_render_word_helper_missing_exit2(self):
+        # setUp 已清空 helper 环境变量；worktree 默认路径下无真 helper。
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        md_expected = [
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md",
+            "专案协同/07-抓捕筹备/04-对象资料/P002-李四.md",
+            "专案协同/07-抓捕筹备/05-人员研判报告.md",
+        ]
+
+        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        # 已写 .md 全部保留并如实回执；目标 .docx 一份都不产。
+        self.assertEqual(md_expected, payload["written"])
+        self.assertEqual(1, len(payload["errors"]))
+        error = payload["errors"][0]
+        self.assertEqual("WORD_HELPER_MISSING", error["code"])
+        self.assertEqual("", error["file"])
+        self.assertEqual(0, error["line"])
+        self.assertNotEqual("", error["message"])
+        for relative in md_expected:
+            self.assertEqual(True, os.path.isfile(project_path(root, relative)))
+        self.assertEqual([], _docx_files(root))
+
+    def test_render_word_export_failure_exit2(self):
+        # 行为 5：helper 非零退出 ⇒ WORD_EXPORT_FAILED，file 指向该份 docx。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        md_helper, format_helper = self._word_helpers()
+        failing_helper = os.path.join(os.path.dirname(md_helper), "fail_md_to_word.py")
+        with io.open(failing_helper, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(FAKE_FAILING_MD_TO_WORD_SCRIPT)
+        md_expected = [
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md",
+            "专案协同/07-抓捕筹备/05-人员研判报告.md",
+        ]
+
+        code, payload, stderr = call_render(
+            root,
+            ["--date", RENDER_DATE]
+            + self._word_args(failing_helper, format_helper),
+        )
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(md_expected, payload["written"])
+        self.assertEqual(1, len(payload["errors"]))
+        error = payload["errors"][0]
+        self.assertEqual("WORD_EXPORT_FAILED", error["code"])
+        self.assertEqual(
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.docx", error["file"]
+        )
+        self.assertIn("中文错误：编码失败", error["message"])
+        self.assertEqual([], _docx_files(root))
+
+    def test_render_unexpected_word_exception_is_write_failed(self):
+        # 行为 6：非 WordExportError 的异常（如 OSError）按 WRITE_FAILED 处理。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        from scripts.lib import word_export
+
+        original = word_export.export_docx
+
+        def boom(*_args, **_kwargs):
+            raise OSError("磁盘满了")
+
+        word_export.export_docx = boom
+        try:
+            code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+        finally:
+            word_export.export_docx = original
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(1, len(payload["errors"]))
+        error = payload["errors"][0]
+        self.assertEqual("WRITE_FAILED", error["code"])
+        self.assertEqual(
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.docx", error["file"]
+        )
+        self.assertIn("磁盘满了", error["message"])
+
+    def test_render_font_fallback_warning(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        md_helper, format_helper = self._word_helpers()
+        os.environ["FAKE_RESOLVED_FONTS"] = json.dumps(
+            {"仿宋_GB2312": {"used": "SimSun", "installed": False}},
+            ensure_ascii=False,
+        )
+
+        code, payload, stderr = call_render(
+            root,
+            ["--date", RENDER_DATE] + self._word_args(md_helper, format_helper),
+        )
+
+        # 字体回退不中断：退出码仍 0，回执 warnings 带 FONT_FALLBACK。
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertIs(True, payload["ok"])
+        fallback = [w for w in payload["warnings"] if w["code"] == "FONT_FALLBACK"]
+        self.assertNotEqual([], fallback)
+        self.assertEqual([], [w for w in fallback if not w.get("message")])
 
 
 class EmitTextModeTest(unittest.TestCase):
