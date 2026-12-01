@@ -1984,10 +1984,74 @@ class RenderCommandTest(unittest.TestCase):
         code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
-        # 台账顺序逐项相等，不靠集合。
-        self.assertEqual(expected, payload["written"])
+        # 台账顺序逐项相等，不靠集合；T013 起全案在对象页之后追加主档，
+        # 本用例只钉对象页这两项（主档归 test_render_full_case_four_artifacts）。
+        self.assertEqual(expected, payload["written"][:2])
         for relative in expected:
             self.assertEqual(True, os.path.isfile(project_path(root, relative)))
+
+    # --- T013：全案写主档 ---------------------------------------------------
+
+    def test_render_full_case_four_artifacts(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        expected = [
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md",
+            "专案协同/07-抓捕筹备/04-对象资料/P002-李四.md",
+            "专案协同/07-抓捕筹备/05-人员研判报告.md",
+        ]
+        before = _snapshot(root)
+
+        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertIs(True, payload["ok"])
+        # 计划缺陷已裁定为 3 份（2 对象页 + 主档），顺序逐字：对象页先、主档最后。
+        self.assertEqual(expected, payload["written"])
+        # 磁盘上恰好这 3 个 .md 被写（新建或内容变化），多写一个都会红。
+        after = _snapshot(root)
+        changed = sorted(
+            relative
+            for relative, data in after.items()
+            if relative.endswith(".md") and before.get(relative) != data
+        )
+        self.assertEqual(sorted(expected), changed)
+
+        main_lines = read(root, expected[2]).splitlines()
+        self.assertEqual("# 测试案件人员研判报告", main_lines[0])
+        # 主档第四段整行内嵌两份对象页正文（去 H1 与页脚后）。
+        for relative, pid in zip(expected[:2], ("P001", "P002")):
+            page = read(root, relative)
+            self.assertEqual(
+                True,
+                _contains_block(main_lines, _strip_page_scaffold(page)),
+                msg=pid,
+            )
+
+    def test_main_doc_only_once_footer(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        object_pages = [
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md",
+            "专案协同/07-抓捕筹备/04-对象资料/P002-李四.md",
+        ]
+        main_relative = "专案协同/07-抓捕筹备/05-人员研判报告.md"
+
+        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual(3, len(payload["written"]))
+        main_text = read(root, main_relative)
+        # 页脚在主档只出一次，两份对象页各恰一次（内嵌正文的页脚已去掉）。
+        self.assertEqual(1, main_text.count("生成物，勿手改"))
+        for relative in object_pages:
+            self.assertEqual(1, read(root, relative).count("生成物，勿手改"))
+        # 主档内无对象页 H1（`# P001 张三 研判对象页` 类行不存在）。
+        object_h1 = re.compile(r"^# P\d{3,}\s")
+        self.assertEqual(
+            False,
+            any(object_h1.match(line) for line in main_text.splitlines()),
+        )
 
     def test_render_unknown_person_exit2_zero_write(self):
         root = make_case(people=1)

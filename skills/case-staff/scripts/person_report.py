@@ -4,8 +4,9 @@
 ``migrate``（T005）把《人员台账》的 8 列旧表头机械升级为 10 列——改表头、给每行补
 ``别名`` / ``对象页`` 两个空单元格，**不改语义、不填内容**。``check``（T009）零写入
 预检：读台账 / 档案 / 抓捕清单 / E 索引，按契约 §1 分级为阻断项与缺口。
-``render``（T011）隐式跑同一遍 check，通过后原子写对象页 Markdown；``finalize``
-由后续任务在同一子命令结构上补齐。
+``render``（T011）隐式跑同一遍 check，通过后原子写对象页 Markdown；全案渲染时
+（T013）在对象页之后追加主档 ``REPORT_DIR/MAIN_DOC_NAME``，带 ``--person`` 只写
+选中对象页。``finalize`` 由后续任务在同一子命令结构上补齐。
 
 退出码：0 成功（含已是 10 列的 skipped、check 仅有缺口）；1 check 有阻断项；
 2 输入 / 解析 / 环境错误（零写入）。
@@ -29,7 +30,12 @@ if _SCRIPTS_DIR not in sys.path:
 try:
     from scripts import validate_case
     from scripts.lib import fsops, tables
-    from scripts.lib.constants import ARCHIVE_DIR, OBJECT_DIR
+    from scripts.lib.constants import (
+        ARCHIVE_DIR,
+        MAIN_DOC_NAME,
+        OBJECT_DIR,
+        REPORT_DIR,
+    )
     from scripts.lib.person_report_model import (
         LoadError,
         archive_file_name,
@@ -37,12 +43,13 @@ try:
         load_arrest,
         load_people,
         parse_archive,
+        render_main_doc,
         render_object_page,
     )
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     import validate_case
     from lib import fsops, tables
-    from lib.constants import ARCHIVE_DIR, OBJECT_DIR
+    from lib.constants import ARCHIVE_DIR, MAIN_DOC_NAME, OBJECT_DIR, REPORT_DIR
     from lib.person_report_model import (
         LoadError,
         archive_file_name,
@@ -50,6 +57,7 @@ except ImportError:  # 直接以脚本方式执行时 scripts 不是包
         load_arrest,
         load_people,
         parse_archive,
+        render_main_doc,
         render_object_page,
     )
 
@@ -455,10 +463,13 @@ def _archive_findings(root, person, evidence_ids):
 
 
 def _analyze(root):
-    """唯一分析通道：读台账 / 清单，逐档案解析一次，返回 ``(people, states, findings)``。
+    """唯一分析通道：读台账 / 清单，逐档案解析一次。
+
+    返回 ``(people, arrest, states, findings)``。
 
     ``states[pid] = (archive_or_None, person_findings)``。``check`` 与 ``render``
-    共用这一遍，避免同一档案被解析两次（同档案的 findings 也只有一份）。
+    共用这一遍，避免同一档案被解析两次（同档案的 findings 也只有一份）；``render``
+    也直接复用这里读好的 ``arrest``，不再二次 ``load_arrest``。
     ``LoadError`` 原样抛给调用方转退出码 2。
     """
     people = load_people(root)
@@ -473,7 +484,7 @@ def _analyze(root):
         archive, person_findings = _archive_findings(root, person, evidence_ids)
         states[person.pid] = (archive, person_findings)
         findings.extend(person_findings)
-    return people, states, findings
+    return people, arrest, states, findings
 
 
 def run_check(args):
@@ -484,7 +495,7 @@ def run_check(args):
         )
 
     try:
-        _people, _states, findings = _analyze(root)
+        _people, _arrest, _states, findings = _analyze(root)
     except LoadError as exc:
         return 2, _check_input_error(exc.code, exc.file, exc.line, exc.message)
 
@@ -498,7 +509,7 @@ def run_check(args):
 
 
 # ---------------------------------------------------------------------------
-# render：隐式 check 后原子写对象页（T011）
+# render：隐式 check 后原子写对象页（T011）/ 全案追加主档（T013）
 # ---------------------------------------------------------------------------
 
 
@@ -543,6 +554,28 @@ def _selected_people(people, requested):
     return [person for person in people if person.pid in wanted]
 
 
+def _case_name(root):
+    """《案件信息》表里「案件名称」的第二列；文件缺失 / 读不了 / 为空 ⇒ 空串。
+
+    主档 H1 与封面用它（空案名由 ``render_main_doc`` 兜成「—」）。逐行按
+    ``tables.split_cells`` 切分，取首列恰为「案件名称」的首个非空第二列。
+    """
+    path = os.path.join(root, *validate_case.CASE_INFO.split("/"))
+    try:
+        with io.open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    for line in text.splitlines():
+        cells = tables.split_cells(line)
+        if cells is None or len(cells) < 2 or cells[0] != "案件名称":
+            continue
+        value = cells[1].strip()
+        if value:
+            return value
+    return ""
+
+
 def run_render(args):
     root = os.path.abspath(args.root or os.getcwd())
     if not os.path.isdir(root):
@@ -551,7 +584,7 @@ def run_render(args):
         )
 
     try:
-        people, states, findings = _analyze(root)
+        people, arrest, states, findings = _analyze(root)
     except LoadError as exc:
         return 2, _render_error(exc.code, exc.file, exc.message, exc.line)
 
@@ -560,7 +593,8 @@ def run_render(args):
         # 案件级阻断：与选择无关，零写入（Ruling 24）。
         return 1, _render_payload(False, [], [], errors)
 
-    selected = _selected_people(people, getattr(args, "person", None))
+    requested = getattr(args, "person", None)
+    selected = _selected_people(people, requested)
     if selected is None:
         return 2, _render_error(
             "PERSON_NOT_FOUND", P_LEDGER, "台账里没有选中的 P 编号"
@@ -568,6 +602,7 @@ def run_render(args):
 
     date = args.date or datetime.date.today().isoformat()
     plans = []
+    pages_by_pid = {}
     for person in selected:
         archive, person_findings = states[person.pid]
         # 一次分类同源产出缺口与回执 warnings（不再手筛 BLOCKING_CODES）。
@@ -585,6 +620,22 @@ def run_render(args):
             )
         text = render_object_page(person, archive, warnings_i, date)
         plans.append((relative, target, text, warnings_i))
+        pages_by_pid[person.pid] = text
+
+    # 全案（未带 --person）：对象页之后追加主档，内嵌本次渲染的全部对象页；
+    # 带 --person 时保持 T011 行为，不产主档。
+    if not requested:
+        relative = "%s/%s" % (REPORT_DIR, MAIN_DOC_NAME)
+        target = os.path.join(root, *relative.split("/"))
+        if not fsops.realpath_within(root, target):
+            return 2, _render_error(
+                "PATH_OUTSIDE_ROOT",
+                relative,
+                "主档路径越出项目根：%s" % relative,
+            )
+        text = render_main_doc(_case_name(root), arrest, pages_by_pid, date)
+        # 主档不新增 warnings：缺口只来自各对象页（Ruling 28）。
+        plans.append((relative, target, text, []))
 
     # 回执只覆盖真正写成的文件：中途失败时已写文件与对应 warnings 保留，后续不报。
     written = []
