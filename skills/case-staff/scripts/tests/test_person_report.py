@@ -18,6 +18,10 @@ T005 追加 ``Migrate8To10Test``：``migrate`` 把 8 列台账机械升级为 10
 T006 追加 ``ArchiveParseTest``：``lib.person_report_model.parse_archive`` 按 data-model
 §2 解析档案骨架——四大块齐全时各表/正文落到 ``Archive``；缺块、坏表头、AI 建议缺
 四要素各出对应 ``Warning``；``适用`` 缺省按「可能涉嫌罪名」。
+
+T007 追加 ``LedgerLoadTest``：``load_people`` / ``load_arrest`` 按 data-model §1 / §4
+读台账与抓捕清单——10 列逐字段、单位按清单首次出现顺序、缺抓捕单位逐行标记、
+台账/清单缺失与表头不符转 ``LoadError``；另钉档案 H1 的 ``pid`` / ``name``。
 """
 
 import io
@@ -32,7 +36,13 @@ from contextlib import redirect_stderr, redirect_stdout
 from scripts import person_report
 from scripts.lib import tables
 from scripts.lib.constants import ARCHIVE_DIR
-from scripts.lib.person_report_model import parse_archive
+from scripts.lib.person_report_model import (
+    LoadError,
+    Person,
+    load_arrest,
+    load_people,
+    parse_archive,
+)
 from scripts.tests.validate_fixtures import (
     P_LEDGER,
     append_row,
@@ -800,3 +810,208 @@ class ArchiveParseTest(unittest.TestCase):
         self.assertEqual("AI_SUGGESTION_INCOMPLETE", warnings[0]["code"])
         self.assertEqual("确认人", warnings[0]["field"])
         self.assertEqual(_marker_lines(text)[0], warnings[0]["line"])
+
+    def test_archive_h1_pid_name(self):
+        # Ruling 16：档案 H1 `# P001 张三` 是 T009 判 ARCHIVE_ID_MISMATCH 的输入。
+        archive, warnings = parse_archive(
+            _archive_text("P001", "张三", "主犯"), ARCHIVE_SOURCE
+        )
+        self.assertEqual([], warnings)
+        self.assertEqual("P001", archive.pid)
+        self.assertEqual("张三", archive.name)
+
+        # H1 不是 `<P 编号> <姓名>` 形态 ⇒ 两者都留空（下游据此判不一致）。
+        archive, _warnings = parse_archive(
+            _archive_text("P001", "张三", "主犯").replace(
+                "# P001 张三", "# 人员档案", 1
+            ),
+            ARCHIVE_SOURCE,
+        )
+        self.assertEqual("", archive.pid)
+        self.assertEqual("", archive.name)
+
+
+# --- T007：台账与抓捕清单读取 -----------------------------------------------
+
+
+def _arrest_line(seq, pid, name, role="主犯", unit="某所", risk="", evidence=""):
+    """按《抓捕对象清单》12 列顺序造一行（列序同 data-model 的清单表头）。"""
+    cells = [seq, pid, name, role, "诈骗", evidence, unit, "民警", "", "", "", risk]
+    return "| " + " | ".join(cells) + " |"
+
+
+def _row_line_for_pid(root, relative, pid):
+    """该 P 编号数据行的 **1 基**行号；按单元格逐列判，不依赖实现的行号逻辑。"""
+    for index, line in enumerate(read(root, relative).splitlines(), 1):
+        cells = tables.split_cells(line)
+        if cells is not None and len(cells) == 12 and cells[1] == pid:
+            return index
+    raise AssertionError("找不到 %s 的行：%s" % (pid, relative))
+
+
+class LedgerLoadTest(unittest.TestCase):
+    """T007：``load_people`` / ``load_arrest`` 的读取口径。"""
+
+    def test_load_people_10_cols(self):
+        root = make_case(people=0)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        append_row(
+            root,
+            P_LEDGER,
+            p_row(
+                pid="P001",
+                name="张三",
+                role="主犯",
+                status="在逃",
+                related="L001/E003",
+                alias="张三娃",
+                object_page="02-人员档案/P001-张三.md",
+            ),
+        )
+        append_row(
+            root,
+            P_LEDGER,
+            p_row(pid="P002", name="李四", role="从犯", status="已到案"),
+        )
+        # P 编号为空的行是空白行：跳过，不占顺序。
+        append_row(root, P_LEDGER, p_row(pid="", name="空白"))
+
+        people = load_people(root)
+
+        self.assertIsInstance(people[0], Person)
+        self.assertEqual(
+            [
+                "pid",
+                "name",
+                "alias",
+                "identity",
+                "role",
+                "org",
+                "status",
+                "related",
+                "archive_link",
+            ],
+            list(Person.__dataclass_fields__),
+        )
+        self.assertEqual(
+            [
+                Person(
+                    pid="P001",
+                    name="张三",
+                    alias="张三娃",
+                    identity="嫌疑人",
+                    role="主犯",
+                    org="某单位",
+                    status="在逃",
+                    related="L001/E003",
+                    archive_link="02-人员档案/P001-张三.md",
+                ),
+                Person(
+                    pid="P002",
+                    name="李四",
+                    alias="",
+                    identity="嫌疑人",
+                    role="从犯",
+                    org="某单位",
+                    status="已到案",
+                    related="",
+                    archive_link="",
+                ),
+            ],
+            people,
+        )
+
+    def test_units_order_is_first_appearance(self):
+        root = make_case(people=0)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        for seq, pid, name, unit in (
+            ("1", "P001", "张三", "B单位"),
+            ("2", "P002", "李四", "A单位"),
+            ("3", "P003", "王五", "B单位"),
+        ):
+            insert_before(
+                root,
+                ARREST_LEDGER,
+                ARREST_BLOCK_END,
+                _arrest_line(seq=seq, pid=pid, name=name, unit=unit),
+            )
+
+        view = load_arrest(root)
+
+        # 字典序会得到 ["A单位", "B单位"]，与首次出现顺序相反：此断言防假绿。
+        self.assertEqual(["B单位", "A单位"], view.units)
+        self.assertEqual(["P001", "P002", "P003"], list(view.by_pid))
+        self.assertEqual("B单位", view.by_pid["P001"]["unit"])
+        self.assertEqual("B单位", view.by_pid["P001"]["抓捕单位"])
+
+    def test_arrest_missing_unit(self):
+        root = make_case(people=0)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        for seq, pid, name, unit, risk in (
+            ("1", "P001", "张三", "第一组", ""),
+            ("2", "P002", "李四", "", ""),
+            ("3", "P003", "王五", "第二组", "高危"),
+        ):
+            insert_before(
+                root,
+                ARREST_LEDGER,
+                ARREST_BLOCK_END,
+                _arrest_line(seq=seq, pid=pid, name=name, unit=unit, risk=risk),
+            )
+
+        view = load_arrest(root)
+
+        missing = view.by_pid["P002"]
+        self.assertIs(True, missing["unit_missing"])
+        # 「空串不在 units」用布尔比较（#013-12：不用只判非空的间接断言）。
+        self.assertEqual(False, "" in view.units)
+        self.assertEqual(["第一组", "第二组"], view.units)
+        self.assertIs(False, view.by_pid["P001"]["unit_missing"])
+        self.assertEqual("高危", view.by_pid["P003"]["risk"])
+        # line 是 1 基：与按单元格独立算出的行号逐字相等。
+        self.assertEqual(_row_line_for_pid(root, ARREST_LEDGER, "P002"), missing["line"])
+
+    def test_load_people_missing_ledger_raises(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        ledger = project_path(root, P_LEDGER)
+        os.remove(ledger)
+        self.assertEqual(False, os.path.exists(ledger))
+
+        with self.assertRaises(LoadError) as caught:
+            load_people(root)
+
+        error = caught.exception
+        self.assertEqual("LEDGER_MISSING", error.code)
+        self.assertEqual(P_LEDGER, error.file)
+        self.assertEqual(0, error.line)
+        self.assertEqual(False, error.message == "")
+
+    def test_load_people_invalid_header_raises(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        text = read(root, P_LEDGER)
+        broken = text.replace("| 别名 |", "| 别称 |", 1)
+        self.assertNotEqual(text, broken)
+        write_text(project_path(root, P_LEDGER), broken)
+
+        with self.assertRaises(LoadError) as caught:
+            load_people(root)
+
+        error = caught.exception
+        self.assertEqual("LEDGER_INVALID", error.code)
+        self.assertEqual(P_LEDGER, error.file)
+
+    def test_load_arrest_missing_list_raises(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        arrest = project_path(root, ARREST_LEDGER)
+        os.remove(arrest)
+        self.assertEqual(False, os.path.exists(arrest))
+
+        with self.assertRaises(LoadError) as caught:
+            load_arrest(root)
+
+        error = caught.exception
+        self.assertEqual("LEDGER_MISSING", error.code)
+        self.assertEqual(ARREST_LEDGER, error.file)

@@ -1,7 +1,11 @@
-"""人员档案解析（020-person-report data-model §2）。
+"""人员档案与人员数据解析（020-person-report data-model §1 / §2 / §4）。
 
-只做**纯文本解析**：入参是档案 ``.md`` 全文与项目相对路径，不读文件、不依赖
-项目根（IO 归 T007）。结构问题不抛异常，一律以 ``Warning`` 返回，由 ``check``
+``parse_archive`` 只做**纯文本解析**：入参是档案 ``.md`` 全文与项目相对路径，
+不读文件、不依赖项目根。T007 起另有两个只读加载器：``load_people`` 读人员台账、
+``load_arrest`` 读抓捕对象清单；读取失败抛 ``LoadError``（``code/file/line/message``），
+由 CLI 转成 ``{ok:false, errors:[…]}`` 与退出码 2。
+
+档案结构问题不抛异常，一律以 ``Warning`` 返回，由 ``check``
 按 code 分级：``ARCHIVE_SECTION_MISSING`` / ``ARCHIVE_TABLE_INVALID`` 阻断，
 ``AI_SUGGESTION_INCOMPLETE`` 记缺口。只有调用方传错类型才允许 ``TypeError``。
 
@@ -14,12 +18,39 @@
 """
 
 from dataclasses import dataclass, field
+import io
+import os
 import re
 
 try:
+    from scripts import validate_case
     from scripts.lib import tables
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
+    import validate_case
     from lib import tables
+
+# data-model §1 / §4：路径与表头以校验器为唯一出处（#002-06），本模块不另写一份。
+P_LEDGER = validate_case.P_LEDGER
+P_HEADER = tuple(validate_case.P_HEADER)
+ARREST_LIST = validate_case.ARREST_LIST
+ARREST_HEADER = tuple(validate_case.ARREST_HEADER)
+
+# 列名：校验器已有的直接复用，其余从表头派生（表头改名即导入报错，不静默取空）。
+P_ID = validate_case.P_ID
+P_NAME = validate_case.P_NAME
+P_ROLE = validate_case.P_ROLE
+P_STATUS = validate_case.P_STATUS
+P_ALIAS = P_HEADER[P_HEADER.index("别名")]
+P_IDENTITY = P_HEADER[P_HEADER.index("身份")]
+P_ORG = P_HEADER[P_HEADER.index("单位/组织")]
+P_RELATED = P_HEADER[P_HEADER.index("关联L/E")]
+P_ARCHIVE_LINK = P_HEADER[P_HEADER.index("对象页")]
+ARREST_P_ID = validate_case.ARREST_P_ID
+ARREST_UNIT = ARREST_HEADER[ARREST_HEADER.index("抓捕单位")]
+ARREST_RISK = ARREST_HEADER[ARREST_HEADER.index("风险")]
+
+# data-model §2.1：一级标题固定为 `# P001 姓名`；T009 用它比台账 P 编号。
+H1_RE = re.compile(r"^#\s+(P\d{3,})\s+(.+)$")
 
 # data-model §2.1：四个 `##` 大块标题逐字；缺任一 ⇒ ARCHIVE_SECTION_MISSING。
 SECTION_TITLES = ("一、人员信息", "二、涉案信息", "三、支撑抓捕", "四、支撑审讯")
@@ -65,10 +96,46 @@ ELEMENT_RE = re.compile(r"^(适用|建议|依据|推理|确认人)\s*[:：]\s*(.
 REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9])[EALM]\d{3,}(?!\d)")
 
 
+class LoadError(Exception):
+    """台账 / 清单读取失败；属性与 CLI 错误载荷（``code/file/line/message``）对齐。"""
+
+    def __init__(self, code, file, line, message):
+        Exception.__init__(self, message)
+        self.code = code
+        self.file = file
+        self.line = int(line)
+        self.message = message
+
+
+@dataclass
+class Person(object):
+    """人员台账的一行（data-model §1 的 9 个可解析列；备注不进报告）。"""
+
+    pid: str = ""
+    name: str = ""
+    alias: str = ""
+    identity: str = ""
+    role: str = ""
+    org: str = ""
+    status: str = ""
+    related: str = ""
+    archive_link: str = ""
+
+
+@dataclass
+class ArrestView(object):
+    """抓捕对象清单的投影：``units`` 按首次出现排序，``by_pid`` 按 P 编号索引。"""
+
+    units: list = field(default_factory=list)
+    by_pid: dict = field(default_factory=dict)
+
+
 @dataclass
 class Archive(object):
     """档案的可解析形态；缺块 / 缺表时对应属性为空列表 / 空字符串。"""
 
+    pid: str = ""
+    name: str = ""
     identity: list = field(default_factory=list)
     family: list = field(default_factory=list)
     accomplices: list = field(default_factory=list)
@@ -93,6 +160,19 @@ def _warning(code, source, line, field, lookup=""):
         "field": field,
         "lookup": lookup,
     }
+
+
+def _h1_identity(lines):
+    """一级标题的 ``(P 编号, 姓名)``；没有 H1 或形态不符时两者都是空串。"""
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("# "):
+            continue
+        match = H1_RE.match(stripped)
+        if match is None:
+            return "", ""
+        return match.group(1), match.group(2).strip()
+    return "", ""
 
 
 def _find_heading(lines, heading):
@@ -144,7 +224,8 @@ def _rows(lines, heading, header, source, warnings, fallback_line=0):
 def _parse_ai_block(block, source):
     """解析一条 ``>`` 建议块，返回 ``(建议 dict, None)`` 或 ``(None, warning)``。
 
-    ``block`` 是 ``(行下标, 原文行)`` 列表；首行不含 ``【AI 建议`` 的块不解析。
+    ``block`` 是 ``(行下标, 原文行)`` 列表；首行不以 ``【AI 建议`` 开头（去掉前导
+    ``>`` 与空白后）的块不解析。
     """
     first = block[0][1].strip()
     if first.startswith(">"):
@@ -237,6 +318,7 @@ def parse_archive(text, source):
     lines = text.splitlines()
     warnings = []
     archive = Archive()
+    archive.pid, archive.name = _h1_identity(lines)
 
     # 值是该大块标题的 1 基行号：小节标题缺失时作为告警行号回退值。
     section_lines = {}
@@ -295,3 +377,96 @@ def parse_archive(text, source):
     archive.ai_suggestions, ai_warnings = _ai_suggestions(lines, source)
     warnings.extend(ai_warnings)
     return archive, warnings
+
+
+# ---------------------------------------------------------------------------
+# 台账 / 抓捕对象清单加载（T007，只读）
+# ---------------------------------------------------------------------------
+
+
+def _read_text(root, relative):
+    """按项目相对路径读 UTF-8 文本；缺失 / 读不了都转 ``LoadError``。"""
+    path = os.path.join(root, *relative.split("/"))
+    if not os.path.isfile(path):
+        raise LoadError("LEDGER_MISSING", relative, 0, "文件不存在：%s" % relative)
+    try:
+        with io.open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LoadError(
+            "LEDGER_INVALID", relative, 0, "无法以 UTF-8 读取：%s" % exc
+        )
+
+
+def _require_table(text, header, relative):
+    """取逐列相等的唯一表；表头不符 / 结构坏都转 ``LEDGER_INVALID``。"""
+    try:
+        return tables.require_table(text, header)
+    except tables.TableError as exc:
+        raise LoadError(
+            "LEDGER_INVALID", relative, 0, "表头不合法或无法解析：%s" % exc
+        )
+
+
+def _row_lines(text, header, row_count):
+    """数据行的 1 基行号；扫描规则复用校验器（与 ``require_table`` 同一前提）。"""
+    numbers = list(validate_case._row_line_numbers(text, header))
+    if len(numbers) < row_count:
+        numbers.extend([0] * (row_count - len(numbers)))
+    return numbers
+
+
+def load_people(root):
+    """读人员台账，返回按台账顺序的 ``Person`` 列表；跳过 P 编号为空的行。"""
+    text = _read_text(root, P_LEDGER)
+    table = _require_table(text, P_HEADER, P_LEDGER)
+    people = []
+    for row in table.rows:
+        pid = row.get(P_ID, "").strip()
+        if not pid:
+            continue
+        people.append(
+            Person(
+                pid=pid,
+                name=row.get(P_NAME, ""),
+                alias=row.get(P_ALIAS, ""),
+                identity=row.get(P_IDENTITY, ""),
+                role=row.get(P_ROLE, ""),
+                org=row.get(P_ORG, ""),
+                status=row.get(P_STATUS, ""),
+                related=row.get(P_RELATED, ""),
+                archive_link=row.get(P_ARCHIVE_LINK, ""),
+            )
+        )
+    return people
+
+
+def load_arrest(root):
+    """读抓捕对象清单，返回 ``ArrestView``。
+
+    ``units`` 按清单首次出现顺序去重；空抓捕单位不进 ``units``，只在该行标
+    ``unit_missing=True``（T009 据此出阻断 ``ARREST_UNIT_MISSING``）。同一 P 编号
+    重复时后行覆盖前行（清单是台账的投影，按行序）。
+    """
+    text = _read_text(root, ARREST_LIST)
+    table = _require_table(text, ARREST_HEADER, ARREST_LIST)
+    lines = _row_lines(text, ARREST_HEADER, len(table.rows))
+
+    units = []
+    seen = set()
+    by_pid = {}
+    for line, row in zip(lines, table.rows):
+        pid = row.get(ARREST_P_ID, "").strip()
+        if not pid:
+            continue
+        unit = row.get(ARREST_UNIT, "").strip()
+        entry = dict(row)
+        entry["unit"] = unit
+        entry["risk"] = row.get(ARREST_RISK, "").strip()
+        entry["unit_missing"] = not unit
+        entry["line"] = line
+        by_pid[pid] = entry
+        if unit and unit not in seen:
+            seen.add(unit)
+            units.append(unit)
+    return ArrestView(units=units, by_pid=by_pid)
