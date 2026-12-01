@@ -22,6 +22,10 @@ T006 追加 ``ArchiveParseTest``：``lib.person_report_model.parse_archive`` 按
 T007 追加 ``LedgerLoadTest``：``load_people`` / ``load_arrest`` 按 data-model §1 / §4
 读台账与抓捕清单——10 列逐字段、单位按清单首次出现顺序、缺抓捕单位逐行标记、
 台账/清单缺失与表头不符转 ``LoadError``；另钉档案 H1 的 ``pid`` / ``name``。
+
+T008 追加 ``GapComputeTest``：``compute_gaps`` 把档案空字段 / 空表 / 罪名无证据 /
+台账对象页链接不一致算成非阻断缺口，每条带「找谁 / 去哪找」；档案缺失只出
+``ARCHIVE_MISSING`` 且不出阻断级 code。
 """
 
 import io
@@ -35,10 +39,11 @@ from contextlib import redirect_stderr, redirect_stdout
 
 from scripts import person_report
 from scripts.lib import tables
-from scripts.lib.constants import ARCHIVE_DIR
+from scripts.lib.constants import ARCHIVE_DIR, GAP_LOOKUP
 from scripts.lib.person_report_model import (
     LoadError,
     Person,
+    compute_gaps,
     load_arrest,
     load_people,
     parse_archive,
@@ -1015,3 +1020,185 @@ class LedgerLoadTest(unittest.TestCase):
         error = caught.exception
         self.assertEqual("LEDGER_MISSING", error.code)
         self.assertEqual(ARREST_LEDGER, error.file)
+
+
+# --- T008：缺口计算（含「找谁 / 去哪找」） ------------------------------------
+
+CORRECT_LINK = "02-人员档案/P001-张三.md"
+
+
+def _gap_person(**overrides):
+    values = {"pid": "P001", "name": "张三", "archive_link": CORRECT_LINK}
+    values.update(overrides)
+    return Person(**values)
+
+
+def _archive_with_only_missing(target):
+    """骨架中恰好 ``target`` 一行为空：其余可补字段填上，1.2 / 1.3 各一行。"""
+    text = _archive_text("P001", "张三", "主犯")
+    base, warnings = parse_archive(text, ARCHIVE_SOURCE)
+    if warnings:
+        raise AssertionError("夹具档案解析告警：%r" % (warnings,))
+    for name_key, rows in (
+        ("字段", base.identity),
+        ("项目", base.trajectory),
+        ("类型", base.contact),
+    ):
+        for row in rows:
+            name = row[name_key]
+            if name == target or row["内容"].strip():
+                continue
+            old = "| %s |  |  |" % name
+            if old not in text:
+                raise AssertionError("夹具里找不到空行：%r" % name)
+            text = text.replace(old, "| %s | 已补 | 台账 |" % name, 1)
+
+    family_header = (
+        "| 关系 | 姓名 | 身份证号 | 联系方式 | 是否同案 | 去向 | 来源 |\n"
+        "|---|---|---|---|---|---|---|\n"
+    )
+    accomplices_header = (
+        "| P编号 | 姓名 | 关系/层级 | 资金往来 | 通讯频次 | 来源 |\n"
+        "|---|---|---|---|---|---|\n"
+    )
+    for header, row in (
+        (family_header, "| 妻 | 李梅 | 110 | 13800000000 | 否 |  | 户籍 |\n"),
+        (accomplices_header, "| P002 | 李四 | 同案 | 3 笔 | 12 次 | M002 |\n"),
+    ):
+        if header not in text:
+            raise AssertionError("夹具里找不到表头：%r" % header)
+        text = text.replace(header, header + row, 1)
+    return text
+
+
+class GapComputeTest(unittest.TestCase):
+    """T008：``compute_gaps`` 的缺口口径与「找谁 / 去哪找」。"""
+
+    def test_gap_field_missing_has_lookup(self):
+        archive, warnings = parse_archive(
+            _archive_with_only_missing("身份证号"), ARCHIVE_SOURCE
+        )
+        self.assertEqual([], warnings)
+
+        gaps = compute_gaps(_gap_person(), archive, set())
+
+        # 断言恰好一条（不是只数 FIELD_MISSING），其余字段 / 空表不得误报。
+        self.assertEqual(1, len(gaps), msg="gaps=%r" % (gaps,))
+        gap = gaps[0]
+        self.assertEqual("FIELD_MISSING", gap["code"])
+        self.assertEqual(archive.source, gap["file"])
+        self.assertEqual(0, gap["line"])
+        self.assertEqual("身份证号", gap["field"])
+        self.assertEqual("找：户籍材料 / 办案人", gap["lookup"])
+
+    def test_gap_archive_missing_not_blocking(self):
+        gaps = compute_gaps(_gap_person(), None, {"E001"})
+
+        missing = [gap for gap in gaps if gap["code"] == "ARCHIVE_MISSING"]
+        self.assertEqual(1, len(missing), msg="gaps=%r" % (gaps,))
+        gap = missing[0]
+        self.assertEqual(ARCHIVE_DIR + "/P001-张三.md", gap["file"])
+        self.assertEqual("人员档案", gap["field"])
+        self.assertEqual("找：办案人 / 建人员档案", gap["lookup"])
+        self.assertNotEqual("", gap["lookup"])
+
+        # 档案缺失是非阻断缺口：不得混入阻断级 code（布尔式空断言）。
+        blocking = ("ARCHIVE_SECTION_MISSING", "ARCHIVE_TABLE_INVALID")
+        self.assertEqual([], [item for item in gaps if item["code"] in blocking])
+        # 链接正确时，整份返回值只有这一条缺口。
+        self.assertEqual(["ARCHIVE_MISSING"], [item["code"] for item in gaps])
+
+    def test_gap_evidence_gap(self):
+        archive, warnings = parse_archive(_with_ai(_ai_block()), ARCHIVE_SOURCE)
+        self.assertEqual([], warnings)
+
+        gaps = compute_gaps(_gap_person(), archive, {"E001"})
+
+        evidence = [gap for gap in gaps if gap["code"] == "EVIDENCE_GAP"]
+        self.assertEqual(1, len(evidence), msg="gaps=%r" % (gaps,))
+        self.assertEqual("证据支撑", evidence[0]["field"])
+        self.assertEqual(GAP_LOOKUP["证据支撑"], evidence[0]["lookup"])
+        self.assertEqual(archive.source, evidence[0]["file"])
+
+        # 证据表里有 E003 且合法集合含 E003 ⇒ 不出（布尔式空断言）。
+        covered, _warnings = parse_archive(_filled_archive(), ARCHIVE_SOURCE)
+        gaps = compute_gaps(_gap_person(), covered, {"E003"})
+        self.assertEqual(
+            [], [gap for gap in gaps if gap["code"] == "EVIDENCE_GAP"]
+        )
+        # 同一档案、E 编号不在合法集合 ⇒ 仍缺。
+        gaps = compute_gaps(_gap_person(), covered, {"E999"})
+        self.assertEqual(
+            1, len([gap for gap in gaps if gap["code"] == "EVIDENCE_GAP"])
+        )
+
+    def test_gap_archive_source_recorded(self):
+        archive, warnings = parse_archive(
+            _archive_text("P001", "张三", "主犯"), ARCHIVE_SOURCE
+        )
+        self.assertEqual([], warnings)
+        self.assertEqual(ARCHIVE_SOURCE, archive.source)
+
+    def test_gap_archive_link_mismatch(self):
+        expected = {
+            "code": "P_ARCHIVE_LINK_MISMATCH",
+            "file": P_LEDGER,
+            "line": 0,
+            "field": "对象页",
+            "lookup": "找：办案人 / 更正台账对象页列",
+        }
+        for link in ("", "02-人员档案/P002-李四.md"):
+            gaps = compute_gaps(_gap_person(archive_link=link), None, set())
+            mismatches = [
+                gap for gap in gaps if gap["code"] == "P_ARCHIVE_LINK_MISMATCH"
+            ]
+            self.assertEqual(1, len(mismatches), msg="link=%r gaps=%r" % (link, gaps))
+            self.assertEqual(expected, mismatches[0])
+
+        # 正确路径（首尾空白被忽略）不出。
+        for link in (CORRECT_LINK, " " + CORRECT_LINK + " "):
+            gaps = compute_gaps(_gap_person(archive_link=link), None, set())
+            self.assertEqual(
+                [], [gap for gap in gaps if gap["code"] == "P_ARCHIVE_LINK_MISMATCH"]
+            )
+
+    def test_gap_order_fixed(self):
+        # 身份行序 → 1.2 → 1.3 → 3.1 → 3.2 → 证据 → 台账链接。
+        archive, warnings = parse_archive(_with_ai(_ai_block()), ARCHIVE_SOURCE)
+        self.assertEqual([], warnings)
+        gaps = compute_gaps(_gap_person(archive_link=""), archive, set())
+
+        expected = (
+            [
+                ("FIELD_MISSING", name)
+                for name in (
+                    "别名",
+                    "性别",
+                    "出生日期",
+                    "身份证号",
+                    "户籍地",
+                    "现居住地",
+                    "籍贯",
+                    "文化程度",
+                    "职业",
+                    "照片",
+                )
+            ]
+            + [
+                ("FIELD_MISSING", "家庭成员"),
+                ("FIELD_MISSING", "同案人员"),
+            ]
+            + [
+                ("FIELD_MISSING", name)
+                for name in ("常住地", "暂住地", "工作地", "活动规律", "车辆", "常去场所")
+            ]
+            + [
+                ("FIELD_MISSING", name)
+                for name in ("手机号", "微信/QQ", "常用账户", "主要联系人")
+            ]
+            + [
+                ("EVIDENCE_GAP", "证据支撑"),
+                ("P_ARCHIVE_LINK_MISMATCH", "对象页"),
+            ]
+        )
+        self.assertEqual(expected, [(gap["code"], gap["field"]) for gap in gaps])

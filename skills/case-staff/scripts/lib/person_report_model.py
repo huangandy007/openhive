@@ -3,7 +3,8 @@
 ``parse_archive`` 只做**纯文本解析**：入参是档案 ``.md`` 全文与项目相对路径，
 不读文件、不依赖项目根。T007 起另有两个只读加载器：``load_people`` 读人员台账、
 ``load_arrest`` 读抓捕对象清单；读取失败抛 ``LoadError``（``code/file/line/message``），
-由 CLI 转成 ``{ok:false, errors:[…]}`` 与退出码 2。
+由 CLI 转成 ``{ok:false, errors:[…]}`` 与退出码 2。``compute_gaps`` 从档案与台账行
+算非阻断缺口，每条都带 ``lookup``（找谁 / 去哪找）。
 
 档案结构问题不抛异常，一律以 ``Warning`` 返回，由 ``check``
 按 code 分级：``ARCHIVE_SECTION_MISSING`` / ``ARCHIVE_TABLE_INVALID`` 阻断，
@@ -25,9 +26,11 @@ import re
 try:
     from scripts import validate_case
     from scripts.lib import tables
+    from scripts.lib.constants import ARCHIVE_DIR, GAP_LOOKUP
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
     import validate_case
     from lib import tables
+    from lib.constants import ARCHIVE_DIR, GAP_LOOKUP
 
 # data-model §1 / §4：路径与表头以校验器为唯一出处（#002-06），本模块不另写一份。
 P_LEDGER = validate_case.P_LEDGER
@@ -45,6 +48,10 @@ P_IDENTITY = P_HEADER[P_HEADER.index("身份")]
 P_ORG = P_HEADER[P_HEADER.index("单位/组织")]
 P_RELATED = P_HEADER[P_HEADER.index("关联L/E")]
 P_ARCHIVE_LINK = P_HEADER[P_HEADER.index("对象页")]
+# data-model §1：台账「对象页」是相对**台账目录**的链接；档案目录相对台账目录的
+# 前缀由 ARCHIVE_DIR 派生（#002-06：同一前提只写一处）。
+LEDGER_DIR = P_LEDGER.rsplit("/", 1)[0]
+ARCHIVE_REL_DIR = ARCHIVE_DIR[len(LEDGER_DIR) + 1 :]
 ARREST_P_ID = validate_case.ARREST_P_ID
 ARREST_UNIT = ARREST_HEADER[ARREST_HEADER.index("抓捕单位")]
 ARREST_RISK = ARREST_HEADER[ARREST_HEADER.index("风险")]
@@ -132,10 +139,14 @@ class ArrestView(object):
 
 @dataclass
 class Archive(object):
-    """档案的可解析形态；缺块 / 缺表时对应属性为空列表 / 空字符串。"""
+    """档案的可解析形态；缺块 / 缺表时对应属性为空列表 / 空字符串。
+
+    ``source`` 是档案的项目相对路径（warning 的 ``file``）。
+    """
 
     pid: str = ""
     name: str = ""
+    source: str = ""
     identity: list = field(default_factory=list)
     family: list = field(default_factory=list)
     accomplices: list = field(default_factory=list)
@@ -318,6 +329,7 @@ def parse_archive(text, source):
     lines = text.splitlines()
     warnings = []
     archive = Archive()
+    archive.source = source
     archive.pid, archive.name = _h1_identity(lines)
 
     # 值是该大块标题的 1 基行号：小节标题缺失时作为告警行号回退值。
@@ -470,3 +482,106 @@ def load_arrest(root):
             seen.add(unit)
             units.append(unit)
     return ArrestView(units=units, by_pid=by_pid)
+
+
+# ---------------------------------------------------------------------------
+# 缺口计算（T008，纯函数）
+# ---------------------------------------------------------------------------
+
+ARCHIVE_MISSING_LOOKUP = "找：办案人 / 建人员档案"
+LINK_MISMATCH_LOOKUP = "找：办案人 / 更正台账对象页列"
+
+
+def _archive_file(pid, name):
+    """档案的项目相对路径（与台账「对象页」同一文件名规则）。"""
+    return "%s/%s-%s.md" % (ARCHIVE_DIR, pid, name)
+
+
+def _row_gaps(rows, name_key, source):
+    """逐行：``内容`` 为空且字段名在 ``GAP_LOOKUP`` 里才成缺口。"""
+    gaps = []
+    for row in rows:
+        name = (row.get(name_key) or "").strip()
+        content = (row.get("内容") or "").strip()
+        lookup = GAP_LOOKUP.get(name)
+        if content == "" and lookup is not None:
+            gaps.append(_warning("FIELD_MISSING", source, 0, name, lookup))
+    return gaps
+
+
+def _empty_table_gaps(rows, source, name):
+    """整表为空（1.2 家庭成员 / 1.3 同案人员）⇒ 一条缺口。"""
+    if rows:
+        return []
+    return [_warning("FIELD_MISSING", source, 0, name, GAP_LOOKUP[name])]
+
+
+def _evidence_gaps(archive, evidence_ids):
+    """有「可能涉嫌罪名」建议、却无任何证据 E 编号落在合法集合里 ⇒ 一条缺口。"""
+    suggestions = [
+        item
+        for item in archive.ai_suggestions
+        if item.get("topic") == "可能涉嫌罪名"
+    ]
+    if not suggestions:
+        return []
+    covered = any(
+        (row.get("E编号") or "").strip() in evidence_ids for row in archive.evidence
+    )
+    if covered:
+        return []
+    return [
+        _warning(
+            "EVIDENCE_GAP",
+            archive.source,
+            suggestions[0].get("line", 0),
+            "证据支撑",
+            GAP_LOOKUP["证据支撑"],
+        )
+    ]
+
+
+def _link_gaps(person):
+    """台账「对象页」列（相对台账目录）必须等于档案实际文件名。"""
+    expected = "%s/%s-%s.md" % (ARCHIVE_REL_DIR, person.pid, person.name)
+    if person.archive_link.strip() == expected:
+        return []
+    return [
+        _warning(
+            "P_ARCHIVE_LINK_MISMATCH",
+            P_LEDGER,
+            0,
+            "对象页",
+            LINK_MISMATCH_LOOKUP,
+        )
+    ]
+
+
+def compute_gaps(person, archive, evidence_ids):
+    """返回一个人物的全部**非阻断**缺口（data-model §2.4，FR-004）。
+
+    每条都带 ``lookup``（找谁 / 去哪找）。``archive is None`` 时只出
+    ``ARCHIVE_MISSING``（外加台账链接缺口）；阻断类问题不在这里重复——它们由
+    ``check`` 从 ``parse_archive`` 的 warnings 按 code 分流。顺序固定：
+    1.1 行序 → 1.2 → 1.3 → 3.1 行序 → 3.2 行序 → 证据 → 台账链接。
+    """
+    gaps = []
+    if archive is None:
+        gaps.append(
+            _warning(
+                "ARCHIVE_MISSING",
+                _archive_file(person.pid, person.name),
+                0,
+                "人员档案",
+                ARCHIVE_MISSING_LOOKUP,
+            )
+        )
+    else:
+        gaps.extend(_row_gaps(archive.identity, "字段", archive.source))
+        gaps.extend(_empty_table_gaps(archive.family, archive.source, "家庭成员"))
+        gaps.extend(_empty_table_gaps(archive.accomplices, archive.source, "同案人员"))
+        gaps.extend(_row_gaps(archive.trajectory, "项目", archive.source))
+        gaps.extend(_row_gaps(archive.contact, "类型", archive.source))
+        gaps.extend(_evidence_gaps(archive, evidence_ids))
+    gaps.extend(_link_gaps(person))
+    return gaps
