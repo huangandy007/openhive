@@ -11,14 +11,21 @@ T001 只钉夹具本身（``test_fixture_smoke``）：``init_case`` 退出 0、�
 
 T004 追加 ``test_fixture_archive_skeleton_matches_template``：``assets/人员档案.template.md``
 的标题行与表头行必须逐字出现在夹具生成的 ``P001-张三.md`` 里（模板与夹具同一骨架）。
+
+T005 追加 ``Migrate8To10Test``：``migrate`` 把 8 列台账机械升级为 10 列（表头逐字、
+数据行只多两个空单元格）、二次运行 skipped 且字节不变、坏表头退出 2 零写入。
 """
 
+import io
+import json
 import os
 import re
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 
+from scripts import person_report
 from scripts.lib import tables
 from scripts.lib.constants import ARCHIVE_DIR
 from scripts.tests.validate_fixtures import (
@@ -41,6 +48,30 @@ ARCHIVE_TEMPLATE = os.path.join(SKILL_DIR, "assets", "人员档案.template.md")
 TABLE_SEPARATOR = re.compile(r"^\|(?: *:?-+:? *\|)+$")
 
 NAMES = ("张三", "李四", "王五", "赵六", "钱七", "孙八")
+
+# 逐字表头，不引用实现常量（020 data-model §1 / contract §3）。
+HEADER_8 = (
+    "P编号",
+    "姓名",
+    "身份",
+    "角色/层级",
+    "单位",
+    "状态",
+    "关联L/E",
+    "备注",
+)
+HEADER_10 = (
+    "P编号",
+    "姓名",
+    "别名",
+    "身份",
+    "角色/层级",
+    "单位/组织",
+    "状态",
+    "关联L/E",
+    "对象页",
+    "备注",
+)
 
 
 def _name_for(index):
@@ -188,6 +219,68 @@ def read(root, relative):
     return read_text(project_path(root, relative))
 
 
+def _read_bytes(path):
+    with io.open(path, "rb") as handle:
+        return handle.read()
+
+
+def _table_line(cells):
+    return "| " + " | ".join(cells) + " |"
+
+
+def _downgrade_to_8(root):
+    """把夹具的 10 列台账改成旧 8 列，返回旧格式的数据行（元组列表）。"""
+    lines = read(root, P_LEDGER).splitlines()
+    out = []
+    old_rows = []
+    index = 0
+    while index < len(lines):
+        cells = tables.split_cells(lines[index])
+        is_new_header = (
+            cells == HEADER_10
+            and index + 1 < len(lines)
+            and tables.is_separator(lines[index + 1])
+        )
+        if not is_new_header:
+            out.append(lines[index])
+            index += 1
+            continue
+        out.append(_table_line(HEADER_8))
+        out.append("|" + "|".join(["---"] * len(HEADER_8)) + "|")
+        index += 2
+        while index < len(lines):
+            cells = tables.split_cells(lines[index])
+            if cells is None:
+                break
+            if len(cells) != len(HEADER_10):
+                raise AssertionError("台账数据行不是 10 列：%r" % (cells,))
+            old = (
+                cells[0],
+                cells[1],
+                cells[3],
+                cells[4],
+                cells[5],
+                cells[6],
+                cells[7],
+                cells[9],
+            )
+            old_rows.append(old)
+            out.append(_table_line(old))
+            index += 1
+    write_text(project_path(root, P_LEDGER), "\n".join(out) + "\n")
+    return old_rows
+
+
+def call_migrate(root, extra=None):
+    argv = ["migrate", "--root", root, "--json"]
+    if extra:
+        argv.extend(extra)
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = person_report.main(argv)
+    return code, json.loads(out.getvalue()), err.getvalue()
+
+
 def _skeleton_lines(text):
     """模板骨架：所有 `## `/`### ` 标题行与表头行（`|` 开头且下一行是分隔行）。"""
     lines = text.splitlines()
@@ -266,3 +359,73 @@ class FixtureSmokeTest(unittest.TestCase):
         }
         missing = [line for line in skeleton if line not in fixture_lines]
         self.assertEqual([], missing, "模板骨架行不在夹具里：%r" % missing)
+
+
+class Migrate8To10Test(unittest.TestCase):
+    """T005：``migrate`` 只做 8 列 → 10 列机械升级，不改语义。"""
+
+    def test_migrate_8_to_10(self):
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        old_rows = _downgrade_to_8(root)
+        self.assertEqual(2, len(old_rows))
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual([P_LEDGER], payload["written"])
+        self.assertEqual([], payload["skipped"])
+        self.assertEqual([], payload["errors"])
+
+        text = read(root, P_LEDGER)
+        header_lines = [
+            line for line in text.splitlines() if tables.split_cells(line) == HEADER_10
+        ]
+        self.assertEqual([_table_line(HEADER_10)], header_lines)
+
+        table = tables.find_table(text, HEADER_10)
+        self.assertIsNotNone(table)
+        expected = [
+            (old[0], old[1], "", old[2], old[3], old[4], old[5], old[6], "", old[7])
+            for old in old_rows
+        ]
+        actual = [tuple(row[column] for column in HEADER_10) for row in table.rows]
+        self.assertEqual(expected, actual)
+
+    def test_migrate_idempotent(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _downgrade_to_8(root)
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual([P_LEDGER], payload["written"])
+        ledger = project_path(root, P_LEDGER)
+        upgraded = _read_bytes(ledger)
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual([], payload["written"])
+        self.assertEqual([P_LEDGER], payload["skipped"])
+        self.assertEqual([], payload["errors"])
+        self.assertEqual(upgraded, _read_bytes(ledger))
+
+    def test_migrate_bad_header_exit2(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        ledger = project_path(root, P_LEDGER)
+        text = read(root, P_LEDGER)
+        broken = text.replace("| 别名 |", "| 别称 |", 1)
+        self.assertNotEqual(text, broken)
+        write_text(ledger, broken)
+        before = _read_bytes(ledger)
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual([], payload["written"])
+        self.assertEqual([], payload["skipped"])
+        self.assertEqual(1, len(payload["errors"]))
+        self.assertEqual("LEDGER_INVALID", payload["errors"][0]["code"])
+        self.assertEqual(before, _read_bytes(ledger))
