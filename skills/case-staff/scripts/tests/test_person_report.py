@@ -1699,6 +1699,17 @@ class RenderCommandTest(unittest.TestCase):
             False,
             os.path.exists(project_path(root, "%s/P002-李四.md" % OBJECT_DIR)),
         )
+        # 本任务只写对象页：主档与 Word 都不产出（T013 / T015 才接）。
+        self.assertEqual(
+            False,
+            os.path.exists(
+                project_path(root, "专案协同/07-抓捕筹备/05-人员研判报告.md")
+            ),
+        )
+        object_dir = project_path(root, OBJECT_DIR)
+        self.assertEqual(
+            0, len([name for name in os.listdir(object_dir) if name.endswith(".docx")])
+        )
 
     def test_render_blocked_writes_nothing(self):
         root = make_case(people=1)
@@ -1772,14 +1783,20 @@ class RenderCommandTest(unittest.TestCase):
         self.assertEqual(before, _snapshot(root))
 
     def test_render_warnings_carry_gaps(self):
-        root = make_case(people=1)
+        root = make_case(people=2)
         self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        # P002 无档案 ⇒ 它的 ARCHIVE_MISSING 不得混进 P001 的回执 warnings。
+        os.remove(project_path(root, "%s/P002-李四.md" % ARCHIVE_DIR))
 
         code, payload, stderr = call_render(root, ["--person", "P001"])
 
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
         warnings = payload["warnings"]
         self.assertNotEqual([], warnings)
+        # 只渲染 P001：未选中人员的缺口（P002 的 ARCHIVE_MISSING）不得混入。
+        self.assertEqual(
+            False, any(w["code"] == "ARCHIVE_MISSING" for w in warnings)
+        )
         # 每条 warning 都带 code / file（不是空壳）。
         self.assertEqual([], [w for w in warnings if not w.get("code")])
         self.assertEqual([], [w for w in warnings if not w.get("file")])
@@ -1815,3 +1832,47 @@ class RenderCommandTest(unittest.TestCase):
         self.assertEqual(0, payload["errors"][0]["line"])
         # 零写入：目录（含目录项）与全部文件字节前后相等。
         self.assertEqual(before, _snapshot(root))
+
+    def test_render_partial_write_reports_written(self):
+        # 契约 §2 行为 5：中途失败时已写文件保留，回执列出 written。
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        original = person_report.fsops.atomic_write
+        calls = []
+
+        def flaky(path, text):
+            calls.append(path)
+            if len(calls) == 2:
+                raise IOError("boom")
+            return original(path, text)
+
+        person_report.fsops.atomic_write = flaky
+        try:
+            code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+        finally:
+            person_report.fsops.atomic_write = original
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        self.assertEqual("WRITE_FAILED", payload["errors"][0]["code"])
+        self.assertEqual(0, payload["errors"][0]["line"])
+        expected = "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md"
+        # 精确列表：第 1 个已落盘并如实回执，第 2 个不出现。
+        self.assertEqual([expected], payload["written"])
+        self.assertEqual(True, os.path.isfile(project_path(root, expected)))
+
+
+class EmitTextModeTest(unittest.TestCase):
+    """T011 fix：文本模式按命令分派后，内部异常载荷不得因缺键崩溃。"""
+
+    def test_emit_check_internal_error_text_mode(self):
+        payload = person_report._error_payload("INTERNAL_ERROR", "boom")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            person_report.emit(payload, False, command="check")
+
+        text = err.getvalue()
+        # 非空断言 + 两条精确子串：既证明没抛 KeyError，也证明错误真的落了盘。
+        self.assertNotEqual("", text)
+        self.assertEqual(True, "[INTERNAL_ERROR]" in text)
+        self.assertEqual(True, "boom" in text)

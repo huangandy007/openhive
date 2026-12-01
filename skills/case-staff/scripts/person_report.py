@@ -568,11 +568,10 @@ def run_render(args):
 
     date = args.date or datetime.date.today().isoformat()
     plans = []
-    warnings = []
     for person in selected:
         archive, person_findings = states[person.pid]
-        gaps = [item for item in person_findings if item["code"] not in BLOCKING_CODES]
-        warnings.extend(_classify(person_findings)[1])
+        # 一次分类同源产出缺口与回执 warnings（不再手筛 BLOCKING_CODES）。
+        _errors_i, warnings_i = _classify(person_findings)
         relative = "%s/%s" % (
             OBJECT_DIR,
             archive_file_name(person.pid, person.name),
@@ -584,12 +583,31 @@ def run_render(args):
                 relative,
                 "对象页路径越出项目根：%s" % relative,
             )
-        plans.append((relative, target, render_object_page(person, archive, gaps, date)))
+        text = render_object_page(person, archive, warnings_i, date)
+        plans.append((relative, target, text, warnings_i))
 
+    # 回执只覆盖真正写成的文件：中途失败时已写文件与对应 warnings 保留，后续不报。
     written = []
-    for relative, target, text in plans:
-        fsops.atomic_write(target, text)
+    warnings = []
+    for relative, target, text, warnings_i in plans:
+        try:
+            fsops.atomic_write(target, text)
+        except Exception as exc:  # noqa: BLE001 - 契约 §2 行为 5：已写文件保留
+            return 2, _render_payload(
+                False,
+                written,
+                warnings,
+                [
+                    {
+                        "code": "WRITE_FAILED",
+                        "file": relative,
+                        "line": 0,
+                        "message": "%s: %s" % (type(exc).__name__, exc),
+                    }
+                ],
+            )
         written.append(relative)
+        warnings.extend(warnings_i)
     return 0, _render_payload(True, written, warnings)
 
 
@@ -659,7 +677,8 @@ def _emit_check(payload):
                 item.get("message", ""),
             ),
         )
-    for item in payload["warnings"]:
+    # 内部异常载荷（``_error_payload``）没有 ``warnings`` 键，这里必须容缺。
+    for item in payload.get("warnings", []):
         _write_stream(
             sys.stdout,
             "- [%s] %s:%d %s %s\n"
@@ -698,7 +717,7 @@ def _emit_render(payload):
         _write_stream(sys.stderr, line)
 
 
-def emit(command, payload, as_json, dry_run=False):
+def emit(payload, as_json, dry_run=False, command=None):
     # Ruling 24：按子命令显式分派，不靠载荷里有没有某个键来猜。
     if as_json:
         _write_stream(
@@ -740,10 +759,10 @@ def main(argv=None):
             "INTERNAL_ERROR", "%s: %s" % (type(exc).__name__, exc)
         )
     emit(
-        args.command,
         payload,
         getattr(args, "json", False),
         getattr(args, "dry_run", False),
+        command=args.command,
     )
     return code
 
