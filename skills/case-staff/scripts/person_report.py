@@ -555,10 +555,11 @@ def _selected_people(people, requested):
 
 
 def _case_name(root):
-    """《案件信息》表里「案件名称」的第二列；文件缺失 / 读不了 / 为空 ⇒ 空串。
+    """《案件信息》``## 基本信息`` 段内「案件名称」的第二列。
 
-    主档 H1 与封面用它（空案名由 ``render_main_doc`` 兜成「—」）。逐行按
-    ``tables.split_cells`` 切分，取首列恰为「案件名称」的首个非空第二列。
+    只在段首到下一个 ``## `` 标题之间找**首个**首列为「案件名称」的行；该行第二列
+    为空或段内没有该行 ⇒ 空串（不向后扫，段外同名行一律不采用）。文件缺失 / 读不了
+    同样返回空串。主档 H1 与封面用它（空案名由 ``render_main_doc`` 兜成「—」）。
     """
     path = os.path.join(root, *validate_case.CASE_INFO.split("/"))
     try:
@@ -566,13 +567,18 @@ def _case_name(root):
             text = handle.read()
     except (OSError, UnicodeDecodeError):
         return ""
+    in_section = False
     for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_section = stripped == "## 基本信息"
+            continue
+        if not in_section:
+            continue
         cells = tables.split_cells(line)
         if cells is None or len(cells) < 2 or cells[0] != "案件名称":
             continue
-        value = cells[1].strip()
-        if value:
-            return value
+        return cells[1].strip()
     return ""
 
 

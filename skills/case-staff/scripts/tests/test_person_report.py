@@ -52,6 +52,7 @@ from scripts.lib.person_report_model import (
     render_object_page,
 )
 from scripts.tests.validate_fixtures import (
+    CASE_INFO,
     P_LEDGER,
     append_row,
     arrest_row,
@@ -1923,7 +1924,7 @@ class RenderCommandTest(unittest.TestCase):
             False,
             os.path.exists(project_path(root, "%s/P002-李四.md" % OBJECT_DIR)),
         )
-        # 本任务只写对象页：主档与 Word 都不产出（T013 / T015 才接）。
+        # 带 --person 不产主档（T013 起全案才产）。
         self.assertEqual(
             False,
             os.path.exists(
@@ -2027,6 +2028,47 @@ class RenderCommandTest(unittest.TestCase):
                 _contains_block(main_lines, _strip_page_scaffold(page)),
                 msg=pid,
             )
+
+    def test_case_name_scoped_to_basic_info_section(self):
+        # Ruling 26：案名只在 `## 基本信息` 段内找；段内案名为空不得向后扫。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        text = read(root, CASE_INFO)
+        empty = text.replace("| 案件名称 | 测试案件 |", "| 案件名称 |  |", 1)
+        self.assertNotEqual(text, empty)
+        write_text(
+            project_path(root, CASE_INFO),
+            empty.rstrip("\n") + "\n\n| 案件名称 | 后置案名 |\n",
+        )
+
+        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        main_text = read(root, "专案协同/07-抓捕筹备/05-人员研判报告.md")
+        # 段内为空 ⇒ 空案名，主档 H1 无案名前缀（不得取到文末的「后置案名」）。
+        self.assertEqual("# 人员研判报告", main_text.splitlines()[0])
+        self.assertEqual(False, "后置案名" in main_text)
+
+    def test_case_name_ignores_rows_before_basic_info(self):
+        # 基本信息之前（段外）的同名行是诱饵，不得被采用。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        text = read(root, CASE_INFO)
+        marker = "## 基本信息"
+        self.assertEqual(1, text.count(marker))
+        write_text(
+            project_path(root, CASE_INFO),
+            text.replace(
+                marker, "| 案件名称 | 冒名案件 |\n\n" + marker, 1
+            ),
+        )
+
+        code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        main_text = read(root, "专案协同/07-抓捕筹备/05-人员研判报告.md")
+        self.assertEqual("# 测试案件人员研判报告", main_text.splitlines()[0])
+        self.assertEqual(False, "冒名案件" in main_text)
 
     def test_main_doc_only_once_footer(self):
         root = make_case(people=2)
