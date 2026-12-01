@@ -16,6 +16,7 @@ import tempfile
 import unittest
 
 from scripts.lib import tables
+from scripts.lib.constants import ARCHIVE_DIR
 from scripts.tests.validate_fixtures import (
     P_LEDGER,
     append_row,
@@ -30,7 +31,6 @@ from scripts.tests.validate_fixtures import (
 
 ARREST_LEDGER = "专案协同/07-抓捕筹备/00-抓捕对象清单.md"
 ARREST_BLOCK_END = "<!-- AUTO:END 抓捕对象 -->"
-ARCHIVE_DIR = "专案协同/06-人员与组织/02-人员档案"
 
 NAMES = ("张三", "李四", "王五", "赵六", "钱七", "孙八")
 

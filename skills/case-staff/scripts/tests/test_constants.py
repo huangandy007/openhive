@@ -154,5 +154,60 @@ class NamingConstantsTest(unittest.TestCase):
                 self.assertIn(marker, line)
 
 
+class PersonReportConstantsTest(unittest.TestCase):
+    """020 人员研判报告：路径字面量与缺口映射（data-model §2.1/§2.4，research R13）。
+
+    路径逐字钉住（生成器与校验器共用）；``GAP_LOOKUP`` 只钉结构与必覆盖字段，
+    未命中一律留给取用方 ``get(field, "找办案人核实")``——常量里不写兜底逻辑。
+    """
+
+    REQUIRED_GAP_FIELDS = (
+        "身份证号",
+        "户籍地",
+        "现居住地",
+        "籍贯",
+        "文化程度",
+        "职业",
+        "家庭成员",
+        "手机号",
+        "车辆",
+        "证据缺口",
+    )
+
+    def test_report_paths_are_the_contract_literals(self):
+        self.assertEqual("专案协同/07-抓捕筹备", constants.REPORT_DIR)
+        self.assertEqual("专案协同/07-抓捕筹备/04-对象资料", constants.OBJECT_DIR)
+        self.assertEqual("05-人员研判报告.md", constants.MAIN_DOC_NAME)
+        self.assertEqual("专案协同/06-人员与组织/02-人员档案", constants.ARCHIVE_DIR)
+
+    def test_object_dir_sits_under_report_dir_and_main_doc_is_a_bare_filename(self):
+        self.assertEqual(constants.REPORT_DIR + "/04-对象资料", constants.OBJECT_DIR)
+        self.assertEqual(False, "/" in constants.MAIN_DOC_NAME)
+        self.assertEqual(False, "\\" in constants.MAIN_DOC_NAME)
+
+    def test_gap_lookup_is_a_dict_covering_the_required_fields(self):
+        self.assertEqual(True, isinstance(constants.GAP_LOOKUP, dict))
+        for field in self.REQUIRED_GAP_FIELDS:
+            with self.subTest(field=field):
+                self.assertIn(field, constants.GAP_LOOKUP)
+                text = constants.GAP_LOOKUP[field]
+                self.assertEqual(str, type(text))
+                self.assertEqual(True, text.strip() != "", "%s 的文案为空" % field)
+
+    def test_every_gap_entry_is_filled_and_stable_on_repeat_lookup(self):
+        # 同一 key 每次同一句（幂等）：表是静态字面量，重复取必须相等。
+        for field, text in constants.GAP_LOOKUP.items():
+            with self.subTest(field=field):
+                self.assertEqual(str, type(field))
+                self.assertEqual(True, field.strip() != "")
+                self.assertEqual(str, type(text))
+                self.assertEqual(True, text.strip() != "")
+                self.assertEqual(text, constants.GAP_LOOKUP[field])
+
+    def test_unknown_gap_fields_are_left_to_the_caller(self):
+        # 常量不兜底：未命中返回 None，取用方自己写「找办案人核实」。
+        self.assertIsNone(constants.GAP_LOOKUP.get("确认无此字段"))
+
+
 if __name__ == "__main__":
     unittest.main()
