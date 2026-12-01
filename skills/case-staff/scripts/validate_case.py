@@ -77,7 +77,10 @@ A_HEADER = (
 T_HEADER = ("T编号", "任务", "责任人", "期限", "状态", "来源", "反馈", "备注")
 L_HEADER = ("L编号", "发现日期", "线索内容", "来源", "状态", "下一步", "转研判A", "备注")
 V_HEADER = ("V编号", "日期", "对应L", "核实内容", "结果", "依据E", "回写", "备注")
-P_HEADER = ("P编号", "姓名", "身份", "角色/层级", "单位", "状态", "关联L/E", "备注")
+P_HEADER = (
+    "P编号", "姓名", "别名", "身份", "角色/层级", "单位/组织",
+    "状态", "关联L/E", "对象页", "备注",
+)
 O_HEADER = ("O编号", "名称", "类型", "上级O", "涉及人员P", "备注")
 # 印证行必须同时挂线索与证据；收口写入（closeout）复用这一条前提（#002-06）。
 V_REQUIRED_COLUMNS = ("对应L", "依据E")
@@ -162,10 +165,13 @@ M_STATUS = M_HEADER[6]
 T_ID = T_HEADER[0]
 T_DEADLINE = T_HEADER[3]
 T_STATUS = T_HEADER[4]
-P_ID = P_HEADER[0]
-P_NAME = P_HEADER[1]
-P_ROLE = P_HEADER[3]
-P_STATUS = P_HEADER[5]
+# 人员台账列名一律按名从表头派生（#002-06）：行字典按列名取值，位置硬编码在
+# 「姓名」后插入「别名」后就会把「身份」当角色。常量存的是**列名**，外层 index
+# 只用来钉住该列仍在表头里（改名即导入报错，不静默取到空串）。
+P_ID = P_HEADER[P_HEADER.index("P编号")]
+P_NAME = P_HEADER[P_HEADER.index("姓名")]
+P_ROLE = P_HEADER[P_HEADER.index("角色/层级")]
+P_STATUS = P_HEADER[P_HEADER.index("状态")]
 # 摘录台账 Z 的列名同样从表头常量派生（#002-06：同一前提只留一处）。
 Z_M_REF = Z_HEADER[1]
 Z_TYPE = Z_HEADER[2]

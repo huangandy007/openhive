@@ -95,8 +95,9 @@ def digest_for(root, relative, header, id_column, token):
     return fingerprint.source_digest(lines)
 
 
-def p_row(pid="P001", name="张三", role="主犯", related="E001"):
-    cells = [pid, name, "嫌疑人", role, "某单位", "在逃", related, ""]
+def p_row(pid="P001", name="张三", role="主犯", related="E001", alias="", object_page=""):
+    # 10 列顺序与 ``validate_case.P_HEADER`` 一致（020 data-model §1）。
+    cells = [pid, name, alias, "嫌疑人", role, "某单位", "在逃", related, object_page, ""]
     return "| " + " | ".join(cells) + " |"
 
 

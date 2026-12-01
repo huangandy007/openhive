@@ -1838,7 +1838,7 @@ class LedgerPlanTest(ApplyTestBase):
                     "P001",
                     姓名="李四",
                     身份="涉案人员（待定）",
-                    单位="甲公司",
+                    **{"单位/组织": "甲公司"},
                     状态="待定",
                 )
             ],
@@ -1847,11 +1847,15 @@ class LedgerPlanTest(ApplyTestBase):
             items=[self.draft_item()],
             ledger=[
                 self.ledger_decision(
-                    "P", 姓名="李四", 身份="涉案人员（待定）", 单位="乙公司", 状态="待定"
+                    "P",
+                    姓名="李四",
+                    身份="涉案人员（待定）",
+                    **{"单位/组织": "乙公司"},
+                    状态="待定"
                 )
             ],
         )
-        self.assertEqual("乙公司", manifest["ledger"][0]["fields"]["单位"])
+        self.assertEqual("乙公司", manifest["ledger"][0]["fields"]["单位/组织"])
 
     def test_plan_draft_mode_has_empty_ledger(self):
         status, payload = self.call_plan(None)

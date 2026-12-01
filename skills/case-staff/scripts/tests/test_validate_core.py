@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 from scripts import validate_case
+from scripts.lib import tables
 from scripts.tests.validate_fixtures import (
     A_LEDGER,
     CASE_INFO,
@@ -73,6 +74,34 @@ class FilesAndTablesTest(ValidateTestBase):
         payload = self.run_with_errors()
         self.assert_only_codes(payload, {"TABLE_INVALID"})
         self.assertEqual(E_LEDGER, payload["errors"][0]["file"])
+
+
+class PersonLedgerColumnsTest(unittest.TestCase):
+    """台账扩为 10 列后，取列必须按名而不是按位置（020 T003）。"""
+
+    # 10 个单元格逐字按 data-model §1 的列序写死（不从 P_HEADER 反推，避免自证）：
+    # 别名插在「姓名」之后，把原来的 P_HEADER[3]=角色/层级 挤到索引 4。
+    ROW = (
+        "| P001 | 张三 | 小张 | 嫌疑人 | 主犯 | 某单位 | 在逃 | E001、L001 "
+        "| 02-人员档案/P001-张三.md | 备注 |"
+    )
+
+    def test_role_column_survives_alias_insert(self):
+        text = "\n".join(
+            (
+                "# 人员台账",
+                "",
+                "| " + " | ".join(validate_case.P_HEADER) + " |",
+                "| " + " | ".join(["---"] * len(validate_case.P_HEADER)) + " |",
+                self.ROW,
+                "",
+            )
+        )
+        rows = tables.require_table(text, validate_case.P_HEADER).rows
+        self.assertEqual(1, len(rows))
+        self.assertEqual("主犯", rows[0][validate_case.P_ROLE])
+        self.assertEqual("角色/层级", validate_case.P_ROLE)
+        self.assertEqual("状态", validate_case.P_STATUS)
 
 
 class ReferenceTest(ValidateTestBase):

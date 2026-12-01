@@ -173,8 +173,9 @@ def v_row_at(vid, date, result="证实", content="核实内容"):
     return "| " + " | ".join(cells) + " |"
 
 
-def p_row_at(pid, name, status, related=""):
-    cells = [pid, name, "嫌疑人", "主犯", "某单位", status, related, ""]
+def p_row_at(pid, name, status, related="", alias="", object_page=""):
+    # 10 列顺序与 ``validate_case.P_HEADER`` 一致（020 data-model §1）。
+    cells = [pid, name, alias, "嫌疑人", "主犯", "某单位", status, related, object_page, ""]
     return "| " + " | ".join(cells) + " |"
 
 

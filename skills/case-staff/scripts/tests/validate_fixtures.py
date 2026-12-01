@@ -193,8 +193,17 @@ def t_row(tid="T001", status="待办", source="口头部署", deadline="持续")
     return "| " + " | ".join(cells) + " |"
 
 
-def p_row(pid="P001", name="张三", role="主犯", status="在逃", related=""):
-    cells = [pid, name, "嫌疑人", role, "某单位", status, related, ""]
+def p_row(
+    pid="P001",
+    name="张三",
+    role="主犯",
+    status="在逃",
+    related="",
+    alias="",
+    object_page="",
+):
+    # 10 列顺序与 ``validate_case.P_HEADER`` 一致（020 data-model §1）。
+    cells = [pid, name, alias, "嫌疑人", role, "某单位", status, related, object_page, ""]
     return "| " + " | ".join(cells) + " |"
 
 

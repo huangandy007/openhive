@@ -1407,9 +1407,9 @@ def _ledger_fields_match(row, fields, header, id_column):
 
 
 def _same_person(row, fields):
-    """同名判定：双方都填了「单位」且不同 ⇒ 视为同名不同人（规则：备注/单位区分）。"""
-    provided = (fields.get("单位") or "").strip()
-    existing = (row.get("单位") or "").strip()
+    """同名判定：双方都填了「单位/组织」且不同 ⇒ 视为同名不同人（规则：备注/单位区分）。"""
+    provided = (fields.get("单位/组织") or "").strip()
+    existing = (row.get("单位/组织") or "").strip()
     if provided and existing and provided != existing:
         return False
     return True
@@ -1458,7 +1458,7 @@ def _duplicate_people_errors(rows, root, decisions_ref):
                 )
             )
             break
-        key = (name, (fields.get("单位") or "").strip())
+        key = (name, (fields.get("单位/组织") or "").strip())
         if key in seen:
             errors.append(
                 _finding(
