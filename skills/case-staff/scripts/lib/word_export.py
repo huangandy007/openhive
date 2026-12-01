@@ -11,8 +11,9 @@
 3. 读报告的 ``resolved_fonts``（真实形状 ``{角色: {"used", "installed"}}``），
    任一条 ``installed is False`` ⇒ ``FONT_FALLBACK``；报告缺失 / 不可解析 /
    形状不符 ⇒ 一条「无法核验」的 ``FONT_FALLBACK``（fail-closed）。
-4. python-docx 后处理：所有 section 设 A4（210×297mm）；所有表格单元格字体
-   ``仿宋_GB2312`` 14pt（含 eastAsia）；表头行加粗居中。
+4. python-docx 后处理：所有 section 设 A4（210×297mm）；所有表格单元格
+   eastAsia ``仿宋_GB2312``、ascii/hAnsi ``Times New Roman``、14pt；表头行
+   加粗居中。
 5. ``os.replace`` 原子落盘；``finally`` 清理同目录所有 ``.openhive-word-`` 临时文件。
 
 临时文件与目标同目录，失败时目标文件不出现、不留半成品。
@@ -32,6 +33,7 @@ from docx.shared import Mm, Pt
 PAGE_WIDTH = Mm(210)
 PAGE_HEIGHT = Mm(297)
 TABLE_FONT_NAME = "仿宋_GB2312"
+TABLE_LATIN_FONT = "Times New Roman"
 TABLE_FONT_SIZE = Pt(14)
 TIMEOUT_SECONDS = 120
 TEMP_PREFIX = ".openhive-word-"
@@ -183,7 +185,9 @@ def _postprocess(source, target):
             for cell in row.cells:
                 for paragraph in cell.paragraphs:
                     for run in paragraph.runs:
-                        run.font.name = TABLE_FONT_NAME
+                        # 西文/数字走 ascii/hAnsi（Times New Roman），中文走
+                        # eastAsia（仿宋_GB2312）——FR-022 的两条硬指标。
+                        run.font.name = TABLE_LATIN_FONT
                         run.font.size = TABLE_FONT_SIZE
                         run._element.get_or_add_rPr().get_or_add_rFonts().set(
                             qn("w:eastAsia"), TABLE_FONT_NAME

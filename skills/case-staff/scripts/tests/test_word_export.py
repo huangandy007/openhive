@@ -193,10 +193,11 @@ class WordExportTest(unittest.TestCase):
             for cell in row.cells:
                 for paragraph in cell.paragraphs:
                     for run in paragraph.runs:
-                        east_asian = run._element.rPr.rFonts.get(qn("w:eastAsia"))
-                        self.assertEqual(run.font.name, "仿宋_GB2312")
+                        rfonts = run._element.rPr.rFonts
+                        self.assertEqual(rfonts.get(qn("w:ascii")), "Times New Roman")
+                        self.assertEqual(rfonts.get(qn("w:hAnsi")), "Times New Roman")
+                        self.assertEqual(rfonts.get(qn("w:eastAsia")), "仿宋_GB2312")
                         self.assertEqual(run.font.size, Pt(14))
-                        self.assertEqual(east_asian, "仿宋_GB2312")
                         if row_index == 0:
                             self.assertTrue(run.bold)
                     if row_index == 0:
