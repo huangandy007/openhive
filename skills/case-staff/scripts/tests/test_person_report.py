@@ -2407,10 +2407,63 @@ class RenderCommandTest(unittest.TestCase):
         self.assertEqual("WORD_HELPER_MISSING", error["code"])
         self.assertEqual("", error["file"])
         self.assertEqual(0, error["line"])
-        self.assertNotEqual("", error["message"])
+        # #006-22：不用「非空」敷衍——message 必须同时点名两个缺失 helper。
+        self.assertEqual(
+            True,
+            "md_to_word.py" in error["message"]
+            and "docx_formatter.py" in error["message"],
+            msg=error["message"],
+        )
         for relative in md_expected:
             self.assertEqual(True, os.path.isfile(project_path(root, relative)))
         self.assertEqual([], _docx_files(root))
+
+    def test_render_second_docx_failure_keeps_first(self):
+        # Ruling 30 行为 5：第 1 份真实落盘、第 2 份失败 ⇒ 已完成的 docx 保留在
+        # written 且仍在磁盘，errors 恰一条并定位到失败的 docx。
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        md_helper, format_helper = self._word_helpers()
+        from scripts.lib import word_export
+
+        original = word_export.export_docx
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(args[0])
+            if len(calls) == 2:
+                raise word_export.WordExportError(
+                    "docx_formatter", message="第二份失败"
+                )
+            return original(*args, **kwargs)
+
+        word_export.export_docx = flaky
+        try:
+            code, payload, stderr = call_render(
+                root,
+                ["--date", RENDER_DATE] + self._word_args(md_helper, format_helper),
+            )
+        finally:
+            word_export.export_docx = original
+
+        md_expected = [
+            "专案协同/07-抓捕筹备/04-对象资料/P001-张三.md",
+            "专案协同/07-抓捕筹备/04-对象资料/P002-李四.md",
+            "专案协同/07-抓捕筹备/05-人员研判报告.md",
+        ]
+        first_docx = "专案协同/07-抓捕筹备/04-对象资料/P001-张三.docx"
+        second_docx = "专案协同/07-抓捕筹备/04-对象资料/P002-李四.docx"
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        # 全局顺序：3 份 md 全部在先，第 1 份 docx 追加在后，第 2 份不出现。
+        self.assertEqual(md_expected + [first_docx], payload["written"])
+        self.assertEqual(1, len(payload["errors"]))
+        error = payload["errors"][0]
+        self.assertEqual("WORD_EXPORT_FAILED", error["code"])
+        self.assertEqual(second_docx, error["file"])
+        self.assertEqual(
+            [project_path(root, first_docx)], sorted(_docx_files(root))
+        )
 
     def test_render_word_export_failure_exit2(self):
         # 行为 5：helper 非零退出 ⇒ WORD_EXPORT_FAILED，file 指向该份 docx。
@@ -2487,7 +2540,17 @@ class RenderCommandTest(unittest.TestCase):
         self.assertIs(True, payload["ok"])
         fallback = [w for w in payload["warnings"] if w["code"] == "FONT_FALLBACK"]
         self.assertNotEqual([], fallback)
-        self.assertEqual([], [w for w in fallback if not w.get("message")])
+        for item in fallback:
+            # 告警必须带出假报告里的实际回退字体（used），不能只有空壳 message。
+            self.assertEqual(True, "SimSun" in item["message"], msg=item["message"])
+        docx_written = [path for path in payload["written"] if path.endswith(".docx")]
+        self.assertNotEqual([], docx_written)
+        # 每条回退告警对应一份已落盘的 docx。
+        self.assertEqual(len(fallback), len(docx_written))
+        for relative in docx_written:
+            self.assertEqual(
+                True, os.path.isfile(project_path(root, relative)), msg=relative
+            )
 
 
 class EmitTextModeTest(unittest.TestCase):
