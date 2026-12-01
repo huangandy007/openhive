@@ -210,10 +210,10 @@ NAME_TASK_RE = re.compile(r"^T\d{3}-.+\.md$")
 NAME_CLUE_RE = re.compile(r"^L\d{3}-.+\.md$")
 NAME_ANALYSIS_RE = re.compile(r"^A\d{3,}-.+\.md$")
 NAME_VERIFY_RE = re.compile(r"^V\d{3}-.+\.md$")
-NAME_PERSON_RE = re.compile(r"^P\d{3}-.+\.md$")
+NAME_PERSON_RE = re.compile(r"^P\d{3,}-.+\.md$")
 # FR-026：对象页要一并导出同名 `.docx`（同目录），目录规则必须同时认两种扩展名；
 # 档案目录（02-人员档案）与 ARCHIVE_DIR 仍只认 `.md`。
-NAME_OBJECT_PAGE_RE = re.compile(r"^P\d{3}-.+\.(?:md|docx)$")
+NAME_OBJECT_PAGE_RE = re.compile(r"^P\d{3,}-.+\.(?:md|docx)$")
 # 020 data-model §3/§4：单位分册 `YYYY-MM-DD-XX单位-分册.md`。
 NAME_UNIT_BOOK_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-.+-分册\.md$")
 NAME_DOCUMENT_RE = re.compile(r"^D\d{3}-.+-P\d{3}-\d{4}-\d{2}-\d{2}\.md$")

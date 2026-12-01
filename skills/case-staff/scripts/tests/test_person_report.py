@@ -2881,6 +2881,41 @@ class RenderValidateIntegrationTest(unittest.TestCase):
         self.assertEqual(0, code, msg=payload["errors"])
         self.assertEqual([], payload["errors"])
 
+    def test_four_digit_pid_render_passes_validate_case(self):
+        # data-model §2.1：P 编号 `P\d{3,}`；render 写 P1000 后 validate 不得拒绝。
+        root = make_case(people=0)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        append_row(
+            root,
+            P_LEDGER,
+            p_row(
+                pid="P1000",
+                name="甲",
+                role="主犯",
+                object_page="02-人员档案/P1000-甲.md",
+            ),
+        )
+        write_text(
+            project_path(root, "%s/P1000-甲.md" % ARCHIVE_DIR),
+            _archive_text("P1000", "甲", "主犯"),
+        )
+        insert_before(
+            root,
+            ARREST_LEDGER,
+            ARREST_BLOCK_END,
+            arrest_row(seq="1", pid="P1000", name="甲"),
+        )
+
+        code, _payload, stderr = call_render(
+            root, ["--date", RENDER_DATE, "--no-word"]
+        )
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+
+        code, payload = _validate_run(root)
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual([], payload["errors"])
+
 
 def call_finalize(root, extra=None, as_json=True):
     argv = ["finalize", "--root", root]
