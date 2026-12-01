@@ -429,3 +429,34 @@ class Migrate8To10Test(unittest.TestCase):
         self.assertEqual(1, len(payload["errors"]))
         self.assertEqual("LEDGER_INVALID", payload["errors"][0]["code"])
         self.assertEqual(before, _read_bytes(ledger))
+
+    def test_migrate_ledger_missing_exit2(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        ledger = project_path(root, P_LEDGER)
+        os.remove(ledger)
+        self.assertEqual(False, os.path.exists(ledger))
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual([], payload["written"])
+        self.assertEqual([], payload["skipped"])
+        self.assertEqual(1, len(payload["errors"]))
+        self.assertEqual("LEDGER_MISSING", payload["errors"][0]["code"])
+        # 零写入：错误路径不得顺手把台账重建出来。
+        self.assertEqual(False, os.path.exists(ledger))
+
+    def test_migrate_dry_run_writes_nothing(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _downgrade_to_8(root)
+        ledger = project_path(root, P_LEDGER)
+        before = _read_bytes(ledger)
+
+        code, payload, stderr = call_migrate(root, ["--dry-run"])
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual([], payload["skipped"])
+        self.assertEqual([], payload["errors"])
+        self.assertEqual(before, _read_bytes(ledger))
