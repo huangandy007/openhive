@@ -8,8 +8,9 @@
 2. ``md_to_word.py <md> <tmp1.docx>`` → ``docx_formatter.py format <tmp1> -o
    <tmp2> --title <标题> --report <report.json>``；子进程 120s 超时、捕获输出，
    非零退出抛 :class:`WordExportError`（含 helper 名与 stderr 尾）。
-3. 读报告的 ``resolved_fonts``，键与值（strip 后）不同 ⇒ ``FONT_FALLBACK``；
-   报告缺失/不可解析不产告警。
+3. 读报告的 ``resolved_fonts``（真实形状 ``{角色: {"used", "installed"}}``），
+   任一条 ``installed is False`` ⇒ ``FONT_FALLBACK``；报告缺失 / 不可解析 /
+   形状不符 ⇒ 一条「无法核验」的 ``FONT_FALLBACK``（fail-closed）。
 4. python-docx 后处理：所有 section 设 A4（210×297mm）；所有表格单元格字体
    ``仿宋_GB2312`` 14pt（含 eastAsia）；表头行加粗居中。
 5. ``os.replace`` 原子落盘；``finally`` 清理同目录所有 ``.openhive-word-`` 临时文件。
@@ -57,18 +58,19 @@ class WordHelperMissing(Exception):
 
 
 class WordExportError(Exception):
-    """Word 辅助脚本执行失败；message 含 helper 名与 stderr 尾。"""
+    """Word 导出失败；message 含 helper 名与 stderr 尾，或失败原因。"""
 
     code = "WORD_EXPORT_FAILED"
 
-    def __init__(self, helper, stderr, returncode=None):
+    def __init__(self, helper, stderr=None, returncode=None, message=None):
         self.helper = helper
         self.stderr = stderr or ""
-        tail = self.stderr.strip()[-STDERR_TAIL:]
-        if returncode is None:
-            message = "%s 执行失败：%s" % (helper, tail)
-        else:
-            message = "%s 执行失败（退出码 %s）：%s" % (helper, returncode, tail)
+        if message is None:
+            tail = self.stderr.strip()[-STDERR_TAIL:]
+            if returncode is None:
+                message = "%s 执行失败：%s" % (helper, tail)
+            else:
+                message = "%s 执行失败（退出码 %s）：%s" % (helper, returncode, tail)
         super().__init__(message)
 
 
@@ -115,9 +117,17 @@ def _temp_path(directory, suffix):
 
 
 def _run_helper(command, helper):
+    environment = dict(os.environ)
+    environment["PYTHONIOENCODING"] = "utf-8"
     try:
         completed = subprocess.run(
-            command, capture_output=True, text=True, timeout=TIMEOUT_SECONDS
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=TIMEOUT_SECONDS,
+            env=environment,
         )
     except subprocess.TimeoutExpired as exc:
         raise WordExportError(helper, "超时（%s 秒）" % TIMEOUT_SECONDS) from exc
@@ -125,28 +135,39 @@ def _run_helper(command, helper):
         raise WordExportError(helper, completed.stderr, completed.returncode)
 
 
+def _unverifiable_warning(reason):
+    return {
+        "code": "FONT_FALLBACK",
+        "message": "字体回退：无法核验（%s）" % reason,
+    }
+
+
 def _font_warnings(report_path):
+    """读 ``resolved_fonts``（真实形状 ``{角色: {"used", "installed"}}``）。
+
+    报告缺失 / 不可解析 / 形状不符一律 fail-closed：产一条「无法核验」，
+    不静默放过。
+    """
     try:
         with open(report_path, "r", encoding="utf-8") as handle:
             report = json.load(handle)
-    except (OSError, ValueError):
-        return []
+    except (OSError, ValueError) as exc:
+        return [_unverifiable_warning(exc)]
     if not isinstance(report, dict):
-        return []
+        return [_unverifiable_warning("报告不是 JSON 对象")]
     fonts = report.get("resolved_fonts")
     if not isinstance(fonts, dict):
-        return []
+        return [_unverifiable_warning("resolved_fonts 不是对象")]
     warnings = []
-    for key, value in fonts.items():
-        if not isinstance(key, str) or not isinstance(value, str):
+    for role, entry in fonts.items():
+        if not isinstance(role, str) or not isinstance(entry, dict):
             continue
-        key_text = key.strip()
-        value_text = value.strip()
-        if key_text != value_text:
+        if entry.get("installed") is False:
             warnings.append(
                 {
                     "code": "FONT_FALLBACK",
-                    "message": "字体回退：%s → %s" % (key_text, value_text),
+                    "message": "字体回退：%s 使用 %s（未检测到安装）"
+                    % (role, entry.get("used")),
                 }
             )
     return warnings
@@ -175,19 +196,29 @@ def _postprocess(source, target):
 
 
 def export_docx(md_path, title, out_path, *, md_to_word=None, docx_formatter=None):
-    """把 ``md_path`` 导出为 ``out_path``，返回告警列表（``{code, message}``）。"""
+    """把 ``md_path`` 导出为 ``out_path``，返回告警列表（``{code, message}``）。
+
+    ``out_path`` 的父目录必须已存在；目录不存在或不可写时抛
+    :class:`WordExportError`（message 含目标目录），不会新建目录。
+    """
     helpers = locate_helpers(md_to_word, docx_formatter)
     directory = os.path.dirname(os.path.abspath(out_path))
     temporary = []
     try:
-        intermediate = _temp_path(directory, ".docx")
-        temporary.append(intermediate)
-        formatted = _temp_path(directory, ".docx")
-        temporary.append(formatted)
-        report = _temp_path(directory, ".json")
-        temporary.append(report)
-        postprocessed = _temp_path(directory, ".docx")
-        temporary.append(postprocessed)
+        try:
+            intermediate = _temp_path(directory, ".docx")
+            temporary.append(intermediate)
+            formatted = _temp_path(directory, ".docx")
+            temporary.append(formatted)
+            report = _temp_path(directory, ".json")
+            temporary.append(report)
+            postprocessed = _temp_path(directory, ".docx")
+            temporary.append(postprocessed)
+        except OSError as exc:
+            raise WordExportError(
+                directory,
+                message="无法在目标目录 %s 创建临时文件：%s" % (directory, exc),
+            ) from exc
 
         _run_helper(
             [sys.executable, helpers["md_to_word"], md_path, intermediate],
