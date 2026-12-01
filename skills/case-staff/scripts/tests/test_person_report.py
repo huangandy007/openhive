@@ -47,6 +47,7 @@ from scripts.lib.person_report_model import (
     load_arrest,
     load_people,
     parse_archive,
+    render_object_page,
 )
 from scripts.tests.validate_fixtures import (
     P_LEDGER,
@@ -1467,3 +1468,107 @@ class CheckCommandTest(unittest.TestCase):
         # 唯一一人，阻断后其 compute_gaps 被跳过 ⇒ 全案无缺口。
         self.assertEqual([], payload["warnings"])
         self.assertEqual({"errors": 1, "warnings": 0}, payload["counts"])
+
+
+# --- T010：对象页渲染 -------------------------------------------------------
+
+RENDER_DATE = "2026-12-08"
+
+
+def _render(archive_text, person=None, evidence_ids=None, date=RENDER_DATE):
+    """解析 ``archive_text`` 后走「缺口 → 对象页」全链路，返回 Markdown 全文。"""
+    archive, warnings = parse_archive(archive_text, ARCHIVE_SOURCE)
+    if warnings:
+        raise AssertionError("夹具档案解析告警：%r" % (warnings,))
+    if person is None:
+        person = _gap_person()
+    gaps = compute_gaps(person, archive, set() if evidence_ids is None else evidence_ids)
+    return render_object_page(person, archive, gaps, date)
+
+
+def _pending_section(rendered):
+    """``## 待核实清单`` 起（含）到页脚前的全部行。"""
+    lines = rendered.splitlines()
+    start = lines.index("## 待核实清单")
+    return lines[start:]
+
+
+class ObjectPageRenderTest(unittest.TestCase):
+    """T010：``render_object_page`` 的块序、页脚、空值「待核实」与 AI 待确认标识。"""
+
+    def test_object_page_four_blocks_order(self):
+        rendered = _render(_filled_archive())
+        headings = [
+            line
+            for line in rendered.splitlines()
+            if line.startswith("# ") or line.startswith("## ")
+        ]
+        # 逐字、逐项相等：多一块 / 少一块 / 调序都会红。
+        self.assertEqual(
+            [
+                "# P001 张三 研判对象页",
+                "## 一、人员信息",
+                "## 二、涉案信息",
+                "## 三、支撑抓捕",
+                "## 四、支撑审讯",
+                "## 待核实清单",
+            ],
+            headings,
+        )
+
+    def test_object_page_footer(self):
+        rendered = _render(_filled_archive(), date=RENDER_DATE)
+        non_empty = [line for line in rendered.splitlines() if line.strip()]
+        # 逐字逐项：最后两个非空行恰为分隔线与页脚。
+        self.assertEqual(
+            ["---", "生成物，勿手改 ｜ 生成时间：2026-12-08"], non_empty[-2:]
+        )
+        # 文件以单个换行结尾（不是空行）。
+        self.assertEqual(True, rendered.endswith("\n"))
+        self.assertEqual(False, rendered.endswith("\n\n"))
+
+    def test_object_page_blank_cell_is_pending(self):
+        # 骨架 + 一条与自动缺口同名的待核实行：验证自动缺口优先、去重。
+        text = _archive_text("P001", "张三", "主犯").replace(
+            "| 字段/事项 | 找谁 / 去哪找 |\n|---|---|\n",
+            "| 字段/事项 | 找谁 / 去哪找 |\n"
+            "|---|---|\n| 身份证号 | 找：户籍材料 / 办案人 |\n",
+            1,
+        )
+        rendered = _render(text)
+        lines = rendered.splitlines()
+
+        # 1.1 空「内容」→ 待核实，其余单元格保持原样（来源为空）。
+        self.assertEqual(True, "| 身份证号 | 待核实 |  |" in lines)
+        # 待核实清单里自动缺口那一行逐字存在。
+        section = _pending_section(rendered)
+        self.assertEqual(True, "| 身份证号 | 找：户籍材料 / 办案人 |" in section)
+        # 去重：同一事项只出现一次（自动缺口优先，档案待核实行被跳过）。
+        self.assertEqual(1, len([line for line in section if "身份证号" in line]))
+
+    def test_object_page_ai_pending_marker(self):
+        rendered = _render(
+            _with_ai(
+                _ai_block(),
+                _ai_block(topic="讯问要点", suggestion="重点问资金去向", basis="E003"),
+            )
+        )
+        lines = rendered.splitlines()
+
+        charge = (
+            "- 可能涉嫌罪名：可能涉嫌诈骗罪"
+            "（依据：E003（银行流水，证明资金汇集）；"
+            "推理：① 资金汇入同一账户（E003）；确认人：待签）（待确认）"
+        )
+        self.assertEqual(True, charge in lines)
+        self.assertEqual(True, charge.endswith("（待确认）"))
+
+        bullet = (
+            "- 重点问资金去向（依据：E003；"
+            "推理：① 资金汇入同一账户（E003）；确认人：待签）（待确认）"
+        )
+        # 用精确行下标判位置，不在整份文件里做子串搜索。
+        label_index = lines.index("**讯问要点**")
+        bullet_index = lines.index(bullet)
+        clue_index = lines.index("**需同步核查的线索**")
+        self.assertEqual(True, label_index < bullet_index < clue_index)

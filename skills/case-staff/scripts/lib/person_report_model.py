@@ -4,7 +4,8 @@
 不读文件、不依赖项目根。T007 起另有两个只读加载器：``load_people`` 读人员台账、
 ``load_arrest`` 读抓捕对象清单；读取失败抛 ``LoadError``（``code/file/line/message``），
 由 CLI 转成 ``{ok:false, errors:[…]}`` 与退出码 2。``compute_gaps`` 从档案与台账行
-算非阻断缺口，每条都带 ``lookup``（找谁 / 去哪找）。
+算非阻断缺口，每条都带 ``lookup``（找谁 / 去哪找）。``render_object_page``（T010）
+把台账行、档案与缺口渲染成对象页 Markdown——纯函数，不读写文件、不改入参。
 
 档案结构问题不抛异常，一律以 ``Warning`` 返回，由 ``check``
 按 code 分级：``ARCHIVE_SECTION_MISSING`` / ``ARCHIVE_TABLE_INVALID`` 阻断，
@@ -99,6 +100,9 @@ HEADER_PENDING = ("字段/事项", "找谁 / 去哪找")
 AI_REQUIRED_FIELDS = ("建议", "依据", "推理", "确认人")
 AI_TOPICS = ("可能涉嫌罪名", "讯问要点")
 AI_DEFAULT_TOPIC = "可能涉嫌罪名"
+# data-model §2.3 / §3：AI_TOPICS 两项的固定顺序（可能涉嫌罪名 / 讯问要点）。
+# 渲染按此取标签与过滤，不再另写一份字面量（#002-06）。
+AI_TOPIC_CHARGE, AI_TOPIC_INTERROGATION = AI_TOPICS
 AI_LOOKUP = "找：办案人 / 补全建议四要素"
 
 # `> 建议：…` 形式；全角 / 半角冒号都接受。
@@ -587,3 +591,184 @@ def compute_gaps(person, archive, evidence_ids):
         gaps.extend(_evidence_gaps(archive, evidence_ids))
     gaps.extend(_link_gaps(person))
     return gaps
+
+
+def _cell(value):
+    return "" if value is None else value
+
+
+def _table_line(cells):
+    return "| " + " | ".join(cells) + " |"
+
+
+def _table_lines(header, rows, content_pending=False):
+    """行字典按档案表头还原成 Markdown 表。
+
+    ``content_pending`` 为真时空「内容」渲染成「待核实」（Ruling C：只对
+    1.1 / 3.1 / 3.2 三张表生效）；其余单元格原样。
+    """
+    lines = [_table_line(list(header)), _table_line(["---"] * len(header))]
+    for row in rows:
+        cells = []
+        for column in header:
+            value = _cell(row.get(column))
+            if content_pending and column == "内容" and value.strip() == "":
+                value = "待核实"
+            cells.append(value)
+        lines.append(_table_line(cells))
+    return lines
+
+
+def _table_or_pending(header, rows, content_pending=False):
+    """表有数据行就还原表格，否则一行「- 待核实」。"""
+    if not rows:
+        return ["- 待核实"]
+    return _table_lines(header, rows, content_pending)
+
+
+def _body_or_pending(text):
+    """正文逐行原样输出；空正文一行「- 待核实」。"""
+    body = (text or "").strip()
+    return body.splitlines() if body else ["- 待核实"]
+
+
+def _section_label(heading):
+    """``### 2.1 涉案事实摘要`` → ``涉案事实摘要``（块 2/3/4 的粗体标签）。"""
+    return heading.split(" ", 2)[2]
+
+
+def _suggestion_text(item):
+    return "%s（依据：%s；推理：%s；确认人：%s）（待确认）" % (
+        _cell(item.get("suggestion")),
+        _cell(item.get("basis")),
+        _cell(item.get("reasoning")),
+        _cell(item.get("confirmer")),
+    )
+
+
+def _pending_lines(gaps, pending_rows):
+    """## 待核实清单：自动缺口在前，档案待核实行去重在后（Ruling F）。"""
+    lines = [
+        _table_line(list(HEADER_PENDING)),
+        _table_line(["---"] * len(HEADER_PENDING)),
+    ]
+    subject_key, lookup_key = HEADER_PENDING
+    seen = set()
+    rows = []
+    for gap in gaps:
+        subject = _cell(gap.get("field")).strip()
+        seen.add(subject)
+        rows.append([_cell(gap.get("field")), _cell(gap.get("lookup"))])
+    for row in pending_rows:
+        subject = _cell(row.get(subject_key)).strip()
+        if subject in seen:
+            continue
+        seen.add(subject)
+        rows.append([subject, _cell(row.get(lookup_key))])
+    if not rows:
+        lines.append("（无）")
+    else:
+        lines.extend(_table_line(cells) for cells in rows)
+    return lines
+
+
+def render_object_page(person, archive, gaps, date):
+    """对象页 Markdown 全文：四大块 + 待核实清单 + 页脚（纯函数，不读写文件）。
+
+    ``archive is None`` 时所有档案内容按「待核实」渲染，仍输出完整四块。
+    ``date`` 是 ``YYYY-MM-DD`` 字符串，原样写进页脚（T011 负责校验）。
+    """
+
+    def field(name, default):
+        return default if archive is None else getattr(archive, name)
+
+    identity = field("identity", [])
+    family = field("family", [])
+    accomplices = field("accomplices", [])
+    facts_summary = field("facts_summary", "")
+    evidence = field("evidence", [])
+    evidence_gaps = field("evidence_gaps", "")
+    trajectory = field("trajectory", [])
+    contact = field("contact", [])
+    arrest_points = field("arrest_points", [])
+    search_focus = field("search_focus", [])
+    clue_checks = field("clue_checks", [])
+    supplement_dirs = field("supplement_dirs", [])
+    pending_rows = field("pending_rows", [])
+    suggestions = field("ai_suggestions", [])
+
+    lines = ["# %s %s 研判对象页" % (person.pid, person.name), ""]
+
+    # 一、人员信息（Ruling A：沿用档案的 ### 小节与表头）
+    lines.extend(["## " + SECTION_TITLES[0], ""])
+    for heading, header, rows, content_pending in (
+        (HEADING_IDENTITY, HEADER_IDENTITY, identity, True),
+        (HEADING_FAMILY, HEADER_FAMILY, family, False),
+        (HEADING_ACCOMPLICES, HEADER_ACCOMPLICES, accomplices, False),
+    ):
+        lines.extend([heading, ""])
+        lines.extend(_table_or_pending(header, rows, content_pending))
+        lines.append("")
+
+    # 二、涉案信息（Ruling D）
+    lines.extend(["## " + SECTION_TITLES[1], ""])
+    role = person.role.strip()
+    lines.append("- 角色与层级：%s" % (role or "待核实"))
+    charges = [item for item in suggestions if item.get("topic") == AI_TOPIC_CHARGE]
+    if charges:
+        for item in charges:
+            lines.append("- %s：%s" % (AI_TOPIC_CHARGE, _suggestion_text(item)))
+    else:
+        lines.append("- %s：待核实" % AI_TOPIC_CHARGE)
+    lines.append("")
+    lines.extend(["**" + _section_label(HEADING_FACTS) + "**", ""])
+    lines.extend(_body_or_pending(facts_summary))
+    lines.append("")
+    lines.extend(["**" + _section_label(HEADING_EVIDENCE) + "**", ""])
+    lines.extend(_table_or_pending(HEADER_EVIDENCE, evidence))
+    lines.append("")
+    lines.extend(["**" + _section_label(HEADING_EVIDENCE_GAPS) + "**", ""])
+    lines.extend(_body_or_pending(evidence_gaps))
+    lines.append("")
+
+    # 三、支撑抓捕（Ruling B：粗体标签）
+    lines.extend(["## " + SECTION_TITLES[2], ""])
+    for heading, header, rows, content_pending in (
+        (HEADING_TRAJECTORY, HEADER_PROJECT, trajectory, True),
+        (HEADING_CONTACT, HEADER_CONTACT, contact, True),
+        (HEADING_ARREST, HEADER_PROJECT, arrest_points, False),
+    ):
+        lines.extend(["**" + _section_label(heading) + "**", ""])
+        lines.extend(_table_or_pending(header, rows, content_pending))
+        lines.append("")
+
+    # 四、支撑审讯（Ruling E：讯问要点夹在搜查扣押重点与线索之间）
+    lines.extend(["## " + SECTION_TITLES[3], ""])
+    lines.extend(["**" + _section_label(HEADING_SEARCH) + "**", ""])
+    lines.extend(_table_or_pending(HEADER_SEARCH, search_focus))
+    lines.append("")
+    lines.extend(["**" + AI_TOPIC_INTERROGATION + "**", ""])
+    interrogations = [
+        item for item in suggestions if item.get("topic") == AI_TOPIC_INTERROGATION
+    ][:5]
+    if interrogations:
+        for item in interrogations:
+            lines.append("- " + _suggestion_text(item))
+    else:
+        lines.append("- 待核实")
+    lines.append("")
+    lines.extend(["**" + _section_label(HEADING_CLUES) + "**", ""])
+    lines.extend(_table_or_pending(HEADER_CLUES, clue_checks))
+    lines.append("")
+    lines.extend(["**" + _section_label(HEADING_SUPPLEMENT) + "**", ""])
+    lines.extend(_table_or_pending(HEADER_SUPPLEMENT, supplement_dirs))
+    lines.append("")
+
+    # 待核实清单（Ruling F）
+    lines.extend([PENDING_HEADING, ""])
+    lines.extend(_pending_lines(gaps, pending_rows))
+    lines.append("")
+
+    # 页脚（contract §2.2 / Ruling G）
+    lines.extend(["---", "生成物，勿手改 ｜ 生成时间：%s" % date])
+    return "\n".join(lines) + "\n"
