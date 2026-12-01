@@ -564,6 +564,13 @@ def _filled_archive():
             "| 方向 | 依据 |\n|---|---|\n| 银行流水补充 | E003 |\n",
         ),
         (
+            "| 项目 | 内容 | 来源 |\n|---|---|---|\n| 优先地点 |  |  |\n"
+            "| 最佳时机 |  |  |\n| 风险等级 |  |  |\n| 需携带手续 |  |  |\n",
+            "| 项目 | 内容 | 来源 |\n|---|---|---|\n| 优先地点 | 暂住地 | 研判材料 |\n"
+            "| 最佳时机 | 凌晨 | 研判材料 |\n| 风险等级 | 高 | 研判材料 |\n"
+            "| 需携带手续 | 拘留证 | 法制审核 |\n",
+        ),
+        (
             "## AI 建议区\n\n## 溯源与置信度",
             "## AI 建议区\n\n" + _ai_block() + "\n\n## 溯源与置信度",
         ),
@@ -1077,6 +1084,40 @@ def _archive_with_only_missing(target):
         if header not in text:
             raise AssertionError("夹具里找不到表头：%r" % header)
         text = text.replace(header, header + row, 1)
+
+    # 2.x / 3.3 / 4.x 也填上，否则「只缺 target 一项」的前提不成立（SC-003 后
+    # 这些空表同样成缺口）。
+    for old, new in (
+        (
+            "### 2.1 涉案事实摘要\n\n### 2.2 证据支撑",
+            "### 2.1 涉案事实摘要\n\n- 已补事实（E001）\n\n### 2.2 证据支撑",
+        ),
+        (
+            "| E编号 | 证据名称 | 证明目的 | 法定种类 |\n|---|---|---|---|\n",
+            "| E编号 | 证据名称 | 证明目的 | 法定种类 |\n"
+            "|---|---|---|---|\n| E001 | 已补证据 | 已补目的 | 书证 |\n",
+        ),
+        (
+            "### 2.3 证据缺口\n\n## 三、支撑抓捕",
+            "### 2.3 证据缺口\n\n- 已补（E001）\n\n## 三、支撑抓捕",
+        ),
+    ):
+        if old not in text:
+            raise AssertionError("夹具里找不到替换目标：%r" % old)
+        text = text.replace(old, new, 1)
+    for name in ("优先地点", "最佳时机", "风险等级", "需携带手续"):
+        old = "| %s |  |  |" % name
+        if old not in text:
+            raise AssertionError("夹具里找不到空行：%r" % name)
+        text = text.replace(old, "| %s | 已补 | 台账 |" % name, 1)
+    for header, row in (
+        ("| 类别 | 重点 | 来源 |\n|---|---|---|\n", "| 物品 | 已补 | 台账 |\n"),
+        ("| L编号 | 一句话 | 来源 |\n|---|---|---|\n", "| L001 | 已补 | 台账 |\n"),
+        ("| 方向 | 依据 |\n|---|---|\n", "| 银行流水补充 | E001 |\n"),
+    ):
+        if header not in text:
+            raise AssertionError("夹具里找不到表头：%r" % header)
+        text = text.replace(header, header + row, 1)
     return text
 
 
@@ -1175,7 +1216,8 @@ class GapComputeTest(unittest.TestCase):
             )
 
     def test_gap_order_fixed(self):
-        # 身份行序 → 1.2 → 1.3 → 3.1 → 3.2 → 证据 → 台账链接。
+        # 身份行序 → 1.2 → 1.3 → 2.1 → 2.3 → 3.1 → 3.2 → 3.3 → 4.1 → 4.2 → 4.3
+        # → 证据 → 台账链接。
         archive, warnings = parse_archive(_with_ai(_ai_block()), ARCHIVE_SOURCE)
         self.assertEqual([], warnings)
         gaps = compute_gaps(_gap_person(archive_link=""), archive, set())
@@ -1201,6 +1243,10 @@ class GapComputeTest(unittest.TestCase):
                 ("FIELD_MISSING", "同案人员"),
             ]
             + [
+                ("FIELD_MISSING", "涉案事实摘要"),
+                ("FIELD_MISSING", "证据缺口"),
+            ]
+            + [
                 ("FIELD_MISSING", name)
                 for name in ("常住地", "暂住地", "工作地", "活动规律", "车辆", "常去场所")
             ]
@@ -1209,11 +1255,50 @@ class GapComputeTest(unittest.TestCase):
                 for name in ("手机号", "微信/QQ", "常用账户", "主要联系人")
             ]
             + [
+                ("FIELD_MISSING", name)
+                for name in ("优先地点", "最佳时机", "风险等级", "需携带手续")
+            ]
+            + [
+                ("FIELD_MISSING", "搜查扣押重点"),
+                ("FIELD_MISSING", "需同步核查的线索"),
+                ("FIELD_MISSING", "补证方向"),
+            ]
+            + [
                 ("EVIDENCE_GAP", "证据支撑"),
                 ("P_ARCHIVE_LINK_MISMATCH", "对象页"),
             ]
         )
         self.assertEqual(expected, [(gap["code"], gap["field"]) for gap in gaps])
+
+    def test_gap_covers_all_report_sections(self):
+        # SC-003 / FR-004：2.1、2.2、2.3、3.3、4.1、4.2、4.3 的空缺也必须成缺口。
+        archive, warnings = parse_archive(
+            _archive_text("P001", "张三", "主犯"), ARCHIVE_SOURCE
+        )
+        self.assertEqual([], warnings)
+        gaps = compute_gaps(_gap_person(), archive, set())
+
+        by_field = {}
+        for gap in gaps:
+            by_field.setdefault(gap["field"], []).append(gap)
+        for field in (
+            "涉案事实摘要",
+            "证据支撑",
+            "证据缺口",
+            "优先地点",
+            "最佳时机",
+            "风险等级",
+            "需携带手续",
+            "搜查扣押重点",
+            "需同步核查的线索",
+            "补证方向",
+        ):
+            self.assertEqual(True, field in by_field, msg="缺 %s：%r" % (field, gaps))
+            for gap in by_field[field]:
+                self.assertEqual(True, bool(gap["lookup"].strip()), msg=gap)
+        # lookup 与 GAP_LOOKUP 同源（#002-06），不是另写一份文案。
+        self.assertEqual(GAP_LOOKUP["优先地点"], by_field["优先地点"][0]["lookup"])
+        self.assertEqual(GAP_LOOKUP["证据缺口"], by_field["证据缺口"][0]["lookup"])
 
 
 # --- T009：check 预检装配 -----------------------------------------------------
@@ -1553,6 +1638,48 @@ class ObjectPageRenderTest(unittest.TestCase):
         self.assertEqual(True, "| 身份证号 | 找：户籍材料 / 办案人 |" in section)
         # 去重：同一事项只出现一次（自动缺口优先，档案待核实行被跳过）。
         self.assertEqual(1, len([line for line in section if "身份证号" in line]))
+
+    def test_object_page_arrest_points_blank_is_pending(self):
+        # SC-003：3.3 抓捕要点空「内容」必须显式「待核实」，并进缺口表带 lookup。
+        rendered = _render(_archive_text("P001", "张三", "主犯"))
+        lines = rendered.splitlines()
+        section = _pending_section(rendered)
+        for item in ("优先地点", "最佳时机", "风险等级", "需携带手续"):
+            self.assertEqual(True, "| %s | 待核实 |  |" % item in lines, msg=item)
+            self.assertEqual(
+                True,
+                "| %s | %s |" % (item, GAP_LOOKUP[item]) in section,
+                msg=item,
+            )
+
+    def test_object_page_trial_tables_blank_is_pending(self):
+        # SC-003：4.1 / 4.2 / 4.3 空单元格同样显式「待核实」并进缺口表。
+        text = _archive_text("P001", "张三", "主犯")
+        for header, row in (
+            ("| 类别 | 重点 | 来源 |\n|---|---|---|\n", "| 物品 |  |  |\n"),
+            ("| L编号 | 一句话 | 来源 |\n|---|---|---|\n", "| L001 |  |  |\n"),
+            ("| 方向 | 依据 |\n|---|---|\n", "| 银行流水补充 |  |\n"),
+        ):
+            text = text.replace(header, header + row, 1)
+        rendered = _render(text)
+        lines = rendered.splitlines()
+        section = _pending_section(rendered)
+
+        self.assertEqual(True, "| 物品 | 待核实 |  |" in lines)
+        self.assertEqual(True, "| L001 | 待核实 |  |" in lines)
+        self.assertEqual(True, "| 银行流水补充 | 待核实 |" in lines)
+        self.assertEqual(
+            True,
+            "| 物品 | %s |" % GAP_LOOKUP["搜查扣押重点"] in section,
+        )
+        self.assertEqual(
+            True,
+            "| L001 | %s |" % GAP_LOOKUP["需同步核查的线索"] in section,
+        )
+        self.assertEqual(
+            True,
+            "| 银行流水补充 | %s |" % GAP_LOOKUP["补证方向"] in section,
+        )
 
     def test_object_page_ai_pending_marker(self):
         rendered = _render(

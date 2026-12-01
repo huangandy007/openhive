@@ -562,6 +562,48 @@ def _evidence_gaps(archive, evidence_ids):
     ]
 
 
+def _text_gaps(text, field, source):
+    """正文段为空 ⇒ 一条缺口（2.1 / 2.3 用）。"""
+    if (text or "").strip():
+        return []
+    return [_warning("FIELD_MISSING", source, 0, field, GAP_LOOKUP[field])]
+
+
+def _column_gaps(rows, name_key, content_key, field, source):
+    """逐行查 ``content_key``；整表为空时出一条整表缺口（3.3 / 4.1 / 4.2 / 4.3 用）。
+
+    行级缺口的事项取 ``name_key`` 原文（如「优先地点」「L001」），lookup 仍用该
+    小节的 ``GAP_LOOKUP[field]``，保证「找谁 / 去哪找」与小节语义一致。
+    """
+    lookup = GAP_LOOKUP[field]
+    if not rows:
+        return [_warning("FIELD_MISSING", source, 0, field, lookup)]
+    gaps = []
+    for row in rows:
+        if (row.get(content_key) or "").strip():
+            continue
+        subject = (row.get(name_key) or "").strip() or field
+        gaps.append(_warning("FIELD_MISSING", source, 0, subject, lookup))
+    return gaps
+
+
+def _evidence_table_gap(archive):
+    """2.2 证据表为空且无罪名建议时补一条；有建议时由 ``EVIDENCE_GAP`` 覆盖。"""
+    if archive.evidence:
+        return []
+    if any(item.get("topic") == "可能涉嫌罪名" for item in archive.ai_suggestions):
+        return []
+    return [
+        _warning(
+            "FIELD_MISSING",
+            archive.source,
+            0,
+            "证据支撑",
+            GAP_LOOKUP["证据支撑"],
+        )
+    ]
+
+
 def _link_gaps(person):
     """台账「对象页」列（相对台账目录）必须等于档案实际文件名。"""
     expected = "%s/%s" % (
@@ -587,7 +629,8 @@ def compute_gaps(person, archive, evidence_ids):
     每条都带 ``lookup``（找谁 / 去哪找）。``archive is None`` 时只出
     ``ARCHIVE_MISSING``（外加台账链接缺口）；阻断类问题不在这里重复——它们由
     ``check`` 从 ``parse_archive`` 的 warnings 按 code 分流。顺序固定：
-    1.1 行序 → 1.2 → 1.3 → 3.1 行序 → 3.2 行序 → 证据 → 台账链接。
+    1.1 行序 → 1.2 → 1.3 → 2.1 → 2.2 空表 → 2.3 → 3.1 行序 → 3.2 行序 →
+    3.3 行序 → 4.1 → 4.2 → 4.3 → 证据 → 台账链接。
     """
     gaps = []
     if archive is None:
@@ -604,8 +647,29 @@ def compute_gaps(person, archive, evidence_ids):
         gaps.extend(_row_gaps(archive.identity, "字段", archive.source))
         gaps.extend(_empty_table_gaps(archive.family, archive.source, "家庭成员"))
         gaps.extend(_empty_table_gaps(archive.accomplices, archive.source, "同案人员"))
+        gaps.extend(
+            _text_gaps(archive.facts_summary, "涉案事实摘要", archive.source)
+        )
+        gaps.extend(_evidence_table_gap(archive))
+        gaps.extend(_text_gaps(archive.evidence_gaps, "证据缺口", archive.source))
         gaps.extend(_row_gaps(archive.trajectory, "项目", archive.source))
         gaps.extend(_row_gaps(archive.contact, "类型", archive.source))
+        gaps.extend(_row_gaps(archive.arrest_points, "项目", archive.source))
+        gaps.extend(
+            _column_gaps(
+                archive.search_focus, "类别", "重点", "搜查扣押重点", archive.source
+            )
+        )
+        gaps.extend(
+            _column_gaps(
+                archive.clue_checks, "L编号", "一句话", "需同步核查的线索", archive.source
+            )
+        )
+        gaps.extend(
+            _column_gaps(
+                archive.supplement_dirs, "方向", "依据", "补证方向", archive.source
+            )
+        )
         gaps.extend(_evidence_gaps(archive, evidence_ids))
     gaps.extend(_link_gaps(person))
     return gaps
@@ -619,29 +683,33 @@ def _table_line(cells):
     return "| " + " | ".join(cells) + " |"
 
 
-def _table_lines(header, rows, content_pending=False):
+def _table_lines(header, rows, content_pending=False, pending_columns=()):
     """行字典按档案表头还原成 Markdown 表。
 
-    ``content_pending`` 为真时空「内容」渲染成「待核实」（Ruling C：只对
-    1.1 / 3.1 / 3.2 三张表生效）；其余单元格原样。
+    ``content_pending`` 为真时空「内容」渲染成「待核实」；``pending_columns``
+    列出的小节专属列（如 3.3 的「内容」、4.1 的「重点」）同样替换。SC-003：
+    缺口单元格必须显式，不得静默留空。
     """
     lines = [_table_line(list(header)), _table_line(["---"] * len(header))]
     for row in rows:
         cells = []
         for column in header:
             value = _cell(row.get(column))
-            if content_pending and column == "内容" and value.strip() == "":
+            pending = (content_pending and column == "内容") or (
+                column in pending_columns
+            )
+            if pending and value.strip() == "":
                 value = "待核实"
             cells.append(value)
         lines.append(_table_line(cells))
     return lines
 
 
-def _table_or_pending(header, rows, content_pending=False):
+def _table_or_pending(header, rows, content_pending=False, pending_columns=()):
     """表有数据行就还原表格，否则一行「- 待核实」。"""
     if not rows:
         return ["- 待核实"]
-    return _table_lines(header, rows, content_pending)
+    return _table_lines(header, rows, content_pending, pending_columns)
 
 
 def _body_or_pending(text):
@@ -958,7 +1026,7 @@ def render_object_page(person, archive, gaps, date):
     for heading, header, rows, content_pending in (
         (HEADING_TRAJECTORY, HEADER_PROJECT, trajectory, True),
         (HEADING_CONTACT, HEADER_CONTACT, contact, True),
-        (HEADING_ARREST, HEADER_PROJECT, arrest_points, False),
+        (HEADING_ARREST, HEADER_PROJECT, arrest_points, True),
     ):
         lines.extend(["**" + _section_label(heading) + "**", ""])
         lines.extend(_table_or_pending(header, rows, content_pending))
@@ -967,7 +1035,9 @@ def render_object_page(person, archive, gaps, date):
     # 四、支撑审讯（Ruling E：讯问要点夹在搜查扣押重点与线索之间）
     lines.extend(["## " + SECTION_TITLES[3], ""])
     lines.extend(["**" + _section_label(HEADING_SEARCH) + "**", ""])
-    lines.extend(_table_or_pending(HEADER_SEARCH, search_focus))
+    lines.extend(
+        _table_or_pending(HEADER_SEARCH, search_focus, pending_columns=("重点",))
+    )
     lines.append("")
     lines.extend(["**" + AI_TOPIC_INTERROGATION + "**", ""])
     interrogations = [
@@ -980,10 +1050,14 @@ def render_object_page(person, archive, gaps, date):
         lines.append("- 待核实")
     lines.append("")
     lines.extend(["**" + _section_label(HEADING_CLUES) + "**", ""])
-    lines.extend(_table_or_pending(HEADER_CLUES, clue_checks))
+    lines.extend(
+        _table_or_pending(HEADER_CLUES, clue_checks, pending_columns=("一句话",))
+    )
     lines.append("")
     lines.extend(["**" + _section_label(HEADING_SUPPLEMENT) + "**", ""])
-    lines.extend(_table_or_pending(HEADER_SUPPLEMENT, supplement_dirs))
+    lines.extend(
+        _table_or_pending(HEADER_SUPPLEMENT, supplement_dirs, pending_columns=("依据",))
+    )
     lines.append("")
 
     # 待核实清单（Ruling F）
