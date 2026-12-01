@@ -1249,6 +1249,29 @@ def _rewrite_arrest_row(root, pid, unit):
     raise AssertionError("找不到 %s 的行：%s" % (pid, ARREST_LEDGER))
 
 
+def _set_person_cells(root, pid, **values):
+    """按列名改写台账里 ``pid`` 那行的若干单元格（10 列表头逐字定位）。"""
+    lines = read(root, P_LEDGER).splitlines()
+    header = None
+    for index, line in enumerate(lines):
+        cells = tables.split_cells(line)
+        if cells is None:
+            continue
+        if header is None and tuple(cells) == HEADER_10:
+            header = list(cells)
+            continue
+        if header is None:
+            continue
+        if len(cells) == len(header) and cells[header.index("P编号")] == pid:
+            cells = list(cells)
+            for column, value in values.items():
+                cells[header.index(column)] = value
+            lines[index] = _table_line(cells)
+            write_text(project_path(root, P_LEDGER), "\n".join(lines) + "\n")
+            return
+    raise AssertionError("找不到 %s 的行：%s" % (pid, P_LEDGER))
+
+
 class CheckCommandTest(unittest.TestCase):
     """T009：``check`` 的阻断 / 缺口分级、退出码与零写入。"""
 
@@ -1320,13 +1343,79 @@ class CheckCommandTest(unittest.TestCase):
         code, payload, stderr = call_check(root)
 
         self.assertEqual(1, code, msg="stderr=%s" % stderr)
-        duplicates = [
-            item for item in payload["errors"] if item["code"] == "P_ID_DUPLICATE"
-        ]
-        self.assertEqual(1, len(duplicates), msg="errors=%r" % (payload["errors"],))
-        self.assertEqual(P_LEDGER, duplicates[0]["file"])
-        self.assertEqual("P编号", duplicates[0]["field"])
-        self.assertEqual(0, duplicates[0]["line"])
+        # 同一 P 编号重复只算 P_ID_DUPLICATE：完整 code 列表恰好一条
+        # （防「重名无区分」误报，也防只筛某 code 漏噪音）。
+        self.assertEqual(
+            ["P_ID_DUPLICATE"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+        duplicate = payload["errors"][0]
+        self.assertEqual(P_LEDGER, duplicate["file"])
+        self.assertEqual("P编号", duplicate["field"])
+        self.assertEqual(0, duplicate["line"])
+
+    def test_check_ambiguous_name_blocks(self):
+        root = make_case(people=0)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        append_row(root, P_LEDGER, p_row(pid="P001", name="张三"))
+        append_row(root, P_LEDGER, p_row(pid="P002", name="张三"))
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(1, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        # 完整 code 列表恰好一条（不同 pid 同名且无可区分信息）。
+        self.assertEqual(
+            ["P_NAME_AMBIGUOUS"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+        ambiguous = payload["errors"][0]
+        self.assertEqual(P_LEDGER, ambiguous["file"])
+        self.assertEqual("姓名", ambiguous["field"])
+        self.assertEqual(0, ambiguous["line"])
+
+        # 其中一人补别名 ⇒ 可区分，同名不再报（完整列表断言）。
+        _set_person_cells(root, "P002", **{"别名": "阿三"})
+        code, payload, stderr = call_check(root)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertIs(True, payload["ok"])
+        self.assertEqual([], [item["code"] for item in payload["errors"]])
+
+    def test_check_ambiguous_name_pairwise(self):
+        # 逐对口径：三人同名，仅两人无区分信息 ⇒ 仍阻断（all() 会漏报）。
+        root = make_case(people=0)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        for pid in ("P001", "P002", "P003"):
+            append_row(root, P_LEDGER, p_row(pid=pid, name="张三"))
+        _set_person_cells(root, "P002", **{"别名": "阿三"})
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(1, code, msg="stderr=%s" % stderr)
+        self.assertEqual(
+            ["P_NAME_AMBIGUOUS"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+
+    def test_check_ledger_invalid_exit2(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        text = read(root, P_LEDGER)
+        broken = text.replace("| 别名 |", "| 别称 |", 1)
+        self.assertNotEqual(text, broken)
+        write_text(project_path(root, P_LEDGER), broken)
+        before = _snapshot(root)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        self.assertEqual(["LEDGER_INVALID"], [item["code"] for item in payload["errors"]])
+        self.assertEqual([], payload["warnings"])
+        self.assertEqual(before, _snapshot(root))
 
     def test_check_archive_id_mismatch_blocks(self):
         root = make_case(people=1)

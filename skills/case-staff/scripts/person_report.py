@@ -6,7 +6,8 @@
 预检：读台账 / 档案 / 抓捕清单 / E 索引，按契约 §1 分级为阻断项与缺口。
 ``render`` / ``finalize`` 由后续任务在同一子命令结构上补齐。
 
-退出码：0 成功（含已是 10 列的 skipped）；2 输入 / 解析 / 环境错误（零写入）。
+退出码：0 成功（含已是 10 列的 skipped、check 仅有缺口）；1 check 有阻断项；
+2 输入 / 解析 / 环境错误（零写入）。
 
 只依赖 Python 3 标准库，不联网，不写 ``--root`` 以外。
 """
@@ -318,7 +319,7 @@ def _evidence_ids(root):
         table = tables.require_table(text, validate_case.E_HEADER)
     except tables.TableError:
         return set()
-    column = validate_case.E_HEADER[0]
+    column = validate_case.E_HEADER[validate_case.E_HEADER.index("E编号")]
     ids = set()
     for row in table.rows:
         value = (row.get(column) or "").strip()
@@ -349,6 +350,23 @@ def _arrest_findings(arrest):
     return findings
 
 
+def _undistinguished(person):
+    """别名与关联信息都为空 ⇒ 该人无可区分信息。"""
+    return person.alias.strip() == "" and person.related.strip() == ""
+
+
+def _ambiguous_pair(persons):
+    """同名组内任一「对」都无可区分信息 ⇒ 重名歧义（逐对判定）。
+
+    ``persons`` 已按 P 编号去重，故每一对都来自不同 pid。
+    """
+    for index, left in enumerate(persons):
+        for right in persons[index + 1 :]:
+            if _undistinguished(left) and _undistinguished(right):
+                return True
+    return False
+
+
 def _people_findings(people):
     """台账级阻断：P 编号重复 / 重名且无别名与关联信息可区分。"""
     findings = []
@@ -373,10 +391,11 @@ def _people_findings(people):
         if name:
             by_name.setdefault(name, []).append(person)
     for name, group in by_name.items():
-        if len(group) > 1 and all(
-            person.alias.strip() == "" and person.related.strip() == ""
-            for person in group
-        ):
+        # 同一 P 编号的重复行只算 P_ID_DUPLICATE，不参与「重名」判定。
+        distinct = {}
+        for person in group:
+            distinct.setdefault(person.pid, person)
+        if _ambiguous_pair(list(distinct.values())):
             findings.append(
                 _finding(
                     "P_NAME_AMBIGUOUS",
