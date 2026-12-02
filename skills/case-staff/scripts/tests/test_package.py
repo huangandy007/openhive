@@ -56,6 +56,7 @@ EXPECTED_SECTIONS = {
         "文件清单",
         "幂等与非覆盖",
         "只预演",
+        "存量工作区升级",
         "无脚本步骤",
         "完成自检",
     },
@@ -588,6 +589,49 @@ class UsageGuideCoachTest(unittest.TestCase):
             "已生成 使用说明.md；不知道从哪开始就打开它，或直接问我“我现在该做什么”。",
             self.entry_one,
         )
+
+
+class RetrievalRulesDocTest(unittest.TestCase):
+    """023 T014：存量补丁的触发词与说明（FR-024 / FR-025）。
+
+    断言按逐字字面量（``#006-22``）；小节正文先切出来再断言，
+    避免整份文件里别处的同名字面量蒙混过关（``#005-18``）。
+    """
+
+    UPGRADE_PHRASES = ("升级工作区", "补检索约定")
+
+    def setUp(self):
+        self.skill = _read("SKILL.md")
+        self.front = _frontmatter(self.skill)
+        self.when_to_use = self._section(self.skill, "何时使用")
+        self.reference = _read(os.path.join("references", "初始化.md"))
+        self.upgrade_section = self._section(self.reference, "存量工作区升级")
+
+    def _section(self, text, heading):
+        parts = text.split("## " + heading, 1)
+        if len(parts) == 1:
+            return ""
+        return parts[1].split("\n## ", 1)[0]
+
+    def test_skill_description_contains_both_upgrade_phrases(self):
+        for phrase in self.UPGRADE_PHRASES:
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.front["description"])
+
+    def test_skill_when_to_use_contains_both_phrases_and_command(self):
+        for phrase in self.UPGRADE_PHRASES:
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.when_to_use)
+        self.assertIn("--upgrade-rules", self.when_to_use)
+
+    def test_reference_has_upgrade_section_and_documents_contract(self):
+        self.assertIn("## 存量工作区升级", self.reference)
+        self.assertTrue(self.upgrade_section.strip(), "存量工作区升级小节不得为空")
+        self.assertIn("--upgrade-rules", self.upgrade_section)
+        self.assertIn("--dry-run", self.upgrade_section)
+        self.assertIn("幂等", self.upgrade_section)
+        self.assertIn("skipped", self.upgrade_section)
+        self.assertIn("变更日志", self.upgrade_section)
 
 
 if __name__ == "__main__":

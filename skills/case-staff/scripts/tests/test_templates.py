@@ -185,6 +185,102 @@ SEPARATOR = re.compile(r"^\|(?: *:?-+:? *\|)+$")
 NUMBERING = re.compile(r"^\d+[.、]\s*")
 LEGAL_ARTICLE = re.compile(r"第\s*\d+\s*条")
 
+# 023 T002 / design §3.1：`AGENTS.template.md` 的「检索约定」。
+AGENTS_RETRIEVAL_HEADING = "检索约定"
+AGENTS_RETRIEVAL_TABLE_HEADER = ("你要查", "先读", "主键")
+# 设计 §3.1 路由表「先读」列原文（13 行，顺序即设计顺序）。
+AGENTS_RETRIEVAL_FIRST_READ = (
+    "`专案协同/00-协同台账.md`",
+    "`案件信息.md` 的「阶段看板」",
+    "`01-展示区/案件索引.md`",
+    "`01-展示区/案件索引.md` 的「人员速览」",
+    "`专案协同/06-人员与组织/02-人员档案/P0xx-姓名.md`（台账「对象页」列有路径才读）",
+    "`专案协同/04-线索流转/00-线索台账.md`",
+    "`专案协同/03-任务盯办/00-任务台账.md`",
+    "`专案协同/05-印证核实/00-印证台账.md`",
+    "`研判/00-研判索引.md`，再读对应 `A00x-主题.md`",
+    "`材料/00-材料登记表.md`",
+    "`证据/证据索引.md`",
+    "`摘录/00-材料摘录台账.md`",
+    "`文书/00-文书登记表.md`",
+)
+# FR-002 路由表「主键」列：每行必须给出定位该文件的键（顺序即设计顺序）。
+# 概览行（协同台账 / 案件索引）没有单一主键，用 ``—``。
+AGENTS_RETRIEVAL_TABLE_KEYS = (
+    "—",
+    "阶段",
+    "—",
+    "P编号",
+    "P编号",
+    "L编号",
+    "T编号",
+    "V编号",
+    "A编号",
+    "M编号",
+    "E编号",
+    "Z编号",
+    "D编号",
+)
+# 设计 §3.1 四条编号规则各自必须覆盖的子句（顺序即规则顺序；组内为「或」）。
+# 每条规则都不能只剩一个主题词：漏写兜底/唯一源、派生视图新鲜度、空不读不建都会红。
+AGENTS_RETRIEVAL_RULE_KEYWORDS = (
+    (("先查表",), ("兜底",), ("唯一源",)),
+    (("数据基准",), ("派生视图",), ("刷新",), ("尚未生成", "旧的", "早于")),
+    (("先读对应台账行",), ("不凭记忆",)),
+    (("对象页",), ("为空", "没有单页"), ("不为提问临时建页", "不临时建页", "不建页")),
+)
+# 设计 §3.1：各台账列定义留在 references/，不得混入本节的散文或表格。
+# 只取本设计正文本就不会出现的特征列名，避免误伤路由表里的「期限 / 状态 / 日期 / 结果」。
+AGENTS_RETRIEVAL_FORBIDDEN_COLUMN_WORDS = (
+    "原文件名",
+    "法定种类",
+    "保管链",
+    "证明力/局限",
+    "提取地点",
+    "哈希/校验",
+    "原件/介质存放地",
+    "复核人",
+    "转研判A",
+    "推理摘要",
+    "置信度",
+    "涉嫌罪名",
+    "文号/条文号",
+    "摘录号",
+    "原文定位",
+    "可作证据",
+    "源版本（指纹）",
+    "关联L/E",
+    "涉及人员P",
+    "上级O",
+)
+
+
+# 设计 §3.1 围栏内正文（不含 `## 检索约定` 标题与围栏）。
+# `_section_text` 从标题下一行取起，故常量同样以空行开头；共 23 行（含段间空行）。
+AGENTS_RETRIEVAL_SECTION_VERBATIM = """
+回答案件问题先查下表定位到**唯一**文件，再下钻；不要先用 grep 全库，也不要整份回读台账。
+
+| 你要查 | 先读 | 主键 |
+|---|---|---|
+| 现在该盯什么：待办、逾期、待决策、风险、收网准备度、积压 | `专案协同/00-协同台账.md` | — |
+| 到哪个阶段、期限有没有风险 | `案件信息.md` 的「阶段看板」 | 阶段 |
+| 家底、专题、最近变动 | `01-展示区/案件索引.md` | — |
+| 某人是谁：身份、角色、状态、关联 E/L | `01-展示区/案件索引.md` 的「人员速览」 | P编号 |
+| 某人的细节：家属、号码、轨迹、研判、原文出处 | `专案协同/06-人员与组织/02-人员档案/P0xx-姓名.md`（台账「对象页」列有路径才读） | P编号 |
+| 线索进展 | `专案协同/04-线索流转/00-线索台账.md` | L编号 |
+| 任务谁办、到哪 | `专案协同/03-任务盯办/00-任务台账.md` | T编号 |
+| 印证结果 | `专案协同/05-印证核实/00-印证台账.md` | V编号 |
+| 研判结论 | `研判/00-研判索引.md`，再读对应 `A00x-主题.md` | A编号 |
+| 材料原件与当前路径 | `材料/00-材料登记表.md` | M编号 |
+| 证据能不能用、证明什么 | `证据/证据索引.md` | E编号 |
+| 材料摘录要点 | `摘录/00-材料摘录台账.md` | Z编号 |
+| 文书登记与法制审核 | `文书/00-文书登记表.md` | D编号 |
+
+1. 先查表定位到唯一文件，只读需要的行（按编号定位）；grep 只作兜底。同一事实以台账为唯一源，研判、原始记录、索引只引用编号。
+2. `01-展示区/案件索引.md` 与 `专案协同/00-协同台账.md` 是 digest 生成的派生视图：页头「数据基准」为 `—`（尚未生成）或早于你正在引用的记录日期时，先跑 `digest.py` 刷新再答；跑不了 python 就直接读台账，并说明视图可能是旧的。
+3. 回答具体人员、线索、任务前先读对应台账行，不凭记忆或既往对话作答。
+4. 台账「对象页」列为空＝没有单页，直接用台账行作答，不为提问临时建页。"""
+
 
 def _asset_path(name):
     return os.path.join(ASSETS_DIR, name)
@@ -1070,6 +1166,171 @@ class UsageGuideTest(unittest.TestCase):
             self.assertNotIn(word, text, "使用说明出现平台状态字面量：%s" % word)
         for word in USAGE_GUIDE_FORBIDDEN_SECOND_CUT:
             self.assertNotIn(word, text, "使用说明出现未交付入口：%s" % word)
+
+
+class AgentsRetrievalRulesTest(unittest.TestCase):
+    """023 T002 / design §3.1：`AGENTS.template.md` 的「检索约定」结构。
+
+    只钉设计明确要求的结构：唯一小节、位置、13 行路由、4 条编号规则、
+    不混入台账列定义。模板当前没有该节 ⇒ 本类全红，T003 补齐后转绿。
+    """
+
+    TEMPLATE = "AGENTS.template.md"
+
+    def _heading_line_indexes(self, text, heading):
+        """围栏代码块之外的 `## <heading>` 行号（0 起）。"""
+        indexes = []
+        in_fence = False
+        for index, line in enumerate(text.splitlines()):
+            stripped = line.strip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            if stripped == "## " + heading:
+                indexes.append(index)
+        return indexes
+
+    def test_retrieval_section_appears_once_outside_fenced_blocks(self):
+        indexes = self._heading_line_indexes(
+            _read(self.TEMPLATE), AGENTS_RETRIEVAL_HEADING
+        )
+        self.assertEqual(
+            1,
+            len(indexes),
+            "`## %s` 应恰好出现一次（围栏代码块内不算），实得 %d 次：%r"
+            % (AGENTS_RETRIEVAL_HEADING, len(indexes), indexes),
+        )
+
+    def test_retrieval_section_sits_between_hard_boundaries_and_numbering(self):
+        text = _read(self.TEMPLATE)
+        hard = self._heading_line_indexes(text, "硬边界")
+        retrieval = self._heading_line_indexes(text, AGENTS_RETRIEVAL_HEADING)
+        numbering = self._heading_line_indexes(text, "编号与命名")
+        self.assertEqual(1, len(hard), "`## 硬边界` 应恰好一个，实得 %d" % len(hard))
+        self.assertEqual(
+            1, len(numbering), "`## 编号与命名` 应恰好一个，实得 %d" % len(numbering)
+        )
+        self.assertEqual(
+            1,
+            len(retrieval),
+            "`## %s` 应恰好一个，实得 %d" % (AGENTS_RETRIEVAL_HEADING, len(retrieval)),
+        )
+        self.assertLess(hard[0], retrieval[0], "「检索约定」必须在「硬边界」之后")
+        self.assertLess(retrieval[0], numbering[0], "「检索约定」必须在「编号与命名」之前")
+
+    def test_route_table_has_thirteen_rows_and_the_exact_first_read_paths(self):
+        section = _section_text(_read(self.TEMPLATE), AGENTS_RETRIEVAL_HEADING)
+        tables = [
+            (header, separator, rows)
+            for header, separator, rows in _table_blocks(section)
+            if tuple(header) == AGENTS_RETRIEVAL_TABLE_HEADER
+        ]
+        self.assertEqual(
+            1,
+            len(tables),
+            "「%s」内应有且只有一张表头为 %r 的路由表，实得 %d 张"
+            % (AGENTS_RETRIEVAL_HEADING, AGENTS_RETRIEVAL_TABLE_HEADER, len(tables)),
+        )
+        _header, separator, rows = tables[0]
+        self.assertEqual(
+            len(AGENTS_RETRIEVAL_TABLE_HEADER),
+            len(separator),
+            "路由表分隔行列数：%r" % (separator,),
+        )
+        self.assertEqual(13, len(rows), "路由表数据行应为 13，实得 %d" % len(rows))
+        for index, row in enumerate(rows, start=1):
+            self.assertEqual(3, len(row), "路由表第 %d 行列数应为 3：%r" % (index, row))
+        self.assertEqual(
+            list(AGENTS_RETRIEVAL_FIRST_READ),
+            [row[1] for row in rows],
+            "路由表「先读」列与设计 §3.1 不逐字一致",
+        )
+        self.assertEqual(
+            list(AGENTS_RETRIEVAL_TABLE_KEYS),
+            [row[2] for row in rows],
+            "路由表「主键」列与 FR-002 不逐字一致",
+        )
+
+    def test_four_ordered_rules_cover_the_required_topics(self):
+        section = _section_text(_read(self.TEMPLATE), AGENTS_RETRIEVAL_HEADING)
+        rules = [
+            line.strip()
+            for line in section.splitlines()
+            if NUMBERING.match(line.strip())
+        ]
+        self.assertEqual(
+            4, len(rules), "「%s」应恰有四条编号规则，实得 %d：%r"
+            % (AGENTS_RETRIEVAL_HEADING, len(rules), rules),
+        )
+        for index, (rule, requirements) in enumerate(
+            zip(rules, AGENTS_RETRIEVAL_RULE_KEYWORDS), start=1
+        ):
+            self.assertEqual(
+                True,
+                bool(re.match(r"^%d[.、]\s" % index, rule)),
+                "第 %d 条规则的编号不对：%r" % (index, rule),
+            )
+            missing = _missing_keyword_requirements(rule, requirements)
+            self.assertEqual(
+                [],
+                missing,
+                "第 %d 条规则缺少必需子句：%s；实得 %r"
+                % (index, "；".join(missing), rule),
+            )
+
+    def test_section_matches_design_verbatim(self):
+        # FR-002：模板该节正文必须与设计 §3.1 逐字一致（含表格、规则与段间空行）。
+        lines = _section_text(_read(self.TEMPLATE), AGENTS_RETRIEVAL_HEADING).splitlines()
+        # `_section_text` 止于下一条 `## `，会带上尾随空行；设计常量不含尾部空行。
+        while lines and not lines[-1].strip():
+            lines.pop()
+        expected = AGENTS_RETRIEVAL_SECTION_VERBATIM.splitlines()
+        for index, (actual, wanted) in enumerate(zip(lines, expected)):
+            if actual != wanted:
+                self.fail(
+                    "「%s」第 %d 行与设计 §3.1 不逐字一致：\n实得 %r\n期望 %r"
+                    % (AGENTS_RETRIEVAL_HEADING, index + 1, actual, wanted)
+                )
+        self.assertEqual(
+            expected,
+            lines,
+            "「%s」正文行数与设计 §3.1 不一致：实得 %d 行、期望 %d 行"
+            % (AGENTS_RETRIEVAL_HEADING, len(lines), len(expected)),
+        )
+
+    def test_no_ledger_column_definitions_leak_into_the_section(self):
+        section = _section_text(_read(self.TEMPLATE), AGENTS_RETRIEVAL_HEADING)
+        # 除路由表外不得再出现任何表；这样非已知表头的新表/微调表头也挡住。
+        tables = _table_blocks(section)
+        self.assertEqual(
+            1,
+            len(tables),
+            "「%s」除路由表外不得出现其他表，实得 %d 张：%r"
+            % (
+                AGENTS_RETRIEVAL_HEADING,
+                len(tables),
+                [header for header, _separator, _rows in tables],
+            ),
+        )
+        self.assertEqual(
+            AGENTS_RETRIEVAL_TABLE_HEADER,
+            tuple(tables[0][0]),
+            "「%s」内唯一一张表必须是路由表" % AGENTS_RETRIEVAL_HEADING,
+        )
+        # 非表格形式的列定义也不得混入：用设计原文不会出现的特征列名做出现性检查。
+        leaked = [
+            word
+            for word in AGENTS_RETRIEVAL_FORBIDDEN_COLUMN_WORDS
+            if word in section
+        ]
+        self.assertEqual(
+            [],
+            leaked,
+            "「%s」混入台账列定义（设计 §3.1 要求留在 references/）：%r"
+            % (AGENTS_RETRIEVAL_HEADING, leaked),
+        )
 
 
 if __name__ == "__main__":
