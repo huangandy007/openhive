@@ -551,13 +551,87 @@ def _upgrade_payload(ok, root, dry_run, changed_files=(), skipped=(), warnings=(
     return payload
 
 
-def _apply_upgrade(root, original_bytes, section_text, today=None):
-    """二进制追加「检索约定」、回读校验/回滚、变更日志留痕。
+class _UpgradeWriteError(Exception):
+    """升级写盘失败（已尽量回滚），由 ``run_upgrade`` 转成退出码 1。"""
 
-    返回 ``(changed_files, warnings)``。
+    def __init__(self, errors):
+        super().__init__("; ".join(errors))
+        self.errors = list(errors)
+
+
+def _detect_newline(data):
+    """返回原文首个换行风格：``b"\\r\\n"`` 或 ``b"\\n"``（无换行默认 ``b"\\n"``）。"""
+    index = data.find(b"\n")
+    if index > 0 and data[index - 1:index] == b"\r":
+        return b"\r\n"
+    return b"\n"
+
+
+def _append_section_bytes(data, section):
+    """返回「原文 + 待追加章节」的完整字节（原文字节逐字不动）。
+
+    分隔规则（data-model §2.2）：原文非空且末尾无换行 → 先补一个 ``NL``；
+    再补一个 ``NL`` 形成空行；空文件则直接接章节、不加前导空行。
+    BOM 只在原文里保留：``data`` 已含 BOM 时它仍是前缀，这里不写第二个 BOM。
     """
-    # R1 seam — T011 implements
-    raise NotImplementedError("T011 接入追加与回滚")
+    newline = _detect_newline(data)
+    newline_text = newline.decode("ascii")
+    # 章节正文由 ``_extract_section`` 提供（LF，无尾随空行），统一成目标换行。
+    section_bytes = section.replace("\n", newline_text).encode("utf-8") + newline
+    if not data:
+        return section_bytes
+    if data.endswith((b"\r", b"\n")):
+        return newline + section_bytes
+    return newline + newline + section_bytes
+
+
+def _rollback_append(path, original_size):
+    """把文件截断回追加前长度；失败也吞掉，由调用方按错误上报。"""
+    try:
+        with open(path, "r+b") as handle:
+            handle.truncate(original_size)
+            handle.flush()
+    except OSError:
+        pass
+
+
+def _apply_upgrade(root, original_bytes, section_text, today=None):
+    """二进制追加「检索约定」、回读校验、失败按原长度回滚。
+
+    返回 ``(changed_files, warnings)``；失败抛 ``_UpgradeWriteError``，
+    保证净写入为零。``today`` 预留给变更日志（T012）。
+    """
+    _ = today  # T012 使用
+    target = os.path.join(root, AGENTS_FILE)
+    appended = _append_section_bytes(original_bytes, section_text)
+    try:
+        with open(target, "r+b") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.write(appended)
+            handle.flush()
+    except OSError as exc:
+        _rollback_append(target, len(original_bytes))
+        raise _UpgradeWriteError(
+            ["AGENTS_UNREADABLE: 无法写入 %s（%s）" % (AGENTS_FILE, exc)]
+        )
+
+    # 回读校验（data-model §2.3）：原文前缀不变且围栏外恰好出现该节。
+    try:
+        new_bytes = _read_bytes(target)
+        new_text = new_bytes.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        _rollback_append(target, len(original_bytes))
+        raise _UpgradeWriteError(
+            ["APPEND_VERIFY_FAILED: 回读 %s 失败（%s），已回滚" % (AGENTS_FILE, exc)]
+        )
+    if not new_bytes.startswith(original_bytes) or _find_section(
+        new_text, UPGRADE_SECTION_HEADING
+    ) is None:
+        _rollback_append(target, len(original_bytes))
+        raise _UpgradeWriteError(
+            ["APPEND_VERIFY_FAILED: 回读校验失败，已回滚 %s" % AGENTS_FILE]
+        )
+    return [AGENTS_FILE], []
 
 
 def run_upgrade(args, today=None):
@@ -610,7 +684,8 @@ def run_upgrade(args, today=None):
     agents_path = _project_path(root, AGENTS_FILE)
     try:
         original_bytes = _read_bytes(agents_path)
-        text = original_bytes.decode("utf-8")
+        # 检测用 utf-8-sig 剥掉 BOM：BOM + 标题在首行时也要认得出（T010 Minor）。
+        text = original_bytes.decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         return 1, _upgrade_payload(
             False,
@@ -654,10 +729,13 @@ def run_upgrade(args, today=None):
             True, root, dry_run, preview=section_text
         )
 
-    # 8. 真实追加与留痕（T011 落点）。
-    changed_files, warnings = _apply_upgrade(
-        root, original_bytes, section_text, today
-    )
+    # 8. 真实追加与留痕（T011 落点；留痕由 T012 接入）。
+    try:
+        changed_files, warnings = _apply_upgrade(
+            root, original_bytes, section_text, today
+        )
+    except _UpgradeWriteError as exc:
+        return 1, _upgrade_payload(False, root, dry_run, errors=exc.errors)
     return 0, _upgrade_payload(
         True, root, dry_run, changed_files=changed_files, warnings=warnings
     )
