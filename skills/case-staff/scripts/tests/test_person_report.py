@@ -2410,6 +2410,80 @@ class RenderCommandTest(unittest.TestCase):
             0, len([name for name in os.listdir(object_dir) if name.endswith(".docx")])
         )
 
+    def test_render_multiple_person_ledger_order_no_main_doc(self):
+        # --person 可重复：按台账顺序写选中对象页（不是参数顺序），重复编号
+        # 去重只写一次；未选中对象与主档都不写（T013：带 --person 不产主档）。
+        root = make_case(people=3)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        expected = [
+            "%s/P001-张三.md" % OBJECT_DIR,
+            "%s/P003-王五.md" % OBJECT_DIR,
+        ]
+
+        code, payload, stderr = call_render(
+            root,
+            [
+                "--person",
+                "P003",
+                "--person",
+                "P001",
+                "--person",
+                "P003",
+                "--date",
+                RENDER_DATE,
+                "--no-word",
+            ],
+        )
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        # 精确列表：台账顺序 P001 在 P003 之前，重复的 P003 只出现一次。
+        self.assertEqual(expected, payload["written"])
+        self.assertEqual([], payload["skipped"])
+        for relative in expected:
+            self.assertEqual(
+                True, os.path.isfile(project_path(root, relative)), msg=relative
+            )
+        # 未选中的 P002 不写（布尔断言，不用空转/子串）。
+        self.assertEqual(
+            False,
+            os.path.exists(project_path(root, "%s/P002-李四.md" % OBJECT_DIR)),
+        )
+        self.assertEqual(
+            False,
+            os.path.exists(
+                project_path(root, "专案协同/07-抓捕筹备/05-人员研判报告.md")
+            ),
+        )
+
+    def test_render_multiple_person_unknown_writes_nothing(self):
+        # 多个 --person 中有一个台账没有：写盘前全部验完（Ruling 24），
+        # 合法编号也一个都不写，退出 2。
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        before = _snapshot(root)
+
+        code, payload, stderr = call_render(
+            root,
+            [
+                "--person",
+                "P001",
+                "--person",
+                "P999",
+                "--date",
+                RENDER_DATE,
+                "--no-word",
+            ],
+        )
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertIs(False, payload["ok"])
+        self.assertEqual(
+            ["PERSON_NOT_FOUND"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+        self.assertEqual(before, _snapshot(root))
+
     def test_render_blocked_writes_nothing(self):
         root = make_case(people=1)
         self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
