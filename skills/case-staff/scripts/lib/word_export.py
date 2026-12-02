@@ -164,7 +164,13 @@ def _font_warnings(report_path):
     warnings = []
     for role, entry in fonts.items():
         if not isinstance(role, str) or not isinstance(entry, dict):
-            continue
+            return [_unverifiable_warning("resolved_fonts 条目形状不符：%s" % role)]
+        if not isinstance(entry.get("installed"), bool):
+            return [
+                _unverifiable_warning(
+                    "resolved_fonts[%s].installed 不是布尔值" % role
+                )
+            ]
         if entry.get("installed") is False:
             warnings.append(
                 {

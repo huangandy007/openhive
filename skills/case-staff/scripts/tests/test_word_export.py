@@ -268,6 +268,25 @@ class WordExportTest(unittest.TestCase):
         )
         self.assertEqual(warnings == [], True)
 
+    def test_export_malformed_font_entry_warns_unverifiable(self):
+        # 契约：resolved_fonts 形状是 {角色: {"used", "installed"}}；条目形状不符
+        # 时不能静默当作「无回退」，必须 fail-closed 出一条「无法核验」。
+        malformed = [
+            {"仿宋_GB2312": "仿宋_GB2312"},
+            {"仿宋_GB2312": {"used": "仿宋_GB2312"}},
+            {"仿宋_GB2312": {"used": "仿宋_GB2312", "installed": "false"}},
+            {"仿宋_GB2312": {"used": "仿宋_GB2312", "installed": 0}},
+        ]
+        for fonts in malformed:
+            with self.subTest(fonts=fonts):
+                self._use_helpers(fonts)
+                out_path = self._out_path("malformed.docx")
+                warnings = word_export.export_docx(self.md_path, "标题", out_path)
+                self.assertEqual(len(warnings), 1)
+                self.assertEqual(warnings[0]["code"], "FONT_FALLBACK")
+                self.assertIn("无法核验", warnings[0]["message"])
+                self.assertTrue(os.path.isfile(out_path))
+
     def test_export_report_unreadable_warns(self):
         self._use_helpers(skip_report=True)
         out_path = self._out_path("unreadable.docx")
