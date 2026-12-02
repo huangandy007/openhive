@@ -16,6 +16,7 @@
 """
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -533,6 +534,14 @@ def run(args):
 
 UPGRADE_SECTION_HEADING = "## 检索约定"
 UPGRADE_TEMPLATE = "AGENTS.template.md"
+CHANGELOG_FILE = "变更日志.md"
+CHANGELOG_MISSING_WARNING = "CHANGELOG_MISSING: 变更日志.md 不存在，本次未留痕"
+CHANGELOG_ROW = (
+    "补建 AGENTS.md「检索约定」",
+    "AGENTS.md",
+    "AI",
+    "init_case.py --upgrade-rules",
+)
 
 
 def _upgrade_payload(ok, root, dry_run, changed_files=(), skipped=(), warnings=(),
@@ -595,13 +604,64 @@ def _rollback_append(path, original_size):
         pass
 
 
+def _append_changelog(root, today=None):
+    """向 ``变更日志.md`` 追一行；任何问题都只转成 ``warnings``，绝不让升级失败。
+
+    表头来自 ``sync_docs.CHANGELOG_HEADER``（惰性导入，见 contract §8）；
+    文件缺失不代建；表头缺失/重复/写回失败时原文件字节保持不动。
+    """
+    path = os.path.join(root, CHANGELOG_FILE)
+    try:
+        original = _read_bytes(path)
+    except FileNotFoundError:
+        return [CHANGELOG_MISSING_WARNING]
+    except OSError as exc:
+        return ["CHANGELOG_UNREADABLE: 无法读取 变更日志.md（%s），本次未留痕" % exc]
+
+    try:
+        from scripts import sync_docs
+    except ImportError:  # 直接以脚本方式执行时 scripts 不是包
+        import sync_docs
+
+    has_bom = original.startswith(b"\xef\xbb\xbf")
+    try:
+        text = original.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return ["CHANGELOG_UNREADABLE: 变更日志.md 不是 UTF-8（%s），本次未留痕" % exc]
+
+    if today is None:
+        today_text = datetime.date.today().isoformat()
+    elif hasattr(today, "isoformat"):
+        today_text = today.isoformat()
+    else:
+        today_text = str(today)
+    row = [today_text] + list(CHANGELOG_ROW)
+
+    try:
+        updated = tables.append_row(text, sync_docs.CHANGELOG_HEADER, row)
+    except Exception as exc:  # noqa: BLE001 - 表头/列数等任何解析失败都只 warning
+        return [
+            "CHANGELOG_HEADER_MISSING: 变更日志.md 表头缺失、重复或不可用（%s），本次未留痕"
+            % exc
+        ]
+
+    data = updated.encode("utf-8")
+    if has_bom:
+        data = b"\xef\xbb\xbf" + data
+    try:
+        with open(path, "wb") as handle:
+            handle.write(data)
+    except OSError as exc:
+        return ["CHANGELOG_WRITE_FAILED: 无法写入 变更日志.md（%s），本次未留痕" % exc]
+    return []
+
+
 def _apply_upgrade(root, original_bytes, section_text, today=None):
     """二进制追加「检索约定」、回读校验、失败按原长度回滚。
 
     返回 ``(changed_files, warnings)``；失败抛 ``_UpgradeWriteError``，
-    保证净写入为零。``today`` 预留给变更日志（T012）。
+    保证净写入为零。成功后在 ``变更日志.md`` 留痕（失败只进 warnings）。
     """
-    _ = today  # T012 使用
     target = os.path.join(root, AGENTS_FILE)
     appended = _append_section_bytes(original_bytes, section_text)
     try:
@@ -631,7 +691,7 @@ def _apply_upgrade(root, original_bytes, section_text, today=None):
         raise _UpgradeWriteError(
             ["APPEND_VERIFY_FAILED: 回读校验失败，已回滚 %s" % AGENTS_FILE]
         )
-    return [AGENTS_FILE], []
+    return [AGENTS_FILE], _append_changelog(root, today)
 
 
 def run_upgrade(args, today=None):
