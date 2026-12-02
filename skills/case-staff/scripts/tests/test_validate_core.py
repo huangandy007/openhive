@@ -146,6 +146,20 @@ class ReferenceTest(ValidateTestBase):
         payload = self.run_clean()
         self.assertEqual(False, "REF_MISSING" in codes_of(payload["errors"]))
 
+    def test_case_info_basic_values_skip_with_heading_variants(self):
+        """评审 M7：分区标题变体（前置编号 / 全角空格）同样按基本信息节豁免。"""
+        path = project_path(self.root, CASE_INFO)
+        text = read_text(path)
+        text = text.replace("| 案件名称 | 测试案件 |", "| 案件名称 | T018验收案件 |")
+        text = text.replace("| 案件编号 |  |", "| 案件编号 | A2026-001 |")
+        for heading in ("## 一、基本信息", "## 1. 基本信息", "##　基本信息"):
+            with self.subTest(heading=heading):
+                write_text(path, text.replace("## 基本信息", heading, 1))
+                payload = self.run_clean()
+                self.assertEqual(
+                    False, "REF_MISSING" in codes_of(payload["errors"])
+                )
+
     def test_case_info_stage_board_reference_is_still_checked(self):
         """防过度豁免：案件信息.md 基本信息节之外仍须扫描引用。"""
         path = project_path(self.root, CASE_INFO)

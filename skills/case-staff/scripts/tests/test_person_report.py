@@ -2872,6 +2872,29 @@ class RenderCommandTest(unittest.TestCase):
         self.assertEqual("# 测试案件人员研判报告", main_text.splitlines()[0])
         self.assertEqual(False, "冒名案件" in main_text)
 
+    def test_case_name_section_heading_variants(self):
+        # 评审 M7：分区标题变体（前置编号 / 全角空格）同样能取到案名。
+        for heading in ("## 一、基本信息", "## 1. 基本信息", "##　基本信息"):
+            with self.subTest(heading=heading):
+                root = make_case(people=1)
+                self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+                text = read(root, CASE_INFO)
+                self.assertEqual(1, text.count("## 基本信息"))
+                write_text(
+                    project_path(root, CASE_INFO),
+                    text.replace("## 基本信息", heading, 1),
+                )
+
+                code, payload, stderr = call_render(
+                    root, ["--date", RENDER_DATE, "--no-word"]
+                )
+
+                self.assertEqual(0, code, msg="stderr=%s" % stderr)
+                main_text = read(root, "专案协同/07-抓捕筹备/05-人员研判报告.md")
+                self.assertEqual(
+                    "# 测试案件人员研判报告", main_text.splitlines()[0]
+                )
+
     def test_main_doc_only_once_footer(self):
         root = make_case(people=2)
         self.addCleanup(shutil.rmtree, os.path.dirname(root), True)

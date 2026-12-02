@@ -134,6 +134,14 @@ REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9])([EALT])(\d{3,})(?!\d)")
 # 只认行内代码之外的编号——`P001-姓名/` 这类是目录/格式示例，不是引用。
 MEMBER_REF_RE = re.compile(r"(?<![A-Za-z0-9])([PO])(\d{3,})(?!\d)")
 INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+# 《案件信息》的「基本信息」分区：模板写作 `## 基本信息`，用户改写时常加前置编号
+# （`一、` / `1.` / `（一）`）或用全角空格。两个读者共用这一处判定——本模块的引用
+# 豁免与 person_report 的取案名（#002-06：同一前提别两处各写）。
+BASIC_INFO_HEADING_RE = re.compile(
+    r"^##\s*(?:[一二三四五六七八九十]+[、.．]|\d+[、.．]|（[一二三四五六七八九十]+）)?\s*基本信息\s*$"
+)
+# 二级标题边界：`###` 不算（第三字符是 `#`，不是空白）。
+LEVEL_TWO_HEADING_RE = re.compile(r"^##\s")
 # 台账单元格里可能出现的全部编号前缀（来源记录 / 转研判 / 对应L 等）。
 ANY_ID_RE = re.compile(r"(?<![A-Za-z0-9])([MEALVTCDPO])(\d{3,})(?!\d)")
 M_ID_RE = re.compile(r"(?<![A-Za-z0-9])M(\d{3,})(?!\d)")
@@ -536,19 +544,20 @@ def _scan_references(ctx, data, rel):
     if text is None:
         return
     in_fence = False
-    # 「## 基本信息」是用户自由填写的元数据（案名/案号/承办人等），不是内部引用；
+    # 「基本信息」节是用户自由填写的元数据（案名/案号/承办人等），不是内部引用；
     # 只跳过该节，阶段看板、F 清单等其余部分照常扫描（T018 修复轮 1）。
+    # 标题判定见 BASIC_INFO_HEADING_RE（容忍前置编号与全角空格）。
     skip_basic_info = rel == CASE_INFO
     in_basic_info = False
     for number, raw in enumerate(text.splitlines(), 1):
         stripped = raw.strip()
         if skip_basic_info:
             if in_basic_info:
-                if stripped.startswith("## "):
+                if LEVEL_TWO_HEADING_RE.match(stripped):
                     in_basic_info = False
                 else:
                     continue
-            elif stripped == "## 基本信息":
+            elif BASIC_INFO_HEADING_RE.match(stripped):
                 in_basic_info = True
                 continue
         if tables.FENCE_RE.match(stripped):

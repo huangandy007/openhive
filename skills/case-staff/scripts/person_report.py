@@ -601,11 +601,12 @@ def _selected_people(people, requested):
 
 
 def _case_name(root):
-    """《案件信息》``## 基本信息`` 段内「案件名称」的第二列。
+    """《案件信息》「基本信息」段内「案件名称」的第二列。
 
-    只在段首到下一个 ``## `` 标题之间找**首个**首列为「案件名称」的行；该行第二列
+    只在段首到下一个 ``##`` 标题之间找**首个**首列为「案件名称」的行；该行第二列
     为空或段内没有该行 ⇒ 空串（不向后扫，段外同名行一律不采用）。文件缺失 / 读不了
     同样返回空串。主档 H1 与封面用它（空案名由 ``render_main_doc`` 兜成「—」）。
+    分区标题的判定（含前置编号 / 全角空格变体）与 ``validate_case`` 共用一处。
     """
     path = os.path.join(root, *validate_case.CASE_INFO.split("/"))
     try:
@@ -616,8 +617,10 @@ def _case_name(root):
     in_section = False
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped.startswith("## "):
-            in_section = stripped == "## 基本信息"
+        if validate_case.LEVEL_TWO_HEADING_RE.match(stripped):
+            in_section = (
+                validate_case.BASIC_INFO_HEADING_RE.match(stripped) is not None
+            )
             continue
         if not in_section:
             continue
