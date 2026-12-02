@@ -646,7 +646,7 @@ def _rollback_note(rolled_back):
     """失败信息里的回滚说明；未截断时必须说明「未回滚」及其原因。"""
     if rolled_back:
         return "，已回滚"
-    return "，未能安全回滚（文件已被其他写入者改动）"
+    return "，回滚未完成（文件可能已被其他写入者改动或不可写）"
 
 
 def _append_changelog(root, today=None):

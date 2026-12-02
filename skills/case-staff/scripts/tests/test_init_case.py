@@ -1622,15 +1622,16 @@ class UpgradeDuplicateSectionTest(UpgradeRulesTestBase):
 class RollbackAppendIfUnchangedTest(unittest.TestCase):
     """023 修复轮 2 / contract §4、§5：部分写失败也必须截断回滚。
 
-    直接调用 ``_rollback_append_if_unchanged``，用临时文件分别构造三种真实落盘：
+    直接调用 ``_rollback_append_if_unchanged``，用临时文件分别构造四种真实落盘：
 
     - 只写进半截尾段（写失败，如 ENOSPC）→ 长度小于 ``expected_size``，必须截断；
     - 尾段写完整 → 长度等于 ``expected_size``，必须截断；
     - 并发写入者又追加了字节（大于 ``expected_size``）→ 绝不能截断（会误删别人内容）；
     - 并发写入者覆盖了尾段（长度相同但内容不同）→ 也绝不能截断。
 
-    前三者是评审指出的退化面：旧实现只认 ``size == expected_size``，半截尾段
-    会被判「已改动」而拒绝截断，残留半截内容，违反「净写入为零」。
+    其中只有「半截尾段」是旧实现的退化面：旧实现只认 ``size == expected_size``，
+    半截尾段会被判「已改动」而拒绝截断，残留半截内容，违反「净写入为零」。
+    其余三条钉住新守卫的边界（完整写入仍截断、并发写入一律不截断）。
     """
 
     ORIGINAL = "# AGENTS\n\n已有内容。\n".encode("utf-8")
