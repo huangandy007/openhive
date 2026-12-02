@@ -359,6 +359,20 @@ class PersonReportSkillDocTest(unittest.TestCase):
         self.assertIn("P_ARCHIVE_LINK_MISMATCH", self.reference)
         self.assertIn("填链接属语义判断", self.reference)
 
+    def test_reference_documents_missing_archive_draft_flow(self):
+        # FR-005：缺档案必须「列缺失 → 从台账与材料起草 → 人确认 → 建档」，
+        # 不能跳过确认直接落盘，也不能只在回执里报一句缺档案就完事。
+        self.assertIn("ARCHIVE_MISSING", self.reference)
+        self.assertIn(
+            "缺档案的，先列缺失项、从台账与材料起草草稿，经人确认后才建档案。",
+            self.reference,
+        )
+        self.assertIn(
+            "草稿按 `assets/人员档案.template.md` 骨架写，推断带「待确认」，不写罪名认定。",
+            self.reference,
+        )
+        self.assertIn("未确认的草稿不得当作正式档案，也不得据此生成对象页。", self.reference)
+
     def test_workflow_expiry_section_states_mvp_and_second_cut(self):
         section = self.workflow.split("## 报告过期提示（第二刀口径）", 1)[1]
         self.assertIn("MVP 不检测", section)
