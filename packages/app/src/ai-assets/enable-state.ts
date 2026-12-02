@@ -1,5 +1,12 @@
 import { createEffect, createRoot, createSignal, getOwner, onCleanup, runWithOwner, untrack } from "solid-js"
-import { createEnableApi, type EnableApi, type EnablementState, type 内核技能, type 被覆盖技能 } from "./enable-api"
+import {
+  createEnableApi,
+  type EnableApi,
+  type EnablementState,
+  type 内核技能,
+  type 被覆盖技能,
+  type 技能使用统计,
+} from "./enable-api"
 
 /**
  * 「当前项目启用了哪些 skill」的**唯一读取点**（2026-10-27）。
@@ -65,6 +72,15 @@ export interface ProjectEnablement {
    * 换项目 / 清空回 `false`。
    */
   readonly readDone: () => boolean
+  /**
+   * 021：当前用户的技能使用统计（技能名 → 次数 / 最近时间），右栏快捷按钮据此排序。
+   *
+   * **按用户全局**，不随项目切换复位：换项目时若新回包没带 `usage`（老服务端），保留上一次
+   * 已知——统计与项目无关，拿「不知道」把用户已有的排序清零是没理由的（`#002-02`）。
+   */
+  readonly usage: () => Readonly<Record<string, 技能使用统计>>
+  /** 021：记一次技能快捷按钮的使用（点击 / 拖拽插入）。无项目不发；失败静默（不回滚乐观值）。 */
+  readonly recordSkillUse: (skillName: string) => void
   readonly bind: (projectId: () => string | undefined) => void
   readonly toggle: (assetId: string) => void
   readonly reload: () => void
@@ -92,6 +108,8 @@ export function createProjectEnablement(api: EnableApi = createEnableApi()): Pro
   const [技能, set技能] = createSignal<readonly 内核技能[] | undefined>()
   const [被覆盖, set被覆盖] = createSignal<readonly 被覆盖技能[] | undefined>()
   const [已读, set已读] = createSignal(false)
+  // 021：使用统计按用户全局，初值 = 还没读到（空表）。`清空`（换项目）**不碰它**。
+  const [统计, set统计] = createSignal<Readonly<Record<string, 技能使用统计>>>({})
 
   let 代次 = 0
 
@@ -117,6 +135,9 @@ export function createProjectEnablement(api: EnableApi = createEnableApi()): Pro
     // 同一个理由：键缺席 ⇒ 作废旧结论。留着上次的「被谁盖了」去解释这一次的清单，
     // 就是替后端回答它刚说过「不知道」的问题（`#002-02`）。
     set被覆盖(状态.shadowed)
+    // 021：统计是**按用户全局**的。回包带 `usage`（键在）⇒ 以服务端为准；键缺席（老服务端）
+    // ⇒ 保留上一次已知，不拿「不知道」把用户已有的排序清零。
+    if (状态.usage !== undefined) set统计(状态.usage)
     set已读(true)
   }
 
@@ -264,6 +285,25 @@ export function createProjectEnablement(api: EnableApi = createEnableApi()): Pro
     拉(projectId)
   }
 
+  /**
+   * 021：记一次使用（点击 / 拖拽插入各算一次）。
+   *
+   * 乐观 +1 让按钮**立刻**前移——排序是给人看的，等一次往返再动会显得没用。失败不回滚：
+   * 统计只是顺序，下一次 `read` 会以服务端为准把它校正回来；为此弹错误反而打扰。
+   */
+  const recordSkillUse = (skillName: string) => {
+    const projectId = 项目()
+    if (projectId === undefined) return
+    const 旧 = 统计()[skillName]
+    set统计({
+      ...统计(),
+      [skillName]: { useCount: (旧?.useCount ?? 0) + 1, lastUsedAt: Math.floor(Date.now() / 1000) },
+    })
+    // fire-and-forget：`recordUse` 自己不抛（`createEnableApi` 全捕获），这里再兜一层防
+    // 注入的 api 违约把未处理拒绝漏出去。
+    void api.recordUse({ projectId, skillName }).catch(() => {})
+  }
+
   return {
     projectId: 项目,
     enabled: 集合,
@@ -279,6 +319,8 @@ export function createProjectEnablement(api: EnableApi = createEnableApi()): Pro
     skills: 技能,
     shadowed: 被覆盖,
     readDone: 已读,
+    usage: 统计,
+    recordSkillUse,
     bind,
     toggle,
     reload,

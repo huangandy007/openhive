@@ -1,5 +1,6 @@
 import { useLocation, useNavigate } from "@solidjs/router"
 import { createMemo, Show, type JSX } from "solid-js"
+import type { ProjectEnablement } from "@/ai-assets/enable-state"
 import { useCommand } from "@/context/command"
 import { useLanguage } from "@/context/language"
 import { LocalProvider, useLocal } from "@/context/local"
@@ -25,6 +26,7 @@ import { createRightPaneSource, type RightPaneSource } from "./right-pane-source
 import { 右栏打不开 } from "./right-pane-unavailable"
 import { 删除后去哪, 在途守卫, 导出会话, 建会话, 删会话, 重命名会话, 会话路径 } from "./session-actions"
 import { SessionDocks } from "./session-docks"
+import { 技能快捷二簇 } from "./skill-buttons"
 import { SessionPanel } from "./session-panel"
 import { submitRightPanePrompt } from "./submit-prompt"
 
@@ -149,6 +151,10 @@ import { submitRightPanePrompt } from "./submit-prompt"
  *    那颗钮接的是 `tabs.removeSessionTab`、没标签时不画钮）只有**假后端 spec** 钉得动：
  *    `e2e/regression/right-pane-unavailable.spec.ts` 让假后端对 `GET /session/:id` 回 403，
  *    真 `AiSessionSlot` ⇒ DOM 上必须读得到「项目已归档，请先找回」。本文件这一段仍属缺口。
+ * ⑫ **021 技能快捷按钮的三根线**（`固定技能` / `其他技能` / `on技能使用`）：
+ *    「两簇怎么切」抽到了 `skill-buttons.ts` 的 `技能快捷二簇` 并有单测（`undefined` 不画 /
+ *    空清单 / 出现消失 / 排序），`SessionPanel` 那一端也有单测（点击、拖拽都交回 `on技能使用`）；
+ *    剩下「这三根线有没有接到对的地方」只有人读代码看得见——同 ①–⑪ 的口径，仍属缺口。
  * 这几条错了都**不报错、不变红**，只有人读代码才看得见。
  */
 /**
@@ -161,7 +167,11 @@ import { submitRightPanePrompt } from "./submit-prompt"
  */
 type 右栏源 = RightPaneSource<ReturnType<ServerSync["ensureDirSyncContext"]>["data"]>
 
-export function AiSessionSlot(): JSX.Element {
+/**
+ * @param props.enablement 021：当前项目的技能启用状态（`layout-new.tsx` 建、这里只读）。
+ * 省略 = 不画技能快捷按钮（组件测试裸挂时不受影响）。
+ */
+export function AiSessionSlot(props: { enablement?: ProjectEnablement } = {}): JSX.Element {
   const location = useLocation()
   const serverSync = useServerSync()
   const server = useServer()
@@ -215,7 +225,7 @@ export function AiSessionSlot(): JSX.Element {
         {(目录) => (
           <SDKProvider directory={目录}>
             <LocalProvider>
-              <右栏主体 源={源} />
+              <右栏主体 源={源} enablement={props.enablement} />
             </LocalProvider>
           </SDKProvider>
         )}
@@ -231,7 +241,7 @@ export function AiSessionSlot(): JSX.Element {
  * `源` 由外面建好传进来（它只依赖 `location` 与 `serverSync()`，两样在 provider 内外都取得到；
  * 建在外面是为了让 provider 那一层能用 `源.ready()?.directory` 当挂载判据）。
  */
-function 右栏主体(props: { 源: 右栏源 }): JSX.Element {
+function 右栏主体(props: { 源: 右栏源; enablement?: ProjectEnablement }): JSX.Element {
   const location = useLocation()
   const navigate = useNavigate()
   const serverSync = useServerSync()
@@ -313,6 +323,16 @@ function 右栏主体(props: { 源: 右栏源 }): JSX.Element {
   const 投影 = createMemo(() => projectCapabilities(MANIFESTS, projectionModule()))
 
   /**
+   * 021：右栏技能快捷按钮的两簇。
+   *
+   * `skills()` 就是内核在**本项目目录**里看见的技能（服务端已按项目过滤）——天然等于
+   * 「本项目已启用」，不必再和 `enabled` 对一次（`#002-06`：同一前提别两处各判一次）。
+   * `undefined` = 这次没读到（`#002-02`）⇒ 不画按钮，也不拿空清单冒充「一条都没启用」。
+   * 排序只有一处：`切分快捷技能`。
+   */
+  const 技能快捷 = createMemo(() => 技能快捷二簇(props.enablement))
+
+  /**
    * 失败那一句话。**只有一处**——提交 / 新建 / 删除三条路都要说同一句
    * （`LEARNINGS #002-06`：同一个判断两处各写一份是缺陷的温床）。
    * 形状照上游 `open-in-app.tsx` 的 `notifyError`。
@@ -360,6 +380,11 @@ function 右栏主体(props: { 源: 右栏源 }): JSX.Element {
           // 判据复用 `是案件项目`（唯一判据），清单走模块级信号——`undefined`（还没回来）⇒ 不给，
           // 右栏保持「▸ 更多 skill」。清单什么时候拨由 `WorkspaceEntry` 的 `会话可见` 闸负责。
           快捷动作={是案件项目(projectFiles()) ? 案件动作列表 : undefined}
+          // 021：已启用技能的同名按钮。固定组（专案内勤）永远在案件动作之后；
+          // 其余按当前用户的使用频次前移。计数走 `enablement.recordSkillUse`（服务端持久化）。
+          固定技能={技能快捷()?.固定}
+          其他技能={技能快捷()?.其余}
+          on技能使用={(名) => props.enablement?.recordSkillUse(名)}
           斜杠内建命令={{
             选项: () => command.options,
             执行: (id) => command.trigger(id, "slash"),

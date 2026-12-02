@@ -313,6 +313,9 @@ describe("AssetCenter · 项目级启用（2026-10-27）", () => {
       shadowed: over.shadowed ?? 空,
       // 中栏不看这个字段，但接口上是必填：「这次读到底了没有」是面板三态判据（终审 I2）。
       readDone: over.readDone ?? (() => true),
+      // 021：本组不看这两项，补默认值只为满足形状。
+      usage: over.usage ?? (() => ({})),
+      recordSkillUse: over.recordSkillUse ?? (() => {}),
       bind: over.bind ?? (() => {}),
       toggle: over.toggle ?? (() => {}),
       reload: over.reload ?? (() => {}),
