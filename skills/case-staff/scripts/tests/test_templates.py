@@ -204,8 +204,38 @@ AGENTS_RETRIEVAL_FIRST_READ = (
     "`摘录/00-材料摘录台账.md`",
     "`文书/00-文书登记表.md`",
 )
-# 设计 §3.1 四条编号规则各自的主题词（顺序即规则顺序）。
-AGENTS_RETRIEVAL_RULE_MARKERS = ("先查表", "数据基准", "先读对应台账行", "对象页")
+# 设计 §3.1 四条编号规则各自必须覆盖的子句（顺序即规则顺序；组内为「或」）。
+# 每条规则都不能只剩一个主题词：漏写兜底/唯一源、派生视图新鲜度、空不读不建都会红。
+AGENTS_RETRIEVAL_RULE_KEYWORDS = (
+    (("先查表",), ("兜底",), ("唯一源",)),
+    (("数据基准",), ("派生视图",), ("刷新",), ("尚未生成", "旧的", "早于")),
+    (("先读对应台账行",), ("不凭记忆",)),
+    (("对象页",), ("为空", "没有单页"), ("不为提问临时建页", "不临时建页", "不建页")),
+)
+# 设计 §3.1：各台账列定义留在 references/，不得混入本节的散文或表格。
+# 只取本设计正文本就不会出现的特征列名，避免误伤路由表里的「期限 / 状态 / 日期 / 结果」。
+AGENTS_RETRIEVAL_FORBIDDEN_COLUMN_WORDS = (
+    "原文件名",
+    "法定种类",
+    "保管链",
+    "证明力/局限",
+    "提取地点",
+    "哈希/校验",
+    "原件/介质存放地",
+    "复核人",
+    "转研判A",
+    "推理摘要",
+    "置信度",
+    "涉嫌罪名",
+    "文号/条文号",
+    "摘录号",
+    "原文定位",
+    "可作证据",
+    "源版本（指纹）",
+    "关联L/E",
+    "涉及人员P",
+    "上级O",
+)
 
 
 def _asset_path(name):
@@ -1185,32 +1215,51 @@ class AgentsRetrievalRulesTest(unittest.TestCase):
             4, len(rules), "「%s」应恰有四条编号规则，实得 %d：%r"
             % (AGENTS_RETRIEVAL_HEADING, len(rules), rules),
         )
-        for index, (rule, marker) in enumerate(
-            zip(rules, AGENTS_RETRIEVAL_RULE_MARKERS), start=1
+        for index, (rule, requirements) in enumerate(
+            zip(rules, AGENTS_RETRIEVAL_RULE_KEYWORDS), start=1
         ):
             self.assertEqual(
                 True,
                 bool(re.match(r"^%d[.、]\s" % index, rule)),
                 "第 %d 条规则的编号不对：%r" % (index, rule),
             )
-            self.assertIn(
-                marker,
-                rule,
-                "第 %d 条规则应覆盖「%s」：%r" % (index, marker, rule),
+            missing = _missing_keyword_requirements(rule, requirements)
+            self.assertEqual(
+                [],
+                missing,
+                "第 %d 条规则缺少必需子句：%s；实得 %r"
+                % (index, "；".join(missing), rule),
             )
 
     def test_no_ledger_column_definitions_leak_into_the_section(self):
         section = _section_text(_read(self.TEMPLATE), AGENTS_RETRIEVAL_HEADING)
-        ledger_headers = {tuple(header) for header in EXPECTED_HEADERS.values()}
+        # 除路由表外不得再出现任何表；这样非已知表头的新表/微调表头也挡住。
+        tables = _table_blocks(section)
+        self.assertEqual(
+            1,
+            len(tables),
+            "「%s」除路由表外不得出现其他表，实得 %d 张：%r"
+            % (
+                AGENTS_RETRIEVAL_HEADING,
+                len(tables),
+                [header for header, _separator, _rows in tables],
+            ),
+        )
+        self.assertEqual(
+            AGENTS_RETRIEVAL_TABLE_HEADER,
+            tuple(tables[0][0]),
+            "「%s」内唯一一张表必须是路由表" % AGENTS_RETRIEVAL_HEADING,
+        )
+        # 非表格形式的列定义也不得混入：用设计原文不会出现的特征列名做出现性检查。
         leaked = [
-            header
-            for header, _separator, _rows in _table_blocks(section)
-            if tuple(header) in ledger_headers
+            word
+            for word in AGENTS_RETRIEVAL_FORBIDDEN_COLUMN_WORDS
+            if word in section
         ]
         self.assertEqual(
             [],
             leaked,
-            "「%s」混入台账列定义表头（设计 §3.1 要求留在 references/）：%r"
+            "「%s」混入台账列定义（设计 §3.1 要求留在 references/）：%r"
             % (AGENTS_RETRIEVAL_HEADING, leaked),
         )
 
