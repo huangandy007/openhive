@@ -4,8 +4,8 @@
 契约见 ``docs/superpowers/specs/018-case-staff-three-zones/contracts/init-case-cli.md`` §1，
 精确清单见 ``docs/superpowers/specs/019-case-staff-phase2/data-model.md`` §1：
 
-- 44 个目录、25 份初始化模板文件（``assets/`` 共 35 份 = 25 初始化 + 10 按需）、
-  28 份 ``.gitkeep``（合计 53 个文件）；
+- 44 个目录、26 份初始化模板文件（``assets/`` 共 36 份 = 26 初始化 + 10 按需）、
+  28 份 ``.gitkeep``（合计 54 个文件）；
 - 只把新建身份文件（``案件信息.md``、``01-展示区/案件索引.md``）中的 ``{{案名}}`` / ``{{案号}}``
   替换成入参，其余模板原样复制；
 - 幂等：已存在文件一律保留、不覆盖，第二次运行 ``created_*`` 为空；
@@ -85,13 +85,14 @@ DIRECTORIES = (
     "摘录",
 )
 
-# data-model §1.2：初始化写盘的 25 份模板（目标路径，模板文件名）。
+# data-model §1.2：初始化写盘的 26 份模板（目标路径，模板文件名）。
 TEMPLATE_FILES = (
     ("00-工作区/README.md", "00-工作区-README.template.md"),
     ("01-展示区/案件索引.md", "案件索引.template.md"),
     ("案件信息.md", "案件信息.template.md"),
     ("AGENTS.md", "AGENTS.template.md"),
     ("变更日志.md", "变更日志.template.md"),
+    ("使用说明.md", "使用说明.template.md"),
     ("材料/00-材料登记表.md", "材料登记表.template.md"),
     ("证据/证据索引.md", "证据索引.template.md"),
     ("研判/README.md", "研判-README.template.md"),
