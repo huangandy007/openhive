@@ -223,6 +223,27 @@ class NamingTest(ValidateTestBase):
         )
         self.run_ok()
 
+    def test_duplicate_person_under_nested_archive_subdir_is_dup_id(self):
+        # M3：DUP_ID 的作用域是「档案根 / 对象页根」，不是「父目录」——同一根下
+        # 嵌套子目录里的同 P 仍应报重复（嵌套子目录本身另报 NAME_ILLEGAL）。
+        append_row(self.root, P_LEDGER, p_row(pid="P001", name="张三"))
+        for root_dir in (constants.ARCHIVE_DIR, constants.OBJECT_DIR):
+            with self.subTest(root_dir=root_dir):
+                flat = root_dir + "/P001-张三.md"
+                write_text(project_path(self.root, flat), "# P001 张三\n")
+                nested = root_dir + "/归档/P001-张三.md"
+                write_text(project_path(self.root, nested), "# P001 张三\n")
+                payload = self.run_with_errors()
+                duplicates = [
+                    item
+                    for item in payload["errors"]
+                    if item["code"] == "DUP_ID"
+                ]
+                self.assertEqual(1, len(duplicates), msg=payload["errors"])
+                self.assertEqual(nested, duplicates[0]["file"])
+                os.remove(project_path(self.root, flat))
+                os.remove(project_path(self.root, nested))
+
     def test_unit_book_file_name_rule(self):
         # 020 data-model §3/§4：单位分册 `YYYY-MM-DD-XX单位-分册.md`。
         rel = constants.UNIT_BOOK_DIR + "/2026-12-01-第一抓捕组-分册.md"

@@ -660,12 +660,24 @@ def _check_person_files(ctx, data):
     base = ctx.ws.rel_path("专案协同")
     if not os.path.isdir(base):
         return
+    # 去重按「档案根 / 对象页根」分作用域：FR-007 的人员档案（02-人员档案）与
+    # FR-011 的对象页（04-对象资料）按规格本就同名，整树共用一个 seen 会把合法
+    # 的一对判成 DUP_ID；但同一根下（含嵌套子目录）同 P 出现两次仍是重复。
+    # 其余位置维持按父目录分作用域。
+    roots = (
+        os.path.normcase(ctx.ws.rel_path(constants.ARCHIVE_DIR)),
+        os.path.normcase(ctx.ws.rel_path(constants.OBJECT_DIR)),
+    )
+    scopes = {}
     for dirpath, dirnames, filenames in os.walk(base):
-        # 去重按父目录分作用域：FR-007 的人员档案（02-人员档案）与 FR-011 的对象页
-        # （04-对象资料）按规格本就同名，整树共用一个 seen 会把合法的一对判成 DUP_ID。
-        # 同一目录内同 P 出现两次仍是重复。
-        seen = set()
         dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+        current = os.path.normcase(dirpath)
+        scope = dirpath
+        for root in roots:
+            if current == root or current.startswith(root + os.sep):
+                scope = root
+                break
+        seen = scopes.setdefault(scope, set())
         for name in dirnames:
             match = P_DIR_RE.match(name)
             if match:
