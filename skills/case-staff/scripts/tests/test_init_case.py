@@ -15,7 +15,7 @@
 - ``--json`` 只输出一个 JSON 对象、列表字典序。
 
 多数用例直接调用 ``init_case.main(argv)``（避免 Windows 子进程编码问题）；
-另有一条 ``python -I`` 子进程端到端用例钉住 CLI 契约。
+另有若干条 ``python -I`` 子进程端到端用例钉住 CLI 契约与脚本模式导入回退。
 「不存在」用布尔比较 / 精确集合（``#013-12``、``#006-22``）。
 """
 
@@ -1746,6 +1746,67 @@ class UpgradeRealEntryTest(UpgradeRulesTestBase):
             any(w.startswith("CHANGELOG_MISSING:") for w in payload["warnings"]),
             msg=payload["warnings"],
         )
+
+    def test_upgrade_rules_with_changelog_reaches_script_mode_import(self):
+        # 上一条用例没有变更日志，``_append_changelog`` 在读取阶段就返回
+        # ``CHANGELOG_MISSING``，走不到 ``import sync_docs``。这里放一份合法日志，
+        # 让子进程真正执行「``scripts`` 不是包 ⇒ 回退 ``import sync_docs``」并留痕；
+        # 若回退导入分支不可用，会落到 ``CHANGELOG_UNAVAILABLE``（或退出 2）。
+        old_row = "| 2026-01-02 | 既有旧行 | AGENTS.md | 人工 | 历史 |"
+        header = tuple(sync_docs.CHANGELOG_HEADER)
+        changelog = os.path.join(self.root, self.CHANGELOG)
+        with io.open(changelog, "w", encoding="utf-8", newline="") as handle:
+            handle.write(
+                "# 变更日志\n\n"
+                "| " + " | ".join(header) + " |\n"
+                "|" + "---|" * len(header) + "\n"
+                + old_row + "\n"
+            )
+        before_changelog = read_bytes(changelog)
+        before_agents = read_bytes(self.agents_path())
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                SCRIPT_PATH,
+                "--root",
+                self.root,
+                "--upgrade-rules",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+            env=env,
+        )
+
+        self.assertEqual(0, result.returncode, msg=result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual(["AGENTS.md"], payload["changed_files"])
+        # 导入成功且留痕正常时不应有任何 warning；出现 CHANGELOG_UNAVAILABLE
+        # 就说明回退导入分支没走到/走不通。
+        self.assertEqual([], payload["warnings"], msg=payload["warnings"])
+        after_changelog = read_bytes(changelog)
+        self.assertEqual(
+            before_changelog,
+            after_changelog[: len(before_changelog)],
+            msg="变更日志旧字节必须是新内容前缀",
+        )
+        self.assertEqual(
+            1,
+            after_changelog.decode("utf-8").count("补建 AGENTS.md「检索约定」"),
+        )
+        table = tables.require_table(
+            after_changelog.decode("utf-8"), sync_docs.CHANGELOG_HEADER
+        )
+        self.assertEqual(2, len(table.rows), msg=table.raw_rows)
+        self.assertEqual("补建 AGENTS.md「检索约定」", table.raw_rows[-1][1])
+        after_agents = read_bytes(self.agents_path())
+        self.assertEqual(before_agents, after_agents[: len(before_agents)])
 
 
 class UpgradeHumanOutputTest(UpgradeRulesTestBase):
