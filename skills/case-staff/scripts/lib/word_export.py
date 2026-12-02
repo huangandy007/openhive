@@ -5,15 +5,16 @@
 1. ``locate_helpers``：每个 helper 独立按「显式参数 > 环境变量 > ``__file__``
    上溯到 ``skills/`` 的默认路径」解析，只认 ``os.path.isfile``；任一缺失抛
    :class:`WordHelperMissing`（不静默跳过）。
-2. ``md_to_word.py <md> <tmp1.docx>`` → ``docx_formatter.py format <tmp1> -o
-   <tmp2> --title <标题> --report <report.json>``；子进程 120s 超时、捕获输出，
-   非零退出抛 :class:`WordExportError`（含 helper 名与 stderr 尾）。
-3. 读报告的 ``resolved_fonts``（真实形状 ``{角色: {"used", "installed"}}``），
+2. ``md_to_word.py <md> <tmp1.docx>``；python-docx 适配层把 tmp1 处理成
+   tmp2：所有 section 设 A4（210×297mm）；所有表格单元格 eastAsia
+   ``仿宋_GB2312``、ascii/hAnsi ``Times New Roman``、14pt；表头行加粗居中
+   （契约 person-report-format.md §3.1 的 ①→②→③，适配层在 formatter 之前）。
+3. ``docx_formatter.py format <tmp2> -o <tmp3> --title <标题> --report
+   <report.json>``；子进程 120s 超时、捕获输出，非零退出抛
+   :class:`WordExportError`（含 helper 名与 stderr 尾）。
+4. 读报告的 ``resolved_fonts``（真实形状 ``{角色: {"used", "installed"}}``），
    任一条 ``installed is False`` ⇒ ``FONT_FALLBACK``；报告缺失 / 不可解析 /
    形状不符 ⇒ 一条「无法核验」的 ``FONT_FALLBACK``（fail-closed）。
-4. python-docx 后处理：所有 section 设 A4（210×297mm）；所有表格单元格
-   eastAsia ``仿宋_GB2312``、ascii/hAnsi ``Times New Roman``、14pt；表头行
-   加粗居中。
 5. ``os.replace`` 原子落盘；``finally`` 清理同目录所有 ``.openhive-word-`` 临时文件。
 
 临时文件与目标同目录，失败时目标文件不出现、不留半成品。
@@ -228,11 +229,15 @@ def export_docx(md_path, title, out_path, *, md_to_word=None, docx_formatter=Non
             [sys.executable, helpers["md_to_word"], md_path, intermediate],
             helpers["md_to_word"],
         )
+        # 契约 person-report-format.md §3.1：① md_to_word → ② 适配层（表格字体 +
+        # A4）→ ③ docx_formatter。适配层必须在 formatter 之前，否则 formatter
+        # 的版式输出会被后处理覆盖。
+        _postprocess(intermediate, postprocessed)
         command = [
             sys.executable,
             helpers["docx_formatter"],
             "format",
-            intermediate,
+            postprocessed,
             "-o",
             formatted,
         ]
@@ -242,8 +247,7 @@ def export_docx(md_path, title, out_path, *, md_to_word=None, docx_formatter=Non
         _run_helper(command, helpers["docx_formatter"])
 
         warnings = _font_warnings(report)
-        _postprocess(formatted, postprocessed)
-        os.replace(postprocessed, out_path)
+        os.replace(formatted, out_path)
         return warnings
     finally:
         for path in temporary:

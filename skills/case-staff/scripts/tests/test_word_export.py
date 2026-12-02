@@ -68,6 +68,36 @@ argv_path = os.environ.get("FAKE_ARGV_PATH")
 if argv_path:
     with open(argv_path, "w", encoding="utf-8") as handle:
         json.dump(args, handle, ensure_ascii=False)
+inspect_path = os.environ.get("FAKE_INSPECT_PATH")
+if inspect_path:
+    from docx import Document
+    from docx.oxml.ns import qn
+    document = Document(source)
+    section = document.sections[0] if document.sections else None
+    run = None
+    if document.tables and document.tables[0].rows:
+        for cell in document.tables[0].rows[0].cells:
+            for paragraph in cell.paragraphs:
+                if paragraph.runs:
+                    run = paragraph.runs[0]
+                    break
+            if run is not None:
+                break
+    east_asia = None
+    size_pt = None
+    if run is not None:
+        rpr = run._element.rPr
+        if rpr is not None and rpr.rFonts is not None:
+            east_asia = rpr.rFonts.get(qn("w:eastAsia"))
+        if run.font.size is not None:
+            size_pt = run.font.size.pt
+    inspected = {
+        "page_width_mm": round(section.page_width.mm, 0) if section is not None else None,
+        "table_east_asia": east_asia,
+        "table_size_pt": size_pt,
+    }
+    with open(inspect_path, "w", encoding="utf-8") as handle:
+        json.dump(inspected, handle, ensure_ascii=False)
 shutil.copyfile(source, output)
 if os.environ.get("FAKE_SKIP_REPORT") != "1":
     fonts = json.loads(os.environ.get(
@@ -90,6 +120,7 @@ ENV_KEYS = (
     "FAKE_RESOLVED_FONTS",
     "FAKE_SKIP_REPORT",
     "FAKE_ARGV_PATH",
+    "FAKE_INSPECT_PATH",
 )
 
 
@@ -202,6 +233,19 @@ class WordExportTest(unittest.TestCase):
                             self.assertTrue(run.bold)
                     if row_index == 0:
                         self.assertEqual(paragraph.alignment, WD_ALIGN_PARAGRAPH.CENTER)
+
+    def test_export_adapter_runs_before_formatter(self):
+        # 契约 person-report-format.md §3.1：① md_to_word → ② 适配层（表格字体 +
+        # A4）→ ③ docx_formatter。假 formatter 收到输入时读回版式，钉住 ② 在 ③ 之前。
+        inspect_path = os.path.join(self.base, "inspect.json")
+        os.environ["FAKE_INSPECT_PATH"] = inspect_path
+        self._use_helpers()
+        word_export.export_docx(self.md_path, "标题", self._out_path("order.docx"))
+        with io.open(inspect_path, "r", encoding="utf-8") as handle:
+            observed = json.load(handle)
+        self.assertEqual(observed["page_width_mm"], 210.0)
+        self.assertEqual(observed["table_east_asia"], "仿宋_GB2312")
+        self.assertEqual(observed["table_size_pt"], 14.0)
 
     def test_export_font_fallback_warning(self):
         self._use_helpers(
