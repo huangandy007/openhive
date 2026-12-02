@@ -1619,5 +1619,84 @@ class UpgradeDuplicateSectionTest(UpgradeRulesTestBase):
         self.assertEqual(before_snapshot, snapshot(self.root))
 
 
+class RollbackAppendIfUnchangedTest(unittest.TestCase):
+    """023 修复轮 2 / contract §4、§5：部分写失败也必须截断回滚。
+
+    直接调用 ``_rollback_append_if_unchanged``，用临时文件分别构造三种真实落盘：
+
+    - 只写进半截尾段（写失败，如 ENOSPC）→ 长度小于 ``expected_size``，必须截断；
+    - 尾段写完整 → 长度等于 ``expected_size``，必须截断；
+    - 并发写入者又追加了字节（大于 ``expected_size``）→ 绝不能截断（会误删别人内容）；
+    - 并发写入者覆盖了尾段（长度相同但内容不同）→ 也绝不能截断。
+
+    前三者是评审指出的退化面：旧实现只认 ``size == expected_size``，半截尾段
+    会被判「已改动」而拒绝截断，残留半截内容，违反「净写入为零」。
+    """
+
+    ORIGINAL = "# AGENTS\n\n已有内容。\n".encode("utf-8")
+    TAIL = b"\n\n## \xe6\xa3\x80\xe7\xb4\xa2\xe7\xba\xa6\xe5\xae\x9a\n\n- x\n"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = os.path.join(self._tmp.name, "AGENTS.md")
+        self.expected_size = len(self.ORIGINAL) + len(self.TAIL)
+
+    def write(self, data):
+        with open(self.path, "wb") as handle:
+            handle.write(data)
+
+    def read(self):
+        with open(self.path, "rb") as handle:
+            return handle.read()
+
+    def call(self):
+        return init_case._rollback_append_if_unchanged(
+            self.path, len(self.ORIGINAL), self.expected_size, self.TAIL
+        )
+
+    def test_partial_tail_is_truncated_back_to_original(self):
+        partial = self.TAIL[: len(self.TAIL) // 2]
+        self.write(self.ORIGINAL + partial)
+        size = os.path.getsize(self.path)
+        # 前置：确实是「原文 + 半截尾段」，长度落在原文与完整尾段之间。
+        self.assertEqual(True, len(self.ORIGINAL) < size < self.expected_size)
+
+        rolled_back = self.call()
+
+        self.assertEqual(True, rolled_back)
+        self.assertEqual(self.ORIGINAL, self.read())
+
+    def test_full_tail_is_truncated_back_to_original(self):
+        self.write(self.ORIGINAL + self.TAIL)
+        self.assertEqual(self.expected_size, os.path.getsize(self.path))
+
+        rolled_back = self.call()
+
+        self.assertEqual(True, rolled_back)
+        self.assertEqual(self.ORIGINAL, self.read())
+
+    def test_concurrent_extra_suffix_is_not_truncated(self):
+        concurrent = self.ORIGINAL + self.TAIL + b"# other writer\n"
+        self.write(concurrent)
+        self.assertEqual(True, os.path.getsize(self.path) > self.expected_size)
+
+        rolled_back = self.call()
+
+        self.assertEqual(False, rolled_back)
+        self.assertEqual(concurrent, self.read())
+
+    def test_concurrent_overwrite_of_tail_is_not_truncated(self):
+        # 长度相同、内容不同：单看大小会误判成「本进程尾段」。
+        overwritten = self.ORIGINAL + b"Z" * len(self.TAIL)
+        self.write(overwritten)
+        self.assertEqual(self.expected_size, os.path.getsize(self.path))
+
+        rolled_back = self.call()
+
+        self.assertEqual(False, rolled_back)
+        self.assertEqual(overwritten, self.read())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -618,16 +618,25 @@ def _rollback_append(path, original_size):
     return True
 
 
-def _rollback_append_if_unchanged(path, original_size, expected_size):
-    """仅在文件仍是「原文 + 本次尾段」时截断回原文长度。
+def _rollback_append_if_unchanged(path, original_size, expected_size, tail):
+    """仅当文件尾部仍是**本进程的尾段**时截断回原文长度。
 
-    若并发写入者在本进程追加后也写了字节，文件长度会大于 ``expected_size``；
-    此时截断会连带删掉别人的内容，因此**不截断**，只返回 ``False``。
-    返回是否真的完成回滚。
+    允许 ``original_size <= size <= expected_size``：写入可能中途失败（如 ENOSPC），
+    只落盘了 ``tail`` 的前半截，这些字节仍属本进程，截断是安全的。
+    并发写入者若又追加了字节，长度会大于 ``expected_size``；若覆盖了尾段，
+    长度虽可能相同但 ``[original_size:size]`` 与 ``tail`` 前缀对不上——两种情况都
+    **不截断**（会误删别人的内容），只返回 ``False``。返回是否真的完成回滚。
     """
     try:
-        if os.path.getsize(path) != expected_size:
+        size = os.path.getsize(path)
+        if size < original_size or size > expected_size:
             return False
+        if size > original_size:
+            with open(path, "rb") as handle:
+                handle.seek(original_size)
+                written = handle.read(size - original_size)
+            if written != tail[: size - original_size]:
+                return False
     except OSError:
         return False
     return _rollback_append(path, original_size)
@@ -637,7 +646,7 @@ def _rollback_note(rolled_back):
     """失败信息里的回滚说明；未截断时必须说明「未回滚」及其原因。"""
     if rolled_back:
         return "，已回滚"
-    return "，文件大小与预期不符，未回滚（可能已被其他写入者改动）"
+    return "，未能安全回滚（文件已被其他写入者改动）"
 
 
 def _append_changelog(root, today=None):
@@ -708,7 +717,7 @@ def _apply_upgrade(root, original_bytes, section_text, today=None):
             handle.flush()
     except OSError as exc:
         rolled_back = _rollback_append_if_unchanged(
-            target, len(original_bytes), expected_size
+            target, len(original_bytes), expected_size, appended
         )
         raise _UpgradeWriteError(
             [
@@ -724,7 +733,7 @@ def _apply_upgrade(root, original_bytes, section_text, today=None):
         new_text = new_bytes.decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         rolled_back = _rollback_append_if_unchanged(
-            target, len(original_bytes), expected_size
+            target, len(original_bytes), expected_size, appended
         )
         raise _UpgradeWriteError(
             [
@@ -739,7 +748,7 @@ def _apply_upgrade(root, original_bytes, section_text, today=None):
         or section_count != 1
     ):
         rolled_back = _rollback_append_if_unchanged(
-            target, len(original_bytes), expected_size
+            target, len(original_bytes), expected_size, appended
         )
         raise _UpgradeWriteError(
             [
@@ -921,7 +930,8 @@ def emit_upgrade(payload, as_json):
         )
         return
     if not payload["ok"]:
-        lines = ["升级失败（磁盘未改动）"]
+        # 回滚可能未完成（并发写入者改过文件），不能笼统声称「磁盘未改动」。
+        lines = ["升级失败（详见 errors）"]
         lines.extend("- " + item for item in payload["errors"])
         _write_stream(sys.stderr, "\n".join(lines) + "\n")
         return
