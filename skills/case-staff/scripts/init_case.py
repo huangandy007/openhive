@@ -499,6 +499,8 @@ def _payload(ok, root, dry_run, created_directories, created_files, kept_files,
 
 
 def run(args):
+    if getattr(args, "upgrade_rules", False):
+        return run_upgrade(args)
     root = os.path.abspath(args.root)
     dry_run = bool(args.dry_run)
     case_name = args.case_name
@@ -526,6 +528,138 @@ def run(args):
         sorted(kept_files),
         [],
         [],
+    )
+
+
+UPGRADE_SECTION_HEADING = "## 检索约定"
+UPGRADE_TEMPLATE = "AGENTS.template.md"
+
+
+def _upgrade_payload(ok, root, dry_run, changed_files=(), skipped=(), warnings=(),
+                     errors=(), preview=None):
+    payload = {
+        "ok": ok,
+        "root": root,
+        "dry_run": dry_run,
+        "changed_files": list(changed_files),
+        "skipped": list(skipped),
+        "warnings": list(warnings),
+        "errors": list(errors),
+    }
+    if preview is not None:
+        payload["preview"] = preview
+    return payload
+
+
+def _apply_upgrade(root, original_bytes, section_text, today=None):
+    """二进制追加「检索约定」、回读校验/回滚、变更日志留痕。
+
+    返回 ``(changed_files, warnings)``。
+    """
+    # R1 seam — T011 implements
+    raise NotImplementedError("T011 接入追加与回滚")
+
+
+def run_upgrade(args, today=None):
+    """``--upgrade-rules``：冲突 → 前置 → precheck → 已节 skipped → 预演/追加。"""
+    root = os.path.abspath(args.root)
+    dry_run = bool(args.dry_run)
+
+    # 1. 参数冲突：升级模式不做初始化，案名/案号无意义。
+    if args.case_name or args.case_no:
+        return 1, _upgrade_payload(
+            False,
+            root,
+            dry_run,
+            errors=["ARG_CONFLICT: --upgrade-rules 不能与 --case-name / --case-no 同传"],
+        )
+
+    # 2. 根目录必须是既有目录。
+    if not os.path.exists(root):
+        return 1, _upgrade_payload(
+            False, root, dry_run, errors=["ROOT_MISSING: 项目根不存在：%s" % root]
+        )
+    if not os.path.isdir(root):
+        return 1, _upgrade_payload(
+            False, root, dry_run, errors=["ROOT_NOT_DIR: 项目根不是目录：%s" % root]
+        )
+
+    # 3. 只升级完整工作区：缺任一前置文件都拒绝。
+    missing = [
+        relative
+        for relative in (CASE_INFO_FILE, AGENTS_FILE)
+        if not os.path.isfile(_project_path(root, relative))
+    ]
+    if missing:
+        return 1, _upgrade_payload(
+            False,
+            root,
+            dry_run,
+            errors=[
+                "WORKSPACE_INCOMPLETE: 工作区缺少 %s，仅升级已有工作区"
+                % "、".join(missing)
+            ],
+        )
+
+    # 4. 复用既有预检：可写性 / 写探针 / 符号链接越界。
+    errors, _mode = precheck(root, None, None, dry_run)
+    if errors:
+        return 1, _upgrade_payload(False, root, dry_run, errors=errors)
+
+    # 5. 读原文并先判已有节：模板损坏不影响幂等重跑。
+    agents_path = _project_path(root, AGENTS_FILE)
+    try:
+        original_bytes = _read_bytes(agents_path)
+        text = original_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return 1, _upgrade_payload(
+            False,
+            root,
+            dry_run,
+            errors=["AGENTS_UNREADABLE: 无法读取 %s（%s）" % (AGENTS_FILE, exc)],
+        )
+    if _find_section(text, UPGRADE_SECTION_HEADING) is not None:
+        return 0, _upgrade_payload(True, root, dry_run, skipped=[AGENTS_FILE])
+
+    # 6. 从模板提取章节正文（模板是唯一出处）。
+    try:
+        template_text = _read_bytes(os.path.join(ASSETS_DIR, UPGRADE_TEMPLATE)).decode(
+            "utf-8"
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        return 1, _upgrade_payload(
+            False,
+            root,
+            dry_run,
+            errors=[
+                "TEMPLATE_SECTION_MISSING: 无法读取 %s（%s）"
+                % (UPGRADE_TEMPLATE, exc)
+            ],
+        )
+    section_text = _extract_section(template_text, UPGRADE_SECTION_HEADING)
+    if section_text is None:
+        return 1, _upgrade_payload(
+            False,
+            root,
+            dry_run,
+            errors=[
+                "TEMPLATE_SECTION_MISSING: %s 缺少「%s」"
+                % (UPGRADE_TEMPLATE, UPGRADE_SECTION_HEADING)
+            ],
+        )
+
+    # 7. 预演：只给正文，零写入。
+    if dry_run:
+        return 0, _upgrade_payload(
+            True, root, dry_run, preview=section_text
+        )
+
+    # 8. 真实追加与留痕（T011 落点）。
+    changed_files, warnings = _apply_upgrade(
+        root, original_bytes, section_text, today
+    )
+    return 0, _upgrade_payload(
+        True, root, dry_run, changed_files=changed_files, warnings=warnings
     )
 
 
@@ -581,6 +715,41 @@ def emit(payload, as_json):
         _write_stream(sys.stderr, "\n".join(lines) + "\n")
 
 
+def emit_upgrade(payload, as_json):
+    if as_json:
+        _write_stream(
+            sys.stdout, json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        )
+        return
+    if not payload["ok"]:
+        lines = ["升级失败（磁盘未改动）"]
+        lines.extend("- " + item for item in payload["errors"])
+        _write_stream(sys.stderr, "\n".join(lines) + "\n")
+        return
+    if payload["skipped"]:
+        title = "已存在「检索约定」，跳过"
+    elif payload["dry_run"]:
+        title = "预演完成（未写盘）"
+    else:
+        title = "AGENTS.md 已追加「检索约定」"
+    lines = [
+        title,
+        "根目录：%s" % payload["root"],
+        "变更文件：%d 个" % len(payload["changed_files"]),
+    ]
+    lines.extend("- " + item for item in payload["changed_files"])
+    lines.append("跳过文件：%d 个" % len(payload["skipped"]))
+    lines.extend("- " + item for item in payload["skipped"])
+    if payload["warnings"]:
+        lines.append("警告：")
+        lines.extend("- " + item for item in payload["warnings"])
+    preview = payload.get("preview")
+    if preview:
+        lines.append("将追加内容：")
+        lines.append(preview)
+    _write_stream(sys.stdout, "\n".join(lines) + "\n")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="init_case.py", description="在目标项目内建案件工作区（幂等、非覆盖）"
@@ -592,6 +761,11 @@ def build_parser():
         "--dry-run", action="store_true", help="只预演，不写盘"
     )
     parser.add_argument("--json", action="store_true", help="输出机器可解析 JSON")
+    parser.add_argument(
+        "--upgrade-rules",
+        action="store_true",
+        help="只给存量工作区的 AGENTS.md 补「检索约定」，不做初始化",
+    )
     return parser
 
 
@@ -607,19 +781,28 @@ def main(argv=None):
     try:
         code, payload = run(args)
     except Exception as exc:  # noqa: BLE001 - 内部异常统一转退出码 2
-        payload = _payload(
-            False,
-            os.path.abspath(args.root),
-            bool(args.dry_run),
-            [],
-            [],
-            [],
-            [],
-            ["INTERNAL_ERROR: %s: %s" % (type(exc).__name__, exc)],
-        )
+        errors = ["INTERNAL_ERROR: %s: %s" % (type(exc).__name__, exc)]
+        if getattr(args, "upgrade_rules", False):
+            payload = _upgrade_payload(
+                False, os.path.abspath(args.root), bool(args.dry_run), errors=errors
+            )
+        else:
+            payload = _payload(
+                False,
+                os.path.abspath(args.root),
+                bool(args.dry_run),
+                [],
+                [],
+                [],
+                [],
+                errors,
+            )
         code = 2
 
-    emit(payload, args.json)
+    if getattr(args, "upgrade_rules", False):
+        emit_upgrade(payload, args.json)
+    else:
+        emit(payload, args.json)
     return code
 
 
