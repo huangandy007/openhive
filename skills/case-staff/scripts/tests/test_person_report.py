@@ -1762,6 +1762,31 @@ class ObjectPageRenderTest(unittest.TestCase):
                 msg=item,
             )
 
+    def test_object_page_trajectory_contact_blank_is_pending(self):
+        # SC-003：3.1 轨迹与落脚点 / 3.2 通讯与社交 空「内容」必须显式「待核实」，
+        # 且各进待核实清单带该事项自己的 lookup（不是小节级兜底文案）。
+        rendered = _render(_archive_text("P001", "张三", "主犯"))
+        lines = rendered.splitlines()
+        section = _pending_section(rendered)
+        for item in (
+            "常住地",
+            "暂住地",
+            "工作地",
+            "活动规律",
+            "车辆",
+            "常去场所",
+            "手机号",
+            "微信/QQ",
+            "常用账户",
+            "主要联系人",
+        ):
+            self.assertEqual(True, "| %s | 待核实 |  |" % item in lines, msg=item)
+            self.assertEqual(
+                True,
+                "| %s | %s |" % (item, GAP_LOOKUP[item]) in section,
+                msg=item,
+            )
+
     def test_object_page_trial_tables_blank_is_pending(self):
         # SC-003：4.1 / 4.2 / 4.3 空单元格同样显式「待核实」并进缺口表。
         text = _archive_text("P001", "张三", "主犯")
