@@ -1648,6 +1648,83 @@ class CheckCommandTest(unittest.TestCase):
             msg="errors=%r" % (payload["errors"],),
         )
 
+    def test_check_org_ledger_missing_exit2(self):
+        # 契约 §1：check 也读组织架构（主档第三段数据源）；缺失按级别 2，
+        # 不能等 render 走到主档阶段才失败。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        os.remove(project_path(root, validate_case.O_LEDGER))
+        before = _snapshot(root)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(
+            ["LEDGER_MISSING"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+        self.assertEqual(validate_case.O_LEDGER, payload["errors"][0]["file"])
+        self.assertEqual(before, _snapshot(root))
+
+    def test_check_org_ledger_invalid_exit2(self):
+        # 表头被改坏同样按级别 2（与 E 索引同一口径）。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        relative = validate_case.O_LEDGER
+        text = read(root, relative)
+        broken = text.replace("| O编号 |", "| 编号 |", 1)
+        self.assertNotEqual(text, broken)
+        write_text(project_path(root, relative), broken)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(
+            ["LEDGER_INVALID"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+        self.assertEqual(relative, payload["errors"][0]["file"])
+
+    def test_check_clue_index_missing_exit2(self):
+        # 契约 §1：check 读 L 索引；缺失按级别 2、零写入。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        os.remove(project_path(root, validate_case.L_LEDGER))
+        before = _snapshot(root)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(
+            ["LEDGER_MISSING"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+        self.assertEqual(validate_case.L_LEDGER, payload["errors"][0]["file"])
+        self.assertEqual(before, _snapshot(root))
+
+    def test_check_clue_index_invalid_exit2(self):
+        # 表头被改坏同样按级别 2（与 E 索引同一口径）。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        relative = validate_case.L_LEDGER
+        text = read(root, relative)
+        broken = text.replace("| L编号 |", "| 编号 |", 1)
+        self.assertNotEqual(text, broken)
+        write_text(project_path(root, relative), broken)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(
+            ["LEDGER_INVALID"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+        self.assertEqual(relative, payload["errors"][0]["file"])
+
     def test_check_ledger_invalid_exit2(self):
         root = make_case(people=1)
         self.addCleanup(shutil.rmtree, os.path.dirname(root), True)

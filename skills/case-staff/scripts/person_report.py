@@ -327,40 +327,29 @@ def _check_input_error(code, file, line, message):
     }
 
 
-def _evidence_ids(root):
-    """证据索引里的 E 编号集合。
+def _require_ledger(root, relative, header):
+    """读必需台账并校验表头（fail-closed）。
 
-    证据索引是必需台账：缺失 ⇔ ``LEDGER_MISSING``、读不了 / 表头不符 ⇔
-    ``LEDGER_INVALID``（均为级别 2）。不能静默返回空集合——空集合会让
-    ``EVIDENCE_GAP`` 判定失真（fail-closed）。
+    缺失 ⇔ ``LEDGER_MISSING``；读不了 / 表头不符 ⇔ ``LEDGER_INVALID``（均为
+    级别 2）。check 读必需台账时靠它，不能静默当「空表」继续。
     """
-    path = os.path.join(root, *validate_case.E_LEDGER.split("/"))
+    path = os.path.join(root, *relative.split("/"))
     if not os.path.isfile(path):
-        raise LoadError(
-            "LEDGER_MISSING",
-            validate_case.E_LEDGER,
-            0,
-            "证据索引不存在：%s" % validate_case.E_LEDGER,
-        )
+        raise LoadError("LEDGER_MISSING", relative, 0, "台账不存在：%s" % relative)
     try:
         with io.open(path, "r", encoding="utf-8") as handle:
             text = handle.read()
     except (OSError, UnicodeDecodeError) as exc:
-        raise LoadError(
-            "LEDGER_INVALID",
-            validate_case.E_LEDGER,
-            0,
-            "证据索引读取失败：%s" % exc,
-        )
+        raise LoadError("LEDGER_INVALID", relative, 0, "台账读取失败：%s" % exc)
     try:
-        table = tables.require_table(text, validate_case.E_HEADER)
+        return tables.require_table(text, header)
     except tables.TableError as exc:
-        raise LoadError(
-            "LEDGER_INVALID",
-            validate_case.E_LEDGER,
-            0,
-            "证据索引表头不合法：%s" % exc,
-        )
+        raise LoadError("LEDGER_INVALID", relative, 0, "表头不合法：%s" % exc)
+
+
+def _evidence_ids(root):
+    """证据索引里的 E 编号集合（缺失 / 坏表头按级别 2，fail-closed）。"""
+    table = _require_ledger(root, validate_case.E_LEDGER, validate_case.E_HEADER)
     column = validate_case.E_HEADER[validate_case.E_HEADER.index("E编号")]
     ids = set()
     for row in table.rows:
@@ -549,6 +538,10 @@ def run_check(args):
 
     try:
         _people, _arrest, _states, findings = _analyze(root)
+        # 契约 §1：check 读组织架构与 L 索引；缺失 / 坏表头在预检即转级别 2
+        # （与 E 索引同一口径），不能等 render 走到主档阶段才失败。
+        _require_ledger(root, validate_case.O_LEDGER, validate_case.O_HEADER)
+        _require_ledger(root, validate_case.L_LEDGER, validate_case.L_HEADER)
     except LoadError as exc:
         return 2, _check_input_error(exc.code, exc.file, exc.line, exc.message)
 
