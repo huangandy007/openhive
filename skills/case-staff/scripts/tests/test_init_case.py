@@ -1483,5 +1483,58 @@ class UpgradeIdempotencyTest(UpgradeRulesTestBase):
         self.assert_section_appended(before_agents)
 
 
+class UpgradeRollbackTest(UpgradeRulesTestBase):
+    """023 T013b / contract §4、§5：回读校验失败必须截断回滚。
+
+    这是对**已实现行为**（T011 的 ``_rollback_append`` + ``APPEND_VERIFY_FAILED``）
+    的回归钉，因此本用例一开始就是绿的，不是红先写。
+
+    变异点：把模块全局的 ``_append_section_bytes`` 换成返回
+    「原文 + 无章节垃圾」。垃圾前缀仍等于原文（过 ``startswith``），
+    但围栏外没有真正的 ``## 检索约定`` ⇒ 回读校验必然失败。
+    这样用例只考验一件事：失败后文件是否真的被截回原文长度。
+    """
+
+    CHANGELOG = "变更日志.md"
+    CORRUPTION = b"\n\nCORRUPTED-NO-SECTION"
+    SECTION_HEADING = "## 检索约定"
+
+    def test_verify_failure_rolls_back_agents_and_leaves_changelog_alone(self):
+        agents = self.agents_path()
+        before_agents = read_bytes(agents)
+        before_snapshot = snapshot(self.root)
+        changelog = os.path.join(self.root, self.CHANGELOG)
+        self.assertEqual(False, os.path.exists(changelog), msg="前置：变更日志初始不存在")
+        # 前置：注入的垃圾里确实没有真章节，否则失败可能来自别的原因（空转）。
+        self.assertEqual(
+            0,
+            count_outside_fence_headings(
+                self.CORRUPTION.decode("utf-8"), self.SECTION_HEADING
+            ),
+        )
+
+        def corrupt(data, section):
+            return data + self.CORRUPTION
+
+        with mock.patch.object(
+            init_case, "_append_section_bytes", side_effect=corrupt
+        ):
+            code, payload = self.call_upgrade()
+
+        self.assertEqual(1, code)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual(
+            True,
+            any(e.startswith("APPEND_VERIFY_FAILED:") for e in payload["errors"]),
+            msg=payload["errors"],
+        )
+        self.assertEqual([], payload["changed_files"])
+        # contract §4「零（净）」：截断回滚后 AGENTS.md 逐字节等于原文。
+        self.assertEqual(before_agents, read_bytes(agents))
+        # 回滚发生在留痕之前：变更日志不得被创建或修改。
+        self.assertEqual(False, os.path.exists(changelog))
+        self.assertEqual(before_snapshot, snapshot(self.root))
+
+
 if __name__ == "__main__":
     unittest.main()
