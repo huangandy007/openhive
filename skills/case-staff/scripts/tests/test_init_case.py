@@ -1286,5 +1286,60 @@ class UpgradeAppendTest(UpgradeRulesTestBase):
         self.assertEqual(before, snapshot(self.root))
 
 
+class UpgradePrecheckTest(UpgradeRulesTestBase):
+    """023 T007 / contract §1.1、§2、§4：参数冲突与前置缺失。
+
+    两类失败都必须「退出 1、零写入」：参数冲突在预检最前拦截，
+    缺前置文件在写盘前拦截；用整棵工作区快照钉住「净写入为零」。
+    """
+
+    def assert_zero_write_rejection(self, code, payload, before, prefix):
+        self.assertEqual(1, code)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual(
+            True,
+            any(e.startswith(prefix + ":") for e in payload["errors"]),
+            msg=payload["errors"],
+        )
+        # 字节级快照相等：不只看文件是否还在，还要钉住内容一字未改。
+        self.assertEqual(before, snapshot(self.root))
+
+    def test_case_name_with_upgrade_rules_is_arg_conflict(self):
+        before = snapshot(self.root)
+
+        code, payload = self.call_upgrade("--case-name", "X")
+
+        self.assert_zero_write_rejection(code, payload, before, "ARG_CONFLICT")
+
+    def test_case_no_with_upgrade_rules_is_arg_conflict(self):
+        before = snapshot(self.root)
+
+        code, payload = self.call_upgrade("--case-no", "A2026-001")
+
+        self.assert_zero_write_rejection(code, payload, before, "ARG_CONFLICT")
+
+    def test_missing_agents_md_is_workspace_incomplete(self):
+        os.remove(self.agents_path())
+        # 前置：确实已删掉，否则下面的拒绝可能来自别的原因（空转）。
+        self.assertEqual(False, os.path.exists(self.agents_path()))
+        before = snapshot(self.root)
+
+        code, payload = self.call_upgrade()
+
+        self.assert_zero_write_rejection(code, payload, before, "WORKSPACE_INCOMPLETE")
+        self.assertEqual(False, os.path.exists(self.agents_path()))
+
+    def test_missing_case_info_is_workspace_incomplete(self):
+        case_info = os.path.join(self.root, self.CASE_INFO)
+        os.remove(case_info)
+        self.assertEqual(False, os.path.exists(case_info))
+        before = snapshot(self.root)
+
+        code, payload = self.call_upgrade()
+
+        self.assert_zero_write_rejection(code, payload, before, "WORKSPACE_INCOMPLETE")
+        self.assertEqual(False, os.path.exists(case_info))
+
+
 if __name__ == "__main__":
     unittest.main()
