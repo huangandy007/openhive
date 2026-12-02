@@ -118,6 +118,8 @@ ELEMENT_RE = re.compile(r"^(适用|建议|依据|推理|确认人)\s*[:：]\s*(.
 # 依据必须引用至少一个 E/A/L/M 编号（data-model §2.3）；边界同 ids.next_id，
 # 「PE003」这类左邻字母的串不算独立编号。
 REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9])[EALM]\d{3,}(?!\d)")
+# 罪名建议「依据」里的 E 编号；FR-004 的覆盖判定只看这些编号是否在证据索引里。
+E_REFERENCE_RE = re.compile(r"(?<![A-Za-z0-9])E\d{3,}(?!\d)")
 
 # 页脚固定文案（contract §2.2 / §2.3）：对象页与主档共用，主档内嵌时也用它识别。
 FOOTER_MARK = "生成物，勿手改"
@@ -567,7 +569,11 @@ def _empty_table_gaps(rows, source, name):
 
 
 def _evidence_gaps(archive, evidence_ids):
-    """有「可能涉嫌罪名」建议、却无任何证据 E 编号落在合法集合里 ⇒ 一条缺口。"""
+    """罪名建议所依据的 E 编号没有一个落在证据索引里 ⇒ 一条缺口（FR-004）。
+
+    覆盖判定看建议自己的「依据」编号，而不是证据表里是否存在任意合法 E——
+    证据表有别的 E003 不能替 E999 的依据作证。
+    """
     suggestions = [
         item
         for item in archive.ai_suggestions
@@ -575,10 +581,10 @@ def _evidence_gaps(archive, evidence_ids):
     ]
     if not suggestions:
         return []
-    covered = any(
-        (row.get("E编号") or "").strip() in evidence_ids for row in archive.evidence
-    )
-    if covered:
+    basis_ids = set()
+    for item in suggestions:
+        basis_ids.update(E_REFERENCE_RE.findall(item.get("basis") or ""))
+    if any(reference in evidence_ids for reference in basis_ids):
         return []
     return [
         _warning(

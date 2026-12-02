@@ -1200,6 +1200,29 @@ class GapComputeTest(unittest.TestCase):
             1, len([gap for gap in gaps if gap["code"] == "EVIDENCE_GAP"])
         )
 
+    def test_gap_evidence_must_match_suggestion_basis(self):
+        # FR-004：缺口按「罪名建议所依据的 E 编号」判定，不是「证据表里随便
+        # 有一个合法 E 就算覆盖」。依据指向不存在的 E999 时仍应报缺口。
+        text = _filled_archive().replace(
+            "E003（银行流水，证明资金汇集）", "E999（不存在的证据）", 1
+        )
+        self.assertNotEqual(text, _filled_archive())
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+        self.assertEqual([], warnings)
+
+        # 证据表里的 E003 合法，但不是这条建议的依据 ⇒ 仍缺。
+        gaps = compute_gaps(_gap_person(), archive, {"E001", "E003"})
+        evidence = [gap for gap in gaps if gap["code"] == "EVIDENCE_GAP"]
+        self.assertEqual(1, len(evidence), msg="gaps=%r" % (gaps,))
+
+        # 依据改回合法的 E003 ⇒ 不再报缺口。
+        text = _filled_archive()
+        archive, _warnings = parse_archive(text, ARCHIVE_SOURCE)
+        gaps = compute_gaps(_gap_person(), archive, {"E003"})
+        self.assertEqual(
+            [], [gap for gap in gaps if gap["code"] == "EVIDENCE_GAP"]
+        )
+
     def test_gap_archive_source_recorded(self):
         archive, warnings = parse_archive(
             _archive_text("P001", "张三", "主犯"), ARCHIVE_SOURCE
