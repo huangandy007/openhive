@@ -540,10 +540,10 @@ class UsageGuideTest(unittest.TestCase):
         self.assertIsNotNone(h1_index, "使用说明缺少 H1")
         end_index = None
         for index in range(h1_index, len(lines)):
-            if self.ANCHOR in lines[index]:
+            if "不用记编号" in lines[index]:
                 end_index = index
                 break
-        self.assertIsNotNone(end_index, "首屏缺少锚句：%s" % self.ANCHOR)
+        self.assertIsNotNone(end_index, "首屏缺少结束标记：不用记编号")
         return "\n".join(lines[h1_index:end_index + 1])
 
     def test_usage_guide_template_is_readable_and_non_empty(self):
@@ -579,6 +579,8 @@ class UsageGuideTest(unittest.TestCase):
 
     def test_first_screen_items_appear_in_the_contract_order(self):
         screen = self._first_screen(_read(self.TEMPLATE))
+        # 只做存在性检查，不参与排序：自然语序可能写成「第一步可跳过（已有工作区）」。
+        self.assertIn("已有工作区", screen, "首屏没注明已有工作区")
         ordered = (
             self.H1,
             "材料/00-待归档/",
