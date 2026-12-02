@@ -522,6 +522,124 @@ class Migrate8To10Test(unittest.TestCase):
         # 零写入：错误路径不得顺手把台账重建出来。
         self.assertEqual(False, os.path.exists(ledger))
 
+    def test_migrate_preserves_crlf_line_endings(self):
+        # 机械升级不重写换行风格：Windows 检出的 CRLF 台账升级后仍是 CRLF。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _downgrade_to_8(root)
+        ledger = project_path(root, P_LEDGER)
+        data = _read_bytes(ledger).replace(b"\n", b"\r\n")
+        with io.open(ledger, "wb") as handle:
+            handle.write(data)
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        after = _read_bytes(ledger)
+        self.assertEqual(True, b"\r\n" in after)
+        self.assertEqual(0, after.replace(b"\r\n", b"").count(b"\n"))
+        table = tables.find_table(read(root, P_LEDGER), HEADER_10)
+        self.assertIsNotNone(table)
+
+    def test_migrate_preserves_separator_alignment_markers(self):
+        # 分隔行升级时保留原有对齐标记，只给两个新列补「---」。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _downgrade_to_8(root)
+        path = project_path(root, P_LEDGER)
+        lines = read(root, P_LEDGER).splitlines()
+        aligned = "| :--- | ---: | --- | --- | --- | --- | --- | --- |"
+        hits = 0
+        for index, line in enumerate(lines):
+            if tables.split_cells(line) == HEADER_8:
+                self.assertEqual(True, tables.is_separator(lines[index + 1]))
+                lines[index + 1] = aligned
+                hits += 1
+        self.assertEqual(1, hits)
+        write_text(path, "\n".join(lines) + "\n")
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        expected = (":---", "---:") + ("---",) * 8
+        found = [
+            line
+            for line in read(root, P_LEDGER).splitlines()
+            if tables.split_cells(line) == expected
+        ]
+        self.assertEqual(1, len(found))
+
+    def test_migrate_ignores_fenced_example_header(self):
+        # 围栏里的示例表头不是台账：只升级围栏外那张，示例原样保留。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _downgrade_to_8(root)
+        path = project_path(root, P_LEDGER)
+        example = (
+            "```\n"
+            + _table_line(HEADER_8)
+            + "\n|"
+            + "|".join(["---"] * len(HEADER_8))
+            + "|\n```\n"
+        )
+        write_text(path, example + read(root, P_LEDGER))
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        upgraded = read(root, P_LEDGER)
+        self.assertEqual(True, upgraded.startswith(example))
+        self.assertEqual(
+            1,
+            len(
+                [
+                    line
+                    for line in upgraded.splitlines()
+                    if tables.split_cells(line) == HEADER_10
+                ]
+            ),
+        )
+
+    def test_migrate_duplicate_header_exit2(self):
+        # 两张 8/10 列表头 ⇒ 无法确定目标表，fail-closed 且零写入。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _downgrade_to_8(root)
+        path = project_path(root, P_LEDGER)
+        duplicate = (
+            _table_line(HEADER_8)
+            + "\n|"
+            + "|".join(["---"] * len(HEADER_8))
+            + "|\n"
+        )
+        write_text(path, read(root, P_LEDGER).rstrip("\n") + "\n\n" + duplicate)
+        before = _read_bytes(path)
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual("LEDGER_INVALID", payload["errors"][0]["code"])
+        self.assertEqual(before, _read_bytes(path))
+
+    def test_migrate_missing_separator_exit2(self):
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _downgrade_to_8(root)
+        path = project_path(root, P_LEDGER)
+        lines = read(root, P_LEDGER).splitlines()
+        for index, line in enumerate(lines):
+            if tables.split_cells(line) == HEADER_8:
+                self.assertEqual(True, tables.is_separator(lines[index + 1]))
+                del lines[index + 1]
+                break
+        else:
+            self.fail("夹具里找不到 8 列表头")
+        write_text(path, "\n".join(lines) + "\n")
+        before = _read_bytes(path)
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual("LEDGER_INVALID", payload["errors"][0]["code"])
+        self.assertEqual(before, _read_bytes(path))
+
     def test_migrate_dry_run_writes_nothing(self):
         root = make_case(people=1)
         self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
