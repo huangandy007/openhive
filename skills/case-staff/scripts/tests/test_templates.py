@@ -513,5 +513,99 @@ class ThreeZoneTemplatesTest(unittest.TestCase):
         self.assertIn("scripts/digest.py", text)
 
 
+class UsageGuideTest(unittest.TestCase):
+    """T005：022《使用说明》首屏契约（contract §1.2 / design §4.2）。
+
+    首屏定义为「从 H1 到包含『不用记编号』的那一行（含）」。
+    模板由 T006 创建；本任务先钉住顺序与长度，模板缺失时应红。
+    """
+
+    TEMPLATE = "使用说明.template.md"
+    H1 = "# 使用说明"
+    ONBOARDING_HEADING = "30 秒上手"
+    COACH_HEADING = "不知道从哪开始，先问这一句"
+    COACH_SENTENCE = (
+        "我是第一次用，先告诉我这个案件进行到哪一步了、下一步能做什么。"
+    )
+    ANCHOR = "不用记编号，直接说人话；编号由 AI 从台账推导"
+    MAX_FIRST_SCREEN_CHARS = 350
+
+    def _first_screen(self, text):
+        lines = text.splitlines()
+        h1_index = None
+        for index, line in enumerate(lines):
+            if line.startswith("# "):
+                h1_index = index
+                break
+        self.assertIsNotNone(h1_index, "使用说明缺少 H1")
+        end_index = None
+        for index in range(h1_index, len(lines)):
+            if self.ANCHOR in lines[index]:
+                end_index = index
+                break
+        self.assertIsNotNone(end_index, "首屏缺少锚句：%s" % self.ANCHOR)
+        return "\n".join(lines[h1_index:end_index + 1])
+
+    def test_usage_guide_template_is_readable_and_non_empty(self):
+        text = _read(self.TEMPLATE)
+        self.assertTrue(text.strip(), "使用说明模板为空")
+
+    def test_usage_guide_has_exactly_one_h1_with_the_exact_text(self):
+        h1 = [line for line in _read(self.TEMPLATE).splitlines() if line.startswith("# ")]
+        self.assertEqual(1, len(h1), "H1 数量：%r" % h1)
+        self.assertEqual(self.H1, h1[0].strip())
+
+    def test_first_screen_sections_use_the_exact_headings(self):
+        headings = _headings(_read(self.TEMPLATE))
+        first_screen_headings = [
+            heading
+            for heading in headings
+            if heading in (self.ONBOARDING_HEADING, self.COACH_HEADING)
+        ]
+        self.assertEqual(
+            [self.ONBOARDING_HEADING, self.COACH_HEADING], first_screen_headings
+        )
+
+    def test_first_screen_positioning_is_one_line(self):
+        screen = self._first_screen(_read(self.TEMPLATE))
+        matches = [
+            line
+            for line in screen.splitlines()
+            if "材料/00-待归档/" in line
+            and "右栏" in line
+            and "对 AI 说一句话" in line
+        ]
+        self.assertEqual(1, len(matches), "定位句必须一行说完：%r" % matches)
+
+    def test_first_screen_items_appear_in_the_contract_order(self):
+        screen = self._first_screen(_read(self.TEMPLATE))
+        ordered = (
+            self.H1,
+            "材料/00-待归档/",
+            "## 30 秒上手",
+            "建工作区",
+            "放材料",
+            "扫描待归档材料并登记",
+            "跳过第一步",
+            "## 不知道从哪开始，先问这一句",
+            self.COACH_SENTENCE,
+            self.ANCHOR,
+        )
+        cursor = 0
+        for item in ordered:
+            index = screen.find(item, cursor)
+            self.assertNotEqual(-1, index, "首屏缺少或顺序错：%s" % item)
+            cursor = index + len(item)
+
+    def test_first_screen_is_at_most_350_non_whitespace_characters(self):
+        screen = self._first_screen(_read(self.TEMPLATE))
+        length = len("".join(screen.split()))
+        self.assertLessEqual(
+            length,
+            self.MAX_FIRST_SCREEN_CHARS,
+            "首屏非空白字符 %d 超过 %d" % (length, self.MAX_FIRST_SCREEN_CHARS),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
