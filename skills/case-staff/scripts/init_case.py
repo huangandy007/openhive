@@ -33,9 +33,9 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 try:
-    from scripts.lib import constants
+    from scripts.lib import constants, tables
 except ImportError:  # 直接以脚本方式执行时 scripts 不是包
-    from lib import constants
+    from lib import constants, tables
 
 # data-model §1.1 + 020-T004：44 个目录（父目录与子目录都列）。
 DIRECTORIES = (
@@ -404,6 +404,60 @@ def _read_bytes(path):
 def _write_bytes(path, data):
     with open(path, "xb") as handle:
         handle.write(data)
+
+
+def _iter_unfenced_lines(text):
+    """逐行产出 ``(line, in_fence)``；围栏判定复用 ``tables.FENCE_RE``。
+
+    开栏行切换状态后产出 ``True``、闭栏行切换后产出 ``False``；
+    围栏内的行（含伪标题）一律为 ``True``。
+    """
+    in_fence = False
+    for line in text.splitlines():
+        if tables.FENCE_RE.match(line.strip()):
+            in_fence = not in_fence
+            yield line, in_fence
+            continue
+        yield line, in_fence
+
+
+def _find_section(text, heading):
+    """定位围栏外的精确二级标题 ``heading``，返回 ``(start, end)`` 下标。
+
+    ``heading`` 按 ``line.strip()`` 逐字比较；围栏内的伪标题不算。
+    章节止于下一条围栏外以 ``## `` 开头的行（``### `` 天然不匹配）或 EOF。
+    找不到返回 ``None``。
+    """
+    start = None
+    lines = text.splitlines()
+    for index, (line, in_fence) in enumerate(_iter_unfenced_lines(text)):
+        if in_fence:
+            continue
+        stripped = line.strip()
+        if start is None:
+            if stripped == heading:
+                start = index
+            continue
+        if stripped.startswith("## "):
+            return start, index
+    if start is None:
+        return None
+    return start, len(lines)
+
+
+def _extract_section(text, heading):
+    """返回含标题行的章节正文（不含下一条 ``## `` 标题），去掉尾随空行。
+
+    找不到 ``heading`` 返回 ``None``。
+    """
+    found = _find_section(text, heading)
+    if found is None:
+        return None
+    start, end = found
+    lines = text.splitlines()[start:end]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
 
 
 def apply_plan(root, created_directories, created_files, case_name, case_no):
