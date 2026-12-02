@@ -58,7 +58,7 @@
 
 1. `open(path, "rb")` 读回；
 2. 断言 `new_data.startswith(original_data)`；
-3. 断言 `_find_section(new_text)` 存在；
+3. 断言围栏外 `## 检索约定` 恰好一节（`_count_unfenced_sections`）；
 4. 任一失败 → `open(path, "r+b").truncate(original_size)`，返回错误、退出 1。
 
 ## 3. 升级输出（PatchResult）
@@ -82,7 +82,7 @@
 - `skipped`：`AGENTS.md 已有「检索约定」，未改动`；
 - `dry-run`：`将追加到 AGENTS.md：` + 正文；
 - 失败：stderr 逐条列 `errors`，标题为「升级失败（详见 errors）」；回滚是否
-  完成由消息中的「已回滚」/「未能安全回滚」注明。
+  完成由消息中的「，已回滚」/「，回滚未完成（…）」注明。
 
 ### 3.3 退出码
 
@@ -119,6 +119,7 @@
 
 - 用 `tables.append_row(text, CHANGELOG_HEADER, row)`；表头缺失/重复 → `warnings`，不写、不失败；
 - 文件不存在 → `warnings`，不创建；
+- 无法导入 `sync_docs`（环境损坏）→ `warnings`，不失败；
 - 第二次执行走 `skipped`，不碰日志（天然无重复）；
 - 读用 `utf-8-sig`（记下是否有 BOM），写回用 `newline=""` 保留逐行结尾；原文件有 BOM 时写回恢复 BOM，保证既有行字节不变。
 

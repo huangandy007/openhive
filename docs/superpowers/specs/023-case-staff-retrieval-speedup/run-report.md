@@ -11,7 +11,7 @@
 | 模板新增「检索约定」 | 完成（13 条路由 + 4 条规则，+25 行），新专案初始化即带 |
 | `init_case.py --upgrade-rules` | 完成（追加 / 幂等 / dry-run / 日志 / 回读 / 回滚 / 恰一节） |
 | SKILL.md 与 references | 完成（「升级工作区」「补检索约定」触发词 + 存量升级小节） |
-| 单测门禁 | **849 tests / 56.228s / OK**（基线 816，+33） |
+| 单测门禁 | **860 tests / 66.701s / OK**（基线 816，+44） |
 | 真实存量专案落盘 | 完成（`c780cc02-…`；前缀字节一致、日志恰一行、二次 skipped） |
 | 真栈三问（补丁后） | Q1 **8 次 > 2**；Q2 3 次 ≤3；Q3 1 次 ≤1；误读 0；空案件、无真实 P/L 行 |
 | 补丁前基线 | **未采集（缺口）**，不声称任何提速 |
@@ -34,7 +34,7 @@
 | `skills/case-staff/SKILL.md` | description 与「何时使用」加触发词与命令 |
 | `skills/case-staff/references/初始化.md` | 新增「存量工作区升级」 |
 
-### 2.2 主要提交（19 个）
+### 2.2 主要提交（21 个）
 
 ```
 75d3ec61fa docs(023): 导入检索提速 spec/plan/tasks
@@ -56,7 +56,11 @@ b068285e74 docs(023): 技能触发词与存量升级说明
 d77ea0349c fix(023): 回读校验恰一节并补评审 minor
 a66082585a fix(023): 部分写失败也能截断回滚（评审 important）
 cfdcaa2b75 docs(023): 对齐回滚失败文案与用例注释（评审 minor）
+0f788412cf fix(023): 升级路径导入兜底与空串参数冲突（终审 I-2/m3，本 feature 定制点）
+（本轮文档提交，sha 见 git log）docs(023): 运行报告与数据模型口径对齐（终审修复轮，本 feature 定制点）
 ```
+
+> 终审修复轮的两个提交：代码/测试一个（`0f788412cf`）、文档一个（含本报告，自引用无法写入自身 sha）。
 
 ## 3. TDD 与门禁证据
 
@@ -65,12 +69,13 @@ cfdcaa2b75 docs(023): 对齐回滚失败文案与用例注释（评审 minor）
 - 变异验证 7 项全部有红：
   1. 删 skipped → 1 红；2. 删冲突 → 2 红；3. 固定 LF → 1 红；4. BOM 处理 → 1 红；5. 围栏不跳过 → 1 红；
   6. 去回读/截断 → 初测 **0 红（无覆盖）**，补 `UpgradeRollbackTest` 后 1 红；7. 日志整份覆盖 → 1 红。
+  其中第 6 项是**事后回归钉**（`7b0b110597`），不属先红后绿；其余 6 项为 TDD 过程内变异。
 - 最终审查（opus）发现并修复：
   - Important：回读只判「存在」，未判契约要求的「恰一节」（并发双追加）→ 新增 `_count_unfenced_sections` 与重复节红用例；
   - Important（修复引入）：部分写失败时守卫拒绝截断 → 改为「已写前缀 == 尾段前缀」判定，部分写可回滚；
   - Minor：docstring/注释/文案/主键列/初始化一致性/AGENTS_UNREADABLE 用例均已补齐或对齐。
 - 最终门禁实测：
-  - `cd skills/case-staff && timeout 300 python -m unittest discover -s scripts/tests` → `Ran 849 tests in 56.228s / OK / EXIT=0`
+  - `cd skills/case-staff && timeout 300 python -m unittest discover -s scripts/tests` → `Ran 860 tests in 66.701s / OK / EXIT=0`
   - 范围：仅 7 个 `skills/case-staff/` 文件 + 023 文档；无 `packages/`、`bun.lock`、`package.json` 改动；无新依赖。
 
 ## 4. 真实专案落盘（T016）
@@ -81,7 +86,7 @@ cfdcaa2b75 docs(023): 对齐回滚失败文案与用例注释（评审 minor）
 |---|---|
 | 前置 | `案件信息.md` + `AGENTS.md` 均在；围栏外无 `## 检索约定` |
 | dry-run | exit 0；`ok=true`、`changed=[]`；preview 含章节/表头/4 规则；3825 文件 0 差异 |
-| 真实执行 | exit 0；`changed=["AGENTS.md"]`；4544B → +6708B，**前 4544B 字节级一致**；章节围栏外恰 1 处 |
+| 真实执行 | exit 0；`changed=["AGENTS.md"]`；4544B → 6708B（追加约 2164B），**前 4544B 字节级一致**；章节围栏外恰 1 处 |
 | 变更日志 | 353B → 454B；旧字节全保留；恰 +1 行：`2026-12-03 / 补建 AGENTS.md「检索约定」 / AGENTS.md / AI / init_case.py --upgrade-rules` |
 | 二次执行 | exit 0；`changed=[]`、`skipped=["AGENTS.md"]`；两文件 sha 不变 |
 | 其他文件 | 排除 `.git` 与两目标文件后 3823 文件 0 差异 |
@@ -112,8 +117,9 @@ cfdcaa2b75 docs(023): 对齐回滚失败文案与用例注释（评审 minor）
 | 发布资产未送达 | 专案 `.opencode/skill/case-staff` 是旧副本非链接 | 技能侧改动未进入运行专案；AGENTS.md 已生效 |
 | M001 | 专案空台账，无 M001 | FR-026/SC-009 不适用/缺口 |
 | 真并发 | 无文件锁，TOCTOU 窗口理论存在 | 仅「恰一节」回读兜底；未做双进程实测 |
-| 写路径不可读 | `AGENTS_UNREADABLE` 仅覆盖读路径 | 写失败以 `_UpgradeWriteError` 覆盖 |
-| 若干 Minor | 单 `\r` 行尾、空文件分支无用例、日志写回非原子、`sync_docs` 导入异常边界等 | 已记录，未阻塞 |
+| 写路径不可读 | 读写失败均有集成用例 | 仅无文件锁（并发 TOCTOU） |
+| FR-010/011 运行时验收 | 真栈未造「数据基准为 —」「对象页列为空」场景 | 仅关键词测试间接覆盖，无真栈证据 |
+| 若干 Minor | 单 `\r` 行尾、空文件分支无用例、日志写回非原子等 | 已记录，未阻塞 |
 
 ## 7. 需要用户裁定的事项
 
