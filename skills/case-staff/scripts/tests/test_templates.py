@@ -1,7 +1,7 @@
-"""35 份案件工作区模板（T002 / T004 / 019-T010 / 020-T004）的结构测试。
+"""36 份案件工作区模板（T002 / T004 / 019-T010 / 020-T004 / 022-T002）的结构测试。
 
 断言对象是「结构」而不是文案（TR-011）：
-- ``assets/`` 精确是 35 份 ``*.template.md``（25 份初始化 + 10 份按需）；
+- ``assets/`` 精确是 36 份 ``*.template.md``（26 份初始化 + 10 份按需）；
 - 每份 UTF-8、无 BOM、非空、有且仅有一个 H1；
 - 关键表头逐列精确相等（列序、标点、全半角都钉住）；
 - 四段式日报、溯源块九项、抓捕对象 12 列、D 表 9 列、阶段看板 8 列；
@@ -19,13 +19,14 @@ import unittest
 SKILL_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ASSETS_DIR = os.path.join(SKILL_DIR, "assets")
 
-# 019 data-model §1.2：初始化时写盘的 25 份模板。
+# 019 data-model §1.2 + 022 data-model §6：初始化时写盘的 26 份模板。
 INIT_TEMPLATES = {
     "00-工作区-README.template.md",
     "案件索引.template.md",
     "案件信息.template.md",
     "AGENTS.template.md",
     "变更日志.template.md",
+    "使用说明.template.md",
     "材料登记表.template.md",
     "证据索引.template.md",
     "研判-README.template.md",
@@ -295,12 +296,12 @@ def _block_text(text, name):
 
 
 class TemplateSetTest(unittest.TestCase):
-    def test_assets_contains_exactly_the_35_templates(self):
+    def test_assets_contains_exactly_the_36_templates(self):
         _require_assets_dir()
         self.assertEqual(EXPECTED_TEMPLATES, set(os.listdir(ASSETS_DIR)))
 
-    def test_templates_partition_into_25_init_and_10_on_demand(self):
-        self.assertEqual(25, len(INIT_TEMPLATES))
+    def test_templates_partition_into_26_init_and_10_on_demand(self):
+        self.assertEqual(26, len(INIT_TEMPLATES))
         self.assertEqual(10, len(ON_DEMAND_TEMPLATES))
         self.assertEqual(set(), INIT_TEMPLATES & ON_DEMAND_TEMPLATES)
         self.assertEqual(EXPECTED_TEMPLATES, INIT_TEMPLATES | ON_DEMAND_TEMPLATES)

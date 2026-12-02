@@ -1,7 +1,7 @@
 """``init_case.py`` 的行为测试（T004 / TR-002、TR-003）。
 
 断言对象是「行为与集合」而不是文案措辞（TR-011）：
-- 精确集合：44 目录 / 25 模板文件 / 28 ``.gitkeep``（019 data-model §1 + 020-T004）；
+- 精确集合：44 目录 / 26 模板文件 / 28 ``.gitkeep``（019 data-model §1 + 020-T004 + 022-T002）；
 - 摘录台账 Z：由模板逐字节生成、表头与 ``constants.Z_HEADER`` 逐字一致；
 - 升级：旧项目补 ``摘录/`` 时只补 Z，既有文件 sha256 不变；
 - 幂等：第二次 ``created_*`` 为空、既有文件内容哈希不变；
@@ -85,13 +85,14 @@ EXPECTED_DIRECTORIES = {
     "摘录",
 }
 
-# 019 data-model §1.2：初始化写盘的 25 份模板。
+# 019 data-model §1.2 + 022 data-model §6：初始化写盘的 26 份模板。
 EXPECTED_TEMPLATE_FILES = {
     "00-工作区/README.md",
     "01-展示区/案件索引.md",
     "案件信息.md",
     "AGENTS.md",
     "变更日志.md",
+    "使用说明.md",
     "材料/00-材料登记表.md",
     "证据/证据索引.md",
     "研判/README.md",
@@ -546,7 +547,7 @@ class CreationSetTest(InitCaseTestBase):
         payload = self.init_ok(case_name="张三案", case_no="A2026-001")
         created = set(payload["created_files"])
         self.assertEqual(EXPECTED_TEMPLATE_FILES, created & EXPECTED_TEMPLATE_FILES)
-        self.assertEqual(25, len(created & EXPECTED_TEMPLATE_FILES))
+        self.assertEqual(26, len(created & EXPECTED_TEMPLATE_FILES))
 
     def test_exact_gitkeep_file_set_is_created(self):
         payload = self.init_ok()
@@ -554,23 +555,23 @@ class CreationSetTest(InitCaseTestBase):
         self.assertEqual(EXPECTED_GITKEEP_FILES, created & EXPECTED_GITKEEP_FILES)
         self.assertEqual(28, len(created & EXPECTED_GITKEEP_FILES))
 
-    def test_created_files_total_is_53_and_sorted(self):
+    def test_created_files_total_is_54_and_sorted(self):
         payload = self.init_ok()
         self.assertEqual(EXPECTED_FILES, set(payload["created_files"]))
-        self.assertEqual(53, len(payload["created_files"]))
+        self.assertEqual(54, len(payload["created_files"]))
         self.assertEqual(sorted(payload["created_files"]), payload["created_files"])
         self.assertEqual(
             sorted(payload["created_directories"]), payload["created_directories"]
         )
         self.assertEqual([], payload["kept_files"])
 
-    def test_root_snapshot_keys_are_exactly_44_dirs_and_53_files(self):
+    def test_root_snapshot_keys_are_exactly_44_dirs_and_54_files(self):
         self.init_ok()
         keys = set(snapshot(self.root))
         expected = {directory + "/" for directory in EXPECTED_DIRECTORIES}
         expected |= EXPECTED_FILES
         self.assertEqual(expected, keys)
-        self.assertEqual(97, len(keys))
+        self.assertEqual(98, len(keys))
 
     def test_person_archive_dir_whitelisted(self):
         # 020-T004：人员档案与单位分册是初始化即建的固定目录，各带一个 .gitkeep。
@@ -635,7 +636,7 @@ class PlaceholderTest(InitCaseTestBase):
     def test_all_templates_are_copied_or_substituted_byte_for_byte(self):
         name, case_no = "张三案", "A2026-001"
         self.init_ok(case_name=name, case_no=case_no)
-        self.assertEqual(25, len(init_case.TEMPLATE_FILES))
+        self.assertEqual(26, len(init_case.TEMPLATE_FILES))
         for target, template in init_case.TEMPLATE_FILES:
             with self.subTest(target=target):
                 expected = read_bytes(os.path.join(ASSETS_DIR, template))
@@ -825,7 +826,7 @@ class DryRunTest(InitCaseTestBase):
         payload = self.init_ok(dry_run=True)
         self.assertEqual([], payload["created_directories"])
         self.assertEqual(["证据/证据索引.md"], payload["created_files"])
-        self.assertEqual(52, len(payload["kept_files"]))
+        self.assertEqual(53, len(payload["kept_files"]))
         self.assertEqual(before, snapshot(self.root))
 
     def test_human_output_lists_every_planned_item(self):
