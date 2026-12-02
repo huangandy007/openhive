@@ -173,6 +173,16 @@ class ReferenceTest(ValidateTestBase):
         self.assertEqual(CASE_INFO, payload["errors"][0]["file"])
         self.assertIn("E999", payload["errors"][0]["message"])
 
+    def test_usage_guide_sample_ids_are_not_references(self):
+        """案件工作区根的《使用说明》是规则说明，示例编号不参与引用扫描（022 T003）。"""
+        write_text(
+            project_path(self.root, "使用说明.md"),
+            "# 使用说明\n\n示例：P999、E999、M999、L999、T999、A999、V999\n",
+        )
+        payload = self.run_clean()
+        self.assertEqual(False, "REF_MISSING" in codes_of(payload["errors"]))
+        self.assertEqual(False, "NAME_ILLEGAL" in codes_of(payload["errors"]))
+
 
 class NumberingTest(ValidateTestBase):
     def test_duplicate_id_in_same_ledger(self):
