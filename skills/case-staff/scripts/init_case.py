@@ -446,6 +446,18 @@ def _find_section(text, heading):
     return start, len(lines)
 
 
+def _count_unfenced_sections(text, heading):
+    """数围栏外与 ``heading`` 逐字相等的二级标题出现次数（0 表示缺失）。
+
+    与 ``_find_section`` 共用 ``_iter_unfenced_lines``，不再另写一套围栏扫描。
+    """
+    return sum(
+        1
+        for line, in_fence in _iter_unfenced_lines(text)
+        if not in_fence and line.strip() == heading
+    )
+
+
 def _extract_section(text, heading):
     """返回含标题行的章节正文（不含下一条 ``## `` 标题），去掉尾随空行。
 
@@ -577,8 +589,9 @@ def _detect_newline(data):
 
 
 def _append_section_bytes(data, section):
-    """返回「原文 + 待追加章节」的完整字节（原文字节逐字不动）。
+    """返回待追加的**尾段**（分隔符 + 章节）字节，**不含原文**。
 
+    调用方把返回字节写到文件末尾，原文因此逐字保留为前缀。
     分隔规则（data-model §2.2）：原文非空且末尾无换行 → 先补一个 ``NL``；
     再补一个 ``NL`` 形成空行；空文件则直接接章节、不加前导空行。
     BOM 只在原文里保留：``data`` 已含 BOM 时它仍是前缀，这里不写第二个 BOM。
@@ -595,13 +608,36 @@ def _append_section_bytes(data, section):
 
 
 def _rollback_append(path, original_size):
-    """把文件截断回追加前长度；失败也吞掉，由调用方按错误上报。"""
+    """把文件截断回追加前长度，返回是否成功；失败也吞掉，由调用方按错误上报。"""
     try:
         with open(path, "r+b") as handle:
             handle.truncate(original_size)
             handle.flush()
     except OSError:
-        pass
+        return False
+    return True
+
+
+def _rollback_append_if_unchanged(path, original_size, expected_size):
+    """仅在文件仍是「原文 + 本次尾段」时截断回原文长度。
+
+    若并发写入者在本进程追加后也写了字节，文件长度会大于 ``expected_size``；
+    此时截断会连带删掉别人的内容，因此**不截断**，只返回 ``False``。
+    返回是否真的完成回滚。
+    """
+    try:
+        if os.path.getsize(path) != expected_size:
+            return False
+    except OSError:
+        return False
+    return _rollback_append(path, original_size)
+
+
+def _rollback_note(rolled_back):
+    """失败信息里的回滚说明；未截断时必须说明「未回滚」及其原因。"""
+    if rolled_back:
+        return "，已回滚"
+    return "，文件大小与预期不符，未回滚（可能已被其他写入者改动）"
 
 
 def _append_changelog(root, today=None):
@@ -664,32 +700,57 @@ def _apply_upgrade(root, original_bytes, section_text, today=None):
     """
     target = os.path.join(root, AGENTS_FILE)
     appended = _append_section_bytes(original_bytes, section_text)
+    expected_size = len(original_bytes) + len(appended)
     try:
         with open(target, "r+b") as handle:
             handle.seek(0, os.SEEK_END)
             handle.write(appended)
             handle.flush()
     except OSError as exc:
-        _rollback_append(target, len(original_bytes))
+        rolled_back = _rollback_append_if_unchanged(
+            target, len(original_bytes), expected_size
+        )
         raise _UpgradeWriteError(
-            ["AGENTS_UNREADABLE: 无法写入 %s（%s）" % (AGENTS_FILE, exc)]
+            [
+                "AGENTS_UNREADABLE: 无法写入 %s（%s）%s"
+                % (AGENTS_FILE, exc, _rollback_note(rolled_back))
+            ]
         )
 
-    # 回读校验（data-model §2.3）：原文前缀不变且围栏外恰好出现该节。
+    # 回读校验（contract §5）：原文前缀不变，且围栏外**恰好一节**。
+    # 「存在即可」会放过并发二次追加（两节都报 ok），故数出现次数。
     try:
         new_bytes = _read_bytes(target)
         new_text = new_bytes.decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
-        _rollback_append(target, len(original_bytes))
-        raise _UpgradeWriteError(
-            ["APPEND_VERIFY_FAILED: 回读 %s 失败（%s），已回滚" % (AGENTS_FILE, exc)]
+        rolled_back = _rollback_append_if_unchanged(
+            target, len(original_bytes), expected_size
         )
-    if not new_bytes.startswith(original_bytes) or _find_section(
-        new_text, UPGRADE_SECTION_HEADING
-    ) is None:
-        _rollback_append(target, len(original_bytes))
         raise _UpgradeWriteError(
-            ["APPEND_VERIFY_FAILED: 回读校验失败，已回滚 %s" % AGENTS_FILE]
+            [
+                "APPEND_VERIFY_FAILED: 回读 %s 失败（%s）%s"
+                % (AGENTS_FILE, exc, _rollback_note(rolled_back))
+            ]
+        )
+    section_count = _count_unfenced_sections(new_text, UPGRADE_SECTION_HEADING)
+    if (
+        not new_bytes.startswith(original_bytes)
+        or len(new_bytes) != expected_size
+        or section_count != 1
+    ):
+        rolled_back = _rollback_append_if_unchanged(
+            target, len(original_bytes), expected_size
+        )
+        raise _UpgradeWriteError(
+            [
+                "APPEND_VERIFY_FAILED: 回读校验失败（%s 围栏外「%s」%d 节，期望 1 节）%s"
+                % (
+                    AGENTS_FILE,
+                    UPGRADE_SECTION_HEADING,
+                    section_count,
+                    _rollback_note(rolled_back),
+                )
+            ]
         )
     return [AGENTS_FILE], _append_changelog(root, today)
 
@@ -865,11 +926,11 @@ def emit_upgrade(payload, as_json):
         _write_stream(sys.stderr, "\n".join(lines) + "\n")
         return
     if payload["skipped"]:
-        title = "已存在「检索约定」，跳过"
+        title = "AGENTS.md 已有「检索约定」，未改动"
     elif payload["dry_run"]:
         title = "预演完成（未写盘）"
     else:
-        title = "AGENTS.md 已追加「检索约定」"
+        title = "已补建 AGENTS.md「检索约定」"
     lines = [
         title,
         "根目录：%s" % payload["root"],
@@ -883,7 +944,7 @@ def emit_upgrade(payload, as_json):
         lines.extend("- " + item for item in payload["warnings"])
     preview = payload.get("preview")
     if preview:
-        lines.append("将追加内容：")
+        lines.append("将追加到 AGENTS.md：")
         lines.append(preview)
     _write_stream(sys.stdout, "\n".join(lines) + "\n")
 

@@ -204,6 +204,23 @@ AGENTS_RETRIEVAL_FIRST_READ = (
     "`摘录/00-材料摘录台账.md`",
     "`文书/00-文书登记表.md`",
 )
+# FR-002 路由表「主键」列：每行必须给出定位该文件的键（顺序即设计顺序）。
+# 概览行（协同台账 / 案件索引）没有单一主键，用 ``—``。
+AGENTS_RETRIEVAL_TABLE_KEYS = (
+    "—",
+    "阶段",
+    "—",
+    "P编号",
+    "P编号",
+    "L编号",
+    "T编号",
+    "V编号",
+    "A编号",
+    "M编号",
+    "E编号",
+    "Z编号",
+    "D编号",
+)
 # 设计 §3.1 四条编号规则各自必须覆盖的子句（顺序即规则顺序；组内为「或」）。
 # 每条规则都不能只剩一个主题词：漏写兜底/唯一源、派生视图新鲜度、空不读不建都会红。
 AGENTS_RETRIEVAL_RULE_KEYWORDS = (
@@ -1202,6 +1219,11 @@ class AgentsRetrievalRulesTest(unittest.TestCase):
             list(AGENTS_RETRIEVAL_FIRST_READ),
             [row[1] for row in rows],
             "路由表「先读」列与设计 §3.1 不逐字一致",
+        )
+        self.assertEqual(
+            list(AGENTS_RETRIEVAL_TABLE_KEYS),
+            [row[2] for row in rows],
+            "路由表「主键」列与 FR-002 不逐字一致",
         )
 
     def test_four_ordered_rules_cover_the_required_topics(self):

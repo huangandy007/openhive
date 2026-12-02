@@ -1091,6 +1091,22 @@ class AgentsTemplateInitTest(InitCaseTestBase):
         self.assertIn(self.AGENTS, payload["kept_files"])
         self.assertEqual(before, read_bytes(path))
 
+    def test_initialized_section_equals_template_section(self):
+        # FR-005：初始化写出的「检索约定」必须与模板该节逐字一致（LF 归一后）。
+        self.init_ok()
+        template_text = read_text(os.path.join(ASSETS_DIR, "AGENTS.template.md"))
+        expected = init_case._extract_section(template_text, self.SECTION)
+        actual = init_case._extract_section(
+            read_text(self._agents_path()), self.SECTION
+        )
+        self.assertIsNotNone(expected, "前置：模板必须含「%s」" % self.SECTION)
+        self.assertIsNotNone(actual, "初始化后的 AGENTS.md 必须含「%s」" % self.SECTION)
+        self.assertEqual(
+            expected.replace("\r\n", "\n"),
+            actual.replace("\r\n", "\n"),
+            "初始化写出的「%s」与模板该节内容不一致" % self.SECTION,
+        )
+
 
 class UpgradeRulesTestBase(InitCaseTestBase):
     """023 T005：``--upgrade-rules`` 的最小工作区与调用辅助。
@@ -1514,7 +1530,9 @@ class UpgradeRollbackTest(UpgradeRulesTestBase):
         )
 
         def corrupt(data, section):
-            return data + self.CORRUPTION
+            # 真实形状：``_append_section_bytes`` 返回的是「分隔符 + 章节」尾段，
+            # 不含原文；这里同样只返回尾段，避免用例靠「原文被重复」蒙混过关。
+            return self.CORRUPTION
 
         with mock.patch.object(
             init_case, "_append_section_bytes", side_effect=corrupt
@@ -1533,6 +1551,71 @@ class UpgradeRollbackTest(UpgradeRulesTestBase):
         self.assertEqual(before_agents, read_bytes(agents))
         # 回滚发生在留痕之前：变更日志不得被创建或修改。
         self.assertEqual(False, os.path.exists(changelog))
+        self.assertEqual(before_snapshot, snapshot(self.root))
+
+
+class UpgradeReadFailureTest(UpgradeRulesTestBase):
+    """023 终审：读 AGENTS.md 失败必须报 ``AGENTS_UNREADABLE`` 且零写入。
+
+    这是对**已实现行为**的回归钉，一开始就是绿的；不声称它是 TDD 新红。
+    """
+
+    def test_unreadable_agents_reports_error_with_zero_writes(self):
+        before_snapshot = snapshot(self.root)
+        real_read = init_case._read_bytes
+
+        def read(path):
+            if os.path.basename(path) == self.AGENTS:
+                raise OSError("模拟读取失败")
+            return real_read(path)
+
+        with mock.patch.object(init_case, "_read_bytes", side_effect=read):
+            code, payload = self.call_upgrade()
+
+        self.assertEqual(1, code)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual(
+            True,
+            any(e.startswith("AGENTS_UNREADABLE:") for e in payload["errors"]),
+            msg=payload["errors"],
+        )
+        self.assertEqual(before_snapshot, snapshot(self.root))
+
+
+class UpgradeDuplicateSectionTest(UpgradeRulesTestBase):
+    """023 终审 / contract §5：回读必须确认围栏外**恰好一节**，不是「存在即可」。
+
+    并发升级两次追加会让同一节出现两遍；若只查「存在」，两个进程都会报 ok。
+    这里注入「同一节出现两次」的真实尾段形状，要求升级失败并回滚。
+    """
+
+    SECTION_HEADING = "## 检索约定"
+
+    def test_duplicate_section_from_append_fails_and_rolls_back(self):
+        agents = self.agents_path()
+        before_agents = read_bytes(agents)
+        before_snapshot = snapshot(self.root)
+
+        def duplicate(data, section):
+            # 尾段 = 分隔符 + 章节；重复一遍章节模拟并发二次追加。
+            section_bytes = section.encode("utf-8")
+            return b"\n\n" + section_bytes + b"\n\n" + section_bytes + b"\n"
+
+        with mock.patch.object(
+            init_case, "_append_section_bytes", side_effect=duplicate
+        ):
+            code, payload = self.call_upgrade()
+
+        self.assertEqual(1, code)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual(
+            True,
+            any(e.startswith("APPEND_VERIFY_FAILED:") for e in payload["errors"]),
+            msg=payload["errors"],
+        )
+        self.assertEqual([], payload["changed_files"])
+        # 回滚后 AGENTS.md 与整棵树都必须逐字节回到升级前。
+        self.assertEqual(before_agents, read_bytes(agents))
         self.assertEqual(before_snapshot, snapshot(self.root))
 
 
