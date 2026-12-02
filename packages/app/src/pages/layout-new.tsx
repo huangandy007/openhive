@@ -214,7 +214,7 @@ export default function NewLayout(props: ParentProps) {
             // **传访问器、不传元素**：内容要读的时候才创建、且创建在 `WorkspaceEntry` 自己建的
             // `CenterTabsProvider` 之内（`AiSessionSlot` 要按当前模块算投影）。理由与注意事项见
             // `workspace-entry.tsx` 的 `right` prop 上那段注释。
-            right={() => <AiSessionSlot />}
+            right={() => <AiSessionSlot enablement={启用状态} />}
             // ⚠️ openhive 定制（2026-10-08）：这是要保留的定制 —— 合并上游时两侧都留着。
             // 左栏「会话」tab 在这里挂进 `SidebarTabs` 的会话 pane：列出**当前项目目录**下的会话，
             // 与右栏**共用同一份目录缓存槽**（两边都走 `ensureDirSyncContext(目录)`）。

@@ -11,6 +11,7 @@ import { createProjectEnablement } from "./enable-state"
 
 function 假api(回包: Record<string, Array<{ kind: "ok"; value: any } | { kind: "error"; message: string; code?: string }>>) {
   const 记录: string[] = []
+  const 使用请求: Array<{ projectId: string; skillName: string }> = []
   const 取 = (key: string) => {
     记录.push(key)
     const 队列 = 回包[key]
@@ -18,11 +19,17 @@ function 假api(回包: Record<string, Array<{ kind: "ok"; value: any } | { kind
   }
   return {
     记录,
+    使用请求,
     api: {
       read: async (projectId: string) => 取(`read:${projectId}`),
       enable: async (input: { projectId: string; assetId: string }) => 取(`enable:${input.assetId}`),
       disable: async (input: { projectId: string; assetId: string }) => 取(`disable:${input.assetId}`),
       setAutoDelivery: async (input: { projectId: string; enabled: boolean }) => 取(`auto:${input.enabled}`),
+      recordUse: async (input: { projectId: string; skillName: string }) => {
+        记录.push(`use:${input.skillName}`)
+        使用请求.push(input)
+        return { kind: "ok" as const }
+      },
     },
   }
 }
@@ -162,6 +169,7 @@ test("连点两次：旧回包晚到不回写（代次丢弃）", async () => {
     enable: async () => new Promise((r) => 待到.push(r)),
     disable: async () => new Promise((r) => 待到.push(r)),
     setAutoDelivery: async () => new Promise((r) => 待到.push(r)),
+    recordUse: async () => ({ kind: "ok" }),
   }
   await createRoot(async (dispose) => {
     const 状态 = createProjectEnablement(api)
@@ -193,6 +201,7 @@ test("重拉：旧回包晚到不回写（代次丢弃）", async () => {
     enable: async () => ({ kind: "ok", value: 空 }),
     disable: async () => ({ kind: "ok", value: 空 }),
     setAutoDelivery: async () => ({ kind: "ok", value: 空 }),
+    recordUse: async () => ({ kind: "ok" }),
   }
   await createRoot(async (dispose) => {
     const 状态 = createProjectEnablement(api)
@@ -257,6 +266,7 @@ test("切项目：旧项目的晚回包不回写，且 busy 不卡住", async ()
       }),
     disable: async () => ({ kind: "ok", value: 空 }),
     setAutoDelivery: async () => ({ kind: "ok", value: 空 }),
+    recordUse: async () => ({ kind: "ok" }),
   }
   await createRoot(async (dispose) => {
     const [项目, 设项目] = createSignal<string | undefined>("p1")
@@ -296,6 +306,9 @@ test("api reject：错误落到 error、busy 复位（不留未处理拒绝）",
     setAutoDelivery: async () => {
       throw new Error("boom")
     },
+    recordUse: async () => {
+      throw new Error("boom")
+    },
   }
   await createRoot(async (dispose) => {
     const 状态 = createProjectEnablement(api)
@@ -322,6 +335,7 @@ test("重复 bind：旧的 effect 被拆掉（换项目只发一次 read）", as
     enable: async () => ({ kind: "ok", value: 空 }),
     disable: async () => ({ kind: "ok", value: 空 }),
     setAutoDelivery: async () => ({ kind: "ok", value: 空 }),
+    recordUse: async () => ({ kind: "ok" }),
   }
   await createRoot(async (dispose) => {
     const [项目, 设项目] = createSignal<string | undefined>("p1")
@@ -344,6 +358,7 @@ test("切项目：上一项目的集合不沿用（新项目读还没回来时�
     enable: async () => ({ kind: "ok", value: 空 }),
     disable: async () => ({ kind: "ok", value: 空 }),
     setAutoDelivery: async () => ({ kind: "ok", value: 空 }),
+    recordUse: async () => ({ kind: "ok" }),
   }
   await createRoot(async (dispose) => {
     const [项目, 设项目] = createSignal<string | undefined>("p1")
@@ -373,6 +388,7 @@ test("卸载后不再发请求（effect 必须随调用方 owner 一起拆）", 
     enable: async () => ({ kind: "ok", value: 空 }),
     disable: async () => ({ kind: "ok", value: 空 }),
     setAutoDelivery: async () => ({ kind: "ok", value: 空 }),
+    recordUse: async () => ({ kind: "ok" }),
   }
   const [项目, 设项目] = createSignal<string | undefined>("p1")
   const 状态 = createProjectEnablement(api)
@@ -418,6 +434,7 @@ test("reload 撞在飞的 toggle：旧回包不回写，busy 被收掉", async (
     enable: () => new Promise<EnableOutcome>((r) => 待到.push(r)),
     disable: () => new Promise<EnableOutcome>((r) => 待到.push(r)),
     setAutoDelivery: () => new Promise<EnableOutcome>((r) => 待到.push(r)),
+    recordUse: async () => ({ kind: "ok" }),
   }
   await createRoot(async (dispose) => {
     const 状态 = createProjectEnablement(api)
@@ -474,6 +491,7 @@ test("切项目：自动名单清空、开关复位成「开」（首帧与默�
     enable: async () => ({ kind: "ok", value: 空 }),
     disable: async () => ({ kind: "ok", value: 空 }),
     setAutoDelivery: async () => ({ kind: "ok", value: 空 }),
+    recordUse: async () => ({ kind: "ok" }),
   }
   await createRoot(async (dispose) => {
     const [项目, 设项目] = createSignal<string | undefined>("p1")
@@ -564,6 +582,7 @@ test("skills：随回包暴露；换项目先复位为 undefined，空数组不�
     enable: async () => ({ kind: "ok", value: 空 }),
     disable: async () => ({ kind: "ok", value: 空 }),
     setAutoDelivery: async () => ({ kind: "ok", value: 空 }),
+    recordUse: async () => ({ kind: "ok" }),
   }
   await createRoot(async (dispose) => {
     const [项目, 设项目] = createSignal<string | undefined>("p1")
@@ -650,6 +669,7 @@ test("shadowed：随回包暴露；键缺席作废；换项目先复位", async 
     enable: async () => ({ kind: "ok", value: 空 }),
     disable: async () => ({ kind: "ok", value: 空 }),
     setAutoDelivery: async () => ({ kind: "ok", value: 空 }),
+    recordUse: async () => ({ kind: "ok" }),
   }
   const 盖 = [{ assetId: "a", name: "资金分析", location: "/w/u/p1/.opencode/skill/x/SKILL.md" }]
   await createRoot(async (dispose) => {
@@ -727,12 +747,67 @@ test("readDone：api reject 也置 true", async () => {
     enable: async () => ({ kind: "ok", value: 空 }),
     disable: async () => ({ kind: "ok", value: 空 }),
     setAutoDelivery: async () => ({ kind: "ok", value: 空 }),
+    recordUse: async () => ({ kind: "ok" }),
   }
   await createRoot(async (dispose) => {
     const 状态 = createProjectEnablement(api)
     状态.bind(() => "p1")
     await new Promise((r) => setTimeout(r, 0))
     expect(状态.readDone()).toBe(true)
+    dispose()
+  })
+})
+
+/**
+ * 021：使用统计是**按用户全局**的，不随项目切换复位。
+ * 回包带 `usage` ⇒ 原样进 store；键缺席（老服务端）⇒ 保留上一次已知，不伪造空统计。
+ */
+test("usage：回包原样进 store；换项目且新回包无 usage 时不丢", async () => {
+  const 统计 = { 资金分析: { useCount: 3, lastUsedAt: 10 } }
+  const { api } = 假api({
+    "read:p1": [{ kind: "ok", value: { ...空, usage: 统计 } }],
+    "read:p2": [{ kind: "ok", value: 空 }],
+  })
+  await createRoot(async (dispose) => {
+    const [项目, 设项目] = createSignal<string | undefined>("p1")
+    const 状态 = createProjectEnablement(api)
+    状态.bind(项目)
+    await new Promise((r) => setTimeout(r, 0))
+    expect(状态.usage()).toEqual(统计)
+
+    设项目("p2")
+    await new Promise((r) => setTimeout(r, 0))
+    expect(状态.usage()).toEqual(统计)
+    dispose()
+  })
+})
+
+test("recordSkillUse：先乐观 +1 再发请求；没有项目不发", async () => {
+  const { api, 使用请求, 记录 } = 假api({
+    "read:p1": [{ kind: "ok", value: 空 }],
+  })
+  await createRoot(async (dispose) => {
+    const [项目, 设项目] = createSignal<string | undefined>("p1")
+    const 状态 = createProjectEnablement(api)
+    状态.bind(项目)
+    await new Promise((r) => setTimeout(r, 0))
+
+    状态.recordSkillUse("资金分析")
+    expect(状态.usage()["资金分析"]?.useCount).toBe(1)
+    expect(状态.usage()["资金分析"]?.lastUsedAt).toBeGreaterThan(0)
+    await new Promise((r) => setTimeout(r, 0))
+    expect(使用请求).toEqual([{ projectId: "p1", skillName: "资金分析" }])
+
+    状态.recordSkillUse("资金分析")
+    expect(状态.usage()["资金分析"]?.useCount).toBe(2)
+
+    设项目(undefined)
+    await new Promise((r) => setTimeout(r, 0))
+    const 请求数 = 使用请求.length
+    状态.recordSkillUse("话单分析")
+    await new Promise((r) => setTimeout(r, 0))
+    expect(使用请求.length).toBe(请求数)
+    expect(记录).not.toContain("use:话单分析")
     dispose()
   })
 })

@@ -473,3 +473,75 @@ describe("shadowed 字段", () => {
     expect((await api.read("p1")).kind).toBe("error")
   })
 })
+
+/**
+ * 021 · 技能快捷按钮的使用统计（`usage`）。
+ *
+ * 与 `skills` / `shadowed` 同一条严格度：键缺席 = 老服务端（前端按无统计排序）；
+ * 键在就必须是「非负整数次数 + 非负整数时间」，形状不对整份判错（`#002-02`）。
+ */
+describe("usage 字段（技能快捷按钮）", () => {
+  test("回包带 usage ⇒ 原样解析；键缺席 ⇒ 不带这个键", async () => {
+    const 带统计 = { ...成功态, usage: { 资金分析: { useCount: 3, lastUsedAt: 1_764_660_000 } } }
+    expect(await createEnableApi(假发送([{ status: 200, body: 带统计 }], [])).read("p1")).toEqual({
+      kind: "ok",
+      value: 带统计,
+    })
+
+    const 无统计 = await createEnableApi(假发送([{ status: 200, body: 成功态 }], [])).read("p1")
+    expect(无统计.kind).toBe("ok")
+    if (无统计.kind !== "ok") return
+    expect(无统计.value.usage).toBe(undefined)
+    expect(Object.prototype.hasOwnProperty.call(无统计.value, "usage")).toBe(false)
+  })
+
+  test("usage 形状不对 ⇒ 整份回包判为形状错误", async () => {
+    const 坏回包 = [
+      { ...成功态, usage: [] },
+      { ...成功态, usage: { 资金分析: { useCount: -1, lastUsedAt: 1 } } },
+      { ...成功态, usage: { 资金分析: { useCount: 1.5, lastUsedAt: 1 } } },
+      { ...成功态, usage: { 资金分析: { useCount: 1, lastUsedAt: "昨天" } } },
+      { ...成功态, usage: { 资金分析: 3 } },
+    ]
+    for (const body of 坏回包) {
+      expect((await createEnableApi(假发送([{ status: 200, body }], [])).read("p1")).kind).toBe("error")
+    }
+  })
+
+  test("技能名是 __proto__ ⇒ 照样是一个普通键（不能被写进原型链）", async () => {
+    // 用 JSON.parse 造回包：技能名来自 frontmatter，理论上可以是任何字符串。
+    const 体 = JSON.parse(
+      '{"enabled":[],"enabledCount":0,"limit":20,"auto":[],"autoDelivery":true,' +
+        '"usage":{"__proto__":{"useCount":2,"lastUsedAt":5}}}',
+    )
+    const 结果 = await createEnableApi(假发送([{ status: 200, body: 体 }], [])).read("p1")
+    expect(结果.kind).toBe("ok")
+    if (结果.kind !== "ok") return
+    const 统计 = 结果.value.usage
+    expect(统计 === undefined).toBe(false)
+    // 护栏：真的是按这个键解析出来的，而不是被 `逐条["__proto__"] = …` 写成了原型。
+    expect(Object.hasOwn(统计!, "__proto__")).toBe(true)
+    expect(统计!["__proto__"]?.useCount).toBe(2)
+  })
+
+  test("recordUse：POST skill-use，体只带 projectId ＋ skillName", async () => {
+    const 记录: Array<{ url: string; init?: RequestInit }> = []
+    const api = createEnableApi(假发送([{ status: 200, body: { recorded: true } }], 记录))
+    expect(await api.recordUse({ projectId: "p1", skillName: "资金分析" })).toEqual({ kind: "ok" })
+    expect(记录[0]?.url).toBe("/openhive/project/assets/skill-use")
+    expect(记录[0]?.init?.method).toBe("POST")
+    expect(头值(记录[0]?.init, "content-type")).toBe("application/json")
+    expect(体值(记录[0]?.init)).toEqual({ projectId: "p1", skillName: "资金分析" })
+  })
+
+  test("recordUse：失败原样带回服务端那句 error 与 code", async () => {
+    const api = createEnableApi(
+      假发送([{ status: 403, body: { error: "不是该项目成员", code: "forbidden" } }], []),
+    )
+    expect(await api.recordUse({ projectId: "p1", skillName: "资金分析" })).toEqual({
+      kind: "error",
+      message: "不是该项目成员",
+      code: "forbidden",
+    })
+  })
+})

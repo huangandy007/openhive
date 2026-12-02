@@ -28,6 +28,8 @@ export const PATH = {
   enable: "/openhive/project/assets/enable",
   disable: "/openhive/project/assets/disable",
   autoDelivery: "/openhive/project/assets/auto-delivery",
+  /** 021：右栏技能快捷按钮的一次使用（点击 / 拖拽插入）。 */
+  skillUse: "/openhive/project/assets/skill-use",
 } as const
 
 export const TIMEOUT_MS = 10_000
@@ -77,6 +79,16 @@ export interface 被覆盖技能 {
   readonly location: string
 }
 
+/**
+ * 021：某用户某技能的使用统计（与后端 `auth.skill_quick_use` 同形）。
+ *
+ * 按 **frontmatter name** 归类，不按资产 id：项目自带技能没有资产行。
+ */
+export interface 技能使用统计 {
+  readonly useCount: number
+  readonly lastUsedAt: number
+}
+
 export interface EnablementState {
   readonly enabled: readonly string[]
   readonly enabledCount: number
@@ -113,6 +125,12 @@ export interface EnablementState {
    * 与 `skills` 同一条纪律：不拿空数组冒充「没有」以外的含义，也不拿旧值解释新一次读。
    */
   readonly shadowed?: readonly 被覆盖技能[]
+  /**
+   * 021：当前用户的技能使用统计（技能名 → 次数 / 最近时间），右栏快捷按钮据此排序。
+   *
+   * **键缺席 = 老服务端**：前端按「无统计」排序，不伪造计数（`#002-02`）。
+   */
+  readonly usage?: Readonly<Record<string, 技能使用统计>>
 }
 
 export type EnableOutcome =
@@ -130,7 +148,13 @@ export interface EnableApi {
     readonly projectId: string
     readonly enabled: boolean
   }) => Promise<EnableOutcome>
+  /** 021：记一次技能按钮的使用（点击 / 拖拽插入）；回包只有 `{ recorded: true }`。 */
+  readonly recordUse: (input: { readonly projectId: string; readonly skillName: string }) => Promise<记录结果>
 }
+
+export type 记录结果 =
+  | { readonly kind: "ok" }
+  | { readonly kind: "error"; readonly message: string; readonly code?: string }
 
 async function 默认发送(input: string, init?: RequestInit): Promise<Response> {
   const 控制器 = new AbortController()
@@ -219,6 +243,31 @@ function 解析状态(body: unknown): EnablementState | undefined {
     }
     覆盖 = 逐条
   }
+  // 021：技能使用统计。与 `skills` 同一条严格度——键在就必须是「非负整数次数 + 非负整数时间」；
+  // 形状不对整份判错，不把「说不清」降级成「没用过」（`#002-02`）。
+  const 统计原 = 值["usage"]
+  let 统计: Readonly<Record<string, 技能使用统计>> | undefined
+  if (统计原 !== undefined) {
+    if (!isRecord(统计原)) return undefined
+    const 逐条: Record<string, 技能使用统计> = {}
+    for (const [名, 项] of Object.entries(统计原)) {
+      if (!isRecord(项)) return undefined
+      const 次数 = 项["useCount"]
+      const 时间 = 项["lastUsedAt"]
+      if (typeof 次数 !== "number" || !Number.isInteger(次数) || 次数 < 0) return undefined
+      if (typeof 时间 !== "number" || !Number.isInteger(时间) || 时间 < 0) return undefined
+      // ⚠️ 用 defineProperty 而不是 `逐条[名] = …`：技能名来自 frontmatter，理论上可以是
+      // `__proto__`——赋值会去走原型 setter，把这一条**吞掉**并把对象原型改成那条统计。
+      // 这里只认「自己身上的普通数据属性」，与排序侧的 `Object.hasOwn` 对齐。
+      Object.defineProperty(逐条, 名, {
+        value: { useCount: 次数, lastUsedAt: 时间 },
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
+    }
+    统计 = 逐条
+  }
   return {
     enabled: 启用,
     enabledCount: 值["enabledCount"],
@@ -231,7 +280,16 @@ function 解析状态(body: unknown): EnablementState | undefined {
     // 区分靠的是键在不在，与后端 `带内核清单` 对齐）。
     ...(技能 === undefined ? {} : { skills: 技能 }),
     ...(覆盖 === undefined ? {} : { shadowed: 覆盖 }),
+    ...(统计 === undefined ? {} : { usage: 统计 }),
   }
+}
+
+/** 非 2xx 的回包翻译（`{error, code?}`）。读状态与记使用共用这一份，不两处各写。 */
+function 失败结论(body: unknown, status: number): { kind: "error"; message: string; code?: string } {
+  const 值: Record<string, unknown> = isRecord(body) ? body : {}
+  const message = typeof 值["error"] === "string" ? 值["error"] : `请求失败（${status}）`
+  const code = typeof 值["code"] === "string" ? 值["code"] : undefined
+  return code === undefined ? { kind: "error", message } : { kind: "error", message, code }
 }
 
 async function 解包(response: Response): Promise<EnableOutcome> {
@@ -241,15 +299,22 @@ async function 解包(response: Response): Promise<EnableOutcome> {
   } catch {
     return { kind: "error", message: `服务端回了非 JSON（${response.status}）` }
   }
-  if (!response.ok) {
-    const 值: Record<string, unknown> = isRecord(body) ? body : {}
-    const message = typeof 值["error"] === "string" ? 值["error"] : `请求失败（${response.status}）`
-    const code = typeof 值["code"] === "string" ? 值["code"] : undefined
-    return code === undefined ? { kind: "error", message } : { kind: "error", message, code }
-  }
+  if (!response.ok) return 失败结论(body, response.status)
   const 状态 = 解析状态(body)
   if (状态 === undefined) return { kind: "error", message: "服务端回包形状不对" }
   return { kind: "ok", value: 状态 }
+}
+
+/** 记使用的回包：成功体不解析（只可能是 `{recorded:true}`），失败仍按同一条翻译。 */
+async function 解包记录(response: Response): Promise<记录结果> {
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch {
+    return { kind: "error", message: `服务端回了非 JSON（${response.status}）` }
+  }
+  if (!response.ok) return 失败结论(body, response.status)
+  return { kind: "ok" }
 }
 
 export function createEnableApi(send: EnableFetch = 默认发送): EnableApi {
@@ -278,5 +343,18 @@ export function createEnableApi(send: EnableFetch = 默认发送): EnableApi {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ projectId: input.projectId, enabled: input.enabled }),
       }),
+    recordUse: async (input) => {
+      try {
+        return await 解包记录(
+          await send(PATH.skillUse, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ projectId: input.projectId, skillName: input.skillName }),
+          }),
+        )
+      } catch (error) {
+        return { kind: "error", message: error instanceof Error ? error.message : "网络请求失败" }
+      }
+    },
   }
 }

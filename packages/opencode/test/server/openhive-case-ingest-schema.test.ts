@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { join } from "node:path"
 import { sql } from "drizzle-orm"
-import { migrate, rollback, rowsOf } from "@opencode-ai/auth/migrate"
+import { migrate, migrationVersions, rollback, rowsOf } from "@opencode-ai/auth/migrate"
 import { startProductionDb } from "@opencode-ai/auth/test-support"
 
 /**
@@ -274,13 +274,19 @@ describe("down 脚本", () => {
   })
 
   test("rollback 0050 + 0049 后表消失，再 migrate 能重新应用", async () => {
-    // `rollback()` 只认 head ⇒ 先滚掉 0050，再滚 0049（后者才删表）。
+    // `rollback()` 只认 head ⇒ 先把它后面的迁移（0051 起）按逆序滚掉，再滚 0050、0049（后者才删表）。
+    // 后面的版本从 `migrationVersions()` 取、不写死：每加一个迁移不必回来改这里（`#002-06`）。
+    const 之后的版本 = (await migrationVersions()).filter((version) => version > "0050_case_material_report_matches")
+    for (const version of [...之后的版本].reverse()) await rollback(db(), version)
+    // 顺带钉住 0051 的 down：滚完 0051 后 `auth.skill_quick_use` 必须真的没了。
+    expect(await 表存在("skill_quick_use")).toHaveLength(0)
     await rollback(db(), "0050_case_material_report_matches")
     await rollback(db(), "0049_case_material_report")
     expect(await 表存在("case_material_report")).toHaveLength(0)
 
     await migrate(db())
     expect(await 表存在("case_material_report")).toHaveLength(1)
+    expect(await 表存在("skill_quick_use")).toHaveLength(1)
     // 重新应用后 0050 的两列也在。
     const 列们 = (await 列("case_material_report")).map((row) => String(row.column_name))
     expect(列们).toContain("matches")

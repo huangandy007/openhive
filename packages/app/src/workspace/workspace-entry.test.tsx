@@ -1991,6 +1991,9 @@ describe("项目数据接线（T018 出参）", () => {
       skills: () => 选项.skills,
       shadowed: () => 选项.shadowed,
       readDone: () => 选项.readDone ?? 选项.skills !== undefined,
+      // 021：本组不读这两项，补默认值只为满足形状。
+      usage: () => ({}),
+      recordSkillUse: () => {},
       bind: () => {},
       toggle: (assetId) => 选项.toggle?.(assetId),
       reload: () => 选项.reload?.(),
@@ -6837,6 +6840,8 @@ describe("AI 资产中栏（009 T006 / T007）", () => {
       skills: () => undefined,
       shadowed: () => undefined,
       readDone: () => true,
+      usage: () => ({}),
+      recordSkillUse: () => {},
       bind: () => {},
       toggle: (id) => 切换.push(id),
       reload: () => {},

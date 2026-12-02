@@ -15,6 +15,7 @@ import { type 内建命令条 } from "./command-palette"
 import { GENERIC_MODULE, type CapabilityManifest, type SkillCapability } from "./capabilities"
 import { projectCapabilities } from "./projection"
 import { 取最近回复, 发送失败提示, 发送到会话, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
+import { 技能句子 } from "./skill-drop"
 
 /**
  * 右栏「最小可用会话」（T008 / FR-010 / DESIGN §4.7.5）。
@@ -1388,6 +1389,109 @@ describe("案件快捷动作条（收口 / 归档 / 刷新索引）", () => {
     expect(入口 === null).toBe(false)
     expect(类集(入口!.className)).toContain("text-[12px]")
     expect(类集(入口!.className)).toContain("shrink-0")
+  })
+})
+
+/**
+ * 技能快捷按钮（021，2026-12-02 用户提出）。
+ *
+ * 用户原话：启用技能后，在右栏输入框上方出现同名按钮，点一下就在光标处插
+ * 「请使用“X”技能帮我：」；停用后按钮消失。固定组（收口 / 归档 / 刷新索引 / 专案内勤）
+ * 永远最左；其余按钮按使用频次前移，**不得越过固定组**；多了横向滚动。
+ *
+ * ⚠️ 排序本身是纯函数（`skill-buttons.test.ts` 六条）；这一组只钉**接线**：画没画、顺序对不对、
+ * 点了插什么、计不计次、有没有发送。按钮「真的弹提示」同 `TooltipV2` 那条口径，happy-dom 里验不了。
+ */
+describe("技能快捷按钮（021）", () => {
+  const 摆好 = (选项: {
+    固定技能?: readonly { name: string }[]
+    其他技能?: readonly { name: string }[]
+    on技能使用?: (name: string) => void
+    快捷动作?: readonly 案件动作定义[]
+    onSubmitPrompt?: (text: string) => Promise<boolean> | void
+  } = {}) =>
+    挂(() =>
+      原语环境(() => (
+        <SessionPanel
+          data={夹具数据()}
+          directory="/tmp/openhive-test"
+          sessionID="ses_1"
+          projection={空投影}
+          斜杠内建命令={{ 选项: () => [], 执行: () => {} }}
+          模型控件={<button data-probe="模型控件">右栏这一颗</button>}
+          showReasoningSummaries={false}
+          快捷动作={选项.快捷动作}
+          固定技能={选项.固定技能}
+          其他技能={选项.其他技能}
+          on技能使用={选项.on技能使用}
+          onSubmitPrompt={选项.onSubmitPrompt}
+        />
+      )),
+    )
+
+  const 技能钮 = (宿主: HTMLElement) => [
+    ...宿主.querySelectorAll<HTMLButtonElement>("[data-slot='session-tools'] [data-skill]"),
+  ]
+
+  test("固定组在前、其余在后；按钮顺序就是传入的顺序（排序归纯函数）", () => {
+    const 宿主 = 摆好({
+      快捷动作: 案件动作列表,
+      固定技能: [{ name: "专案内勤" }],
+      其他技能: [{ name: "资金分析" }, { name: "话单分析" }],
+    })
+
+    expect(技能钮(宿主).map((按钮) => 按钮.dataset.skill)).toEqual(["专案内勤", "资金分析", "话单分析"])
+    // 固定组与案件动作在同一个不滚动的簇里（左侧），其余技能在右侧可滚动簇里。
+    const 固定簇 = 宿主.querySelector<HTMLElement>("[data-slot='session-tools-fixed']")
+    expect(固定簇 === null).toBe(false)
+    expect(固定簇!.querySelector("[data-component='case-actions']") === null).toBe(false)
+    expect(固定簇!.querySelector("[data-skill='专案内勤']") === null).toBe(false)
+    expect(固定簇!.querySelector("[data-skill='资金分析']") === null).toBe(true)
+
+    const 滚动簇 = 宿主.querySelector<HTMLElement>("[data-slot='session-tools-more']")
+    expect(滚动簇 === null).toBe(false)
+    expect(类集(滚动簇!.className)).toContain("overflow-x-auto")
+    expect(类集(滚动簇!.className)).toContain("min-w-0")
+    expect(滚动簇!.querySelector("[data-skill='资金分析']") === null).toBe(false)
+  })
+
+  test("点技能钮：整句插在光标处，不发送，并计一次使用", () => {
+    const 已发送: string[] = []
+    const 计数: string[] = []
+    const 宿主 = 摆好({
+      其他技能: [{ name: "资金分析" }],
+      on技能使用: (名) => 计数.push(名),
+      onSubmitPrompt: (text) => {
+        已发送.push(text)
+      },
+    })
+    打字(宿主, "先打的半句")
+
+    const 钮 = 技能钮(宿主)[0]
+    expect(钮 === undefined).toBe(false) // 护栏（`#013-12`：节点判断用布尔比较）
+    钮!.click()
+
+    expect(输入框里的话(宿主)).toBe(`先打的半句${技能句子("资金分析")}`)
+    expect(已发送).toEqual([])
+    expect(计数).toEqual(["资金分析"])
+  })
+
+  test("每颗钮的可读名与提示都是整句（悬停看到的就是将插入的那句话）", () => {
+    const 宿主 = 摆好({ 其他技能: [{ name: "话单分析" }] })
+    const 钮 = 技能钮(宿主)[0]
+    expect(钮 === undefined).toBe(false) // 护栏
+
+    expect(钮!.textContent?.trim()).toBe("话单分析")
+    expect(钮!.getAttribute("aria-label")).toBe(技能句子("话单分析"))
+    expect(钮!.closest("[data-component='tooltip-v2-trigger']") === null).toBe(false)
+  })
+
+  test("没给技能（还没读到 / 一条没启用）⇒ 一颗技能钮都不画", () => {
+    const 宿主 = 摆好()
+
+    expect(技能钮(宿主)).toHaveLength(0)
+    // 反面：既有的案件动作不受影响（不是把整条带子藏了）。
+    expect(宿主.querySelector("[data-slot='session-tools']") === null).toBe(false)
   })
 })
 
@@ -2778,5 +2882,28 @@ describe("拖技能卡片到右栏会话框（2026-10-29 用户提出）", () =>
     拖入带型(宿主, { "application/x-openhive-skill": "话单分析" })
 
     expect(输入框里的话(宿主) ?? "", "认不出的载荷被当正文插进去了").toBe("")
+  })
+
+  test("拖成功也计一次使用（021：点击与拖拽都是真实使用）", () => {
+    const 计数: string[] = []
+    const 宿主 = 挂(() =>
+      原语环境(() => (
+        <SessionPanel
+          data={夹具数据()}
+          directory="/tmp/openhive-test"
+          sessionID="ses_1"
+          projection={空投影}
+          斜杠内建命令={{ 选项: () => [], 执行: () => {} }}
+          模型控件={<button data-probe="模型控件">右栏这一颗</button>}
+          showReasoningSummaries={false}
+          on技能使用={(名) => 计数.push(名)}
+        />
+      )),
+    )
+
+    拖入带型(宿主, 技能载荷们("话单分析"))
+
+    expect(输入框里的话(宿主)).toBe(技能句子("话单分析"))
+    expect(计数).toEqual(["话单分析"])
   })
 })

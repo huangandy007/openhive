@@ -89,6 +89,7 @@ import { assetsRoot } from "@opencode-ai/asset-service/storage"
 import { grantsFor } from "@opencode-ai/auth/rbac"
 import { projectDirectory } from "@opencode-ai/auth/workspace"
 import { rowsOf } from "@opencode-ai/auth/migrate"
+import { readSkillUse, recordSkillUse } from "@opencode-ai/auth/skill-use"
 import { Database } from "@opencode-ai/core/database/database"
 import { User } from "@opencode-ai/core/user"
 import { InstanceStore } from "@/project/instance-store"
@@ -114,6 +115,8 @@ export const PATH = {
   disable: `${PREFIX}/disable`,
   /** 需求 5a：自动送达开关（按「人 × 项目」记）。 */
   autoDelivery: `${PREFIX}/auto-delivery`,
+  /** 021：右栏技能快捷按钮的一次使用（点击 / 拖拽插入）。 */
+  skillUse: `${PREFIX}/skill-use`,
 } as const
 
 /**
@@ -249,6 +252,7 @@ export const routes = HttpRouter.use((router) =>
     yield* router.add("POST", PATH.enable, (request) => handleToggle(request, deps, "enable"))
     yield* router.add("POST", PATH.disable, (request) => handleToggle(request, deps, "disable"))
     yield* router.add("POST", PATH.autoDelivery, (request) => handleAutoDelivery(request, deps))
+    yield* router.add("POST", PATH.skillUse, (request) => handleSkillUse(request, deps))
   }),
 )
 
@@ -833,10 +837,31 @@ function 对账并读(deps: Deps, userId: string, projectId: string) {
     const 被覆盖 = 内核 === undefined ? undefined : yield* 找被覆盖(内核, desired, 目录)
     // 两条定制的交叉点：`auto` / `autoDelivery` 来自 5a（自动送达），`带内核清单` 来自
     // 能力面板。两者都长在同一份回包上，所以合成一个 return，谁都不许吞掉另一边。
+    // 021：右栏技能快捷按钮的频次。按**人**记、跨项目全局；与 `enabled` 不同，它不需要
+    // 项目成员判定之外的任何授权——只影响这个人自己的按钮顺序。
+    //
+    // ⚠️ 频次只是「排序辅料」，读失败**不许连坐** `skills` / `enabled` / `canManage`：
+    // 一张表故障不该让整个能力面板 500。失败时 `usage` 键**缺席**（不是 `{}`）——
+    // 「不知道顺序」与「都没用过」是两回事，空统计会把常用技能打回名称序（`#002-02`）。
+    const usage = yield* Effect.promise(() => readSkillUse(deps.pg(), userId)).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("技能使用频次读取失败，本次不回报 usage（不伪造空统计）", {
+          projectId,
+          cause,
+        }).pipe(Effect.as(undefined)),
+      ),
+    )
     // `canManage`：面板据此把启用/停用/自动送达置灰（成员只读）。判据是服务端这一份
     // `可写`，前端不再自己比对成员名单——同一个「谁说了算」不许两处各判一次（`#002-06`）。
     return 带内核清单(
-      { ...最新, enabled: 可见, auto, autoDelivery: 自动开关.enabled, canManage: 可写 },
+      {
+        ...最新,
+        enabled: 可见,
+        auto,
+        autoDelivery: 自动开关.enabled,
+        canManage: 可写,
+        ...(usage === undefined ? {} : { usage }),
+      },
       内核?.项目内,
       被覆盖,
     )
@@ -893,6 +918,39 @@ function handleAutoDelivery(request: HttpServerRequest.HttpServerRequest, deps: 
       detail: { enabled },
     })
     return ok(state)
+  })
+}
+
+/**
+ * 021：记一次技能快捷按钮的使用（点击 / 拖拽插入）。
+ *
+ * 只写 `auth.skill_quick_use`，**不写审计**——它是界面偏好，不是治理动作；也**不碰**
+ * `auth.asset.usage_count`——那是「AI 真的执行了」的统计，插入一句提示词不是执行。
+ *
+ * 只判项目成员：计数只影响这个人自己的按钮顺序，不构成任何授权。技能名不要求当前已启用
+ * （拖拽可以把未启用的技能拖进来；顺序只在它被启用后才有意义）。
+ */
+function handleSkillUse(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 身份
+    if (Option.isNone(user)) return HttpServerResponse.empty({ status: 401 })
+    const userId = user.value.id
+
+    const body = yield* 读体(request)
+    if (body === undefined) return fail(400, "请求体不是 JSON 对象", "bad_request")
+    const projectId = body["projectId"]
+    const skillName = body["skillName"]
+    if (!是合法段(projectId)) return fail(400, "projectId 非法", "bad_request")
+    // 空名 / 超长在碰库之前拒绝：技能名是 frontmatter name，不是文档。
+    if (typeof skillName !== "string" || skillName.trim() === "")
+      return fail(400, "skillName 非法", "bad_request")
+    if (skillName.length > 200) return fail(400, "skillName 过长", "bad_request")
+
+    if ((yield* 成员角色(deps, userId, projectId)) === undefined)
+      return fail(403, "不是该项目成员", "forbidden")
+
+    yield* Effect.promise(() => recordSkillUse(deps.pg(), { userId, skillName }))
+    return ok({ recorded: true })
   })
 }
 

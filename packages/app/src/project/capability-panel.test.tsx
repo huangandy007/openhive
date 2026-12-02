@@ -467,6 +467,7 @@ describe("CapabilityPanel 跟着数据重绘（信号驱动，C1）", () => {
       enable: async () => 写回包.shift()!,
       disable: async () => 写回包.shift()!,
       setAutoDelivery: async () => 写回包.shift()!,
+      recordUse: async () => ({ kind: "ok" }),
     }
     const 状态 = createProjectEnablement(api)
     const host = mount(() => (

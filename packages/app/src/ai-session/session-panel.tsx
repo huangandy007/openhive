@@ -208,6 +208,25 @@ export interface SessionPanelProps {
    * 唯一出处是 `case-actions.ts` 的 `说明`，这里不另写字面量（`#002-06`）。
    */
   快捷动作?: readonly 案件动作定义[]
+  /**
+   * 021：固定组里的技能（当前只有「专案内勤」）。
+   *
+   * 坐在案件快捷动作**之后**、永远不参与横向滚动——频次再高的技能也越不过它。
+   * 省略 / 空数组 = 没有这一颗（技能没启用或服务端还没读到）。
+   */
+  固定技能?: readonly 技能快捷项[]
+  /**
+   * 021：其余已启用技能，**由调用方按使用频次排好序**（`切分快捷技能` 是唯一排序处）。
+   * 这一簇可横向滚动；按钮多了只滚它，固定组留在原处。
+   */
+  其他技能?: readonly 技能快捷项[]
+  /** 021：点一次技能钮 / 成功拖入一张技能卡后调用（使用计数）。省略 = 不计数。 */
+  on技能使用?: (name: string) => void
+}
+
+/** 021：右栏技能快捷按钮的一条（只要有名字就能画）。 */
+export interface 技能快捷项 {
+  readonly name: string
 }
 
 /**
@@ -593,6 +612,8 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
           if (偏移 !== undefined) 草稿操作.setCursor(偏移)
           const 结果 = 发送到会话(技能句子(技能名))
           if (!结果.ok) showToast(发送失败提示(结果.原因))
+          // 021：拖拽与点击都算一次使用（插成功才计）。
+          else props.on技能使用?.(技能名)
           return
         }
         // 只读 `text/plain`：真拖选还带一份 `text/html`，那份不看（会塞进 HTML 结构）。
@@ -668,6 +689,33 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
 
   /** 草稿正文。定义在 `controller` **之后**只为避开 TS 的循环推断；只在 `onSubmit` 被调时才求值。 */
   const 取正文 = () => controller.value()
+
+  /**
+   * 一颗技能快捷按钮（021）。
+   *
+   * 点击与「拖技能卡进来」走**同一个出口** `发送到会话(技能句子(name))`——插在光标处、
+   * 不发送（发送仍由民警按回车确认）。失败给同一句提示（`发送失败提示` 是唯一出处）。
+   * 插入成功才计数：没插进去的点击不是一次使用。
+   */
+  const 画技能钮 = (技能: 技能快捷项) => (
+    <TooltipV2 value={技能句子(技能.name)} placement="top" gutter={4}>
+      <button
+        data-skill={技能.name}
+        aria-label={技能句子(技能.name)}
+        class="shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+        onClick={() => {
+          const 结果 = 发送到会话(技能句子(技能.name))
+          if (!结果.ok) {
+            showToast(发送失败提示(结果.原因))
+            return
+          }
+          props.on技能使用?.(技能.name)
+        }}
+      >
+        {技能.name}
+      </button>
+    </TooltipV2>
+  )
 
   return (
     <DataProvider data={props.data} directory={props.directory} sessionID={props.sessionID}>
@@ -1003,38 +1051,51 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
           data-slot="session-tools"
           class="flex w-full shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-y border-v2-border-border-muted px-3 py-1 text-[12px] text-v2-text-text-muted"
         >
-          <Show
-            when={props.快捷动作 && props.快捷动作.length > 0 ? props.快捷动作 : undefined}
-            fallback={
-              <button
-                data-slot="drawer-entry"
-                class="shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
-                onClick={() => set抽屉开(true)}
-              >
-                ▸ 更多 skill
-              </button>
-            }
-          >
-            {(动作表) => (
-              <div data-component="case-actions" class="flex shrink-0 items-center gap-1">
-                <For each={动作表()}>
-                  {(动作) => (
-                    <TooltipV2 value={动作.说明} placement="top" gutter={4}>
-                      <button
-                        data-action={动作.dataAction}
-                        aria-label={`${动作.文字}：${动作.说明}`}
-                        class="shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
-                        onClick={() => {
-                          // 只**替换**输入框内容、把焦点交回输入框；不发送（发送仍由民警确认）。
-                          草稿操作.setText(动作.话术)
-                          controller.restoreFocus()
-                        }}
-                      >
-                        {动作.文字}
-                      </button>
-                    </TooltipV2>
-                  )}
-                </For>
+          {/* 固定簇：案件动作（或「▸ 更多 skill」）＋ 固定技能（021 的「专案内勤」）。
+              不参与横向滚动——频次再高的技能按钮只能排在它右边。 */}
+          <div data-slot="session-tools-fixed" class="flex shrink-0 items-center gap-1">
+            <Show
+              when={props.快捷动作 && props.快捷动作.length > 0 ? props.快捷动作 : undefined}
+              fallback={
+                <button
+                  data-slot="drawer-entry"
+                  class="shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+                  onClick={() => set抽屉开(true)}
+                >
+                  ▸ 更多 skill
+                </button>
+              }
+            >
+              {(动作表) => (
+                <div data-component="case-actions" class="flex shrink-0 items-center gap-1">
+                  <For each={动作表()}>
+                    {(动作) => (
+                      <TooltipV2 value={动作.说明} placement="top" gutter={4}>
+                        <button
+                          data-action={动作.dataAction}
+                          aria-label={`${动作.文字}：${动作.说明}`}
+                          class="shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+                          onClick={() => {
+                            // 只**替换**输入框内容、把焦点交回输入框；不发送（发送仍由民警确认）。
+                            草稿操作.setText(动作.话术)
+                            controller.restoreFocus()
+                          }}
+                        >
+                          {动作.文字}
+                        </button>
+                      </TooltipV2>
+                    )}
+                  </For>
+                </div>
+              )}
+            </Show>
+            <For each={props.固定技能 ?? []}>{(技能) => 画技能钮(技能)}</For>
+          </div>
+          {/* 其余技能：按使用频次排好的一簇，按钮多了**只滚这一簇**（固定组留在原处）。 */}
+          <Show when={props.其他技能 && props.其他技能.length > 0 ? props.其他技能 : undefined}>
+            {(其余) => (
+              <div data-slot="session-tools-more" class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+                <For each={其余()}>{(技能) => 画技能钮(技能)}</For>
               </div>
             )}
           </Show>

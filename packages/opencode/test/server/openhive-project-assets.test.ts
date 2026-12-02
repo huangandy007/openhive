@@ -90,6 +90,8 @@ const ENABLE = "/openhive/project/assets/enable"
 const DISABLE = "/openhive/project/assets/disable"
 /** 需求 5a：自动送达开关（客户端契约，字面量）。 */
 const AUTO = "/openhive/project/assets/auto-delivery"
+/** 021：右栏技能快捷按钮的使用计数（客户端契约，字面量）。 */
+const SKILL_USE = "/openhive/project/assets/skill-use"
 
 const 我的项目 = "proj_enable_1"
 const 别人的项目 = "proj_enable_2"
@@ -572,6 +574,11 @@ const 被覆盖技能 = Schema.Struct({
   name: Schema.String,
   location: Schema.String,
 })
+/** 021：某用户某技能的点击 / 拖拽插入统计（按键名，不按资产 id）。 */
+const 技能使用 = Schema.Struct({
+  useCount: Schema.Number,
+  lastUsedAt: Schema.Number,
+})
 const 状态 = Schema.Struct({
   enabled: Schema.Array(Schema.String),
   enabledCount: Schema.Number,
@@ -582,6 +589,8 @@ const 状态 = Schema.Struct({
   autoDelivery: Schema.Boolean,
   skills: Schema.optional(Schema.Array(内核技能)),
   shadowed: Schema.optional(Schema.Array(被覆盖技能)),
+  /** 021：当前用户全量的技能使用次数（前端据此排序快捷按钮）。 */
+  usage: Schema.optional(Schema.Record(Schema.String, 技能使用)),
 })
 const 错误 = Schema.Struct({ error: Schema.String, code: Schema.optional(Schema.String) })
 
@@ -1680,6 +1689,119 @@ describe("项目级 skill 启用（真应用）", () => {
             ),
           ),
         ).toEqual([])
+      }),
+    30_000,
+  )
+
+  /**
+   * 021 · 右栏技能快捷按钮的使用计数。
+   *
+   * 判据三件：
+   * ① `POST skill-use` 写进 `auth.skill_quick_use`（裸 SQL 读，不经被测对象）；
+   * ② 同一技能再点一次是**累加**，不是新行；
+   * ③ `GET` 状态回包带 `usage`（enable/disable 与它共用 `对账并读`，回包同形）。
+   */
+  it.live(
+    "技能快捷按钮：POST 计数并按用户回给 GET；再点累加",
+    () =>
+      Effect.gen(function* () {
+        const 技能名 = "按钮计数技能"
+        const 第一次 = yield* post(我, SKILL_USE, { projectId: 我的项目, skillName: 技能名 })
+        expect(第一次.status).toBe(200)
+        expect(yield* json(Schema.Struct({ recorded: Schema.Boolean }), 第一次)).toEqual({ recorded: true })
+
+        const 库 = rowsOf(
+          yield* Effect.promise(() =>
+            pg!.db.execute(sql`
+              select user_id, use_count from auth.skill_quick_use where skill_name = ${技能名}
+            `),
+          ),
+        )
+        expect(库).toEqual([{ user_id: 我.id, use_count: 1 }])
+
+        const 第一次状态 = yield* json(状态, yield* as(我, `${STATE}?projectId=${我的项目}`))
+        expect(第一次状态.usage?.[技能名]?.useCount).toBe(1)
+        expect(第一次状态.usage?.[技能名]?.lastUsedAt).toBeGreaterThan(0)
+
+        expect((yield* post(我, SKILL_USE, { projectId: 我的项目, skillName: 技能名 })).status).toBe(200)
+        const 第二次状态 = yield* json(状态, yield* as(我, `${STATE}?projectId=${我的项目}`))
+        expect(第二次状态.usage?.[技能名]?.useCount).toBe(2)
+
+        // 其它用户读不到我的计数（每用户一份）。
+        const 别人状态 = yield* json(状态, yield* as(乙部门同事, `${STATE}?projectId=${共享项目}`))
+        expect(别人状态.usage?.[技能名]).toBeUndefined()
+      }),
+    30_000,
+  )
+
+  it.live(
+    "技能快捷按钮：非成员 403；空技能名 400",
+    () =>
+      Effect.gen(function* () {
+        const 非成员 = yield* post(我, SKILL_USE, { projectId: 别人的项目, skillName: "资金分析" })
+        expect(非成员.status).toBe(403)
+        expect((yield* json(错误, 非成员)).code).toBe("forbidden")
+
+        const 空名 = yield* post(我, SKILL_USE, { projectId: 我的项目, skillName: "   " })
+        expect(空名.status).toBe(400)
+        expect((yield* json(错误, 空名)).code).toBe("bad_request")
+      }),
+    30_000,
+  )
+
+  /**
+   * 021 · `__proto__` 是合法技能名，也是普通对象键的坑：服务端若用赋值落键，
+   * 本次记录会被原型 setter 吞掉——库里有一行、回包里却没有。
+   * 这条钉住「POST → 裸 SQL → GET」整条链都不丢这个键。
+   */
+  it.live(
+    "技能快捷按钮：__proto__ 作为技能名也能记、也能回",
+    () =>
+      Effect.gen(function* () {
+        const 名 = "__proto__"
+        expect((yield* post(我, SKILL_USE, { projectId: 我的项目, skillName: 名 })).status).toBe(200)
+        expect(
+          rowsOf(
+            yield* Effect.promise(() =>
+              pg!.db.execute(sql`
+                select use_count from auth.skill_quick_use
+                 where user_id = ${我.id} and skill_name = ${名}
+              `),
+            ),
+          ),
+        ).toEqual([{ use_count: 1 }])
+
+        const 状态回包 = yield* json(状态, yield* as(我, `${STATE}?projectId=${我的项目}`))
+        expect(Object.hasOwn(状态回包.usage ?? {}, 名)).toBe(true)
+        expect(状态回包.usage?.[名]?.useCount).toBe(1)
+      }),
+    30_000,
+  )
+
+  /**
+   * 021 · 频次只是「排序辅料」，读失败不许连坐整份启用状态。
+   *
+   * 真故障注入：把表改名，`readSkillUse` 必然抛错（不 mock）。
+   * 期望 GET 仍 200、`usage` 键**缺席**（不是 `{}`：空统计与「不知道」不能混为一谈，
+   * `#002-02`）；否则一次频次故障会把 `skills` / `enabled` / `canManage` 一起打成 500。
+   */
+  it.live(
+    "技能快捷按钮：频次表读失败时 GET 仍 200，usage 键缺席",
+    () =>
+      Effect.gen(function* () {
+        yield* Effect.promise(() =>
+          pg!.db.execute(sql`alter table auth.skill_quick_use rename to skill_quick_use_故障注入`),
+        )
+        try {
+          const response = yield* as(我, `${STATE}?projectId=${我的项目}`)
+          expect(response.status).toBe(200)
+          const 原始: unknown = yield* Effect.promise(() => response.json())
+          expect(typeof 原始 === "object" && 原始 !== null && Object.hasOwn(原始, "usage")).toBe(false)
+        } finally {
+          yield* Effect.promise(() =>
+            pg!.db.execute(sql`alter table auth.skill_quick_use_故障注入 rename to skill_quick_use`),
+          )
+        }
       }),
     30_000,
   )
