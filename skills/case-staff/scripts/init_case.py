@@ -515,6 +515,11 @@ def emit(payload, as_json):
             ):
                 lines.append(title)
                 lines.extend("- " + item for item in payload[key])
+        if not payload["dry_run"] and "使用说明.md" in payload["created_files"]:
+            # 022-T008 / contract §2.3：仅在本次真正新建了《使用说明》时追加一行引导。
+            lines.append(
+                "已生成 使用说明.md；不知道从哪开始就打开它，或直接问我“我现在该做什么”。"
+            )
         _write_stream(sys.stdout, "\n".join(lines) + "\n")
     else:
         lines = ["初始化失败（磁盘未改动）"]
