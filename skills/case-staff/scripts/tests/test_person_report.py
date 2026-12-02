@@ -2121,6 +2121,70 @@ class MainDocRenderTest(unittest.TestCase):
         # 单位顺序 = ArrestView.units（清单首现顺序），不是 sorted()。
         self.assertEqual(["### 第二抓捕组", "### 第一抓捕组"], unit_headings)
 
+    def test_main_doc_unit_table_order_and_risk_summary(self):
+        # 第三段「单位任务对照表」：行序 = 清单首现顺序（不是 sorted）；
+        # 重点提示 = 本单位对象 risk 非空值按 P 编号去重后「、」连接，全空写「—」。
+        arrest = ArrestView(
+            units=["乙组", "甲组", "丙组"],
+            by_pid={
+                "P001": {
+                    "抓捕对象": "张三",
+                    "unit": "乙组",
+                    "risk": "高风险",
+                    "unit_missing": False,
+                    "line": 1,
+                },
+                "P002": {
+                    "抓捕对象": "李四",
+                    "unit": "乙组",
+                    "risk": "高风险",
+                    "unit_missing": False,
+                    "line": 2,
+                },
+                "P003": {
+                    "抓捕对象": "王五",
+                    "unit": "甲组",
+                    "risk": "",
+                    "unit_missing": False,
+                    "line": 3,
+                },
+                "P004": {
+                    "抓捕对象": "赵六",
+                    "unit": "甲组",
+                    "risk": "低风险",
+                    "unit_missing": False,
+                    "line": 4,
+                },
+                "P005": {
+                    "抓捕对象": "钱七",
+                    "unit": "甲组",
+                    "risk": "中风险",
+                    "unit_missing": False,
+                    "line": 5,
+                },
+                "P006": {
+                    "抓捕对象": "孙八",
+                    "unit": "丙组",
+                    "risk": "",
+                    "unit_missing": False,
+                    "line": 6,
+                },
+            },
+        )
+        pages = {pid: "对象正文%s\n" % pid for pid in arrest.by_pid}
+        rendered = render_main_doc(MAIN_CASE_NAME, arrest, pages, MAIN_DATE)
+        lines = rendered.splitlines()
+
+        header_index = lines.index("| 单位 | 负责对象 | 人数 | 重点提示 |")
+        self.assertEqual(
+            [
+                "| 乙组 | P001 张三、P002 李四 | 2 | 高风险 |",
+                "| 甲组 | P003 王五、P004 赵六、P005 钱七 | 3 | 低风险、中风险 |",
+                "| 丙组 | P006 孙八 | 1 | — |",
+            ],
+            lines[header_index + 2 : header_index + 5],
+        )
+
     def test_main_doc_pid_numeric_order(self):
         arrest = ArrestView(
             units=["第一抓捕组"],
