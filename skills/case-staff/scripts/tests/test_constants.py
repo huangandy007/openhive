@@ -157,8 +157,9 @@ class NamingConstantsTest(unittest.TestCase):
 class PersonReportConstantsTest(unittest.TestCase):
     """020 人员研判报告：路径字面量与缺口映射（data-model §2.1/§2.4，research R13）。
 
-    路径逐字钉住（生成器与校验器共用）；``GAP_LOOKUP`` 只钉结构与必覆盖字段，
-    未命中一律留给取用方 ``get(field, "找办案人核实")``——常量里不写兜底逻辑。
+    路径逐字钉住（生成器与校验器共用）；``GAP_LOOKUP`` 钉结构、必覆盖字段与
+    每条「找：… / …」的形态（具体措辞不钉，文案仍可迭代）；未命中一律留给取用方
+    ``get(field, "找办案人核实")``——常量里不写兜底逻辑。
     """
 
     REQUIRED_GAP_FIELDS = (
@@ -194,15 +195,19 @@ class PersonReportConstantsTest(unittest.TestCase):
                 self.assertEqual(str, type(text))
                 self.assertEqual(True, text.strip() != "", "%s 的文案为空" % field)
 
-    def test_every_gap_entry_is_filled_and_stable_on_repeat_lookup(self):
-        # 同一 key 每次同一句（幂等）：表是静态字面量，重复取必须相等。
+    def test_every_gap_entry_is_filled_and_matches_the_lookup_shape(self):
+        # 「找谁 / 去哪找」的形态（data-model §2.4 表头、research R13）：
+        # 「找：<来源> / <人·调取方式>」。只钉形态不钉措辞，文案仍可迭代。
+        # 原「重复取同一 key 必须相等」是同义反复、恒真，防不住常量本身错，
+        # 已换成这条会失真的断言（评审 M8）。
         for field, text in constants.GAP_LOOKUP.items():
             with self.subTest(field=field):
                 self.assertEqual(str, type(field))
                 self.assertEqual(True, field.strip() != "")
                 self.assertEqual(str, type(text))
                 self.assertEqual(True, text.strip() != "")
-                self.assertEqual(text, constants.GAP_LOOKUP[field])
+                self.assertEqual(True, text.startswith("找："), text)
+                self.assertEqual(True, "/" in text, text)
 
     def test_unknown_gap_fields_are_left_to_the_caller(self):
         # 常量不兜底：未命中返回 None，取用方自己写「找办案人核实」。
