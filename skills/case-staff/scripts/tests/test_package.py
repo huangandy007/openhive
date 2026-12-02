@@ -489,6 +489,11 @@ class Phase2DocGuardTest(unittest.TestCase):
             "`created_files` 合计 54 个（26 份模板 + 28 份 `.gitkeep`）",
             self.init_reference,
         )
+        # FR-018 / spec Edge「无解释器」：无脚本第 5 步必须明确包含复制《使用说明》模板。
+        self.assertIn(
+            "逐份核对「文件清单」26 项（含 `使用说明.md`）",
+            self.init_reference,
+        )
 
     def test_naming_reference_has_twelve_prefixes_including_z(self):
         section = self.naming.split("## 编号系统", 1)[1].split("\n## ", 1)[0]

@@ -774,6 +774,21 @@ class UsageGuideIdempotencyTest(InitCaseTestBase):
         self.assertEqual(54, len(payload["kept_files"]))
         self.assertEqual(before, read_bytes(usage))
 
+    def test_user_edited_usage_guide_is_not_overwritten(self):
+        # spec US4-AS2：用户改过《使用说明》后重跑，内容哈希不变（不是拿未改模板自比）。
+        self.init_ok(case_name="张三案", case_no="A2026-001")
+        usage = os.path.join(self.root, USAGE_GUIDE)
+        with io.open(usage, "a", encoding="utf-8", newline="") as handle:
+            handle.write("\n用户补充：我自己的备注\n")
+        before = read_bytes(usage)
+
+        payload = self.init_ok(case_name="张三案", case_no="A2026-001")
+
+        self.assertEqual([], payload["created_files"])
+        self.assertIn(USAGE_GUIDE, payload["kept_files"])
+        self.assertEqual(before, read_bytes(usage))
+        self.assertIn("用户补充：我自己的备注", read_text(usage))
+
 
 class UsageGuideReceiptTest(InitCaseTestBase):
     """022-T004 / contract §2.3：成功回执只在本次新建说明时追加一句。"""

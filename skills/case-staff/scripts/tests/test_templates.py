@@ -668,6 +668,14 @@ USAGE_GUIDE_FORBIDDEN_STATE_WORDS = (
 )
 USAGE_GUIDE_FORBIDDEN_SECOND_CUT = ("单位分册", "冻结发放版", "finalize")
 USAGE_GUIDE_MAX_FULL_CHARS = 4000
+# FR-007：AI 列必须是可执行的确认点，不能只写功能名或「无」。真实 47 条全部命中至少一个动作词。
+USAGE_GUIDE_AI_ACTION_MARKERS = (
+    "报", "列", "写", "建", "跑", "读", "查", "核", "生", "更", "落", "对",
+    "给", "分", "按", "提", "确", "回", "刷", "归", "计", "标", "补", "记",
+    "录", "导", "转", "摘", "扫", "问", "走", "判", "填", "取", "跟", "拆",
+    "收", "出", "保", "留", "醒", "说", "明", "清",
+)
+USAGE_GUIDE_AI_EMPTY_VALUES = ("无", "略", "同上", "见上", "不适用", "N/A")
 
 
 def _missing_keyword_requirements(text, requirements):
@@ -927,6 +935,85 @@ class UsageGuideTest(unittest.TestCase):
                             "「%s」第 %d 行第 %d 列为空：%r"
                             % (title, index, column + 1, row),
                         )
+
+    def test_every_scenario_row_states_an_ai_confirmation_point(self):
+        # FR-007：只断三列非空挡不住「无 / x」；这里要求 AI 列含动作词，且不是空话占位。
+        text = _read(self.TEMPLATE)
+        for title, _count in USAGE_GUIDE_GROUPS:
+            if title == USAGE_GUIDE_BOUNDARY_GROUP:
+                continue
+            with self.subTest(group=title):
+                rows = _table_after_header(
+                    _section_text(text, title), USAGE_GUIDE_SCENARIO_HEADER
+                )
+                self.assertIsNotNone(rows, "「%s」缺少场景表" % title)
+                for index, row in enumerate(rows, start=1):
+                    ai = row[2].strip()
+                    self.assertNotIn(
+                        ai,
+                        USAGE_GUIDE_AI_EMPTY_VALUES,
+                        "「%s」第 %d 行的 AI 列是空话：%r" % (title, index, ai),
+                    )
+                    self.assertTrue(
+                        any(marker in ai for marker in USAGE_GUIDE_AI_ACTION_MARKERS),
+                        "「%s」第 %d 行的 AI 列没有动作/确认点：%r"
+                        % (title, index, ai),
+                    )
+
+    def _row_by_scenario(self, rows, scenario, group):
+        matches = [row for row in (rows or []) if row[0] == scenario]
+        self.assertEqual(
+            1,
+            len(matches),
+            "「%s」中场景 %r 应恰好 1 行，实得 %r" % (group, scenario, matches),
+        )
+        return matches[0]
+
+    def test_reviewed_document_fixes_are_pinned(self):
+        # code review I1/I3：T018 与最终评审修过的 4 处口径必须有用例，回退旧文要变红。
+        text = _read(self.TEMPLATE)
+        prefix_rows = _table_after_header(
+            _section_text(text, USAGE_GUIDE_PREFIX_HEADING), USAGE_GUIDE_PREFIX_HEADER
+        )
+        self.assertIsNotNone(prefix_rows, "缺少编号速查表")
+        p_row = self._row_by_scenario(prefix_rows, "P", USAGE_GUIDE_PREFIX_HEADING)
+        for word in ("关系人", "证人", "不编号"):
+            self.assertIn(word, p_row[2], "编号速查 P 行缺少 %r：%r" % (word, p_row))
+
+        group_four = USAGE_GUIDE_GROUPS[3][0]
+        topic_rows = _table_after_header(
+            _section_text(text, group_four), USAGE_GUIDE_SCENARIO_HEADER
+        )
+        topic = self._row_by_scenario(topic_rows, "开专题", group_four)
+        self.assertIn("E/F/A", topic[2], "开专题溯源输入应为 E/F/A：%r" % (topic,))
+        self.assertNotIn("M/E/L", topic[2], "开专题不得退回 M/E/L：%r" % (topic,))
+        stale = self._row_by_scenario(topic_rows, "报告过期", group_four)
+        self.assertIn("MVP 不检测是否过期", stale[2], "报告过期必须写 MVP 快照口径：%r" % (stale,))
+        self.assertIn("人工重跑生成", stale[2], "报告过期必须写人工重跑：%r" % (stale,))
+        self.assertNotIn(
+            "哈希/日期报过期", stale[2], "报告过期不得承诺哈希/日期检测：%r" % (stale,)
+        )
+
+        group_five = USAGE_GUIDE_GROUPS[4][0]
+        check_rows = _table_after_header(
+            _section_text(text, group_five), USAGE_GUIDE_SCENARIO_HEADER
+        )
+        check = self._row_by_scenario(check_rows, "校验", group_five)
+        self.assertIn("先跑 `digest`", check[2], "校验必须先跑 digest：%r" % (check,))
+        self.assertIn("再跑校验器", check[2], "校验必须再跑校验器：%r" % (check,))
+        self.assertIn("校验器只读", check[2], "校验器必须写明只读：%r" % (check,))
+        self.assertLess(
+            check[2].index("digest"),
+            check[2].index("校验器"),
+            "digest 必须先于校验器：%r" % (check,),
+        )
+
+        group_six = USAGE_GUIDE_GROUPS[5][0]
+        report_rows = _table_after_header(
+            _section_text(text, group_six), USAGE_GUIDE_SCENARIO_HEADER
+        )
+        report = self._row_by_scenario(report_rows, "人员研判报告", group_six)
+        self.assertIn("重新 `check`", report[2], "migrate 后必须重新 check：%r" % (report,))
 
     def test_each_scenario_group_covers_its_topic_keywords(self):
         text = _read(self.TEMPLATE)
