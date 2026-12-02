@@ -52,6 +52,8 @@ python scripts/person_report.py check --root <项目根> [--json]
 | `ARCHIVE_MISSING` | 缺口 | 对象无档案（非阻断） |
 | `EVIDENCE_GAP` | 缺口 | 罪名要素无对应 E 证据 |
 | `P_ARCHIVE_LINK_MISMATCH` | 缺口 | 台账「对象页」列的相对链接与档案实际文件名不一致 |
+| `DATE_INVALID` | 2 | `render --date` 不是 `YYYY-MM-DD` 真实日历日期（入口校验，零写入） |
+| `NOT_IMPLEMENTED` | 2 | `finalize` 本期只保留子命令位（见 §4），零写入 |
 
 ## 2. `render`（MVP）
 
