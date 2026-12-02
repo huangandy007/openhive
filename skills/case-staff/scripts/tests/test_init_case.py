@@ -31,7 +31,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from scripts import init_case
+from scripts import init_case, sync_docs
 from scripts.lib import constants, tables
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1339,6 +1339,148 @@ class UpgradePrecheckTest(UpgradeRulesTestBase):
 
         self.assert_zero_write_rejection(code, payload, before, "WORKSPACE_INCOMPLETE")
         self.assertEqual(False, os.path.exists(case_info))
+
+
+class UpgradeIdempotencyTest(UpgradeRulesTestBase):
+    """023 T008 / contract §6、§7、data-model §4、§6：幂等与变更日志留痕。
+
+    全部文件断言走原始字节（``read_bytes``）：变更日志的旧行必须逐字不变，
+    只钉「文件变长了」会把整份覆盖的缺陷放过去。每个用例各自独立，
+    基础夹具提供全新的最小工作区。
+    """
+
+    CHANGELOG = "变更日志.md"
+    SECTION_HEADING = "## 检索约定"
+    OLD_ROW = "| 2026-01-02 | 既有旧行 | AGENTS.md | 人工 | 历史 |"
+    NEW_CONTENT = "补建 AGENTS.md「检索约定」"
+    NEW_AFFECTED = "AGENTS.md"
+    NEW_OPERATOR = "AI"
+    NEW_NOTE = "init_case.py --upgrade-rules"
+
+    def changelog_path(self):
+        return os.path.join(self.root, self.CHANGELOG)
+
+    def write_changelog(self, header=None):
+        """写一份标准 5 列表头的变更日志，已含一条既有行。"""
+        header = (
+            tuple(sync_docs.CHANGELOG_HEADER) if header is None else tuple(header)
+        )
+        text = (
+            "# 变更日志\n\n"
+            "> 只追加，不修改历史行。\n\n"
+            "| " + " | ".join(header) + " |\n"
+            "|" + "---|" * len(header) + "\n"
+            + self.OLD_ROW + "\n"
+        )
+        path = self.changelog_path()
+        with io.open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return path
+
+    def assert_section_appended(self, before_bytes):
+        """钉住 AGENTS.md 真的追加了唯一一节，且原文逐字为前缀。"""
+        after = read_bytes(self.agents_path())
+        self.assertGreater(
+            len(after), len(before_bytes), msg="AGENTS.md 必须真的被追加"
+        )
+        self.assertEqual(before_bytes, after[: len(before_bytes)])
+        self.assertEqual(
+            1,
+            count_outside_fence_headings(
+                after.decode("utf-8"), self.SECTION_HEADING
+            ),
+        )
+        return after
+
+    def test_second_run_is_skipped_and_touches_neither_file(self):
+        self.write_changelog()
+        initial_agents = read_bytes(self.agents_path())
+        initial_changelog = read_bytes(self.changelog_path())
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual(["AGENTS.md"], payload["changed_files"])
+        self.assertEqual([], payload["skipped"])
+        # 前置：首跑必须真的改了两份文件，否则二次「字节不变」是空转。
+        self.assert_section_appended(initial_agents)
+        self.assertNotEqual(
+            initial_changelog, read_bytes(self.changelog_path()), msg="首跑应写变更日志"
+        )
+        agents_before = read_bytes(self.agents_path())
+        changelog_before = read_bytes(self.changelog_path())
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual(["AGENTS.md"], payload["skipped"])
+        self.assertEqual([], payload["changed_files"])
+        self.assertEqual(agents_before, read_bytes(self.agents_path()))
+        self.assertEqual(changelog_before, read_bytes(self.changelog_path()))
+
+    def test_changelog_gets_exactly_one_new_row_and_keeps_old_row_bytes(self):
+        path = self.write_changelog()
+        before = read_bytes(path)
+        old_row_bytes = (self.OLD_ROW + "\n").encode("utf-8")
+        self.assertEqual(1, before.count(old_row_bytes), msg="前置：旧行应恰好一次")
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual([], payload["warnings"], msg=payload["warnings"])
+        after = read_bytes(path)
+        # 契约 §6：追加前后既有行的字节逐字不变（不是「文件变长」）。
+        self.assertIn(old_row_bytes, after, msg="旧行必须逐字保留")
+        table = tables.require_table(after.decode("utf-8"), sync_docs.CHANGELOG_HEADER)
+        self.assertEqual(2, len(table.rows), msg=table.raw_rows)
+        date, content, affected, operator, note = table.raw_rows[-1]
+        self.assertRegex(date, r"^\d{4}-\d{2}-\d{2}$")
+        self.assertEqual(self.NEW_CONTENT, content)
+        self.assertEqual(self.NEW_AFFECTED, affected)
+        self.assertEqual(self.NEW_OPERATOR, operator)
+        self.assertEqual(self.NEW_NOTE, note)
+        # data-model §4：恰一行新记录，不重复追加。
+        self.assertEqual(1, after.decode("utf-8").count(self.NEW_CONTENT))
+
+    def test_missing_changelog_warns_but_still_appends_agents(self):
+        path = self.changelog_path()
+        self.assertEqual(False, os.path.exists(path), msg="前置：变更日志不存在")
+        before_agents = read_bytes(self.agents_path())
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(True, payload["ok"])
+        self.assertNotEqual([], payload["warnings"])
+        self.assertEqual(["AGENTS.md"], payload["changed_files"])
+        self.assert_section_appended(before_agents)
+        # 契约 §6：日志缺失只进 warnings，不代建文件。
+        self.assertEqual(False, os.path.exists(path))
+
+    def test_broken_changelog_header_warns_and_leaves_changelog_untouched(self):
+        broken = ("日子",) + tuple(sync_docs.CHANGELOG_HEADER[1:])
+        path = self.write_changelog(header=broken)
+        before_changelog = read_bytes(path)
+        before_agents = read_bytes(self.agents_path())
+        # 前置：坏表头确实不是契约表头，否则本用例退化成「正常写入」。
+        self.assertEqual(
+            True,
+            tables.find_table(
+                before_changelog.decode("utf-8"), sync_docs.CHANGELOG_HEADER
+            )
+            is None,
+        )
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(True, payload["ok"])
+        self.assertNotEqual([], payload["warnings"])
+        self.assertEqual(before_changelog, read_bytes(path))
+        self.assert_section_appended(before_agents)
 
 
 if __name__ == "__main__":
