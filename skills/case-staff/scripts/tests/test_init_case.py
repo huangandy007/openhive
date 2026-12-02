@@ -198,6 +198,23 @@ def read_bytes(path):
         return handle.read()
 
 
+def count_outside_fence_headings(text, heading="## 检索约定"):
+    """数围栏代码块之外的二级标题（023 data-model §2.1）。
+
+    围栏内的伪标题不是真章节；检测必须与 ``tables.FENCE_RE`` 同一口径，
+    否则「已存在」判定会被示例代码骗过。
+    """
+    count = 0
+    in_fence = False
+    for line in text.splitlines():
+        if tables.FENCE_RE.match(line.strip()):
+            in_fence = not in_fence
+            continue
+        if not in_fence and line.strip() == heading:
+            count += 1
+    return count
+
+
 def make_dir_link(target, link):
     """建一条目录链接（优先 ``os.symlink``，Windows 无权限时退回 junction）。
 
@@ -1073,6 +1090,98 @@ class AgentsTemplateInitTest(InitCaseTestBase):
         self.assertEqual([], payload["created_files"])
         self.assertIn(self.AGENTS, payload["kept_files"])
         self.assertEqual(before, read_bytes(path))
+
+
+class UpgradeRulesTestBase(InitCaseTestBase):
+    """023 T005：``--upgrade-rules`` 的最小工作区与调用辅助。
+
+    只建升级路径需要的前置（``案件信息.md`` + 无「检索约定」的 ``AGENTS.md``），
+    不复刻整套初始化夹具；需要完整工作区的用例仍用 ``InitCaseTestBase.init_ok``。
+    """
+
+    CASE_INFO = "案件信息.md"
+    AGENTS = "AGENTS.md"
+
+    def setUp(self):
+        super().setUp()
+        self.write_text(self.CASE_INFO, "| 案件名称 | 测试案件 |\n")
+        self.write_text(self.AGENTS, "# AGENTS\n\n已有内容。\n")
+
+    def write_text(self, relative, text):
+        path = os.path.join(self.root, relative)
+        with io.open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return path
+
+    def agents_path(self):
+        return os.path.join(self.root, self.AGENTS)
+
+    def call_upgrade(self, *extra_args):
+        """实调 CLI：``--root <root> --upgrade-rules --json``，返回 (退出码, payload)。"""
+        argv = ["--root", self.root, "--upgrade-rules", "--json"]
+        argv.extend(extra_args)
+        code, payload, _ = call_json(argv)
+        return code, payload
+
+
+class SectionExtractTest(UpgradeRulesTestBase):
+    """023 T005 / data-model §2.1：章节检测只认围栏外的真标题。"""
+
+    SECTION = "## 检索约定"
+
+    def test_fenced_pseudo_heading_does_not_count_as_existing_section(self):
+        path = self.write_text(
+            self.AGENTS,
+            "# AGENTS\n\n"
+            "下面围栏里的标题只是示例，不是真章节。\n\n"
+            "```text\n"
+            + self.SECTION
+            + "\n"
+            "这是围栏里的示例标题，不算真章节。\n"
+            "```\n",
+        )
+        # 前置：夹具里围栏外确实没有真章节，否则「追加」会退化成 skipped。
+        self.assertEqual(
+            0,
+            count_outside_fence_headings(read_text(path), self.SECTION),
+            msg="前置：围栏外不应有真章节",
+        )
+        before = read_bytes(path)
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(["AGENTS.md"], payload["changed_files"])
+        self.assertEqual([], payload["skipped"])
+        after = read_bytes(path)
+        self.assertEqual(True, after.startswith(before), msg="升级只追加，原文必须是前缀")
+        self.assertEqual(1, count_outside_fence_headings(after.decode("utf-8")))
+
+    def test_template_without_section_fails_and_writes_nothing(self):
+        assets = os.path.join(self._tmp.name, "assets-no-section")
+        os.mkdir(assets)
+        with io.open(
+            os.path.join(assets, "AGENTS.template.md"),
+            "w",
+            encoding="utf-8",
+            newline="",
+        ) as handle:
+            handle.write("# AGENTS 模板\n\n## 硬边界\n\n该模板没有检索约定。\n")
+        patcher = mock.patch.object(init_case, "ASSETS_DIR", assets)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        before = snapshot(self.root)
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(1, code)
+        self.assertEqual(False, payload["ok"])
+        self.assertEqual(
+            True,
+            any(e.startswith("TEMPLATE_SECTION_MISSING:") for e in payload["errors"]),
+            msg=payload["errors"],
+        )
+        self.assertEqual(before, snapshot(self.root))
 
 
 if __name__ == "__main__":
