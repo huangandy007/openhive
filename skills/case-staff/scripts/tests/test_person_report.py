@@ -3036,6 +3036,55 @@ def _validate_run(root):
     return validate_case.run(SimpleNamespace(root=root))
 
 
+E_LEDGER = "证据/证据索引.md"
+M_LEDGER = "材料/00-材料登记表.md"
+E_ROW = (
+    "| E001 | 书证 | 银行流水 | M001 | 张三 | 2026-08-01 | 银行 | 调取→封存 |"
+    " 资金汇集 | 犯罪数额 | 无 |  | 档案室 | sha256:abc |  | 已确认 | 张三 | 2026-08-02 |"
+)
+M_ROW = (
+    "| M001 | 测试材料.txt | 材料/测试材料.txt | 书证 | 2026-08-01 | E001 | 已归档 |  |"
+)
+
+
+def _insert_table_row(root, relative, row):
+    """在模板空表的表头分隔行后插入一行（模板表体为空，直接接在 --- 行下）。"""
+    text = read(root, relative)
+    for line in text.splitlines():
+        cells = tables.split_cells(line)
+        if cells and all(cell and set(cell) <= {"-", ":"} for cell in cells):
+            write_text(
+                project_path(root, relative),
+                text.replace(line, line + "\n" + row, 1),
+            )
+            return
+    raise AssertionError("%s 缺少表头分隔行" % relative)
+
+
+def _register_evidence_chain(root):
+    """把 E001（来自 M001）真实登记进索引，并给两份档案各插一条依据 E001 的建议。
+
+    骨架模板的 AI 建议区是空的，正文也没有真实编号引用；不补这一步，validate
+    的引用校验就是空转（零引用假绿）。
+    """
+    write_text(project_path(root, "材料/测试材料.txt"), "测试材料\n")
+    _insert_table_row(root, M_LEDGER, M_ROW)
+    _insert_table_row(root, E_LEDGER, E_ROW)
+    block = _ai_block(
+        basis="E001（银行流水）", reasoning="① 资金汇入同一账户（E001）"
+    )
+    marker = "## AI 建议区\n\n## 溯源与置信度"
+    for index in (1, 2):
+        relative = "%s/P%03d-%s.md" % (ARCHIVE_DIR, index, _name_for(index))
+        text = read(root, relative)
+        if text.count(marker) != 1:
+            raise AssertionError("%s 缺唯一的 AI 建议区空位" % relative)
+        write_text(
+            project_path(root, relative),
+            text.replace(marker, "## AI 建议区\n\n" + block + "\n\n## 溯源与置信度", 1),
+        )
+
+
 class RenderValidateIntegrationTest(unittest.TestCase):
     """I1：render 产物必须能原样交给 validate_case（FR-007 / FR-011 / FR-026）。
 
@@ -3046,6 +3095,8 @@ class RenderValidateIntegrationTest(unittest.TestCase):
     def test_render_output_passes_validate_case(self):
         root = make_case(people=2)
         self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        # 先建真实引用链（E001 在索引 + 档案依据 E001），否则引用校验空转。
+        _register_evidence_chain(root)
 
         code, _payload, stderr = call_render(
             root, ["--date", RENDER_DATE, "--no-word"]
@@ -3056,6 +3107,26 @@ class RenderValidateIntegrationTest(unittest.TestCase):
 
         self.assertEqual(0, code, msg=payload["errors"])
         self.assertEqual([], payload["errors"])
+
+        # 反向：抽掉 E001 台账行后，档案 / 对象页 / 主档里的 E001 引用必须被
+        # validate 抓住——证明上一步不是「零引用骨架」的空转绿灯。
+        evidence = read(root, E_LEDGER)
+        without = "\n".join(
+            line for line in evidence.splitlines() if line != E_ROW
+        ) + "\n"
+        self.assertNotEqual(evidence, without)
+        write_text(project_path(root, E_LEDGER), without)
+
+        code, payload = _validate_run(root)
+
+        self.assertEqual(2, code, msg=payload["errors"])
+        self.assertEqual(
+            {"REF_MISSING"}, {item["code"] for item in payload["errors"]}
+        )
+        self.assertIn(
+            "E001 不在对应台账",
+            [item["message"] for item in payload["errors"]],
+        )
 
     def test_render_docx_same_name_passes_validate_case(self):
         root = make_case(people=2)

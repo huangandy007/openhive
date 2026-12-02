@@ -359,6 +359,18 @@ class PersonReportSkillDocTest(unittest.TestCase):
         self.assertIn("P_ARCHIVE_LINK_MISMATCH", self.reference)
         self.assertIn("填链接属语义判断", self.reference)
 
+    def test_reference_documents_reference_validation_handoff(self):
+        # check 的契约只覆盖固定 code 集；引用完整性（REF_MISSING）靠生成后跑
+        # validate_case 兜底，不能让这一步悄悄缺位（I6）。
+        self.assertIn(
+            "python scripts/validate_case.py --root <项目根> --json",
+            self.reference,
+        )
+        self.assertIn(
+            "`check` 不覆盖 `REF_MISSING`（档案 / 对象页里引用了不存在的 E/A/L 编号），以这一步为准。",
+            self.reference,
+        )
+
     def test_reference_documents_missing_archive_draft_flow(self):
         # FR-005：缺档案必须「列缺失 → 从台账与材料起草 → 人确认 → 建档」，
         # 不能跳过确认直接落盘，也不能只在回执里报一句缺档案就完事。
