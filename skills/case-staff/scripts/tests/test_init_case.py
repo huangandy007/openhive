@@ -6,6 +6,8 @@
 - 升级：旧项目补 ``摘录/`` 时只补 Z，既有文件 sha256 不变；
 - 幂等：第二次 ``created_*`` 为空、既有文件内容哈希不变；
 - 非覆盖：已存在文件记入 ``kept_files``、内容一字不改；
+- ``使用说明.md``（022-T004）：老工作区只补建它、第二次运行零新增、
+  成功回执仅在新建该文件时追加契约句；
 - ``--dry-run`` 磁盘零改动；
 - 预检拒绝（无关文件 / 半套工作区 / 非法字符与保留字 / symlink 越界 / 根缺失）
   退出码 1 且零写入；
@@ -149,6 +151,12 @@ EXPECTED_GITKEEP_DIRECTORIES = {
 
 EXPECTED_GITKEEP_FILES = {path + "/.gitkeep" for path in EXPECTED_GITKEEP_DIRECTORIES}
 EXPECTED_FILES = EXPECTED_TEMPLATE_FILES | EXPECTED_GITKEEP_FILES
+
+# 022-T004 / contract §2.3：仅当「本次新建了 使用说明.md」时，成功回执追加这一句。
+USAGE_GUIDE = "使用说明.md"
+USAGE_GUIDE_RECEIPT = (
+    "已生成 使用说明.md；不知道从哪开始就打开它，或直接问我“我现在该做什么”。"
+)
 
 
 def call_main(argv):
@@ -719,6 +727,84 @@ class ExcerptLedgerTest(InitCaseTestBase):
             True,
             os.path.isfile(os.path.join(self.root, *self.Z_LEDGER.split("/"))),
         )
+
+
+class UsageGuideBackfillTest(InitCaseTestBase):
+    """022-T004 / contract §2.2：老工作区缺《使用说明》时只补建该文件。"""
+
+    def test_old_workspace_backfills_only_usage_guide_and_keeps_hashes(self):
+        self.init_ok(case_name="旧案", case_no="A001")
+        usage = os.path.join(self.root, USAGE_GUIDE)
+        self.assertEqual(True, os.path.isfile(usage), msg="首次初始化应落盘 %s" % USAGE_GUIDE)
+        original = read_bytes(usage)
+        before = snapshot(self.root)
+        os.remove(usage)
+
+        payload = self.init_ok(case_name="旧案", case_no="A001")
+
+        self.assertEqual([], payload["created_directories"])
+        self.assertEqual([USAGE_GUIDE], payload["created_files"])
+        self.assertEqual(
+            sorted(EXPECTED_FILES - {USAGE_GUIDE}), payload["kept_files"]
+        )
+        self.assertEqual(53, len(payload["kept_files"]))
+        after = snapshot(self.root)
+        self.assertEqual(set(before), set(after))
+        for rel, digest in before.items():
+            if rel == USAGE_GUIDE:
+                continue
+            self.assertEqual(digest, after[rel], msg=rel)
+        self.assertEqual(original, read_bytes(usage), msg="补建内容应与模板逐字节一致")
+
+
+class UsageGuideIdempotencyTest(InitCaseTestBase):
+    """022-T004 / contract §2.2：第二次初始化零新增、说明哈希不变。"""
+
+    def test_second_run_creates_nothing_and_keeps_usage_guide_hash(self):
+        self.init_ok(case_name="张三案", case_no="A2026-001")
+        usage = os.path.join(self.root, USAGE_GUIDE)
+        self.assertEqual(True, os.path.isfile(usage), msg="首次初始化应落盘 %s" % USAGE_GUIDE)
+        before = read_bytes(usage)
+
+        payload = self.init_ok(case_name="张三案", case_no="A2026-001")
+
+        self.assertEqual([], payload["created_directories"])
+        self.assertEqual([], payload["created_files"])
+        self.assertEqual(sorted(EXPECTED_FILES), payload["kept_files"])
+        self.assertEqual(54, len(payload["kept_files"]))
+        self.assertEqual(before, read_bytes(usage))
+
+
+class UsageGuideReceiptTest(InitCaseTestBase):
+    """022-T004 / contract §2.3：成功回执只在本次新建说明时追加一句。"""
+
+    def test_new_workspace_receipt_includes_usage_guide_hint(self):
+        code, stdout, _ = call_main(["--root", self.root, "--case-name", "测试案件"])
+        self.assertEqual(0, code)
+        lines = stdout.splitlines()
+        self.assertEqual(1, lines.count(USAGE_GUIDE_RECEIPT), msg=stdout)
+
+    def test_second_run_receipt_omits_usage_guide_hint(self):
+        self.init_ok()
+        self.assertEqual(
+            True,
+            os.path.isfile(os.path.join(self.root, USAGE_GUIDE)),
+            msg="第二次运行前应已存在 %s，否则「不含回执句」是空转" % USAGE_GUIDE,
+        )
+        code, stdout, _ = call_main(["--root", self.root])
+        self.assertEqual(0, code)
+        self.assertEqual(False, USAGE_GUIDE_RECEIPT in stdout, msg=stdout)
+
+    def test_dry_run_receipt_omits_hint_and_plans_the_file(self):
+        before = snapshot(self.root)
+        code, stdout, _ = call_main(
+            ["--root", self.root, "--case-name", "测试案件", "--dry-run"]
+        )
+        self.assertEqual(0, code)
+        lines = stdout.splitlines()
+        self.assertIn("- " + USAGE_GUIDE, lines)
+        self.assertEqual(False, USAGE_GUIDE_RECEIPT in stdout, msg=stdout)
+        self.assertEqual(before, snapshot(self.root))
 
 
 class IdempotencyTest(InitCaseTestBase):
