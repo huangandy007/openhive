@@ -2607,6 +2607,11 @@ class RenderCommandTest(unittest.TestCase):
                 [item["code"] for item in payload["errors"]],
                 msg="errors=%r" % (payload["errors"],),
             )
+            # M6：file 不能留空，须指向首份未产出的 .docx（便于定位）。
+            self.assertEqual(
+                "%s/P001-%s.docx" % (OBJECT_DIR, _name_for(1)),
+                payload["errors"][0]["file"],
+            )
 
     @staticmethod
     def _word_args(md_helper, format_helper):

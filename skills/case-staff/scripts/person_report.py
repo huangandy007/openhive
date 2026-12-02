@@ -766,6 +766,10 @@ def run_render(args):
         except ImportError:
             from lib import word_export
     except ImportError as exc:
+        # 依赖缺失是全局失败，但 file 仍指向首份未产出的 .docx，便于按目录定位。
+        first_docx = (
+            os.path.splitext(plans[0][0])[0] + ".docx" if plans else ""
+        )
         return 2, _render_payload(
             False,
             written,
@@ -773,7 +777,7 @@ def run_render(args):
             [
                 {
                     "code": "WORD_EXPORT_FAILED",
-                    "file": "",
+                    "file": first_docx,
                     "line": 0,
                     "message": "Word 导出不可用：%s" % exc,
                 }
