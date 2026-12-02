@@ -42,6 +42,7 @@ EXPECTED_SKILL_SECTIONS = {
     "入口二：记录今日动态",
     "入口三：收口",
     "入口四：人员研判报告",
+    "入口五：使用说明（只读）",
     "无脚本步骤索引",
     "按需加载的规则文件",
     "硬边界",
@@ -510,6 +511,74 @@ class Phase2DocGuardTest(unittest.TestCase):
         table = tables.require_table(template, constants.Z_HEADER)
         self.assertEqual(constants.Z_HEADER, table.header)
         self.assertEqual(9, len(table.header))
+
+
+class UsageGuideCoachTest(unittest.TestCase):
+    """022 T013：使用说明的教练入口（contract §4.1–§4.4）。
+
+    触发词、标题与回执句按逐字契约断言；步骤按整句断言（``#005-18``），
+    不用「含某个词就算过」的宽口径（``#006-22``）。
+    """
+
+    TRIGGER_WORDS = ("怎么用", "使用说明", "我能问什么", "第一次用", "我现在该做什么")
+
+    def setUp(self):
+        self.skill = _read("SKILL.md")
+        self.front = _frontmatter(self.skill)
+        self.when_to_use = self._section("何时使用")
+        self.entry_one = self._section("入口一：建一个案件工作区")
+        self.entry_five = self._section("入口五：使用说明（只读）")
+
+    def _section(self, heading):
+        parts = self.skill.split("## " + heading, 1)
+        if len(parts) == 1:
+            return ""
+        return parts[1].split("\n## ", 1)[0]
+
+    def test_description_and_when_to_use_contain_all_trigger_words(self):
+        for word in self.TRIGGER_WORDS:
+            with self.subTest(word=word):
+                self.assertIn(word, self.front["description"])
+                self.assertIn(word, self.when_to_use)
+
+    def test_entry_five_heading_is_exact(self):
+        self.assertIn("## 入口五：使用说明（只读）", self.skill)
+
+    def test_entry_five_covers_workspace_check_and_missing_guide(self):
+        self.assertIn(
+            "先判断是否为案件工作区：根目录同时有 `案件信息.md` 与 `AGENTS.md`",
+            self.entry_five,
+        )
+        self.assertIn(
+            "不是 → 走「没有任何案件工作区」的提示：先引导初始化，"
+            "说明建好后会生成《使用说明》，不编造说明内容",
+            self.entry_five,
+        )
+        self.assertIn("读项目根 `使用说明.md`。缺失 → 走「已有工作区但缺说明」的提示", self.entry_five)
+        self.assertIn("可重跑初始化补建", self.entry_five)
+        self.assertIn("不编造内容、不自行写盘", self.entry_five)
+
+    def test_entry_five_reports_stage_and_next_suggestions_only(self):
+        self.assertIn("读 `案件信息.md` 的阶段看板", self.entry_five)
+        self.assertIn(
+            "只回三样：当前阶段判断、1–3 条「你可以这样说」、"
+            "以及「涉及落账会先给你清单确认」",
+            self.entry_five,
+        )
+
+    def test_entry_five_is_read_only(self):
+        self.assertIn(
+            "只读不写：不建目录、不分配编号、不改台账；"
+            "补建只能由初始化完成，且需用户明确要求",
+            self.entry_five,
+        )
+
+    def test_entry_one_receipt_mentions_created_guide_only(self):
+        self.assertIn("本次创建了 `使用说明.md` 时，回执末尾加：", self.entry_one)
+        self.assertIn(
+            "已生成 使用说明.md；不知道从哪开始就打开它，或直接问我“我现在该做什么”。",
+            self.entry_one,
+        )
 
 
 if __name__ == "__main__":
