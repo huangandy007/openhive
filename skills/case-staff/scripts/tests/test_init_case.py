@@ -19,6 +19,7 @@
 「不存在」用布尔比较 / 精确集合（``#013-12``、``#006-22``）。
 """
 
+import builtins
 import hashlib
 import io
 import json
@@ -1334,6 +1335,15 @@ class UpgradePrecheckTest(UpgradeRulesTestBase):
 
         self.assert_zero_write_rejection(code, payload, before, "ARG_CONFLICT")
 
+    def test_empty_case_name_with_upgrade_rules_is_arg_conflict(self):
+        # 契约 §1.1「同传即冲突」不区分值是否为空：空串仍是传了参数。
+        # 前置：空串确实没有被 argparse 吞成 None（否则本用例测不到冲突判定）。
+        before = snapshot(self.root)
+
+        code, payload = self.call_upgrade("--case-name", "")
+
+        self.assert_zero_write_rejection(code, payload, before, "ARG_CONFLICT")
+
     def test_missing_agents_md_is_workspace_incomplete(self):
         os.remove(self.agents_path())
         # 前置：确实已删掉，否则下面的拒绝可能来自别的原因（空转）。
@@ -1355,6 +1365,64 @@ class UpgradePrecheckTest(UpgradeRulesTestBase):
 
         self.assert_zero_write_rejection(code, payload, before, "WORKSPACE_INCOMPLETE")
         self.assertEqual(False, os.path.exists(case_info))
+
+
+class UpgradeChangelogRuntimeFailureTest(UpgradeRulesTestBase):
+    """023 终审 I-2 / contract §6：``sync_docs`` 运行时不可导入只 warning，不失败。
+
+    两次惰性导入（``from scripts import sync_docs`` 与回退 ``import sync_docs``）
+    都在 ``try`` 之外时，环境损坏会让已写好的 AGENTS.md 冒泡成 ``INTERNAL_ERROR``
+    （退出 2），违背「日志任何问题只 warning」。本用例钉住修好后的契约。
+    """
+
+    CHANGELOG = "变更日志.md"
+    OLD_ROW = "| 2026-01-02 | 既有旧行 | AGENTS.md | 人工 | 历史 |"
+
+    def write_changelog(self):
+        header = tuple(sync_docs.CHANGELOG_HEADER)
+        text = (
+            "# 变更日志\n\n"
+            "> 只追加，不修改历史行。\n\n"
+            "| " + " | ".join(header) + " |\n"
+            "|" + "---|" * len(header) + "\n"
+            + self.OLD_ROW + "\n"
+        )
+        path = os.path.join(self.root, self.CHANGELOG)
+        with io.open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return path
+
+    def test_sync_docs_import_failure_only_warns_and_keeps_log(self):
+        changelog = self.write_changelog()
+        before_changelog = read_bytes(changelog)
+        before_agents = read_bytes(self.agents_path())
+        real_import = builtins.__import__
+
+        def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "scripts" and fromlist and "sync_docs" in fromlist:
+                raise ImportError("模拟 scripts.sync_docs 不可用")
+            if name == "sync_docs":
+                raise ImportError("模拟 sync_docs 不可用")
+            return real_import(name, globals, locals, fromlist, level)
+
+        with mock.patch("builtins.__import__", side_effect=guarded_import):
+            code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual(["AGENTS.md"], payload["changed_files"])
+        self.assertEqual([], payload["skipped"])
+        self.assertEqual(
+            True,
+            any(w.startswith("CHANGELOG_UNAVAILABLE:") for w in payload["warnings"]),
+            msg=payload["warnings"],
+        )
+        # 日志问题不影响已完成的 AGENTS.md 追加。
+        after_agents = read_bytes(self.agents_path())
+        self.assertEqual(before_agents, after_agents[: len(before_agents)])
+        self.assertGreater(len(after_agents), len(before_agents))
+        # 无法导入 ⇒ 不改写日志，既有字节逐字不动。
+        self.assertEqual(before_changelog, read_bytes(changelog))
 
 
 class UpgradeIdempotencyTest(UpgradeRulesTestBase):
@@ -1470,7 +1538,12 @@ class UpgradeIdempotencyTest(UpgradeRulesTestBase):
 
         self.assertEqual(0, code, msg=payload["errors"])
         self.assertEqual(True, payload["ok"])
-        self.assertNotEqual([], payload["warnings"])
+        # m7：警告必须钉到具体码，不能只断言「有警告」（别的 warning 也算过）。
+        self.assertEqual(
+            True,
+            any(w.startswith("CHANGELOG_MISSING:") for w in payload["warnings"]),
+            msg=payload["warnings"],
+        )
         self.assertEqual(["AGENTS.md"], payload["changed_files"])
         self.assert_section_appended(before_agents)
         # 契约 §6：日志缺失只进 warnings，不代建文件。
@@ -1494,7 +1567,11 @@ class UpgradeIdempotencyTest(UpgradeRulesTestBase):
 
         self.assertEqual(0, code, msg=payload["errors"])
         self.assertEqual(True, payload["ok"])
-        self.assertNotEqual([], payload["warnings"])
+        self.assertEqual(
+            True,
+            any(w.startswith("CHANGELOG_HEADER_MISSING:") for w in payload["warnings"]),
+            msg=payload["warnings"],
+        )
         self.assertEqual(before_changelog, read_bytes(path))
         self.assert_section_appended(before_agents)
 
@@ -1617,6 +1694,265 @@ class UpgradeDuplicateSectionTest(UpgradeRulesTestBase):
         # 回滚后 AGENTS.md 与整棵树都必须逐字节回到升级前。
         self.assertEqual(before_agents, read_bytes(agents))
         self.assertEqual(before_snapshot, snapshot(self.root))
+
+
+class UpgradeRealEntryTest(UpgradeRulesTestBase):
+    """023 终审 I-2：``python -I`` 子进程真实入口（回归钉，一开始就是绿的）。
+
+    覆盖「``scripts`` 不是包 ⇒ 回退 ``import sync_docs``」这条真实导入路径；
+    子进程环境与主进程隔离，能抓到只在 CLI 入口才出现的错误。
+    """
+
+    CHANGELOG = "变更日志.md"
+    SECTION_HEADING = "## 检索约定"
+
+    def test_upgrade_rules_via_isolated_subprocess(self):
+        agents = self.agents_path()
+        before = read_bytes(agents)
+        changelog = os.path.join(self.root, self.CHANGELOG)
+        self.assertEqual(False, os.path.exists(changelog), msg="前置：变更日志不存在")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                SCRIPT_PATH,
+                "--root",
+                self.root,
+                "--upgrade-rules",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+            env=env,
+        )
+
+        self.assertEqual(0, result.returncode, msg=result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual(["AGENTS.md"], payload["changed_files"])
+        after = read_bytes(agents)
+        self.assertEqual(before, after[: len(before)], msg="原文必须是新内容前缀")
+        self.assertGreater(len(after), len(before), msg="必须真的追加了内容")
+        self.assertEqual(
+            1, count_outside_fence_headings(after.decode("utf-8"), self.SECTION_HEADING)
+        )
+        self.assertEqual(False, os.path.exists(changelog), msg="日志缺失不得代建")
+        self.assertEqual(
+            True,
+            any(w.startswith("CHANGELOG_MISSING:") for w in payload["warnings"]),
+            msg=payload["warnings"],
+        )
+
+
+class UpgradeHumanOutputTest(UpgradeRulesTestBase):
+    """023 终审 I-3：``emit_upgrade`` 人读输出四态（回归钉，一开始就是绿的）。
+
+    一律走 ``call_main([...])``（不带 ``--json``），断言 stdout / stderr 的关键行；
+    dry-run 另钉「跑前跑后 AGENTS.md 字节不变」。
+    """
+
+    def call_upgrade_human(self, *extra_args):
+        argv = ["--root", self.root, "--upgrade-rules"]
+        argv.extend(extra_args)
+        return call_main(argv)
+
+    def test_success_output(self):
+        code, out, err = self.call_upgrade_human()
+
+        self.assertEqual(0, code, msg=err)
+        for expected in (
+            "已补建 AGENTS.md「检索约定」",
+            "根目录：",
+            "变更文件：1 个",
+            "- AGENTS.md",
+            "跳过文件：0 个",
+            "警告：",
+            "- CHANGELOG_MISSING:",
+        ):
+            self.assertIn(expected, out)
+
+    def test_skipped_output(self):
+        code, _out, err = self.call_upgrade_human()
+        self.assertEqual(0, code, msg=err)
+
+        code, out, err = self.call_upgrade_human()
+
+        self.assertEqual(0, code, msg=err)
+        self.assertIn("AGENTS.md 已有「检索约定」，未改动", out)
+        self.assertIn("变更文件：0 个", out)
+        self.assertIn("跳过文件：1 个", out)
+
+    def test_dry_run_output_and_zero_write(self):
+        before = read_bytes(self.agents_path())
+
+        code, out, err = self.call_upgrade_human("--dry-run")
+
+        self.assertEqual(0, code, msg=err)
+        self.assertIn("预演完成（未写盘）", out)
+        self.assertIn("将追加到 AGENTS.md：", out)
+        self.assertIn("## 检索约定", out)
+        self.assertEqual(before, read_bytes(self.agents_path()))
+
+    def test_failure_output_goes_to_stderr(self):
+        os.remove(self.agents_path())
+        self.assertEqual(False, os.path.exists(self.agents_path()), msg="前置：已删除")
+
+        code, out, err = self.call_upgrade_human()
+
+        self.assertEqual(1, code)
+        self.assertEqual("", out)
+        self.assertIn("升级失败（详见 errors）", err)
+        self.assertIn("- WORKSPACE_INCOMPLETE:", err)
+
+
+class UpgradeWriteFailureIntegrationTest(UpgradeRulesTestBase):
+    """023 终审 I-4：写失败 / 回读失败 / 日志写失败的集成回滚链。
+
+    三条都真实走到 ``_apply_upgrade`` 的写盘 / 回读 / 留痕路径（不是只调 helper），
+    且都是对**已实现行为**的回归钉，一开始就是绿的。
+    """
+
+    CHANGELOG = "变更日志.md"
+    OLD_ROW = "| 2026-01-02 | 既有旧行 | AGENTS.md | 人工 | 历史 |"
+
+    def write_changelog(self):
+        header = tuple(sync_docs.CHANGELOG_HEADER)
+        text = (
+            "# 变更日志\n\n"
+            "> 只追加，不修改历史行。\n\n"
+            "| " + " | ".join(header) + " |\n"
+            "|" + "---|" * len(header) + "\n"
+            + self.OLD_ROW + "\n"
+        )
+        path = os.path.join(self.root, self.CHANGELOG)
+        with io.open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return path
+
+    @staticmethod
+    def _assert_rolled_back_error(payload):
+        for error in payload["errors"]:
+            if error.startswith("AGENTS_UNREADABLE:") and "，已回滚" in error:
+                return
+        raise AssertionError("缺少带「，已回滚」的 AGENTS_UNREADABLE：%r" % payload["errors"])
+
+    def test_write_failure_midway_rolls_back_agents(self):
+        agents = self.agents_path()
+        before_agents = read_bytes(agents)
+        before_snapshot = snapshot(self.root)
+        changelog = os.path.join(self.root, self.CHANGELOG)
+        self.assertEqual(False, os.path.exists(changelog), msg="前置：日志不存在")
+        real_open = open
+        state = {"triggered": False}
+
+        class HalfWriteHandle:
+            """代理真实句柄：首次写入只落一半字节，然后抛 OSError。"""
+
+            def __init__(self, handle):
+                self._handle = handle
+
+            def __getattr__(self, name):
+                return getattr(self._handle, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                self._handle.close()
+                return False
+
+            def write(self, data):
+                half = len(data) // 2
+                self._handle.write(data[:half])
+                self._handle.flush()
+                raise OSError("模拟写入中途失败")
+
+        def guarded(path, mode="r", *args, **kwargs):
+            if (
+                not state["triggered"]
+                and os.path.basename(os.fspath(path)) == "AGENTS.md"
+                and mode == "r+b"
+            ):
+                state["triggered"] = True
+                return HalfWriteHandle(real_open(path, mode, *args, **kwargs))
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=guarded):
+            code, payload = self.call_upgrade()
+
+        self.assertEqual(True, state["triggered"], msg="前置：写失败分支未被触发")
+        self.assertEqual(1, code)
+        self.assertEqual(False, payload["ok"])
+        self._assert_rolled_back_error(payload)
+        self.assertEqual(before_agents, read_bytes(agents))
+        self.assertEqual(False, os.path.exists(changelog))
+        self.assertEqual(before_snapshot, snapshot(self.root))
+
+    def test_verify_readback_failure_rolls_back_agents(self):
+        agents = self.agents_path()
+        before_agents = read_bytes(agents)
+        before_snapshot = snapshot(self.root)
+        real_read = init_case._read_bytes
+        counters = {"agents": 0}
+
+        def reader(path):
+            if os.path.basename(path) == self.AGENTS:
+                counters["agents"] += 1
+                if counters["agents"] == 1:
+                    return real_read(path)
+                raise OSError("模拟回读失败")
+            return real_read(path)
+
+        with mock.patch.object(init_case, "_read_bytes", side_effect=reader):
+            code, payload = self.call_upgrade()
+
+        # 前置：第 1 次是第 5 步读原文，第 2 次正是回读校验。
+        self.assertEqual(2, counters["agents"], msg="AGENTS.md 读取次数前提不成立")
+        self.assertEqual(1, code)
+        self.assertEqual(False, payload["ok"])
+        for error in payload["errors"]:
+            if error.startswith("APPEND_VERIFY_FAILED:") and "，已回滚" in error:
+                break
+        else:
+            raise AssertionError(
+                "缺少带「，已回滚」的 APPEND_VERIFY_FAILED：%r" % payload["errors"]
+            )
+        self.assertEqual(before_agents, read_bytes(agents))
+        self.assertEqual(before_snapshot, snapshot(self.root))
+
+    def test_changelog_write_failure_only_warns(self):
+        changelog = self.write_changelog()
+        before_changelog = read_bytes(changelog)
+        before_agents = read_bytes(self.agents_path())
+        real_open = open
+
+        def guarded(path, mode="r", *args, **kwargs):
+            if (
+                os.path.basename(os.fspath(path)) == self.CHANGELOG
+                and mode == "wb"
+            ):
+                raise OSError("模拟日志写入失败")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=guarded):
+            code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(True, payload["ok"])
+        self.assertEqual(["AGENTS.md"], payload["changed_files"])
+        self.assertEqual(
+            True,
+            any(w.startswith("CHANGELOG_WRITE_FAILED:") for w in payload["warnings"]),
+            msg=payload["warnings"],
+        )
+        self.assertEqual(before_changelog, read_bytes(changelog))
+        after_agents = read_bytes(self.agents_path())
+        self.assertEqual(before_agents, after_agents[: len(before_agents)])
+        self.assertGreater(len(after_agents), len(before_agents))
 
 
 class RollbackAppendIfUnchangedTest(unittest.TestCase):

@@ -255,6 +255,33 @@ AGENTS_RETRIEVAL_FORBIDDEN_COLUMN_WORDS = (
 )
 
 
+# 设计 §3.1 围栏内正文（不含 `## 检索约定` 标题与围栏）。
+# `_section_text` 从标题下一行取起，故常量同样以空行开头；共 23 行（含段间空行）。
+AGENTS_RETRIEVAL_SECTION_VERBATIM = """
+回答案件问题先查下表定位到**唯一**文件，再下钻；不要先用 grep 全库，也不要整份回读台账。
+
+| 你要查 | 先读 | 主键 |
+|---|---|---|
+| 现在该盯什么：待办、逾期、待决策、风险、收网准备度、积压 | `专案协同/00-协同台账.md` | — |
+| 到哪个阶段、期限有没有风险 | `案件信息.md` 的「阶段看板」 | 阶段 |
+| 家底、专题、最近变动 | `01-展示区/案件索引.md` | — |
+| 某人是谁：身份、角色、状态、关联 E/L | `01-展示区/案件索引.md` 的「人员速览」 | P编号 |
+| 某人的细节：家属、号码、轨迹、研判、原文出处 | `专案协同/06-人员与组织/02-人员档案/P0xx-姓名.md`（台账「对象页」列有路径才读） | P编号 |
+| 线索进展 | `专案协同/04-线索流转/00-线索台账.md` | L编号 |
+| 任务谁办、到哪 | `专案协同/03-任务盯办/00-任务台账.md` | T编号 |
+| 印证结果 | `专案协同/05-印证核实/00-印证台账.md` | V编号 |
+| 研判结论 | `研判/00-研判索引.md`，再读对应 `A00x-主题.md` | A编号 |
+| 材料原件与当前路径 | `材料/00-材料登记表.md` | M编号 |
+| 证据能不能用、证明什么 | `证据/证据索引.md` | E编号 |
+| 材料摘录要点 | `摘录/00-材料摘录台账.md` | Z编号 |
+| 文书登记与法制审核 | `文书/00-文书登记表.md` | D编号 |
+
+1. 先查表定位到唯一文件，只读需要的行（按编号定位）；grep 只作兜底。同一事实以台账为唯一源，研判、原始记录、索引只引用编号。
+2. `01-展示区/案件索引.md` 与 `专案协同/00-协同台账.md` 是 digest 生成的派生视图：页头「数据基准」为 `—`（尚未生成）或早于你正在引用的记录日期时，先跑 `digest.py` 刷新再答；跑不了 python 就直接读台账，并说明视图可能是旧的。
+3. 回答具体人员、线索、任务前先读对应台账行，不凭记忆或既往对话作答。
+4. 台账「对象页」列为空＝没有单页，直接用台账行作答，不为提问临时建页。"""
+
+
 def _asset_path(name):
     return os.path.join(ASSETS_DIR, name)
 
@@ -1252,6 +1279,26 @@ class AgentsRetrievalRulesTest(unittest.TestCase):
                 "第 %d 条规则缺少必需子句：%s；实得 %r"
                 % (index, "；".join(missing), rule),
             )
+
+    def test_section_matches_design_verbatim(self):
+        # FR-002：模板该节正文必须与设计 §3.1 逐字一致（含表格、规则与段间空行）。
+        lines = _section_text(_read(self.TEMPLATE), AGENTS_RETRIEVAL_HEADING).splitlines()
+        # `_section_text` 止于下一条 `## `，会带上尾随空行；设计常量不含尾部空行。
+        while lines and not lines[-1].strip():
+            lines.pop()
+        expected = AGENTS_RETRIEVAL_SECTION_VERBATIM.splitlines()
+        for index, (actual, wanted) in enumerate(zip(lines, expected)):
+            if actual != wanted:
+                self.fail(
+                    "「%s」第 %d 行与设计 §3.1 不逐字一致：\n实得 %r\n期望 %r"
+                    % (AGENTS_RETRIEVAL_HEADING, index + 1, actual, wanted)
+                )
+        self.assertEqual(
+            expected,
+            lines,
+            "「%s」正文行数与设计 §3.1 不一致：实得 %d 行、期望 %d 行"
+            % (AGENTS_RETRIEVAL_HEADING, len(lines), len(expected)),
+        )
 
     def test_no_ledger_column_definitions_leak_into_the_section(self):
         section = _section_text(_read(self.TEMPLATE), AGENTS_RETRIEVAL_HEADING)

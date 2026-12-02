@@ -666,7 +666,12 @@ def _append_changelog(root, today=None):
     try:
         from scripts import sync_docs
     except ImportError:  # 直接以脚本方式执行时 scripts 不是包
-        import sync_docs
+        try:
+            import sync_docs
+        except ImportError as exc:
+            return [
+                "CHANGELOG_UNAVAILABLE: 无法导入 sync_docs（%s），本次未留痕" % exc
+            ]
 
     has_bom = original.startswith(b"\xef\xbb\xbf")
     try:
@@ -770,7 +775,8 @@ def run_upgrade(args, today=None):
     dry_run = bool(args.dry_run)
 
     # 1. 参数冲突：升级模式不做初始化，案名/案号无意义。
-    if args.case_name or args.case_no:
+    # 判 ``is not None``：契约 §1.1「同传即冲突」不区分值是否为空。
+    if args.case_name is not None or args.case_no is not None:
         return 1, _upgrade_payload(
             False,
             root,
