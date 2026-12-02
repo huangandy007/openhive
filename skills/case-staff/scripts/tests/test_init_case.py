@@ -1184,5 +1184,104 @@ class SectionExtractTest(UpgradeRulesTestBase):
         self.assertEqual(before, snapshot(self.root))
 
 
+class UpgradeAppendTest(UpgradeRulesTestBase):
+    """023 T006 / contract §5、data-model §2.2-§2.3：追加语义。
+
+    全部断言走原始字节（``read_bytes``），不经文本模式重写——文本解码会把
+    CRLF/BOM 的缺陷掩盖成「读起来一样」。
+    """
+
+    SECTION_HEADING = "## 检索约定"
+
+    def write_bytes(self, relative, data):
+        path = os.path.join(self.root, relative)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def test_successful_append_keeps_original_bytes_as_prefix(self):
+        path = self.agents_path()
+        before = read_bytes(path)
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(["AGENTS.md"], payload["changed_files"])
+        self.assertEqual([], payload["skipped"])
+        after = read_bytes(path)
+        # 契约 §5.1：原文必须是写入后内容的逐字前缀（字节级，不是文本等值）。
+        self.assertEqual(True, after.startswith(before), msg="原文必须是新内容的前缀")
+        self.assertGreater(len(after), len(before), msg="必须真的追加了内容")
+        # 围栏外恰好一节（data-model §2.1 / §6 不变量 2）。
+        self.assertEqual(
+            1,
+            count_outside_fence_headings(after.decode("utf-8"), self.SECTION_HEADING),
+        )
+
+    def test_crlf_line_endings_survive_in_old_and_appended_bytes(self):
+        before = "# AGENTS\r\n\r\n已有内容。\r\n".encode("utf-8")
+        self.assertNotIn(b"\n", before.replace(b"\r\n", b""), msg="夹具必须全 CRLF")
+        path = self.write_bytes(self.AGENTS, before)
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        after = read_bytes(path)
+        # 前缀逐字相等 ⇒ 原有行仍是 CRLF。
+        self.assertEqual(before, after[: len(before)])
+        appended = after[len(before):]
+        self.assertGreater(len(appended), 0, msg="必须真的追加了内容")
+        bare_lf = appended.count(b"\n") - appended.count(b"\r\n")
+        self.assertEqual(0, bare_lf, msg=repr(appended[:120]))
+        self.assertEqual(True, appended.endswith(b"\r\n"), msg=repr(appended[-20:]))
+
+    def test_bom_is_kept_exactly_once(self):
+        bom = b"\xef\xbb\xbf"
+        before = bom + "# AGENTS\n\n已有内容。\n".encode("utf-8")
+        path = self.write_bytes(self.AGENTS, before)
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        after = read_bytes(path)
+        self.assertEqual(before, after[: len(before)])
+        # 契约 §5.3：开头一个 BOM，全文不得出现第二个。
+        self.assertEqual(bom, after[: len(bom)])
+        self.assertEqual(1, after.count(bom), msg="全文只允许一个 UTF-8 BOM")
+        self.assertEqual(
+            False, after[len(before):].startswith(bom), msg="追加内容不得带 BOM"
+        )
+
+    def test_no_trailing_newline_gets_blank_line_before_heading(self):
+        before = "# AGENTS\n\n已有内容。".encode("utf-8")
+        self.assertEqual(False, before.endswith(b"\n"), msg="夹具必须不以换行结尾")
+        path = self.write_bytes(self.AGENTS, before)
+
+        code, payload = self.call_upgrade()
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        after = read_bytes(path)
+        self.assertEqual(before, after[: len(before)])
+        appended = after[len(before):]
+        # data-model §2.2：补一个 NL 续行，再补一个 NL 形成空行，标题独立成行。
+        self.assertEqual(
+            True,
+            appended.startswith(b"\n\n" + self.SECTION_HEADING.encode("utf-8")),
+            msg=repr(appended[:40]),
+        )
+
+    def test_dry_run_previews_section_and_writes_nothing(self):
+        before = snapshot(self.root)
+
+        code, payload = self.call_upgrade("--dry-run")
+
+        self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(True, payload["dry_run"])
+        self.assertIn(self.SECTION_HEADING, payload["preview"])
+        self.assertEqual([], payload["changed_files"])
+        # data-model §6 不变量 4：整棵工作区快照不变（零写入）。
+        self.assertEqual(before, snapshot(self.root))
+
+
 if __name__ == "__main__":
     unittest.main()
