@@ -1040,5 +1040,40 @@ class JsonContractTest(InitCaseTestBase):
         self.assertIn("张三", read_text(os.path.join(self.root, "案件信息.md")))
 
 
+class AgentsTemplateInitTest(InitCaseTestBase):
+    """023 T002 / design §3.1：新工作区的 AGENTS.md 带「检索约定」，重跑字节不变。"""
+
+    AGENTS = "AGENTS.md"
+    SECTION = "## 检索约定"
+
+    def _agents_path(self):
+        return os.path.join(self.root, self.AGENTS)
+
+    def test_new_workspace_agents_md_contains_retrieval_rules_section(self):
+        self.init_ok()
+        text = read_text(self._agents_path())
+        matches = [
+            line.strip() for line in text.splitlines() if line.strip() == self.SECTION
+        ]
+        self.assertEqual(
+            1,
+            len(matches),
+            "新初始化的 %s 应恰好含一节 `%s`，实得 %d 次"
+            % (self.AGENTS, self.SECTION, len(matches)),
+        )
+
+    def test_second_init_leaves_agents_md_byte_identical(self):
+        # T-003 回归钉：重复初始化不得重写 AGENTS.md。
+        self.init_ok(case_name="张三案", case_no="A2026-001")
+        path = self._agents_path()
+        before = read_bytes(path)
+
+        payload = self.init_ok(case_name="张三案", case_no="A2026-001")
+
+        self.assertEqual([], payload["created_files"])
+        self.assertIn(self.AGENTS, payload["kept_files"])
+        self.assertEqual(before, read_bytes(path))
+
+
 if __name__ == "__main__":
     unittest.main()
