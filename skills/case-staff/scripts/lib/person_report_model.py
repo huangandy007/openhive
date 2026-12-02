@@ -266,6 +266,16 @@ def _parse_ai_block(block, source):
         first = first[1:].strip()
     if not first.startswith("【AI 建议"):
         return None, None
+    # R9 / data-model §2.3：AI 建议区只保留「待确认」条目；已确认的应移入
+    # 正式字段并从本区删除，不能机械渲染成「待确认」（FR-008）。
+    if "待确认" not in first and first != "【AI 建议】":
+        return None, _warning(
+            "AI_SUGGESTION_INCOMPLETE",
+            source,
+            block[0][0] + 1,
+            "块首",
+            lookup=AI_LOOKUP,
+        )
 
     values = {}
     for _index, raw in block:

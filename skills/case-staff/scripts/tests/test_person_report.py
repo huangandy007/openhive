@@ -497,9 +497,10 @@ ARCHIVE_SOURCE = "专案协同/06-人员与组织/02-人员档案/P001-张三.md
 
 
 def _ai_block(topic=None, suggestion="可能涉嫌诈骗罪", basis="E003（银行流水，证明资金汇集）",
-              reasoning="① 资金汇入同一账户（E003）", confirmer="待签"):
+              reasoning="① 资金汇入同一账户（E003）", confirmer="待签",
+              marker="【AI 建议 · 待确认】"):
     """构造一条 ``>`` 引用建议块；参数为 ``None`` 时省略对应行。"""
-    lines = ["> 【AI 建议 · 待确认】"]
+    lines = ["> " + marker]
     if topic is not None:
         lines.append("> 适用：%s" % topic)
     lines.append("> 建议：%s" % suggestion)
@@ -821,6 +822,20 @@ class ArchiveParseTest(unittest.TestCase):
         self.assertEqual([], warnings)
         self.assertEqual(1, len(archive.ai_suggestions))
         self.assertEqual("可能涉嫌诈骗罪", archive.ai_suggestions[0]["suggestion"])
+
+    def test_ai_suggestion_confirmed_marker_rejected(self):
+        # R9 / data-model §2.3：已确认建议必须移入正式字段、AI 建议区不再保留。
+        # 渲染器不能把「已确认」块机械当作「待确认」输出（FR-008 的确认态）。
+        text = _with_ai(
+            _ai_block(marker="【AI 建议 · 已确认】", suggestion="可能涉嫌诈骗罪")
+        )
+        archive, warnings = parse_archive(text, ARCHIVE_SOURCE)
+
+        self.assertEqual([], archive.ai_suggestions)
+        self.assertEqual(1, len(warnings))
+        self.assertEqual("AI_SUGGESTION_INCOMPLETE", warnings[0]["code"])
+        self.assertEqual("块首", warnings[0]["field"])
+        self.assertEqual("找：办案人 / 补全建议四要素", warnings[0]["lookup"])
 
     def test_ai_suggestion_missing_confirmer(self):
         text = _with_ai(_ai_block(confirmer=None))
