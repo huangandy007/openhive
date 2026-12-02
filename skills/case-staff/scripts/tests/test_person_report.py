@@ -1564,6 +1564,44 @@ class CheckCommandTest(unittest.TestCase):
             msg="errors=%r" % (payload["errors"],),
         )
 
+    def test_check_evidence_index_missing_exit2(self):
+        # 证据索引是必需台账：缺失不能静默当「没有证据」继续（EVIDENCE_GAP
+        # 判定会因此失真），必须按级别 2 退出 2、零写入。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        evidence_index = project_path(root, "证据/证据索引.md")
+        os.remove(evidence_index)
+        before = _snapshot(root)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(
+            ["LEDGER_MISSING"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+        self.assertEqual("证据/证据索引.md", payload["errors"][0]["file"])
+        self.assertEqual(before, _snapshot(root))
+
+    def test_check_evidence_index_invalid_exit2(self):
+        # 表头被改坏同样按级别 2 处理，不能 fail-open 成空集合。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        text = read(root, "证据/证据索引.md")
+        broken = text.replace("| E编号 |", "| 编号 |", 1)
+        self.assertNotEqual(text, broken)
+        write_text(project_path(root, "证据/证据索引.md"), broken)
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(2, code, msg="stderr=%s" % stderr)
+        self.assertEqual(
+            ["LEDGER_INVALID"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
+
     def test_check_ledger_invalid_exit2(self):
         root = make_case(people=1)
         self.addCleanup(shutil.rmtree, os.path.dirname(root), True)

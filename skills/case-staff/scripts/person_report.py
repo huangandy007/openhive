@@ -328,19 +328,39 @@ def _check_input_error(code, file, line, message):
 
 
 def _evidence_ids(root):
-    """证据索引里的 E 编号集合；文件缺失或表坏 ⇒ 空集合（不另报输入错误）。"""
+    """证据索引里的 E 编号集合。
+
+    证据索引是必需台账：缺失 ⇔ ``LEDGER_MISSING``、读不了 / 表头不符 ⇔
+    ``LEDGER_INVALID``（均为级别 2）。不能静默返回空集合——空集合会让
+    ``EVIDENCE_GAP`` 判定失真（fail-closed）。
+    """
     path = os.path.join(root, *validate_case.E_LEDGER.split("/"))
     if not os.path.isfile(path):
-        return set()
+        raise LoadError(
+            "LEDGER_MISSING",
+            validate_case.E_LEDGER,
+            0,
+            "证据索引不存在：%s" % validate_case.E_LEDGER,
+        )
     try:
         with io.open(path, "r", encoding="utf-8") as handle:
             text = handle.read()
-    except (OSError, UnicodeDecodeError):
-        return set()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LoadError(
+            "LEDGER_INVALID",
+            validate_case.E_LEDGER,
+            0,
+            "证据索引读取失败：%s" % exc,
+        )
     try:
         table = tables.require_table(text, validate_case.E_HEADER)
-    except tables.TableError:
-        return set()
+    except tables.TableError as exc:
+        raise LoadError(
+            "LEDGER_INVALID",
+            validate_case.E_LEDGER,
+            0,
+            "证据索引表头不合法：%s" % exc,
+        )
     column = validate_case.E_HEADER[validate_case.E_HEADER.index("E编号")]
     ids = set()
     for row in table.rows:
