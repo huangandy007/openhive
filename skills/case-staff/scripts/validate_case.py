@@ -160,7 +160,7 @@ P_DIR_RE = re.compile(r"^(P\d{3,})-.+$")
 P_FILE_RE = re.compile(r"^(P\d{3,})-.+\.md$")
 D_FILE_RE = re.compile(r"^(D\d{3,})-")
 
-# 引用扫描豁免：材料原件与外部来件保留原文，README/AGENTS 是规则说明（含示例编号）。
+# 引用扫描豁免：材料原件与外部来件保留原文，README/AGENTS/使用说明是说明文档（含示例编号）。
 # 同一组目录也是命名检查的外部来件豁免（FR-082）：原件与转写稿保留原文件名。
 EXCLUDED_DIRECTORIES = ("材料", "专案协同/00-原始记录")
 EXCLUDED_BASENAMES = ("README.md", "AGENTS.md", "使用说明.md")

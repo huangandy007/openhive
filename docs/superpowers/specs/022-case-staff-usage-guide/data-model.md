@@ -52,7 +52,7 @@
 | `path` | `<案件项目根>/使用说明.md` | FR-001 |
 | `sibling` | 与 `案件信息.md` 同级（项目根） | FR-001 / US1-AS1 |
 | `content` | 与模板逐字节一致（不做案名/案号替换） | FR-002 |
-| `identity_template` | 否；不在 `IDENTITY_TEMPLATE_FILES` 中 | `init_case.py:156` |
+| `identity_template` | 否；不在 `IDENTITY_TEMPLATE_FILES` 中 | `init_case.py:157` |
 | `idempotent` | 已存在则保留，不覆盖 | FR-003 |
 | `backfill` | 老工作区缺失时重跑只新增本文件 | FR-016 |
 

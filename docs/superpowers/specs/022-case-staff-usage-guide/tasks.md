@@ -29,7 +29,7 @@
 
 **Purpose**: 记录改动前基线，避免把既有失败误算成本 feature 的红。
 
-- [ ] T001 在 `skills/case-staff` 跑全量单元测试，记录基线 `Ran N tests`、`assets=35`、`TEMPLATE_FILES=25`、`落盘=53`、当前分支/提交；不改任何文件。
+- [x] T001 在 `skills/case-staff` 跑全量单元测试，记录基线 `Ran N tests`、`assets=35`、`TEMPLATE_FILES=25`、`落盘=53`、当前分支/提交；不改任何文件。
 
 **Checkpoint**: 基线可复现；若基线本身不是全绿，先停下报告，不进入 T002。
 
@@ -39,9 +39,9 @@
 
 **Purpose**: 把「资产集合 / 初始化计数 / 补建与回执 / 校验豁免」的红用例先钉住。T002、T004 完成后 US1 才能开始；T003 可与它们并行。
 
-- [ ] T002 更新精确期望：`skills/case-staff/scripts/tests/test_templates.py` 的 `INIT_TEMPLATES` 加入 `使用说明.template.md`，35/25 期望改为 36/26；`skills/case-staff/scripts/tests/test_init_case.py` 的 `EXPECTED_TEMPLATE_FILES` 加入 `使用说明.md`，25/53/97/52 期望改为 26/54/98/53；跑目标用例确认红。
-- [ ] T003 [P] 在 `skills/case-staff/scripts/tests/test_validate_core.py` 的 `ReferenceTest` 增加用例：干净工作区根的 `使用说明.md` 含 `P999/E999/M999/L999/T999/A999/V999` → `run_clean()`，确认 `REF_MISSING` 红；再在 `skills/case-staff/scripts/validate_case.py` 的 `EXCLUDED_BASENAMES` 加 `"使用说明.md"`，同用例转绿。
-- [ ] T004 在 `skills/case-staff/scripts/tests/test_init_case.py` 增加三组用例：老工作区删说明后重跑只补该文件且其它哈希不变；第二次运行零新增；人类回执在新工作区含引导句、第二次运行与 `--dry-run` 不含；确认红。
+- [x] T002 更新精确期望：`skills/case-staff/scripts/tests/test_templates.py` 的 `INIT_TEMPLATES` 加入 `使用说明.template.md`，35/25 期望改为 36/26；`skills/case-staff/scripts/tests/test_init_case.py` 的 `EXPECTED_TEMPLATE_FILES` 加入 `使用说明.md`，25/53/97/52 期望改为 26/54/98/53；跑目标用例确认红。
+- [x] T003 [P] 在 `skills/case-staff/scripts/tests/test_validate_core.py` 的 `ReferenceTest` 增加用例：干净工作区根的 `使用说明.md` 含 `P999/E999/M999/L999/T999/A999/V999` → `run_clean()`，确认 `REF_MISSING` 红；再在 `skills/case-staff/scripts/validate_case.py` 的 `EXCLUDED_BASENAMES` 加 `"使用说明.md"`，同用例转绿。
+- [x] T004 在 `skills/case-staff/scripts/tests/test_init_case.py` 增加三组用例：老工作区删说明后重跑只补该文件且其它哈希不变；第二次运行零新增；人类回执在新工作区含引导句、第二次运行与 `--dry-run` 不含；确认红。
 
 **Checkpoint**: T002/T004 的红已记录；T003 已独立红转绿。
 
@@ -55,13 +55,13 @@
 
 ### Tests for User Story 1
 
-- [ ] T005 [US1] 在 `skills/case-staff/scripts/tests/test_templates.py` 新增 `UsageGuideTest` 首屏用例：H1、定位、`## 30 秒上手` 三步、`## 不知道从哪开始，先问这一句`、教练句、“不用记编号”顺序；首屏 ≤350 个非空白字符；确认因模板不存在而红。
+- [x] T005 [US1] 在 `skills/case-staff/scripts/tests/test_templates.py` 新增 `UsageGuideTest` 首屏用例：H1、定位、`## 30 秒上手` 三步、`## 不知道从哪开始，先问这一句`、教练句、“不用记编号”顺序；首屏 ≤350 个非空白字符；确认因模板不存在而红。
 
 ### Implementation for User Story 1
 
-- [ ] T006 [US1] 创建 `skills/case-staff/assets/使用说明.template.md` 骨架：UTF-8 无 BOM、恰好一个 H1、按设计 §4.2 写首屏四要素；本任务只写首屏，不写场景表；T005 转绿，T002 的资产集合部分转绿。
-- [ ] T007 [US1] 在 `skills/case-staff/scripts/init_case.py` 的 `TEMPLATE_FILES` 增加 `("使用说明.md", "使用说明.template.md")`，同步模块 docstring 与清单注释的 25→26、35→36、53→54；T002 的初始化集合/计数/字节复制用例转绿。
-- [ ] T008 [US1] 在 `skills/case-staff/scripts/init_case.py` 的 `emit` 成功分支增加条件回执：仅 `ok && !dry_run && "使用说明.md" in created_files` 时追加契约句；T004 的回执三态转绿。
+- [x] T006 [US1] 创建 `skills/case-staff/assets/使用说明.template.md` 骨架：UTF-8 无 BOM、恰好一个 H1、按设计 §4.2 写首屏四要素；本任务只写首屏，不写场景表；T005 转绿，T002 的资产集合部分转绿。
+- [x] T007 [US1] 在 `skills/case-staff/scripts/init_case.py` 的 `TEMPLATE_FILES` 增加 `("使用说明.md", "使用说明.template.md")`，同步模块 docstring 与清单注释的 25→26、35→36、53→54；T002 的初始化集合/计数/字节复制用例转绿。
+- [x] T008 [US1] 在 `skills/case-staff/scripts/init_case.py` 的 `emit` 成功分支增加条件回执：仅 `ok && !dry_run && "使用说明.md" in created_files` 时追加契约句；T004 的回执三态转绿。
 
 **Checkpoint**: US1 可独立验收；此时 T-001/T-002/T-003 的 US1 部分已完成。
 
@@ -75,13 +75,13 @@
 
 ### Tests for User Story 2
 
-- [ ] T009 [US2] 在 `skills/case-staff/scripts/tests/test_templates.py` 的 `UsageGuideTest` 增加文档契约用例：`## 编号速查` 12 前缀、8 个分组标题、7 张场景表的精确表头与行数、每行三列非空、每组必含主题关键词、第八组 7 条硬边界 + 10 项文件速查、全文 ≤4000、首屏 ≤350、禁用词；确认红。
+- [x] T009 [US2] 在 `skills/case-staff/scripts/tests/test_templates.py` 的 `UsageGuideTest` 增加文档契约用例：`## 编号速查` 12 前缀、8 个分组标题、7 张场景表的精确表头与行数、每行三列非空、每组必含主题关键词、第八组 7 条硬边界 + 10 项文件速查、全文 ≤4000、首屏 ≤350、禁用词；确认红。
 
 ### Implementation for User Story 2
 
-- [ ] T010 [US2] 在 `skills/case-staff/assets/使用说明.template.md` 写 `## 编号速查`（12 前缀）与第一~三组场景（7+5+10=22 行），话术从设计 §5.1–5.3 抄录并按民警口语微调；跑该三组的表头/行数断言转绿。
-- [ ] T011 [US2] 在 `skills/case-staff/assets/使用说明.template.md` 写第四~七组场景（7+5+7+6=25 行），话术从设计 §5.4–5.7 抄录；跑该四组的表头/行数断言转绿。
-- [ ] T012 [US2] 在 `skills/case-staff/assets/使用说明.template.md` 写第八组：7 条硬边界 + 10 项文件速查；压缩措辞使全文 ≤4000、首屏 ≤350 个非空白字符；T009 全绿，且无禁用词。
+- [x] T010 [US2] 在 `skills/case-staff/assets/使用说明.template.md` 写 `## 编号速查`（12 前缀）与第一~三组场景（7+5+10=22 行），话术从设计 §5.1–5.3 抄录并按民警口语微调；跑该三组的表头/行数断言转绿。
+- [x] T011 [US2] 在 `skills/case-staff/assets/使用说明.template.md` 写第四~七组场景（7+5+7+6=25 行），话术从设计 §5.4–5.7 抄录；跑该四组的表头/行数断言转绿。
+- [x] T012 [US2] 在 `skills/case-staff/assets/使用说明.template.md` 写第八组：7 条硬边界 + 10 项文件速查；压缩措辞使全文 ≤4000、首屏 ≤350 个非空白字符；T009 全绿，且无禁用词。
 
 **Checkpoint**: US2 可独立验收；47/47 条场景齐全。
 
@@ -95,7 +95,7 @@
 
 ### Tests + Implementation for User Story 3
 
-- [ ] T013 [P] [US3] 先改 `skills/case-staff/scripts/tests/test_package.py`：`EXPECTED_SKILL_SECTIONS` 加 `入口五：使用说明（只读）`，新增教练契约用例（5 触发词、入口五步骤、只读不写、两类缺失提示、入口一回执），确认红；再改 `skills/case-staff/SKILL.md` 的 `description`、「何时使用」、新增入口五、入口一第 4 步回执，转绿。
+- [x] T013 [P] [US3] 先改 `skills/case-staff/scripts/tests/test_package.py`：`EXPECTED_SKILL_SECTIONS` 加 `入口五：使用说明（只读）`，新增教练契约用例（5 触发词、入口五步骤、只读不写、两类缺失提示、入口一回执），确认红；再改 `skills/case-staff/SKILL.md` 的 `description`、「何时使用」、新增入口五、入口一第 4 步回执，转绿。
 
 **Checkpoint**: US3 可独立验收；教练入口不产生写操作。
 
@@ -109,7 +109,7 @@
 
 ### Tests + Implementation for User Story 4
 
-- [ ] T014 [US4] 先在 `skills/case-staff/scripts/tests/test_package.py` 的 `test_init_reference_counts_and_excerpt_rows` 把 25/35/53 期望改为 26/36/54，并增加 `使用说明.md` 行断言；确认红；再改 `skills/case-staff/references/初始化.md` 的文件清单、计数、无脚本步骤第 5 步、完成自检，转绿。
+- [x] T014 [US4] 先在 `skills/case-staff/scripts/tests/test_package.py` 的 `test_init_reference_counts_and_excerpt_rows` 把 25/35/53 期望改为 26/36/54，并增加 `使用说明.md` 行断言；确认红；再改 `skills/case-staff/references/初始化.md` 的文件清单、计数、无脚本步骤第 5 步、完成自检，转绿。
 
 **Checkpoint**: US4 可独立验收；存量工作区升级路径成立。
 
@@ -119,10 +119,10 @@
 
 **Purpose**: 全量门禁、变异验证、范围审计与真栈验收边界。
 
-- [ ] T015 跑全量门禁 `cd skills/case-staff && timeout 300 python -m unittest discover -s scripts/tests`；跑旧计数 `grep`（现行口径命中目标 0）；跑 `git diff --name-only <base>..HEAD` 做 T-009 手工审计；记录实际命令与输出。
-- [ ] T016 变异 A（生成链）：依次从 `skills/case-staff/scripts/init_case.py` 的 `TEMPLATE_FILES` 删说明、删除 `skills/case-staff/assets/使用说明.template.md`、从 `skills/case-staff/scripts/validate_case.py` 的 `EXCLUDED_BASENAMES` 删说明；每次跑对应目标用例确认红，随后还原并确认绿；记录「拆哪行 → 红哪条」。
-- [ ] T017 变异 B（内容/教练/回执）：把 26/36/54 改回 25/35/53、从 `skills/case-staff/SKILL.md` 删入口五、删“只读不写”或两类缺失提示、删 `skills/case-staff/scripts/init_case.py` 的 `emit` 引导句、删 `skills/case-staff/assets/使用说明.template.md` 一个场景行或写超长；每次跑对应用例确认红，随后还原；记录实际红。
-- [ ] T018 按 `docs/superpowers/specs/022-case-staff-usage-guide/quickstart.md` 第 3–9 节做 T-010 真栈手工验收：新工作区生成、8 组各抽 1 条、整篇拖拽只插引用、老工作区只补说明、教练入口只读；能跑则记录通过数，跑不了或真模型行为无法验证则逐项记缺口，不写成单测覆盖。
+- [x] T015 跑全量门禁 `cd skills/case-staff && timeout 300 python -m unittest discover -s scripts/tests`；跑旧计数 `grep`（现行口径命中目标 0）；跑 `git diff --name-only <base>..HEAD` 做 T-009 手工审计；记录实际命令与输出。
+- [x] T016 变异 A（生成链）：依次从 `skills/case-staff/scripts/init_case.py` 的 `TEMPLATE_FILES` 删说明、删除 `skills/case-staff/assets/使用说明.template.md`、从 `skills/case-staff/scripts/validate_case.py` 的 `EXCLUDED_BASENAMES` 删说明；每次跑对应目标用例确认红，随后还原并确认绿；记录「拆哪行 → 红哪条」。
+- [x] T017 变异 B（内容/教练/回执）：把 26/36/54 改回 25/35/53、从 `skills/case-staff/SKILL.md` 删入口五、删“只读不写”或两类缺失提示、删 `skills/case-staff/scripts/init_case.py` 的 `emit` 引导句、删 `skills/case-staff/assets/使用说明.template.md` 一个场景行或写超长；每次跑对应用例确认红，随后还原；记录实际红。
+- [x] T018 按 `docs/superpowers/specs/022-case-staff-usage-guide/quickstart.md` 第 3–9 节做 T-010 真栈手工验收：新工作区生成、8 组各抽 1 条、整篇拖拽只插引用、老工作区只补说明、教练入口只读；能跑则记录通过数，跑不了或真模型行为无法验证则逐项记缺口，不写成单测覆盖。
 
 **Checkpoint**: 全量绿、变异可复现、范围审计通过、真栈缺口如实记录。
 
