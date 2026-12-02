@@ -462,27 +462,31 @@ class Phase2DocGuardTest(unittest.TestCase):
         )
 
     def test_init_reference_counts_and_excerpt_rows(self):
-        # 目录 44 / 模板 25 / assets 35 / 落盘 53；表里必须有摘录行。
+        # 目录 44 / 模板 26 / assets 36 / 落盘 54；表里必须有摘录行与使用说明行。
         self.assertIn("初始化精确创建 **44 个目录**", self.init_reference)
         self.assertIn(
             "| 顶层（10） | `00-工作区/` `01-展示区/` `材料/` `证据/` `研判/`"
             " `专案协同/` `侦查/` `文书/` `法律适用/` `摘录/` |",
             self.init_reference,
         )
-        self.assertIn("初始化精确写入 **25 个模板文件**", self.init_reference)
+        self.assertIn("初始化精确写入 **26 个模板文件**", self.init_reference)
         self.assertIn(
             "| `摘录/00-材料摘录台账.md` | `材料摘录台账.template.md` |",
             self.init_reference,
         )
         self.assertIn(
-            "`assets/` 共 **35 份模板** = 初始化写盘 25 份 + "
+            "| `使用说明.md` | `使用说明.template.md` |",
+            self.init_reference,
+        )
+        self.assertIn(
+            "`assets/` 共 **36 份模板** = 初始化写盘 26 份 + "
             "**仅做模板、初始化不写盘** 10 份",
             self.init_reference,
         )
         self.assertIn("44 个目录与「目录清单」精确一致", self.init_reference)
-        self.assertIn("25 个模板文件与「文件清单」精确一致", self.init_reference)
+        self.assertIn("26 个模板文件与「文件清单」精确一致", self.init_reference)
         self.assertIn(
-            "`created_files` 合计 53 个（25 份模板 + 28 份 `.gitkeep`）",
+            "`created_files` 合计 54 个（26 份模板 + 28 份 `.gitkeep`）",
             self.init_reference,
         )
 
