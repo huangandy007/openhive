@@ -37,10 +37,12 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
+from unittest import mock
 
 from scripts import person_report, validate_case
 from scripts.lib import tables
@@ -2322,6 +2324,50 @@ class RenderCommandTest(unittest.TestCase):
             with io.open(path, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(script)
         return md_helper, format_helper
+
+    def test_render_no_word_without_python_docx(self):
+        # research R7：无 python-docx 时 --no-word 必须仍能出 Markdown。
+        # 用 sys.modules 占位模拟导入失败，再验证不带 --no-word 会转
+        # WORD_EXPORT_FAILED——证明隔离确实生效，不是空转。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        blocked = {
+            "scripts.lib.word_export": None,
+            "lib.word_export": None,
+        }
+
+        # mock.patch.dict(sys.modules) 只挡「尚未导入」的模块：父包已经缓存过
+        # word_export 属性时，``from 包 import word_export`` 走属性缓存、不查
+        # sys.modules，遮蔽会失效（#005-18：单跑绿、整文件跑红）。故同时摘掉
+        # 父包属性，退出时按原对象还原。
+        removed = []
+        for package_name in ("scripts.lib", "lib"):
+            package = sys.modules.get(package_name)
+            if package is not None and hasattr(package, "word_export"):
+                removed.append((package, package.word_export))
+                delattr(package, "word_export")
+
+        def restore_word_export():
+            for package, module in removed:
+                package.word_export = module
+
+        self.addCleanup(restore_word_export)
+
+        with mock.patch.dict(sys.modules, blocked):
+            code, payload, stderr = call_render(
+                root, ["--date", RENDER_DATE, "--no-word"]
+            )
+            self.assertEqual(0, code, msg="stderr=%s" % stderr)
+            self.assertNotEqual([], payload["written"])
+            self.assertEqual([], _docx_files(root))
+
+            code, payload, stderr = call_render(root, ["--date", RENDER_DATE])
+            self.assertEqual(2, code, msg="stderr=%s" % stderr)
+            self.assertEqual(
+                ["WORD_EXPORT_FAILED"],
+                [item["code"] for item in payload["errors"]],
+                msg="errors=%r" % (payload["errors"],),
+            )
 
     @staticmethod
     def _word_args(md_helper, format_helper):
