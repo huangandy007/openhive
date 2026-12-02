@@ -63,6 +63,13 @@ ARREST_P_ID = validate_case.ARREST_P_ID
 ARREST_UNIT = ARREST_HEADER[ARREST_HEADER.index("抓捕单位")]
 ARREST_RISK = ARREST_HEADER[ARREST_HEADER.index("风险")]
 
+# data-model §4（主档二、三、六段）：行动概览读《抓捕方案》要素表；组织架构
+# 读 O 台账。表头与路径同样以已有契约为唯一出处，不在渲染器另写一份（#002-06）。
+PLAN_PATH = "专案协同/07-抓捕筹备/01-抓捕方案.md"
+PLAN_HEADER = ("要素", "内容", "负责人", "备注")
+ORG_PATH = validate_case.O_LEDGER
+ORG_HEADER = tuple(validate_case.O_HEADER)
+
 # data-model §2.1：一级标题固定为 `# P001 姓名`；T009 用它比台账 P 编号。
 H1_RE = re.compile(r"^#\s+(P\d{3,})\s+(.+)$")
 
@@ -469,6 +476,18 @@ def load_people(root):
     return people
 
 
+def load_plan(root):
+    """读《抓捕方案》行动要素表（AUTO 块），返回行字典列表。"""
+    text = _read_text(root, PLAN_PATH)
+    return _require_table(text, PLAN_HEADER, PLAN_PATH).rows
+
+
+def load_org(root):
+    """读组织架构 O 台账，返回行字典列表。"""
+    text = _read_text(root, ORG_PATH)
+    return _require_table(text, ORG_HEADER, ORG_PATH).rows
+
+
 def load_arrest(root):
     """读抓捕对象清单，返回 ``ArrestView``。
 
@@ -683,6 +702,14 @@ def _table_line(cells):
     return "| " + " | ".join(cells) + " |"
 
 
+def _markdown_table(header, rows):
+    """通用 Markdown 表：按 ``header`` 取行字典的列值（不改写语义）。"""
+    lines = [_table_line(list(header)), _table_line(["---"] * len(header))]
+    for row in rows:
+        lines.append(_table_line([_cell(row.get(column)) for column in header]))
+    return lines
+
+
 def _table_lines(header, rows, content_pending=False, pending_columns=()):
     """行字典按档案表头还原成 Markdown 表。
 
@@ -845,12 +872,18 @@ def _risk_summary(arrest, pids):
     return "、".join(risks) if risks else "—"
 
 
-def render_main_doc(case_name, arrest, pages_by_pid, date):
+def render_main_doc(
+    case_name, arrest, pages_by_pid, date, plan_rows=(), org_rows=(), people=()
+):
     """主档 Markdown 全文：六段 + 单位章节内嵌对象页正文 + 单一页脚。
 
     ``pages_by_pid`` 是 ``{pid: 对象页全文}``；只有同时出现在 ``arrest.by_pid``
     且有页面的 pid 才算「本单位对象」。单位顺序 = ``arrest.units``（清单首现
-    顺序），对象顺序 = P 编号升序。纯函数，不读写文件、不改入参。
+    顺序），对象顺序 = P 编号升序。
+
+    ``plan_rows`` / ``org_rows`` / ``people`` 分别供第二段行动概览、第三段
+    组织架构与对象分布使用；缺省时第二段回退到《抓捕方案》指向、第三段显示
+    「（无）」（直接调用本函数的已有用例不强制读盘）。纯函数，不读写文件。
     """
     case_name = (case_name or "").strip()
     shown_name = case_name or "—"
@@ -877,11 +910,44 @@ def render_main_doc(case_name, arrest, pages_by_pid, date):
         ]
     )
 
-    # 二、行动概览
-    lines.extend(["## 二、行动概览", "", "（详见《抓捕方案》行动要素表。）", ""])
+    # 二、行动概览：原样落《抓捕方案》行动要素表（FR-015）。
+    lines.extend(["## 二、行动概览", ""])
+    if plan_rows:
+        lines.extend(_markdown_table(PLAN_HEADER, plan_rows))
+    else:
+        lines.append("（详见《抓捕方案》行动要素表。）")
+    lines.append("")
 
-    # 三、组织架构与对象总览
+    # 三、组织架构与对象总览：O 台账层级表 + P 对象分布 + 单位任务对照表。
     lines.extend(["## 三、组织架构与对象总览", ""])
+    lines.extend(["**组织架构**", ""])
+    if org_rows:
+        lines.extend(_markdown_table(ORG_HEADER, org_rows))
+    else:
+        lines.append("（无）")
+    lines.append("")
+    lines.extend(["**对象分布**", ""])
+    if people:
+        lines.append(
+            "对象分布：%s（共 %d 人）。"
+            % (
+                "、".join(
+                    "%s %s（%s，%s）"
+                    % (
+                        person.pid,
+                        person.name,
+                        (person.role or "").strip() or "待核实",
+                        (person.status or "").strip() or "待核实",
+                    )
+                    for person in people
+                ),
+                len(people),
+            )
+        )
+    else:
+        lines.append("（无）")
+    lines.append("")
+    lines.extend(["**单位任务对照表**", ""])
     lines.extend(["| 单位 | 负责对象 | 人数 | 重点提示 |", "|---|---|---|---|"])
     unit_pids = {}
     for unit in arrest.units:
@@ -900,12 +966,15 @@ def render_main_doc(case_name, arrest, pages_by_pid, date):
         if position:
             lines.append("")
         pids = unit_pids[unit]
+        labels = "、".join(
+            _object_label(pid, arrest.by_pid[pid]) for pid in pids
+        )
         lines.extend(
             [
                 "### %s" % unit,
                 "",
-                "本单位对象：%s"
-                % "、".join(_object_label(pid, arrest.by_pid[pid]) for pid in pids),
+                "本单位任务：负责对象 %s（共 %d 人）。" % (labels, len(pids)),
+                "本单位对象：%s" % labels,
             ]
         )
         for pid in pids:
@@ -940,19 +1009,32 @@ def render_main_doc(case_name, arrest, pages_by_pid, date):
         lines.append("（无）")
     lines.append("")
 
-    # 六、附件索引：扫描一～五已产出的全部文本（含内嵌正文），只取 E 编号。
+    # 六、附件索引：扫描一～五已产出的全部文本（含内嵌正文），E 证据与 M
+    # 照片/证件分开索引（FR-015 / data-model §4）。
     produced = "\n".join(lines)
-    references = []
-    seen = set()
+    evidence_refs = []
+    material_refs = []
+    seen_e, seen_m = set(), set()
     for match in REFERENCE_RE.finditer(produced):
         reference = match.group(0)
-        if not reference.startswith("E") or reference in seen:
-            continue
-        seen.add(reference)
-        references.append(reference)
+        if reference.startswith("E"):
+            if reference not in seen_e:
+                seen_e.add(reference)
+                evidence_refs.append(reference)
+        elif reference.startswith("M"):
+            if reference not in seen_m:
+                seen_m.add(reference)
+                material_refs.append(reference)
     lines.extend(["## 六、附件索引", ""])
-    if references:
-        lines.extend("- %s" % reference for reference in references)
+    lines.extend(["**证据（E 编号）**", ""])
+    if evidence_refs:
+        lines.extend("- %s" % reference for reference in evidence_refs)
+    else:
+        lines.append("（无）")
+    lines.append("")
+    lines.extend(["**照片/证件（M 编号）**", ""])
+    if material_refs:
+        lines.extend("- %s" % reference for reference in material_refs)
     else:
         lines.append("（无）")
     lines.append("")

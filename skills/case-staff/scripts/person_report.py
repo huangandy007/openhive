@@ -45,7 +45,9 @@ try:
         archive_file_name,
         compute_gaps,
         load_arrest,
+        load_org,
         load_people,
+        load_plan,
         parse_archive,
         render_main_doc,
         render_object_page,
@@ -59,7 +61,9 @@ except ImportError:  # 直接以脚本方式执行时 scripts 不是包
         archive_file_name,
         compute_gaps,
         load_arrest,
+        load_org,
         load_people,
+        load_plan,
         parse_archive,
         render_main_doc,
         render_object_page,
@@ -672,7 +676,21 @@ def run_render(args):
                 relative,
                 "主档路径越出项目根：%s" % relative,
             )
-        text = render_main_doc(_case_name(root), arrest, pages_by_pid, date)
+        # FR-015：主档二、三、六段要读《抓捕方案》与组织架构台账。
+        try:
+            plan_rows = load_plan(root)
+            org_rows = load_org(root)
+        except LoadError as exc:
+            return 2, _render_error(exc.code, exc.file, exc.message, exc.line)
+        text = render_main_doc(
+            _case_name(root),
+            arrest,
+            pages_by_pid,
+            date,
+            plan_rows=plan_rows,
+            org_rows=org_rows,
+            people=people,
+        )
         # 主档不新增 warnings：缺口只来自各对象页（Ruling 28）。
         plans.append((relative, target, text, []))
 

@@ -2013,6 +2013,92 @@ class MainDocRenderTest(unittest.TestCase):
                 self.assertEqual(True, "- 案名：—" in lines)
 
 
+class MainDocSpecContentTest(unittest.TestCase):
+    """A-C2：主档二/三/四/六段必须落规格内容（FR-015 / SC-004）。"""
+
+    def _root(self, people=2):
+        root = make_case(people=people)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        return root
+
+    def _render_full(self, root):
+        code, _payload, stderr = call_render(
+            root, ["--date", MAIN_DATE, "--no-word"]
+        )
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        return read(root, "专案协同/07-抓捕筹备/05-人员研判报告.md")
+
+    def test_main_doc_action_overview_reads_plan(self):
+        root = self._root()
+        relative = "专案协同/07-抓捕筹备/01-抓捕方案.md"
+        text = read(root, relative).replace(
+            "| 行动时间 | | | |",
+            "| 行动时间 | 2026-12-10 凌晨 | 指挥员 | 异地同步 |",
+            1,
+        )
+        write_text(project_path(root, relative), text)
+
+        rendered = self._render_full(root)
+        lines = rendered.splitlines()
+
+        self.assertEqual(
+            True,
+            "| 行动时间 | 2026-12-10 凌晨 | 指挥员 | 异地同步 |" in lines,
+        )
+        self.assertEqual(False, "（详见《抓捕方案》行动要素表。）" in lines)
+
+    def test_main_doc_org_overview_and_object_distribution(self):
+        root = self._root()
+        relative = "专案协同/06-人员与组织/01-组织架构.md"
+        header = (
+            "| O编号 | 名称 | 类型 | 上级O | 涉及人员P | 备注 |\n"
+            "|---|---|---|---|---|---|\n"
+        )
+        text = read(root, relative).replace(
+            header,
+            header + "| O001 | 抓捕组 | 小组 |  | P001、P002 |  |\n",
+            1,
+        )
+        write_text(project_path(root, relative), text)
+
+        rendered = self._render_full(root)
+        lines = rendered.splitlines()
+
+        self.assertEqual(True, "| O001 | 抓捕组 | 小组 |  | P001、P002 |  |" in lines)
+        self.assertEqual(
+            True,
+            "对象分布：P001 张三（主犯，在逃）、P002 李四（从犯，在逃）（共 2 人）。"
+            in lines,
+        )
+        self.assertEqual(True, "**单位任务对照表**" in lines)
+
+    def test_main_doc_unit_task_line(self):
+        root = self._root()
+        rendered = self._render_full(root)
+        lines = rendered.splitlines()
+
+        self.assertEqual(
+            True,
+            "本单位任务：负责对象 P001 张三、P002 李四（共 2 人）。" in lines,
+        )
+
+    def test_main_doc_material_index(self):
+        root = self._root()
+        relative = "%s/P001-张三.md" % ARCHIVE_DIR
+        text = read(root, relative).replace(
+            "### 2.1 涉案事实摘要\n\n### 2.2 证据支撑",
+            "### 2.1 涉案事实摘要\n\n- 现场照片 M002。\n\n### 2.2 证据支撑",
+            1,
+        )
+        write_text(project_path(root, relative), text)
+
+        rendered = self._render_full(root)
+        lines = rendered.splitlines()
+
+        start = lines.index("**照片/证件（M 编号）**")
+        self.assertEqual(True, "- M002" in lines[start:], msg=lines[start:])
+
+
 # --- T011：render 写对象页 --------------------------------------------------
 
 OBJECT_DIR = "专案协同/07-抓捕筹备/04-对象资料"
