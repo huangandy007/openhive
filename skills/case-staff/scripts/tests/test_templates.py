@@ -513,6 +513,165 @@ class ThreeZoneTemplatesTest(unittest.TestCase):
         self.assertIn("scripts/digest.py", text)
 
 
+# 022 T009：完整文档契约（contract §1.3–§1.5 / data-model §4–§5）。
+# 只钉结构（标题、行数、表头、关键词、长度、禁用词），不逐字复制 47 条话术（research R8）。
+USAGE_GUIDE_SCENARIO_HEADER = ("场景", "你可以这样说", "AI 会先做什么")
+USAGE_GUIDE_PREFIX_HEADER = ("前缀", "含义", "用在哪")
+USAGE_GUIDE_PREFIX_HEADING = "编号速查"
+USAGE_GUIDE_PREFIXES = ("M", "E", "L", "T", "P", "O", "V", "C", "D", "Z", "F", "A")
+USAGE_GUIDE_BOUNDARY_GROUP = "八、边界与文件速查"
+USAGE_GUIDE_GROUPS = (
+    ("一、材料进来怎么处理", 7),
+    ("二、每天记动态", 5),
+    ("三、台账、人员与证据", 10),
+    ("四、研判与法律适用", 7),
+    ("五、阶段、时限与自检", 5),
+    ("六、抓捕筹备、收网与报告", 7),
+    ("七、收口、变更与刷新", 6),
+    (USAGE_GUIDE_BOUNDARY_GROUP, 0),
+)
+
+# 每组至少命中一组关键词；组内多个候选按「或」判定（brief 的 `/` 裁定）。
+USAGE_GUIDE_KEYWORDS = {
+    "一、材料进来怎么处理": (
+        ("扫描",),
+        ("归档",),
+        ("99-其他",),
+        ("摘录",),
+        ("文书",),
+        ("解析",),
+        ("状态",),
+    ),
+    "二、每天记动态": (
+        ("今日动态",),
+        ("会议",),
+        ("沟通",),
+        ("原始记录",),
+        ("补记", "汇总"),
+    ),
+    "三、台账、人员与证据": (
+        ("人员",),
+        ("档案",),
+        ("组织",),
+        ("线索",),
+        ("任务",),
+        ("印证",),
+        ("证据",),
+        ("F 清单",),
+        ("命名",),
+        ("新建目录",),
+    ),
+    "四、研判与法律适用": (
+        ("专题",),
+        ("研判报告",),
+        ("回写",),
+        ("复核",),
+        ("法律依据",),
+        ("适用分析",),
+        ("过期",),
+    ),
+    "五、阶段、时限与自检": (
+        ("阶段",),
+        ("法制审核",),
+        ("时限",),
+        ("移送前",),
+        ("校验",),
+    ),
+    "六、抓捕筹备、收网与报告": (
+        ("抓捕对象",),
+        ("方案", "编组"),
+        ("资料发放",),
+        ("讯问",),
+        ("收网", "案后"),
+        ("人员研判报告",),
+        ("Markdown",),
+    ),
+    "七、收口、变更与刷新": (
+        ("收口",),
+        ("清工作区",),
+        ("重跑",),
+        ("收口后核对",),
+        ("变更",),
+        ("刷新",),
+    ),
+    USAGE_GUIDE_BOUNDARY_GROUP: (
+        ("先清单后落账", "清单"),
+        ("删除确认", "单独确认", "删除、覆盖"),
+        ("不定罪", "不定罪名"),
+        ("材料只读",),
+        ("台账唯一源", "台账是唯一源", "唯一源"),
+        ("脚本失败明说", "脚本跑不了", "跑不了会明说"),
+    ),
+}
+
+# 第八组七条硬边界：每条是若干「或」关键词组，全部命中才算覆盖语义。
+USAGE_GUIDE_HARD_BOUNDARIES = (
+    (
+        "先清单后落账",
+        (("先清单后落账", "清单"), ("落账", "才落", "可以")),
+    ),
+    (
+        "删除/覆盖/移动单独确认且材料只读",
+        (("删除",), ("覆盖",), ("移动",), ("单独确认",), ("材料只读",)),
+    ),
+    (
+        "不替人决定抓谁、不定罪名",
+        (("不定罪", "不定罪名"), ("不能当证据", "不是证据")),
+    ),
+    (
+        "已签发文档不改原文、变更只进变更日志",
+        (("不改原文",), ("变更日志",)),
+    ),
+    (
+        "台账唯一源、派生内容只改托管块",
+        (("台账是唯一源", "台账唯一源"), ("托管块",)),
+    ),
+    (
+        "不内置法律全文",
+        (("不内置法律全文", "法律全文"),),
+    ),
+    (
+        "脚本跑不了会明说",
+        (("脚本跑不了", "脚本失败明说", "跑不了会明说", "不谎称"),),
+    ),
+)
+
+# 第八组文件速查至少这 10 项（contract §1.5）。
+USAGE_GUIDE_FILE_INDEX = (
+    "案件信息.md",
+    "材料/00-材料登记表.md",
+    "证据/证据索引.md",
+    "研判/00-研判索引.md",
+    "专案协同/",
+    "法律适用/00-索引.md",
+    "变更日志.md",
+    "01-展示区/案件索引.md",
+    "01-展示区/看板.html",
+    "00-工作区/",
+)
+
+USAGE_GUIDE_FORBIDDEN_STATE_WORDS = (
+    "未入队",
+    "排队中",
+    "解析中",
+    "已解析",
+    "有问题",
+    "已跳过",
+)
+USAGE_GUIDE_FORBIDDEN_SECOND_CUT = ("单位分册", "冻结发放版", "finalize")
+USAGE_GUIDE_MAX_FULL_CHARS = 4000
+
+
+def _missing_keyword_requirements(text, requirements):
+    """返回未命中的关键词组（每组是若干候选，命中其一即算命中）。"""
+    missing = []
+    for alternatives in requirements:
+        if any(alternative in text for alternative in alternatives):
+            continue
+        missing.append(" 或 ".join(alternatives))
+    return missing
+
+
 class UsageGuideTest(unittest.TestCase):
     """T005：022《使用说明》首屏契约（contract §1.2 / design §4.2）。
 
@@ -607,6 +766,213 @@ class UsageGuideTest(unittest.TestCase):
             self.MAX_FIRST_SCREEN_CHARS,
             "首屏非空白字符 %d 超过 %d" % (length, self.MAX_FIRST_SCREEN_CHARS),
         )
+
+    # ---- T009：完整文档契约（contract §1.3–§1.5）----
+
+    def test_numbering_quick_reference_has_one_section_with_twelve_prefixes(self):
+        text = _read(self.TEMPLATE)
+        headings = _headings(text)
+        self.assertEqual(
+            1,
+            headings.count(USAGE_GUIDE_PREFIX_HEADING),
+            "`## %s` 应恰好一个，实得 %d；全部二级标题：%r"
+            % (USAGE_GUIDE_PREFIX_HEADING, headings.count(USAGE_GUIDE_PREFIX_HEADING), headings),
+        )
+        self.assertIn(self.COACH_HEADING, headings, "缺少首屏小节：%s" % self.COACH_HEADING)
+        self.assertIn(
+            USAGE_GUIDE_GROUPS[0][0], headings,
+            "缺少第一组：%s" % USAGE_GUIDE_GROUPS[0][0],
+        )
+        prefix_index = headings.index(USAGE_GUIDE_PREFIX_HEADING)
+        self.assertLess(
+            headings.index(self.COACH_HEADING),
+            prefix_index,
+            "编号速查必须位于首屏之后",
+        )
+        self.assertLess(
+            prefix_index,
+            headings.index(USAGE_GUIDE_GROUPS[0][0]),
+            "编号速查必须位于八组之前",
+        )
+
+        section = _section_text(text, USAGE_GUIDE_PREFIX_HEADING)
+        tables = [
+            (header, separator, rows)
+            for header, separator, rows in _table_blocks(section)
+            if tuple(header) == USAGE_GUIDE_PREFIX_HEADER
+        ]
+        self.assertEqual(
+            1,
+            len(tables),
+            "`## %s` 内应有且只有一张表头为 %r 的表，实得 %d 张"
+            % (USAGE_GUIDE_PREFIX_HEADING, USAGE_GUIDE_PREFIX_HEADER, len(tables)),
+        )
+        _header, separator, rows = tables[0]
+        self.assertEqual(
+            len(USAGE_GUIDE_PREFIX_HEADER),
+            len(separator),
+            "编号速查分隔行列数：%r" % (separator,),
+        )
+        self.assertEqual(12, len(rows), "编号速查数据行数应为 12，实得 %d" % len(rows))
+        prefixes = [row[0] for row in rows]
+        self.assertEqual(
+            set(USAGE_GUIDE_PREFIXES),
+            set(prefixes),
+            "编号速查前缀不符：缺 %r，多 %r"
+            % (
+                sorted(set(USAGE_GUIDE_PREFIXES) - set(prefixes)),
+                sorted(set(prefixes) - set(USAGE_GUIDE_PREFIXES)),
+            ),
+        )
+        for index, row in enumerate(rows, start=1):
+            self.assertEqual(3, len(row), "编号速查第 %d 行列数：%r" % (index, row))
+            for column, cell in enumerate(row):
+                self.assertTrue(
+                    cell,
+                    "编号速查第 %d 行第 %d 列为空：%r" % (index, column + 1, row),
+                )
+
+    def test_group_headings_are_exactly_the_eight_contract_sections_in_order(self):
+        headings = _headings(_read(self.TEMPLATE))
+        expected = [
+            self.ONBOARDING_HEADING,
+            self.COACH_HEADING,
+            USAGE_GUIDE_PREFIX_HEADING,
+        ] + [title for title, _count in USAGE_GUIDE_GROUPS]
+        unexpected = [heading for heading in headings if heading not in set(expected)]
+        self.assertEqual(
+            [],
+            unexpected,
+            "出现契约外的二级小节：%r" % (unexpected,),
+        )
+        self.assertEqual(
+            expected,
+            headings,
+            "二级小节顺序/数量不符：期望 %r，实得 %r" % (expected, headings),
+        )
+
+    def test_each_scenario_group_has_one_table_with_the_exact_header(self):
+        text = _read(self.TEMPLATE)
+        for title, _count in USAGE_GUIDE_GROUPS:
+            with self.subTest(group=title):
+                section = _section_text(text, title)
+                tables = [
+                    (header, separator, rows)
+                    for header, separator, rows in _table_blocks(section)
+                    if tuple(header) == USAGE_GUIDE_SCENARIO_HEADER
+                ]
+                expected = 0 if title == USAGE_GUIDE_BOUNDARY_GROUP else 1
+                self.assertEqual(
+                    expected,
+                    len(tables),
+                    "「%s」应有 %d 张表头为 %r 的场景表，实得 %d 张"
+                    % (title, expected, USAGE_GUIDE_SCENARIO_HEADER, len(tables)),
+                )
+                for _header, separator, _rows in tables:
+                    self.assertEqual(
+                        len(USAGE_GUIDE_SCENARIO_HEADER),
+                        len(separator),
+                        "「%s」场景表分隔行列数：%r" % (title, separator),
+                    )
+
+    def test_scenario_row_counts_match_the_contract_and_total_47(self):
+        text = _read(self.TEMPLATE)
+        total = 0
+        for title, expected_count in USAGE_GUIDE_GROUPS:
+            with self.subTest(group=title):
+                section = _section_text(text, title)
+                rows = _table_after_header(section, USAGE_GUIDE_SCENARIO_HEADER)
+                if title == USAGE_GUIDE_BOUNDARY_GROUP:
+                    self.assertEqual(
+                        None,
+                        rows,
+                        "「%s」不应有场景表，实得 %r 行" % (title, rows),
+                    )
+                    continue
+                self.assertIsNotNone(rows, "「%s」缺少场景表" % title)
+                self.assertEqual(
+                    expected_count,
+                    len(rows),
+                    "「%s」场景行数应为 %d，实得 %d" % (title, expected_count, len(rows)),
+                )
+                total += len(rows)
+        self.assertEqual(47, total, "场景行数合计应为 47，实得 %d" % total)
+
+    def test_every_scenario_row_has_three_non_empty_cells(self):
+        text = _read(self.TEMPLATE)
+        for title, _count in USAGE_GUIDE_GROUPS:
+            if title == USAGE_GUIDE_BOUNDARY_GROUP:
+                continue
+            with self.subTest(group=title):
+                section = _section_text(text, title)
+                rows = _table_after_header(section, USAGE_GUIDE_SCENARIO_HEADER)
+                self.assertIsNotNone(rows, "「%s」缺少场景表" % title)
+                for index, row in enumerate(rows, start=1):
+                    self.assertEqual(
+                        3,
+                        len(row),
+                        "「%s」第 %d 行列数应为 3：%r" % (title, index, row),
+                    )
+                    for column, cell in enumerate(row):
+                        self.assertTrue(
+                            cell,
+                            "「%s」第 %d 行第 %d 列为空：%r"
+                            % (title, index, column + 1, row),
+                        )
+
+    def test_each_scenario_group_covers_its_topic_keywords(self):
+        text = _read(self.TEMPLATE)
+        for title, requirements in USAGE_GUIDE_KEYWORDS.items():
+            with self.subTest(group=title):
+                section = _section_text(text, title)
+                missing = _missing_keyword_requirements(section, requirements)
+                self.assertEqual(
+                    [],
+                    missing,
+                    "「%s」缺少主题关键词：%s" % (title, "；".join(missing)),
+                )
+
+    def test_group_eight_covers_the_seven_hard_boundaries(self):
+        section = _section_text(_read(self.TEMPLATE), USAGE_GUIDE_BOUNDARY_GROUP)
+        for label, requirements in USAGE_GUIDE_HARD_BOUNDARIES:
+            with self.subTest(boundary=label):
+                missing = _missing_keyword_requirements(section, requirements)
+                self.assertEqual(
+                    [],
+                    missing,
+                    "第八组未覆盖硬边界「%s」：缺 %s" % (label, "；".join(missing)),
+                )
+
+    def test_group_eight_file_index_lists_the_ten_required_paths(self):
+        section = _section_text(_read(self.TEMPLATE), USAGE_GUIDE_BOUNDARY_GROUP)
+        missing = [path for path in USAGE_GUIDE_FILE_INDEX if path not in section]
+        self.assertEqual(
+            [],
+            missing,
+            "第八组文件速查缺少 %d 项：%r" % (len(missing), missing),
+        )
+
+    def test_full_document_is_at_most_4000_non_whitespace_characters(self):
+        text = _read(self.TEMPLATE)
+        length = len("".join(text.split()))
+        self.assertLessEqual(
+            length,
+            USAGE_GUIDE_MAX_FULL_CHARS,
+            "全文非空白字符 %d 超过 %d" % (length, USAGE_GUIDE_MAX_FULL_CHARS),
+        )
+
+    def test_usage_guide_has_no_forbidden_literals(self):
+        text = _read(self.TEMPLATE)
+        article = LEGAL_ARTICLE.search(text)
+        self.assertEqual(
+            False,
+            bool(article),
+            "使用说明含法律条文正文：%r" % (article,),
+        )
+        for word in USAGE_GUIDE_FORBIDDEN_STATE_WORDS:
+            self.assertNotIn(word, text, "使用说明出现平台状态字面量：%s" % word)
+        for word in USAGE_GUIDE_FORBIDDEN_SECOND_CUT:
+            self.assertNotIn(word, text, "使用说明出现未交付入口：%s" % word)
 
 
 if __name__ == "__main__":
