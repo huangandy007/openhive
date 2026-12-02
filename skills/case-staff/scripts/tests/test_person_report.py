@@ -423,6 +423,50 @@ class Migrate8To10Test(unittest.TestCase):
         actual = [tuple(row[column] for column in HEADER_10) for row in table.rows]
         self.assertEqual(expected, actual)
 
+    def test_migrate_distinct_related_and_note_not_swapped(self):
+        # 夹具默认 关联L/E 与 备注 都是空串，两列交换也不可见；这里给两列
+        # 不同的非空值，钉死升级后的位置（交换 = 数据错位，破坏性错误）。
+        root = make_case(people=1)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        _downgrade_to_8(root)
+        ledger = project_path(root, P_LEDGER)
+        lines = read(root, P_LEDGER).splitlines()
+        old_row = "| P001 | 张三 | 嫌疑人 | 主犯 | 某单位 | 在逃 | L001/E001 | 备注甲 |"
+        hits = 0
+        for index, line in enumerate(lines):
+            cells = tables.split_cells(line)
+            if cells is not None and cells[0] == "P001":
+                lines[index] = old_row
+                hits += 1
+        self.assertEqual(1, hits)
+        write_text(ledger, "\n".join(lines) + "\n")
+
+        code, payload, stderr = call_migrate(root)
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual(True, payload["ok"])
+
+        table = tables.find_table(read(root, P_LEDGER), HEADER_10)
+        self.assertIsNotNone(table)
+        rows = [tuple(row[column] for column in HEADER_10) for row in table.rows]
+        # 逐列相等：别名 / 对象页两列插入空串，关联L/E 与 备注 各归原位。
+        self.assertEqual(
+            [
+                (
+                    "P001",
+                    "张三",
+                    "",
+                    "嫌疑人",
+                    "主犯",
+                    "某单位",
+                    "在逃",
+                    "L001/E001",
+                    "",
+                    "备注甲",
+                )
+            ],
+            rows,
+        )
+
     def test_migrate_idempotent(self):
         root = make_case(people=1)
         self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
