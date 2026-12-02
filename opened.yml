@@ -1,0 +1,374 @@
+- generic [ref=f2e1]:
+  - generic [ref=f2e4]:
+    - banner [ref=f2e5]:
+      - generic [ref=f2e9]:
+        - generic [ref=f2e10]:
+          - generic [ref=f2e14]: OpenHive
+          - generic [ref=f2e15]: 蜂巢
+        - generic [ref=f2e16]:
+          - button "会话搜索" [pressed] [ref=f2e18] [cursor=pointer]
+          - button "站内信" [ref=f2e23] [cursor=pointer]
+          - button "全屏" [ref=f2e29] [cursor=pointer]
+          - button "张三 的账户菜单" [ref=f2e36] [cursor=pointer]:
+            - generic [ref=f2e37]: 张
+            - generic [ref=f2e38]:
+              - generic [ref=f2e39]: 张三
+              - generic [ref=f2e40]: "警号: 020601"
+    - main [ref=f2e41]:
+      - generic [ref=f2e44]:
+        - generic [ref=f2e45]:
+          - button "项目管理" [pressed] [ref=f2e47] [cursor=pointer]
+          - button "AI 资产" [ref=f2e54] [cursor=pointer]
+          - button "AI 会话" [pressed] [ref=f2e60] [cursor=pointer]
+          - button "话单分析" [ref=f2e67] [cursor=pointer]
+          - button "资金分析" [ref=f2e73] [cursor=pointer]
+          - button "系统设置" [ref=f2e81] [cursor=pointer]
+        - generic [ref=f2e86]:
+          - complementary [ref=f2e88]:
+            - generic [ref=f2e90]:
+              - generic [ref=f2e91]:
+                - generic [ref=f2e92]: 112902专案助手
+                - button "切换项目" [ref=f2e94] [cursor=pointer]
+                - button "新建项目" [ref=f2e100] [cursor=pointer]
+              - generic [ref=f2e105]:
+                - tablist "左栏视图" [ref=f2e106]:
+                  - tab "会话" [ref=f2e107] [cursor=pointer]
+                  - tab "文件" [selected] [ref=f2e108] [cursor=pointer]
+                  - tab "能力 1" [ref=f2e109] [cursor=pointer]
+                - tabpanel "文件" [ref=f2e110]:
+                  - button "查看数据源档案" [ref=f2e112]
+                  - generic [ref=f2e115]:
+                    - generic [ref=f2e116]:
+                      - textbox "搜索文件" [ref=f2e123]
+                      - button "全部收缩" [ref=f2e125]
+                      - button "全部展开" [ref=f2e130]
+                      - button "新建" [ref=f2e135]
+                      - button "重命名" [ref=f2e1206]
+                      - button "删除" [ref=f2e1210]
+                    - generic [ref=f2e1087]:
+                      - text: 已解析 0 / 42
+                      - button "扫描 / 重跑" [ref=f2e1088]
+                    - tree [ref=f2e1089]:
+                      - treeitem "展开 00-工作区" [ref=f2e1420] [cursor=pointer]:
+                        - button "展开" [ref=f2e1422]
+                        - generic [ref=f2e1428]: 00-工作区
+                      - treeitem "收起 01-展示区" [expanded] [ref=f2e1430] [cursor=pointer]:
+                        - button "收起" [ref=f2e1432]
+                        - generic [ref=f2e1438]: 01-展示区
+                      - treeitem "案件索引.md" [ref=f2e1440] [cursor=pointer]
+                      - treeitem "看板.html" [active] [selected] [ref=f2e1445] [cursor=pointer]
+                      - treeitem "展开 材料" [ref=f2e1450] [cursor=pointer]:
+                        - button "展开" [ref=f2e1452]
+                        - generic [ref=f2e1458]: 材料
+                      - treeitem "展开 法律适用" [ref=f2e1460] [cursor=pointer]:
+                        - button "展开" [ref=f2e1462]
+                        - generic [ref=f2e1468]: 法律适用
+                      - treeitem "展开 文书" [ref=f2e1470] [cursor=pointer]:
+                        - button "展开" [ref=f2e1472]
+                        - generic [ref=f2e1478]: 文书
+                      - treeitem "展开 研判" [ref=f2e1480] [cursor=pointer]:
+                        - button "展开" [ref=f2e1482]
+                        - generic [ref=f2e1488]: 研判
+                      - treeitem "展开 摘录" [ref=f2e1490] [cursor=pointer]:
+                        - button "展开" [ref=f2e1492]
+                        - generic [ref=f2e1498]: 摘录
+                      - treeitem "展开 侦查" [ref=f2e1500] [cursor=pointer]:
+                        - button "展开" [ref=f2e1502]
+                        - generic [ref=f2e1508]: 侦查
+                      - treeitem "展开 证据" [ref=f2e1510] [cursor=pointer]:
+                        - button "展开" [ref=f2e1512]
+                        - generic [ref=f2e1518]: 证据
+                      - treeitem "展开 专案协同" [ref=f2e1520] [cursor=pointer]:
+                        - button "展开" [ref=f2e1522]
+                        - generic [ref=f2e1528]: 专案协同
+                      - treeitem "案件信息.md" [ref=f2e1530] [cursor=pointer]
+                      - treeitem "变更日志.md" [ref=f2e1535] [cursor=pointer]
+                      - treeitem "AGENTS.md" [ref=f2e1540] [cursor=pointer]
+              - group "MinIO 备份" [ref=f2e144]:
+                - button "MinIO 备份 · 3759 个文件" [ref=f2e1214] [cursor=pointer]:
+                  - generic [ref=f2e151]: MinIO 备份
+                  - generic [ref=f2e1215]: · 3759 个文件
+          - generic [ref=f2e162]:
+            - button "分屏" [ref=f2e166]
+            - generic [ref=f2e1205]:
+              - heading "案件索引 · 专案测试" [level=1] [ref=f2e1216]
+              - blockquote [ref=f2e1217]:
+                - paragraph [ref=f2e1218]: 生成于 2026-11-30 08:35 ｜ 数据基准 2026-11-30 08:35 ｜ 由 scripts/digest.py 生成，请勿手改 任一台账比本页新 → 说「刷新索引」，先刷新再看
+              - heading "一、家里有什么" [level=2] [ref=f2e1219]
+              - table [ref=f2e1220]:
+                - rowgroup [ref=f2e1221]:
+                  - row [ref=f2e1222]:
+                    - columnheader "区" [ref=f2e1223]
+                    - columnheader "数量" [ref=f2e1224]
+                    - columnheader "构成" [ref=f2e1225]
+                    - columnheader "入口" [ref=f2e1226]
+                - rowgroup [ref=f2e1227]:
+                  - row [ref=f2e1228]:
+                    - cell "材料" [ref=f2e1229]
+                    - cell "14 份" [ref=f2e1230]
+                    - cell "待归档 0 / 已归档 0 / 待归类 14" [ref=f2e1231]
+                    - cell [ref=f2e1232]:
+                      - link [ref=f2e1233] [cursor=pointer]:
+                        - /url: ../%E6%9D%90%E6%96%99/00-%E6%9D%90%E6%96%99%E7%99%BB%E8%AE%B0%E8%A1%A8.md
+                        - code [ref=f2e1234]: 材料/00-材料登记表.md
+                  - row [ref=f2e1235]:
+                    - cell "证据" [ref=f2e1236]
+                    - cell "0 份" [ref=f2e1237]
+                    - cell "草稿 0 / 已确认 0 / 已排除 0" [ref=f2e1238]
+                    - cell [ref=f2e1239]:
+                      - link [ref=f2e1240] [cursor=pointer]:
+                        - /url: ../%E8%AF%81%E6%8D%AE/%E8%AF%81%E6%8D%AE%E7%B4%A2%E5%BC%95.md
+                        - code [ref=f2e1241]: 证据/证据索引.md
+                  - row [ref=f2e1242]:
+                    - cell "研判" [ref=f2e1243]
+                    - cell "0 条" [ref=f2e1244]
+                    - cell "新发现 0 / 分析中 0 / 已证实 0 / 已排除 0 / 待补证 0" [ref=f2e1245]
+                    - cell [ref=f2e1246]:
+                      - link [ref=f2e1247] [cursor=pointer]:
+                        - /url: ../%E7%A0%94%E5%88%A4/00-%E7%A0%94%E5%88%A4%E7%B4%A2%E5%BC%95.md
+                        - code [ref=f2e1248]: 研判/00-研判索引.md
+                  - row [ref=f2e1249]:
+                    - cell "线索" [ref=f2e1250]
+                    - cell "12 条" [ref=f2e1251]
+                    - cell "待核查 12 / 核查中 0 / 已证实 0 / 已排除 0 / 转研判 0" [ref=f2e1252]
+                    - cell [ref=f2e1253]:
+                      - link [ref=f2e1254] [cursor=pointer]:
+                        - /url: ../%E4%B8%93%E6%A1%88%E5%8D%8F%E5%90%8C/04-%E7%BA%BF%E7%B4%A2%E6%B5%81%E8%BD%AC/00-%E7%BA%BF%E7%B4%A2%E5%8F%B0%E8%B4%A6.md
+                        - code [ref=f2e1255]: 专案协同/04-线索流转/00-线索台账.md
+                  - row [ref=f2e1256]:
+                    - cell "印证" [ref=f2e1257]
+                    - cell "0 条" [ref=f2e1258]
+                    - cell "证实 0 / 证伪 0 / 部分证实 0" [ref=f2e1259]
+                    - cell [ref=f2e1260]:
+                      - link [ref=f2e1261] [cursor=pointer]:
+                        - /url: ../%E4%B8%93%E6%A1%88%E5%8D%8F%E5%90%8C/05-%E5%8D%B0%E8%AF%81%E6%A0%B8%E5%AE%9E/00-%E5%8D%B0%E8%AF%81%E5%8F%B0%E8%B4%A6.md
+                        - code [ref=f2e1262]: 专案协同/05-印证核实/00-印证台账.md
+                  - row [ref=f2e1263]:
+                    - cell "任务" [ref=f2e1264]
+                    - cell "6 条" [ref=f2e1265]
+                    - cell "待办 6 / 进行中 0 / 已完成 0 / 已取消 0" [ref=f2e1266]
+                    - cell [ref=f2e1267]:
+                      - link [ref=f2e1268] [cursor=pointer]:
+                        - /url: ../%E4%B8%93%E6%A1%88%E5%8D%8F%E5%90%8C/03-%E4%BB%BB%E5%8A%A1%E7%9B%AF%E5%8A%9E/00-%E4%BB%BB%E5%8A%A1%E5%8F%B0%E8%B4%A6.md
+                        - code [ref=f2e1269]: 专案协同/03-任务盯办/00-任务台账.md
+                  - row [ref=f2e1270]:
+                    - cell "人员" [ref=f2e1271]
+                    - cell "15 人" [ref=f2e1272]
+                    - cell "在逃 0 / 已到案 0 / 已处理 0 / 待定 15" [ref=f2e1273]
+                    - cell [ref=f2e1274]:
+                      - link [ref=f2e1275] [cursor=pointer]:
+                        - /url: ../%E4%B8%93%E6%A1%88%E5%8D%8F%E5%90%8C/06-%E4%BA%BA%E5%91%98%E4%B8%8E%E7%BB%84%E7%BB%87/00-%E4%BA%BA%E5%91%98%E5%8F%B0%E8%B4%A6.md
+                        - code [ref=f2e1276]: 专案协同/06-人员与组织/00-人员台账.md
+                  - row [ref=f2e1277]:
+                    - cell "摘录" [ref=f2e1278]
+                    - cell "0 条" [ref=f2e1279]
+                    - cell "草稿 0 / 已核对 0" [ref=f2e1280]
+                    - cell [ref=f2e1281]:
+                      - link [ref=f2e1282] [cursor=pointer]:
+                        - /url: ../%E6%91%98%E5%BD%95/00-%E6%9D%90%E6%96%99%E6%91%98%E5%BD%95%E5%8F%B0%E8%B4%A6.md
+                        - code [ref=f2e1283]: 摘录/00-材料摘录台账.md
+                  - row [ref=f2e1284]:
+                    - cell "文书" [ref=f2e1285]
+                    - cell "0 份" [ref=f2e1286]
+                    - cell "报捕 0 / 起诉 0 / 内部审批 0" [ref=f2e1287]
+                    - cell [ref=f2e1288]:
+                      - link [ref=f2e1289] [cursor=pointer]:
+                        - /url: ../%E6%96%87%E4%B9%A6/00-%E6%96%87%E4%B9%A6%E7%99%BB%E8%AE%B0%E8%A1%A8.md
+                        - code [ref=f2e1290]: 文书/00-文书登记表.md
+                  - row [ref=f2e1291]:
+                    - cell "工作区" [ref=f2e1292]
+                    - cell "0 个文件夹" [ref=f2e1293]
+                    - cell "无" [ref=f2e1294]
+                    - cell [ref=f2e1295]:
+                      - code [ref=f2e1296]: 00-工作区/
+              - heading "二、要你处理" [level=2] [ref=f2e1297]
+              - paragraph [ref=f2e1298]:
+                - text: 待决策 0 ｜ 逾期任务 0 ｜ 待核查线索 12 ｜ 待归档材料 0 ｜ 待收口 0 → 详情见
+                - link [ref=f2e1299] [cursor=pointer]:
+                  - /url: ../%E4%B8%93%E6%A1%88%E5%8D%8F%E5%90%8C/00-%E5%8D%8F%E5%90%8C%E5%8F%B0%E8%B4%A6.md
+                  - code [ref=f2e1300]: 专案协同/00-协同台账.md
+              - heading "三、专题主线" [level=2] [ref=f2e1301]
+              - table [ref=f2e1302]:
+                - rowgroup [ref=f2e1303]:
+                  - row [ref=f2e1304]:
+                    - columnheader "专题" [ref=f2e1305]
+                    - columnheader "目的" [ref=f2e1306]
+                    - columnheader "状态" [ref=f2e1307]
+                    - columnheader "产物" [ref=f2e1308]
+                    - columnheader "最近" [ref=f2e1309]
+              - heading "四、最近变动（按日期倒序，最多 10 条）" [level=2] [ref=f2e1310]
+              - list [ref=f2e1311]:
+                - listitem [ref=f2e1312]:
+                  - text: 2026-11-29 M014
+                  - link "085e9858efc3a958f88598a3c@wx.tenpay.com.xlsx" [ref=f2e1313] [cursor=pointer]:
+                    - /url: mailto:085e9858efc3a958f88598a3c@wx.tenpay.com.xlsx
+                  - text: （待归类）
+                - listitem [ref=f2e1314]:
+                  - text: 2026-11-29 M013
+                  - link "085e9858ed771a4406da2d0eb@wx.tenpay.com.xlsx" [ref=f2e1315] [cursor=pointer]:
+                    - /url: mailto:085e9858ed771a4406da2d0eb@wx.tenpay.com.xlsx
+                  - text: （待归类）
+                - listitem [ref=f2e1316]:
+                  - text: 2026-11-29 M012
+                  - link "085e9858eca1256800ff14bc4@wx.tenpay.com.xlsx" [ref=f2e1317] [cursor=pointer]:
+                    - /url: mailto:085e9858eca1256800ff14bc4@wx.tenpay.com.xlsx
+                  - text: （待归类）
+                - listitem [ref=f2e1318]:
+                  - text: 2026-11-29 M011
+                  - link "085e9858eab3789ba81b8245a@wx.tenpay.com.xlsx" [ref=f2e1319] [cursor=pointer]:
+                    - /url: mailto:085e9858eab3789ba81b8245a@wx.tenpay.com.xlsx
+                  - text: （待归类）
+                - listitem [ref=f2e1320]:
+                  - text: 2026-11-29 M010
+                  - link "085e9858e942bd13e9b4d5431@wx.tenpay.com.xlsx" [ref=f2e1321] [cursor=pointer]:
+                    - /url: mailto:085e9858e942bd13e9b4d5431@wx.tenpay.com.xlsx
+                  - text: （待归类）
+                - listitem [ref=f2e1322]:
+                  - text: 2026-11-29 M009
+                  - link "085e9858e9361bfb917752798@wx.tenpay.com.xlsx" [ref=f2e1323] [cursor=pointer]:
+                    - /url: mailto:085e9858e9361bfb917752798@wx.tenpay.com.xlsx
+                  - text: （待归类）
+                - listitem [ref=f2e1324]:
+                  - text: 2026-11-29 M008
+                  - link "085e9858e90dc557acd8de041@wx.tenpay.com.xlsx" [ref=f2e1325] [cursor=pointer]:
+                    - /url: mailto:085e9858e90dc557acd8de041@wx.tenpay.com.xlsx
+                  - text: （待归类）
+                - listitem [ref=f2e1326]:
+                  - text: 2026-11-29 M007
+                  - link "085e9858e90457528f42e1a9f@wx.tenpay.com.xlsx" [ref=f2e1327] [cursor=pointer]:
+                    - /url: mailto:085e9858e90457528f42e1a9f@wx.tenpay.com.xlsx
+                  - text: （待归类）
+                - listitem [ref=f2e1328]:
+                  - text: 2026-11-29 M006
+                  - link "085e9858e85f3aabe0d7817cf@wx.tenpay.com.xlsx" [ref=f2e1329] [cursor=pointer]:
+                    - /url: mailto:085e9858e85f3aabe0d7817cf@wx.tenpay.com.xlsx
+                  - text: （待归类）
+                - listitem [ref=f2e1330]:
+                  - text: 2026-11-29 M005
+                  - link "085e9858e777afbf5d64ca4a6@wx.tenpay.com.xlsx" [ref=f2e1331] [cursor=pointer]:
+                    - /url: mailto:085e9858e777afbf5d64ca4a6@wx.tenpay.com.xlsx
+                  - text: （待归类）
+              - heading "五、人员速览" [level=2] [ref=f2e1332]
+              - table [ref=f2e1333]:
+                - rowgroup [ref=f2e1334]:
+                  - row [ref=f2e1335]:
+                    - columnheader "人" [ref=f2e1336]
+                    - columnheader "状态" [ref=f2e1337]
+                    - columnheader "关联 E" [ref=f2e1338]
+                    - columnheader "关联 L" [ref=f2e1339]
+                - rowgroup [ref=f2e1340]:
+                  - row [ref=f2e1341]:
+                    - cell "P001 潘润平" [ref=f2e1342]
+                    - cell "待定" [ref=f2e1343]
+                    - cell "0" [ref=f2e1344]
+                    - cell "2" [ref=f2e1345]
+                  - row [ref=f2e1346]:
+                    - cell "P002 许吉" [ref=f2e1347]
+                    - cell "待定" [ref=f2e1348]
+                    - cell "0" [ref=f2e1349]
+                    - cell "2" [ref=f2e1350]
+                  - row [ref=f2e1351]:
+                    - cell "P003 王志创" [ref=f2e1352]
+                    - cell "待定" [ref=f2e1353]
+                    - cell "0" [ref=f2e1354]
+                    - cell "1" [ref=f2e1355]
+                  - row [ref=f2e1356]:
+                    - cell "P004 母冬" [ref=f2e1357]
+                    - cell "待定" [ref=f2e1358]
+                    - cell "0" [ref=f2e1359]
+                    - cell "2" [ref=f2e1360]
+                  - row [ref=f2e1361]:
+                    - cell "P005 余俊鹏" [ref=f2e1362]
+                    - cell "待定" [ref=f2e1363]
+                    - cell "0" [ref=f2e1364]
+                    - cell "2" [ref=f2e1365]
+                  - row [ref=f2e1366]:
+                    - cell "P006 彭新建" [ref=f2e1367]
+                    - cell "待定" [ref=f2e1368]
+                    - cell "0" [ref=f2e1369]
+                    - cell "2" [ref=f2e1370]
+                  - row [ref=f2e1371]:
+                    - cell "P007 黄茜茜" [ref=f2e1372]
+                    - cell "待定" [ref=f2e1373]
+                    - cell "0" [ref=f2e1374]
+                    - cell "2" [ref=f2e1375]
+                  - row [ref=f2e1376]:
+                    - cell "P008 杨永红" [ref=f2e1377]
+                    - cell "待定" [ref=f2e1378]
+                    - cell "0" [ref=f2e1379]
+                    - cell "1" [ref=f2e1380]
+                  - row [ref=f2e1381]:
+                    - cell "P009 邹湘榆" [ref=f2e1382]
+                    - cell "待定" [ref=f2e1383]
+                    - cell "0" [ref=f2e1384]
+                    - cell "1" [ref=f2e1385]
+                  - row [ref=f2e1386]:
+                    - cell "P010 王家盛" [ref=f2e1387]
+                    - cell "待定" [ref=f2e1388]
+                    - cell "0" [ref=f2e1389]
+                    - cell "3" [ref=f2e1390]
+                  - row [ref=f2e1391]:
+                    - cell "P011 张静" [ref=f2e1392]
+                    - cell "待定" [ref=f2e1393]
+                    - cell "0" [ref=f2e1394]
+                    - cell "1" [ref=f2e1395]
+                  - row [ref=f2e1396]:
+                    - cell "P012 傅文祥" [ref=f2e1397]
+                    - cell "待定" [ref=f2e1398]
+                    - cell "0" [ref=f2e1399]
+                    - cell "1" [ref=f2e1400]
+                  - row [ref=f2e1401]:
+                    - cell "P013 尼新建" [ref=f2e1402]
+                    - cell "待定" [ref=f2e1403]
+                    - cell "0" [ref=f2e1404]
+                    - cell "1" [ref=f2e1405]
+                  - row [ref=f2e1406]:
+                    - cell "P014 王康" [ref=f2e1407]
+                    - cell "待定" [ref=f2e1408]
+                    - cell "0" [ref=f2e1409]
+                    - cell "1" [ref=f2e1410]
+                  - row [ref=f2e1411]:
+                    - cell "P015 张新翼" [ref=f2e1412]
+                    - cell "待定" [ref=f2e1413]
+                    - cell "0" [ref=f2e1414]
+                    - cell "1" [ref=f2e1415]
+          - complementary [ref=f2e1032]
+    - complementary "开发性能诊断" [ref=f2e1034]:
+      - generic [ref=f2e1035]:
+        - generic [ref=f2e1038]:
+          - generic [ref=f2e1039]: NAV
+          - generic [ref=f2e1040]: 不适用
+        - generic [ref=f2e1043]:
+          - generic [ref=f2e1044]: FPS
+          - generic [ref=f2e1045]: "60"
+        - generic [ref=f2e1048]:
+          - generic [ref=f2e1049]: FRAME
+          - generic [ref=f2e1050]: "17"
+        - generic [ref=f2e1053]:
+          - generic [ref=f2e1054]: JANK
+          - generic [ref=f2e1055]: "0"
+        - generic [ref=f2e1058]:
+          - generic [ref=f2e1059]: LONG
+          - generic [ref=f2e1060]: 0/0
+        - generic [ref=f2e1063]:
+          - generic [ref=f2e1064]: DELAY
+          - generic [ref=f2e1065]: "2"
+        - generic [ref=f2e1068]:
+          - generic [ref=f2e1069]: INP
+          - generic [ref=f2e1070]: "32"
+        - generic [ref=f2e1073]:
+          - generic [ref=f2e1074]: CLS
+          - generic [ref=f2e1075]: "0.00"
+        - generic [ref=f2e1078]:
+          - generic [ref=f2e1079]: MEM
+          - generic [ref=f2e1080]: 2%
+        - 'button "DIR: LTR" [ref=f2e1082]':
+          - generic [ref=f2e1083]:
+            - generic [ref=f2e1084]: DIR
+            - generic [ref=f2e1085]: LTR
+  - generic:
+    - region "Notifications alt+T"
+  - tooltip "看板.html 系统不解析这类文件" [ref=f2e1546]:
+    - generic [ref=f2e1547]:
+      - generic [ref=f2e1548]: 看板.html
+      - generic [ref=f2e1549]: 系统不解析这类文件

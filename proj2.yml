@@ -1,0 +1,127 @@
+- generic [active] [ref=f2e1]:
+  - generic [ref=f2e4]:
+    - banner [ref=f2e5]:
+      - generic [ref=f2e9]:
+        - generic [ref=f2e10]:
+          - generic [ref=f2e14]: OpenHive
+          - generic [ref=f2e15]: 蜂巢
+        - generic [ref=f2e16]:
+          - button "会话搜索" [pressed] [ref=f2e18] [cursor=pointer]
+          - button "站内信" [ref=f2e23] [cursor=pointer]
+          - button "全屏" [ref=f2e29] [cursor=pointer]
+          - button "张三 的账户菜单" [ref=f2e36] [cursor=pointer]:
+            - generic [ref=f2e37]: 张
+            - generic [ref=f2e38]:
+              - generic [ref=f2e39]: 张三
+              - generic [ref=f2e40]: "警号: 020601"
+    - main [ref=f2e41]:
+      - generic [ref=f2e44]:
+        - generic [ref=f2e45]:
+          - button "项目管理" [pressed] [ref=f2e47] [cursor=pointer]
+          - button "AI 资产" [ref=f2e54] [cursor=pointer]
+          - button "AI 会话" [pressed] [ref=f2e60] [cursor=pointer]
+          - button "话单分析" [ref=f2e67] [cursor=pointer]
+          - button "资金分析" [ref=f2e73] [cursor=pointer]
+          - button "系统设置" [ref=f2e81] [cursor=pointer]
+        - generic [ref=f2e86]:
+          - complementary [ref=f2e88]:
+            - generic [ref=f2e90]:
+              - generic [ref=f2e91]:
+                - generic [ref=f2e92]: 112902专案助手
+                - button "切换项目" [ref=f2e94] [cursor=pointer]
+                - button "新建项目" [ref=f2e100] [cursor=pointer]
+              - generic [ref=f2e105]:
+                - tablist "左栏视图" [ref=f2e106]:
+                  - tab "会话" [ref=f2e107] [cursor=pointer]
+                  - tab "文件" [selected] [ref=f2e108] [cursor=pointer]
+                  - tab "能力 1" [ref=f2e109] [cursor=pointer]
+                - tabpanel "文件" [ref=f2e110]:
+                  - button "查看数据源档案" [ref=f2e112]
+                  - generic [ref=f2e115]:
+                    - generic [ref=f2e116]:
+                      - textbox "搜索文件" [ref=f2e123]
+                      - button "全部收缩" [ref=f2e125]
+                      - button "全部展开" [ref=f2e130]
+                      - button "新建" [ref=f2e135]
+                      - generic [ref=f2e139]:
+                        - button "重命名" [disabled]
+                      - generic [ref=f2e140]:
+                        - button "删除" [disabled]
+                    - generic [ref=f2e1087]:
+                      - text: 已解析 0 / 42
+                      - button "扫描 / 重跑" [ref=f2e1088]
+                    - tree [ref=f2e1089]:
+                      - treeitem "展开 00-工作区" [ref=f2e1090] [cursor=pointer]:
+                        - button "展开" [ref=f2e1092]
+                        - generic [ref=f2e1098]: 00-工作区
+                      - treeitem "展开 01-展示区" [ref=f2e1100] [cursor=pointer]:
+                        - button "展开" [ref=f2e1102]
+                        - generic [ref=f2e1108]: 01-展示区
+                      - treeitem "展开 材料" [ref=f2e1110] [cursor=pointer]:
+                        - button "展开" [ref=f2e1112]
+                        - generic [ref=f2e1118]: 材料
+                      - treeitem "展开 法律适用" [ref=f2e1120] [cursor=pointer]:
+                        - button "展开" [ref=f2e1122]
+                        - generic [ref=f2e1128]: 法律适用
+                      - treeitem "展开 文书" [ref=f2e1130] [cursor=pointer]:
+                        - button "展开" [ref=f2e1132]
+                        - generic [ref=f2e1138]: 文书
+                      - treeitem "展开 研判" [ref=f2e1140] [cursor=pointer]:
+                        - button "展开" [ref=f2e1142]
+                        - generic [ref=f2e1148]: 研判
+                      - treeitem "展开 摘录" [ref=f2e1150] [cursor=pointer]:
+                        - button "展开" [ref=f2e1152]
+                        - generic [ref=f2e1158]: 摘录
+                      - treeitem "展开 侦查" [ref=f2e1160] [cursor=pointer]:
+                        - button "展开" [ref=f2e1162]
+                        - generic [ref=f2e1168]: 侦查
+                      - treeitem "展开 证据" [ref=f2e1170] [cursor=pointer]:
+                        - button "展开" [ref=f2e1172]
+                        - generic [ref=f2e1178]: 证据
+                      - treeitem "展开 专案协同" [ref=f2e1180] [cursor=pointer]:
+                        - button "展开" [ref=f2e1182]
+                        - generic [ref=f2e1188]: 专案协同
+                      - treeitem "案件信息.md" [ref=f2e1190] [cursor=pointer]
+                      - treeitem "变更日志.md" [ref=f2e1195] [cursor=pointer]
+                      - treeitem "AGENTS.md" [ref=f2e1200] [cursor=pointer]
+              - group "MinIO 备份" [ref=f2e144]:
+                - button "MinIO 备份" [ref=f2e146] [cursor=pointer]
+          - generic [ref=f2e162]:
+            - button "分屏" [ref=f2e166]
+            - generic [ref=f2e169]: 正在读取索引…
+          - complementary [ref=f2e1032]
+    - complementary "开发性能诊断" [ref=f2e1034]:
+      - generic [ref=f2e1035]:
+        - generic [ref=f2e1038]:
+          - generic [ref=f2e1039]: NAV
+          - generic [ref=f2e1040]: 不适用
+        - generic [ref=f2e1043]:
+          - generic [ref=f2e1044]: FPS
+          - generic [ref=f2e1045]: "56"
+        - generic [ref=f2e1048]:
+          - generic [ref=f2e1049]: FRAME
+          - generic [ref=f2e1050]: "200"
+        - generic [ref=f2e1053]:
+          - generic [ref=f2e1054]: JANK
+          - generic [ref=f2e1055]: "5"
+        - generic [ref=f2e1058]:
+          - generic [ref=f2e1059]: LONG
+          - generic [ref=f2e1060]: 135/4
+        - generic [ref=f2e1063]:
+          - generic [ref=f2e1064]: DELAY
+          - generic [ref=f2e1065]: 不适用
+        - generic [ref=f2e1068]:
+          - generic [ref=f2e1069]: INP
+          - generic [ref=f2e1070]: 不适用
+        - generic [ref=f2e1073]:
+          - generic [ref=f2e1074]: CLS
+          - generic [ref=f2e1075]: "0.00"
+        - generic [ref=f2e1078]:
+          - generic [ref=f2e1079]: MEM
+          - generic [ref=f2e1080]: 2%
+        - 'button "DIR: LTR" [ref=f2e1082]':
+          - generic [ref=f2e1083]:
+            - generic [ref=f2e1084]: DIR
+            - generic [ref=f2e1085]: LTR
+  - generic:
+    - region "Notifications alt+T"
