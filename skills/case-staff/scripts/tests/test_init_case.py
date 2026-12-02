@@ -1243,8 +1243,11 @@ class UpgradeAppendTest(UpgradeRulesTestBase):
         code, payload = self.call_upgrade()
 
         self.assertEqual(0, code, msg=payload["errors"])
+        self.assertEqual(["AGENTS.md"], payload["changed_files"])
         after = read_bytes(path)
         self.assertEqual(before, after[: len(before)])
+        # 非空转：零写入时下面四条 BOM/前缀断言会全部成立，必须钉住「真的写了」。
+        self.assertGreater(len(after), len(before), msg="必须真的追加了内容")
         # 契约 §5.3：开头一个 BOM，全文不得出现第二个。
         self.assertEqual(bom, after[: len(bom)])
         self.assertEqual(1, after.count(bom), msg="全文只允许一个 UTF-8 BOM")
