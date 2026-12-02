@@ -230,6 +230,31 @@ class BoardRenderTest(IndexCollectTestBase):
         for person in collected["people"]:
             self.assertIn(person["人"], board, msg=person)
 
+    def test_people_table_includes_identity_role_and_priority_order(self):
+        append_row(self.root, P_LEDGER, p_row_at("P003", "证人乙", "已到案", "E001", identity="证人", role=""))
+        append_row(self.root, P_LEDGER, p_row_at("P001", "嫌疑低", "在逃", ""))
+        append_row(self.root, P_LEDGER, p_row_at("P002", "嫌疑高", "在逃", "E001、E002、L001"))
+        section = self.render().split("<h2>五、人员速览</h2>", 1)[1].split("</section>", 1)[0]
+        self.assertIn(
+            "<th>人</th><th>身份</th><th>角色/层级</th><th>状态</th>"
+            "<th>关联 E</th><th>关联 L</th>",
+            section,
+        )
+        self.assertLess(section.index("P002"), section.index("P001"))
+        self.assertLess(section.index("P001"), section.index("P003"))
+        self.assertIn("<td>P002 嫌疑高</td><td>嫌疑人</td><td>主犯</td>", section)
+
+    def test_people_identity_and_role_are_escaped(self):
+        append_row(
+            self.root,
+            P_LEDGER,
+            p_row_at("P001", "张三", "在逃", "", identity="嫌疑<script>", role="主犯&"),
+        )
+        board = self.render()
+        self.assertIn("嫌疑&lt;script&gt;", board)
+        self.assertIn("主犯&amp;", board)
+        self.assertNotIn("<script>", board)
+
     def test_empty_project_keeps_zero_rows_and_placeholder(self):
         text = self.render()
         self.assertIn("<td>摘录</td><td>0 条</td><td>草稿 0 / 已核对 0</td>", text)

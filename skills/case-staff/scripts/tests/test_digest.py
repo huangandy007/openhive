@@ -173,9 +173,18 @@ def v_row_at(vid, date, result="证实", content="核实内容"):
     return "| " + " | ".join(cells) + " |"
 
 
-def p_row_at(pid, name, status, related="", alias="", object_page=""):
+def p_row_at(
+    pid,
+    name,
+    status,
+    related="",
+    alias="",
+    object_page="",
+    identity="嫌疑人",
+    role="主犯",
+):
     # 10 列顺序与 ``validate_case.P_HEADER`` 一致（020 data-model §1）。
-    cells = [pid, name, alias, "嫌疑人", "主犯", "某单位", status, related, object_page, ""]
+    cells = [pid, name, alias, identity, role, "某单位", status, related, object_page, ""]
     return "| " + " | ".join(cells) + " |"
 
 
@@ -388,6 +397,37 @@ class DigestIndexRowsTest(IndexCollectTestBase):
         self.assertEqual(1, by_id["P002"]["关联E"])
         self.assertEqual(0, by_id["P002"]["关联L"])
         self.assertEqual("P001 张三", by_id["P001"]["人"])
+
+    def test_people_expose_identity_role_and_relevance(self):
+        append_row(
+            self.root,
+            P_LEDGER,
+            p_row_at(
+                "P001",
+                "张三",
+                "已到案",
+                "E001、L001",
+                identity="涉案人员（待定）",
+                role="平台财务",
+            ),
+        )
+        person = self.collect()["people"][0]
+        self.assertEqual("涉案人员（待定）", person["身份"])
+        self.assertEqual("平台财务", person["角色"])
+        self.assertEqual(2, person["关联度"])
+
+    def test_people_sorted_identity_then_relevance_then_role_then_id(self):
+        append_row(self.root, P_LEDGER, p_row_at("P006", "空身份", "待定", "E001、E002、L001", identity="", role=""))
+        append_row(self.root, P_LEDGER, p_row_at("P005", "嫌疑高", "在逃", "E001、E002、L001"))
+        append_row(self.root, P_LEDGER, p_row_at("P002", "嫌疑从犯", "在逃", "E001", role="从犯"))
+        append_row(self.root, P_LEDGER, p_row_at("P007", "嫌疑主犯", "在逃", "L001", role="主犯"))
+        append_row(self.root, P_LEDGER, p_row_at("P001", "涉案待定", "待定", "", identity="涉案人员（待定）", role="从犯"))
+        append_row(self.root, P_LEDGER, p_row_at("P003", "关系人甲", "已到案", "E001", identity="关系人", role=""))
+        append_row(self.root, P_LEDGER, p_row_at("P004", "证人乙", "已到案", "E001、E002、L001、L002", identity="证人", role=""))
+        self.assertEqual(
+            ["P005", "P007", "P002", "P001", "P003", "P004", "P006"],
+            [row["编号"] for row in self.collect()["people"]],
+        )
 
     def test_existing_keys_keep_meaning(self):
         append_row(self.root, L_LEDGER, l_row_at("L001", "2026-11-24", "待核查"))
@@ -1323,10 +1363,10 @@ class DigestIndexRenderTest(IndexCollectTestBase):
         body = self.block(self.render(), "五、人员速览")
         self.assertEqual(
             [
-                "| 人 | 状态 | 关联 E | 关联 L |",
-                "|---|---|---|---|",
-                "| P001 张三 | 已到案 | 1 | 1 |",
-                "| P002 李四 | 在逃 | 0 | 0 |",
+                "| 人 | 身份 | 角色/层级 | 状态 | 关联 E | 关联 L |",
+                "|---|---|---|---|---|---|",
+                "| P001 张三 | 嫌疑人 | 主犯 | 已到案 | 1 | 1 |",
+                "| P002 李四 | 嫌疑人 | 主犯 | 在逃 | 0 | 0 |",
             ],
             body,
         )
@@ -1341,7 +1381,10 @@ class DigestIndexRenderTest(IndexCollectTestBase):
             ["暂无变动"], self.block(text, "四、最近变动（按日期倒序，最多 10 条）")
         )
         self.assertEqual(
-            ["| 人 | 状态 | 关联 E | 关联 L |", "|---|---|---|---|"],
+            [
+                "| 人 | 身份 | 角色/层级 | 状态 | 关联 E | 关联 L |",
+                "|---|---|---|---|---|---|",
+            ],
             self.block(text, "五、人员速览"),
         )
 

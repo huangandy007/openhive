@@ -503,7 +503,9 @@ class ThreeZoneTemplatesTest(unittest.TestCase):
         )
         self.assertEqual(
             [],
-            _table_after_header(text, ("人", "状态", "关联 E", "关联 L")),
+            _table_after_header(
+                text, ("人", "身份", "角色/层级", "状态", "关联 E", "关联 L")
+            ),
             "「五、人员速览」表缺失或不是空占位表",
         )
 

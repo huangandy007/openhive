@@ -410,8 +410,27 @@ def _recent(ledgers):
     return [item[2] for item in items[:RECENT_LIMIT]]
 
 
+# 身份优先级：涉案/嫌疑人最前，其次关系人、证人、被害人，其他非空身份再次，空身份最后。
+_PEOPLE_IDENTITY_RANKS = (
+    (("涉案", "嫌疑", "作案"), 0),
+    (("关系人",), 1),
+    (("证人",), 2),
+    (("被害人",), 3),
+)
+
+
+def _people_identity_rank(identity):
+    text = identity.strip()
+    if not text:
+        return 5
+    for keywords, rank in _PEOPLE_IDENTITY_RANKS:
+        if any(keyword in text for keyword in keywords):
+            return rank
+    return 4
+
+
 def _people(ledger):
-    """人员速览：「关联L/E」列里的 E/L 编号各自去重计数（§4.2）。"""
+    """人员速览：关联 E/L 去重计数 + 身份/角色；按身份优先级、关联度降序排序（§4.2）。"""
     if ledger is None:
         return []
     rows = []
@@ -421,17 +440,42 @@ def _people(ledger):
             continue
         related = set(_RELATED_ID_RE.findall(entry.row.get("关联L/E", "").upper()))
         name = entry.row.get("姓名", "").strip()
+        related_e = sum(1 for ident in related if ident.startswith("E"))
+        related_l = sum(1 for ident in related if ident.startswith("L"))
         rows.append(
             {
                 "编号": pid,
                 "人": ("%s %s" % (pid, name)).strip(),
+                "身份": entry.row.get("身份", "").strip(),
+                "角色": entry.row.get("角色/层级", "").strip(),
                 "状态": entry.row.get("状态", "").strip(),
-                "关联E": sum(1 for ident in related if ident.startswith("E")),
-                "关联L": sum(1 for ident in related if ident.startswith("L")),
+                "关联E": related_e,
+                "关联L": related_l,
+                "关联度": related_e + related_l,
             }
         )
-    rows.sort(key=lambda row: _natural_key(row["编号"]))
+    rows.sort(
+        key=lambda row: (
+            _people_identity_rank(row["身份"]),
+            -row["关联度"],
+            row["角色"] == "",
+            row["角色"],
+            _natural_key(row["编号"]),
+        )
+    )
     return rows
+
+
+def _people_row(person):
+    """人员速览一行：索引与看板共用同一列序（#002-06）。"""
+    return (
+        person["人"],
+        person["身份"],
+        person["角色"],
+        person["状态"],
+        str(person["关联E"]),
+        str(person["关联L"]),
+    )
 
 
 def _workspace_dirs(root):
@@ -767,16 +811,8 @@ def _render_index(date_text, collected):
     lines.extend(["", "## 五、人员速览"])
     lines.extend(
         _table(
-            ("人", "状态", "关联 E", "关联 L"),
-            [
-                (
-                    person["人"],
-                    person["状态"],
-                    str(person["关联E"]),
-                    str(person["关联L"]),
-                )
-                for person in collected["people"]
-            ],
+            ("人", "身份", "角色/层级", "状态", "关联 E", "关联 L"),
+            [_people_row(person) for person in collected["people"]],
         )
     )
     return "\n".join(lines).rstrip("\n") + "\n"
@@ -912,11 +948,8 @@ def _render_board(date_text, stamp, collected):
     lines.extend(["</section>", "<section>", "<h2>五、人员速览</h2>"])
     lines.extend(
         _board_table(
-            ("人", "状态", "关联 E", "关联 L"),
-            [
-                (person["人"], person["状态"], str(person["关联E"]), str(person["关联L"]))
-                for person in collected["people"]
-            ],
+            ("人", "身份", "角色/层级", "状态", "关联 E", "关联 L"),
+            [_people_row(person) for person in collected["people"]],
         )
     )
     lines.extend(["</section>", "</main>", "</body>", "</html>"])
