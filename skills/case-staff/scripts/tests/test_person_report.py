@@ -2064,7 +2064,7 @@ MAIN_HEADINGS = [
 
 
 def _strip_page_scaffold(page):
-    """按契约独立实现「去 H1 与页脚」：返回对象页正文行列表。
+    """按契约独立实现「去 H1 与页脚 + 标题下沉两级」：返回内嵌正文行列表。
 
     与实现里的私有 helper 分开写，避免用被测代码自证；两端空行修剪。
     """
@@ -2084,7 +2084,13 @@ def _strip_page_scaffold(page):
         lines.pop(0)
     while lines and not lines[-1].strip():
         lines.pop()
-    return lines
+    demoted = []
+    for line in lines:
+        match = re.match(r"^(#{1,6})(\s.*)$", line)
+        if match:
+            line = "#" * min(len(match.group(1)) + 2, 6) + match.group(2)
+        demoted.append(line)
+    return demoted
 
 
 def _contains_block(container, block):
@@ -2166,6 +2172,29 @@ class MainDocRenderTest(unittest.TestCase):
 
         # 页脚只在主档末尾出现一次（内嵌正文的页脚已去掉）。
         self.assertEqual(1, rendered.count("生成物，勿手改"))
+
+    def test_main_doc_embedded_headings_sink_below_unit(self):
+        # M5：第四段单位是 `###`；内嵌对象页的 `##`/`###` 必须整体下沉两级，
+        # 否则 Word 大纲里对象页大块与主档六段同级，把单位小节撑散。
+        root = make_case(people=2)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        arrest, pages = _main_case_pages(root)
+        rendered = render_main_doc(MAIN_CASE_NAME, arrest, pages, MAIN_DATE)
+
+        lines = rendered.splitlines()
+        start = lines.index("## 四、分单位章节")
+        end = lines.index("## 五、共性与风险")
+        section = lines[start + 1 : end]
+
+        self.assertEqual([], [line for line in section if line.startswith("## ")])
+        self.assertIn("#### 一、人员信息", section)
+        self.assertIn("#### 待核实清单", section)
+        self.assertIn("##### 1.1 身份信息", section)
+        # 单位标题仍是 `###`（只下沉内嵌正文，不动主档结构）。
+        self.assertTrue(
+            [line for line in section if line.startswith("### ")],
+            msg="第四段应仍有单位 ### 标题",
+        )
 
     def test_main_doc_unit_order(self):
         arrest = ArrestView(

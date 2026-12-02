@@ -6,7 +6,8 @@
 由 CLI 转成 ``{ok:false, errors:[…]}`` 与退出码 2。``compute_gaps`` 从档案与台账行
 算非阻断缺口，每条都带 ``lookup``（找谁 / 去哪找）。``render_object_page``（T010）
 把台账行、档案与缺口渲染成对象页 Markdown——纯函数，不读写文件、不改入参。
-``render_main_doc``（T012）再把对象页正文内嵌进六段主档（去 H1 与页脚）。
+``render_main_doc``（T012）再把对象页正文内嵌进六段主档（去 H1 与页脚，
+标题下沉两级，使 Word 大纲从属于 `###` 单位小节）。
 
 档案结构问题不抛异常，一律以 ``Warning`` 返回，由 ``check``
 按 code 分级：``ARCHIVE_SECTION_MISSING`` / ``ARCHIVE_TABLE_INVALID`` 阻断，
@@ -833,11 +834,30 @@ def _trim_blank_lines(lines):
     return lines[start:end]
 
 
-def _page_body_lines(page):
-    """对象页正文：去掉首行 H1 与末尾页脚（``---`` + 生成物行），两端空行修剪。
+_HEADING_RE = re.compile(r"^(#{1,6})(\s.*)$")
+EMBED_HEADING_DEMOTE = 2
 
-    主档第四段内嵌这份正文（contract §2.3）。只认**最后一个** ``---``：其下
-    第一个非空行以 ``生成物，勿手改`` 开头才视为页脚，避免误删正文里的分隔线。
+
+def _demote_headings(lines, levels=EMBED_HEADING_DEMOTE):
+    """把所有 ATX 标题整体下沉 ``levels`` 级（最多到 6 级）。"""
+    demoted = []
+    for line in lines:
+        match = _HEADING_RE.match(line)
+        if match:
+            depth = min(len(match.group(1)) + levels, 6)
+            line = "#" * depth + match.group(2)
+        demoted.append(line)
+    return demoted
+
+
+def _page_body_lines(page):
+    """对象页正文：去掉首行 H1 与末尾页脚（``---`` + 生成物行），两端空行修剪，
+    其余标题整体下沉两级。
+
+    主档第四段单位是 ``###``，内嵌正文的 ``##``/``###`` 若原样保留会与主档六段
+    同级，Word 大纲被撑散；下沉两级后落到 ``####``/``#####``，从属于单位小节
+    （contract §2.3）。只认**最后一个** ``---``：其下第一个非空行以
+    ``生成物，勿手改`` 开头才视为页脚，避免误删正文里的分隔线。
     """
     lines = page.splitlines()
     if lines and lines[0].startswith("# "):
@@ -849,7 +869,7 @@ def _page_body_lines(page):
         if below and below[0].strip().startswith(FOOTER_MARK):
             lines = lines[:index]
         break
-    return _trim_blank_lines(lines)
+    return _demote_headings(_trim_blank_lines(lines))
 
 
 def _pid_sort_key(pid):
