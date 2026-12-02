@@ -372,20 +372,44 @@ def _undistinguished(person):
     return person.alias.strip() == "" and person.related.strip() == ""
 
 
-def _ambiguous_pair(persons):
+def _identity_number(archive):
+    """档案 1.1 身份信息里的身份证号；档案缺失 / 未填时为空串。"""
+    if archive is None:
+        return ""
+    for row in archive.identity:
+        if (row.get("字段") or "").strip() == "身份证号":
+            return (row.get("内容") or "").strip()
+    return ""
+
+
+def _distinguished_by_identity(states, left, right):
+    """两人档案的身份证号都非空且不同 ⇒ 足以区分（data-model §1）。
+
+    档案缺失、任一方未填、或号码相同都不算可区分（fail-closed）。
+    """
+    left_archive = states.get(left.pid, (None, []))[0]
+    right_archive = states.get(right.pid, (None, []))[0]
+    left_number = _identity_number(left_archive)
+    right_number = _identity_number(right_archive)
+    return bool(left_number) and bool(right_number) and left_number != right_number
+
+
+def _ambiguous_pair(persons, states):
     """同名组内任一「对」都无可区分信息 ⇒ 重名歧义（逐对判定）。
 
     ``persons`` 已按 P 编号去重，故每一对都来自不同 pid。
     """
     for index, left in enumerate(persons):
         for right in persons[index + 1 :]:
+            if _distinguished_by_identity(states, left, right):
+                continue
             if _undistinguished(left) and _undistinguished(right):
                 return True
     return False
 
 
-def _people_findings(people):
-    """台账级阻断：P 编号重复 / 重名且无别名与关联信息可区分。"""
+def _people_findings(people, states):
+    """台账级阻断：P 编号重复 / 重名且无别名、关联或身份证可区分。"""
     findings = []
     by_pid = {}
     for person in people:
@@ -412,7 +436,7 @@ def _people_findings(people):
         distinct = {}
         for person in group:
             distinct.setdefault(person.pid, person)
-        if _ambiguous_pair(list(distinct.values())):
+        if _ambiguous_pair(list(distinct.values()), states):
             findings.append(
                 _finding(
                     "P_NAME_AMBIGUOUS",
@@ -486,12 +510,13 @@ def _analyze(root):
 
     findings = []
     findings.extend(_arrest_findings(arrest))
-    findings.extend(_people_findings(people))
     states = {}
     for person in people:
         archive, person_findings = _archive_findings(root, person, evidence_ids)
         states[person.pid] = (archive, person_findings)
         findings.extend(person_findings)
+    # 重名判定要看档案身份证号，故放在逐档案解析之后（同档案仍只解析一次）。
+    findings.extend(_people_findings(people, states))
     return people, arrest, states, findings
 
 

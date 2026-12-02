@@ -1366,6 +1366,13 @@ def _set_person_cells(root, pid, **values):
     raise AssertionError("找不到 %s 的行：%s" % (pid, P_LEDGER))
 
 
+def _write_archive_identity(root, pid, name, identity):
+    """用固定骨架写档案，并把 1.1 的「身份证号」填成给定值。"""
+    text = _archive_text(pid, name, "主犯")
+    text = text.replace("| 身份证号 |  |  |", "| 身份证号 | %s | 户籍材料 |" % identity, 1)
+    write_text(project_path(root, "%s/%s-%s.md" % (ARCHIVE_DIR, pid, name)), text)
+
+
 class CheckCommandTest(unittest.TestCase):
     """T009：``check`` 的阻断 / 缺口分级、退出码与零写入。"""
 
@@ -1476,6 +1483,31 @@ class CheckCommandTest(unittest.TestCase):
         self.assertEqual(0, code, msg="stderr=%s" % stderr)
         self.assertIs(True, payload["ok"])
         self.assertEqual([], [item["code"] for item in payload["errors"]])
+
+    def test_check_ambiguous_name_distinguished_by_identity(self):
+        # data-model §1：重名且无别名/身份证区分 ⇒ 阻断。档案里的身份证号
+        # （非台账列）也是可区分依据；相同身份证仍属同一人重复，必须阻断。
+        root = make_case(people=0)
+        self.addCleanup(shutil.rmtree, os.path.dirname(root), True)
+        append_row(root, P_LEDGER, p_row(pid="P001", name="张三"))
+        append_row(root, P_LEDGER, p_row(pid="P002", name="张三"))
+        _write_archive_identity(root, "P001", "张三", "110101199001011234")
+        _write_archive_identity(root, "P002", "张三", "110101199002022345")
+
+        code, payload, stderr = call_check(root)
+
+        self.assertEqual(0, code, msg="stderr=%s" % stderr)
+        self.assertEqual([], [item["code"] for item in payload["errors"]])
+
+        # 身份证号相同 ⇒ 不能据此区分两人，仍按重名歧义阻断。
+        _write_archive_identity(root, "P002", "张三", "110101199001011234")
+        code, payload, stderr = call_check(root)
+        self.assertEqual(1, code, msg="stderr=%s" % stderr)
+        self.assertEqual(
+            ["P_NAME_AMBIGUOUS"],
+            [item["code"] for item in payload["errors"]],
+            msg="errors=%r" % (payload["errors"],),
+        )
 
     def test_check_ambiguous_name_pairwise(self):
         # 逐对口径：三人同名，仅两人无区分信息 ⇒ 仍阻断（all() 会漏报）。
