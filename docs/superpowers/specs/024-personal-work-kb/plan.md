@@ -172,6 +172,7 @@ skills/
     │       ├── test_extract_text.py
     │       ├── test_register_docs.py
     │       ├── test_compile.py
+    │       ├── test_journal.py
     │       ├── test_query.py
     │       ├── test_archive_delete.py
     │       ├── test_lint.py
@@ -293,7 +294,8 @@ skills/
 - `create_page.py --kind source`：读 `--input` 分析 JSON（含六个必需小节），写摘要页、合并 topic/entity 托管块、
   更新台账 `已编译/摘要页/更新时间`、重建索引、追加 `log.md`，全部走 journal；
 - 测试：`test_compile.py` 覆盖摘要页字段、缺 confidence 降级、台账/索引/页面三方一致、
-  在第 1/2/3 个写入点注入失败后无半状态、journal `prepared` 回滚与 `applied` 保留；
+  在第 1/2/3 个写入点注入失败后无半状态；journal `prepared` 回滚与 `applied` 保留
+  归 `test_journal.py` 覆盖；
 - **红**：页面写了台账没写；台账写了页面不存在；缺 evidence 仍标 `EXTRACTED`。
 
 ### T007 · 归档与删除（US5 / FR-027～030）
@@ -384,7 +386,7 @@ skills/
 | FR-018 | test_compile | 摘要卡含基本信息/核心观点/概念/关联/摘录/路径/置信度/证据 |
 | FR-019 | test_compile | 缺证据的 `EXTRACTED/INFERRED` 被拒；降级为 `UNVERIFIED` 后通过并进「待核实」 |
 | FR-020 | test_compile | 主题/实体页创建或合并，链接可解析 |
-| FR-021 | test_compile | 页面/台账/索引/日志三方一致；journal 两种恢复 |
+| FR-021 | test_compile / test_journal | 页面/台账/索引/日志三方一致（`test_compile.py`）；journal 两种恢复（`test_journal.py`） |
 | FR-022 | test_query | 先台账过滤再全文；默认最多 5 份；`--limit>5` 拒绝 |
 | FR-023 | test_query | 结果含 title/path/doc_no/date，供回答出处 |
 | FR-024 | test_query | 无命中返回空集 + `库内没有` 语义标记 |

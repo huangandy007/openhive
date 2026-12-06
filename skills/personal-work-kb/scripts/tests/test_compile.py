@@ -21,6 +21,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 
 from scripts import validate_step1
 from scripts.lib import constants, tsv
@@ -312,6 +313,148 @@ class ValidateStep1Test(unittest.TestCase):
         code, envelope, _ = self.run_payload(_valid_payload())
         self.assertEqual(0, code, envelope)
         self.assertFalse(os.path.exists(self.abspath(JOURNAL_NAME)))
+
+    # ---- 类型与边界 ----------------------------------------------
+
+    def test_top_level_non_object_is_analysis_invalid(self):
+        for raw in (b"[]", b'"just-a-string"'):
+            with self.subTest(raw=raw):
+                self.assert_invalid(
+                    self.run_payload(None, raw=raw), "input_invalid"
+                )
+
+    def test_list_field_wrong_container_is_invalid(self):
+        for value in ("not-a-list", {"text": "x"}):
+            with self.subTest(value=value):
+                payload = _valid_payload()
+                payload["claims"] = value
+                self.assert_invalid(self.run_payload(payload), "invalid_list")
+
+    def test_list_item_must_be_object(self):
+        payload = _valid_payload()
+        payload["claims"] = ["not-an-object"]
+        self.assert_invalid(self.run_payload(payload), "invalid_item")
+
+    def test_boolean_and_integer_confidence_are_unknown(self):
+        for value in (True, 1):
+            with self.subTest(value=value):
+                payload = _valid_payload()
+                payload["claims"] = [
+                    {"text": "x", "confidence": value, "evidence": "原文"}
+                ]
+                self.assert_invalid(
+                    self.run_payload(payload), "unknown_confidence"
+                )
+
+    def test_null_evidence_is_missing(self):
+        payload = _valid_payload()
+        payload["claims"] = [
+            {"text": "x", "confidence": "EXTRACTED", "evidence": None}
+        ]
+        self.assert_invalid(self.run_payload(payload), "evidence_missing")
+
+    def test_missing_mode_is_mode_missing(self):
+        payload = _valid_payload()
+        del payload["mode"]
+        self.assert_invalid(self.run_payload(payload), "mode_missing")
+
+    def test_non_string_mode_is_mode_invalid_not_missing(self):
+        payload = _valid_payload()
+        payload["mode"] = 123
+        result = self.run_payload(payload)
+        self.assert_invalid(result, "mode_invalid")
+        _code, envelope, _stderr = result
+        codes = [item["code"] for item in envelope["errors"]]
+        self.assertNotIn("mode_missing", codes)
+        mode_error = next(
+            item for item in envelope["errors"] if item["code"] == "mode_invalid"
+        )
+        self.assertNotIn("缺少", mode_error["message"])
+
+    def test_explicit_null_lists_are_invalid(self):
+        for name in (
+            "claims",
+            "topics",
+            "entities",
+            "connections",
+            "contradictions",
+            "sources",
+        ):
+            with self.subTest(field=name):
+                payload = _valid_payload()
+                payload[name] = None
+                self.assert_invalid(self.run_payload(payload), "invalid_list")
+
+    def test_empty_lists_are_allowed(self):
+        payload = _valid_payload()
+        for name in (
+            "claims",
+            "topics",
+            "entities",
+            "connections",
+            "contradictions",
+            "sources",
+        ):
+            payload[name] = []
+        code, envelope, _ = self.run_payload(payload)
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+
+    def test_query_with_non_empty_sources_passes(self):
+        payload = _valid_payload()
+        payload["mode"] = "query"
+        payload["question"] = "有哪些反诈文件？"
+        code, envelope, _ = self.run_payload(payload)
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+
+    def test_sha256_format_invalid_is_rejected(self):
+        for value in (123, "0" * 63, "g" * 64):
+            with self.subTest(value=value):
+                payload = _valid_payload()
+                payload["sources"] = [{"path": DOC_PATH, "sha256": value}]
+                result = self.run_payload(payload)
+                self.assert_invalid(result, "source_sha_invalid")
+                _code, envelope, _stderr = result
+                codes = [item["code"] for item in envelope["errors"]]
+                self.assertNotIn("source_sha_mismatch", codes)
+
+    def test_bad_ledger_header_is_ledger_invalid_exit_2(self):
+        self.write(constants.LEDGER_NAME, "标题\t类型\n".encode("utf-8"))
+        code, envelope, _ = self.run_payload(_valid_payload())
+        self.assertEqual(2, code, envelope)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("ledger_invalid", envelope["code"])
+
+    def test_ledger_row_with_missing_file_and_sha_is_source_not_found(self):
+        ghost = "raw/documents/幽灵.md"
+        self.write(
+            constants.LEDGER_NAME,
+            tsv.render_rows([_ledger_row(DOC_PATH), _ledger_row(ghost)]),
+        )
+        payload = _valid_payload()
+        payload["sources"] = [{"path": ghost, "sha256": "0" * 64}]
+        self.assert_invalid(self.run_payload(payload), "source_not_found")
+
+    def test_deeply_nested_json_is_usage_error(self):
+        raw = (
+            b'{"mode":"compile","confidence":"EXTRACTED","claims":'
+            + b"[" * 3000
+            + b"]" * 3000
+            + b"}"
+        )
+        code, envelope, _ = self.run_payload(None, raw=raw)
+        self.assertEqual(2, code, envelope)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("usage_error", envelope["code"])
+
+    def test_stdin_success_path(self):
+        text = json.dumps(_valid_payload(), ensure_ascii=False)
+        with unittest.mock.patch("sys.stdin", io.StringIO(text)):
+            code, envelope, _ = self.run_cli(["--root", self.root, "--stdin"])
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+        self.assertEqual("compile", envelope["data"]["mode"])
 
     # ---- 用法错误 ------------------------------------------------
 

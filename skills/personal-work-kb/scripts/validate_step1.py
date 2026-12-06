@@ -16,7 +16,8 @@
   给了 ``sha256`` 就必须与当前真实文件哈希一致；
 - ``query`` 模式必须有非空 ``question`` 与非空 ``sources``；
 - 未知字段允许（前向兼容），未知 ``confidence`` 拒绝；
-- **只读**：不写文件、不写 journal、不改缓存。
+- **只读**：不写文件、不写 journal、不改缓存；§0.5 启动的 ``journal.recover``
+  可能回滚/删除残留 journal，属启动例外，不算本脚本写入。
 
 坏 JSON / 缺输入 ⇒ ``usage_error`` 退出 2；解析成功但违反业务规则 ⇒
 ``analysis_invalid`` 退出 1，逐项原因进 ``errors[]``。只依赖 Python 标准库。
@@ -26,6 +27,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -54,6 +56,7 @@ CHECKED_LISTS = (
     "new_vs_existing",
 )
 LEDGER_NAME = constants.LEDGER_NAME
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class UsageError(Exception):
@@ -142,6 +145,8 @@ def _read_payload(args):
         raise UsageError("%s 不是合法 UTF-8：%s" % (source, error))
     try:
         return json.loads(text)
+    except RecursionError:
+        raise UsageError("%s 的 JSON 嵌套过深" % source)
     except ValueError as error:
         raise UsageError("%s 不是合法 JSON：%s" % (source, error))
 
@@ -215,8 +220,6 @@ def _sha256_file(path):
 
 def _check_sources(root, sources, errors):
     """校验来源列表；台账读写错误向上抛，由入口映射为环境错误。"""
-    if sources is None:
-        return
     if not isinstance(sources, list):
         errors.append(_error("invalid_list", "sources 必须是数组"))
         return
@@ -255,6 +258,16 @@ def _check_sources(root, sources, errors):
             continue
         if "sha256" not in source or source.get("sha256") is None:
             continue
+        expected = source.get("sha256")
+        if not isinstance(expected, str) or SHA256_RE.fullmatch(expected) is None:
+            errors.append(
+                _error(
+                    "source_sha_invalid",
+                    "%s的 sha256 必须是 64 位小写十六进制：%r"
+                    % (label, expected),
+                )
+            )
+            continue
         if not os.path.isfile(target):
             errors.append(
                 _error(
@@ -263,9 +276,8 @@ def _check_sources(root, sources, errors):
                 )
             )
             continue
-        expected = source.get("sha256")
         actual = _sha256_file(target)
-        if not isinstance(expected, str) or expected != actual:
+        if expected != actual:
             errors.append(
                 _error(
                     "source_sha_mismatch",
@@ -286,8 +298,7 @@ def _validate(root, payload):
         }
 
     errors = []
-    mode = payload.get("mode")
-    if not isinstance(mode, str) or not mode:
+    if "mode" not in payload or payload.get("mode") is None:
         errors.append(
             _error(
                 "mode_missing",
@@ -295,26 +306,29 @@ def _validate(root, payload):
             )
         )
         mode_value = ""
-    elif mode not in MODES:
-        errors.append(
-            _error(
-                "mode_invalid",
-                "未知 mode %r（允许：%s）" % (mode, " / ".join(MODES)),
-            )
-        )
-        mode_value = mode
     else:
-        mode_value = mode
+        mode = payload["mode"]
+        if not isinstance(mode, str) or mode not in MODES:
+            errors.append(
+                _error(
+                    "mode_invalid",
+                    "mode 必须是 %s 之一，实际 %r"
+                    % (" / ".join(MODES), mode),
+                )
+            )
+            mode_value = mode if isinstance(mode, str) else ""
+        else:
+            mode_value = mode
 
     _check_confidence(payload, "顶层", errors)
 
     for name in CHECKED_LISTS:
-        value = payload.get(name, [])
-        if value is None:
-            value = []
+        if name not in payload:
+            continue
+        value = payload[name]
         if not isinstance(value, list):
             errors.append(_error("invalid_list", "%s 必须是数组" % name))
-            value = []
+            continue
         checked[name] = len(value)
         if name in CONFIDENT_LISTS:
             _check_items(name, value, errors)
@@ -327,7 +341,8 @@ def _validate(root, payload):
                         )
                     )
 
-    _check_sources(root, payload.get("sources"), errors)
+    if "sources" in payload:
+        _check_sources(root, payload["sources"], errors)
 
     if mode_value == "query":
         question = payload.get("question")
@@ -336,7 +351,9 @@ def _validate(root, payload):
                 _error("question_missing", "query 模式的 question 必须是非空字符串")
             )
         sources = payload.get("sources")
-        if not isinstance(sources, list) or not sources:
+        if "sources" not in payload or (
+            isinstance(sources, list) and not sources
+        ):
             errors.append(
                 _error("sources_empty", "query 模式的 sources 必须是非空数组")
             )

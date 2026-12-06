@@ -325,6 +325,10 @@ python scripts/validate_step1.py --root <项目根> (--input <json文件> | --st
 - `sources[].sha256` 若给，必须与当前文件哈希一致；
 - `query` 模式必须有 `question` 且 `sources` 非空；
 - 未知字段允许（前向兼容），未知 `confidence` 拒绝。
+- 不合法时顶层统一 `code=analysis_invalid`；逐项原因进 `errors[].code`：
+  `evidence_missing` / `unknown_confidence` / `confidence_missing` / `invalid_list` / `invalid_item` /
+  `mode_missing` / `mode_invalid` / `question_missing` / `sources_empty` / `source_not_found` /
+  `source_sha_mismatch` / `source_sha_invalid` / `path_outside_root` / `input_invalid`。
 
 `data`：`{"mode":"…","checked":{"claims":12,"topics":3},"errors":[],"warnings":[]}`；
 不合法 ⇒ `ok=false`、`code=analysis_invalid`、退出 1。**只读**。

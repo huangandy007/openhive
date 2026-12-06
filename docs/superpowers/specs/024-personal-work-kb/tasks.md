@@ -72,7 +72,7 @@ description: "个人业务知识库 Skill 的实现任务清单（TDD，2–5 �
     5. 实现 `update_row`（自动刷新 `更新时间`）→ 用例绿
   - **验证**：`cd skills/personal-work-kb && timeout 120 python -m unittest discover -s scripts/tests -p 'test_register_docs.py' -v`
 
-- [ ] T004 [P] 实现两阶段日志，路径 `skills/personal-work-kb/scripts/lib/journal.py` 与 `scripts/tests/test_compile.py`
+- [ ] T004 [P] 实现两阶段日志，路径 `skills/personal-work-kb/scripts/lib/journal.py` 与 `scripts/tests/test_journal.py`
   - **入参**：data-model.md §10（journal schema、`prepared/applied`、5MB 上限）
   - **出参**：`prepare()` / `apply()` / `recover()`；支持 write / move / delete；异常逆序回滚
   - **微步骤**：
@@ -81,7 +81,7 @@ description: "个人业务知识库 Skill 的实现任务清单（TDD，2–5 �
     3. 实现 `prepare` + `apply`（每步 fsync）→ 第 1 条绿
     4. 实现 `recover`（prepared 回滚 / applied 只删）→ 第 2 条绿
     5. 写「journal 无法解析 ⇒ `journal_unrecoverable`」用例 → 绿
-  - **验证**：`cd skills/personal-work-kb && timeout 120 python -m unittest discover -s scripts/tests -p 'test_compile.py' -v`
+  - **验证**：`cd skills/personal-work-kb && timeout 120 python -m unittest discover -s scripts/tests -p 'test_journal.py' -v`
 
 - [ ] T005 实现索引生成与重建，路径 `skills/personal-work-kb/scripts/lib/index.py`、`scripts/rebuild_index.py` 与 `scripts/tests/test_register_docs.py`
   - **入参**：data-model.md §8（计数口径、固定标题）；台账行
@@ -377,7 +377,7 @@ description: "个人业务知识库 Skill 的实现任务清单（TDD，2–5 �
 ```bash
 # T003/T004 改不同文件，可同时开工；T005 依赖 T003 的台账读取
 Task T003: scripts/lib/tsv.py + scripts/tests/test_register_docs.py
-Task T004: scripts/lib/journal.py + scripts/tests/test_compile.py
+Task T004: scripts/lib/journal.py + scripts/tests/test_journal.py
 ```
 
 ---
