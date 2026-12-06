@@ -176,8 +176,12 @@ python scripts/extract_text.py --root <项目根> --path <项目相对路径> [-
 | `docx_invalid` | 非 zip / 缺 `word/document.xml` |
 | `xlsx_invalid` | 非 zip / 缺 workbook |
 | `pdf_metadata_only` | PDF 只返回 `format=pdf`、`chars=0`、`text_path=null`，**ok=true** |
-| `encoding_failed` | 文本 UTF-8/GBK 均失败 |
+| `encoding_failed` | 文本 UTF-8/GBK 均失败，或解码后疑为二进制（NUL / 控制字符比例 > 1%） |
 
+- `--path` 不存在（realpath 后在根内）⇒ `usage_error` 退出 2；
+- warning 码：`text_too_large`（正文超上限已截断）、`xlsx_sheets_truncated`、
+  `xlsx_rows_truncated`、`xlsx_sheet_cells_truncated`、`xlsx_workbook_cells_truncated`
+  （xlsx 各上限截断）；
 - PDF 不抽正文（FR-015），`title_hint` 取文件名；
 - 表格摘要进 `sheets`，正文取前 8 个 sheet、每表前 200,000 行，超限截断并 warning；
 - 同内容已存在 `.kb-text/<sha>.txt` ⇒ 不重复写，`text_path` 照常返回；

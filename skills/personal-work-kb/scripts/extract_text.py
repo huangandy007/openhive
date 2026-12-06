@@ -116,7 +116,7 @@ def load_limits(root):
     if not isinstance(payload, dict):
         raise SchemaError(".kb-schema.md 的 json 顶层必须是对象")
     version = payload.get("kb_schema_version")
-    if version is not None and version != constants.SCHEMA_VERSION:
+    if version != constants.SCHEMA_VERSION:
         raise SchemaError("不支持的 kb_schema_version：%r" % (version,))
     limits = payload.get("limits")
     if not isinstance(limits, dict):
@@ -163,18 +163,6 @@ def _execute(argv):
     except UsageError as error:
         return _failure("usage_error", str(error), {}, 2)
 
-    hard_cap = constants.SCHEMA_LIMITS["max_text_chars"]
-    if args.max_chars is not None and (
-        args.max_chars <= 0 or args.max_chars > hard_cap
-    ):
-        return _failure(
-            "usage_error",
-            "--max-chars 必须是 1..%d 之间的整数，收到 %d"
-            % (hard_cap, args.max_chars),
-            {"max_chars": args.max_chars},
-            2,
-        )
-
     root = os.path.realpath(os.path.abspath(args.root))
     if not os.path.isdir(root):
         return _failure(
@@ -194,6 +182,18 @@ def _execute(argv):
         else:
             exit_code = 2
         return _failure(error.code, error.message, {}, exit_code)
+
+    hard_cap = constants.SCHEMA_LIMITS["max_text_chars"]
+    if args.max_chars is not None and (
+        args.max_chars <= 0 or args.max_chars > hard_cap
+    ):
+        return _failure(
+            "usage_error",
+            "--max-chars 必须是 1..%d 之间的整数，收到 %d"
+            % (hard_cap, args.max_chars),
+            {"max_chars": args.max_chars},
+            2,
+        )
 
     try:
         limits = load_limits(root)
@@ -229,7 +229,7 @@ def _execute(argv):
         return _failure(
             "unsupported_format",
             "不支持的文件格式（%s），请另存为 .docx/.xlsx 后再登记" % extension,
-            {"path": relative},
+            {"path": relative, "format": "unsupported"},
             1,
         )
 

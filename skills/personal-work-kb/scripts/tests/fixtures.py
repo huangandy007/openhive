@@ -69,15 +69,24 @@ def _table_xml(table):
     return "<w:tbl>%s</w:tbl>" % "".join(rows)
 
 
-def build_docx(paragraphs=None, table=None):
+def build_docx(paragraphs=None, table=None, sdt=None):
     """构建最小 docx。
 
     ``paragraphs``：元素为 ``str``（整段文本）或 ``list``（混排 ``str`` / ``TAB`` /
-    ``BR``）；``table``：二维列表，每格一个字符串。
+    ``BR``）；``table``：二维列表，每格一个字符串；``sdt``：内容控件包装
+    ``{"paragraphs": [...], "table": [...]}``，用于验证 ``w:sdt/w:sdtContent``。
     """
     parts = [_paragraph_xml(paragraph) for paragraph in (paragraphs or [])]
     if table:
         parts.append(_table_xml(table))
+    if sdt:
+        inner = [_paragraph_xml(paragraph) for paragraph in (sdt.get("paragraphs") or [])]
+        if sdt.get("table"):
+            inner.append(_table_xml(sdt["table"]))
+        parts.append(
+            '<w:sdt><w:sdtPr><w:tag w:val="fixture"/></w:sdtPr>'
+            "<w:sdtContent>%s</w:sdtContent></w:sdt>" % "".join(inner)
+        )
     document = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         '<w:document xmlns:w="%s"><w:body>%s<w:sectPr/></w:body></w:document>'
@@ -144,7 +153,21 @@ def build_xlsx(sheets=None):
             cells = []
             for column_number, value in enumerate(row, 1):
                 reference = "%s%d" % (_column_letter(column_number), row_number)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if isinstance(value, dict):
+                    kind = value.get("type")
+                    if kind == "inlineStr":
+                        cells.append(
+                            '<c r="%s" t="inlineStr"><is><t>%s</t></is></c>'
+                            % (reference, _xml_text(value.get("value", "")))
+                        )
+                    elif kind == "str":
+                        cells.append(
+                            '<c r="%s" t="str"><v>%s</v></c>'
+                            % (reference, _xml_text(value.get("value", "")))
+                        )
+                    else:
+                        raise ValueError("未知单元格类型：%r" % (kind,))
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
                     cells.append('<c r="%s"><v>%s</v></c>' % (reference, value))
                 else:
                     cells.append(
@@ -265,6 +288,21 @@ def build_txt(text="第一行\n第二行\n", encoding="utf-8"):
 
 def build_gbk_txt(text="中文内容\n"):
     return text.encode("gbk")
+
+
+def build_utf16le_txt(text="plain text"):
+    """UTF-16LE（无 BOM）：ASCII 内容在 UTF-8 下合法但夹 NUL，应被二进制闸拒绝。"""
+    return text.encode("utf-16-le")
+
+
+def inline_cell(value):
+    """xlsx ``t="inlineStr"`` 单元格。"""
+    return {"type": "inlineStr", "value": value}
+
+
+def str_cell(value):
+    """xlsx ``t="str"``（公式字符串结果）单元格。"""
+    return {"type": "str", "value": value}
 
 
 def build_csv(text="姓名,年龄\n张三,30\n"):

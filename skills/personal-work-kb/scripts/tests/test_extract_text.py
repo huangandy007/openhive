@@ -45,8 +45,10 @@ class _RootCase(unittest.TestCase):
         with open(path, "rb") as handle:
             return handle.read()
 
-    def schema(self, limits):
-        payload = {"kb_schema_version": 1, "limits": limits}
+    def schema(self, limits, version=1):
+        payload = {"limits": limits}
+        if version is not None:
+            payload["kb_schema_version"] = version
         self.write(
             ".kb-schema.md",
             (
@@ -122,6 +124,29 @@ class DocxExtractionTest(_RootCase):
         self.assertEqual("会议纪要", envelope["data"]["title_hint"])
         self.assertEqual(0, envelope["data"]["chars"])
         self.assertEqual(b"", self.read_text_file(envelope["data"]["text_path"]))
+
+    def test_docx_sdt_content_control_paragraphs_and_tables_are_kept(self):
+        """docx 内容控件 ``w:sdt/w:sdtContent`` 内的段落/表格不得丢失。"""
+        self.write(
+            "raw/notes/控件.docx",
+            fixtures.build_docx(
+                paragraphs=[],
+                sdt={
+                    "paragraphs": [
+                        "控件内段落",
+                        ["控", fixtures.TAB, "件"],
+                    ],
+                    "table": [["C1", "C2"]],
+                },
+            ),
+        )
+        code, envelope, _ = self.extract("raw/notes/控件.docx")
+        self.assertEqual(0, code, envelope)
+        text = self.extracted_text(envelope)
+        self.assertIn("控件内段落", text)
+        self.assertIn("控\t件", text)
+        self.assertIn("C1\tC2", text)
+        self.assertEqual("控件内段落", envelope["data"]["title_hint"])
 
     def test_docx_invalid_when_file_is_not_a_zip(self):
         self.write("raw/notes/坏.docx", fixtures.bad_zip_bytes())
@@ -202,6 +227,43 @@ class XlsxExtractionTest(_RootCase):
             ["第二表", "第一表"],
             [sheet["name"] for sheet in envelope["data"]["sheets"]],
         )
+
+    def test_xlsx_reads_inline_string_and_formula_string_cells(self):
+        self.write(
+            "raw/notes/特殊单元格.xlsx",
+            fixtures.build_xlsx(
+                sheets=[
+                    {
+                        "name": "特殊",
+                        "rows": [
+                            ["类型", "值"],
+                            [
+                                fixtures.inline_cell("内联"),
+                                fixtures.str_cell("公式结果"),
+                            ],
+                        ],
+                    }
+                ]
+            ),
+        )
+        code, envelope, _ = self.extract("raw/notes/特殊单元格.xlsx")
+        self.assertEqual(0, code, envelope)
+        data = envelope["data"]
+        self.assertEqual(
+            [{"name": "特殊", "rows": 2, "cols": 2}], data["sheets"]
+        )
+        self.assertIn("内联\t公式结果", self.extracted_text(envelope))
+
+    def test_empty_xlsx_body_is_not_an_error(self):
+        """裁定：xlsx 抽到空正文不是错误，chars=0、标题回退文件名。"""
+        self.write("raw/notes/空簿.xlsx", fixtures.build_xlsx(sheets=[]))
+        code, envelope, _ = self.extract("raw/notes/空簿.xlsx")
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+        data = envelope["data"]
+        self.assertEqual(0, data["chars"])
+        self.assertEqual("空簿", data["title_hint"])
+        self.assertFalse(data["truncated"])
 
     def test_xlsx_invalid_when_file_is_not_a_zip(self):
         self.write("raw/notes/坏.xlsx", fixtures.bad_zip_bytes())
@@ -333,6 +395,45 @@ class TextFormatTest(_RootCase):
         self.assertEqual("空文件", data["title_hint"])
 
 
+class BinaryTextTest(_RootCase):
+    """research D4 / case-text.ts:37-50：纯文本层要拦「疑似二进制」。"""
+
+    def test_utf16le_text_is_rejected_as_binary(self):
+        self.write(
+            "raw/notes/utf16.txt", fixtures.build_utf16le_txt("plain text")
+        )
+        code, envelope, _ = self.extract("raw/notes/utf16.txt")
+        self.assertEqual(1, code)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("encoding_failed", envelope["code"])
+        self.assertIn("疑似二进制", envelope["message"])
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".kb-text")))
+
+    def test_nul_bytes_are_rejected_as_binary(self):
+        # 文件名避开 Windows 保留名 NUL（否则 relpath 会把它当设备路径）。
+        self.write("raw/notes/含零字节.txt", b"abc\x00def")
+        code, envelope, _ = self.extract("raw/notes/含零字节.txt")
+        self.assertEqual(1, code)
+        self.assertEqual("encoding_failed", envelope["code"])
+        self.assertIn("疑似二进制", envelope["message"])
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".kb-text")))
+
+    def test_control_character_ratio_above_one_percent_is_rejected(self):
+        self.write("raw/notes/控制符.txt", b"a" * 50 + b"\x01" * 5)
+        code, envelope, _ = self.extract("raw/notes/控制符.txt")
+        self.assertEqual(1, code)
+        self.assertEqual("encoding_failed", envelope["code"])
+
+    def test_single_form_feed_in_long_log_is_not_rejected(self):
+        """控制字符按比例判：单个 ``\\f`` 的老日志不得被拒。"""
+        text = ("a" * 200) + "\f" + ("b" * 200) + "\n"
+        self.write("raw/notes/老日志.txt", text.encode("utf-8"))
+        code, envelope, _ = self.extract("raw/notes/老日志.txt")
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+        self.assertEqual(401, envelope["data"]["chars"])
+
+
 class PdfTest(_RootCase):
     def test_fr_015_pdf_returns_metadata_only_without_text(self):
         """FR-015: PDF 只记元数据，不抽正文、不声称全文索引。"""
@@ -449,6 +550,21 @@ class PathTest(_RootCase):
         self.assertFalse(envelope["ok"])
         self.assertEqual("usage_error", envelope["code"])
 
+    def test_missing_path_is_usage_error_with_zero_writes(self):
+        """裁定：--path 不存在 ⇒ usage_error 退出 2，不进入业务判定、零写入。"""
+        self.write("台账.tsv", b"ledger")
+        self.write(".kb-text/keep.txt", b"keep")
+        before = sorted(os.listdir(os.path.join(self.root, ".kb-text")))
+        code, envelope, _ = self.extract("raw/notes/不存在.txt")
+        self.assertEqual(2, code)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("usage_error", envelope["code"])
+        self.assertEqual(b"ledger", self.read_text_file("台账.tsv"))
+        self.assertEqual(b"keep", self.read_text_file(".kb-text/keep.txt"))
+        self.assertEqual(
+            before, sorted(os.listdir(os.path.join(self.root, ".kb-text")))
+        )
+
     def test_missing_root_is_rejected(self):
         with tempfile.TemporaryDirectory(prefix="pwk-root-") as directory:
             missing = os.path.join(directory, "nope")
@@ -470,6 +586,7 @@ class ErrorCodeTest(_RootCase):
                 self.assertEqual(1, code)
                 self.assertFalse(envelope["ok"])
                 self.assertEqual("unsupported_format", envelope["code"])
+                self.assertEqual("unsupported", envelope["data"].get("format"))
                 self.assertIn("请另存为 .docx/.xlsx", envelope["message"])
         self.assertFalse(os.path.exists(os.path.join(self.root, ".kb-text")))
 
@@ -485,6 +602,29 @@ class ErrorCodeTest(_RootCase):
         code, envelope, _ = self.extract("raw/notes/a.txt")
         self.assertEqual(2, code)
         self.assertEqual("schema_invalid", envelope["code"])
+
+    def test_schema_missing_version_is_invalid(self):
+        """契约 §0.5：``.kb-schema.md`` 存在时必须校验 ``kb_schema_version == 1``。"""
+        self.schema({}, version=None)
+        self.write("raw/notes/a.txt", fixtures.build_txt())
+        code, envelope, _ = self.extract("raw/notes/a.txt")
+        self.assertEqual(2, code)
+        self.assertEqual("schema_invalid", envelope["code"])
+
+    def test_schema_version_other_than_one_is_invalid(self):
+        self.schema({}, version=2)
+        self.write("raw/notes/a.txt", fixtures.build_txt())
+        code, envelope, _ = self.extract("raw/notes/a.txt")
+        self.assertEqual(2, code)
+        self.assertEqual("schema_invalid", envelope["code"])
+
+    def test_journal_recovery_runs_before_max_chars_validation(self):
+        """契约 §0.5：启动即执行 journal.recover，早于参数值校验。"""
+        self.write(".kb-journal.json", b"{broken")
+        self.write("raw/notes/a.txt", fixtures.build_txt())
+        code, envelope, _ = self.extract("raw/notes/a.txt", "--max-chars", "0")
+        self.assertEqual(2, code)
+        self.assertEqual("journal_unrecoverable", envelope["code"])
 
     def test_journal_unrecoverable_exits_two_and_leaves_file_untouched(self):
         self.write(".kb-journal.json", b"{broken")

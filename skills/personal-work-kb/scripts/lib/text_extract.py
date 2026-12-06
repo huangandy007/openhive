@@ -20,6 +20,11 @@ import zipfile
 
 TITLE_MAX_CHARS = 80
 
+# 二进制闸（移植 case-text.ts:45-58 的 ``怀疑二进制``）：
+# NUL 立即判二进制；其余控制字符（除 \t \n \r）按比例判，> 1% 才拒绝，
+# 单个 \f 的老日志不应被误杀。
+BINARY_CONTROL_RATIO = 0.01
+
 FORMAT_BY_EXTENSION = {
     ".docx": "docx",
     ".xlsx": "xlsx",
@@ -95,13 +100,32 @@ def filename_stem(path):
     return os.path.splitext(os.path.basename(path))[0]
 
 
+def _looks_binary(text):
+    """NUL 或控制字符比例 > 1% 视为二进制（case-text.ts:50-58）。"""
+    controls = 0
+    for character in text:
+        code = ord(character)
+        if code == 0:
+            return True
+        if code < 0x20 and character not in ("\t", "\n", "\r"):
+            controls += 1
+    return controls > 0 and controls / len(text) > BINARY_CONTROL_RATIO
+
+
 def decode_text(data):
-    """UTF-8（含 BOM）优先、GBK 回退；都失败抛 ``encoding_failed``。"""
+    """UTF-8（含 BOM）优先、GBK 回退；疑似二进制或都失败抛 ``encoding_failed``。"""
     for encoding in ("utf-8-sig", "gbk"):
         try:
-            return data.decode(encoding)
+            text = data.decode(encoding)
         except UnicodeDecodeError:
             continue
+        if _looks_binary(text):
+            raise ExtractError(
+                "encoding_failed",
+                "文本疑似二进制或编码不支持（含 NUL 或控制字符比例过高），"
+                "请另存为 UTF-8 后再登记",
+            )
+        return text
     raise ExtractError("encoding_failed", "文本既不是 UTF-8 也不是 GBK 编码")
 
 
@@ -217,6 +241,19 @@ def _cell_text(cell):
     return " ".join(" ".join(values).split())
 
 
+def _iter_blocks(element):
+    """按文档顺序产出 ``("p", node)`` / ``("tbl", node)``，并下潜内容控件。"""
+    for child in list(element) if element is not None else []:
+        name = _local_name(child.tag)
+        if name == "p":
+            yield "p", child
+        elif name == "tbl":
+            yield "tbl", child
+        elif name in ("sdt", "sdtContent"):
+            for block in _iter_blocks(child):
+                yield block
+
+
 def extract_docx(data, limits, path):
     """返回 ``(text, title_hint)``。"""
     archive = _open_zip(data, "docx_invalid")
@@ -230,15 +267,14 @@ def extract_docx(data, limits, path):
     body = _child(root, "body")
     lines = []
     first_paragraph = ""
-    for child in list(body) if body is not None else []:
-        name = _local_name(child.tag)
-        if name == "p":
+    for kind, child in _iter_blocks(body):
+        if kind == "p":
             value = _paragraph_text(child)
             stripped = value.strip()
             if not first_paragraph and stripped:
                 first_paragraph = stripped.splitlines()[0].strip()
             lines.append(value)
-        elif name == "tbl":
+        else:  # tbl
             for row in _children(child, "tr"):
                 cells = [_cell_text(cell) for cell in _children(row, "tc")]
                 lines.append("\t".join(cells))
