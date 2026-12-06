@@ -1218,6 +1218,34 @@ class InputBoundaryTest(CompilePageTestBase):
         self.assertIn("要点一", text)
         self.assertFalse(self.exists(journal.JOURNAL_NAME))
 
+    def test_crlf_topic_kind_update_blocks_merges(self):
+        """直接 --kind topic --update-blocks 也要能读 CRLF 已有页。"""
+        code, source, _ = self.run_source(
+            topics=[{"title": "反诈", "confidence": "INFERRED", "block": ["要点一"]}]
+        )
+        self.assertEqual(0, code, source)
+        stem = os.path.splitext(os.path.basename(source["data"]["path"]))[0]
+        topic = "wiki/topics/反诈.md"
+        text = self.read_text(topic) + "\n人工补一句。\n"
+        self.write(topic, text.replace("\n", "\r\n").encode("utf-8"))
+
+        payload = self._page_payload(
+            "topic",
+            "反诈",
+            sources=["sources/%s" % stem],
+            block=["直接合并"],
+        )
+        code, merged, _ = self.run_page(
+            payload, "--kind", "topic", "--update-blocks"
+        )
+        self.assertEqual(0, code, merged)
+        self.assertEqual("updated", merged["data"]["status"])
+        text = self.read_text(topic)
+        self.assertNotIn("\r", text)
+        self.assertIn("直接合并", text)
+        self.assertIn("人工补一句。", text)
+        self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
     # ---- Minor 6：slug 相撞 --------------------------------------------
 
     def test_slug_collision_between_different_titles_is_analysis_invalid(self):
@@ -1231,6 +1259,26 @@ class InputBoundaryTest(CompilePageTestBase):
         self.assert_code(result, "analysis_invalid", 1)
         self.assertIn("slug_collision", [item["code"] for item in result[1]["errors"]])
         self.assertEqual(before, self.snapshot())
+
+    def _assert_case_collision(self, first, second):
+        before = self.snapshot()
+        result = self.run_source(
+            topics=[
+                {"title": first, "confidence": "INFERRED", "block": ["一"]},
+                {"title": second, "confidence": "INFERRED", "block": ["二"]},
+            ]
+        )
+        self.assert_code(result, "analysis_invalid", 1)
+        self.assertIn("slug_collision", [item["code"] for item in result[1]["errors"]])
+        self.assertEqual(before, self.snapshot())
+
+    def test_slug_collision_is_case_insensitive(self):
+        """NTFS 大小写不敏感：ABC/abc 必须按同一页处理并拒绝。"""
+        self._assert_case_collision("ABC", "abc")
+
+    def test_reserved_slug_collision_is_case_insensitive(self):
+        """保留名同样按大小写不敏感判重：CON/con。"""
+        self._assert_case_collision("CON", "con")
 
     def test_slug_is_truncated_to_24_characters(self):
         code, envelope, _ = self.run_page(
@@ -1328,6 +1376,17 @@ class InputBoundaryTest(CompilePageTestBase):
         self.assertEqual(0, code, envelope)
         self.assertTrue(
             envelope["data"]["path"].startswith("wiki/sources/%s-" % today),
+            envelope,
+        )
+
+    def test_source_date_prefers_ledger_date_over_registration(self):
+        rows = [_compile_row(self.DOC_PATH, date="2026-03-12")]
+        rows[0]["登记时间"] = "2026-09-09T09:00:00+08:00"
+        self.write(constants.LEDGER_NAME, tsv.render_rows(rows))
+        code, envelope, _ = self.run_source()
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(
+            envelope["data"]["path"].startswith("wiki/sources/2026-03-12-"),
             envelope,
         )
 

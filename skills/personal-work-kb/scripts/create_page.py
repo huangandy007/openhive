@@ -186,6 +186,11 @@ def _read_payload(args):
 # ---- 命名（contracts §6.6） ------------------------------------------------
 
 
+def _case_key(value):
+    """文件系统判重键：Windows 大小写不敏感，NTFS 上 ABC.md 与 abc.md 同页。"""
+    return os.path.normcase(value).casefold()
+
+
 def _is_reserved_name(value):
     """Windows 保留名判定：大小写不敏感，带扩展名时看第一个点前的部分。"""
     base = value.split(".")[0].strip().rstrip(" ")
@@ -605,17 +610,18 @@ def _check_slug_collisions(items, kind, errors):
         if item is None or not item.get("title"):
             continue
         slug = slugify(item["title"])
-        previous = seen.get(slug)
+        key = _case_key(slug)
+        previous = seen.get(key)
         if previous is not None and previous != item["title"]:
             errors.append(
                 _error(
                     "slug_collision",
-                    "%s 标题 %r 与 %r 生成同名页面 %r"
+                    "%s 标题 %r 与 %r 生成同名页面 %r（大小写不敏感）"
                     % (kind, previous, item["title"], slug),
                 )
             )
         else:
-            seen[slug] = item["title"]
+            seen[key] = item["title"]
 
 
 def _validate_source_payload(root, payload, ledger, errors):
@@ -889,11 +895,14 @@ def _execute(argv):
         context["sha256"] = payload.get("source_sha256")
         pending[page_relative] = _source_page_text(context, now)
 
+        pending_keys = {}
         for kind, items in (("topic", context["topics"]), ("entity", context["entities"])):
             for item in items:
                 if item is None:
                     continue
                 relative = "%s/%s.md" % (KIND_DIRECTORIES[kind], slugify(item["title"]))
+                # 同一目录内按大小写不敏感归一，避免 NTFS 上两个 pending 键写同一文件。
+                relative = pending_keys.setdefault(_case_key(relative), relative)
                 if relative in pending:
                     pending[relative] = _merge_page(
                         pending[relative], kind, source_stem, item["block"]
