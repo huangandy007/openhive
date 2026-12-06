@@ -1,360 +1,353 @@
-"""两阶段日志 ``.kb-journal.json``（T004，FR-021）。
+"""``validate_step1.py`` 分析结果校验（T010，FR-018 / FR-019 / FR-020，contracts/skill-cli.md §6）。
 
-断言对象是 journal 的契约行为（data-model §10），不是实现细节：
+断言对象是 CLI 契约行为，不是实现细节：
 
-- ``prepare``：version 1 / state=``prepared`` / ISO+08:00 / 条目校验 /
-  序列化超过 5MB 报 ``journal_too_large``；
-- ``apply``：按 entries 顺序写（临时文件 + replace）、move、delete；任一步异常
-  ⇒ **逆序**回滚、删除 journal、抛 ``commit_failed`` 并带原始异常信息；
-- ``recover``：无 journal 不做任何事；``prepared`` 回滚后删除；``applied``
-  只删 journal；无法解析 / 未知状态 ⇒ ``journal_unrecoverable`` 且原文件不动；
-- 写 / 移动 / 删除三类条目的回滚都能还原到操作前。
+- 顶层与每条 claim/topic/entity/connection 的 ``confidence`` 必须是闭集；
+- ``EXTRACTED`` / ``INFERRED`` 的条目必须有非空字符串 ``evidence``，
+  否则 ``analysis_invalid``（退出 1）且 ``errors[]`` 带 ``evidence_missing``；
+- ``AMBIGUOUS`` / ``UNVERIFIED`` 可无证据（「缺置信度回退」路径）；
+- ``query`` 模式必须有非空 ``question`` 与非空 ``sources``；
+- ``sources[].path`` 必须是台账内的项目相对路径（或 ``台账.tsv``），
+  给了 ``sha256`` 就必须与真实文件哈希一致；
+- 未知字段允许（前向兼容），未知 ``confidence`` 拒绝；
+- 只读：运行前后知识库文件哈希不变；
+- 坏 JSON / 缺 ``--input`` 与 ``--stdin`` 二选一 ⇒ ``usage_error`` 退出 2。
 """
 
-import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
-import shutil
 import tempfile
 import unittest
-import unittest.mock
 
-from scripts.lib import constants, fsops, journal
+from scripts import validate_step1
+from scripts.lib import constants, tsv
 
+DOC_PATH = "raw/documents/测试.md"
+DOC_CONTENT = b"hello world\n"
+DOC_SHA = hashlib.sha256(DOC_CONTENT).hexdigest()
 JOURNAL_NAME = ".kb-journal.json"
-CREATED_AT = "2026-12-06T16:02:00+08:00"
+
+SCHEMA_TEXT = (
+    "# 知识库配置\n\n```json\n"
+    + json.dumps({"kb_schema_version": 1, "limits": {}}, ensure_ascii=False)
+    + "\n```\n"
+)
 
 
-def _b64(data):
-    return base64.b64encode(data).decode("ascii")
+def _ledger_row(path):
+    return {
+        "标题": "测试文档",
+        "类型": "其他",
+        "来源": "收集",
+        "日期": "2026-01-01",
+        "文号": "",
+        "发文机关": "",
+        "业务条线/警种": "",
+        "密级": "未标注",
+        "状态": "归档",
+        "存放位置": "raw",
+        "原文路径": path,
+        "正文路径": "",
+        "摘要页": "",
+        "消化状态": "已登记",
+        "登记时间": "",
+        "更新时间": "",
+    }
 
 
-def _sha(data):
-    return hashlib.sha256(data).hexdigest()
+def _valid_payload():
+    return {
+        "mode": "compile",
+        "confidence": "EXTRACTED",
+        "sources": [{"path": DOC_PATH, "sha256": DOC_SHA}],
+        "claims": [
+            {"text": "要点", "confidence": "EXTRACTED", "evidence": "原文摘录"}
+        ],
+    }
 
 
-class JournalTestCase(unittest.TestCase):
+class ValidateStep1Test(unittest.TestCase):
     def setUp(self):
-        self.root = tempfile.mkdtemp(prefix="pwk-journal-")
-        self.addCleanup(shutil.rmtree, self.root, True)
+        self._root_tmp = tempfile.TemporaryDirectory(prefix="pwk-validate-")
+        self.root = self._root_tmp.name
+        self.addCleanup(self._root_tmp.cleanup)
+        self._input_tmp = tempfile.TemporaryDirectory(prefix="pwk-validate-input-")
+        self.addCleanup(self._input_tmp.cleanup)
+        self.write(".kb-schema.md", SCHEMA_TEXT.encode("utf-8"))
+        self.write(constants.LEDGER_NAME, tsv.render_rows([_ledger_row(DOC_PATH)]))
+        self.write(DOC_PATH, DOC_CONTENT)
 
-    def abspath(self, rel):
-        return os.path.join(self.root, *rel.split("/"))
+    # ---- 测试辅助 -------------------------------------------------
 
-    def write(self, rel, data):
-        path = self.abspath(rel)
+    def abspath(self, relative):
+        return os.path.join(self.root, *relative.split("/"))
+
+    def write(self, relative, data):
+        path = self.abspath(relative)
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         with open(path, "wb") as handle:
             handle.write(data)
 
-    def read(self, rel):
-        with open(self.abspath(rel), "rb") as handle:
+    def read(self, relative):
+        with open(self.abspath(relative), "rb") as handle:
             return handle.read()
 
-    def exists(self, rel):
-        return os.path.exists(self.abspath(rel))
+    def sha(self, relative):
+        return hashlib.sha256(self.read(relative)).hexdigest()
 
-    def journal_path(self):
-        return os.path.join(self.root, JOURNAL_NAME)
+    def snapshot(self):
+        """返回 ``{项目相对路径: sha256}``，用于只读断言。"""
+        result = {}
+        for base, _dirnames, filenames in os.walk(self.root):
+            for name in filenames:
+                path = os.path.join(base, name)
+                relative = os.path.relpath(path, self.root).replace(os.sep, "/")
+                with open(path, "rb") as handle:
+                    result[relative] = hashlib.sha256(handle.read()).hexdigest()
+        return result
 
-    def assert_no_journal(self):
+    def write_input(self, payload, raw=None):
+        descriptor, path = tempfile.mkstemp(
+            prefix="input-", suffix=".json", dir=self._input_tmp.name
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            if raw is not None:
+                handle.write(raw)
+            else:
+                handle.write(
+                    json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                )
+        return path
+
+    def run_cli(self, argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = validate_step1.main(argv)
+        text = stdout.getvalue()
+        envelope = json.loads(text) if text.strip() else None
+        return code, envelope, stderr.getvalue()
+
+    def run_payload(self, payload, raw=None):
+        return self.run_cli(
+            ["--root", self.root, "--input", self.write_input(payload, raw)]
+        )
+
+    def assert_invalid(self, result, expected_code):
+        code, envelope, _stderr = result
+        self.assertEqual(1, code, envelope)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("analysis_invalid", envelope["code"])
+        codes = [item["code"] for item in envelope["errors"]]
+        self.assertIn(expected_code, codes)
+        self.assertTrue(envelope["errors"])
+
+    # ---- 顶层与条目 confidence 闭集 -------------------------------
+
+    def test_missing_top_level_confidence_is_analysis_invalid(self):
+        payload = _valid_payload()
+        del payload["confidence"]
+        self.assert_invalid(self.run_payload(payload),"confidence_missing")
+
+    def test_missing_claim_confidence_is_analysis_invalid(self):
+        payload = _valid_payload()
+        payload["claims"] = [{"text": "没有置信度", "evidence": "原文"}]
+        self.assert_invalid(self.run_payload(payload),"confidence_missing")
+
+    def test_unknown_top_level_confidence_is_rejected(self):
+        payload = _valid_payload()
+        payload["confidence"] = "PROBABLE"
+        self.assert_invalid(self.run_payload(payload),"unknown_confidence")
+
+    def test_unknown_item_confidence_is_rejected(self):
+        payload = _valid_payload()
+        payload["claims"] = [
+            {"text": "猜测", "confidence": "PROBABLE", "evidence": "原文"}
+        ]
+        self.assert_invalid(self.run_payload(payload),"unknown_confidence")
+
+    def test_invalid_mode_is_analysis_invalid(self):
+        payload = _valid_payload()
+        payload["mode"] = "browse"
+        self.assert_invalid(self.run_payload(payload),"mode_invalid")
+
+    # ---- evidence 规则 -------------------------------------------
+
+    def test_extracted_claim_without_evidence_is_rejected(self):
+        payload = _valid_payload()
+        payload["claims"] = [{"text": "事实", "confidence": "EXTRACTED"}]
+        self.assert_invalid(self.run_payload(payload),"evidence_missing")
+
+    def test_inferred_topic_with_blank_evidence_is_rejected(self):
+        payload = _valid_payload()
+        payload["topics"] = [
+            {"name": "反诈", "confidence": "INFERRED", "evidence": "   "}
+        ]
+        self.assert_invalid(self.run_payload(payload),"evidence_missing")
+
+    def test_ambiguous_and_unverified_items_pass_without_evidence(self):
+        payload = _valid_payload()
+        payload["confidence"] = "UNVERIFIED"
+        payload["claims"] = [{"text": "存疑", "confidence": "AMBIGUOUS"}]
+        payload["topics"] = [{"name": "反诈", "confidence": "UNVERIFIED"}]
+        payload["entities"] = [{"name": "市局", "type": "单位", "confidence": "AMBIGUOUS"}]
+        payload["connections"] = [
+            {"from": "反诈", "to": "两卡", "relation": "关联", "confidence": "UNVERIFIED"}
+        ]
+        code, envelope, _ = self.run_payload(payload)
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+        self.assertEqual("ok", envelope["code"])
+        self.assertEqual([], envelope["errors"])
+
+    def test_downgraded_to_unverified_passes(self):
+        payload = _valid_payload()
+        payload["confidence"] = "UNVERIFIED"
+        payload["claims"] = [
+            {"text": "无法确证", "confidence": "UNVERIFIED", "evidence": ""}
+        ]
+        code, envelope, _ = self.run_payload(payload)
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+        self.assertEqual([], envelope["errors"])
+
+    # ---- sources 与 sha256 ---------------------------------------
+
+    def test_source_path_not_in_ledger_is_invalid(self):
+        payload = _valid_payload()
+        payload["sources"] = [{"path": "raw/documents/未登记.md"}]
+        self.assert_invalid(self.run_payload(payload),"source_not_found")
+
+    def test_source_path_outside_root_is_invalid(self):
+        payload = _valid_payload()
+        payload["sources"] = [{"path": "../escape.md"}]
+        self.assert_invalid(self.run_payload(payload),"path_outside_root")
+
+    def test_source_sha_mismatch_is_invalid(self):
+        payload = _valid_payload()
+        payload["sources"] = [{"path": DOC_PATH, "sha256": "0" * 64}]
+        self.assert_invalid(self.run_payload(payload),"source_sha_mismatch")
+
+    def test_ledger_tsv_is_an_allowed_source(self):
+        payload = _valid_payload()
+        payload["sources"] = [
+            {"path": constants.LEDGER_NAME, "sha256": self.sha(constants.LEDGER_NAME)}
+        ]
+        code, envelope, _ = self.run_payload(payload)
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+
+    # ---- query 模式 ----------------------------------------------
+
+    def test_query_requires_question(self):
+        payload = _valid_payload()
+        payload["mode"] = "query"
+        self.assert_invalid(self.run_payload(payload),"question_missing")
+
+    def test_query_requires_non_empty_sources(self):
+        payload = _valid_payload()
+        payload["mode"] = "query"
+        payload["question"] = "有哪些反诈文件？"
+        payload["sources"] = []
+        self.assert_invalid(self.run_payload(payload),"sources_empty")
+
+    # ---- 前向兼容与只读 ------------------------------------------
+
+    def test_unknown_fields_are_allowed(self):
+        payload = _valid_payload()
+        payload["extra"] = {"any": 1}
+        payload["claims"][0]["note"] = "未知字段"
+        payload["sources"][0]["pages"] = [1, 2]
+        code, envelope, _ = self.run_payload(payload)
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+
+    def test_success_data_shape_and_counts(self):
+        payload = _valid_payload()
+        payload["topics"] = [
+            {"name": "反诈", "confidence": "UNVERIFIED"},
+            {"name": "两卡", "confidence": "UNVERIFIED"},
+        ]
+        code, envelope, _ = self.run_payload(payload)
+        self.assertEqual(0, code, envelope)
+        data = envelope["data"]
+        self.assertEqual("compile", data["mode"])
+        self.assertEqual(1, data["checked"]["claims"])
+        self.assertEqual(2, data["checked"]["topics"])
+        self.assertEqual(0, data["checked"]["entities"])
+        self.assertEqual(0, data["checked"]["connections"])
+        self.assertEqual([], data["errors"])
+        self.assertEqual([], data["warnings"])
+        self.assertEqual([], envelope["errors"])
+
+    def test_read_only_hash_invariant(self):
+        before = self.snapshot()
+        code, envelope, _ = self.run_payload(_valid_payload())
+        self.assertEqual(0, code, envelope)
+        bad = _valid_payload()
+        bad["claims"] = [{"text": "缺证据", "confidence": "EXTRACTED"}]
+        code, envelope, _ = self.run_payload(bad)
+        self.assertEqual(1, code, envelope)
+        self.assertEqual(before, self.snapshot(), "只读脚本不得改动任何文件")
         self.assertFalse(
-            os.path.exists(self.journal_path()), "journal 应已删除"
+            os.path.exists(self.abspath(JOURNAL_NAME)), "不得留下 journal"
         )
 
-    def write_journal(self, payload):
-        fsops.atomic_write(
-            self.journal_path(),
-            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        )
-
-    def read_journal_bytes(self):
-        with open(self.journal_path(), "rb") as handle:
-            return handle.read()
-
-    def write_entry(self, path, new, old=None):
-        return {
-            "kind": "write",
-            "path": path,
-            "old_sha256": _sha(old) if old is not None else None,
-            "old_content_b64": _b64(old) if old is not None else None,
-            "new_sha256": _sha(new),
-            "new_content_b64": _b64(new),
-        }
-
-    def delete_entry(self, path, old):
-        return {
-            "kind": "delete",
-            "path": path,
-            "old_sha256": _sha(old),
-            "old_content_b64": _b64(old),
-        }
-
-    def move_entry(self, move_from, move_to, old):
-        return {
-            "kind": "move",
-            "move_from": move_from,
-            "move_to": move_to,
-            "old_sha256": _sha(old),
-        }
-
-    def flaky_apply(self, fail_on):
-        """把 ``journal._apply_entry`` 换成第 ``fail_on`` 次调用抛异常的版本。"""
-        calls = {"count": 0}
-        real = journal._apply_entry
-
-        def flaky(root, entry):
-            calls["count"] += 1
-            if calls["count"] == fail_on:
-                raise RuntimeError("injected failure")
-            return real(root, entry)
-
-        return unittest.mock.patch.object(
-            journal, "_apply_entry", side_effect=flaky
-        )
-
-
-class PrepareTest(JournalTestCase):
-    def test_fr021_prepare_writes_prepared_journal_schema(self):
-        entry = self.write_entry("wiki/sources/a.md", b"hello")
-        returned = journal.prepare(self.root, "compile", [entry])
-        self.assertEqual(1, returned["version"])
-        self.assertEqual("prepared", returned["state"])
-        self.assertEqual("compile", returned["op"])
-        self.assertRegex(
-            returned["created_at"],
-            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$",
-        )
-        stored = json.loads(self.read_journal_bytes().decode("utf-8"))
-        self.assertEqual(returned, stored)
-        self.assertEqual([entry], stored["entries"])
-
-    def test_fr021_prepare_rejects_journal_over_5mb(self):
-        content = b"x" * constants.JOURNAL_MAX_BYTES
-        entry = self.write_entry("wiki/sources/big.md", content)
-        with self.assertRaises(journal.JournalError) as caught:
-            journal.prepare(self.root, "compile", [entry])
-        self.assertEqual("journal_too_large", caught.exception.code)
-        self.assert_no_journal()
-
-    def test_fr021_prepare_rejects_path_outside_root(self):
-        with self.assertRaises(journal.JournalError) as caught:
-            journal.prepare(
-                self.root, "compile", [self.write_entry("../escape.md", b"x")]
-            )
-        self.assertEqual("path_outside_root", caught.exception.code)
-        self.assertIn("../escape.md", str(caught.exception))
-        self.assert_no_journal()
-
-    def test_fr021_prepare_rejects_absolute_path_as_invalid(self):
-        # 绝对路径即使落在根内也违反「路径一律项目相对」，码为 journal_invalid。
-        path = os.path.join(self.root, "absolute.md")
-        with self.assertRaises(journal.JournalError) as caught:
-            journal.prepare(self.root, "compile", [self.write_entry(path, b"x")])
-        self.assertEqual("journal_invalid", caught.exception.code)
-        self.assert_no_journal()
-
-
-class ApplyTest(JournalTestCase):
-    def test_fr021_apply_overwrite_with_injected_exception_leaves_no_half_state(self):
-        self.write("台账.tsv", b"old")
-        entries = [
-            self.write_entry("wiki/sources/new.md", b"created"),
-            self.write_entry("台账.tsv", b"new", old=b"old"),
-        ]
-        journal.prepare(self.root, "compile", entries)
-
-        with self.flaky_apply(fail_on=2):
-            with self.assertRaises(journal.JournalError) as caught:
-                journal.apply(self.root)
-
-        self.assertEqual("commit_failed", caught.exception.code)
-        self.assertIn("injected failure", str(caught.exception))
-        self.assertFalse(
-            self.exists("wiki/sources/new.md"), "新建文件应被删除"
-        )
-        self.assertEqual(b"old", self.read("台账.tsv"), "旧内容应恢复")
-        self.assert_no_journal()
-
-    def test_fr021_apply_rolls_back_move_and_delete(self):
-        self.write("工作区/a.docx", b"A")
-        self.write("raw/gone.txt", b"G")
-        entries = [
-            self.write_entry("wiki/sources/new.md", b"created"),
-            self.move_entry("工作区/a.docx", "raw/documents/方案计划/a.docx", b"A"),
-            self.delete_entry("raw/gone.txt", b"G"),
-            self.write_entry("wiki/sources/boom.md", b"boom"),
-        ]
-        journal.prepare(self.root, "archive", entries)
-
-        with self.flaky_apply(fail_on=4):
-            with self.assertRaises(journal.JournalError) as caught:
-                journal.apply(self.root)
-        self.assertEqual("commit_failed", caught.exception.code)
-
-        self.assertFalse(self.exists("wiki/sources/new.md"))
-        self.assertEqual(b"A", self.read("工作区/a.docx"))
-        self.assertFalse(self.exists("raw/documents/方案计划/a.docx"))
-        self.assertEqual(b"G", self.read("raw/gone.txt"))
-        self.assertFalse(self.exists("wiki/sources/boom.md"))
-        self.assert_no_journal()
-
-    def test_fr021_incomplete_rollback_keeps_prepared_journal(self):
-        # 第一条覆盖已有二进制：old_sha256 非空但 old_content_b64=null，无法回滚；
-        # 第二条 apply 时注入失败。回滚不完整 ⇒ 保留 prepared journal 供 recover 重试。
-        self.write("raw/blob.bin", b"binary-old")
-        entries = [
-            {
-                "kind": "write",
-                "path": "raw/blob.bin",
-                "old_sha256": _sha(b"binary-old"),
-                "old_content_b64": None,
-                "new_sha256": _sha(b"new"),
-                "new_content_b64": _b64(b"new"),
-            },
-            self.write_entry("wiki/sources/boom.md", b"boom"),
-        ]
-        journal.prepare(self.root, "compile", entries)
-
-        real = journal._apply_entry
-
-        def flaky(root, entry):
-            if entry.get("path") == "wiki/sources/boom.md":
-                raise RuntimeError("injected failure")
-            return real(root, entry)
-
-        with unittest.mock.patch.object(
-            journal, "_apply_entry", side_effect=flaky
-        ):
-            with self.assertRaises(journal.JournalError) as caught:
-                journal.apply(self.root)
-
-        self.assertEqual("journal_unrecoverable", caught.exception.code)
-        self.assertIn("injected failure", str(caught.exception))
-        self.assertIn("无法恢复", str(caught.exception))
-        self.assertTrue(
-            os.path.exists(self.journal_path()), "回滚不完整时 journal 必须保留"
-        )
-        stored = json.loads(self.read_journal_bytes().decode("utf-8"))
-        self.assertEqual("prepared", stored["state"])
-        self.assertEqual(b"new", self.read("raw/blob.bin"))
-
-    def test_fr021_rollback_is_reverse_order(self):
-        # 同一路径连续两次写：逆序回滚应回到最初内容；正序会停在中间版本。
-        self.write("台账.tsv", b"one")
-        entries = [
-            self.write_entry("台账.tsv", b"two", old=b"one"),
-            self.write_entry("台账.tsv", b"three", old=b"two"),
-            self.write_entry("wiki/sources/boom.md", b"boom"),
-        ]
-        journal.prepare(self.root, "compile", entries)
-
-        with self.flaky_apply(fail_on=3):
-            with self.assertRaises(journal.JournalError) as caught:
-                journal.apply(self.root)
-        self.assertEqual("commit_failed", caught.exception.code)
-        self.assertEqual(b"one", self.read("台账.tsv"))
-        self.assert_no_journal()
-
-    def test_fr021_apply_success_removes_journal(self):
-        self.write("raw/a.txt", b"A")
-        entries = [
-            self.write_entry("wiki/sources/new.md", b"created"),
-            self.move_entry("raw/a.txt", "raw/b.txt", b"A"),
-        ]
-        journal.prepare(self.root, "compile", entries)
-        journal.apply(self.root)
-
-        self.assertEqual(b"created", self.read("wiki/sources/new.md"))
-        self.assertFalse(self.exists("raw/a.txt"))
-        self.assertEqual(b"A", self.read("raw/b.txt"))
-        self.assert_no_journal()
-
-    def test_fr021_commit_applies_and_removes_journal(self):
-        journal.commit(
-            self.root, "compile", [self.write_entry("wiki/sources/c.md", b"c")]
-        )
-        self.assertEqual(b"c", self.read("wiki/sources/c.md"))
-        self.assert_no_journal()
-
-
-class RecoverTest(JournalTestCase):
-    def test_fr021_recover_rolls_back_prepared_journal(self):
-        self.write("台账.tsv", b"old")
-        self.write("raw/a.txt", b"A")
-        self.write("raw/gone.txt", b"G")
-        payload = {
-            "version": 1,
-            "state": "prepared",
-            "op": "compile",
-            "created_at": CREATED_AT,
-            "entries": [
-                self.write_entry("台账.tsv", b"new", old=b"old"),
-                self.write_entry("wiki/sources/new.md", b"created"),
-                self.move_entry("raw/a.txt", "raw/b.txt", b"A"),
-                self.delete_entry("raw/gone.txt", b"G"),
-            ],
-        }
-        self.write_journal(payload)
-        # 模拟日志写完、条目已应用到盘上的中间状态。
-        self.write("台账.tsv", b"new")
-        self.write("wiki/sources/new.md", b"created")
-        os.replace(self.abspath("raw/a.txt"), self.abspath("raw/b.txt"))
-        os.unlink(self.abspath("raw/gone.txt"))
-
-        journal.recover(self.root)
-
-        self.assertEqual(b"old", self.read("台账.tsv"))
-        self.assertFalse(self.exists("wiki/sources/new.md"))
-        self.assertEqual(b"A", self.read("raw/a.txt"))
-        self.assertFalse(self.exists("raw/b.txt"))
-        self.assertEqual(b"G", self.read("raw/gone.txt"))
-        self.assert_no_journal()
-
-    def test_fr021_recover_applied_deletes_journal_only(self):
-        self.write("wiki/sources/kept.md", b"kept")
+    def test_startup_recovers_applied_journal(self):
         payload = {
             "version": 1,
             "state": "applied",
             "op": "compile",
-            "created_at": CREATED_AT,
-            "entries": [self.write_entry("wiki/sources/kept.md", b"kept")],
+            "created_at": "2026-12-06T16:02:00+08:00",
+            "entries": [],
         }
-        self.write_journal(payload)
-
-        journal.recover(self.root)
-
-        self.assert_no_journal()
-        self.assertEqual(b"kept", self.read("wiki/sources/kept.md"))
-
-    def test_fr021_recover_without_journal_is_noop(self):
-        journal.recover(self.root)
-        self.assert_no_journal()
-
-    def test_fr021_recover_unparsable_preserves_file(self):
-        raw = b"{not-json"
-        fsops.atomic_write(self.journal_path(), raw)
-        with self.assertRaises(journal.JournalError) as caught:
-            journal.recover(self.root)
-        self.assertEqual("journal_unrecoverable", caught.exception.code)
-        self.assertEqual(raw, self.read_journal_bytes(), "文件必须原样保留")
-
-    def test_fr021_recover_unknown_journal_preserves_file(self):
-        cases = (
-            {"version": 2, "state": "prepared", "entries": []},
-            {"version": 1, "state": "weird", "entries": []},
+        self.write(
+            JOURNAL_NAME, json.dumps(payload, ensure_ascii=False).encode("utf-8")
         )
-        for payload in cases:
-            with self.subTest(payload=payload):
-                self.write_journal(payload)
-                before = self.read_journal_bytes()
-                with self.assertRaises(journal.JournalError) as caught:
-                    journal.recover(self.root)
-                self.assertEqual("journal_unrecoverable", caught.exception.code)
-                self.assertEqual(before, self.read_journal_bytes())
+        code, envelope, _ = self.run_payload(_valid_payload())
+        self.assertEqual(0, code, envelope)
+        self.assertFalse(os.path.exists(self.abspath(JOURNAL_NAME)))
+
+    # ---- 用法错误 ------------------------------------------------
+
+    def test_malformed_json_is_usage_error(self):
+        code, envelope, _ = self.run_payload(None, raw=b"{not-json")
+        self.assertEqual(2, code, envelope)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("usage_error", envelope["code"])
+
+    def test_input_and_stdin_are_mutually_exclusive(self):
+        path = self.write_input(_valid_payload())
+        code, envelope, _ = self.run_cli(
+            ["--root", self.root, "--input", path, "--stdin"]
+        )
+        self.assertEqual(2, code, envelope)
+        self.assertEqual("usage_error", envelope["code"])
+
+    def test_one_of_input_or_stdin_is_required(self):
+        code, envelope, _ = self.run_cli(["--root", self.root])
+        self.assertEqual(2, code, envelope)
+        self.assertEqual("usage_error", envelope["code"])
+
+    def test_missing_input_file_is_usage_error(self):
+        missing = os.path.join(self._input_tmp.name, "does-not-exist.json")
+        code, envelope, _ = self.run_cli(
+            ["--root", self.root, "--input", missing]
+        )
+        self.assertEqual(2, code, envelope)
+        self.assertEqual("usage_error", envelope["code"])
+
+    def test_schema_missing_exits_2(self):
+        os.unlink(self.abspath(".kb-schema.md"))
+        code, envelope, _ = self.run_payload(_valid_payload())
+        self.assertEqual(2, code, envelope)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("schema_missing", envelope["code"])
 
 
 if __name__ == "__main__":
