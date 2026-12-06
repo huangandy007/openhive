@@ -31,7 +31,7 @@ openhive（蜂巢）是**面向公安民警的「公安全流程 AI 工作平台
 | 本地分支 | 血缘 | 当前版本 | 对应上游 | 差距 | 允许的同步 |
 |---|---|---|---|---|---|
 | `main` | 2.x 重写线 | 2.0.32 | `upstream/dev`（2.4.5） | 落后 3576 | `git merge upstream/dev` |
-| `multi-tenant` | 1.x 维护线 | 1.19.3 | `upstream/v1`（1.19.6） | 落后 23 | `git merge upstream/v1` |
+| `multi-tenant` | 1.x 维护线 | 1.19.6 | `upstream/v1`（1.19.6） | 持平（2026-12-06 已同步） | `git merge upstream/v1` |
 
 **两条线不可交叉合并**：
 
@@ -68,7 +68,7 @@ git push origin <当前分支>
 - **先看血缘再合并**：`multi-tenant` 只能并 `upstream/v1`，`main` 只能并 `upstream/dev`。
 - 若 `git fetch upstream` 报 `non-fast-forward`，说明官方强推/重置过——先备份本地定制再评估，**不要盲目 force**。
 - **`upstream/v1` 处于维护模式**（官方已在引导 1.x 用户升级到 OpenCode 2）。合并 1.x 只是「稳住现线」，**迁移到 2.x 是独立的迁移项目，不是一次 merge**。
-- 合并 `upstream/v1` 后 `packageManager` 会变为 `bun@1.4.4`：本机需先 `npm i -g bun@1.4.4`（`bun upgrade` 在本机报 EPERM），否则 pre-push 校验会拦。
+- 合并 `upstream/v1` 会把 `packageManager` 升到 `bun@1.4.4`：本机用 `npm i -g bun@1.4.4`（`bun upgrade` 在本机报 EPERM），否则 pre-push 校验会拦。2026-12-06 已升级并完成同步。
 - 本表是快照，不是永久事实——上游分支策略可能再变，动手前用上面的命令重新核对。
 
 ## 加固/修 bug 铁律（2026-10-08 起，逐条越不过）
@@ -111,7 +111,7 @@ git push origin <当前分支>
 - 前端：**SolidJS 1.9.10**（非 React）+ Vite 7.1.4 + Tailwind CSS v4（`@tailwindcss/vite` 4.1.11）。
 - 后端：Hono 4.10.7 + Effect 4.0.0-beta.83 + Drizzle ORM 1.0.0-rc.2。
 - AI：`ai` 6.0.168（Vercel AI SDK）。
-- 工具链：oxlint 1.60.0、turbo 2.10.2、TypeScript 5.8.2；包管理器当前 `bun@1.4.2`（合并 `upstream/v1` 后会升到 `bun@1.4.4`，先 `npm i -g bun@1.4.4`）。
+- 工具链：oxlint 1.60.0、turbo 2.10.2、TypeScript 5.8.2；包管理器 `bun@1.4.4`（2026-12-06 随 `upstream/v1` 同步升级，本机用 `npm i -g bun@1.4.4`）。
 - 上游通用贡献约定见 `AGENTS.md`（本文件只补充 fork 特有约束，不重复）。
 - 注意：根 `package.json` 的 `name` 仍是 `"opencode"`（品牌名尚未落配置，属待处理的品牌化事项）。
 
