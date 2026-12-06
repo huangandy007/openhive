@@ -5,8 +5,10 @@
 本仓库是官方 [opencode](https://github.com/anomalyco/opencode) 的**定制化 fork**，目标是改造为私有产品 **openhive**。
 
 - 私有仓库（`origin`）：`huangandy007/openhive`
-- 官方上游（`upstream`）：`anomalyco/opencode`（默认分支 `dev`，最新 release v1.18.32）
-- 本地主分支：`main`（跟踪 `origin/main`）；当前多租户改造工作在 `multi-tenant` 分支（跟踪 `origin/multi-tenant`）
+- 官方上游（`upstream`）：`anomalyco/opencode`。**上游已分叉为两条线**：`upstream/dev` 是 2.x 重写线，`upstream/v1` 是 1.x 维护线（详见「上游分叉现状」）
+- 本地分支分属两条线：
+  - `main`（跟踪 `origin/main`）——**2.x 线**，对应 `upstream/dev`；
+  - `multi-tenant`（跟踪 `origin/multi-tenant`）——**1.x 线**，对应 `upstream/v1`，当前多租户改造工作在此
 
 ## 项目是什么 / 为什么（WHAT / WHY）
 
@@ -24,18 +26,50 @@ openhive（蜂巢）是**面向公安民警的「公安全流程 AI 工作平台
 2. **每次改动单独提交，写清提交信息**，并标注「这是要保留的定制」，冲突时能快速定位该保留哪一侧。
 3. **定期同步、别攒太久**——官方更新越频繁、拖得越久，合并冲突越难解。
 
-### 同步官方更新的操作
+### 上游分叉现状（2026-12-06 实测）
+
+| 本地分支 | 血缘 | 当前版本 | 对应上游 | 差距 | 允许的同步 |
+|---|---|---|---|---|---|
+| `main` | 2.x 重写线 | 2.0.32 | `upstream/dev`（2.4.5） | 落后 3576 | `git merge upstream/dev` |
+| `multi-tenant` | 1.x 维护线 | 1.19.3 | `upstream/v1`（1.19.6） | 落后 23 | `git merge upstream/v1` |
+
+**两条线不可交叉合并**：
+
+- **禁止** `upstream/dev → multi-tenant`：跨大版本（实测差 8224 个提交），v2 是平行重写，直接并会拖入整个重写历史，冲突不可控。
+- **禁止** `upstream/v1 → main`：方向相反，同样是跨线。
+
+**重新核对差距**（数字会变，动手前先跑）：
 
 ```bash
-git fetch upstream          # 拉官方最新（只下载，不改本地代码）
-git merge upstream/dev      # 合并官方 dev 到本地 main（注意：官方分支叫 dev）
+git fetch upstream
+git rev-list --left-right --count multi-tenant...upstream/v1   # 左=本地独有，右=上游新增
+git rev-list --left-right --count main...upstream/dev
+```
+
+### 同步官方更新的操作（按线选择）
+
+```bash
+git fetch upstream                                  # 只更新远端引用，不改本地代码
+
+# 1.x 线（multi-tenant）
+git switch multi-tenant
+git merge upstream/v1                               # 只并 1.x 维护线
+
+# 2.x 线（main）
+git switch main
+git merge upstream/dev                              # 只并 2.x 重写线
+
 # 出现冲突：解决后保留本地定制，然后 git add . && git commit
-git push origin main        # 推回私有仓库
+git push origin <当前分支>
 ```
 
 ### 注意事项
 
-- 合并方向恒为 `upstream/dev → 本地`（官方默认分支叫 `dev`，本地是 `main`）。若 `git fetch upstream` 报 `non-fast-forward`，说明官方强推/重置过——先备份本地定制再 rebase，**不要盲目 force**。
+- **先看血缘再合并**：`multi-tenant` 只能并 `upstream/v1`，`main` 只能并 `upstream/dev`。
+- 若 `git fetch upstream` 报 `non-fast-forward`，说明官方强推/重置过——先备份本地定制再评估，**不要盲目 force**。
+- **`upstream/v1` 处于维护模式**（官方已在引导 1.x 用户升级到 OpenCode 2）。合并 1.x 只是「稳住现线」，**迁移到 2.x 是独立的迁移项目，不是一次 merge**。
+- 合并 `upstream/v1` 后 `packageManager` 会变为 `bun@1.4.4`：本机需先 `npm i -g bun@1.4.4`（`bun upgrade` 在本机报 EPERM），否则 pre-push 校验会拦。
+- 本表是快照，不是永久事实——上游分支策略可能再变，动手前用上面的命令重新核对。
 
 ## 加固/修 bug 铁律（2026-10-08 起，逐条越不过）
 
@@ -69,7 +103,7 @@ git push origin main        # 推回私有仓库
 1. **启动 feature**：新 feature 用 `/speckit-specify`；实现已就绪 feature 用 `run-feature` skill（worktree 隔离 + TDD）。
 2. **每个 task 启动必读**：`@../.specify/memory/constitution.md` + `@docs/superpowers/specs/openhive-DESIGN.md` + 对应 feature 的 `plan.md` / `tasks.md`。
 3. **测试纪律**：`bun test` 只跑受影响 package；根目录 `bun test` 被 scripts 强制 `exit 1`，禁止。
-4. **同步上游 / 落地原则**：见「核心约束」（方向恒 `upstream/dev → 本地`；品牌化走配置、侵入是「加」不是「改」）。
+4. **同步上游 / 落地原则**：见「核心约束」（**按线同步**：`multi-tenant ← upstream/v1`、`main ← upstream/dev`，两条线不可交叉；品牌化走配置、侵入是「加」不是「改」）。
 
 ## 技术栈
 
@@ -77,7 +111,7 @@ git push origin main        # 推回私有仓库
 - 前端：**SolidJS 1.9.10**（非 React）+ Vite 7.1.4 + Tailwind CSS v4（`@tailwindcss/vite` 4.1.11）。
 - 后端：Hono 4.10.7 + Effect 4.0.0-beta.83 + Drizzle ORM 1.0.0-rc.2。
 - AI：`ai` 6.0.168（Vercel AI SDK）。
-- 工具链：oxlint 1.60.0、turbo 2.10.2、TypeScript 5.8.2；包管理器 `bun@1.4.2`。
+- 工具链：oxlint 1.60.0、turbo 2.10.2、TypeScript 5.8.2；包管理器当前 `bun@1.4.2`（合并 `upstream/v1` 后会升到 `bun@1.4.4`，先 `npm i -g bun@1.4.4`）。
 - 上游通用贡献约定见 `AGENTS.md`（本文件只补充 fork 特有约束，不重复）。
 - 注意：根 `package.json` 的 `name` 仍是 `"opencode"`（品牌名尚未落配置，属待处理的品牌化事项）。
 
