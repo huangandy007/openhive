@@ -482,6 +482,13 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 | `JOURNAL_PENDING` | `.kb-journal.json` 存在（上次操作未收尾）。存在 ≠ 不可解析；lint 不解析 journal | error |
 | `UNPROCESSED` | **live** 行的 `需人工处理` / `需复核` 行数 | warning（只报数量与前 20 条） |
 
+**置信度统计**（FR-033）：`data` 另带 `confidence_counts`
+（`EXTRACTED` / `INFERRED` / `AMBIGUOUS` / `UNVERIFIED` 四级计数 + `missing`）与
+`low_confidence_pages`（`AMBIGUOUS` / `UNVERIFIED` 页面路径，按页面扫描顺序）。
+`--format text` 在 findings 之后固定输出一行
+`confidence EXTRACTED=n INFERRED=n AMBIGUOUS=n UNVERIFIED=n missing=n`；
+schema 失败信封同样携带已收集的统计。
+
 **live 行**（唯一定义；登记 / 索引 / 缓存 / 体检 / 检索共用
 `scripts/lib/tsv.py` 的 `is_live_row`）：`状态 != 已删除` 且 `原文路径` 不在
 `raw/_回收站/` 下。路径比较先 `strip()`、反斜杠转 `/`，再按 `os.path.normcase`

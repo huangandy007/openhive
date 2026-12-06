@@ -638,6 +638,74 @@ class PageCheckTest(LintTestBase):
         self.assertIn("CONFIDENCE_MISSING", codes)
 
 
+class ConfidenceStatsTest(LintTestBase):
+    """FR-033：体检输出置信度分布与低置信度页面清单。"""
+
+    LOW_AMBIGUOUS = "wiki/sources/2026-03-12-ambiguous.md"
+    LOW_UNVERIFIED = "wiki/sources/2026-03-12-unverified.md"
+
+    def _write_all_levels(self):
+        # 基础夹具已有一个 EXTRACTED 页面（PAGE_REL）。
+        self.write_text(
+            "wiki/sources/2026-03-12-inferred.md",
+            _page_text(confidence="INFERRED"),
+        )
+        self.write_text(self.LOW_AMBIGUOUS, _page_text(confidence="AMBIGUOUS"))
+        self.write_text(self.LOW_UNVERIFIED, _page_text(confidence="UNVERIFIED"))
+        self.write_text(
+            "wiki/sources/2026-03-12-missing.md",
+            _page_text(include_confidence=False),
+        )
+
+    def test_fr_033_confidence_counts_and_low_confidence_pages(self):
+        self._write_all_levels()
+
+        _code, payload = self.envelope()
+        data = payload["data"]
+        self.assertEqual(
+            {
+                "EXTRACTED": 1,
+                "INFERRED": 1,
+                "AMBIGUOUS": 1,
+                "UNVERIFIED": 1,
+                "missing": 1,
+            },
+            data["confidence_counts"],
+        )
+        self.assertEqual(
+            [self.LOW_AMBIGUOUS, self.LOW_UNVERIFIED],
+            data["low_confidence_pages"],
+        )
+
+    def test_fr_033_confidence_stats_in_text_format(self):
+        self._write_all_levels()
+
+        _code, text, _stderr = self.run_lint("--format", "text")
+
+        self.assertIn(
+            "confidence EXTRACTED=1 INFERRED=1 AMBIGUOUS=1 UNVERIFIED=1 missing=1",
+            text,
+        )
+
+    def test_fr_033_schema_failure_keeps_confidence_stats(self):
+        self.remove(".kb-schema.md")
+
+        code, payload = self.envelope()
+
+        self.assertEqual(2, code)
+        self.assertEqual(
+            {
+                "EXTRACTED": 1,
+                "INFERRED": 0,
+                "AMBIGUOUS": 0,
+                "UNVERIFIED": 0,
+                "missing": 0,
+            },
+            payload["data"]["confidence_counts"],
+        )
+        self.assertEqual([], payload["data"]["low_confidence_pages"])
+
+
 class IndexAndLedgerCheckTest(LintTestBase):
     def test_fr_033_index_drift_warning(self):
         """FR-033: index.md 计数与台账不一致 ⇒ INDEX_DRIFT warning。"""
@@ -883,9 +951,13 @@ class FailOnAndCliTest(LintTestBase):
         code, text, _stderr = self.run_lint("--format", "text")
         self.assertEqual(1, code)
         lines = [line for line in text.splitlines() if line.strip()]
-        self.assertTrue(any(line.startswith("error LINK_BROKEN ") for line in lines))
+        stats = [line for line in lines if line.startswith("confidence ")]
+        self.assertEqual(1, len(stats), text)
         for line in lines:
+            if line.startswith("confidence "):
+                continue
             self.assertRegex(line, r"^(error|warning) [A-Z_]+ .*: .+$")
+        self.assertTrue(any(line.startswith("error LINK_BROKEN ") for line in lines))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,9 @@
    索引计数、frontmatter confidence、密级、未处理行；
 4. 若 ``.kb-journal.json`` 存在，只报 ``JOURNAL_PENDING``，**不动它**。
 
+``data`` 除 findings/counts 外还带 ``confidence_counts``（四级 + missing）与
+``low_confidence_pages``；``--format text`` 在 findings 之后输出一行置信度统计。
+
 退出码：schema 缺失/非法 ⇒ 2；无达到 ``--fail-on`` 阈值的项 ⇒ 0；有 ⇒ 1；
 参数非法 / 台账读不了 / 未捕获异常 ⇒ 2。检查项的 code 与级别严格来自
 data-model §12，不升降。
@@ -174,6 +177,11 @@ class Linter(object):
         self._page_cache = {}
         self._real_cache = {}
         self._linked_pages = set()
+        self.confidence_counts = {
+            level: 0 for level in constants.CONFIDENCE_LEVELS
+        }
+        self.confidence_missing = 0
+        self.low_confidence_pages = []
 
     # ---- 基础 -------------------------------------------------------------
 
@@ -723,6 +731,7 @@ class Linter(object):
         for page in self.pages:
             values, _body, error = self._page(page)
             if values is None:
+                self.confidence_missing += 1
                 self._add(
                     "CONFIDENCE_MISSING",
                     page,
@@ -731,11 +740,16 @@ class Linter(object):
                 continue
             confidence = values.get("confidence")
             if confidence not in constants.CONFIDENCE_LEVELS:
+                self.confidence_missing += 1
                 self._add(
                     "CONFIDENCE_MISSING",
                     page,
                     "页面缺少或使用非法 confidence：%r" % (confidence,),
                 )
+                continue
+            self.confidence_counts[confidence] += 1
+            if confidence in ("AMBIGUOUS", "UNVERIFIED"):
+                self.low_confidence_pages.append(page)
 
     def _check_classification(self):
         for row in self._live_rows():
@@ -776,14 +790,36 @@ class Linter(object):
         )
 
 
-def _text_output(findings):
+def _confidence_data(linter):
+    counts = {
+        level: linter.confidence_counts[level]
+        for level in constants.CONFIDENCE_LEVELS
+    }
+    counts["missing"] = linter.confidence_missing
+    return {
+        "confidence_counts": counts,
+        "low_confidence_pages": list(linter.low_confidence_pages),
+    }
+
+
+def _confidence_text(linter):
+    parts = [
+        "%s=%d" % (level, linter.confidence_counts[level])
+        for level in constants.CONFIDENCE_LEVELS
+    ]
+    parts.append("missing=%d" % linter.confidence_missing)
+    return "confidence " + " ".join(parts)
+
+
+def _text_output(findings, linter):
     lines = [
         "%s %s %s: %s" % (item["level"], item["code"], item["path"], item["message"])
         for item in findings
     ]
     if lines:
         sys.stdout.write("\n".join(lines) + "\n")
-        sys.stdout.flush()
+    sys.stdout.write(_confidence_text(linter) + "\n")
+    sys.stdout.flush()
 
 
 def _execute(argv):
@@ -838,14 +874,14 @@ def _execute(argv):
         message = "schema 校验失败：%s" % schema_failure["message"]
         if args.format == "text":
             # M1: text 模式只输出文本（含 code/message），不追加 JSON 信封。
-            _text_output(findings)
+            _text_output(findings, linter)
             sys.stdout.write("error %s : %s\n" % (code, message))
             sys.stdout.flush()
             return 2
         return _failure(
             code,
             message,
-            {"findings": findings, "counts": counts},
+            {"findings": findings, "counts": counts, **_confidence_data(linter)},
             2,
         )
 
@@ -855,11 +891,16 @@ def _execute(argv):
         failed = counts["error"] > 0
 
     if args.format == "text":
-        _text_output(findings)
+        _text_output(findings, linter)
         return 1 if failed else 0
 
     message = "体检完成：%d error / %d warning" % (counts["error"], counts["warning"])
-    _emit(_success(message, {"findings": findings, "counts": counts}))
+    _emit(
+        _success(
+            message,
+            {"findings": findings, "counts": counts, **_confidence_data(linter)},
+        )
+    )
     return 1 if failed else 0
 
 
