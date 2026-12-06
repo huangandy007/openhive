@@ -645,6 +645,7 @@ def _tracked_package_paths():
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
     )
     if result.returncode != 0:
         raise AssertionError("git ls-files 失败：%s" % result.stderr)

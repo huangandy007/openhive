@@ -375,7 +375,7 @@ class CrlfAssetTest(unittest.TestCase):
                     with open(path, "rb") as handle:
                         data = handle.read()
                     with open(template, "rb") as handle:
-                        expected = handle.read()
+                        expected = init_kb._normalize_newlines(handle.read())
                     self.assertNotIn(b"\r", data, "CRLF 模板被原样复制进知识库")
                     self.assertEqual(expected, data, "归一化改动了模板内容")
 
