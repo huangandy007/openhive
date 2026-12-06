@@ -14,7 +14,7 @@ CLI 参数在 [contracts/skill-cli.md](./contracts/skill-cli.md)。
 |---|---|---|
 | 仓库 | `D:\project\study\openhive\openhive`（本 fork） | `git rev-parse --show-toplevel` |
 | Python | 3.8+，标准库即可（容器内为 `python3`） | `python --version` 或 `python3 --version` |
-| Bun | 1.4.2（跑仓库门禁与真栈） | `bun --version` |
+| Bun | 1.4.4（跑仓库门禁与真栈） | `bun --version` |
 | 网络 | 不需要；测试也不许联网 | — |
 | 操作系统 | Windows / Linux 均可；路径断言用 `/` | — |
 
@@ -47,7 +47,7 @@ timeout 300 python -m unittest discover -s scripts/tests -v
 ```bash
 timeout 120 python -m unittest scripts.tests.test_init_kb -v
 timeout 120 python -m unittest scripts.tests.test_register_docs -v
-timeout 120 python -m unittest scripts.tests.test_create_page -v
+timeout 120 python -m unittest scripts.tests.test_compile -v
 ```
 
 ---
@@ -90,15 +90,15 @@ python scripts/init_kb.py --root "$KB" --project-type private   # 退出 1，age
 
 ## 3. 登记（docx / xlsx / md / txt / html / pdf）
 
-测试夹具在 `scripts/tests/fixtures/docs/`（实现 T003 时生成，含最小合法 docx/xlsx）。
-手工准备一份目录：
+测试夹具由 `scripts/tests/fixtures.py` 现场生成（仓库不提交二进制文件）。先产出一份目录：
 
 ```bash
 mkdir -p "$KB/raw/documents/上级文件/2026"
-cp scripts/tests/fixtures/docs/通知.docx   "$KB/raw/documents/上级文件/2026/"
-cp scripts/tests/fixtures/docs/统计.xlsx   "$KB/raw/documents/上级文件/2026/"
-cp scripts/tests/fixtures/docs/简报.md     "$KB/raw/documents/上级文件/2026/"
-cp scripts/tests/fixtures/docs/扫描.pdf    "$KB/raw/documents/上级文件/2026/"
+python scripts/tests/fixtures.py \
+  --docs-dir "$KB/raw/documents/上级文件/2026" \
+  --json-dir "$KB/fixtures"
+# 产出：通知.docx / 统计.xlsx / 简报.md / 扫描.pdf
+#       fixtures/synthesis-min.json / fixtures/session-min.json（§8 用）
 
 python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --recursive
 ```
@@ -109,7 +109,9 @@ python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --
 - `台账.tsv` 5 行（表头 + 4 条）；
 - `.kb-text/` 3 个 `.txt`（docx/xlsx/md）；PDF 无正文（`正文路径` 为空）；
 - `index.md` 计数为 4；
-- xlsx 的 `data.added[].title` 有表名摘要，`extract_text` 的 `sheets` 非空。
+- xlsx 的 `data.added[].title` 是**文件名去扩展名**（与 data-model §3.3 一致）；
+  表名摘要在该行 `正文路径` 指向的 `.kb-text` 正文里（`## 工作表：…`），
+  `extract_text` 的 `sheets` 非空。
 
 去重与失败隔离：
 
@@ -120,31 +122,104 @@ python scripts/register_docs.py --root "$KB" --paths "raw/documents/上级文件
 
 printf 'not a zip' > "$KB/raw/documents/上级文件/2026/坏.docx"
 python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --recursive
-# 期望退出 3，failed 1 条（坏.docx）；其余 unchanged 跳过；台账仍 4 行
+# 期望退出 3：failed 1 条（坏.docx）、skipped 4 条（通知-副本 duplicate_hash + 其余 3 条 unchanged）、
+# updated 1 条（扫描.pdf：无缓存、无法证明未变 ⇒ updated）；
+# 台账 6 行（表头 + 4 条好文件 + 1 条坏文件，坏 docx 行 消化状态=需人工处理）
 ```
 
 ---
 
 ## 4. 编译一份文档（无模型路径）
 
-```bash
-python scripts/extract_text.py --root "$KB" --path "raw/documents/上级文件/2026/通知.docx"
-# 记下 data.sha256 与 data.text_path
+任选一份已入库的文件；若 §3 的夹具不存在，先造一份 md 并登记：
 
-python scripts/validate_step1.py --root "$KB" --input scripts/tests/fixtures/analysis-min.json
+```bash
+mkdir -p "$KB/raw/documents/上级文件/2026"
+printf '请各单位做好反诈宣传工作。\n' > "$KB/raw/documents/上级文件/2026/通知.md"
+python scripts/register_docs.py --root "$KB" --paths "raw/documents/上级文件/2026/通知.md"
+```
+
+再提取正文，把信封落到文件里；下一步的 JSON **从这份实际输出生成**，不写死
+哈希或路径（否则换一份文件就跑不通）：
+
+```bash
+python scripts/extract_text.py --root "$KB" --path "raw/documents/上级文件/2026/通知.md" > "$KB/extract.json"
+```
+
+生成 `analysis.json`（给 `validate_step1.py`）与 `source-page.json`（给
+`create_page.py`）：
+
+```bash
+python - "$KB/extract.json" "$KB/analysis.json" "$KB/source-page.json" <<'PY'
+import json
+import sys
+
+extract_path, analysis_path, page_path = sys.argv[1:4]
+with open(extract_path, encoding="utf-8") as handle:
+    data = json.load(handle)["data"]
+
+analysis = {
+    "mode": "compile",
+    "confidence": "EXTRACTED",
+    "sources": [{"path": data["path"], "sha256": data["sha256"]}],
+    "claims": [
+        {
+            "text": "要求各单位做好反诈宣传工作",
+            "confidence": "EXTRACTED",
+            "evidence": "请各单位做好反诈宣传工作。",
+        }
+    ],
+}
+page = {
+    "title": "测试通知",
+    "source_path": data["path"],
+    "source_sha256": data["sha256"],
+    "confidence": "EXTRACTED",
+    "sections": {
+        "基本信息": "标题：测试通知；原文：`%s`。" % data["path"],
+        "核心观点": "- 要求各单位做好反诈宣传工作。",
+        "关键概念": "- 反诈宣传",
+        "关联": "无",
+        "原文摘录": "> 请各单位做好反诈宣传工作。",
+        "待核实": "无",
+    },
+    "tags": ["反诈", "宣传"],
+    "topics": [
+        {
+            "title": "反诈宣传",
+            "confidence": "INFERRED",
+            "block": ["要求各单位做好反诈宣传工作"],
+        }
+    ],
+}
+for path, payload in ((analysis_path, analysis), (page_path, page)):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+PY
+```
+
+校验并建页：
+
+```bash
+python scripts/validate_step1.py --root "$KB" --input "$KB/analysis.json"
 # 期望 ok=true
 
-python scripts/create_page.py --root "$KB" --kind source --input scripts/tests/fixtures/source-page-min.json
-# 期望 status=created，path=wiki/sources/2026-…-….md
+python scripts/create_page.py --root "$KB" --kind source --input "$KB/source-page.json"
+# 期望 status=created，path=wiki/sources/<日期>-测试通知.md，journal=committed
 ```
 
 期望：
 
-- 页面 frontmatter 含 `type/title/created/updated/confidence/sources/source_path/source_sha256`；
-- 二级标题齐全（基本信息 / 核心观点 / 关键概念 / 关联 / 原文摘录 / 待核实）；
+- 页面 frontmatter 含 `type/title/created/updated/confidence/sources/source_path/source_sha256`（`sources` 为 `[台账.tsv]`）；
+- 二级标题齐全（基本信息 / 核心观点 / 关键概念 / 关联 / 原文摘录 / 待核实），且
+  **正文是实际内容，不留模板占位文字**；
+- 输入里的 `topics` 建出 `wiki/topics/反诈宣传.md`，其中
+  `<!-- AUTO:BEGIN source:<页面 stem> -->` 块给出 `[[sources/<页面 stem>]]` 与要点；
 - 台账该行 `消化状态=已编译`、`摘要页` 指向新页；
-- `index.md` 已编译计数 +1；
-- 再跑同一命令 ⇒ `page_exists`，退出 1，**不覆盖**。
+- `index.md` 已编译计数 +1，`log.md` 追加一行 `## <ISO> compile <页面路径>`；
+- 以上页面 + 台账 + 索引 + 日志是**一次 journal 提交**，中途失败不留半成品；
+- 再跑同一命令 ⇒ `page_exists`，退出 1，**不覆盖**；
+- 把原文改一个字节后再跑 ⇒ `source_stale`，退出 1，零写入。
 
 AI 路径（真栈）：右栏说「把 raw 里那份通知整理一下」，AI 自己完成
 `extract → validate → create_page`，并报告页面路径。期望同上。
@@ -162,7 +237,8 @@ python scripts/catalog_query.py --root "$KB" --keyword 通知 --limit 5
 - `data.matches` ≤ 5，每条含 `source_path`、`digest_page`、`excerpt`；
 - 无命中时 `matches=[]`、`hint` 非空、退出 0；
 - `--limit 6` ⇒ 退出 2，`bad_limit`；
-- 不写任何文件（对 `$KB` 前后 `find -newer` 或 SHA256 快照比对）。
+- 正常态只读；若发现未完成 journal，启动会先回滚恢复（异常态可能写盘）。
+  正常态可对 `$KB` 前后做 `find -newer` 或 SHA256 快照比对。
 
 真栈路径：问「今年关于 X 的文件有哪些？」期望回答列出 1–5 份、每份带出处；
 再问一个库里没有的主题，期望明确说「没有找到」，不编造。
@@ -173,8 +249,13 @@ python scripts/catalog_query.py --root "$KB" --keyword 通知 --limit 5
 
 ```bash
 mkdir -p "$KB/工作区/2026"
-cp scripts/tests/fixtures/docs/简报.md "$KB/工作区/2026/我的简报.md"
+cat > "$KB/工作区/2026/我的简报.md" <<'MD'
+# 我的简报
+
+归档演练用，内容与原件不同。
+MD
 python scripts/register_docs.py --root "$KB" --paths "工作区/2026/我的简报.md"
+# 期望 added=1（不复制已有文件，避免 duplicate_hash 后归档报 doc_not_found）
 
 python scripts/archive_doc.py --root "$KB" --path "工作区/2026/我的简报.md" --category 简报
 # 期望文件移到 raw/documents/简报/2026/我的简报.md；台账 状态=归档、存放位置=raw
@@ -219,10 +300,10 @@ python scripts/rebuild_index.py --root "$KB"
 ## 8. 汇编与结晶
 
 ```bash
-python scripts/create_page.py --root "$KB" --kind synthesis --input scripts/tests/fixtures/synthesis-min.json
+python scripts/create_page.py --root "$KB" --kind synthesis --input "$KB/fixtures/synthesis-min.json"
 # 期望 wiki/synthesis/<主题>-report.md；frontmatter derived=true、format=report；来源集与输入一致
 
-python scripts/create_page.py --root "$KB" --kind session --input scripts/tests/fixtures/session-min.json
+python scripts/create_page.py --root "$KB" --kind session --input "$KB/fixtures/session-min.json"
 # 期望 wiki/synthesis/sessions/<主题>-<日期>.md；含 背景/核心洞见/关键决策与原因/出处/后续
 ```
 
@@ -233,7 +314,7 @@ python scripts/create_page.py --root "$KB" --kind session --input scripts/tests/
 在**仓库根**：
 
 ```bash
-bun run lint
+bun run lint                # 记录实得输出；平台基线可能在 worktree 失败
 bun run typecheck
 (cd packages/opencode && bun test)        # 仅受影响的既有包，验证零改动没有破坏
 (cd packages/asset-service && bun test)
@@ -243,9 +324,12 @@ git status --porcelain skills/llm-wiki/  # 必须为空（FR-044）
 
 期望：
 
-- `lint` / `typecheck` 通过；两个 package 的测试通过；
-- `packages/` 零 diff；
-- `skills/llm-wiki/` 零改动；
+- 既有平台基线（`lint` / `typecheck` / 两个 package 的测试）**可能在 worktree 失败**；
+  记录实得输出，不把基线失败算作本 feature 回归；
+- 本 feature 的可执行门禁：Python 包内 unittest 全绿 + `packages/` 零 diff +
+  `skills/llm-wiki/` 零改动 + `bun.lock` 零 diff；
+- `packages/` 零 diff（本 feature 不新增 `packages/**` 文件，FR-045）；
+- `skills/llm-wiki/` 零改动（FR-044）；
 - `git diff --stat bun.lock` 为空（`bun install` 若跑过，见 `CLAUDE.md` 锁文件污染）。
 
 ---

@@ -206,7 +206,7 @@ tags: [反诈, 宣传]
 ---
 ```
 
-- 键：`^[a-z_]+$`；
+- 键：`^[a-z][a-z0-9_]*$`（如 `source_sha256`）；
 - 值：标量、`[a, b]` 内联数组、`- item` 块数组（只一层）；
 - 不支持嵌套对象、多行字符串、锚点；解析失败 ⇒ `page_invalid`（lint error）。
 
@@ -261,7 +261,7 @@ tags: [反诈, 宣传]
 | session | `<slug>-<YYYY-MM-DD>.md` |
 
 `slug`：去 `\/:*?"<>|` 与控制字符、空白→`-`、连续 `-` 合并、去首尾 `-`、截 24 字；
-为空 ⇒ `untitled`；冲突追加 `-2`、`-3`。
+为空 ⇒ `untitled`；同名即同页：source 返回 `page_exists`，topic/entity 在带 `--update-blocks` 时合并（不追加 `-2`、`-3`）；无该参数仍按 `page_exists`。
 
 ---
 
@@ -319,7 +319,9 @@ raw/_回收站/
 ## 11. 密级与敏感信息
 
 - `密级` 只从正文前 2000 字命中；命中 `绝密`/`机密`/`秘密` 时在登记报告 `reminders` 提示
-  「该文件标注为 X 级，请确认是否允许进入知识库」；
+  「该文件标注为 X 级，请确认是否允许进入知识库」（`code=classification_marked`，不阻断）；
+- `create_page.py --kind source` 编译前按台账 `密级` 再提醒一次：三级 ⇒ `classification_marked`，
+  `未标注` ⇒ `classification_unmarked`，同样不阻断；
 - 身份证号、手机号、银行卡号只做**报告提醒**，不在台账存储、不自动脱敏原文；
 - `使用说明.md` 必须有一节说明「涉密文件按单位规定管理，本库不替代保密审查」；
 - 任何脚本不得把文件内容发送到项目外（无网络能力）。
@@ -331,9 +333,9 @@ raw/_回收站/
 | 断言 | 测试文件 |
 |---|---|
 | `台账.tsv` 表头逐字 16 列 | `test_register_docs.py::test_header_exact` |
-| `AGENTS.md` 十个二级标题逐字 | `test_templates.py::test_agents_sections` |
-| `使用说明.md` 十节 + 禁用词零命中 | `test_templates.py::test_user_guide_terms` |
-| 页面必需小节 | `test_templates.py::test_page_sections` |
-| frontmatter 子集可解析 | `test_templates.py::test_frontmatter_subset` |
+| `AGENTS.md` 十个二级标题逐字 | `test_templates.py::test_fr036_ten_sections_exact_and_in_order` |
+| `使用说明.md` 十节 + 禁用词零命中 | `test_templates.py::test_fr037_ten_sections_exact_and_in_order`、`test_fr037_zero_banned_terms` |
+| 页面必需小节 | `test_templates.py::test_fr036_required_headings_exact_and_in_order` |
+| frontmatter 子集可解析 | `test_templates.py::test_fr036_frontmatter_parser_supports_documented_subset` |
 | 链接/路径不外指 | `test_lint.py::test_no_external_links` |
 | 回收站镜像布局 | `test_archive_delete.py::test_recycle_layout` |

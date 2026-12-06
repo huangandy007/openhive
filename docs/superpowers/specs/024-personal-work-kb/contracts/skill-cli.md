@@ -75,10 +75,14 @@ stderr 只留 Python traceback（正常路径为空）。禁止在 stdout 打日
 | `schema_missing` | 2 | 找不到 `.kb-schema.md` |
 | `schema_invalid` | 2 | JSON 块缺失/非法/版本不支持 |
 | `path_outside_root` | 1 | 路径 realpath 后不在项目根内 |
+| `journal_invalid` | 2 | journal 条目结构/路径不合法（内部构造错误） |
+| `journal_too_large` | 2 | journal 序列化超过 5MB 上限 |
 | `journal_unrecoverable` | 2 | 残留 journal 无法解析，需人工处理 |
 | `internal_error` | 2 | 未捕获异常 |
 | `not_private_project` | 1 | `--project-type` 非 `private` |
 | `agents_conflict` | 1 | AGENTS.md 冲突 |
+| `root_missing` | 1 | `--root` 不存在或不是目录（零写入） |
+| `init_failed` | 1 | 初始化部分失败（已创建项保留，重跑幂等补齐） |
 | `ledger_invalid` | 2 | 表头/列数/枚举不合法 |
 | `commit_failed` | 4 | 写入失败，已回滚 |
 | `doc_not_found` | 1 | 台账无该行 |
@@ -86,11 +90,19 @@ stderr 只留 Python traceback（正常路径为空）。禁止在 stdout 打日
 | `confirm_required` | 1 | 缺少 `--yes` |
 | `impact_confirmation_required` | 1 | 有页面引用，需 `--cascade-confirm` |
 
-### 0.5 启动即执行的三件事（每个脚本）
+### 0.5 启动即执行的三件事（写脚本与查询/校验脚本）
 
-1. `journal.recover(root)`：有残留先回滚/收尾；不可解析 ⇒ `journal_unrecoverable`；
-2. 读 `.kb-schema.md` 的 JSON 块并校验 `kb_schema_version == 1`；
-3. 解析 `--root` 的 realpath，后续所有路径以它为界。
+1. 解析 `--root` 的 realpath（不存在 ⇒ `root_missing` 退出 1），后续所有路径以它为界；
+2. `journal.recover(root)`：有残留先回滚/收尾；不可解析 ⇒ `journal_unrecoverable`；
+3. 读 `.kb-schema.md` 的 JSON 块并校验 `kb_schema_version == 1`。
+
+**例外一**：`init_kb.py` 建库前既没有 `.kb-schema.md` 也没有 journal，因此只做第 1 步
+（解析 `--root`）与幂等标记检查，不执行 `journal.recover` / schema 校验。
+
+**例外二**：`lint_kb.py` 是运行时脚本中**唯一**的绝对只读例外——只检测 journal 残留并报
+`JOURNAL_PENDING`，绝不调用 `journal.recover`，也不写任何文件。其余写脚本与
+`catalog_query.py` / `validate_step1.py` 等查询/校验脚本启动都会先 `journal.recover`
+（异常态优先恢复，可能写盘）。
 
 ---
 
@@ -149,7 +161,7 @@ python scripts/extract_text.py --root <项目根> --path <项目相对路径> [-
 ```json
 {
   "path": "raw/documents/上级文件/2026/a.docx",
-  "format": "docx|docx-xml|xlsx|xls|csv|html|md|txt|pdf|unsupported",
+  "format": "docx|xlsx|html|md|txt|csv|pdf|unsupported",
   "sha256": "<64 hex>",
   "size": 123456,
   "chars": 8123,
@@ -172,8 +184,12 @@ python scripts/extract_text.py --root <项目根> --path <项目相对路径> [-
 | `docx_invalid` | 非 zip / 缺 `word/document.xml` |
 | `xlsx_invalid` | 非 zip / 缺 workbook |
 | `pdf_metadata_only` | PDF 只返回 `format=pdf`、`chars=0`、`text_path=null`，**ok=true** |
-| `encoding_failed` | 文本 UTF-8/GBK 均失败 |
+| `encoding_failed` | 文本 UTF-8/GBK 均失败，或解码后疑为二进制（NUL / 控制字符比例 > 1%） |
 
+- `--path` 不存在（realpath 后在根内）⇒ `usage_error` 退出 2；
+- warning 码：`text_too_large`（正文超上限已截断）、`xlsx_sheets_truncated`、
+  `xlsx_rows_truncated`、`xlsx_sheet_cells_truncated`、`xlsx_workbook_cells_truncated`
+  （xlsx 各上限截断）；
 - PDF 不抽正文（FR-015），`title_hint` 取文件名；
 - 表格摘要进 `sheets`，正文取前 8 个 sheet、每表前 200,000 行，超限截断并 warning；
 - 同内容已存在 `.kb-text/<sha>.txt` ⇒ 不重复写，`text_path` 照常返回；
@@ -199,7 +215,7 @@ python scripts/register_docs.py --root <项目根> (--paths <p>... | --dir <dir>
 ```json
 {
   "scanned": 16,
-  "added": [{"path": "raw/.../a.docx", "sha256": "…", "title": "…", "digest": "已登记"}],
+  "added": [{"path": "raw/.../a.docx", "sha256": "…", "title": "…", "digest": "需复核"}],
   "updated": [{"path": "工作区/…/b.md", "changed": ["sha256", "正文路径"]}],
   "skipped": [{"path": "raw/.../c.docx", "reason": "duplicate_hash", "same_as": "raw/.../a.docx"}],
   "failed": [{"path": "raw/.../d.docx", "code": "docx_invalid", "message": "…"}],
@@ -212,10 +228,11 @@ python scripts/register_docs.py --root <项目根> (--paths <p>... | --dir <dir>
 
 - 逐文件独立；单文件失败**不回滚**其他文件（FR-014）；
 - 同一 `原文路径` 再次登记：内容哈希未变 ⇒ `skipped(unchanged)`；变了 ⇒ `updated`，
-  且 `消化状态=需复核`、`摘要页` 保留（lint 报 stale）；
+  且 `消化状态=需复核`、`摘要页` 保留（lint 报 stale）；无法证明未变（PDF / 无历史 SHA /
+  无缓存）⇒ `updated`；
 - 同哈希不同路径 ⇒ `skipped(duplicate_hash)`，**不新增行**（FR-013）；
-- 批量提交：全部文件先抽取到内存/临时区，再**一次** journal 提交台账 + `.kb-text` 引用 +
-  `index.md` + `log.md`；提交失败整体回滚（FR-021）；
+- 批量提交：全部文件先抽取到内存/临时区；`.kb-text` 为派生文件，先于 journal 写入；
+  journal 只含台账 + `index.md` + `log.md`；提交失败整体回滚（FR-021）；
 - 退出：无 `failed` ⇒ 0；有 ⇒ 3（`ok=true` 但 `errors` 非空）；
   `--dry-run` 恒 0；
 - 每次运行尾部追加 `log.md` 一条摘要。
@@ -250,14 +267,14 @@ python scripts/catalog_query.py --root <项目根> [--keyword K]... [--type T] [
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--keyword` | 无 | 可重复；对 标题/文号/发文机关/摘要页正文 做子串匹配（大小写不敏感） |
+| `--keyword` | 无 | 可重复；对 标题/文号/发文机关/摘要页正文 做子串匹配；`search`/`context`/`reference` 还匹配 `.kb-text` 正文（`catalog` 不读正文）（大小写不敏感） |
 | `--type` | 无 | 仅接受台账枚举 |
 | `--year` | 无 | 4 位年份，匹配 `日期` 前缀 |
 | `--unit` | 无 | 警种精确匹配 |
 | `--classification` | 无 | 密级精确匹配 |
 | `--status` | `归档,草稿,报送,定稿` | 逗号分隔；`已删除` 必须显式指定才查 |
 | `--limit` | 5 | 1–5；>5 ⇒ `bad_limit` 退出 2 |
-| `--mode` | `search` | `catalog` 只返回元数据；`context` 额外读 `.kb-text` 前 4000 字；`reference` 返回 3–5 篇同类型旧文（必须先给 `--type`，不足 3 篇时给 `hint`） |
+| `--mode` | `search` | `catalog` 只返回元数据；`context` 额外读 `.kb-text` 前 4000 字；`reference` 最多 5 篇同类型旧文（必须先给 `--type`，不足 3 篇时给 `hint`） |
 
 `data`：
 
@@ -317,6 +334,10 @@ python scripts/validate_step1.py --root <项目根> (--input <json文件> | --st
 - `sources[].sha256` 若给，必须与当前文件哈希一致；
 - `query` 模式必须有 `question` 且 `sources` 非空；
 - 未知字段允许（前向兼容），未知 `confidence` 拒绝。
+- 不合法时顶层统一 `code=analysis_invalid`；逐项原因进 `errors[].code`：
+  `evidence_missing` / `unknown_confidence` / `confidence_missing` / `invalid_list` / `invalid_item` /
+  `mode_missing` / `mode_invalid` / `question_missing` / `sources_empty` / `source_not_found` /
+  `source_sha_mismatch` / `source_sha_invalid` / `path_outside_root` / `input_invalid`。
 
 `data`：`{"mode":"…","checked":{"claims":12,"topics":3},"errors":[],"warnings":[]}`；
 不合法 ⇒ `ok=false`、`code=analysis_invalid`、退出 1。**只读**。
@@ -353,9 +374,22 @@ python scripts/create_page.py --root <项目根> --kind <source|topic|entity|syn
 - `--kind source` 的 `topics[]` / `entities[]` 与摘要页**同一 journal**处理：页面不存在则按
   契约小节建骨架（缺失小节留空标题），存在则只增/替换该来源的 AUTO 块与 frontmatter `sources`；
   这样 FR-020 与 FR-021 不靠第二次调用来「补一致性」；
-- 一次提交：页面（含 topic/entity）+ 台账（`消化状态=已编译`、`摘要页`）+ `index.md` + `log.md`，
-  同一 journal；失败整体回滚；
-- 成功 `data`：`{"status":"created|updated","path":"wiki/sources/….md","kind":"source","journal":"committed"}`。
+- `synthesis` / `query` / `session` 成功时与页面**同一次 journal** 追加 `log.md`；不写台账、
+  不改 `index.md`。失败路径不写任何文件；
+- `synthesis` 的 `sources` 必须非空（空数组或缺键 ⇒ `sources_empty` 退出 1，零写入）；
+  正文 `来源集` 的**来源列表由脚本自动生成**：按已校验 `sources` 确定性渲染，每项一行
+  `- <原样 source>`，保持输入顺序；输入 `sections.来源集` 只放**补充说明**文本，
+  脚本在自动列表后空一行追加——调用方不要重复列来源；
+- `query` 允许 `sources: []`（FR-024：查询允许无来源）；此时正文 `出处` 写「无」是
+  **调用方义务**，`create_page.py` 不自动渲染 `出处`；
+- `session` 的 `sources` 必须非空且为显式传入（空数组/缺键 ⇒ `sources_not_confirmed`
+  退出 1，零写入；不扫描会话历史、不自动补来源）；
+- 一次提交：页面（含 topic/entity）+ 台账（`摘要页`；`消化状态`：`AMBIGUOUS`/`UNVERIFIED`
+  ⇒ `需复核`，其余 ⇒ `已编译`）+ `index.md` + `log.md`，同一 journal；失败整体回滚；
+- 成功 `data`：`{"status":"created|updated","path":"wiki/sources/….md","kind":"source","journal":"committed","reminders":[…]}`；
+- `--kind source` 的 `data.reminders[]` 按台账该行 `密级` 给出编译前提醒（**不阻断**）：
+  `秘密`/`机密`/`绝密` ⇒ `{"code":"classification_marked","message":"该文件标注为 X 级，请确认是否允许进入知识库"}`；
+  `未标注` ⇒ `{"code":"classification_unmarked","message":"该文件未标注密级，请人工确认后再流转"}`；其余密级为空数组。
 
 ---
 
@@ -397,6 +431,8 @@ python scripts/delete_doc.py --root <项目根> --path <文件> [--purge] [--yes
 - 命中页里：链接替换为纯文本 `sources/<stem>（来源已删除 <YYYY-MM-DD>）`，
   从 `sources` 列表移除该项；若移除后列表为空，保留页面并把 `confidence` 降为 `UNVERIFIED`；
 - 正文中追加一行 `> 来源 <stem> 已于 <日期> 删除，相关结论请复核。`（已有同类行不重复加）；
+- 改写引用页时同步把 `updated` 改为当天；
+- **扫描到的任一 wiki 页解析失败 ⇒ `page_invalid` 退出 1，零写入**；
 - 上述改写与删除动作同一 journal。
 
 **软删除**（默认）：
@@ -404,11 +440,17 @@ python scripts/delete_doc.py --root <项目根> --path <文件> [--purge] [--yes
 - 原文 → `raw/_回收站/<YYYYMMDD>/<原相对路径>`；
 - 摘要页 → 同目录镜像路径（如 `raw/_回收站/<YYYYMMDD>/wiki/sources/….md`）；
 - 台账：`状态=已删除`、`存放位置=回收站`、`原文路径=<回收站路径>`、`摘要页=""`；
-- `.kb-text` 保留（可重建）；`index.md` 重建；`log.md` 追加。
+- `.kb-text` 保留（可重建）；`index.md` 重建；`log.md` 追加；
+- 行状态已是 `已删除` 时再次软删 ⇒ `already_deleted` 退出 1，零写入；
+  `--purge` 允许对已删除行直接执行（无需先软删）。
 
 **彻底删除**（`--purge`）：
 
 - 删除原文、摘要页、`.kb-text/<sha>.txt`（若无其他行引用同 sha）、`.kb-cache.json` 条目；
+- 已软删的行：摘要页字段已清空，须扫描 `raw/_回收站/*/wiki/sources/*.md`，按
+  frontmatter `source_path`（等于本行原文路径或回收站路径）或 `source_sha256`
+  （等于本行原文当前/记录哈希）认定归属后删除；解析失败的候选页跳过并记
+  `summary_scan_skipped` warning，不属于本行或被其他行引用的候选页不删；
 - 台账行移除；
 - `log.md` 写**完整行快照**（16 列原值），保证可追溯；
 - 同样执行上面的「引用处理」，**不允许**留下 `LINK_BROKEN`。
@@ -430,12 +472,19 @@ python scripts/lint_kb.py --root <项目根> [--format json|text] [--fail-on err
 ```json
 {
   "findings": [{"code": "PAGE_STALE", "level": "warning", "path": "wiki/sources/….md", "message": "…"}],
-  "counts": {"error": 1, "warning": 4, "by_code": {"PAGE_STALE": 2}}
+  "counts": {"error": 1, "warning": 4, "by_code": {"PAGE_STALE": 2}},
+  "confidence_counts": {"EXTRACTED": 3, "INFERRED": 1, "AMBIGUOUS": 1, "UNVERIFIED": 1, "missing": 0},
+  "low_confidence_pages": ["wiki/sources/2026-03-12-x.md"]
 }
 ```
 
 - 退出：无达到阈值的项 ⇒ 0；有 ⇒ 1；`--fail-on warning` 时 warning 也算失败；配置坏 ⇒ 2；
-- `--format text`：一行一项 `level code path: message`，仍以退出码表达结果；
+- `--format text`：一行一项 `level code path: message`；findings 之后输出一行
+  `confidence EXTRACTED=… INFERRED=… AMBIGUOUS=… UNVERIFIED=… missing=…`，仍以退出码表达结果；
+  配置坏时**只输出文本**（含 `code` / `message`）并以退出码 2 结束，不追加 JSON 信封；
+- 早退口径：`LedgerError` / `OutsideRoot` 早退信封**省略** `confidence_counts` /
+  `low_confidence_pages`（只保留已收集的 `findings` / `counts`）；schema 失败路径
+  携带已收集的部分统计；
 - 不自动修（FR-034）；修复只能由 `rebuild_index.py` / 重新登记 / 重新编译完成。
 
 ---
@@ -449,12 +498,12 @@ python scripts/cache.py --root <项目根> --action rebuild|verify|clear
 | action | 行为 |
 |---|---|
 | `rebuild` | 遍历台账每行 `原文路径`（存在且非回收站），重算 sha/size/mtime/text_path，覆盖 `.kb-cache.json` |
-| `verify` | 只读比对，返回 `stale` / `missing` / `orphan` 三类 |
+| `verify` | 只读比对，返回 `stale` / `missing` / `orphans` 三类 |
 | `clear` | 删 `.kb-cache.json`（下次按需重建） |
 
 `data`：`{"action":"verify","entries":12,"stale":[],"missing":[],"orphans":[],"rebuilt":false}`。
 
-- 缓存**不参与去重判定**：`register_docs.py` 必须对真实文件算哈希；缓存只在其 mtime+size 命中时省一次哈希；
+- 缓存**不参与去重判定**：`register_docs.py` 总是对真实文件算哈希，缓存不省哈希；
 - `rebuild` 走 journal（单文件写）。
 
 ---
