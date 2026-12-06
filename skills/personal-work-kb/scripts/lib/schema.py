@@ -14,6 +14,9 @@ from . import constants, fsops
 JSON_BLOCK_RE = re.compile(
     r"```json[ \t]*\r?\n(?P<body>.*?)\r?\n```", re.DOTALL
 )
+ALIAS_HEADING = "## 别名表"
+HEADING_RE = re.compile(r"^#{1,6}\s")
+SEPARATOR_CELL_RE = re.compile(r"^:?-{3,}:?$")
 
 
 class SchemaError(Exception):
@@ -25,19 +28,24 @@ class SchemaError(Exception):
         self.message = message
 
 
-def load(root):
-    """返回 ``(limits, units)``；不合法时抛 :class:`SchemaError`。"""
+def _read_content(root):
+    """读取 ``.kb-schema.md`` 文本；缺失/非 UTF-8 抛 :class:`SchemaError`。"""
     target = fsops.resolve_within(root, ".kb-schema.md")
     if not os.path.isfile(target):
         raise SchemaError("schema_missing", "找不到 .kb-schema.md，请先运行 init_kb.py")
     with open(target, "rb") as handle:
         raw = handle.read()
     try:
-        content = raw.decode("utf-8-sig")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError as error:
         raise SchemaError(
             "schema_invalid", ".kb-schema.md 不是 UTF-8 编码：%s" % error
         )
+
+
+def load(root):
+    """返回 ``(limits, units)``；不合法时抛 :class:`SchemaError`。"""
+    content = _read_content(root)
     match = JSON_BLOCK_RE.search(content)
     if match is None:
         raise SchemaError("schema_invalid", ".kb-schema.md 缺少 json 代码块")
@@ -74,3 +82,50 @@ def load(root):
     ):
         raise SchemaError("schema_invalid", ".kb-schema.md 的 units 必须是字符串列表")
     return merged, [unit for unit in units if unit]
+
+
+def load_aliases(root):
+    """读取 ``## 别名表``，返回 ``(aliases, warnings)``。
+
+    ``aliases`` 是 ``{别名: 规范名}``；别名与规范名都参与检索（data-model §2）。
+    缺该小节视为无别名（不是错误）；表格行去掉首尾 ``|`` 后必须恰好有 2 个
+    非空单元格，否则跳过并在 ``warnings`` 里记 ``alias_row_invalid``。
+    表头（``别名`` / ``规范名``）与分隔行（``---``）不算数据行。
+    """
+    content = _read_content(root)
+    lines = content.splitlines()
+    start = None
+    for offset, line in enumerate(lines):
+        if line.strip() == ALIAS_HEADING:
+            start = offset + 1
+            break
+    if start is None:
+        return {}, []
+
+    aliases = {}
+    warnings = []
+    for offset in range(start, len(lines)):
+        stripped = lines[offset].strip()
+        if HEADING_RE.match(stripped):
+            break
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        filled = [cell for cell in cells if cell]
+        if filled == ["别名", "规范名"]:
+            continue
+        if filled and all(SEPARATOR_CELL_RE.fullmatch(cell) for cell in filled):
+            continue
+        if len(filled) != 2:
+            warnings.append(
+                {
+                    "code": "alias_row_invalid",
+                    "path": ".kb-schema.md",
+                    "message": "别名表第 %d 行不是 2 个非空单元格，已跳过：%r"
+                    % (offset + 1, stripped),
+                }
+            )
+            continue
+        alias, canonical = filled
+        aliases.setdefault(alias, canonical)
+    return aliases, warnings

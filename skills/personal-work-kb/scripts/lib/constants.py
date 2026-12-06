@@ -46,6 +46,16 @@ DIGEST_STATUSES = ("已登记", "已编译", "需复核", "需人工处理")
 # 页面置信度闭集（data-model §7.1；validate_step1 / create_page 共用）。
 CONFIDENCE_LEVELS = ("EXTRACTED", "INFERRED", "AMBIGUOUS", "UNVERIFIED")
 
+# 检索层闭集与上限（contracts/skill-cli.md §5；catalog_query 专用）。
+QUERY_MODES = ("search", "catalog", "context", "reference")
+QUERY_DEFAULT_LIMIT = 5
+QUERY_MAX_LIMIT = 5
+QUERY_DEFAULT_STATUSES = ("归档", "草稿", "报送", "定稿")
+QUERY_EXCERPT_CHARS = 200
+QUERY_CONTEXT_CHARS = 4000
+QUERY_SEGMENTS_PER_KEYWORD = 3
+QUERY_SEGMENTS_TOTAL = 15
+
 LEDGER_ENUMS = {
     "类型": DOC_TYPES,
     "来源": DOC_SOURCES,
