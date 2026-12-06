@@ -271,7 +271,7 @@
 
 - **FR-042**: 产物 MUST 是可发布的 skill 资产，支持 global 发布、项目启用、执行探针与回滚。
 - **FR-043**: 发布包 MUST 小于 2MB、少于 80 个文件；MUST 包含 MIT 许可证文本与上游归属说明（仓库、commit、版本）；MUST NOT 包含外网采集、工作台、平台适配等 v1 非目标内容。
-- **FR-044**: 新实现 MUST 放在新 skill 目录；`skills/llm-wiki/` 快照 MUST 保持原样，作为对照底稿。
+- **FR-044**: 新实现 MUST 放在新 skill 目录；上游归属与许可声明 MUST 保留在包内 `NOTICE.md`；发布包 MUST NOT 依赖上游快照（`skills/llm-wiki/` 与 `vendor-manifest.sha256` 已按裁定删除，处置记录见 `skills/llm-wiki-VENDORED.md`）。
 - **FR-045**: MUST NOT 修改 `packages/opencode`、`asset-service`、`app` 的任何源码；只能新增 skill 资产与文档。
 - **FR-046**: 每条功能需求 MUST 至少有一条以 `FR-XXX` 编号命名的自动化用例；用例 MUST 先于实现编写并先观察到失败（详见 Test-First Contract）。
 
@@ -354,7 +354,7 @@
 - 密级与保密策略由部署方规定；skill 只做标注与提醒，不硬编码禁止收录清单。
 - 案件证据原件仍由 case-staff 的案件工作区管理；个人库只收业务文档与案件衍生的文章/报告/经验总结。
 - 测试夹具使用合成数据，不含真实敏感信息；端到端测试使用真实项目与真实模型，单元/集成测试不依赖模型。
-- `skills/llm-wiki/` 快照保持原样，仅作对照底稿；新实现放在新 skill 目录。
+- 上游快照 `skills/llm-wiki/` 原为对照底稿，改造版合并稳定后已按裁定删除（2026-12-06）；新实现放在新 skill 目录，归属声明保留在 `NOTICE.md`。
 - 不修改 `packages/opencode`、`asset-service`、`app` 的源码；这是项目宪法中的零内核改动约束。
 
 ## Out of Scope (v1)

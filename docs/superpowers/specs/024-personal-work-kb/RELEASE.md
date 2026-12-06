@@ -28,50 +28,20 @@
 | `git rev-parse df41b574` | `df41b574d063ac8462bd45c28f3fb6b04f4c3db4`（`FINAL_CODE_SHA`；B4 文档提交后 HEAD 已前移，取包只认该 SHA，不要用 HEAD） |
 | `git ls-tree -r -l df41b574d063ac8462bd45c28f3fb6b04f4c3db4 -- skills/personal-work-kb \| awk '{n++; s+=$4} END {print n, s}'` | `67 839066`（**唯一包体口径**） |
 | `git ls-files -- skills/personal-work-kb \| wc -l` | `67`（提交树即发布包全集） |
-| `wc -l docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256` | `881` |
-| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest scripts.tests.test_package` | `Ran 34 tests` / `OK`（耗时随机器波动） |
-| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'` | `Ran 510 tests in 29.042s` / `OK`（14 个 `test_*.py` 文件，无 skip；耗时随机器波动） |
-| `git diff --stat packages/ skills/llm-wiki/` | 空 |
+| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest scripts.tests.test_package` | `Ran 34 tests` / `OK`（交付时；快照删除后为 33 条，见下） |
+| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'` | `Ran 510 tests in 29.042s` / `OK`（交付时；快照删除后为 509 条，见下） |
+| `git diff --stat packages/` | 空 |
 | `git status --porcelain` | 仅既有未跟踪 `?? skills/personal-work-kb/scripts/lib/__pycache__/`（未入库） |
 
 > 工作树 `find ... -printf '%s'` 口径为 `67` 文件 / `845,641` 字节；与 blob 口径相差 6,575 字节，
 > 差异来自 Git 检出时的 CRLF（blob 为 LF）。**发布与门禁只认 blob 口径 67 / 839,066。**
 > 运行时生成的知识库文件不受检出 EOL 影响：`init_kb` 复制模板前统一归一化为 LF。
 
-> `vendor-manifest.sha256` 位于 `docs/superpowers/specs/024-personal-work-kb/`，
-> 由 `test_package.VendorManifestTest.test_fr_044_vendor_snapshot_matches_manifest` 校验：
-> 文件集合取 `git ls-files -- skills/llm-wiki`（未跟踪辅助文件不计入），哈希取
-> **Git index 的 blob 字节**（`git cat-file --batch`，不做任何行尾归一化；7 个
-> `-text` 二进制按原样字节校验）。CRLF 检出因此天然不影响判定，也仍能抓住二进制
-> 被改写。本次 34 条包测试全绿且无 skip，即校验通过。
-
-重新生成清单（在仓库根执行；index 必须与 HEAD 一致）：
-
-```bash
-python - <<'PY'
-import hashlib, subprocess
-prefix = "skills/llm-wiki/"
-paths = subprocess.run(["git", "ls-files", "--", "skills/llm-wiki"],
-                       capture_output=True, text=True, check=True,
-                       encoding="utf-8").stdout.splitlines()
-request = "".join(":%s\n" % p for p in paths).encode("utf-8")
-data = subprocess.run(["git", "cat-file", "--batch"], input=request,
-                      stdout=subprocess.PIPE, check=True).stdout
-pos, rows = 0, []
-for path in paths:
-    end = data.index(b"\n", pos)
-    size = int(data[pos:end].split()[2])
-    start = end + 1
-    rows.append((path[len(prefix):],
-                 hashlib.sha256(data[start:start + size]).hexdigest()))
-    pos = start + size + 1
-rows.sort()
-with open("docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256",
-          "w", encoding="utf-8", newline="\n") as handle:
-    for relative, digest in rows:
-        handle.write("%s  %s\n" % (digest, relative))
-PY
-```
+> **上游快照处置（2026-12-06，合并后）**：`skills/llm-wiki/` 与
+> `docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256` 已按裁定删除。
+> 改造版发布包不依赖快照运行；归属与许可声明保留在 `skills/personal-work-kb/NOTICE.md`，
+> 处置记录见 `skills/llm-wiki-VENDORED.md`。快照内容可从删除前提交 `eea43d56d6` 恢复。
+> 当前门禁：`test ! -e skills/llm-wiki && test ! -e docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256`。
 
 ---
 
@@ -88,11 +58,10 @@ PY
       `test_package.TraceabilityGateTest` 另断言 `missing_fr_references() == []`。
       FR-042（发布/启用/执行探针）标 **UNVERIFIABLE** —— 与 `test_traceability.UNVERIFIABLE`
       一致，不应用任何改名包装用例冒充覆盖；本次 P1–P10 未跑，故未验证。
-- [x] **`vendor-manifest.sha256` 881 行校验通过**：行数实测 881；
-      `test_package.VendorManifestTest` 按 `git ls-files` 文件集与 index blob 字节
-      哈希校验 `skills/llm-wiki/` 快照，包测试全绿无 skip（CRLF 检出不影响判定，
-      二进制按原样字节）。
-- [x] **零平台源码改动**：`git diff --stat packages/ skills/llm-wiki/` 输出为空。
+- [x] **上游快照已删除、归属保留**（2026-12-06 合并后）：`skills/llm-wiki/` 与
+      `vendor-manifest.sha256` 均不存在；`test_package.UpstreamAttributionTest` 断言
+      两路径不存在且 `NOTICE.md` 仍含仓库 / commit / 版本三要素。
+- [x] **零平台源码改动**：`git diff --stat packages/` 输出为空。
 - [x] **提交树无运行期缓存**：`git ls-files -- skills/personal-work-kb` 共 67 条，无 `__pycache__/`、无 `.pyc`
       （`test_package` 的 `test_fr_044_committed_package_has_no_pycache_or_pyc` 同样钉住）。
 - [x] **工作区干净**：`git status --porcelain` 仅既有未跟踪 `scripts/lib/__pycache__/`（未入库）；无已跟踪改动。
@@ -117,7 +86,7 @@ PY
 | `visibility` | `global`（默认是 `personal`，**必须显式传**） |
 | 图标 | 不单独提供，前端按分类给默认图标 |
 | 版本 | 平台维护：草稿 → `1`，迭代 `+1`；不写进 `SKILL.md` |
-| 许可 | `LICENSE` = MIT；`NOTICE.md` 注明 llm-wiki 上游（仓库、commit `87ef0297…`、v3.7.0、快照 2026-12-05） |
+| 许可 | `LICENSE` = MIT；`NOTICE.md` 注明 llm-wiki 上游（仓库、commit `87ef0297…`、v3.7.0）与快照处置 |
 
 ---
 

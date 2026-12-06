@@ -302,13 +302,13 @@ description: "个人业务知识库 Skill 的实现任务清单（TDD，2–5 �
 
 - [ ] T017 [US9] 收口发布材料与包门禁，路径 `skills/personal-work-kb/{NOTICE.md,references/安全与边界.md,references/发布与回滚.md}` 与 `scripts/tests/{test_package,test_safety}.py`
   - **入参**：contracts/asset-release.md §1–§2；data-model §13
-  - **出参**：包 <80 文件 / <2MB；无网络 import、无 `jq/perl/node`；`docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256` 生成（对 `skills/llm-wiki/**` 全部文件按相对路径排序，本清单不纳入自身）；`packages/` 零 diff
+  - **出参**：包 <80 文件 / <2MB；无网络 import、无 `jq/perl/node`；`NOTICE.md` 保留上游仓库 / commit / 版本；快照与 `vendor-manifest.sha256` 已删除（2026-12-06 裁定）；`packages/` 零 diff
   - **微步骤**：
     1. 补 `NOTICE.md` 与两份 reference（安全边界、发布回滚）→ 文件齐全
     2. 写 `test_package` 的禁止目录/网络 import/外部命令断言 → 先红
     3. 跑 `test_traceability.py`，补齐缺失的 `FR-XXX` 用例名，直到 46/46 → 全程红灯转绿
-    4. 生成 `docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256`（按实际文件数排序）→ 文件存在且行数与快照文件数一致
-    5. 写快照清单校验（缺失 skipTest 并打印原因）→ 绿
+    4. 删除 `skills/llm-wiki/` 与 `vendor-manifest.sha256`（2026-12-06 裁定，处置记录见 `skills/llm-wiki-VENDORED.md`）→ 两路径均不存在
+    5. 写 `UpstreamAttributionTest`：断言快照/清单已删除且 `NOTICE.md` 仍含三要素 → 先红后绿
     6. 跑 `bun run lint`、`bun run typecheck`、两个 package 测试 → 记录实际输出
   - **验证**：`cd skills/personal-work-kb && timeout 120 python -m unittest discover -s scripts/tests -p 'test_package.py' -v && timeout 120 python -m unittest discover -s scripts/tests -p 'test_safety.py' -v && timeout 120 python -m unittest discover -s scripts/tests -p 'test_traceability.py' -v`；`git diff --stat packages/` 为空
 

@@ -39,7 +39,7 @@ timeout 300 python -m unittest discover -s scripts/tests -v
 
 - 全部 `ok`；`test_package.py` 断言文件数 < 80、总大小 < 2MB、frontmatter 精确两键；
 - `test_traceability.py` 断言每条 `FR-001`～`FR-046` 至少一个用例名含该编号；
-- 若有 `skipped`，必须打印原因（例如 `vendor-manifest.sha256` 不存在）；
+- 若有 `skipped`，必须打印原因；
 - **不出现任何网络调用**；测试不读真实项目、不调模型。
 
 只跑某一组：
@@ -319,7 +319,7 @@ bun run typecheck
 (cd packages/opencode && bun test)        # 仅受影响的既有包，验证零改动没有破坏
 (cd packages/asset-service && bun test)
 git diff --stat packages/         # 必须为空；本 feature 不新增 packages/** 文件（FR-045）
-git status --porcelain skills/llm-wiki/  # 必须为空（FR-044）
+test ! -e skills/llm-wiki && test ! -e docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256  # 快照已删除（FR-044）
 ```
 
 期望：
@@ -327,9 +327,9 @@ git status --porcelain skills/llm-wiki/  # 必须为空（FR-044）
 - 既有平台基线（`lint` / `typecheck` / 两个 package 的测试）**可能在 worktree 失败**；
   记录实得输出，不把基线失败算作本 feature 回归；
 - 本 feature 的可执行门禁：Python 包内 unittest 全绿 + `packages/` 零 diff +
-  `skills/llm-wiki/` 零改动 + `bun.lock` 零 diff；
+  上游快照确已删除 + `bun.lock` 零 diff；
 - `packages/` 零 diff（本 feature 不新增 `packages/**` 文件，FR-045）；
-- `skills/llm-wiki/` 零改动（FR-044）；
+- `skills/llm-wiki/` 与 `vendor-manifest.sha256` 均不存在（FR-044）；
 - `git diff --stat bun.lock` 为空（`bun install` 若跑过，见 `CLAUDE.md` 锁文件污染）。
 
 ---
@@ -397,4 +397,4 @@ bun run packages/app/e2e/real-stack/stack.ts
 | 1000+ 文档性能 | 本机夹具不造千级 | 发布前用真实项目量一次，未测写未测 |
 | Windows junction | Linux 容器内无法验证 | 本机手工启用一次并记录 |
 | SC-010 连续 3 次运行一致 | 需真栈重复跑 | 探针里手工连跑 3 次，未跑写未跑 |
-| `vendor-manifest.sha256` | 尚未生成 | 缺失时 `test_package.py` skip 并打印原因 |
+| 上游快照删除 | 2026-12-06 已执行；历史可由 Git 恢复 | `UpstreamAttributionTest` 断言两路径不存在且 NOTICE 保留三要素 |

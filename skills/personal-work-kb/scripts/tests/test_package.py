@@ -14,7 +14,6 @@
 """
 
 import ast
-import hashlib
 import io
 import json
 import os
@@ -507,135 +506,21 @@ class FsopsTest(unittest.TestCase):
         self.assertEqual([], leftovers)
 
 
-def _index_blob_digests(root, prefix, relatives):
-    """按 Git index 中的 blob 字节算 sha256，不做任何行尾归一化。
-
-    检出时的 CRLF 是 Git 生成的，index/blob 始终保存仓库内容；二进制文件
-    也按原始字节校验（7 个 ``-text`` 快照含孤立 ``\\r``，归一化会改写哈希）。
-    """
-    request = "".join(":%s%s\n" % (prefix, item) for item in relatives).encode("utf-8")
-    result = subprocess.run(
-        ["git", "-C", root, "cat-file", "--batch"],
-        input=request,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if result.returncode != 0:
-        raise AssertionError(
-            "git cat-file 失败：%s" % result.stderr.decode("utf-8", "replace")
+class UpstreamAttributionTest(unittest.TestCase):
+    def test_fr_044_upstream_snapshot_removed_and_notice_retains_attribution(self):
+        """FR-044: 新实现只在 `personal-work-kb/`；上游快照已删除，归属声明保留。"""
+        self.assertFalse(
+            os.path.exists(SNAPSHOT_DIR),
+            "skills/llm-wiki/ 快照应已删除（处置记录见 skills/llm-wiki-VENDORED.md）",
         )
-    data = result.stdout
-    position = 0
-    digests = {}
-    for relative in relatives:
-        newline = data.index(b"\n", position)
-        header = data[position:newline].split()
-        if len(header) < 3 or header[1] != b"blob":
-            raise AssertionError(
-                "git cat-file 未返回 blob：%r" % data[position:newline]
-            )
-        size = int(header[2])
-        start = newline + 1
-        content = data[start : start + size]
-        position = start + size + 1
-        digests[relative] = hashlib.sha256(content).hexdigest()
-    return digests
-
-
-def _tracked_snapshot_paths():
-    """``skills/llm-wiki/`` 的 tracked 文件，相对该目录、``/`` 分隔。"""
-    result = subprocess.run(
-        ["git", "-C", REPO_ROOT, "ls-files", "--", "skills/llm-wiki"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-    )
-    if result.returncode != 0:
-        raise AssertionError("git ls-files 失败：%s" % result.stderr)
-    prefix = "skills/llm-wiki/"
-    return sorted(
-        line[len(prefix) :]
-        for line in result.stdout.splitlines()
-        if line.startswith(prefix)
-    )
-
-
-class VendorManifestTest(unittest.TestCase):
-    def test_fr_044_vendor_snapshot_matches_manifest(self):
-        """FR-044: ``skills/llm-wiki/`` 快照只读，逐文件哈希必须与清单一致。
-
-        清单按 Git index 的 blob 字节生成，文件集合取 ``git ls-files``：
-        既不受 ``core.autocrlf`` 检出影响，也不会把未跟踪/忽略的辅助文件
-        算进来；二进制文件同样按原始字节校验。
-        """
-        if not os.path.isfile(VENDOR_MANIFEST):
-            self.skipTest(
-                "vendor-manifest.sha256 缺失：%s（生成命令见 RELEASE.md）"
-                % VENDOR_MANIFEST
-            )
-        with open(VENDOR_MANIFEST, "r", encoding="utf-8") as handle:
-            lines = [line.rstrip("\n") for line in handle if line.strip()]
-        entries = []
-        for number, line in enumerate(lines, 1):
-            parts = line.split("  ")
-            self.assertEqual(
-                2,
-                len(parts),
-                "第 %d 行不是「sha256␠␠相对路径」：%r" % (number, line),
-            )
-            digest, relative = parts
-            self.assertRegex(
-                digest, r"^[0-9a-f]{64}$", "第 %d 行 sha256 非法：%r" % (number, digest)
-            )
-            self.assertFalse(relative.startswith("/"), "第 %d 行路径不得以 / 开头" % number)
-            self.assertNotIn("\\", relative, "第 %d 行路径必须用 / 分隔" % number)
-            entries.append((digest, relative))
-
-        paths = [relative for _digest, relative in entries]
-        self.assertEqual(sorted(paths), paths, "清单必须按相对路径排序")
-        self.assertEqual(len(paths), len(set(paths)), "清单路径不得重复")
-
-        actual = _tracked_snapshot_paths()
-        self.assertGreater(len(actual), 0, "git ls-files 结果为空，门禁会空转通过")
-        missing = sorted(set(paths) - set(actual))
-        extra = sorted(set(actual) - set(paths))
-        self.assertEqual([], missing + extra, "清单与快照文件集合不一致（缺/多）")
-
-        digests = _index_blob_digests(REPO_ROOT, "skills/llm-wiki/", actual)
-        for digest, relative in entries:
-            full = os.path.join(SNAPSHOT_DIR, *relative.split("/"))
-            self.assertTrue(os.path.isfile(full), "清单中的文件不存在：%s" % relative)
-            self.assertEqual(
-                digest, digests[relative], "快照 blob 哈希不符：%s" % relative
-            )
-
-    def test_fr_044_manifest_hash_reads_index_not_checkout(self):
-        """FR-044: 清单哈希取自 index/blob，CRLF 检出不改写它。"""
-        with tempfile.TemporaryDirectory(prefix="pwk-eol-") as root:
-            subprocess.run(
-                ["git", "init", "-q", root],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            path = os.path.join(root, "a.md")
-            with open(path, "wb") as handle:
-                handle.write(b"# title\n\nbody\n")
-            subprocess.run(
-                ["git", "-C", root, "add", "a.md"],
-                check=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            with open(path, "wb") as handle:
-                handle.write(b"# title\r\n\r\nbody\r\n")
-            with open(path, "rb") as handle:
-                self.assertIn(b"\r\n", handle.read(), "检出侧必须是 CRLF 才能验证")
-            digests = _index_blob_digests(root, "", ["a.md"])
-        self.assertEqual(
-            hashlib.sha256(b"# title\n\nbody\n").hexdigest(), digests["a.md"]
+        self.assertFalse(
+            os.path.exists(VENDOR_MANIFEST),
+            "vendor-manifest.sha256 应随快照一并删除",
         )
+        notice = _read("NOTICE.md")
+        for literal in (UPSTREAM_REPOSITORY, UPSTREAM_COMMIT, UPSTREAM_VERSION):
+            with self.subTest(literal=literal):
+                self.assertIn(literal, notice)
 
 
 def _tracked_package_paths():
@@ -676,8 +561,8 @@ class CommittedPackageTest(unittest.TestCase):
 
 
 class ZeroSourceDiffTest(unittest.TestCase):
-    def test_fr_045_packages_and_snapshot_have_no_worktree_changes(self):
-        """FR-045: 只校验门禁工作区，不校验历史提交；``packages/`` 与快照零改动。"""
+    def test_fr_045_packages_have_no_worktree_changes(self):
+        """FR-045: 只校验门禁工作区，不校验历史提交；``packages/`` 零改动。"""
         result = subprocess.run(
             [
                 "git",
@@ -687,7 +572,6 @@ class ZeroSourceDiffTest(unittest.TestCase):
                 "--porcelain",
                 "--",
                 "packages",
-                "skills/llm-wiki",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -697,7 +581,7 @@ class ZeroSourceDiffTest(unittest.TestCase):
         self.assertEqual(
             "",
             result.stdout.strip(),
-            "packages/ 或 skills/llm-wiki/ 有工作区改动：\n%s" % result.stdout,
+            "packages/ 有工作区改动：\n%s" % result.stdout,
         )
 
 

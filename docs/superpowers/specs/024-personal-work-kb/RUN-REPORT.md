@@ -32,7 +32,7 @@
 | 单元/集成测试 | 14 个测试文件，**510 条全部 OK**（29.042s，`FINAL_CODE_SHA` 实测） |
 | FR 追溯 | 45 条用例名命中 + FR-042 显式 `UNVERIFIABLE`；`missing_fr_references() == []`（门禁只认 `def test*` 方法名中的编号） |
 | 包体 | 67 个 tracked 文件，**839,066 字节**（`git ls-tree -r -l df41b574d063ac8462bd45c28f3fb6b04f4c3db4 -- skills/personal-work-kb` 的 blob 字节和；上限 80 文件 / 2MB） |
-| 上游快照 | `vendor-manifest.sha256` 881 行；`skills/llm-wiki/` 零改动 |
+| 上游快照 | 已按裁定删除（2026-12-06）：`skills/llm-wiki/`、`vendor-manifest.sha256` 均不存在；归属声明见 `NOTICE.md`，处置记录见 `skills/llm-wiki-VENDORED.md` |
 | 内核/平台源码 | `packages/**` 零改动（FR-045） |
 | 包内缓存 | tracked 树无 `__pycache__` / `.pyc` |
 | quickstart | 本轮按 **§2→§3→§6 连续执行**：建库 20 目录 / 25 文件、登记 4 份、归档→软删→彻底删全部 exit 0（见 §2.1） |
@@ -165,3 +165,13 @@ T001–T018 全部实现并通过本 feature 的 Python 门禁与追溯门禁；
 全量：**Ran 510 tests in 28.479s / OK**。合并 diff 仅 024 相关路径；
 `packages/**`、`skills/llm-wiki/**`、`bun.lock`、`bunfig.toml` 与合并前
 `971a8043d4` 相比零差异。未推送。
+
+### 7.2 上游快照删除（2026-12-06，合并后）
+
+设计文档 §486 留的处置项（「32MB 快照是否保留 → 改造版稳定后再决定」）已裁定：
+**整目录删除**。`skills/llm-wiki/`（881 个受跟踪文件 / 26.6MB）与
+`docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256` 一并删除；
+快照内容可从删除前提交 `eea43d56d6` 恢复。FR-044 同步改为「新实现只放新 skill 目录、
+归属声明保留在 `NOTICE.md`」；`test_package` 的清单校验替换为
+`UpstreamAttributionTest`（断言两路径不存在 + NOTICE 三要素）。包体不变（67 文件），
+测试数 510 → 509。

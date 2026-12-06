@@ -24,7 +24,8 @@ skill 资产生命周期（`packages/asset-service/src/governance.ts:76-160`）�
 - `skills/case-staff/` 的 `fsops.py`、`blocks.py`、`init_case.py` 骨架、`test_package.py` 形态
   → 移植/裁剪（发布包是单目录，跨技能 import 会断，见 research D2）；
 - `skills/llm-wiki/` 的 9 份页面模板与 `validate-step1.sh` / `create-source-page.sh` /
-  `delete-helper.sh` / `lint-runner.sh` / `cache.sh` 逻辑 → 适配为 Python（见 research D3）；
+  `delete-helper.sh` / `lint-runner.sh` / `cache.sh` 逻辑 → 适配为 Python（见 research D3；
+  上游快照已在上线后删除，改法记录不再依赖它存在）；
 - `case-text.ts` / `case-sheet.ts` 的 docx/xlsx 抽取算法与上限 → 移植（见 research D4）。
 
 **明确不做**：改 `packages/opencode`、`asset-service`、`app` 源码；新 HTTP 路由；新数据库表；
@@ -60,7 +61,8 @@ skill 资产生命周期（`packages/asset-service/src/governance.ts:76-160`）�
 - 所有写入限制在项目根内，`realpath` 后校验；临时文件 + 原子替换；
 - 单文件 20MB、解压 50MB、正文 2,000,000 字符、xlsx 单表 20,000,000 格 / 全簿 40,000,000 格；
 - 发布包 < 2MB、< 80 文件；
-- `skills/llm-wiki/` 快照一个字节不改。
+- 上游快照 `skills/llm-wiki/` 已按裁定删除（2026-12-06）；包内保留 `NOTICE.md` 归属声明，
+  运行时不依赖上游代码。
 
 **Scale/Scope**: 一个私有项目 = 一个知识库；单库 1000+ 文档仍可用（不承诺亚秒）；一次查询读 3–5 份来源；技能包约 62 文件 / 400KB。
 
@@ -107,8 +109,7 @@ docs/superpowers/specs/024-personal-work-kb/
 
 ```text
 skills/
-├── llm-wiki/                            # 【只读】上游快照，一个字节不改（FR-044）
-├── llm-wiki-VENDORED.md                 # 【只读】快照说明
+├── llm-wiki-VENDORED.md                 # 上游快照的归属与处置记录（快照已删除）
 ├── case-staff/                          # 【只读】复用来源
 └── personal-work-kb/                    # 【新增】唯一交付物
     ├── SKILL.md                         # frontmatter 仅 name/description；入口路由
@@ -190,7 +191,7 @@ skills/
 
 - **D1**：新增 `skills/personal-work-kb/`，走既有资产管道，零平台改动；
 - **D2/Q2**：case-staff 的 `fsops`/`blocks`/init 骨架**移植**，不跨技能 import；
-- **D3**：llm-wiki 的 9 份模板与 5 个脚本逻辑**适配为 Python**，快照不动；
+- **D3**：llm-wiki 的 9 份模板与 5 个脚本逻辑**适配为 Python**，快照仅作改造期对照（合并后已删除）；
 - **D4**：docx/xlsx 抽取**移植** `case-text.ts`/`case-sheet.ts` 的算法与上限；
 - **D5**：台账 14 字段 + 追加 `登记时间`/`更新时间`；`.kb-cache.json` 可重建，去重不依赖缓存；
 - **D6**：两阶段 journal 保证页面/台账/索引/日志无半状态；
@@ -337,11 +338,10 @@ skills/
 ### T011 · 发布材料与包门禁（FR-042～045）
 
 - 补齐 `NOTICE.md`、`references/发布与回滚.md`、`contracts/asset-release.md` 对齐；
-- **生成** `docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256`：对
-  `skills/llm-wiki/**` 全部文件按相对路径排序输出 `<sha256>  <path>`（本文件不纳入自身清单）；
-- `test_package.py` 增加：`skills/llm-wiki/` 未改动（用上述清单逐条校验；清单缺失则
-  `skipTest` 并打印原因）、包内无 `requests/urllib/socket/http.client` import、
-  scripts 不调用 `jq/perl/node`；
+- 上游归属三要素（仓库 / commit / 版本）保留在 `NOTICE.md`；上游快照与
+  `vendor-manifest.sha256` 已按裁定删除（2026-12-06）；
+- `test_package.py` 增加：`skills/llm-wiki/` 与清单确已删除、`NOTICE.md` 仍含三要素、
+  包内无 `requests/urllib/socket/http.client` import、scripts 不调用 `jq/perl/node`；
 - 跑仓库门禁：`bun run lint`、`bun run typecheck`、`packages/opencode` 与
   `packages/asset-service` 的 `bun test`（证明零回归）；
 - **红**：包超 80 文件 / 2MB；出现网络 import；快照被改。
@@ -409,7 +409,7 @@ skills/
 | FR-041 | test_compile | 注入中断无半写文件；临时文件被清理 |
 | FR-042 | test_package | 包内包含发布材料与 SKILL.md |
 | FR-043 | test_package | <2MB、<80 文件、LICENSE/NOTICE 齐全、无 v1 非目标目录 |
-| FR-044 | test_package | `skills/llm-wiki/` 清单校验（存在时）；新代码只在 new dir |
+| FR-044 | test_package | 快照与清单确已删除；`NOTICE.md` 保留上游三要素；新代码只在 new dir |
 | FR-045 | test_package | 包内无 `packages/` 路径写入；仓库 diff 只含新目录 |
 | FR-046 | test_traceability | FR-001～046 每条至少一处测试记号 |
 

@@ -3,7 +3,7 @@
 本技能包 `personal-work-kb`（个人业务知识库）由 openhive 项目基于
 [llm-wiki](https://github.com/sdyckjq-lab/llm-wiki-skill) 技能改造而来。
 
-**本包为改造版；上游快照 `skills/llm-wiki/` 原样保留，不做任何修改。**
+**本包为改造版；上游快照 `skills/llm-wiki/` 在改造版合并稳定后已删除（2026-12-06），归属与许可声明保留于此。**
 
 ## 上游归属
 
@@ -11,8 +11,8 @@
 - 快照 commit：87ef029732a3175e65e9e6d77403e44892f9c045
 - 版本：3.7.0
 - 快照日期：2026-12-05
-- 快照位置：`skills/llm-wiki/`（一个字节不改，哈希见
-  `docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256`）
+- 快照处置：`skills/llm-wiki/` 与 `vendor-manifest.sha256` 已于 2026-12-06
+  删除；快照内容可从 Git 历史恢复（本包不依赖它运行）
 
 ## 改动说明
 

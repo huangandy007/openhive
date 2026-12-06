@@ -523,4 +523,4 @@ schema 失败信封同样携带已收集的统计。
 | 许可证 | `LICENSE` 含 MIT 全文；`NOTICE.md` 含上游仓库、commit、版本 |
 | 网络 | `scripts/**/*.py` 不 import `socket` / `urllib` / `http.client` / `requests` |
 | 外部命令 | 脚本不调用 `jq` / `perl` / `node` |
-| 快照 | `skills/llm-wiki/` 存在时按 `docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256` 校验；不存在则 `skipTest` 并打印原因 |
+| 上游快照 | 已按裁定删除（2026-12-06）：`skills/llm-wiki/` 与 `vendor-manifest.sha256` 均不存在；归属声明保留在 `NOTICE.md` |

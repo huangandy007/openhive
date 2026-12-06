@@ -36,8 +36,8 @@
 | 文件数 | < 80 | `test_package.py` |
 | 总大小 | < 2MB | `test_package.py` |
 | 禁止目录 | `deps/`、`workbench/`、`adapters/`、`platforms/`、`graph/`、`.git/`、`node_modules/` | 出现即红 |
-| 快照 | `skills/llm-wiki/` 一个字节不改；`llm-wiki-VENDORED.md` 保留 | 按 `vendor-manifest.sha256` 校验；清单缺失则 `skipTest` 并打印原因 |
-| 上游归属 | `NOTICE.md` 写仓库 URL、commit `87ef029732a3175e65e9e6d77403e44892f9c045`、v3.7.0、快照日期 2026-12-05 | 人工核对 + 测试断言关键词 |
+| 上游快照 | `skills/llm-wiki/` 与 `vendor-manifest.sha256` 已删除（2026-12-06 裁定）；`llm-wiki-VENDORED.md` 保留处置记录 | `UpstreamAttributionTest` 断言两路径均不存在 |
+| 上游归属 | `NOTICE.md` 写仓库 URL、commit `87ef029732a3175e65e9e6d77403e44892f9c045`、v3.7.0 | 人工核对 + 测试断言关键词 |
 
 **发布包源**：仓库内 `skills/personal-work-kb/` 是唯一源；发布时整体复制到「技能发布」私有项目的
 工作区，**不直接在仓库外改**。
