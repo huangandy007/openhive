@@ -210,7 +210,7 @@ python scripts/register_docs.py --root <项目根> (--paths <p>... | --dir <dir>
 ```json
 {
   "scanned": 16,
-  "added": [{"path": "raw/.../a.docx", "sha256": "…", "title": "…", "digest": "已登记"}],
+  "added": [{"path": "raw/.../a.docx", "sha256": "…", "title": "…", "digest": "需复核"}],
   "updated": [{"path": "工作区/…/b.md", "changed": ["sha256", "正文路径"]}],
   "skipped": [{"path": "raw/.../c.docx", "reason": "duplicate_hash", "same_as": "raw/.../a.docx"}],
   "failed": [{"path": "raw/.../d.docx", "code": "docx_invalid", "message": "…"}],

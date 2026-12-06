@@ -131,7 +131,7 @@ python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --
 
 ## 4. 编译一份文档（无模型路径）
 
-任选一份已登记的文件；若 §3 的夹具不存在，先造一份 md 并登记：
+任选一份已入库的文件；若 §3 的夹具不存在，先造一份 md 并登记：
 
 ```bash
 mkdir -p "$KB/raw/documents/上级文件/2026"
