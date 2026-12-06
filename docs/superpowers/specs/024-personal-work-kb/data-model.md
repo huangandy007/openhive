@@ -129,7 +129,7 @@ wiki/queries/
 
 | # | 列名 | 必填 | 取值 / 格式 | 说明 |
 |---|---|---|---|---|
-| 1 | 标题 | 是 | ≤ 200 字符 | 文件名回退时标 `需复核` |
+| 1 | 标题 | 是 | ≤ 80 字符 | 文件名回退时标 `需复核` |
 | 2 | 类型 | 是 | `文章` / `上级文件` / `方案` / `计划` / `简报` / `考核数据` / `其他` | 目录映射，见 §3.3 |
 | 3 | 来源 | 否 | `本人撰写` / `上级下发` / `收集` / 空 | 不确定留空 |
 | 4 | 日期 | 否 | `YYYY-MM-DD` / 空 | 只从文件名或正文明确处取 |
@@ -242,10 +242,10 @@ wiki/queries/
 }
 ```
 
-- **不是事实源**：去重时先按 `原文路径` 查台账，再对真实文件算 SHA256；缓存命中只是省一次哈希；
+- **不是事实源**：去重时先按 `原文路径` 查台账，再对真实文件算 SHA256；缓存不参与去重，也不省哈希；
 - 删除/损坏后 `cache.py rebuild`：遍历台账每行 `原文路径`，存在的文件重新哈希，重建 `files`；
-- `cache.py verify`：对比缓存与真实文件，输出 `stale` / `missing` / `orphan`；
-- 软删除保留缓存条目；`cache.py verify` 将其列为 `orphan`；`cache.py rebuild`
+- `cache.py verify`：对比缓存与真实文件，输出 `stale` / `missing` / `orphans`；
+- 软删除保留缓存条目；`cache.py verify` 将其列为 `orphans`；`cache.py rebuild`
   （只遍历 live 行）与彻底删除（purge）时清除。
 
 ---
@@ -299,7 +299,7 @@ tags: [反诈, 宣传]
 ### 7.3 `wiki/topics/<slug>.md`
 
 frontmatter 增加 `topic: <规范名>`；正文必备：`核心观点`、`来源`、`关键概念`、`待解问题`。
-每份来源一个托管块：
+由来源编译带出的 topic/entity 才有 AUTO 托管块（每份来源一块）：
 
 ```markdown
 <!-- AUTO:BEGIN source:<source-page-stem> -->
@@ -340,7 +340,7 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 
 - `slug`：标题去 `\/:*?"<>|`、空白→`-`、连续 `-` 合并、截 24 字；
 - 日期：台账 `日期` 优先，否则登记日期；
-- 冲突：追加 `-2`、`-3`；**不覆盖**已有页面（返回 `exists` 让 AI 选择更新或新建）。
+- 同名即同页：source 返回 `page_exists`；topic/entity 合并（有 `--update-blocks` 时只增/替换 AUTO 块与 `sources`）。
 
 ---
 
@@ -407,7 +407,7 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 ```
 
 - **只追加**，不修改历史行；
-- 任何登记/编译/归档/删除/汇编/查询/结晶/体检修复都必须追加一条；
+- 登记/编译/归档/删除/汇编/结晶/查询页创建，以及由脚本执行的修复，必须追加；
 - 失败原因写在这里（FR-014 的可追溯来源）；
 - `journal` 把「追加」当作写操作的一部分，可回滚。
 

@@ -228,10 +228,11 @@ python scripts/register_docs.py --root <项目根> (--paths <p>... | --dir <dir>
 
 - 逐文件独立；单文件失败**不回滚**其他文件（FR-014）；
 - 同一 `原文路径` 再次登记：内容哈希未变 ⇒ `skipped(unchanged)`；变了 ⇒ `updated`，
-  且 `消化状态=需复核`、`摘要页` 保留（lint 报 stale）；
+  且 `消化状态=需复核`、`摘要页` 保留（lint 报 stale）；无法证明未变（PDF / 无历史 SHA /
+  无缓存）⇒ `updated`；
 - 同哈希不同路径 ⇒ `skipped(duplicate_hash)`，**不新增行**（FR-013）；
-- 批量提交：全部文件先抽取到内存/临时区，再**一次** journal 提交台账 + `.kb-text` 引用 +
-  `index.md` + `log.md`；提交失败整体回滚（FR-021）；
+- 批量提交：全部文件先抽取到内存/临时区；`.kb-text` 为派生文件，先于 journal 写入；
+  journal 只含台账 + `index.md` + `log.md`；提交失败整体回滚（FR-021）；
 - 退出：无 `failed` ⇒ 0；有 ⇒ 3（`ok=true` 但 `errors` 非空）；
   `--dry-run` 恒 0；
 - 每次运行尾部追加 `log.md` 一条摘要。
@@ -273,7 +274,7 @@ python scripts/catalog_query.py --root <项目根> [--keyword K]... [--type T] [
 | `--classification` | 无 | 密级精确匹配 |
 | `--status` | `归档,草稿,报送,定稿` | 逗号分隔；`已删除` 必须显式指定才查 |
 | `--limit` | 5 | 1–5；>5 ⇒ `bad_limit` 退出 2 |
-| `--mode` | `search` | `catalog` 只返回元数据；`context` 额外读 `.kb-text` 前 4000 字；`reference` 返回 3–5 篇同类型旧文（必须先给 `--type`，不足 3 篇时给 `hint`） |
+| `--mode` | `search` | `catalog` 只返回元数据；`context` 额外读 `.kb-text` 前 4000 字；`reference` 最多 5 篇同类型旧文（必须先给 `--type`，不足 3 篇时给 `hint`） |
 
 `data`：
 
@@ -497,12 +498,12 @@ python scripts/cache.py --root <项目根> --action rebuild|verify|clear
 | action | 行为 |
 |---|---|
 | `rebuild` | 遍历台账每行 `原文路径`（存在且非回收站），重算 sha/size/mtime/text_path，覆盖 `.kb-cache.json` |
-| `verify` | 只读比对，返回 `stale` / `missing` / `orphan` 三类 |
+| `verify` | 只读比对，返回 `stale` / `missing` / `orphans` 三类 |
 | `clear` | 删 `.kb-cache.json`（下次按需重建） |
 
 `data`：`{"action":"verify","entries":12,"stale":[],"missing":[],"orphans":[],"rebuilt":false}`。
 
-- 缓存**不参与去重判定**：`register_docs.py` 必须对真实文件算哈希；缓存只在其 mtime+size 命中时省一次哈希；
+- 缓存**不参与去重判定**：`register_docs.py` 总是对真实文件算哈希，缓存不省哈希；
 - `rebuild` 走 journal（单文件写）。
 
 ---
