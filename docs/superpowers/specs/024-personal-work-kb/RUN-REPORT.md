@@ -3,7 +3,7 @@
 - 日期：2026-12-06
 - 分支：`worktree-024-personal-work-kb`（隔离 worktree）
 - 任务范围：T001–T018（全部完成）
-- 最终修复提交：`56e8d9587a`（整支分支复核后唯一修复轮）
+- 最终代码快照：`e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443`（`FINAL_CODE_SHA`，修复轮 2 Batch 3 冻结；本报告所有数字均在该提交实测）
 - 发布状态：**v0 未发布**（`assetId` 未创建、tag 未打，见 `RELEASE.md`）
 
 ## 1. 交付内容
@@ -13,13 +13,13 @@
 | 能力 | 入口 |
 |---|---|
 | 建库 | `scripts/init_kb.py` |
-| 登记业务文档（docx/xlsx/pptx/pdf/md/txt/html/csv） | `scripts/register_docs.py` |
+| 登记业务文档（`docx`/`xlsx`/`html`/`md`/`txt`/`csv`/`pdf`；`.pptx` 等返回 `unsupported_format`） | `scripts/register_docs.py` |
 | 正文抽取（`.kb-text`） | `scripts/extract_text.py` |
-| 编译摘要页 / 来源页 | `scripts/create_page.py --kind summary\|source` |
-| 汇编 / 查询 / 会话结晶 | `scripts/create_page.py --kind synthesis\|query\|session` |
+| 建页：来源 / 主题 / 实体 | `scripts/create_page.py --kind source\|topic\|entity` |
+| 建页：汇编 / 查询 / 会话结晶 | `scripts/create_page.py --kind synthesis\|query\|session` |
 | 索引、体检、查询 | `scripts/rebuild_index.py`、`scripts/lint_kb.py`、`scripts/catalog_query.py` |
 | 归档、删除、物理清除 | `scripts/archive_doc.py`、`scripts/delete_doc.py` |
-| 缓存与导出 | `scripts/cache.py`、`scripts/export.py` |
+| 缓存 | `scripts/cache.py` |
 | 分析结果校验 | `scripts/validate_step1.py` |
 
 规范、契约、数据模型、quickstart、发布运行手册均在
@@ -29,14 +29,20 @@
 
 | 项目 | 实得 |
 |---|---|
-| 单元/集成测试 | 13 个测试文件，**486 条全部 OK**（22.2s，控制器集成前复跑） |
-| FR 追溯 | 46/46，`missing=[]`（门禁只认 `def test*` 方法名中的编号） |
-| 包体 | tracked 66 个文件，800,270 字节（上限 80 文件 / 2MB） |
+| 单元/集成测试 | 14 个测试文件，**508 条全部 OK**（27.127s，`FINAL_CODE_SHA` 实测） |
+| FR 追溯 | 45 条用例名命中 + FR-042 显式 `UNVERIFIABLE`；`missing_fr_references() == []`（门禁只认 `def test*` 方法名中的编号） |
+| 包体 | 67 个 tracked 文件，**833,207 字节**（`git ls-tree -r -l e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443 -- skills/personal-work-kb` 的 blob 字节和；上限 80 文件 / 2MB） |
 | 上游快照 | `vendor-manifest.sha256` 881 行；`skills/llm-wiki/` 零改动 |
 | 内核/平台源码 | `packages/**` 零改动（FR-045） |
 | 包内缓存 | tracked 树无 `__pycache__` / `.pyc` |
-| quickstart | 从零真跑 9 步：建库→生成夹具→登记 4 份→抽取→校验→编译来源页→查询→汇编→结晶，全部 exit 0 |
-| 工作区 | 无未提交改动 |
+| quickstart | 本轮按 **§2→§3→§6 连续执行**：建库 20 目录 / 25 文件、登记 4 份、归档→软删→彻底删全部 exit 0（见 §2.1） |
+| 工作区 | 无已跟踪改动；仅既有未跟踪 `scripts/lib/__pycache__/`（未入库） |
+
+### 2.1 quickstart 连续执行口径
+
+- 起点：`§2` 建库 → `§3` 登记（主流程 4 份）→ `§6` 归档 / 软删 / 彻底删。
+- 主流程连续跑时，`§6` purge 后台账为 **5 行**（表头 + 4），与 §3 的「台账 5 行」衔接。
+- 若 §3 再执行「去重与失败隔离」块（多一条 `坏.docx` 失败行），同一 KB 接着跑 §6 则为 **6 行**（表头 + 4 + 1 失败行）；两种起点都实测通过，差异仅来自 §3 是否含失败隔离块。
 
 ## 3. 最终复核与修复
 
@@ -50,17 +56,23 @@
 - **Important I5**：journal move 在目标已存在时静默覆盖。
 - 7 条 Minor + 单写者并发说明。
 
-唯一修复轮 `56e8d9587a` 全部修复，随后限定复审（opus）判定
+首个修复轮 `56e8d9587a` 全部修复，随后限定复审（opus）判定
 **Spec ✅ / Quality Approved，0 Critical / 0 Important**，9 次独立变异均可复现红。
 复审新增 4 条 Minor（均为人工篡改台账才会触发的边缘口径），已裁定不阻塞，记录于下。
+
+此后修复轮 2 分三批继续收敛：Batch 1（Critical/Important 复核项）、Batch 2（I/M 项 + 契约）、
+Batch 3（残留 5 条 Minor + 最终实测）。最终代码快照 `e3c94f7d9a`：全量 508 条 OK，
+包体 67 文件 / 833,207 字节，`packages/**`、`skills/llm-wiki/**`、`bun.lock` 零 diff。
+修复轮（`417d8217f0..e3c94f7d9a`）新增 23 个 `test` 方法、改名 1 个，测试总数 486 → 508。
 
 ## 4. 未跑 / 环境缺口（不得视为已验证）
 
 | 项目 | 状态 |
 |---|---|
-| `bun run lint` | 实跑失败：9991 warnings / 32 errors（既有 `packages/**` 基线，本 feature 未改） |
-| `bun run typecheck` | 实跑失败：29/32 成功，`@opencode-ai/enterprise` 失败（worktree 无 node_modules） |
-| 受影响包 `bun test` | 未跑（同上，缺依赖） |
+| `bun run lint` | 实跑失败（exit 1）：`Found 9991 warnings and 32 errors.`（既有 `packages/**` 基线，本 feature 未改；2026-12-06 本轮复跑确认） |
+| `bun run typecheck` | 实跑失败（exit 2）：`Tasks: 29 successful, 32 total`，`Failed: @opencode-ai/enterprise#typecheck`（worktree 无完整 node_modules） |
+| 受影响包 `bun test` | 实跑失败：`packages/opencode` exit 1（`preload not found "@opentui/solid/preload"`）；`packages/asset-service` `102 pass / 23 fail / 23 errors`（既有平台基线，缺依赖） |
+| 10,000 份容量 / 容量上限 | 未跑（本机只做千级以下夹具；`kb-skill-capacity-limits` 记录约 3–4 千份为真实行长上限） |
 | 真栈探针 P1–P10 | 未跑，需在真栈手工执行（`RELEASE.md` §6 有期望值与记录表） |
 | 发布四步 / 回滚演练 | 未跑；`assetId`、tag 均未创建 |
 | 真模型回答质量 | 不在自动断言内；quickstart 覆盖无模型路径 |
@@ -77,7 +89,8 @@
 
 ```bash
 cd skills/personal-work-kb
-python -m unittest discover -s scripts/tests -t . -p "test_*.py"
+PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'
+# 实得：Ran 508 tests in 27.127s / OK
 ```
 
 单文件调试：`python -m unittest scripts.tests.test_register_docs -v`。
