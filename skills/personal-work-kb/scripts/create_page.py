@@ -19,8 +19,9 @@ T011 实现 ``source`` / ``topic`` / ``entity``；T014 打开 ``synthesis`` /
   ``sections`` 六个必需小节；``topics[]`` / ``entities[]`` 可同时创建或合并；
 - 命名按 contracts §6.6：source ``<日期>-<slug>.md``，topic/entity ``<slug>.md``；
   日期取台账 ``日期``，缺失时取台账 ``登记时间`` 的日期；
-- **一次** journal 提交：页面（含 topic/entity）+ ``台账.tsv``（``消化状态=已编译``、
-  ``摘要页``）+ ``index.md`` + ``log.md``；任一步失败整体回滚（FR-021）；
+- **一次** journal 提交：页面（含 topic/entity）+ ``台账.tsv``（``摘要页``、
+  ``消化状态``：``AMBIGUOUS``/``UNVERIFIED`` 落 ``需复核``，其余 ``已编译``）+
+  ``index.md`` + ``log.md``；任一步失败整体回滚（FR-021）；
 - 目标已存在：source 一律 ``page_exists``；topic/entity 无 ``--update-blocks``
   ⇒ ``page_exists``，带上后只增/替换 ``<!-- AUTO:BEGIN source:<stem> -->`` 块与
   frontmatter ``sources``，块外内容不动；
@@ -1231,7 +1232,11 @@ def _execute(argv):
 
         rows = ledger["rows"]
         row = context["row"]
-        row["消化状态"] = "已编译"
+        row["消化状态"] = (
+            "需复核"
+            if context["confidence"] in ("AMBIGUOUS", "UNVERIFIED")
+            else "已编译"
+        )
         row["摘要页"] = page_relative
         row["更新时间"] = now
         ledger_bytes = tsv.render_rows(rows)

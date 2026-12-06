@@ -24,7 +24,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from scripts import create_page, validate_step1
+from scripts import create_page, lint_kb, validate_step1
 from scripts.lib import constants, frontmatter, index, journal, tsv
 
 DOC_PATH = "raw/documents/测试.md"
@@ -839,6 +839,64 @@ class SourcePageTest(CompilePageTestBase):
         self.assertEqual(
             "wiki/sources/2026-03-12-反诈宣传方案2026.md", envelope["data"]["path"]
         )
+
+
+class LowConfidenceCompileTest(CompilePageTestBase):
+    """FR-033 / data-model §4.2：低置信度编译后台账落 ``需复核``。"""
+
+    def _lint_findings(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            lint_kb.main(["--root", self.root])
+        return json.loads(stdout.getvalue())["data"]["findings"]
+
+    def test_fr_033_low_confidence_compile_sets_needs_review(self):
+        for confidence in ("UNVERIFIED", "AMBIGUOUS"):
+            with self.subTest(confidence=confidence):
+                code, envelope, _stderr = self.run_source(
+                    _source_payload(
+                        self.DOC_PATH,
+                        self.DOC_SHA,
+                        title="低置信-%s" % confidence,
+                    ),
+                    confidence=confidence,
+                )
+                self.assertEqual(0, code, envelope)
+                page = envelope["data"]["path"]
+                self.assertTrue(self.exists(page), "页面必须生成")
+                row = self.ledger_row()
+                self.assertEqual("需复核", row["消化状态"])
+                self.assertEqual(page, row["摘要页"])
+                unprocessed = [
+                    item
+                    for item in self._lint_findings()
+                    if item["code"] == "UNPROCESSED"
+                ]
+                self.assertTrue(unprocessed, "lint 必须报 UNPROCESSED")
+                self.assertIn(
+                    self.DOC_PATH,
+                    json.dumps(unprocessed, ensure_ascii=False),
+                )
+
+    def test_fr_033_normal_confidence_compile_sets_compiled(self):
+        for confidence in ("INFERRED", "EXTRACTED"):
+            with self.subTest(confidence=confidence):
+                code, envelope, _stderr = self.run_source(
+                    _source_payload(
+                        self.DOC_PATH,
+                        self.DOC_SHA,
+                        title="正常置信-%s" % confidence,
+                    ),
+                    confidence=confidence,
+                )
+                self.assertEqual(0, code, envelope)
+                self.assertEqual("已编译", self.ledger_row()["消化状态"])
+                unprocessed = [
+                    item
+                    for item in self._lint_findings()
+                    if item["code"] == "UNPROCESSED"
+                ]
+                self.assertFalse(unprocessed, "正常置信度不应报 UNPROCESSED")
 
 
 class TopicEntityMergeTest(CompilePageTestBase):
