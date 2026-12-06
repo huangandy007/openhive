@@ -154,5 +154,14 @@ PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tes
 ## 7. 结论
 
 T001–T018 全部实现并通过本 feature 的 Python 门禁与追溯门禁；
-最终复核发现的问题已全部修复并经独立复审确认。当前分支保持隔离，
-**未合并、未推送**；发布动作待在真栈按 `RELEASE.md` 手工执行。
+最终复核发现的问题已全部修复并经独立复审确认。**未推送**；发布动作待在真栈
+按 `RELEASE.md` 手工执行。
+
+### 7.1 合并结果（2026-12-06）
+
+`worktree-024-personal-work-kb` 已本地合入 `multi-tenant`，合并提交
+`2fae7110e8`（`--no-ff`）。合并后的检出是 `core.autocrlf=true` 的全 CRLF
+工作树（实测 `init_kb.py`、`ledger.template.tsv` 均为 CRLF），在该树上复跑
+全量：**Ran 510 tests in 28.479s / OK**。合并 diff 仅 024 相关路径；
+`packages/**`、`skills/llm-wiki/**`、`bun.lock`、`bunfig.toml` 与合并前
+`971a8043d4` 相比零差异。未推送。
