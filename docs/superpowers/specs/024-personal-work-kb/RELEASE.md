@@ -14,42 +14,71 @@
 - assetId: **未创建**
 - 资产状态: **未发布**（无草稿、无审核记录）
 - tag: **未打**（`git tag --list '*024*'` 为空）
-- 包：`skills/personal-work-kb` @ `9e566d8ba29e65eead726ef2753eabbdc91e19a9`（`FINAL_CODE_SHA`，修复轮 2 Batch 4 冻结）
-- 文件数/大小：**67 个文件 / 837,210 字节**（`git ls-tree -r -l 9e566d8ba29e65eead726ef2753eabbdc91e19a9 -- skills/personal-work-kb` 的 blob 字节和与文件数；LF、仅 tracked、不含运行期缓存）
+- 包：`skills/personal-work-kb` @ `fd4799b82d4db1c157e6dcff61cd65bffcdca54d`（`FINAL_CODE_SHA`，修复轮 2 Batch 4 冻结）
+- 文件数/大小：**67 个文件 / 839,011 字节**（`git ls-tree -r -l fd4799b82d4db1c157e6dcff61cd65bffcdca54d -- skills/personal-work-kb` 的 blob 字节和与文件数；LF、仅 tracked、不含运行期缓存）
 - 新增/修复：首版，无历史版本；修复轮 2 后代码未发布
 - 已知缺口：发布四步、P1–P10 探针、回滚演练全部未跑（见 §6）
 - 探针：P1–P10 **全部未跑**（逐项见 §4）
-- 回滚点：`9e566d8ba29e65eead726ef2753eabbdc91e19a9`（commit；tag 未打）
+- 回滚点：`fd4799b82d4db1c157e6dcff61cd65bffcdca54d`（commit；tag 未打）
 
 ### 本次实测（2026-12-06，工作区 `D:\project\study\openhive\openhive\.claude\worktrees\024-personal-work-kb`）
 
 | 命令 | 实得 |
 |---|---|
-| `git rev-parse 9e566d8b` | `9e566d8ba29e65eead726ef2753eabbdc91e19a9`（`FINAL_CODE_SHA`；B4 文档提交后 HEAD 已前移，取包只认该 SHA，不要用 HEAD） |
-| `git ls-tree -r -l 9e566d8ba29e65eead726ef2753eabbdc91e19a9 -- skills/personal-work-kb \| awk '{n++; s+=$4} END {print n, s}'` | `67 837210`（**唯一包体口径**） |
+| `git rev-parse fd4799b8` | `fd4799b82d4db1c157e6dcff61cd65bffcdca54d`（`FINAL_CODE_SHA`；B4 文档提交后 HEAD 已前移，取包只认该 SHA，不要用 HEAD） |
+| `git ls-tree -r -l fd4799b82d4db1c157e6dcff61cd65bffcdca54d -- skills/personal-work-kb \| awk '{n++; s+=$4} END {print n, s}'` | `67 839011`（**唯一包体口径**） |
 | `git ls-files -- skills/personal-work-kb \| wc -l` | `67`（提交树即发布包全集） |
 | `wc -l docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256` | `881` |
 | `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest scripts.tests.test_package` | `Ran 34 tests` / `OK`（耗时随机器波动） |
-| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'` | `Ran 510 tests in 28.199s` / `OK`（14 个 `test_*.py` 文件，无 skip；耗时随机器波动） |
+| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'` | `Ran 510 tests in 28.184s` / `OK`（14 个 `test_*.py` 文件，无 skip；耗时随机器波动） |
 | `git diff --stat packages/ skills/llm-wiki/` | 空 |
 | `git status --porcelain` | 仅既有未跟踪 `?? skills/personal-work-kb/scripts/lib/__pycache__/`（未入库） |
 
-> 工作树 `find ... -printf '%s'` 口径为 `67` 文件 / `843,785` 字节；与 blob 口径相差 6,575 字节，
-> 差异来自 Git 检出时的 CRLF（blob 为 LF）。**发布与门禁只认 blob 口径 67 / 837,210。**
+> 工作树 `find ... -printf '%s'` 口径为 `67` 文件 / `845,586` 字节；与 blob 口径相差 6,575 字节，
+> 差异来自 Git 检出时的 CRLF（blob 为 LF）。**发布与门禁只认 blob 口径 67 / 839,011。**
 > 运行时生成的知识库文件不受检出 EOL 影响：`init_kb` 复制模板前统一归一化为 LF。
 
 > `vendor-manifest.sha256` 位于 `docs/superpowers/specs/024-personal-work-kb/`，
 > 由 `test_package.VendorManifestTest.test_fr_044_vendor_snapshot_matches_manifest` 校验：
-> 文件集合取 `git ls-files -- skills/llm-wiki`（未跟踪辅助文件不计入），哈希按 **LF 口径**
-> （CRLF 检出先归一化）计算；清单本身由 tracked 文件按同一口径生成。本次 34 条包测试
-> 全绿且无 skip，即校验通过。
+> 文件集合取 `git ls-files -- skills/llm-wiki`（未跟踪辅助文件不计入），哈希取
+> **Git index 的 blob 字节**（`git cat-file --batch`，不做任何行尾归一化；7 个
+> `-text` 二进制按原样字节校验）。CRLF 检出因此天然不影响判定，也仍能抓住二进制
+> 被改写。本次 34 条包测试全绿且无 skip，即校验通过。
+
+重新生成清单（在仓库根执行；index 必须与 HEAD 一致）：
+
+```bash
+python - <<'PY'
+import hashlib, subprocess
+prefix = "skills/llm-wiki/"
+paths = subprocess.run(["git", "ls-files", "--", "skills/llm-wiki"],
+                       capture_output=True, text=True, check=True,
+                       encoding="utf-8").stdout.splitlines()
+request = "".join(":%s\n" % p for p in paths).encode("utf-8")
+data = subprocess.run(["git", "cat-file", "--batch"], input=request,
+                      stdout=subprocess.PIPE, check=True).stdout
+pos, rows = 0, []
+for path in paths:
+    end = data.index(b"\n", pos)
+    size = int(data[pos:end].split()[2])
+    start = end + 1
+    rows.append((path[len(prefix):],
+                 hashlib.sha256(data[start:start + size]).hexdigest()))
+    pos = start + size + 1
+rows.sort()
+with open("docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256",
+          "w", encoding="utf-8", newline="\n") as handle:
+    for relative, digest in rows:
+        handle.write("%s  %s\n" % (digest, relative))
+PY
+```
 
 ---
 
 ## 1. 发布前置检查清单
 
 发布人执行 `create_skill_draft` **之前**逐项打勾。前 6 项已于 2026-12-06 在
-`FINAL_CODE_SHA = 9e566d8ba29e65eead726ef2753eabbdc91e19a9` 本地实测；第 7–8 项只能在发布时执行，保持未勾选。
+`FINAL_CODE_SHA = fd4799b82d4db1c157e6dcff61cd65bffcdca54d` 本地实测；第 7–8 项只能在发布时执行，保持未勾选。
 
 - [x] **14 个 Python 测试文件全绿**：`discover -s scripts/tests -p 'test_*.py'`
       → 合计 `Ran 510 tests`（无 skip；`FINAL_CODE_SHA` 实测）。
@@ -60,8 +89,9 @@
       FR-042（发布/启用/执行探针）标 **UNVERIFIABLE** —— 与 `test_traceability.UNVERIFIABLE`
       一致，不应用任何改名包装用例冒充覆盖；本次 P1–P10 未跑，故未验证。
 - [x] **`vendor-manifest.sha256` 881 行校验通过**：行数实测 881；
-      `test_package.VendorManifestTest` 按 `git ls-files` 文件集与 LF 口径哈希校验
-      `skills/llm-wiki/` 快照，包测试全绿无 skip（CRLF 检出不影响判定）。
+      `test_package.VendorManifestTest` 按 `git ls-files` 文件集与 index blob 字节
+      哈希校验 `skills/llm-wiki/` 快照，包测试全绿无 skip（CRLF 检出不影响判定，
+      二进制按原样字节）。
 - [x] **零平台源码改动**：`git diff --stat packages/ skills/llm-wiki/` 输出为空。
 - [x] **提交树无运行期缓存**：`git ls-files -- skills/personal-work-kb` 共 67 条，无 `__pycache__/`、无 `.pyc`
       （`test_package` 的 `test_fr_044_committed_package_has_no_pycache_or_pyc` 同样钉住）。
@@ -108,7 +138,7 @@
 | 2 | 作者 `author` | 右栏 `submit_skill_for_review` | 只传 `assetId` | `status=in_review`；内容从 `/draft/<assetId>` 复制 | 确认状态进入 `in_review` |
 | 3 | 业务审核人 `business_reviewer` | 治理台 `approve_business`（**不是 MCP 工具**） | `assetId` | `in_review → pending_tech`；驳回则回 `draft` 且必须填理由 | 确认状态为 `pending_tech` |
 | 4 | 系统管理员 `admin` | 右栏 `publish_skill`（工具映射 `publish_tech`） | `assetId` + `visibility=global` | `pending_tech → published` | 确认状态为 `published`、`version=1` |
-| 5 | 管理员 `admin` | 治理台核对 | — | 列表可见；分类/标签正确；包内容与 `FINAL_CODE_SHA` `9e566d8b` 一致 | 抽查 `SKILL.md`、`references/` 10 份 |
+| 5 | 管理员 `admin` | 治理台核对 | — | 列表可见；分类/标签正确；包内容与 `FINAL_CODE_SHA` `fd4799b8` 一致 | 抽查 `SKILL.md`、`references/` 10 份 |
 
 **禁止**（契约 §3.2）：
 

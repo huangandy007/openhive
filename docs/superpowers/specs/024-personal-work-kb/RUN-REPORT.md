@@ -3,7 +3,7 @@
 - 日期：2026-12-06
 - 分支：`worktree-024-personal-work-kb`（隔离 worktree）
 - 任务范围：T001–T018（全部完成）
-- 最终代码快照：`9e566d8ba29e65eead726ef2753eabbdc91e19a9`（`FINAL_CODE_SHA`，修复轮 2 Batch 4 冻结；本报告所有数字均在该提交实测）
+- 最终代码快照：`fd4799b82d4db1c157e6dcff61cd65bffcdca54d`（`FINAL_CODE_SHA`，修复轮 2 Batch 4 冻结；本报告所有数字均在该提交实测）
 - 发布状态：**v0 未发布**（`assetId` 未创建、tag 未打，见 `RELEASE.md`）
 
 ## 1. 交付内容
@@ -29,9 +29,9 @@
 
 | 项目 | 实得 |
 |---|---|
-| 单元/集成测试 | 14 个测试文件，**510 条全部 OK**（28.199s，`FINAL_CODE_SHA` 实测） |
+| 单元/集成测试 | 14 个测试文件，**510 条全部 OK**（28.184s，`FINAL_CODE_SHA` 实测） |
 | FR 追溯 | 45 条用例名命中 + FR-042 显式 `UNVERIFIABLE`；`missing_fr_references() == []`（门禁只认 `def test*` 方法名中的编号） |
-| 包体 | 67 个 tracked 文件，**837,210 字节**（`git ls-tree -r -l 9e566d8ba29e65eead726ef2753eabbdc91e19a9 -- skills/personal-work-kb` 的 blob 字节和；上限 80 文件 / 2MB） |
+| 包体 | 67 个 tracked 文件，**839,011 字节**（`git ls-tree -r -l fd4799b82d4db1c157e6dcff61cd65bffcdca54d -- skills/personal-work-kb` 的 blob 字节和；上限 80 文件 / 2MB） |
 | 上游快照 | `vendor-manifest.sha256` 881 行；`skills/llm-wiki/` 零改动 |
 | 内核/平台源码 | `packages/**` 零改动（FR-045） |
 | 包内缓存 | tracked 树无 `__pycache__` / `.pyc` |
@@ -68,7 +68,8 @@ Batch 3（残留 5 条 Minor + 最终实测）。最终代码快照 `e3c94f7d9a`
 ### 3.1 Batch 4：行尾口径修复（合并前发现）
 
 **现象**：`worktree-024-personal-work-kb` 全量 508 条 OK，但合并到 `multi-tenant`
-后的工作区出现 69 失败 / 8 错误。这不是合并冲突，而是**行尾口径**：
+后的工作区出现 69 失败 / 8 错误（复审用旧包 + 全 CRLF 重建复现为 68/8，差异未
+逐条归因；两者都指向同一根因）。这不是合并冲突，而是**行尾口径**：
 
 - 本机 `core.autocrlf=true`，合并后的检出把包内 assets 模板写成 CRLF；
 - `init_kb._template_bytes` 逐字节复制模板，生成的 `台账.tsv` 带 `\r`，
@@ -76,34 +77,43 @@ Batch 3（残留 5 条 Minor + 最终实测）。最终代码快照 `e3c94f7d9a`
 - `vendor-manifest.sha256` 原按 worktree 的 CRLF 工作树生成，而仓库 blob 是 LF；
 - `test_templates` 的 `_read` 直接解码原始字节，CRLF 时二级标题正则带 `\r`。
 
-**worktree 内为什么是绿的**：包内 67 个文件 EOL 并不统一（55 LF / 11 CRLF，
-由创建方式与检出方式混合造成），assets 恰好是 LF，于是模板复制与内容断言都没
-走到 CRLF 分支。这是一次**假绿**：没有任何一个统一 EOL 的检出能同时满足修复前的
-测试与仓库 blob。本报告此前「508 OK 即通过」的说法在合并前不成立，特此更正。
+**worktree 内为什么是绿的**：包内 67 个文件 EOL 并不统一（55 LF / 11 CRLF /
+1 个空文件，由创建方式与检出方式混合造成），assets 恰好是 LF，于是模板复制与
+内容断言都没走到 CRLF 分支。这是一次**假绿**：没有任何一个统一 EOL 的检出能
+同时满足修复前的测试与仓库 blob。本报告此前「508 OK 即通过」的说法在合并前
+不成立，特此更正。
 
-**修复**（Batch 4，提交 `9e566d8b`）：
+**修复**（Batch 4，提交 `9e566d8b` + `fd4799b8`）：
 
 | 落点 | 改动 |
 |---|---|
 | `init_kb._template_bytes` | 复制前 `\r\n` / `\r` → `\n`，知识库文件恒为 LF |
-| `vendor-manifest.sha256` | 按 tracked 文件 + LF 口径重新生成（881 行不变） |
-| `test_package` | 清单校验改用 `git ls-files`（未跟踪辅助文件不计入）+ LF 口径哈希；新增 LF/CRLF 同哈希用例 |
-| `test_templates` | `_read` 与台账字节断言按 LF 口径比较 |
+| `vendor-manifest.sha256` | 按 tracked 文件在 Git index 的 **blob 字节**重新生成（881 行不变；B4-1 曾按 LF 归一化，复审后改正） |
+| `test_package` | 文件集取 `git ls-files`（未跟踪辅助文件不计入）；用 `git cat-file --batch` 读 index blob 字节算 sha256，不做行尾归一化，二进制按原样；新增临时仓库 CRLF 检出用例 |
+| `test_templates` | `_read` 与台账字节断言按 LF 口径比较（仅用于模板文本内容） |
 
 **TDD 实得**：
 
 - 红：`CrlfAssetTest` 用全 CRLF 的 assets 副本建库，8/8 复制目标断言到 `\r`；
-  旧清单 `skills/llm-wiki/.gitattributes` 实得 `bdcb605b…`，LF 口径应为 `96b80afb…`。
-- 变异：去掉 `_normalize_newlines` → 8 条子用例红；`_canonical_sha256` 改回原始字节
-  → 2 条用例红；CRLF assets 下把 `_read` 改回直接解码 → 12 条 `test_templates` 红。
-- 绿：worktree 全量 **510 条 OK**（28.199s）。
+  旧清单 `skills/llm-wiki/.gitattributes` 实得 `bdcb605b…`，LF 口径应为 `96b80afb…`；
+  B4-1 的归一化清单把 7 个二进制算错，`assets/graph-demo.gif` 清单
+  `f45aa15a…` ≠ blob `99af157f…`。
+- 变异：去掉 `_normalize_newlines` → 8 条子用例红；哈希改回原始字节
+  → 2 条用例红；CRLF assets 下把 `_read` 改回直接解码 → 12 条 `test_templates` 红；
+  对 blob 字节做 EOL 归一化 → 二进制条目红。
+- 绿：worktree 全量 **510 条 OK**（28.184s）。
+
+**复审收口**（`fix-round-2-batch4-rereview.md`，opus）：Spec ✅ / Quality
+Changes needed —— I-1（二进制被归一化）已由 `fd4799b8` 修复；M-1（恒真断言）、
+M-2（CRLF 用例不校验内容）、M-3（`text=True` 未指定编码）同批修复；M-4（69/8
+未精确复现）与 M-5（EOL 计数漏空文件）已按实回填；M-6（生成命令）写入 RELEASE。
 
 **同族落点排查**：`grep -rn 'ASSETS_DIR' scripts/` 后逐个确认——
 `build_schema_bytes`（文本模式读取，自动归一）、`_read_agents_marker`（显式
 `rstrip("\r\n")`）、`create_page._required_headings`（文本模式读取）均已免疫；
 其余 `open(..., "rb")` 读的是生成物或用户输入，不涉及 assets 模板。
 
-最终代码快照 `9e566d8b`：全量 510 条 OK，包体 67 文件 / 837,210 字节，
+最终代码快照 `fd4799b8`：全量 510 条 OK，包体 67 文件 / 839,011 字节，
 `packages/**`、`skills/llm-wiki/**`、`bun.lock` 零 diff。
 
 ## 4. 未跑 / 环境缺口（不得视为已验证）
@@ -132,7 +142,7 @@ Batch 3（残留 5 条 Minor + 最终实测）。最终代码快照 `e3c94f7d9a`
 ```bash
 cd skills/personal-work-kb
 PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'
-# 实得：Ran 510 tests in 28.199s / OK
+# 实得：Ran 510 tests in 28.184s / OK
 ```
 
 单文件调试：`python -m unittest scripts.tests.test_register_docs -v`。
