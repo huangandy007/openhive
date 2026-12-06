@@ -119,12 +119,18 @@ def resolve_target(root, relative):
 
 
 def probe_capabilities():
-    """按标准库可用性探测抽取能力（FR-040）。"""
+    """按标准库可用性探测抽取能力（FR-040）。
+
+    返回 ``(capabilities, issues)``；``issues`` 是失败模块与原始异常说明，
+    供 warning 明说降级原因（不吞异常，``LEARNINGS #006-28``）。
+    """
+    issues = []
 
     def available(module):
         try:
             importlib.import_module(module)
-        except Exception:  # noqa: BLE001 - 探测失败即降级
+        except Exception as error:  # noqa: BLE001 - 探测失败即降级
+            issues.append("%s: %s" % (module, str(error)))
             return False
         return True
 
@@ -132,12 +138,13 @@ def probe_capabilities():
     xml_ok = available("xml.etree.ElementTree")
     html_ok = available("html.parser")
     office_ok = zipfile_ok and xml_ok
-    return {
+    capabilities = {
         "docx": office_ok,
         "xlsx": office_ok,
         "html": html_ok,
         "pdf_metadata": True,
     }
+    return capabilities, issues
 
 
 def build_schema_bytes(created_at, capabilities):
@@ -211,9 +218,12 @@ def is_marked_agents(path):
 
 
 def detect_existing_marker(root):
-    """返回命中的知识库标记路径；无标记返回 ``None``。"""
+    """返回命中的知识库标记路径；无标记返回 ``None``。
+
+    标记是两个**文件**（data-model §1.2）；同名目录不算标记。
+    """
     for relative in (".kb-schema.md", "台账.tsv"):
-        if os.path.exists(resolve_target(root, relative)):
+        if os.path.isfile(resolve_target(root, relative)):
             return relative
     agents = resolve_target(root, "AGENTS.md")
     if os.path.exists(agents) and is_marked_agents(agents):
@@ -228,15 +238,7 @@ def inventory(root):
     warnings = []
     for relative in constants.INIT_DIRECTORIES:
         label = _directory_label(relative)
-        try:
-            target = resolve_target(root, relative)
-        except fsops.OutsideRoot as error:
-            missing.append(label)
-            warnings.append(
-                {"code": "path_outside_root", "path": label, "message": str(error)}
-            )
-            continue
-        if os.path.exists(target):
+        if os.path.exists(resolve_target(root, relative)):
             existing.append(label)
         else:
             missing.append(label)
@@ -244,15 +246,7 @@ def inventory(root):
                 {"code": "missing_item", "path": label, "message": "知识库缺少该目录"}
             )
     for relative in constants.INIT_FILE_TARGETS:
-        try:
-            target = resolve_target(root, relative)
-        except fsops.OutsideRoot as error:
-            missing.append(relative)
-            warnings.append(
-                {"code": "path_outside_root", "path": relative, "message": str(error)}
-            )
-            continue
-        if os.path.exists(target):
+        if os.path.exists(resolve_target(root, relative)):
             existing.append(relative)
         else:
             missing.append(relative)
@@ -269,33 +263,16 @@ def preflight(root):
 
 
 def plan(root):
-    """只计算将创建/保留的清单，不写任何文件。"""
+    """只计算将创建/保留的清单，不写任何文件（调用前须已 ``preflight``）。"""
     created = []
     kept = []
     missing = []
-    warnings = []
     for relative in constants.INIT_DIRECTORIES:
         label = _directory_label(relative)
-        try:
-            target = resolve_target(root, relative)
-        except fsops.OutsideRoot as error:
-            missing.append(label)
-            warnings.append(
-                {"code": "path_outside_root", "path": label, "message": str(error)}
-            )
-            continue
-        (kept if os.path.exists(target) else created).append(label)
+        (kept if os.path.exists(resolve_target(root, relative)) else created).append(label)
     for relative in constants.INIT_FILE_TARGETS:
-        try:
-            target = resolve_target(root, relative)
-        except fsops.OutsideRoot as error:
-            missing.append(relative)
-            warnings.append(
-                {"code": "path_outside_root", "path": relative, "message": str(error)}
-            )
-            continue
-        (kept if os.path.exists(target) else created).append(relative)
-    return created, kept, missing, warnings
+        (kept if os.path.exists(resolve_target(root, relative)) else created).append(relative)
+    return created, kept, missing
 
 
 def create(root, generated_at, capabilities):
@@ -356,7 +333,15 @@ def _parse(argv):
 
 
 def main(argv=None):
+    """CLI 入口：任何未捕获异常都必须走 ``internal_error`` 信封（契约 §0.2）。"""
     _configure_stdout()
+    try:
+        return _execute(argv)
+    except Exception as error:  # noqa: BLE001 - 契约要求未知异常也走信封
+        return _failure("internal_error", str(error), {}, 2)
+
+
+def _execute(argv):
     try:
         args = _parse(argv)
     except UsageError as error:
@@ -389,16 +374,23 @@ def main(argv=None):
             ],
         )
 
-    capabilities = probe_capabilities()
+    capabilities, capability_issues = probe_capabilities()
     degraded = not all(capabilities.values())
     warnings = []
     if degraded:
+        detail = "；".join(capability_issues) if capability_issues else "原因未知"
         warnings.append(
             {
                 "code": "degraded",
-                "message": "缺少本地文档抽取能力，当前仅支持 md/txt",
+                "message": "缺少本地文档抽取能力（%s），当前仅支持 md/txt" % detail,
             }
         )
+
+    # 预检在任何状态判定与写入之前：任一目标越界都 fail-closed（含 exists）。
+    try:
+        preflight(root)
+    except fsops.OutsideRoot as error:
+        return _failure("path_outside_root", str(error), {}, 1)
 
     try:
         marker = detect_existing_marker(root)
@@ -433,13 +425,11 @@ def main(argv=None):
                     }
                 ],
             )
-        preflight(root)
     except fsops.OutsideRoot as error:
         return _failure("path_outside_root", str(error), {}, 1)
 
     if args.dry_run:
-        created, kept, missing, plan_warnings = plan(root)
-        warnings.extend(plan_warnings)
+        created, kept, missing = plan(root)
         _emit(
             _success(
                 "将创建 %d 项" % len(created),

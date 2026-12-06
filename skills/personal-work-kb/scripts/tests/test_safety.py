@@ -80,6 +80,51 @@ class InitEscapeTest(unittest.TestCase):
             self.assertFalse(os.path.exists(outside), "根外文件被创建")
             self._assert_zero_writes(root)
 
+    def test_escape_target_under_existing_marker_is_refused(self):
+        """已建库（exists）时任一目标越界也必须 fail-closed，不能降级为 warning。"""
+        with tempfile.TemporaryDirectory(prefix="pwk-safety-") as root:
+            marker = os.path.join(root, ".kb-schema.md")
+            original = b"{}\n"
+            with open(marker, "wb") as handle:
+                handle.write(original)
+            outside = tempfile.mkdtemp(prefix="pwk-safety-outside-")
+            self.addCleanup(
+                lambda: __import__("shutil").rmtree(outside, ignore_errors=True)
+            )
+            try:
+                os.symlink(outside, os.path.join(root, "wiki"), target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest("本机无法创建目录链接：%s" % error)
+
+            code, envelope, _ = _init(root)
+            self.assertEqual(1, code)
+            self.assertFalse(envelope["ok"])
+            self.assertEqual("path_outside_root", envelope["code"])
+            self.assertEqual([], os.listdir(outside), "根外的链接目标被写入")
+            with open(marker, "rb") as handle:
+                self.assertEqual(original, handle.read())
+            self.assertEqual(
+                {".kb-schema.md", "wiki"}, set(os.listdir(root)), "越界被拒时不得有任何写入"
+            )
+
+    def test_marker_symlink_pointing_outside_is_refused(self):
+        """标记路径本身是越界符号链接 ⇒ ``path_outside_root`` 退出 1、零写入。"""
+        with tempfile.TemporaryDirectory(prefix="pwk-safety-") as root:
+            outside = tempfile.mkdtemp(prefix="pwk-safety-outside-")
+            self.addCleanup(
+                lambda: __import__("shutil").rmtree(outside, ignore_errors=True)
+            )
+            try:
+                os.symlink(outside, os.path.join(root, ".kb-schema.md"), target_is_directory=True)
+            except (OSError, NotImplementedError) as error:
+                self.skipTest("本机无法创建目录链接：%s" % error)
+
+            code, envelope, _ = _init(root)
+            self.assertEqual(1, code)
+            self.assertEqual("path_outside_root", envelope["code"])
+            self.assertEqual([], os.listdir(outside), "根外的链接目标被写入")
+            self.assertEqual([".kb-schema.md"], os.listdir(root), "越界被拒时不得有任何写入")
+
     def test_symlinked_ancestor_pointing_outside_is_refused(self):
         with tempfile.TemporaryDirectory(prefix="pwk-safety-") as root:
             outside = tempfile.mkdtemp(prefix="pwk-safety-outside-")

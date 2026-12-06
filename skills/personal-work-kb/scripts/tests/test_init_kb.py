@@ -5,6 +5,7 @@
 """
 
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -267,6 +268,67 @@ class CreateSkeletonTest(unittest.TestCase):
             self.assertEqual("created", envelope["data"]["status"])
             self.assertIn("purpose.md", envelope["data"]["missing"])
             self.assertTrue(os.path.exists(os.path.join(root, "AGENTS.md")))
+
+    def test_unexpected_exception_is_reported_as_internal_error(self):
+        """契约 §0.2: 未捕获异常也必须输出 ``internal_error`` 信封，退出 2。"""
+        with tempfile.TemporaryDirectory(prefix="pwk-init-") as root:
+
+            def boom(*_args, **_kwargs):
+                raise RuntimeError("probe boom")
+
+            with unittest.mock.patch.object(init_kb, "build_file_bytes", boom):
+                code, envelope, stderr = _init(root)
+
+            self.assertEqual(2, code)
+            self.assertFalse(envelope["ok"])
+            self.assertEqual("internal_error", envelope["code"])
+            self.assertIn("probe boom", envelope["message"])
+            self.assertEqual("", stderr)
+
+    def test_degraded_capabilities_warn_with_the_underlying_reason(self):
+        """FR-040: 探测失败 ⇒ 对应能力 false、degraded=true，warning 明说仅支持 md/txt。"""
+        real_import = importlib.import_module
+
+        def fake_import(name, *args, **kwargs):
+            if name == "zipfile":
+                raise ImportError("probe boom: zipfile 不可用")
+            return real_import(name, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory(prefix="pwk-init-") as root:
+            with unittest.mock.patch.object(
+                init_kb.importlib, "import_module", fake_import
+            ):
+                code, envelope, _ = _init(root)
+            self.assertEqual(0, code, envelope)
+            self.assertTrue(envelope["data"]["degraded"])
+            messages = " ".join(
+                warning.get("message", "") for warning in envelope["warnings"]
+            )
+            self.assertIn("仅支持 md/txt", messages)
+            self.assertIn("probe boom", messages)
+
+            with open(
+                os.path.join(root, ".kb-schema.md"), "r", encoding="utf-8"
+            ) as handle:
+                schema = json.loads(SCHEMA_JSON_RE.search(handle.read()).group(1))
+            self.assertFalse(schema["capabilities"]["docx"])
+            self.assertFalse(schema["capabilities"]["xlsx"])
+            self.assertTrue(schema["capabilities"]["html"])
+            self.assertTrue(schema["capabilities"]["pdf_metadata"])
+
+    def test_directory_named_like_schema_file_is_not_a_marker(self):
+        """data-model §1.2: ``.kb-schema.md`` 是文件；同名目录不算已建库标记。"""
+        with tempfile.TemporaryDirectory(prefix="pwk-init-") as root:
+            os.makedirs(os.path.join(root, ".kb-schema.md"))
+
+            code, envelope, _ = _init(root)
+            self.assertEqual(0, code, envelope)
+            self.assertEqual("created", envelope["data"]["status"])
+            self.assertTrue(
+                os.path.isdir(os.path.join(root, ".kb-schema.md")),
+                "同名目录被覆盖/改动了",
+            )
+            self.assertTrue(os.path.isfile(os.path.join(root, "AGENTS.md")))
 
     def test_normal_path_keeps_stderr_empty(self):
         """契约 §0.2: 正常路径 stderr 为空。"""
