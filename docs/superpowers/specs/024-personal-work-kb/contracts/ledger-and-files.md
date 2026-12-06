@@ -206,7 +206,7 @@ tags: [反诈, 宣传]
 ---
 ```
 
-- 键：`^[a-z_]+$`；
+- 键：`^[a-z][a-z0-9_]*$`（如 `source_sha256`）；
 - 值：标量、`[a, b]` 内联数组、`- item` 块数组（只一层）；
 - 不支持嵌套对象、多行字符串、锚点；解析失败 ⇒ `page_invalid`（lint error）。
 
@@ -331,9 +331,9 @@ raw/_回收站/
 | 断言 | 测试文件 |
 |---|---|
 | `台账.tsv` 表头逐字 16 列 | `test_register_docs.py::test_header_exact` |
-| `AGENTS.md` 十个二级标题逐字 | `test_templates.py::test_agents_sections` |
-| `使用说明.md` 十节 + 禁用词零命中 | `test_templates.py::test_user_guide_terms` |
-| 页面必需小节 | `test_templates.py::test_page_sections` |
-| frontmatter 子集可解析 | `test_templates.py::test_frontmatter_subset` |
+| `AGENTS.md` 十个二级标题逐字 | `test_templates.py::test_fr036_ten_sections_exact_and_in_order` |
+| `使用说明.md` 十节 + 禁用词零命中 | `test_templates.py::test_fr037_ten_sections_exact_and_in_order`、`test_fr037_zero_banned_terms` |
+| 页面必需小节 | `test_templates.py::test_fr036_required_headings_exact_and_in_order` |
+| frontmatter 子集可解析 | `test_templates.py::test_fr036_frontmatter_parser_supports_documented_subset` |
 | 链接/路径不外指 | `test_lint.py::test_no_external_links` |
 | 回收站镜像布局 | `test_archive_delete.py::test_recycle_layout` |
