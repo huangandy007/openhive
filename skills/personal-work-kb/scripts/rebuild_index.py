@@ -8,8 +8,9 @@
 stdout 只输出一个 JSON 信封（§0.2）；``--check`` 无漂移退出 0，有漂移
 ``code=index_drift`` 退出 1。写盘走 journal（``op="index"``）。
 
-启动顺序同 §0.5：``journal.recover(root)`` → ``schema.load(root)`` → 读台账；
-配置缺失/非法 ⇒ ``schema_missing`` / ``schema_invalid`` 退出 2，零写入。
+启动顺序同 §0.5：``--root`` 取 realpath（不存在 ⇒ ``root_missing`` 退出 1）→
+``journal.recover(root)`` → ``schema.load(root)`` → 读台账；配置缺失/非法 ⇒
+``schema_missing`` / ``schema_invalid`` 退出 2，零写入。
 """
 
 import argparse
@@ -87,7 +88,15 @@ def main(argv=None):
     except UsageError as error:
         return _failure("usage_error", str(error), {}, 2)
 
-    root = os.path.abspath(args.root)
+    root = os.path.realpath(os.path.abspath(args.root))
+    if not os.path.isdir(root):
+        return _failure(
+            "root_missing",
+            "项目根不存在或不是目录：%s" % args.root,
+            {"path": args.root},
+            1,
+        )
+
     try:
         journal.recover(root)
         schema.load(root)

@@ -534,6 +534,15 @@ class RebuildIndexCliTest(LedgerTestCase):
         payload = json.loads(result.stdout.decode("utf-8"))
         return result.returncode, payload, result.stderr.decode("utf-8", "replace")
 
+    def run_cli_at(self, root, *arguments):
+        return subprocess.run(
+            [sys.executable, REBUILD_SCRIPT, "--root", root] + list(arguments),
+            cwd=SKILL_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+
     def read_index(self):
         with open(self.index_path(), "rb") as handle:
             return handle.read()
@@ -565,6 +574,20 @@ class RebuildIndexCliTest(LedgerTestCase):
         self.assertFalse(payload["data"]["drift"])
         self.assertFalse(payload["data"]["rebuilt"])
         self.assertEqual(written, self.read_index(), "--check 不得改写文件")
+
+    def test_rebuild_index_missing_root_is_root_missing_exit_one(self):
+        """§0.5/错误表：``--root`` 不存在 ⇒ root_missing 退出 1，零写入。"""
+        missing = os.path.join(self.root, "不存在", "nope")
+        result = self.run_cli_at(missing)
+        stdout = result.stdout.decode("utf-8")
+        stderr = result.stderr.decode("utf-8", "replace")
+        self.assertEqual(1, result.returncode, stderr)
+        self.assertEqual(1, len(stdout.strip().splitlines()), stdout)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual("root_missing", payload["code"])
+        self.assertEqual("root_missing", payload["errors"][0]["code"])
+        self.assertFalse(os.path.exists(missing), "root_missing 必须零写入")
 
     def test_missing_schema_is_schema_missing_exit_two_zero_writes(self):
         """§0.5：rebuild_index 也必须在读台账/写索引前过 schema 闸。"""
