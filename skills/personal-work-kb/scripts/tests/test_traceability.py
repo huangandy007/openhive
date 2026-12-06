@@ -114,7 +114,11 @@ class TraceabilityTest(unittest.TestCase):
 
 class TestMethodStructureTest(unittest.TestCase):
     def test_every_test_method_has_a_direct_or_delegated_assertion(self):
-        """每个 ``test*`` 方法体内必须有 assert 或 assert/_assert/fail 前缀调用。"""
+        """每个 ``test*`` 方法体内必须有 assert 或 assert/_assert/fail 前缀调用。
+
+        局限（结构启发式）：``if False:`` 内的断言与空 ``_assert_*`` 委托可绕过；
+        真实覆盖由变异验证保证，本护栏只防完全空转。
+        """
         offenders = _test_methods_without_assertions()
         self.assertEqual(
             [],
