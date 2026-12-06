@@ -43,6 +43,9 @@ DOC_STATUSES = ("草稿", "定稿", "报送", "归档", "已删除")
 LOCATIONS = ("工作区", "raw", "回收站")
 DIGEST_STATUSES = ("已登记", "已编译", "需复核", "需人工处理")
 
+# 页面置信度闭集（data-model §7.1；validate_step1 / create_page 共用）。
+CONFIDENCE_LEVELS = ("EXTRACTED", "INFERRED", "AMBIGUOUS", "UNVERIFIED")
+
 LEDGER_ENUMS = {
     "类型": DOC_TYPES,
     "来源": DOC_SOURCES,

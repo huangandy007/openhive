@@ -44,7 +44,8 @@ from scripts.lib import (  # noqa: E402
 )
 
 MODES = ("compile", "query", "synthesis", "session")
-CONFIDENCES = ("EXTRACTED", "INFERRED", "AMBIGUOUS", "UNVERIFIED")
+# 闭集唯一定义在 lib/constants.py（LEARNINGS #002-06），本文件不另抄字面量。
+CONFIDENCES = constants.CONFIDENCE_LEVELS
 EVIDENCE_REQUIRED = ("EXTRACTED", "INFERRED")
 CONFIDENT_LISTS = ("claims", "topics", "entities", "connections")
 CHECKED_LISTS = (

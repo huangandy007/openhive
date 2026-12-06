@@ -131,24 +131,95 @@ python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --
 
 ## 4. 编译一份文档（无模型路径）
 
-```bash
-python scripts/extract_text.py --root "$KB" --path "raw/documents/上级文件/2026/通知.docx"
-# 记下 data.sha256 与 data.text_path
+任选一份已登记的文件；若 §3 的夹具不存在，先造一份 md 并登记：
 
-python scripts/validate_step1.py --root "$KB" --input scripts/tests/fixtures/analysis-min.json
+```bash
+mkdir -p "$KB/raw/documents/上级文件/2026"
+printf '请各单位做好反诈宣传工作。\n' > "$KB/raw/documents/上级文件/2026/通知.md"
+python scripts/register_docs.py --root "$KB" --paths "raw/documents/上级文件/2026/通知.md"
+```
+
+再提取正文，把信封落到文件里；下一步的 JSON **从这份实际输出生成**，不写死
+哈希或路径（否则换一份文件就跑不通）：
+
+```bash
+python scripts/extract_text.py --root "$KB" --path "raw/documents/上级文件/2026/通知.md" > "$KB/extract.json"
+```
+
+生成 `analysis.json`（给 `validate_step1.py`）与 `source-page.json`（给
+`create_page.py`）：
+
+```bash
+python - "$KB/extract.json" "$KB/analysis.json" "$KB/source-page.json" <<'PY'
+import json
+import sys
+
+extract_path, analysis_path, page_path = sys.argv[1:4]
+with open(extract_path, encoding="utf-8") as handle:
+    data = json.load(handle)["data"]
+
+analysis = {
+    "mode": "compile",
+    "confidence": "EXTRACTED",
+    "sources": [{"path": data["path"], "sha256": data["sha256"]}],
+    "claims": [
+        {
+            "text": "要求各单位做好反诈宣传工作",
+            "confidence": "EXTRACTED",
+            "evidence": "请各单位做好反诈宣传工作。",
+        }
+    ],
+}
+page = {
+    "title": "测试通知",
+    "source_path": data["path"],
+    "source_sha256": data["sha256"],
+    "confidence": "EXTRACTED",
+    "sections": {
+        "基本信息": "标题：测试通知；原文：`%s`。" % data["path"],
+        "核心观点": "- 要求各单位做好反诈宣传工作。",
+        "关键概念": "- 反诈宣传",
+        "关联": "无",
+        "原文摘录": "> 请各单位做好反诈宣传工作。",
+        "待核实": "无",
+    },
+    "tags": ["反诈", "宣传"],
+    "topics": [
+        {
+            "title": "反诈宣传",
+            "confidence": "INFERRED",
+            "block": ["要求各单位做好反诈宣传工作"],
+        }
+    ],
+}
+for path, payload in ((analysis_path, analysis), (page_path, page)):
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+PY
+```
+
+校验并建页：
+
+```bash
+python scripts/validate_step1.py --root "$KB" --input "$KB/analysis.json"
 # 期望 ok=true
 
-python scripts/create_page.py --root "$KB" --kind source --input scripts/tests/fixtures/source-page-min.json
-# 期望 status=created，path=wiki/sources/2026-…-….md
+python scripts/create_page.py --root "$KB" --kind source --input "$KB/source-page.json"
+# 期望 status=created，path=wiki/sources/<日期>-测试通知.md，journal=committed
 ```
 
 期望：
 
-- 页面 frontmatter 含 `type/title/created/updated/confidence/sources/source_path/source_sha256`；
-- 二级标题齐全（基本信息 / 核心观点 / 关键概念 / 关联 / 原文摘录 / 待核实）；
+- 页面 frontmatter 含 `type/title/created/updated/confidence/sources/source_path/source_sha256`（`sources` 为 `[台账.tsv]`）；
+- 二级标题齐全（基本信息 / 核心观点 / 关键概念 / 关联 / 原文摘录 / 待核实），且
+  **正文是实际内容，不留模板占位文字**；
+- 输入里的 `topics` 建出 `wiki/topics/反诈宣传.md`，其中
+  `<!-- AUTO:BEGIN source:<页面 stem> -->` 块给出 `[[sources/<页面 stem>]]` 与要点；
 - 台账该行 `消化状态=已编译`、`摘要页` 指向新页；
-- `index.md` 已编译计数 +1；
-- 再跑同一命令 ⇒ `page_exists`，退出 1，**不覆盖**。
+- `index.md` 已编译计数 +1，`log.md` 追加一行 `## <ISO> compile <页面路径>`；
+- 以上页面 + 台账 + 索引 + 日志是**一次 journal 提交**，中途失败不留半成品；
+- 再跑同一命令 ⇒ `page_exists`，退出 1，**不覆盖**；
+- 把原文改一个字节后再跑 ⇒ `source_stale`，退出 1，零写入。
 
 AI 路径（真栈）：右栏说「把 raw 里那份通知整理一下」，AI 自己完成
 `extract → validate → create_page`，并报告页面路径。期望同上。

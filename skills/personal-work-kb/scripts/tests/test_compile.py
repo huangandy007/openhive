@@ -19,12 +19,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 import unittest.mock
 
-from scripts import validate_step1
-from scripts.lib import constants, tsv
+from scripts import create_page, validate_step1
+from scripts.lib import constants, frontmatter, index, journal, tsv
 
 DOC_PATH = "raw/documents/测试.md"
 DOC_CONTENT = b"hello world\n"
@@ -491,6 +492,551 @@ class ValidateStep1Test(unittest.TestCase):
         self.assertEqual(2, code, envelope)
         self.assertFalse(envelope["ok"])
         self.assertEqual("schema_missing", envelope["code"])
+
+
+# ---------------------------------------------------------------------------
+# T011 · create_page.py 摘要页与主题/实体原子提交（FR-018～FR-021，contracts
+# skill-cli.md §7 / data-model §7.2–7.4、§7.8 / ledger-and-files §6.1–6.6）
+# ---------------------------------------------------------------------------
+
+SOURCE_HEADINGS = (
+    "基本信息",
+    "核心观点",
+    "关键概念",
+    "关联",
+    "原文摘录",
+    "待核实",
+)
+TOPIC_HEADINGS = ("核心观点", "来源", "关键概念", "待解问题")
+ENTITY_HEADINGS = ("简介", "关键信息", "详情", "不同说法")
+
+SCHEMA_TEXT_T011 = (
+    "# 知识库配置\n\n```json\n"
+    + json.dumps({"kb_schema_version": 1, "limits": {}, "units": []}, ensure_ascii=False)
+    + "\n```\n"
+)
+
+
+def _compile_row(path, title="测试文档", date="2026-03-12"):
+    return {
+        "标题": title,
+        "类型": "方案",
+        "来源": "上级下发",
+        "日期": date,
+        "文号": "",
+        "发文机关": "",
+        "业务条线/警种": "",
+        "密级": "未标注",
+        "状态": "归档",
+        "存放位置": "raw",
+        "原文路径": path,
+        "正文路径": "",
+        "摘要页": "",
+        "消化状态": "已登记",
+        "登记时间": "2026-03-12T09:00:00+08:00",
+        "更新时间": "2026-03-12T09:00:00+08:00",
+    }
+
+
+def _sections(headings, marker="内容"):
+    return {heading: "%s-%s" % (heading, marker) for heading in headings}
+
+
+def _source_payload(path, sha, title="反诈宣传工作方案", **extra):
+    payload = {
+        "title": title,
+        "source_path": path,
+        "source_sha256": sha,
+        "confidence": "EXTRACTED",
+        "sections": _sections(SOURCE_HEADINGS),
+    }
+    payload.update(extra)
+    return payload
+
+
+def _h2(text):
+    return re.findall(r"^## (.+)$", text, re.MULTILINE)
+
+
+class CompilePageTestBase(unittest.TestCase):
+    DOC_PATH = "raw/documents/方案计划/2026/通知.md"
+    DOC_CONTENT = "反诈宣传原文\n".encode("utf-8")
+    DOC_SHA = hashlib.sha256(DOC_CONTENT).hexdigest()
+
+    def setUp(self):
+        self._root_tmp = tempfile.TemporaryDirectory(prefix="pwk-compile-")
+        self.root = self._root_tmp.name
+        self.addCleanup(self._root_tmp.cleanup)
+        self._input_tmp = tempfile.TemporaryDirectory(prefix="pwk-compile-input-")
+        self.addCleanup(self._input_tmp.cleanup)
+        self.write(".kb-schema.md", SCHEMA_TEXT_T011.encode("utf-8"))
+        self.write(self.DOC_PATH, self.DOC_CONTENT)
+        self.write(
+            constants.LEDGER_NAME,
+            tsv.render_rows([_compile_row(self.DOC_PATH)]),
+        )
+        self.write(
+            constants.INDEX_NAME,
+            index.render_index(
+                [_compile_row(self.DOC_PATH)],
+                generated_at="2026-03-12T09:00:00+08:00",
+            ).encode("utf-8"),
+        )
+        self.write(constants.LOG_NAME, "# 操作日志\n".encode("utf-8"))
+
+    # ---- 测试辅助 -------------------------------------------------
+
+    def abspath(self, relative):
+        return os.path.join(self.root, *relative.split("/"))
+
+    def write(self, relative, data):
+        path = self.abspath(relative)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(data)
+
+    def read(self, relative):
+        with open(self.abspath(relative), "rb") as handle:
+            return handle.read()
+
+    def read_text(self, relative):
+        return self.read(relative).decode("utf-8")
+
+    def exists(self, relative):
+        return os.path.exists(self.abspath(relative))
+
+    def snapshot(self):
+        result = {}
+        for base, _dirnames, filenames in os.walk(self.root):
+            for name in filenames:
+                path = os.path.join(base, name)
+                relative = os.path.relpath(path, self.root).replace(os.sep, "/")
+                with open(path, "rb") as handle:
+                    result[relative] = hashlib.sha256(handle.read()).hexdigest()
+        return result
+
+    def write_input(self, payload):
+        descriptor, path = tempfile.mkstemp(
+            prefix="input-", suffix=".json", dir=self._input_tmp.name
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        return path
+
+    def run_cli(self, argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = create_page.main(argv)
+        text = stdout.getvalue()
+        envelope = json.loads(text) if text.strip() else None
+        return code, envelope, stderr.getvalue()
+
+    def run_page(self, payload, *extra):
+        return self.run_cli(
+            ["--root", self.root, "--input", self.write_input(payload)]
+            + list(extra)
+        )
+
+    def run_source(self, payload=None, **kwargs):
+        payload = payload or _source_payload(self.DOC_PATH, self.DOC_SHA)
+        payload.update(kwargs)
+        return self.run_page(payload, "--kind", "source")
+
+    def ledger_row(self, path=None):
+        return tsv.read_ledger(self.root)["by_path"][path or self.DOC_PATH]
+
+    def assert_code(self, result, code, exit_code):
+        actual, envelope, _stderr = result
+        self.assertEqual(exit_code, actual, envelope)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual(code, envelope["code"])
+
+
+class SourcePageTest(CompilePageTestBase):
+    def test_fr018_source_page_has_six_sections_and_source_sha256(self):
+        """FR-018：摘要页含六个必需小节与来源路径/哈希/置信度。"""
+        code, envelope, _ = self.run_source()
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+        self.assertEqual("created", envelope["data"]["status"])
+        self.assertEqual("source", envelope["data"]["kind"])
+        self.assertEqual("committed", envelope["data"]["journal"])
+
+        path = envelope["data"]["path"]
+        self.assertRegex(path, r"^wiki/sources/2026-03-12-.+\.md$")
+        text = self.read_text(path)
+        front, body = frontmatter.parse(text)
+        self.assertEqual("source", front["type"])
+        self.assertEqual("反诈宣传工作方案", front["title"])
+        self.assertEqual(self.DOC_PATH, front["source_path"])
+        self.assertEqual(self.DOC_SHA, front["source_sha256"])
+        self.assertEqual("EXTRACTED", front["confidence"])
+        self.assertEqual(["台账.tsv"], front["sources"])
+        self.assertEqual([], front["tags"])
+        self.assertEqual(list(SOURCE_HEADINGS), _h2(body))
+        self.assertIn("基本信息-内容", body)
+        self.assertIn("待核实-内容", body)
+        self.assertNotIn("（登记后由脚本填入", text)
+
+    def test_fr018_doc_no_date_and_tags_are_rendered_when_present(self):
+        """FR-018：可选 doc_no/date/tags 有值就落 frontmatter。"""
+        result = self.run_source(
+            doc_no="X公通〔2026〕12号", date="2026-03-12", tags=["反诈", "宣传"]
+        )
+        code, envelope, _ = result
+        self.assertEqual(0, code, envelope)
+        front, _body = frontmatter.parse(self.read_text(envelope["data"]["path"]))
+        self.assertEqual("X公通〔2026〕12号", front["doc_no"])
+        self.assertEqual("2026-03-12", front["date"])
+        self.assertEqual(["反诈", "宣传"], front["tags"])
+
+    def test_fr021_page_ledger_index_log_are_consistent(self):
+        """FR-021：页面/台账/index/log 同一次提交且四方一致。"""
+        code, envelope, _ = self.run_source(
+            topics=[
+                {
+                    "title": "反诈",
+                    "confidence": "INFERRED",
+                    "block": ["要点一", "要点二"],
+                }
+            ]
+        )
+        self.assertEqual(0, code, envelope)
+        page = envelope["data"]["path"]
+        stem = os.path.splitext(os.path.basename(page))[0]
+
+        self.assertTrue(self.exists(page))
+        row = self.ledger_row()
+        self.assertEqual("已编译", row["消化状态"])
+        self.assertEqual(page, row["摘要页"])
+        self.assertEqual(page, "wiki/sources/%s.md" % stem)
+
+        index_text = self.read_text(constants.INDEX_NAME)
+        self.assertIn("| 已编译 | 1 |", index_text)
+
+        log_text = self.read_text(constants.LOG_NAME)
+        self.assertRegex(
+            log_text,
+            r"## \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00 compile "
+            + re.escape(page),
+        )
+        self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
+    def test_fr018_missing_or_unknown_section_is_analysis_invalid(self):
+        """FR-018：缺小节/多小节都拒绝，errors[] 逐小节给出。"""
+        payload = _source_payload(self.DOC_PATH, self.DOC_SHA)
+        del payload["sections"]["待核实"]
+        payload["sections"]["多余小节"] = "不该有"
+        code, envelope, _ = self.run_page(payload, "--kind", "source")
+        self.assertEqual(1, code, envelope)
+        self.assertEqual("analysis_invalid", envelope["code"])
+        codes = {(item.get("code"), item.get("section")) for item in envelope["errors"]}
+        self.assertIn(("section_missing", "待核实"), codes)
+        self.assertIn(("section_unknown", "多余小节"), codes)
+
+    def test_fr019_unknown_confidence_is_rejected(self):
+        result = self.run_source(confidence="PROBABLE")
+        self.assert_code(result, "analysis_invalid", 1)
+        codes = [item["code"] for item in result[1]["errors"]]
+        self.assertIn("unknown_confidence", codes)
+
+    def test_fr021_source_path_must_be_a_live_ledger_row(self):
+        ghost = "raw/documents/未登记.md"
+        self.write(ghost, b"x")
+        result = self.run_source(
+            _source_payload(ghost, hashlib.sha256(b"x").hexdigest())
+        )
+        self.assert_code(result, "source_not_found", 1)
+
+    def test_fr021_path_outside_root_is_rejected(self):
+        payload = _source_payload("../escape.md", "0" * 64)
+        result = self.run_page(payload, "--kind", "source")
+        self.assert_code(result, "path_outside_root", 1)
+
+    def test_fr021_source_stale_on_sha_mismatch_or_missing_file(self):
+        """FR-021/编译前置：sha 格式坏 ⇒ source_sha_invalid；不等/文件没了 ⇒ source_stale。"""
+        result = self.run_source(_source_payload(self.DOC_PATH, "0" * 64))
+        self.assert_code(result, "source_stale", 1)
+
+        for bad in (123, "0" * 63, "g" * 64):
+            with self.subTest(sha=bad):
+                result = self.run_source(_source_payload(self.DOC_PATH, bad))
+                self.assert_code(result, "source_sha_invalid", 1)
+
+        os.unlink(self.abspath(self.DOC_PATH))
+        result = self.run_source()
+        self.assert_code(result, "source_stale", 1)
+
+    def test_fr021_source_page_exists_without_overwrite(self):
+        """FR-021：目标摘要页已存在 ⇒ page_exists，零写入。"""
+        code, envelope, _ = self.run_source()
+        self.assertEqual(0, code, envelope)
+        before = self.snapshot()
+        result = self.run_source()
+        self.assert_code(result, "page_exists", 1)
+        self.assertEqual(before, self.snapshot(), "page_exists 必须零写入")
+
+    def test_fr018_unsupported_kind_is_usage_error(self):
+        for kind in ("synthesis", "session", "query", "nope"):
+            with self.subTest(kind=kind):
+                payload = _source_payload(self.DOC_PATH, self.DOC_SHA)
+                result = self.run_page(payload, "--kind", kind)
+                self.assert_code(result, "usage_error", 2)
+
+    def test_fr018_slug_sanitizes_forbidden_characters(self):
+        code, envelope, _ = self.run_source(title="反诈/宣传:方案*2026")
+        self.assertEqual(0, code, envelope)
+        self.assertEqual(
+            "wiki/sources/2026-03-12-反诈宣传方案2026.md", envelope["data"]["path"]
+        )
+
+
+class TopicEntityMergeTest(CompilePageTestBase):
+    def test_fr020_topics_and_entities_created_with_auto_blocks(self):
+        """FR-020：source 编译同时创建 topic/entity 页并写入 AUTO 块。"""
+        code, envelope, _ = self.run_source(
+            topics=[
+                {
+                    "title": "反诈",
+                    "confidence": "INFERRED",
+                    "block": ["要点一", "要点二"],
+                    "sections": {"核心观点": "主题核心"},
+                }
+            ],
+            entities=[
+                {
+                    "title": "市局",
+                    "entity_type": "单位",
+                    "confidence": "EXTRACTED",
+                    "block": "实体要点",
+                    "aliases": ["市公安局"],
+                }
+            ],
+        )
+        self.assertEqual(0, code, envelope)
+        stem = os.path.splitext(os.path.basename(envelope["data"]["path"]))[0]
+
+        topic_path = "wiki/topics/反诈.md"
+        self.assertTrue(self.exists(topic_path))
+        topic_text = self.read_text(topic_path)
+        topic_front, topic_body = frontmatter.parse(topic_text)
+        self.assertEqual("topic", topic_front["type"])
+        self.assertEqual("反诈", topic_front["topic"])
+        self.assertEqual(["sources/%s" % stem], topic_front["sources"])
+        self.assertEqual(list(TOPIC_HEADINGS), _h2(topic_body))
+        self.assertIn("主题核心", topic_body)
+        self.assertIn("<!-- AUTO:BEGIN source:%s -->" % stem, topic_body)
+        self.assertIn("- 来源：[[sources/%s]]" % stem, topic_body)
+        self.assertIn("- 要点：\n  - 要点一\n  - 要点二", topic_body)
+
+        entity_path = "wiki/entities/市局.md"
+        self.assertTrue(self.exists(entity_path))
+        entity_front, entity_body = frontmatter.parse(self.read_text(entity_path))
+        self.assertEqual("entity", entity_front["type"])
+        self.assertEqual("单位", entity_front["entity_type"])
+        self.assertEqual(["市公安局"], entity_front["aliases"])
+        self.assertEqual(["sources/%s" % stem], entity_front["sources"])
+        self.assertEqual(list(ENTITY_HEADINGS), _h2(entity_body))
+        self.assertIn("<!-- AUTO:BEGIN source:%s -->" % stem, entity_body)
+
+    def test_fr020_existing_topic_is_merged_without_touching_outside_text(self):
+        """FR-020/§6.5：已存在 topic 只替换 AUTO 块与 frontmatter sources。"""
+        code, first, _ = self.run_source(
+            topics=[
+                {
+                    "title": "反诈",
+                    "confidence": "INFERRED",
+                    "block": ["要点一"],
+                }
+            ]
+        )
+        self.assertEqual(0, code, first)
+        stem_one = os.path.splitext(os.path.basename(first["data"]["path"]))[0]
+        topic_path = "wiki/topics/反诈.md"
+        outside = "\n人工补充：这段不属于托管块。\n"
+        with open(self.abspath(topic_path), "ab") as handle:
+            handle.write(outside.encode("utf-8"))
+
+        second_path = "raw/documents/方案计划/2026/第二份.md"
+        second_content = "第二份原文\n".encode("utf-8")
+        second_sha = hashlib.sha256(second_content).hexdigest()
+        self.write(second_path, second_content)
+        ledger_rows = tsv.read_ledger(self.root)["rows"] + [
+            _compile_row(second_path, title="第二份材料", date="2026-04-01")
+        ]
+        self.write(constants.LEDGER_NAME, tsv.render_rows(ledger_rows))
+
+        code, second, _ = self.run_page(
+            _source_payload(
+                second_path,
+                second_sha,
+                title="第二份材料",
+                topics=[
+                    {
+                        "title": "反诈",
+                        "confidence": "INFERRED",
+                        "block": ["新要点"],
+                    }
+                ],
+            ),
+            "--kind",
+            "source",
+        )
+        self.assertEqual(0, code, second)
+        stem_two = os.path.splitext(os.path.basename(second["data"]["path"]))[0]
+
+        text = self.read_text(topic_path)
+        self.assertIn("人工补充：这段不属于托管块。", text)
+        self.assertIn("<!-- AUTO:BEGIN source:%s -->" % stem_one, text)
+        self.assertIn("<!-- AUTO:BEGIN source:%s -->" % stem_two, text)
+        self.assertIn("  - 新要点", text)
+        self.assertIn("  - 要点一", text)  # 另一来源的托管块必须原样保留
+        self.assertEqual(1, text.count("AUTO:BEGIN source:%s" % stem_one))
+        self.assertEqual(1, text.count("AUTO:BEGIN source:%s" % stem_two))
+        front, _body = frontmatter.parse(text)
+        self.assertEqual(
+            ["sources/%s" % stem_one, "sources/%s" % stem_two],
+            front["sources"],
+        )
+        self.assertFalse(self.exists("wiki/topics/反诈-2.md"))
+
+    def test_fr020_topic_kind_page_exists_unless_update_blocks(self):
+        """§7：--kind topic 目标存在时无 --update-blocks ⇒ page_exists 零写入。"""
+        code, source, _ = self.run_source()
+        self.assertEqual(0, code, source)
+        stem = os.path.splitext(os.path.basename(source["data"]["path"]))[0]
+
+        base = {
+            "title": "反诈",
+            "confidence": "EXTRACTED",
+            "sources": ["sources/%s" % stem],
+            "sections": _sections(TOPIC_HEADINGS),
+        }
+        code, created, _ = self.run_page(base, "--kind", "topic")
+        self.assertEqual(0, code, created)
+        self.assertEqual("created", created["data"]["status"])
+        self.assertEqual("wiki/topics/反诈.md", created["data"]["path"])
+
+        with open(self.abspath("wiki/topics/反诈.md"), "ab") as handle:
+            handle.write(b"\noutside text\n")
+        before = self.snapshot()
+        result = self.run_page(base, "--kind", "topic")
+        self.assert_code(result, "page_exists", 1)
+        self.assertEqual(before, self.snapshot(), "page_exists 必须零写入")
+
+        update = dict(base)
+        update["block"] = ["合并要点"]
+        code, merged, _ = self.run_page(update, "--kind", "topic", "--update-blocks")
+        self.assertEqual(0, code, merged)
+        self.assertEqual("updated", merged["data"]["status"])
+        text = self.read_text("wiki/topics/反诈.md")
+        self.assertIn("outside text", text)
+        self.assertIn("  - 合并要点", text)
+
+        again = dict(update)
+        again["block"] = ["再改要点"]
+        code, merged, _ = self.run_page(again, "--kind", "topic", "--update-blocks")
+        self.assertEqual(0, code, merged)
+        text = self.read_text("wiki/topics/反诈.md")
+        self.assertEqual(1, text.count("AUTO:BEGIN source:%s" % stem))
+        self.assertIn("  - 再改要点", text)
+        self.assertNotIn("  - 合并要点", text)
+        self.assertIn("outside text", text)
+
+    def test_fr020_entity_kind_creates_page_with_required_shape(self):
+        code, source, _ = self.run_source()
+        self.assertEqual(0, code, source)
+        stem = os.path.splitext(os.path.basename(source["data"]["path"]))[0]
+        code, envelope, _ = self.run_page(
+            {
+                "title": "市局",
+                "entity_type": "单位",
+                "confidence": "EXTRACTED",
+                "aliases": [],
+                "sources": ["sources/%s" % stem],
+                "sections": _sections(ENTITY_HEADINGS),
+            },
+            "--kind",
+            "entity",
+        )
+        self.assertEqual(0, code, envelope)
+        self.assertEqual("wiki/entities/市局.md", envelope["data"]["path"])
+        front, body = frontmatter.parse(self.read_text("wiki/entities/市局.md"))
+        self.assertEqual("entity", front["type"])
+        self.assertEqual([], front["aliases"])
+        self.assertEqual(["sources/%s" % stem], front["sources"])
+        self.assertEqual(list(ENTITY_HEADINGS), _h2(body))
+
+
+class AtomicCommitTest(CompilePageTestBase):
+    def test_fr021_failure_at_second_write_leaves_no_half_state(self):
+        """FR-021：第 2 个写入点注入失败 ⇒ 页面/台账/index/log 全部回滚。"""
+        before = self.snapshot()
+        real = journal._apply_entry
+        calls = {"count": 0}
+
+        def flaky(root, entry):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise RuntimeError("injected failure")
+            return real(root, entry)
+
+        with unittest.mock.patch.object(journal, "_apply_entry", side_effect=flaky):
+            code, envelope, _ = self.run_source()
+        self.assertEqual(4, code, envelope)
+        self.assertEqual("commit_failed", envelope["code"])
+        self.assertEqual(before, self.snapshot(), "注入失败后必须零半状态")
+        self.assertFalse(self.exists(journal.JOURNAL_NAME))
+        self.assertEqual("已登记", self.ledger_row()["消化状态"])
+
+
+class FrontmatterParserTest(unittest.TestCase):
+    def test_fr021_frontmatter_round_trip_documented_subset(self):
+        """§6.1：冒号标题加引号、内联/块数组、布尔值可往返。"""
+        values = {
+            "type": "source",
+            "title": "含冒号: 的标题",
+            "created": "2026-12-06",
+            "derived": True,
+            "sources": ["台账.tsv", "raw/documents/a.docx"],
+            "tags": ["反诈", "宣传"],
+            "aliases": [],
+            "note": '带"引号"与\\反斜杠',
+        }
+        text = frontmatter.render(values)
+        self.assertIn('title: "含冒号: 的标题"', text)
+        parsed, body = frontmatter.parse(text + "\n正文\n")
+        self.assertEqual(values, parsed)
+        self.assertEqual("\n正文\n", body)
+
+    def test_fr021_frontmatter_parses_inline_and_block_lists(self):
+        sample = (
+            "---\n"
+            "tags: [反诈, 宣传]\n"
+            "sources:\n"
+            "  - 台账.tsv\n"
+            "  - raw/documents/a.docx\n"
+            "aliases: []\n"
+            "---\n"
+            "\n"
+            "## 正文\n"
+        )
+        parsed, body = frontmatter.parse(sample)
+        self.assertEqual(["反诈", "宣传"], parsed["tags"])
+        self.assertEqual(["台账.tsv", "raw/documents/a.docx"], parsed["sources"])
+        self.assertEqual([], parsed["aliases"])
+        self.assertEqual("\n## 正文\n", body)
+
+    def test_fr021_frontmatter_rejects_invalid_keys_and_unclosed_block(self):
+        from scripts.lib.frontmatter import FrontmatterError
+
+        with self.assertRaises(FrontmatterError):
+            frontmatter.parse("---\nBad-Key: x\n---\n")
+        with self.assertRaises(FrontmatterError):
+            frontmatter.parse("---\ntitle: x\n")
 
 
 if __name__ == "__main__":
