@@ -3,7 +3,7 @@
 - 日期：2026-12-06
 - 分支：`worktree-024-personal-work-kb`（隔离 worktree）
 - 任务范围：T001–T018（全部完成）
-- 最终代码快照：`fd4799b82d4db1c157e6dcff61cd65bffcdca54d`（`FINAL_CODE_SHA`，修复轮 2 Batch 4 冻结；本报告所有数字均在该提交实测）
+- 最终代码快照：`df41b574d063ac8462bd45c28f3fb6b04f4c3db4`（`FINAL_CODE_SHA`，修复轮 2 Batch 4 冻结；本报告所有数字均在该提交实测）
 - 发布状态：**v0 未发布**（`assetId` 未创建、tag 未打，见 `RELEASE.md`）
 
 ## 1. 交付内容
@@ -29,9 +29,9 @@
 
 | 项目 | 实得 |
 |---|---|
-| 单元/集成测试 | 14 个测试文件，**510 条全部 OK**（28.184s，`FINAL_CODE_SHA` 实测） |
+| 单元/集成测试 | 14 个测试文件，**510 条全部 OK**（29.042s，`FINAL_CODE_SHA` 实测） |
 | FR 追溯 | 45 条用例名命中 + FR-042 显式 `UNVERIFIABLE`；`missing_fr_references() == []`（门禁只认 `def test*` 方法名中的编号） |
-| 包体 | 67 个 tracked 文件，**839,011 字节**（`git ls-tree -r -l fd4799b82d4db1c157e6dcff61cd65bffcdca54d -- skills/personal-work-kb` 的 blob 字节和；上限 80 文件 / 2MB） |
+| 包体 | 67 个 tracked 文件，**839,066 字节**（`git ls-tree -r -l df41b574d063ac8462bd45c28f3fb6b04f4c3db4 -- skills/personal-work-kb` 的 blob 字节和；上限 80 文件 / 2MB） |
 | 上游快照 | `vendor-manifest.sha256` 881 行；`skills/llm-wiki/` 零改动 |
 | 内核/平台源码 | `packages/**` 零改动（FR-045） |
 | 包内缓存 | tracked 树无 `__pycache__` / `.pyc` |
@@ -83,7 +83,7 @@ Batch 3（残留 5 条 Minor + 最终实测）。最终代码快照 `e3c94f7d9a`
 同时满足修复前的测试与仓库 blob。本报告此前「508 OK 即通过」的说法在合并前
 不成立，特此更正。
 
-**修复**（Batch 4，提交 `9e566d8b` + `fd4799b8`）：
+**修复**（Batch 4，提交 `9e566d8b` / `fd4799b8` / `df41b574`）：
 
 | 落点 | 改动 |
 |---|---|
@@ -101,19 +101,22 @@ Batch 3（残留 5 条 Minor + 最终实测）。最终代码快照 `e3c94f7d9a`
 - 变异：去掉 `_normalize_newlines` → 8 条子用例红；哈希改回原始字节
   → 2 条用例红；CRLF assets 下把 `_read` 改回直接解码 → 12 条 `test_templates` 红；
   对 blob 字节做 EOL 归一化 → 二进制条目红。
-- 绿：worktree 全量 **510 条 OK**（28.184s）。
+- 绿：worktree 全量 **510 条 OK**（29.042s）。
 
 **复审收口**（`fix-round-2-batch4-rereview.md`，opus）：Spec ✅ / Quality
 Changes needed —— I-1（二进制被归一化）已由 `fd4799b8` 修复；M-1（恒真断言）、
 M-2（CRLF 用例不校验内容）、M-3（`text=True` 未指定编码）同批修复；M-4（69/8
 未精确复现）与 M-5（EOL 计数漏空文件）已按实回填；M-6（生成命令）写入 RELEASE。
+限定复审又发现 M-2 的补丁在干净 CRLF 检出下会假红（expected 读当前检出 assets），
+`df41b574` 改为先把 expected 归一化为 LF 再比较，并在 CRLF/LF 两种 assets 状态
+各复跑通过；`_tracked_package_paths` 同步补 `encoding="utf-8"`。
 
 **同族落点排查**：`grep -rn 'ASSETS_DIR' scripts/` 后逐个确认——
 `build_schema_bytes`（文本模式读取，自动归一）、`_read_agents_marker`（显式
 `rstrip("\r\n")`）、`create_page._required_headings`（文本模式读取）均已免疫；
 其余 `open(..., "rb")` 读的是生成物或用户输入，不涉及 assets 模板。
 
-最终代码快照 `fd4799b8`：全量 510 条 OK，包体 67 文件 / 839,011 字节，
+最终代码快照 `df41b574`：全量 510 条 OK，包体 67 文件 / 839,066 字节，
 `packages/**`、`skills/llm-wiki/**`、`bun.lock` 零 diff。
 
 ## 4. 未跑 / 环境缺口（不得视为已验证）
@@ -142,7 +145,7 @@ M-2（CRLF 用例不校验内容）、M-3（`text=True` 未指定编码）同批
 ```bash
 cd skills/personal-work-kb
 PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'
-# 实得：Ran 510 tests in 28.184s / OK
+# 实得：Ran 510 tests in 29.042s / OK
 ```
 
 单文件调试：`python -m unittest scripts.tests.test_register_docs -v`。

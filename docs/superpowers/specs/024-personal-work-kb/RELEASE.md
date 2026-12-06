@@ -14,28 +14,28 @@
 - assetId: **未创建**
 - 资产状态: **未发布**（无草稿、无审核记录）
 - tag: **未打**（`git tag --list '*024*'` 为空）
-- 包：`skills/personal-work-kb` @ `fd4799b82d4db1c157e6dcff61cd65bffcdca54d`（`FINAL_CODE_SHA`，修复轮 2 Batch 4 冻结）
-- 文件数/大小：**67 个文件 / 839,011 字节**（`git ls-tree -r -l fd4799b82d4db1c157e6dcff61cd65bffcdca54d -- skills/personal-work-kb` 的 blob 字节和与文件数；LF、仅 tracked、不含运行期缓存）
+- 包：`skills/personal-work-kb` @ `df41b574d063ac8462bd45c28f3fb6b04f4c3db4`（`FINAL_CODE_SHA`，修复轮 2 Batch 4 冻结）
+- 文件数/大小：**67 个文件 / 839,066 字节**（`git ls-tree -r -l df41b574d063ac8462bd45c28f3fb6b04f4c3db4 -- skills/personal-work-kb` 的 blob 字节和与文件数；LF、仅 tracked、不含运行期缓存）
 - 新增/修复：首版，无历史版本；修复轮 2 后代码未发布
 - 已知缺口：发布四步、P1–P10 探针、回滚演练全部未跑（见 §6）
 - 探针：P1–P10 **全部未跑**（逐项见 §4）
-- 回滚点：`fd4799b82d4db1c157e6dcff61cd65bffcdca54d`（commit；tag 未打）
+- 回滚点：`df41b574d063ac8462bd45c28f3fb6b04f4c3db4`（commit；tag 未打）
 
 ### 本次实测（2026-12-06，工作区 `D:\project\study\openhive\openhive\.claude\worktrees\024-personal-work-kb`）
 
 | 命令 | 实得 |
 |---|---|
-| `git rev-parse fd4799b8` | `fd4799b82d4db1c157e6dcff61cd65bffcdca54d`（`FINAL_CODE_SHA`；B4 文档提交后 HEAD 已前移，取包只认该 SHA，不要用 HEAD） |
-| `git ls-tree -r -l fd4799b82d4db1c157e6dcff61cd65bffcdca54d -- skills/personal-work-kb \| awk '{n++; s+=$4} END {print n, s}'` | `67 839011`（**唯一包体口径**） |
+| `git rev-parse df41b574` | `df41b574d063ac8462bd45c28f3fb6b04f4c3db4`（`FINAL_CODE_SHA`；B4 文档提交后 HEAD 已前移，取包只认该 SHA，不要用 HEAD） |
+| `git ls-tree -r -l df41b574d063ac8462bd45c28f3fb6b04f4c3db4 -- skills/personal-work-kb \| awk '{n++; s+=$4} END {print n, s}'` | `67 839066`（**唯一包体口径**） |
 | `git ls-files -- skills/personal-work-kb \| wc -l` | `67`（提交树即发布包全集） |
 | `wc -l docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256` | `881` |
 | `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest scripts.tests.test_package` | `Ran 34 tests` / `OK`（耗时随机器波动） |
-| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'` | `Ran 510 tests in 28.184s` / `OK`（14 个 `test_*.py` 文件，无 skip；耗时随机器波动） |
+| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'` | `Ran 510 tests in 29.042s` / `OK`（14 个 `test_*.py` 文件，无 skip；耗时随机器波动） |
 | `git diff --stat packages/ skills/llm-wiki/` | 空 |
 | `git status --porcelain` | 仅既有未跟踪 `?? skills/personal-work-kb/scripts/lib/__pycache__/`（未入库） |
 
-> 工作树 `find ... -printf '%s'` 口径为 `67` 文件 / `845,586` 字节；与 blob 口径相差 6,575 字节，
-> 差异来自 Git 检出时的 CRLF（blob 为 LF）。**发布与门禁只认 blob 口径 67 / 839,011。**
+> 工作树 `find ... -printf '%s'` 口径为 `67` 文件 / `845,641` 字节；与 blob 口径相差 6,575 字节，
+> 差异来自 Git 检出时的 CRLF（blob 为 LF）。**发布与门禁只认 blob 口径 67 / 839,066。**
 > 运行时生成的知识库文件不受检出 EOL 影响：`init_kb` 复制模板前统一归一化为 LF。
 
 > `vendor-manifest.sha256` 位于 `docs/superpowers/specs/024-personal-work-kb/`，
@@ -78,7 +78,7 @@ PY
 ## 1. 发布前置检查清单
 
 发布人执行 `create_skill_draft` **之前**逐项打勾。前 6 项已于 2026-12-06 在
-`FINAL_CODE_SHA = fd4799b82d4db1c157e6dcff61cd65bffcdca54d` 本地实测；第 7–8 项只能在发布时执行，保持未勾选。
+`FINAL_CODE_SHA = df41b574d063ac8462bd45c28f3fb6b04f4c3db4` 本地实测；第 7–8 项只能在发布时执行，保持未勾选。
 
 - [x] **14 个 Python 测试文件全绿**：`discover -s scripts/tests -p 'test_*.py'`
       → 合计 `Ran 510 tests`（无 skip；`FINAL_CODE_SHA` 实测）。
@@ -138,7 +138,7 @@ PY
 | 2 | 作者 `author` | 右栏 `submit_skill_for_review` | 只传 `assetId` | `status=in_review`；内容从 `/draft/<assetId>` 复制 | 确认状态进入 `in_review` |
 | 3 | 业务审核人 `business_reviewer` | 治理台 `approve_business`（**不是 MCP 工具**） | `assetId` | `in_review → pending_tech`；驳回则回 `draft` 且必须填理由 | 确认状态为 `pending_tech` |
 | 4 | 系统管理员 `admin` | 右栏 `publish_skill`（工具映射 `publish_tech`） | `assetId` + `visibility=global` | `pending_tech → published` | 确认状态为 `published`、`version=1` |
-| 5 | 管理员 `admin` | 治理台核对 | — | 列表可见；分类/标签正确；包内容与 `FINAL_CODE_SHA` `fd4799b8` 一致 | 抽查 `SKILL.md`、`references/` 10 份 |
+| 5 | 管理员 `admin` | 治理台核对 | — | 列表可见；分类/标签正确；包内容与 `FINAL_CODE_SHA` `df41b574` 一致 | 抽查 `SKILL.md`、`references/` 10 份 |
 
 **禁止**（契约 §3.2）：
 
