@@ -24,6 +24,7 @@ description: 面向民警的个人/岗位业务文档知识库：在私有项目
 ## 技能目录与脚本调用
 
 - 脚本目录 = 本次 skill 工具返回的 `Base directory for this skill` + `/scripts`。
+- 参考文件里的 `python scripts/…` 示例以**技能目录**为工作目录；脚本路径可用绝对路径替换，`--root` 始终指向**当前项目根**。
 - 所有 `--root` 必须是**当前项目根**；不确定时先 `pwd`。
 - `python` 不存在时改用 `python3`。
 - 只调用本技能 `scripts/` 下的脚本；先看 `--dry-run` 或影响面，`ok=false` 必须停。
