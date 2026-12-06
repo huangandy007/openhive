@@ -11,12 +11,15 @@
 """
 
 import datetime
-import os
+import re
 
 from . import constants, fsops
 
 LEDGER_NAME = "台账.tsv"
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S+08:00"
+DATE_FORMAT = "%Y-%m-%d"
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
 
 
 class LedgerError(ValueError):
@@ -122,6 +125,36 @@ def _validate_row(row):
             continue
         if value not in allowed:
             raise _invalid("列 %s 的非法值 %r（允许：%s）" % (column, value, " / ".join(allowed)))
+    date_value = _normalize_value(row["日期"])
+    if date_value and not _is_date(date_value):
+        raise _invalid("列 日期 的非法值 %r（要求 %s 或空）" % (date_value, "YYYY-MM-DD"))
+    for column in ("登记时间", "更新时间"):
+        value = _normalize_value(row[column])
+        if value and not _is_timestamp(value):
+            raise _invalid(
+                "列 %s 的非法值 %r（要求 YYYY-MM-DDTHH:MM:SS+08:00 或空）"
+                % (column, value)
+            )
+
+
+def _is_date(value):
+    if _DATE_RE.fullmatch(value) is None:
+        return False
+    try:
+        datetime.datetime.strptime(value, DATE_FORMAT)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_timestamp(value):
+    if _TIMESTAMP_RE.fullmatch(value) is None:
+        return False
+    try:
+        datetime.datetime.strptime(value, TIMESTAMP_FORMAT)
+    except ValueError:
+        return False
+    return True
 
 
 def _new_timestamp():

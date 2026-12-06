@@ -77,7 +77,7 @@ class LedgerTestCase(unittest.TestCase):
 
 
 class ReadHeaderTest(LedgerTestCase):
-    def test_read_header_is_the_exact_sixteen_columns(self):
+    def test_header_exact(self):
         self.write_ledger()
         ledger = tsv.read_ledger(self.root)
         self.assertEqual(list(constants.LEDGER_COLUMNS), ledger["header"])
@@ -158,6 +158,33 @@ class AppendRowTest(LedgerTestCase):
         with self.assertRaises(tsv.LedgerError) as caught:
             tsv.append_row(self.root, row)
         self.assertEqual("ledger_invalid", caught.exception.code)
+
+    def test_append_rejects_bad_date_and_timestamp_formats(self):
+        cases = (
+            ("日期", "2026/01/02"),
+            ("日期", "2026-13-01"),
+            ("登记时间", "2026-01-02 10:00:00"),
+            ("更新时间", "2026-01-02T10:00:00"),
+        )
+        for column, value in cases:
+            with self.subTest(column=column, value=value):
+                self.write_ledger()
+                before = self.read_bytes()
+                with self.assertRaises(tsv.LedgerError) as caught:
+                    tsv.append_row(self.root, dict(ROW_ONE, **{column: value}))
+                self.assertEqual("ledger_invalid", caught.exception.code)
+                self.assertIn(column, str(caught.exception))
+                self.assertEqual(before, self.read_bytes())
+
+    def test_append_allows_empty_date_and_timestamps(self):
+        self.write_ledger()
+        tsv.append_row(
+            self.root, dict(ROW_ONE, 日期="", 登记时间="", 更新时间="")
+        )
+        row = tsv.read_ledger(self.root)["rows"][0]
+        self.assertEqual("", row["日期"])
+        self.assertEqual("", row["登记时间"])
+        self.assertEqual("", row["更新时间"])
 
 
 class UpdateRowTest(LedgerTestCase):
