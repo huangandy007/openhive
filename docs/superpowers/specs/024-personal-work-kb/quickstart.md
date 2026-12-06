@@ -122,9 +122,9 @@ python scripts/register_docs.py --root "$KB" --paths "raw/documents/上级文件
 
 printf 'not a zip' > "$KB/raw/documents/上级文件/2026/坏.docx"
 python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --recursive
-# 期望退出 3：failed 1 条（坏.docx）、skipped 1 条（通知-副本 duplicate_hash）、
-# updated 1 条（扫描.pdf 无缓存无法证明未变）、其余 3 条 unchanged；
-# 台账 5 行（坏 docx 也写一行，消化状态=需人工处理）
+# 期望退出 3：failed 1 条（坏.docx）、skipped 4 条（通知-副本 duplicate_hash + 其余 3 条 unchanged）、
+# updated 1 条（扫描.pdf：无缓存、无法证明未变 ⇒ updated）；
+# 台账 6 行（表头 + 4 条好文件 + 1 条坏文件，坏 docx 行 消化状态=需人工处理）
 ```
 
 ---
@@ -249,8 +249,13 @@ python scripts/catalog_query.py --root "$KB" --keyword 通知 --limit 5
 
 ```bash
 mkdir -p "$KB/工作区/2026"
-cp "$KB/raw/documents/上级文件/2026/简报.md" "$KB/工作区/2026/我的简报.md"
+cat > "$KB/工作区/2026/我的简报.md" <<'MD'
+# 我的简报
+
+归档演练用，内容与原件不同。
+MD
 python scripts/register_docs.py --root "$KB" --paths "工作区/2026/我的简报.md"
+# 期望 added=1（不复制已有文件，避免 duplicate_hash 后归档报 doc_not_found）
 
 python scripts/archive_doc.py --root "$KB" --path "工作区/2026/我的简报.md" --category 简报
 # 期望文件移到 raw/documents/简报/2026/我的简报.md；台账 状态=归档、存放位置=raw
