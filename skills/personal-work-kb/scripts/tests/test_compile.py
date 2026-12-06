@@ -1039,5 +1039,316 @@ class FrontmatterParserTest(unittest.TestCase):
             frontmatter.parse("---\ntitle: x\n")
 
 
+class ReservedNameTest(CompilePageTestBase):
+    """Important 1：Windows 保留名不得变成文件名（否则写盘/回滚双失败）。"""
+
+    def test_slugify_neutralizes_windows_reserved_names(self):
+        names = ["CON", "con", "PrN", "NUL", "AUX", "CON.md", "con.txt"]
+        names += ["COM%d" % number for number in range(1, 10)]
+        names += ["LPT%d" % number for number in range(1, 10)]
+        for title in names:
+            with self.subTest(title=title):
+                stem = create_page.slugify(title)
+                self.assertTrue(stem)
+                base = stem.split(".")[0].upper()
+                self.assertNotIn(base, create_page.RESERVED_NAMES)
+
+    def test_reserved_topic_name_can_be_created_then_updated(self):
+        payload = {
+            "title": "CON",
+            "confidence": "EXTRACTED",
+            "sources": [],
+            "sections": _sections(TOPIC_HEADINGS),
+        }
+        code, created, _ = self.run_page(payload, "--kind", "topic")
+        self.assertEqual(0, code, created)
+        self.assertEqual("wiki/topics/slug-CON.md", created["data"]["path"])
+        self.assertTrue(self.exists("wiki/topics/slug-CON.md"))
+        self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
+        code, updated, _ = self.run_page(
+            payload, "--kind", "topic", "--update-blocks"
+        )
+        self.assertEqual(0, code, updated)
+        self.assertEqual("updated", updated["data"]["status"])
+        self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
+
+class InputBoundaryTest(CompilePageTestBase):
+    """Important 2 / Minor 3、4、5、6、7、9：输入边界与已有页畸形。"""
+
+    def _page_payload(self, kind, title, **extra):
+        headings = TOPIC_HEADINGS if kind == "topic" else ENTITY_HEADINGS
+        payload = {
+            "title": title,
+            "confidence": "EXTRACTED",
+            "sources": [],
+            "sections": _sections(headings),
+        }
+        if kind == "entity":
+            payload["entity_type"] = "单位"
+        payload.update(extra)
+        return payload
+
+    def _add_second_source(self, path, sha_content=b"second\n"):
+        content = sha_content
+        self.write(path, content)
+        sha = hashlib.sha256(content).hexdigest()
+        rows = tsv.read_ledger(self.root)["rows"] + [
+            _compile_row(path, title="第二份", date="2026-04-01")
+        ]
+        self.write(constants.LEDGER_NAME, tsv.render_rows(rows))
+        return sha
+
+    # ---- Important 2：单行字段 -----------------------------------------
+
+    def test_multiline_title_is_analysis_invalid(self):
+        before = self.snapshot()
+        result = self.run_source(title="标题\n第二行")
+        self.assert_code(result, "analysis_invalid", 1)
+        self.assertIn("title_invalid", [item["code"] for item in result[1]["errors"]])
+        self.assertEqual(before, self.snapshot())
+
+    def test_multiline_tag_is_analysis_invalid(self):
+        before = self.snapshot()
+        result = self.run_source(tags=["a\nb"])
+        self.assert_code(result, "analysis_invalid", 1)
+        self.assertIn("tags_invalid", [item["code"] for item in result[1]["errors"]])
+        self.assertEqual(before, self.snapshot())
+
+    def test_alias_with_cr_is_analysis_invalid(self):
+        before = self.snapshot()
+        result = self.run_page(
+            self._page_payload("entity", "市局", aliases=["市局\r别名"]),
+            "--kind",
+            "entity",
+        )
+        self.assert_code(result, "analysis_invalid", 1)
+        self.assertIn("alias_invalid", [item["code"] for item in result[1]["errors"]])
+        self.assertEqual(before, self.snapshot())
+
+    def test_multiline_source_path_is_analysis_invalid(self):
+        before = self.snapshot()
+        result = self.run_source(
+            _source_payload(self.DOC_PATH + "\n第二行", self.DOC_SHA)
+        )
+        self.assert_code(result, "analysis_invalid", 1)
+        self.assertIn(
+            "source_path_invalid", [item["code"] for item in result[1]["errors"]]
+        )
+        self.assertEqual(before, self.snapshot())
+
+    # ---- Minor 3：已有页 sources 非数组 --------------------------------
+
+    def test_existing_topic_with_non_list_sources_is_page_invalid(self):
+        topic = "wiki/topics/反诈.md"
+        self.write(
+            topic,
+            (
+                "---\ntype: topic\ntitle: 反诈\nconfidence: INFERRED\n"
+                "sources: 台账.tsv\n---\n\n## 核心观点\n\n## 来源\n\n"
+                "## 关键概念\n\n## 待解问题\n"
+            ).encode("utf-8"),
+        )
+        before = self.snapshot()
+        result = self.run_source(
+            topics=[{"title": "反诈", "confidence": "INFERRED", "block": ["x"]}]
+        )
+        self.assert_code(result, "page_invalid", 1)
+        self.assertEqual(before, self.snapshot())
+        self.assertIn("sources: 台账.tsv", self.read_text(topic))
+
+    # ---- Minor 4：页面链接 symlink/junction 逃逸 -------------------------
+
+    def test_symlink_escape_in_page_sources_is_rejected(self):
+        outside = tempfile.TemporaryDirectory(prefix="pwk-outside-")
+        self.addCleanup(outside.cleanup)
+        link = self.abspath("wiki/sources/escape")
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        try:
+            os.symlink(outside.name, link, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest("本机无法创建目录符号链接，跳过逃逸用例：%s" % error)
+        target = os.path.join(outside.name, "page.md")
+        with open(target, "wb") as handle:
+            handle.write(b"outside\n")
+        before = self.snapshot()
+        result = self.run_page(
+            self._page_payload(
+                "entity", "市局", sources=["sources/escape/page"]
+            ),
+            "--kind",
+            "entity",
+        )
+        self.assert_code(result, "path_outside_root", 1)
+        self.assertEqual(before, self.snapshot())
+
+    # ---- Minor 5：CRLF 已有页 ------------------------------------------
+
+    def test_crlf_existing_topic_is_merged(self):
+        code, first, _ = self.run_source(
+            topics=[{"title": "反诈", "confidence": "INFERRED", "block": ["要点一"]}]
+        )
+        self.assertEqual(0, code, first)
+        topic = "wiki/topics/反诈.md"
+        self.write(topic, self.read_text(topic).replace("\n", "\r\n").encode("utf-8"))
+
+        second_path = "raw/documents/方案计划/2026/第二份.md"
+        sha = self._add_second_source(second_path)
+        code, second, _ = self.run_page(
+            _source_payload(
+                second_path,
+                sha,
+                title="第二份",
+                topics=[
+                    {
+                        "title": "反诈",
+                        "confidence": "INFERRED",
+                        "block": ["CRLF 要点"],
+                    }
+                ],
+            ),
+            "--kind",
+            "source",
+        )
+        self.assertEqual(0, code, second)
+        text = self.read_text(topic)
+        self.assertNotIn("\r", text)
+        self.assertIn("CRLF 要点", text)
+        self.assertIn("要点一", text)
+        self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
+    # ---- Minor 6：slug 相撞 --------------------------------------------
+
+    def test_slug_collision_between_different_titles_is_analysis_invalid(self):
+        before = self.snapshot()
+        result = self.run_source(
+            topics=[
+                {"title": "反诈/宣传", "confidence": "INFERRED", "block": ["一"]},
+                {"title": "反诈宣传", "confidence": "INFERRED", "block": ["二"]},
+            ]
+        )
+        self.assert_code(result, "analysis_invalid", 1)
+        self.assertIn("slug_collision", [item["code"] for item in result[1]["errors"]])
+        self.assertEqual(before, self.snapshot())
+
+    def test_slug_is_truncated_to_24_characters(self):
+        code, envelope, _ = self.run_page(
+            self._page_payload("topic", "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"),
+            "--kind",
+            "topic",
+        )
+        self.assertEqual(0, code, envelope)
+        name = os.path.basename(envelope["data"]["path"])
+        self.assertEqual(24, len(name[: -len(".md")]))
+
+    # ---- Minor 7：block 非法 -------------------------------------------
+
+    def test_block_with_auto_markers_is_rejected(self):
+        for block in ("<!-- AUTO:BEGIN source:x -->", ["ok", "<!-- AUTO:END source:x -->"]):
+            with self.subTest(block=block):
+                before = self.snapshot()
+                result = self.run_source(
+                    topics=[
+                        {
+                            "title": "反诈",
+                            "confidence": "INFERRED",
+                            "block": block,
+                        }
+                    ]
+                )
+                self.assert_code(result, "analysis_invalid", 1)
+                self.assertIn(
+                    "block_invalid", [item["code"] for item in result[1]["errors"]]
+                )
+                self.assertEqual(before, self.snapshot())
+
+    def test_block_wrong_type_is_rejected(self):
+        for block in ({"a": 1}, 123, [1, 2]):
+            with self.subTest(block=block):
+                result = self.run_source(
+                    topics=[
+                        {
+                            "title": "反诈",
+                            "confidence": "INFERRED",
+                            "block": block,
+                        }
+                    ]
+                )
+                self.assert_code(result, "analysis_invalid", 1)
+                self.assertIn(
+                    "block_invalid", [item["code"] for item in result[1]["errors"]]
+                )
+
+    # ---- Minor 9：已有页畸形 / 日期回退 / no-op 合并 --------------------
+
+    def test_malformed_existing_topic_frontmatter_is_page_invalid(self):
+        topic = "wiki/topics/坏键.md"
+        self.write(topic, "---\nBad-Key: x\n---\n".encode("utf-8"))
+        before = self.snapshot()
+        result = self.run_source(
+            topics=[{"title": "坏键", "confidence": "INFERRED", "block": ["x"]}]
+        )
+        self.assert_code(result, "page_invalid", 1)
+        self.assertEqual(before, self.snapshot())
+
+    def test_malformed_existing_topic_auto_block_is_page_invalid(self):
+        topic = "wiki/topics/坏块.md"
+        self.write(
+            topic,
+            (
+                "---\ntype: topic\ntitle: 坏块\nconfidence: INFERRED\n"
+                "sources: []\n---\n\n<!-- AUTO:BEGIN broken -->\n- x\n"
+            ).encode("utf-8"),
+        )
+        before = self.snapshot()
+        result = self.run_source(
+            topics=[{"title": "坏块", "confidence": "INFERRED", "block": ["x"]}]
+        )
+        self.assert_code(result, "page_invalid", 1)
+        self.assertEqual(before, self.snapshot())
+
+    def test_source_date_falls_back_to_registration_then_today(self):
+        rows = [_compile_row(self.DOC_PATH, date="")]
+        rows[0]["登记时间"] = "2001-02-03T09:00:00+08:00"
+        self.write(constants.LEDGER_NAME, tsv.render_rows(rows))
+        code, envelope, _ = self.run_source()
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(
+            envelope["data"]["path"].startswith("wiki/sources/2001-02-03-"),
+            envelope,
+        )
+
+        rows = tsv.read_ledger(self.root)["rows"]
+        rows[0]["日期"] = ""
+        rows[0]["登记时间"] = ""
+        self.write(constants.LEDGER_NAME, tsv.render_rows(rows))
+        today = index.now_timestamp()[:10]
+        code, envelope, _ = self.run_source()
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(
+            envelope["data"]["path"].startswith("wiki/sources/%s-" % today),
+            envelope,
+        )
+
+    def test_update_blocks_with_empty_sources_is_noop_commit(self):
+        payload = self._page_payload("topic", "反诈")
+        code, created, _ = self.run_page(payload, "--kind", "topic")
+        self.assertEqual(0, code, created)
+        topic = "wiki/topics/反诈.md"
+        before_text = self.read_text(topic)
+
+        code, updated, _ = self.run_page(
+            payload, "--kind", "topic", "--update-blocks"
+        )
+        self.assertEqual(0, code, updated)
+        self.assertEqual("updated", updated["data"]["status"])
+        self.assertEqual(before_text, self.read_text(topic))
+        self.assertGreaterEqual(
+            self.read_text(constants.LOG_NAME).count("compile %s" % topic), 2
+        )
+        self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
+
 if __name__ == "__main__":
     unittest.main()

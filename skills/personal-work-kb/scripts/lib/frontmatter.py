@@ -76,6 +76,8 @@ def parse(text):
     """
     if not isinstance(text, str):
         raise FrontmatterError("frontmatter 输入必须是字符串")
+    # 容忍 CRLF 页：解析前统一成 LF（渲染仍只输出 LF）。
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
     if not lines or lines[0].lstrip("﻿") != "---":
         raise FrontmatterError("frontmatter 必须以单独一行 --- 开头")

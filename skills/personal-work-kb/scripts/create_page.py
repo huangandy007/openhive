@@ -65,6 +65,13 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 FORBIDDEN_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
+FORBIDDEN_TEXT_RE = re.compile(r"[\x00\r\n]")
+# Windows 保留设备名（大小写不敏感；带扩展名时按第一个点前判断）。
+RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + ["COM%d" % number for number in range(1, 10)]
+    + ["LPT%d" % number for number in range(1, 10)]
+)
 _HEADINGS_CACHE = {}
 
 
@@ -134,6 +141,16 @@ def _error(code, message, section=None, path=None):
     return item
 
 
+def _validate_single_line(value, field, errors, code="field_invalid"):
+    """frontmatter 标量不得含换行/NUL；否则渲染期会变成 internal_error。"""
+    if isinstance(value, str) and FORBIDDEN_TEXT_RE.search(value):
+        errors.append(
+            _error(code, "%s 不得包含换行或 NUL 字符：%r" % (field, value))
+        )
+        return False
+    return True
+
+
 def _parse(argv):
     parser = _Parser(prog="create_page.py", description="创建 wiki 页面")
     parser.add_argument("--root", required=True, help="知识库项目根")
@@ -169,28 +186,28 @@ def _read_payload(args):
 # ---- 命名（contracts §6.6） ------------------------------------------------
 
 
+def _is_reserved_name(value):
+    """Windows 保留名判定：大小写不敏感，带扩展名时看第一个点前的部分。"""
+    base = value.split(".")[0].strip().rstrip(" ")
+    return base.upper() in RESERVED_NAMES
+
+
 def slugify(title):
-    """按 §6.6 生成 slug：去非法字符/控制字符、空白转 ``-``、合并、截 24 字。"""
+    """按 §6.6 生成 slug：去非法字符/控制字符、空白转 ``-``、合并、截 24 字。
+
+    Windows 保留设备名（``CON`` / ``NUL`` / ``COM1`` 等，含 ``CON.md`` 形式）
+    必须中性化，否则写盘会失败并把知识库锁死；用 ``slug-`` 前缀避开。
+    """
     text = CONTROL_RE.sub("", str(title))
     text = FORBIDDEN_FILENAME_RE.sub("", text)
     text = re.sub(r"\s+", "-", text)
     text = re.sub(r"-+", "-", text).strip("-")
     text = text[:24].strip("-")
-    return text or "untitled"
-
-
-def _unique_stem(root, directory, stem):
-    """同名文件追加 ``-2``、``-3``。
-
-    source 与 standalone topic/entity 走 §7 的 ``page_exists`` / 合并路径，
-    不会调用本函数；它为后续 synthesis/session/query 的“新建同名页”保留。
-    """
-    candidate = stem
-    suffix = 2
-    while os.path.exists(fsops.resolve_within(root, "%s/%s.md" % (directory, candidate))):
-        candidate = "%s-%d" % (stem, suffix)
-        suffix += 1
-    return candidate
+    if not text:
+        return "untitled"
+    if _is_reserved_name(text):
+        text = "slug-" + text
+    return text[:24].strip("-") or "untitled"
 
 
 def _date_for_source(row, now):
@@ -275,7 +292,7 @@ def _new_body(kind, sections, block_stem=None, block=None):
 
 
 def _insert_block(body, kind, stem, block):
-    marker, name = _auto_markers(stem, block)
+    marker, _ = _auto_markers(stem, block)
     if kind == "topic" and "## 来源" in body:
         start = body.index("## 来源")
         following = re.search(r"\n## ", body[start:])
@@ -294,11 +311,15 @@ def _merge_page(text, kind, stem, block):
     except (frontmatter.FrontmatterError, blocks.BlockError) as error:
         raise PageError("page_invalid", "已有页面无法解析：%s" % error)
     reference = "sources/%s" % stem
-    sources = values.get("sources")
-    if not isinstance(sources, list):
+    raw_sources = values.get("sources")
+    if raw_sources is None:
         sources = []
+    elif not isinstance(raw_sources, list):
+        raise PageError(
+            "page_invalid", "已有页面 frontmatter sources 不是数组，拒绝静默清空"
+        )
     else:
-        sources = list(sources)
+        sources = list(raw_sources)
     if reference not in sources:
         sources.append(reference)
     values["sources"] = sources
@@ -386,12 +407,16 @@ def _validate_title(value, errors, label="title"):
     if not isinstance(value, str) or not value.strip():
         errors.append(_error("title_missing", "%s 必须是非空字符串" % label))
         return None
+    if not _validate_single_line(value, label, errors, code="title_invalid"):
+        return None
     return value.strip()
 
 
 def _normalize_source_path(root, value, ledger, errors):
     if not isinstance(value, str) or not value.strip():
-        errors.append(_error("source_not_found", "sources[].path 必须是非空字符串"))
+        errors.append(_error("source_not_found", "source_path 不能为空"))
+        return None
+    if not _validate_single_line(value, "source_path", errors, code="source_path_invalid"):
         return None
     try:
         target = fsops.resolve_within(root, value)
@@ -443,6 +468,17 @@ def _sha256_file(path):
     return digest.hexdigest()
 
 
+def _exists_within(root, relative, errors, original):
+    """存在性检查；路径经 realpath 越界时记 ``path_outside_root`` 并返回 None。"""
+    try:
+        return os.path.isfile(fsops.resolve_within(root, relative))
+    except fsops.OutsideRoot:
+        errors.append(
+            _error("path_outside_root", "来源路径越出项目根：%r" % original)
+        )
+        return None
+
+
 def _validate_page_sources(root, values, errors, label="sources"):
     """校验 topic/entity 的 ``sources``；返回可写入 frontmatter 的规范化列表。"""
     if not isinstance(values, list):
@@ -463,9 +499,12 @@ def _validate_page_sources(root, values, errors, label="sources"):
             )
             continue
         if "/" not in value:
-            if os.path.isfile(
-                fsops.resolve_within(root, "wiki/sources/%s.md" % value)
-            ):
+            exists = _exists_within(
+                root, "wiki/sources/%s.md" % value, errors, item
+            )
+            if exists is None:
+                continue
+            if exists:
                 value = "sources/%s" % value
             else:
                 errors.append(
@@ -473,18 +512,42 @@ def _validate_page_sources(root, values, errors, label="sources"):
                 )
                 continue
         if value.startswith("sources/"):
-            exists = os.path.isfile(fsops.resolve_within(root, "wiki/%s.md" % value))
+            relative = "wiki/%s.md" % value
         else:
-            try:
-                exists = os.path.isfile(fsops.resolve_within(root, value))
-            except fsops.OutsideRoot:
-                exists = False
+            relative = value
+        exists = _exists_within(root, relative, errors, item)
+        if exists is None:
+            continue
         if not exists:
             errors.append(_error("source_not_found", "来源不存在：%r" % item))
             continue
         if value not in result:
             result.append(value)
     return result
+
+
+def _validate_block(value, errors, label, required=False):
+    """block 只接受字符串或字符串数组，且不得夹带 AUTO 标记。"""
+    if value is None:
+        if required:
+            errors.append(_error("block_missing", "%s 缺少 block" % label))
+        return
+    if isinstance(value, str):
+        lines = value.splitlines()
+    elif isinstance(value, list):
+        lines = []
+        for item in value:
+            if not isinstance(item, str):
+                errors.append(
+                    _error("block_invalid", "%s 必须是字符串或字符串数组" % label)
+                )
+                return
+            lines.extend(item.splitlines())
+    else:
+        errors.append(_error("block_invalid", "%s 必须是字符串或字符串数组" % label))
+        return
+    if any("AUTO:BEGIN" in line or "AUTO:END" in line for line in lines):
+        errors.append(_error("block_invalid", "%s 不得包含 AUTO 标记" % label))
 
 
 def _validate_topic_entity_item(item, kind, errors, index_label):
@@ -494,8 +557,7 @@ def _validate_topic_entity_item(item, kind, errors, index_label):
         return None
     title = _validate_title(item.get("title"), errors, "%s.title" % label)
     _validate_confidence(item.get("confidence"), errors, "%s.confidence" % label)
-    if "block" not in item:
-        errors.append(_error("block_missing", "%s 缺少 block" % label))
+    _validate_block(item.get("block"), errors, "%s.block" % label, required=True)
     sections = _validate_sections(
         item.get("sections"),
         kind,
@@ -521,7 +583,11 @@ def _validate_topic_entity_item(item, kind, errors, index_label):
         ):
             errors.append(_error("aliases_invalid", "%s.aliases 必须是字符串数组" % label))
         else:
-            aliases = list(raw_aliases)
+            for alias in raw_aliases:
+                if _validate_single_line(
+                    alias, "%s.aliases" % label, errors, code="alias_invalid"
+                ):
+                    aliases.append(alias)
     return {
         "title": title,
         "confidence": item.get("confidence"),
@@ -530,6 +596,26 @@ def _validate_topic_entity_item(item, kind, errors, index_label):
         "entity_type": entity_type,
         "aliases": aliases,
     }
+
+
+def _check_slug_collisions(items, kind, errors):
+    """同一次请求里不同 title 经 slug 后相撞 ⇒ 拒绝，避免静默混页。"""
+    seen = {}
+    for item in items:
+        if item is None or not item.get("title"):
+            continue
+        slug = slugify(item["title"])
+        previous = seen.get(slug)
+        if previous is not None and previous != item["title"]:
+            errors.append(
+                _error(
+                    "slug_collision",
+                    "%s 标题 %r 与 %r 生成同名页面 %r"
+                    % (kind, previous, item["title"], slug),
+                )
+            )
+        else:
+            seen[slug] = item["title"]
 
 
 def _validate_source_payload(root, payload, ledger, errors):
@@ -558,15 +644,25 @@ def _validate_source_payload(root, payload, ledger, errors):
         _validate_topic_entity_item(item, "entity", errors, index)
         for index, item in enumerate(entities)
     ]
+    _check_slug_collisions(topic_items, "topic", errors)
+    _check_slug_collisions(entity_items, "entity", errors)
 
     for field in ("doc_no", "date"):
         value = payload.get(field)
         if value is not None and not isinstance(value, str):
             errors.append(_error("%s_invalid" % field, "%s 必须是字符串" % field))
-    tags = payload.get("tags", [])
-    if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+        elif isinstance(value, str):
+            _validate_single_line(value, field, errors, code="%s_invalid" % field)
+    raw_tags = payload.get("tags", [])
+    tags = []
+    if not isinstance(raw_tags, list) or any(
+        not isinstance(tag, str) for tag in raw_tags
+    ):
         errors.append(_error("tags_invalid", "tags 必须是字符串数组"))
-        tags = []
+    else:
+        for tag in raw_tags:
+            if _validate_single_line(tag, "tags[]", errors, code="tags_invalid"):
+                tags.append(tag)
 
     return {
         "title": title,
@@ -585,6 +681,7 @@ def _validate_source_payload(root, payload, ledger, errors):
 def _validate_standalone_payload(payload, kind, errors):
     title = _validate_title(payload.get("title"), errors)
     _validate_confidence(payload.get("confidence"), errors)
+    _validate_block(payload.get("block"), errors, "block")
     sections = _validate_sections(payload.get("sections"), kind, errors)
     entity_type = None
     aliases = []
@@ -606,7 +703,9 @@ def _validate_standalone_payload(payload, kind, errors):
         ):
             errors.append(_error("aliases_invalid", "aliases 必须是字符串数组"))
         else:
-            aliases = list(raw_aliases)
+            for alias in raw_aliases:
+                if _validate_single_line(alias, "aliases", errors, code="alias_invalid"):
+                    aliases.append(alias)
     return {
         "title": title,
         "confidence": payload.get("confidence"),
@@ -693,7 +792,6 @@ _SPECIFIC_CODES = (
     "source_stale",
     "source_sha_invalid",
     "source_invalid",
-    "page_invalid",
 )
 
 
@@ -935,6 +1033,9 @@ def main(argv=None):
     _configure_stdout()
     try:
         return _execute(argv)
+    except frontmatter.FrontmatterError as error:
+        # 兜底：任何漏网的不可渲染字段都按业务输入拒绝，不落到 internal_error。
+        return _failure("analysis_invalid", "页面字段无法渲染：%s" % error, {}, 1)
     except Exception as error:  # noqa: BLE001 - 契约要求未知异常也走信封
         return _failure("internal_error", str(error), {}, 2)
 
