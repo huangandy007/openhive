@@ -66,12 +66,8 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 FORBIDDEN_FILENAME_RE = re.compile(r'[\\/:*?"<>|]')
 FORBIDDEN_TEXT_RE = re.compile(r"[\x00\r\n]")
-# Windows 保留设备名（大小写不敏感；带扩展名时按第一个点前判断）。
-RESERVED_NAMES = frozenset(
-    ["CON", "PRN", "AUX", "NUL"]
-    + ["COM%d" % number for number in range(1, 10)]
-    + ["LPT%d" % number for number in range(1, 10)]
-)
+# Windows 保留设备名（唯一出处 constants.WINDOWS_RESERVED_NAMES）。
+RESERVED_NAMES = constants.WINDOWS_RESERVED_NAMES
 _HEADINGS_CACHE = {}
 
 

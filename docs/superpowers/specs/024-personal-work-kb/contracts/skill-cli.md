@@ -409,6 +409,8 @@ python scripts/delete_doc.py --root <项目根> --path <文件> [--purge] [--yes
 - 命中页里：链接替换为纯文本 `sources/<stem>（来源已删除 <YYYY-MM-DD>）`，
   从 `sources` 列表移除该项；若移除后列表为空，保留页面并把 `confidence` 降为 `UNVERIFIED`；
 - 正文中追加一行 `> 来源 <stem> 已于 <日期> 删除，相关结论请复核。`（已有同类行不重复加）；
+- 改写引用页时同步把 `updated` 改为当天；
+- **扫描到的任一 wiki 页解析失败 ⇒ `page_invalid` 退出 1，零写入**；
 - 上述改写与删除动作同一 journal。
 
 **软删除**（默认）：
@@ -416,11 +418,17 @@ python scripts/delete_doc.py --root <项目根> --path <文件> [--purge] [--yes
 - 原文 → `raw/_回收站/<YYYYMMDD>/<原相对路径>`；
 - 摘要页 → 同目录镜像路径（如 `raw/_回收站/<YYYYMMDD>/wiki/sources/….md`）；
 - 台账：`状态=已删除`、`存放位置=回收站`、`原文路径=<回收站路径>`、`摘要页=""`；
-- `.kb-text` 保留（可重建）；`index.md` 重建；`log.md` 追加。
+- `.kb-text` 保留（可重建）；`index.md` 重建；`log.md` 追加；
+- 行状态已是 `已删除` 时再次软删 ⇒ `already_deleted` 退出 1，零写入；
+  `--purge` 允许对已删除行直接执行（无需先软删）。
 
 **彻底删除**（`--purge`）：
 
 - 删除原文、摘要页、`.kb-text/<sha>.txt`（若无其他行引用同 sha）、`.kb-cache.json` 条目；
+- 已软删的行：摘要页字段已清空，须扫描 `raw/_回收站/*/wiki/sources/*.md`，按
+  frontmatter `source_path`（等于本行原文路径或回收站路径）或 `source_sha256`
+  （等于本行原文当前/记录哈希）认定归属后删除；解析失败的候选页跳过并记
+  `summary_scan_skipped` warning，不属于本行或被其他行引用的候选页不删；
 - 台账行移除；
 - `log.md` 写**完整行快照**（16 列原值），保证可追溯；
 - 同样执行上面的「引用处理」，**不允许**留下 `LINK_BROKEN`。

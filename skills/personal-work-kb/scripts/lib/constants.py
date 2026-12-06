@@ -14,6 +14,7 @@ CACHE_NAME = ".kb-cache.json"
 LOG_NAME = "log.md"
 INDEX_NAME = "index.md"
 RECYCLE_PREFIX = "raw/_回收站/"
+TEXT_PREFIX = ".kb-text/"
 
 # 台账 16 列（顺序固定，data-model §3.1 / contracts §1.1）。
 LEDGER_COLUMNS = (
@@ -45,6 +46,27 @@ DIGEST_STATUSES = ("已登记", "已编译", "需复核", "需人工处理")
 
 # 页面置信度闭集（data-model §7.1；validate_step1 / create_page 共用）。
 CONFIDENCE_LEVELS = ("EXTRACTED", "INFERRED", "AMBIGUOUS", "UNVERIFIED")
+
+# 归档目录映射（contracts §8 / data-model §4）与 Windows 保留名（唯一出处）。
+ARCHIVE_CATEGORY_BY_TYPE = {
+    "文章": "本人文章",
+    "上级文件": "上级文件",
+    "方案": "方案计划",
+    "计划": "方案计划",
+    "简报": "简报",
+    "考核数据": "考核数据",
+    "其他": "其他",
+}
+WINDOWS_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + ["COM%d" % number for number in range(1, 10)]
+    + ["LPT%d" % number for number in range(1, 10)]
+)
+
+# 删除的确认阈值与 journal 容量规避（T013 / contracts §9）。
+# 内联预算按条目累计 base64 大小；超出者转 move 临时子树。
+DELETE_CASCADE_PAGE_THRESHOLD = 5
+PURGE_INLINE_TOTAL_MAX_BYTES = 1536 * 1024
 
 # 检索层闭集与上限（contracts/skill-cli.md §5；catalog_query 专用）。
 QUERY_MODES = ("search", "catalog", "context", "reference")
