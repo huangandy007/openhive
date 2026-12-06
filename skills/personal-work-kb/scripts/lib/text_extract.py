@@ -137,9 +137,16 @@ def _collapse_lines(raw):
 
 
 def title_hint_from_text(text, path):
-    """首个非空行去掉行首 Markdown 标题标记后 ≤ 80 字；没有则回退文件名去扩展名。"""
+    """首个非空行 ≤ 80 字；Markdown（``.md``）去掉行首标题标记，其余格式保留原文。
+
+    没有非空行则回退文件名去扩展名。
+    """
+    is_markdown = os.path.splitext(path)[1].lower() == ".md"
     for line in text.splitlines():
-        candidate = MARKDOWN_HEADING_RE.sub("", line.strip()).strip()
+        stripped = line.strip()
+        candidate = (
+            MARKDOWN_HEADING_RE.sub("", stripped).strip() if is_markdown else stripped
+        )
         if candidate:
             return candidate[:TITLE_MAX_CHARS]
     return filename_stem(path)

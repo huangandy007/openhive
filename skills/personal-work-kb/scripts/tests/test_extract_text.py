@@ -369,6 +369,18 @@ class TextFormatTest(_RootCase):
                 self.assertEqual(0, code, envelope)
                 self.assertEqual(expected, envelope["data"]["title_hint"])
 
+    def test_title_hint_keeps_hash_marker_for_non_markdown_formats(self):
+        """M12 收窄：只有 .md 去 Markdown 标题标记；csv/txt 的 ``#`` 是正文。"""
+        self.write("raw/notes/编号.csv", fixtures.build_csv("#编号,名称\n1,张三\n"))
+        code, envelope, _ = self.extract("raw/notes/编号.csv")
+        self.assertEqual(0, code, envelope)
+        self.assertEqual("#编号,名称", envelope["data"]["title_hint"])
+
+        self.write("工作区/备注.txt", fixtures.build_txt("#备注\n正文\n"))
+        code, envelope, _ = self.extract("工作区/备注.txt")
+        self.assertEqual(0, code, envelope)
+        self.assertEqual("#备注", envelope["data"]["title_hint"])
+
     def test_fr_012_txt_extracts_plain_text(self):
         self.write("工作区/草稿.txt", fixtures.build_txt("普通文本\n第二行\n"))
         code, envelope, _ = self.extract("工作区/草稿.txt")
