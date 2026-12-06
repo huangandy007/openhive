@@ -261,7 +261,7 @@ tags: [反诈, 宣传]
 | session | `<slug>-<YYYY-MM-DD>.md` |
 
 `slug`：去 `\/:*?"<>|` 与控制字符、空白→`-`、连续 `-` 合并、去首尾 `-`、截 24 字；
-为空 ⇒ `untitled`；同名即同页：source 返回 `page_exists`，topic/entity 合并（不追加 `-2`、`-3`）。
+为空 ⇒ `untitled`；同名即同页：source 返回 `page_exists`，topic/entity 在带 `--update-blocks` 时合并（不追加 `-2`、`-3`）；无该参数仍按 `page_exists`。
 
 ---
 
