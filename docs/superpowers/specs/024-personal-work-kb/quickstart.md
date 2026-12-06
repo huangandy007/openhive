@@ -14,7 +14,7 @@ CLI 参数在 [contracts/skill-cli.md](./contracts/skill-cli.md)。
 |---|---|---|
 | 仓库 | `D:\project\study\openhive\openhive`（本 fork） | `git rev-parse --show-toplevel` |
 | Python | 3.8+，标准库即可（容器内为 `python3`） | `python --version` 或 `python3 --version` |
-| Bun | 1.4.2（跑仓库门禁与真栈） | `bun --version` |
+| Bun | 1.4.4（跑仓库门禁与真栈） | `bun --version` |
 | 网络 | 不需要；测试也不许联网 | — |
 | 操作系统 | Windows / Linux 均可；路径断言用 `/` | — |
 
@@ -47,7 +47,7 @@ timeout 300 python -m unittest discover -s scripts/tests -v
 ```bash
 timeout 120 python -m unittest scripts.tests.test_init_kb -v
 timeout 120 python -m unittest scripts.tests.test_register_docs -v
-timeout 120 python -m unittest scripts.tests.test_create_page -v
+timeout 120 python -m unittest scripts.tests.test_compile -v
 ```
 
 ---
@@ -314,7 +314,7 @@ python scripts/create_page.py --root "$KB" --kind session --input "$KB/fixtures/
 在**仓库根**：
 
 ```bash
-bun run lint
+bun run lint                # 记录实得输出；平台基线可能在 worktree 失败
 bun run typecheck
 (cd packages/opencode && bun test)        # 仅受影响的既有包，验证零改动没有破坏
 (cd packages/asset-service && bun test)
@@ -324,9 +324,12 @@ git status --porcelain skills/llm-wiki/  # 必须为空（FR-044）
 
 期望：
 
-- `lint` / `typecheck` 通过；两个 package 的测试通过；
-- `packages/` 零 diff；
-- `skills/llm-wiki/` 零改动；
+- 既有平台基线（`lint` / `typecheck` / 两个 package 的测试）**可能在 worktree 失败**；
+  记录实得输出，不把基线失败算作本 feature 回归；
+- 本 feature 的可执行门禁：Python 包内 unittest 全绿 + `packages/` 零 diff +
+  `skills/llm-wiki/` 零改动 + `bun.lock` 零 diff；
+- `packages/` 零 diff（本 feature 不新增 `packages/**` 文件，FR-045）；
+- `skills/llm-wiki/` 零改动（FR-044）；
 - `git diff --stat bun.lock` 为空（`bun install` 若跑过，见 `CLAUDE.md` 锁文件污染）。
 
 ---
