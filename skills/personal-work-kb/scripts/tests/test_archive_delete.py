@@ -1063,6 +1063,38 @@ class PurgeSuccessTest(PurgeCase):
         self.assertTrue(warnings[0]["message"])
 
 
+class PurgeConfirmationTest(PurgeCase):
+    def test_fr_029_purge_without_yes_is_confirm_required_and_zero_writes(self):
+        """FR-029: ``--purge`` 不带 ``--yes`` 只报影响面，零写入。"""
+        code, _envelope, stderr = self.delete("--path", self.source, "--yes")
+        self.assertEqual(0, code, stderr)
+        recycled = self.recycle_path(self.source)
+        self.assertTrue(self.exists(recycled))
+        self.assertEqual(1, len(self.ledger_rows()))
+        before = self.snapshot()
+
+        stdout = io.StringIO()
+        stderr_buffer = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+            stderr_buffer
+        ):
+            code = delete_doc.main(
+                ["--root", self.root, "--path", recycled, "--purge"]
+            )
+
+        text = stdout.getvalue()
+        self.assertEqual(1, code, stderr_buffer.getvalue())
+        self.assertEqual(1, len(text.splitlines()), "stdout 必须恰好一行 JSON")
+        envelope = json.loads(text)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("confirm_required", envelope["code"])
+        self.assertTrue(envelope["data"]["impact"], "impact 不得为空")
+        self.assertEqual(before, self.snapshot(), "未确认时零写入")
+        self.assertTrue(self.exists(recycled), "回收站文件仍在")
+        self.assertEqual(1, len(self.ledger_rows()), "台账行仍在")
+        self.assert_no_journal()
+
+
 class PurgePageInvalidTest(PurgeCase):
     def test_unparsable_wiki_page_makes_purge_page_invalid_zero_writes(self):
         self.write(
