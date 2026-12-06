@@ -1,0 +1,301 @@
+[English](README.en.md) | 中文
+
+<div align="center">
+
+# llm-wiki
+
+基于 [Andrej Karpathy](https://karpathy.ai/) 的 [llm-wiki 方法论](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
+
+**更适合国内宝宝体质的 K 神知识库**
+
+把碎片化的信息变成持续积累、互相链接的知识库
+
+[![version](https://img.shields.io/badge/v3.7.0-稳定完结版-E8D5B5?style=flat-square&labelColor=3a3026&color=E8D5B5)](https://github.com/sdyckjq-lab/llm-wiki-skill/releases)
+[![license](https://img.shields.io/badge/MIT-license-5a6e5c?style=flat-square&labelColor=3a3026)](LICENSE)
+![platforms](https://img.shields.io/badge/Claude·Codex·OpenClaw·Hermes-多平台-7a96a6?style=flat-square&labelColor=3a3026)
+
+</div>
+
+---
+
+> [!NOTE]
+> **项目状态（v3.7.0）**
+>
+> 本项目已完成阶段性目标，**Skill 形态已完整稳定**，现进入**低频维护模式**（不再规划大功能，仅按需处理严重 Bug）。
+>
+> 仓库内的 `workbench/`（本地 agent 工作台）原样保留作为早期探索的**实验原型（Experimental Prototype）**，不再推进 Tauri 桌面端打包；日常使用推荐直接搭配 **Claude Code / Claude Cowork / Codex / OpenClaw / Hermes / Cursor + Obsidian**，所有知识库数据均为开放的本地 Markdown 文件。
+
+---
+
+## 效果预览
+
+<div align="center">
+<img src="assets/graph-demo.gif?v=20260428" width="100%" alt="知识图谱演示">
+</div>
+
+东方编辑部 × 数字山水风交互式知识图谱 — 双击 HTML 文件即可在浏览器中探索。搜索、社区图例、聚焦筛选、节点视觉分层、社区近景地图、悬停预览、轻量摘要、明确进入阅读、Shift 多选、画布缩放拖拽和小地图定位，全部离线运行，不依赖服务器。
+
+---
+
+## 两种入口
+
+本仓库是 llm-wiki 的 monorepo，包含两种使用形态，读写同一份知识库格式：
+
+- **Skill 形态**（推荐 · 稳定主线）：把仓库链接丢给 Claude Code / Codex / OpenClaw / Hermes 一键安装，或搭配 Claude Cowork / Cursor + Obsidian，在常用 AI 工具里持续维护知识库。
+- **agent 工作台**（`workbench/` · 实验原型）：早期探索的本地对话工作台原型，内置 Paper 暖纸界面与交互式数字山水活地图（`npm run dev` 启动），原样保留供参考与开发者体验，不再推进桌面端打包。
+
+交互式图谱引擎（`packages/graph-engine/`）由两种形态共享：Skill 的离线 HTML 和工作台的图谱视图，是同一个引擎的两个出口。
+
+**隐私边界**：知识库文件和离线图谱产物保存在本机；当你让 agent 回答、消化或生成内容时，prompt、选中的引用、检索片段、工具输出和生成产物可能会发送给你配置的模型提供商。API key 不写入 llm-wiki 自己的配置；第三方 Skill 只有显式安装并启用后才作为受信任本地代码运行。
+
+---
+
+## 30 秒上手
+
+把仓库链接扔给你正在用的 agent，让它自己完成安装。
+
+```bash
+# Claude Code
+bash install.sh --platform claude
+
+# Codex
+bash install.sh --platform codex
+
+# OpenClaw
+bash install.sh --platform openclaw
+
+# Hermes
+bash install.sh --platform hermes
+```
+
+然后说：
+
+> "帮我初始化一个知识库"
+> "帮我消化这篇：<链接>"
+
+核心区别：知识被**编译一次，持续维护**，而不是每次查询都从原始文档重新推导。
+
+---
+
+## 核心亮点
+
+### Skill 稳定主线
+
+| | 功能 | 说明 |
+|---|---|---|
+| 🗺️ | **数字山水知识图谱** | 自包含单文件 HTML，双击即可浏览；三栏国风布局、山水底图、可拖拽缩放画布、小地图定位和左右阅读区全部离线运行 |
+| ✨ | **图谱阅读体验打磨** | 节点按地名、索引签条、朱砂批注分层；默认画面更轻，悬停可预览，点击先看摘要，再通过明确动作进入阅读 |
+| 🎓 | **本地阅读动线** | 社区图例、聚焦筛选、图谱搜索、右侧摘要/阅读抽屉和选区抽屉保持联动；社区阅读内搜索和类型筛选只作用于当前社区 |
+| 📦 | **零配置初始化** | 一句话创建完整知识库，自动生成目录结构、模板和研究方向页 |
+| 🤖 | **知识库 `AGENTS.md`** | `init` 自动在知识库根目录生成中/英双语 `AGENTS.md` 智能体开机读物（不覆盖已有文件），任何 AI 代理进入目录即可读懂结构与规范 |
+| 🔗 | **结构化 Wiki** | 自动生成实体页、主题页、素材摘要，用 `[[双向链接]]` 互相关联 |
+| 🏷️ | **置信度标注** | EXTRACTED / INFERRED / AMBIGUOUS / UNVERIFIED，一眼看出哪些需要核实 |
+| 🔄 | **智能缓存** | SHA256 去重 + 写入即更新 + 自愈安全网，弱模型也不会漏缓存 |
+| 🧠 | **对话结晶** | 把有价值的对话内容直接沉淀为知识库页面 |
+| 📡 | **自动上下文注入** | SessionStart hook 让 agent 每次会话自动感知知识库 |
+| 📊 | **多格式分析** | 深度报告、对比表、时间线三种综合分析格式 |
+
+### 工作台实验原型（`workbench/`）
+
+`workbench/` 保留了本仓库早期对独立本地知识库工作台的原型探索（不再推进 Tauri 桌面端打包）：
+
+- **本地运行**：需要 Node `>=22.19.0`，在仓库根目录执行 `npm install && npm run dev` 启动本地前后端服务。
+- **核心体验**：提供 Paper 暖纸界面、以对话为中心的 `@` 页面引用与 `/` 命令调用、对话结晶、批量消化以及右侧产出物预览抽屉。
+- **交互式活地图**：与 Skill 离线 HTML 共用 `@llm-wiki/graph-engine`（Sigma 主视图），支持社区近景地图、多选带入对话、图谱告警查看与同目录安全改名。
+
+---
+
+## 素材来源
+
+| 分类 | 来源 | 处理方式 |
+|---|---|---|
+| 核心 | PDF、Markdown、文本、HTML、纯文本粘贴 | 直接消化，不依赖外挂 |
+| 可选 | 网页文章、X/Twitter、微信公众号、YouTube、知乎 | 自动提取；失败时按回退提示改走手动 |
+| 手动 | 小红书 | 当前只支持手动粘贴 |
+
+可选提取器需要在安装时显式开启：
+
+```bash
+bash install.sh --platform claude --with-optional-adapters
+```
+
+---
+
+## 平台入口
+
+每个平台有专属入口说明：
+
+- [Claude Code](platforms/claude/CLAUDE.md)
+- [Codex](platforms/codex/AGENTS.md)
+- [OpenClaw](platforms/openclaw/README.md)
+- [Hermes](platforms/hermes/README.md)
+
+---
+
+<details>
+<summary><strong>完整功能列表</strong></summary>
+
+- **研究方向引导** — `purpose.md` 让 agent 在整理和查询时有明确方向
+- **智能体开机读物** — `init` 自动生成知识库根目录 `AGENTS.md`（中/英双语，不覆盖已有文件），并纳入 `lint` 检查
+- **两步式整理** — 先分析后生成，长内容走两步链式思考，短内容简化处理
+- **ingest 格式验证** — 脚本自动校验分析结果，模型再笨也不会写出残缺数据
+- **智能素材路由** — 根据 URL 域名自动选择最佳提取方式
+- **核心优先安装** — 默认只准备知识库主线，网页/X/公众号/YouTube/知乎按需显式开启
+- **伴随升级命令** — Claude Code 安装后自带 `/llm-wiki-upgrade`
+- **素材删除** — 级联删除时自动清理关联页面、断链和缓存
+- **离线交互图谱** — 基于共享 `@llm-wiki/graph-engine` 生成自包含单文件 HTML，按相对路径区分同名页面，支持社区近景阅读、搜索筛选、悬停预览、Shift 多选与告警提示
+- **查询结果持久化** — 有价值的综合回答可保存回知识库，越用越完整
+- **批量消化** — 给一个文件夹路径，批量处理所有文件
+- **知识库健康检查** — 脚本检测孤立页面、断链（兼容 Markdown 表格转义别名 `[[页面\|别名]]`）、index 一致性与 `AGENTS.md` 完整性；AI 层面检查矛盾和交叉引用
+- **ingest 隐私自查** — 首次消化素材时提醒检查手机号、API key 等敏感信息
+- **图谱关系词汇表** — 可选的手动标注词汇，让图谱表达更精确
+- **Obsidian 兼容** — 所有内容都是本地 Markdown，直接用 Obsidian 打开
+
+</details>
+
+<details>
+<summary><strong>安装详情</strong></summary>
+
+### 默认安装位置
+
+| 平台 | 路径 |
+|---|---|
+| Claude Code | `~/.claude/skills/llm-wiki` |
+| Codex | `~/.codex/skills/llm-wiki` |
+| OpenClaw | `~/.openclaw/skills/llm-wiki` |
+| Hermes | `~/.hermes/skills/llm-wiki` |
+
+### 更新
+
+已安装？进入仓库目录执行：
+
+```bash
+bash install.sh --upgrade
+```
+
+自动完成：`git pull` → 检测已安装平台 → 重新复制核心文件 → 已有 hook 不受影响。
+
+Claude Code 默认安装的，可以直接用 `/llm-wiki-upgrade`。
+
+自定义目录：
+
+```bash
+bash install.sh --upgrade --platform openclaw --target-dir <你的技能目录>/llm-wiki
+```
+
+```bash
+bash install.sh --upgrade --platform hermes --target-dir <你的技能目录>/llm-wiki
+```
+
+### 前置条件
+
+- 核心：agent 能执行 shell 命令、读写本地文件即可；图谱构建和来源信号覆盖检查需要 `jq` + `node`
+- 可选：微信公众号提取需要 `uv`；网页提取需要 `bun` 或 `npm`；需要登录态的内容可开启 Chrome 调试端口 9222
+
+</details>
+
+<details>
+<summary><strong>目录结构</strong></summary>
+
+```
+你的知识库/
+├── raw/                    # 原始素材（不可变）
+│   ├── articles/           # 网页文章
+│   ├── tweets/             # X/Twitter
+│   ├── wechat/             # 微信公众号
+│   ├── xiaohongshu/        # 小红书
+│   ├── zhihu/              # 知乎
+│   ├── pdfs/               # PDF
+│   ├── notes/              # 笔记
+│   └── assets/             # 图片等附件
+├── wiki/                   # AI 生成的知识库
+│   ├── entities/           # 实体页（人物、概念、工具）
+│   ├── topics/             # 主题页
+│   ├── sources/            # 素材摘要
+│   ├── comparisons/        # 对比分析
+│   ├── synthesis/          # 综合分析
+│   │   └── sessions/       # 对话结晶页面
+│   └── queries/            # 保存的查询结果
+├── AGENTS.md               # 智能体开机读物（init 自动生成）
+├── purpose.md              # 研究方向与目标
+├── index.md                # 索引
+├── log.md                  # 操作日志
+├── .wiki-schema.md         # 配置
+└── .wiki-cache.json        # 素材去重缓存
+```
+
+</details>
+
+<details>
+<summary><strong>常见问题</strong></summary>
+
+**这个仓库还是只给 Claude 用吗？**
+不是。Claude 只是其中一个入口。同一个链接能被 Claude Code、Codex、OpenClaw、Hermes 安装和使用。
+
+**为什么 Hermes 要看 `HERMES.md`？**
+Hermes 会优先加载仓库根的 `HERMES.md` 作为项目上下文。这个文件只负责 Hermes 的入口与安装说明，核心能力和工作流仍以 `SKILL.md` 为准。
+
+**Claude Code 里可以直接用命令更新吗？**
+可以。默认安装后自带 `/llm-wiki-upgrade`，更新核心主线。需要网页/X/公众号/YouTube/知乎提取能力时，再加 `--with-optional-adapters`。
+
+**X/Twitter 提取失败？**
+确保已安装可选提取器（`--with-optional-adapters`）。需要登录态的内容请开启 Chrome 调试端口 9222，或者直接粘贴内容给 agent。
+
+**公众号提取失败？**
+需要 `uv`。安装后重新运行 `bash install.sh --platform <你的平台> --with-optional-adapters`。
+
+</details>
+
+## Windows 用户
+
+Windows PowerShell 5.1（Win10 / Win11 系统自带）默认 console 编码为 GB2312、`$OutputEncoding` 为 ASCII，Python 子进程 `sys.stdout.encoding` 默认为 `gbk`。直接在 PS 5.1 下运行 `bash install.sh` 会导致中文输出和 hook JSON 出现乱码（[#16](https://github.com/sdyckjq-lab/llm-wiki-skill/issues/16)）。
+
+**方案 A — 使用 `install.ps1`（推荐）**
+
+在仓库根目录下：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1 --platform claude
+powershell -ExecutionPolicy Bypass -File install.ps1 --platform codex --dry-run
+```
+
+`install.ps1` 会自动把 console / `$OutputEncoding` / `PYTHONIOENCODING` 全部设为 UTF-8，再转发到 `bash install.sh`。
+
+**方案 B — 手动设置 PowerShell 编码**
+
+```powershell
+chcp 65001
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$env:PYTHONIOENCODING = 'utf-8'
+bash install.sh --platform claude
+```
+
+**方案 C — 升级到 PowerShell 7+**
+
+PowerShell 7 默认 UTF-8。安装：`winget install Microsoft.PowerShell`，然后 `pwsh` 下直接 `bash install.sh --platform claude`。
+
+### Python 命令
+
+Windows 上 Python 通常安装为 `python.exe` 而非 `python3.exe`（Microsoft Store 的 `python3` 是安装提示 stub，调用会失败）。本项目 `scripts/shared-config.sh` 已加入自动检测：**先尝试 `python3`，失败回退到 `python`**。所以只要 Python 3.8+ 在 PATH 中（任一命名即可），脚本能正常工作。
+
+---
+
+## 致谢
+
+本项目复用和集成了以下开源项目：
+
+- **[Andrej Karpathy](https://karpathy.ai/)** — [llm-wiki gist](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)，核心方法论来源
+- **[baoyu-url-to-markdown](https://github.com/JimLiu/baoyu-skills#baoyu-url-to-markdown)** by [JimLiu](https://github.com/JimLiu) — 网页、X/Twitter 内容提取
+- **youtube-transcript** — YouTube 字幕提取
+- **[wechat-article-to-markdown](https://github.com/jackwener/wechat-article-to-markdown)** — 微信公众号文章提取
+
+## License
+
+MIT
+
+---
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/chart?repos=sdyckjq-lab/llm-wiki-skill&type=date)](https://www.star-history.com/?repos=sdyckjq-lab%2Fllm-wiki-skill&type=date)
