@@ -13,6 +13,7 @@ LEDGER_NAME = "台账.tsv"
 CACHE_NAME = ".kb-cache.json"
 LOG_NAME = "log.md"
 INDEX_NAME = "index.md"
+RECYCLE_PREFIX = "raw/_回收站/"
 
 # 台账 16 列（顺序固定，data-model §3.1 / contracts §1.1）。
 LEDGER_COLUMNS = (

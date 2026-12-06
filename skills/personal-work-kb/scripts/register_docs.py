@@ -34,22 +34,27 @@ SKILL_ROOT = os.path.dirname(SCRIPTS_DIR)
 if SKILL_ROOT not in sys.path:
     sys.path.insert(0, SKILL_ROOT)
 
-from scripts.lib import constants, fsops, index, journal, text_extract, tsv  # noqa: E402
+from scripts.lib import (  # noqa: E402
+    constants,
+    fsops,
+    index,
+    journal,
+    schema,
+    text_extract,
+    tsv,
+)
 
 TEXT_DIRECTORY = ".kb-text"
 ALLOWED_TOP_DIRECTORIES = ("raw", "工作区")
 SKIPPED_PREFIXES = (
     ".kb-text",
     "wiki",
-    "raw/_回收站",
+    constants.RECYCLE_PREFIX.rstrip("/"),
     "工作区/_模板",
     ".opencode",
     ".git",
 )
 
-SCHEMA_JSON_BLOCK_RE = re.compile(
-    r"```json[ \t]*\r?\n(?P<body>.*?)\r?\n```", re.DOTALL
-)
 DATE_IN_FILENAME_RE = re.compile(
     r"(20\d{2})[-_.年]?(\d{1,2})[-_.月]?(\d{1,2})"
 )
@@ -85,15 +90,6 @@ REVIEW_FIELD_ORDER = (
 
 class UsageError(Exception):
     """参数错误（映射 ``usage_error``，退出 2）。"""
-
-
-class SchemaError(Exception):
-    """``.kb-schema.md`` 缺失或结构非法（``schema_missing`` / ``schema_invalid``）。"""
-
-    def __init__(self, code, message):
-        super().__init__(message)
-        self.code = code
-        self.message = message
 
 
 class _Parser(argparse.ArgumentParser):
@@ -150,57 +146,6 @@ def _parse(argv):
     return parser.parse_args(argv)
 
 
-def _load_schema(root):
-    """读取并校验 ``.kb-schema.md``，返回 ``(limits, units)``。"""
-    target = fsops.resolve_within(root, ".kb-schema.md")
-    if not os.path.isfile(target):
-        raise SchemaError("schema_missing", "找不到 .kb-schema.md，请先运行 init_kb.py")
-    with open(target, "rb") as handle:
-        raw = handle.read()
-    try:
-        content = raw.decode("utf-8-sig")
-    except UnicodeDecodeError as error:
-        raise SchemaError(
-            "schema_invalid", ".kb-schema.md 不是 UTF-8 编码：%s" % error
-        )
-    match = SCHEMA_JSON_BLOCK_RE.search(content)
-    if match is None:
-        raise SchemaError("schema_invalid", ".kb-schema.md 缺少 json 代码块")
-    try:
-        payload = json.loads(match.group("body"))
-    except ValueError as error:
-        raise SchemaError("schema_invalid", ".kb-schema.md 的 json 无法解析：%s" % error)
-    if not isinstance(payload, dict):
-        raise SchemaError("schema_invalid", ".kb-schema.md 的 json 顶层必须是对象")
-    if payload.get("kb_schema_version") != constants.SCHEMA_VERSION:
-        raise SchemaError(
-            "schema_invalid",
-            "不支持的 kb_schema_version：%r" % (payload.get("kb_schema_version"),),
-        )
-
-    merged = dict(constants.SCHEMA_LIMITS)
-    limits = payload.get("limits")
-    if not isinstance(limits, dict):
-        raise SchemaError("schema_invalid", ".kb-schema.md 缺少 limits 对象")
-    for key, value in limits.items():
-        if key not in merged:
-            continue  # 未知键前向兼容
-        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-            raise SchemaError(
-                "schema_invalid", "limits.%s 必须是正整数：%r" % (key, value)
-            )
-        merged[key] = value
-
-    units = payload.get("units", [])
-    if units is None:
-        units = []
-    if not isinstance(units, list) or any(
-        not isinstance(unit, str) for unit in units
-    ):
-        raise SchemaError("schema_invalid", ".kb-schema.md 的 units 必须是字符串列表")
-    return merged, [unit for unit in units if unit]
-
-
 def _relative(root, target):
     return os.path.relpath(target, root).replace(os.sep, "/")
 
@@ -224,8 +169,9 @@ def _is_skipped(relative):
 
 
 def _is_scannable_file(relative):
-    """``init_kb`` 会放 ``.gitkeep``；它不是资料，不参与登记。"""
-    return os.path.basename(relative) != ".gitkeep"
+    """``.gitkeep`` 与点文件不是资料，不参与登记（``--paths`` / ``--dir`` 同口径）。"""
+    name = os.path.basename(relative)
+    return name != ".gitkeep" and not name.startswith(".")
 
 
 def _collect_inputs(root, args):
@@ -248,6 +194,8 @@ def _collect_inputs(root, args):
                 raise UsageError(
                     "--paths 必须位于 raw/ 或 工作区/ 内：%s" % relative
                 )
+            if not _is_scannable_file(relative):
+                continue
             candidates.add(relative)
     else:
         target = fsops.resolve_within(root, args.dir)
@@ -305,12 +253,12 @@ def _doc_type(relative, needs_review):
 
 
 def _doc_source(relative, needs_review):
-    segments = relative.split("/")
-    if segments and segments[0] == "工作区":
+    directories = relative.split("/")[:-1]  # 文件名不参与来源判定
+    if directories and directories[0] == "工作区":
         return "本人撰写"
-    if "本人文章" in segments:
+    if "本人文章" in directories:
         return "本人撰写"
-    if "上级文件" in segments:
+    if "上级文件" in directories:
         return "上级下发"
     if relative:
         return "收集"
@@ -357,9 +305,14 @@ def _doc_no(text, needs_review):
 def _unit(relative, units, needs_review):
     if not units:
         return ""
-    for segment in relative.split("/")[:-1]:
-        if segment in units:
-            return segment
+    segments = relative.split("/")
+    if (
+        len(segments) >= 3
+        and segments[0] == "raw"
+        and segments[1] == "documents"
+        and segments[2] in units
+    ):
+        return segments[2]
     needs_review.add("业务条线/警种")
     return ""
 
@@ -550,17 +503,52 @@ def _changed_fields(old, new):
     return changed
 
 
-def _sha_map(rows, by_sha):
+def _live_row(row):
+    """台账里仍参与去重的行：未删除、且不在回收站。"""
+    return (
+        row["状态"] != "已删除"
+        and not row["原文路径"].startswith(constants.RECYCLE_PREFIX)
+    )
+
+
+def _sha_map(root, rows, by_sha):
+    """SHA -> 原文路径，用于跨路径去重。
+
+    台账的 ``正文路径`` 只覆盖有正文的文件；PDF / 抽取失败行没有 SHA。
+    这些行在登记时读取现存文件补哈希，因此删掉缓存也不影响跨路径去重
+    （正确性不依赖 ``.kb-cache.json``）。补出来的哈希只用于识别**别的**
+    路径，不当作该路径自己的历史 SHA（同路径是否变化见 ``_prior_sha``）。
+    """
     mapping = {}
+    known_paths = set()
     for row in rows:
-        if row["状态"] == "已删除":
+        if not _live_row(row):
             continue
         sha = _sha_from_text_path(row["正文路径"])
         if sha is not None:
             mapping.setdefault(sha, row["原文路径"])
+            known_paths.add(row["原文路径"])
     for sha, row in by_sha.items():
-        if row["状态"] != "已删除":
+        if _live_row(row):
             mapping.setdefault(sha, row["原文路径"])
+            known_paths.add(row["原文路径"])
+
+    for row in rows:
+        relative = row["原文路径"]
+        if not _live_row(row) or relative in known_paths:
+            continue
+        try:
+            target = fsops.resolve_within(root, relative)
+        except fsops.OutsideRoot:
+            continue
+        if not os.path.isfile(target):
+            continue
+        try:
+            with open(target, "rb") as handle:
+                sha = hashlib.sha256(handle.read()).hexdigest()
+        except OSError:
+            continue
+        mapping.setdefault(sha, relative)
     return mapping
 
 
@@ -581,14 +569,23 @@ def _one_line(value):
 
 
 def _render_log(old_text, now, added, updated, skipped, failed):
+    failed_paths = {item["path"] for item in failed}
+    successful_updates = [
+        item for item in updated if item["path"] not in failed_paths
+    ]
     lines = [
         "",
         "## %s register 成功 %d / 跳过 %d / 失败 %d"
-        % (now, len(added) + len(updated), len(skipped), len(failed)),
+        % (
+            now,
+            len(added) + len(successful_updates),
+            len(skipped),
+            len(failed),
+        ),
     ]
     for item in added:
         lines.append("- 成功：%s" % _one_line(item["path"]))
-    for item in updated:
+    for item in successful_updates:
         lines.append(
             "- 更新：%s（%s）"
             % (_one_line(item["path"]), "、".join(item["changed"]))
@@ -654,10 +651,10 @@ def _execute(argv):
         return _failure(error.code, error.message, {}, _exit_code_for_journal(error))
 
     try:
-        limits, units = _load_schema(root)
+        limits, units = schema.load(root)
     except fsops.OutsideRoot as error:
         return _failure("path_outside_root", str(error), {}, 1)
-    except SchemaError as error:
+    except schema.SchemaError as error:
         return _failure(error.code, error.message, {}, 2)
 
     try:
@@ -675,7 +672,7 @@ def _execute(argv):
     rows = ledger["rows"]
     by_path = ledger["by_path"]
     by_sha = ledger["by_sha"]
-    sha_map = _sha_map(rows, by_sha)
+    sha_map = _sha_map(root, rows, by_sha)
 
     now = index.now_timestamp()
     added = []
@@ -737,9 +734,15 @@ def _execute(argv):
                 and format_name != "pdf" else "",
                 now,
             )
-            if sha256 is not None and prior_sha is None and _comparable(
-                existing
-            ) == _comparable(candidate):
+            if (
+                sha256 is not None
+                and prior_sha is None
+                and failure is not None
+                and existing["消化状态"] == "需人工处理"
+                and _comparable(existing) == _comparable(candidate)
+            ):
+                # 失败行没有正文路径/缓存 SHA；内容仍坏时保持幂等。
+                # 正常文件（含 PDF）无法证明未变，按 updated 处理。
                 skipped.append({"path": relative, "reason": "unchanged"})
                 continue
             if (
@@ -778,7 +781,9 @@ def _execute(argv):
                 and sha256 is not None
                 and format_name != "pdf"
             ):
-                pending_text.append((sha256, text))
+                pending_text.append(
+                    {"path": relative, "sha256": sha256, "text": text}
+                )
             if failure is not None:
                 failed.append(
                     {
@@ -831,13 +836,38 @@ def _execute(argv):
                     {"path": relative, "fields": review_fields}
                 )
             if format_name != "pdf":
-                pending_text.append((sha256, text))
+                pending_text.append(
+                    {"path": relative, "sha256": sha256, "text": text}
+                )
 
     if not args.dry_run:
-        for sha256, text in pending_text:
-            _write_text(root, sha256, text)
+        for item in pending_text:
+            try:
+                _write_text(root, item["sha256"], item["text"])
+            except OSError as error:
+                path = item["path"]
+                row = by_path[path]
+                row["正文路径"] = ""
+                row["消化状态"] = "需人工处理"
+                failed.append(
+                    {
+                        "path": path,
+                        "code": "text_write_failed",
+                        "message": str(error),
+                    }
+                )
+                added[:] = [entry for entry in added if entry["path"] != path]
+                needs_review_items[:] = [
+                    entry for entry in needs_review_items if entry["path"] != path
+                ]
+                for entry in updated:
+                    if entry["path"] == path and "消化状态" not in entry["changed"]:
+                        entry["changed"].append("消化状态")
 
-        ledger_bytes = tsv.render_rows(rows)
+        try:
+            ledger_bytes = tsv.render_rows(rows)
+        except tsv.LedgerError as error:
+            return _failure("ledger_invalid", error.message, {}, 2)
         index_bytes = index.render_index(rows, generated_at=now).encode("utf-8")
         old_log = _read_optional(root, constants.LOG_NAME)
         old_log_text = (
@@ -867,8 +897,6 @@ def _execute(argv):
         "needs_review": needs_review_items,
         "reminders": reminders,
     }
-    if args.dry_run:
-        data["dry_run"] = True
 
     errors = [
         {

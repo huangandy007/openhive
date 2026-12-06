@@ -5,7 +5,7 @@
 
     python scripts/cache.py --root <项目根> --action rebuild|verify|clear
 
-- ``rebuild``：遍历台账行（``原文路径`` 存在且不在 ``raw/_回收站`` 下），
+- ``rebuild``：遍历台账行（未删除、且不在 ``raw/_回收站`` 下、文件存在），
   对真实文件重算 sha/size/mtime，**一次** journal 提交整个缓存文件；
 - ``verify``：只读比对，返回 ``stale``（size/mtime/sha 任一不同）、
   ``missing``（台账路径在盘上不存在）、``orphans``（缓存里没有对应台账行）；
@@ -27,9 +27,16 @@ SKILL_ROOT = os.path.dirname(SCRIPTS_DIR)
 if SKILL_ROOT not in sys.path:
     sys.path.insert(0, SKILL_ROOT)
 
-from scripts.lib import constants, fsops, index, journal, tsv  # noqa: E402
+from scripts.lib import (  # noqa: E402
+    constants,
+    fsops,
+    index,
+    journal,
+    schema,
+    tsv,
+)
 
-RECYCLE_PREFIX = "raw/_回收站/"
+RECYCLE_PREFIX = constants.RECYCLE_PREFIX
 
 
 class UsageError(Exception):
@@ -142,7 +149,7 @@ def _rebuild(root):
     files = {}
     for row in rows:
         relative = row["原文路径"]
-        if relative.startswith(RECYCLE_PREFIX):
+        if row["状态"] == "已删除" or relative.startswith(RECYCLE_PREFIX):
             continue
         try:
             target = fsops.resolve_within(root, relative)
@@ -262,6 +269,13 @@ def _execute(argv):
         journal.recover(root)
     except journal.JournalError as error:
         return _failure(error.code, error.message, {}, _exit_code_for_journal(error))
+
+    try:
+        schema.load(root)
+    except fsops.OutsideRoot as error:
+        return _failure("path_outside_root", str(error), {}, 1)
+    except schema.SchemaError as error:
+        return _failure(error.code, error.message, {}, 2)
 
     try:
         if args.action == "rebuild":

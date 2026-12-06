@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 from scripts import cache as cache_module
 from scripts import init_kb, register_docs
@@ -598,8 +599,6 @@ class RebuildIndexCliTest(LedgerTestCase):
 # T009：批量登记、元数据、去重、缓存（FR-007～FR-017）
 # ---------------------------------------------------------------------------
 
-REGISTER_SCRIPT = os.path.join(SKILL_ROOT, "scripts", "register_docs.py")
-CACHE_SCRIPT = os.path.join(SKILL_ROOT, "scripts", "cache.py")
 CACHE_NAME = ".kb-cache.json"
 LOG_NAME = "log.md"
 DATA_KEYS = {
@@ -777,6 +776,46 @@ class RegisterDedupTest(RegisterCase):
         self.assertEqual("回收站", row["存放位置"])
 
 
+    def test_cross_run_same_pdf_bytes_different_name_is_duplicate(self):
+        first = "raw/documents/上级文件/2026-01-30-扫描.pdf"
+        second = "raw/documents/上级文件/2026-01-31-扫描副本.pdf"
+        payload = fixtures.build_pdf()
+        self.write(first, payload)
+        code, _envelope, stderr = self.register("--paths", first)
+        self.assertEqual(0, code, stderr)
+        if os.path.exists(self.cache_path()):
+            self.remove(CACHE_NAME)
+
+        self.write(second, payload)
+        code, envelope, stderr = self.register("--paths", second)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(1, len(envelope["data"]["skipped"]))
+        skipped = envelope["data"]["skipped"][0]
+        self.assertEqual(second, skipped["path"])
+        self.assertEqual("duplicate_hash", skipped["reason"])
+        self.assertEqual(first, skipped["same_as"])
+        self.assertEqual(
+            [first], [row["原文路径"] for row in self.ledger()["rows"]]
+        )
+
+    def test_same_path_pdf_changed_bytes_is_updated(self):
+        relative = "raw/documents/上级文件/2026-02-01-扫描改.pdf"
+        self.write(relative, fixtures.build_pdf())
+        code, _envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(0, code, stderr)
+
+        self.write(relative, fixtures.build_pdf() + b"\n% changed")
+        code, envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(1, len(envelope["data"]["updated"]))
+        self.assertEqual(0, len(envelope["data"]["skipped"]))
+        self.assertEqual(relative, envelope["data"]["updated"][0]["path"])
+        row = self.row(relative)
+        self.assertEqual("需复核", row["消化状态"])
+        self.assertEqual("", row["正文路径"])
+        self.assertEqual(1, len(self.ledger()["rows"]))
+
+
 class RegisterCorruptTest(RegisterCase):
     def test_corrupt_docx_does_not_block_batch_and_exits_3(self):
         good = "raw/documents/简报/2026-01-06-好.md"
@@ -802,6 +841,28 @@ class RegisterCorruptTest(RegisterCase):
         self.assertEqual("归档", bad_row["状态"])
         self.assertEqual("raw", bad_row["存放位置"])
         self.assertIn("| 文档总数 | 2 |", self.read_text("index.md"))
+
+    def test_failed_update_counts_only_failure_in_log(self):
+        relative = "raw/documents/上级文件/2026-02-02-更新失败.docx"
+        self.write(
+            relative,
+            fixtures.build_docx(paragraphs=["更新失败标题", "第一版正文"]),
+        )
+        code, _envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(0, code, stderr)
+
+        self.write(relative, fixtures.bad_zip_bytes())
+        code, envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(3, code, stderr)
+        self.assertEqual(1, len(envelope["data"]["updated"]))
+        self.assertEqual(1, len(envelope["data"]["failed"]))
+        self.assertEqual("需人工处理", self.row(relative)["消化状态"])
+        log = self.read_text(LOG_NAME)
+        self.assertIn("register 成功 0 / 跳过 0 / 失败 1", log)
+        latest = [part for part in log.split("\n## ") if part.strip()][-1]
+        self.assertEqual(1, latest.count(relative), "失败更新不得同时计成功")
+        self.assertNotIn("更新：", latest)
+        self.assertIn("失败：", latest)
 
     def test_failure_wins_over_metadata_review(self):
         bad = "raw/documents/上级文件/坏文件.docx"
@@ -910,8 +971,8 @@ class RegisterMetadataTest(RegisterCase):
 
     def test_units_present_match_path_segment_else_mark_review(self):
         self.write_schema(units=["治安", "刑侦"])
-        matched = "raw/documents/上级文件/治安/2026-01-11-甲.md"
-        unmatched = "raw/documents/上级文件/综合/2026-01-12-乙.md"
+        matched = "raw/documents/治安/2026-01-11-甲.md"
+        unmatched = "raw/documents/综合/2026-01-12-乙.md"
         self.write(matched, fixtures.build_md("甲材料\n"))
         self.write(unmatched, fixtures.build_md("乙材料\n"))
         code, envelope, stderr = self.register(
@@ -925,6 +986,53 @@ class RegisterMetadataTest(RegisterCase):
             if item["path"] == unmatched
         ][0]
         self.assertIn("业务条线/警种", review["fields"])
+
+    def test_source_uses_directory_segments_not_filename(self):
+        relative = "raw/notes/关于上级文件的通知.md"
+        self.write(relative, fixtures.build_md("普通收集材料\n"))
+        code, _envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("收集", self.row(relative)["来源"])
+        self.assertEqual("其他", self.row(relative)["类型"])
+
+    def test_source_ignores_a_filename_named_like_a_directory(self):
+        relative = "raw/notes/上级文件"  # 无扩展名 ⇒ 失败行，但来源仍应只认目录段
+        self.write(relative, b"x")
+        code, _envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(3, code, stderr)
+        self.assertEqual("收集", self.row(relative)["来源"])
+
+    def test_units_only_matches_first_segment_after_documents(self):
+        self.write_schema(units=["治安"])
+        relative = "raw/documents/上级文件/治安/2026-02-10-嵌套.md"
+        self.write(relative, fixtures.build_md("嵌套警种目录\n"))
+        code, envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", self.row(relative)["业务条线/警种"])
+        review = [
+            item for item in envelope["data"]["needs_review"]
+            if item["path"] == relative
+        ][0]
+        self.assertIn("业务条线/警种", review["fields"])
+
+    def test_classification_uses_severity_order(self):
+        cases = (
+            ("公开 内部 秘密 机密 绝密", "绝密"),
+            ("公开 内部 秘密 机密", "机密"),
+            ("公开 内部 秘密", "秘密"),
+            ("公开 内部", "内部"),
+            ("公开", "公开"),
+        )
+        for offset, (text, expected) in enumerate(cases):
+            relative = "raw/documents/简报/2026-01-%02d-密级%d.md" % (
+                offset + 26,
+                offset,
+            )
+            with self.subTest(expected=expected):
+                self.write(relative, fixtures.build_md(text + "\n"))
+                code, _envelope, stderr = self.register("--paths", relative)
+                self.assertEqual(0, code, stderr)
+                self.assertEqual(expected, self.row(relative)["密级"])
 
     def test_invalid_filename_date_is_left_empty_and_marked(self):
         relative = "raw/documents/简报/通知2026-13-45.md"
@@ -1181,6 +1289,57 @@ class RegisterCacheTest(RegisterCase):
         self.assertEqual(1, len(envelope["data"]["added"]))
         self.assertEqual({}, tsv.read_ledger(self.root)["by_sha"])
 
+    def test_cache_requires_schema(self):
+        self.remove(".kb-schema.md")
+        before = _snapshot_tree(self.root)
+        code, envelope, _stderr = self.cache("rebuild")
+        self.assertEqual(2, code)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("schema_missing", envelope["code"])
+        self.assertEqual(before, _snapshot_tree(self.root))
+
+    def test_cache_rejects_schema_version_other_than_one(self):
+        payload = {
+            "kb_schema_version": 2,
+            "generator": "personal-work-kb",
+            "project_type": "private",
+            "limits": dict(constants.SCHEMA_LIMITS),
+        }
+        text = "# 知识库配置\n\n```json\n%s\n```\n" % json.dumps(
+            payload, ensure_ascii=False
+        )
+        fsops.atomic_write(
+            os.path.join(self.root, ".kb-schema.md"), text.encode("utf-8")
+        )
+        code, envelope, _stderr = self.cache("verify")
+        self.assertEqual(2, code)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("schema_invalid", envelope["code"])
+
+    def test_rebuild_excludes_deleted_rows_outside_recycle_bin(self):
+        deleted = "raw/documents/简报/2026-02-03-软删.md"
+        self.write(deleted, fixtures.build_md("软删除内容\n"))
+        tsv.append_row(
+            self.root,
+            dict(
+                ROW_ONE,
+                标题="软删除旧文件",
+                原文路径=deleted,
+                状态="已删除",
+                存放位置="raw",
+            ),
+        )
+        live = "raw/documents/简报/2026-02-04-在库二.md"
+        self.write(live, fixtures.build_md("在库二\n"))
+        code, _envelope, stderr = self.register("--paths", live)
+        self.assertEqual(0, code, stderr)
+
+        code, envelope, stderr = self.cache("rebuild")
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(1, envelope["data"]["entries"])
+        self.assertNotIn(deleted, self.read_cache()["files"])
+        self.assertIn(live, self.read_cache()["files"])
+
     def test_rebuild_excludes_recycle_bin(self):
         recycled = "raw/_回收站/2026-01-01-旧.md"
         self.write(recycled, fixtures.build_md("回收站内容\n"))
@@ -1214,7 +1373,7 @@ class RegisterDryRunTest(RegisterCase):
 
         code, envelope, stderr = self.register("--dry-run", "--paths", relative)
         self.assertEqual(0, code, stderr)
-        self.assertTrue(envelope["data"]["dry_run"])
+        self.assertEqual(DATA_KEYS, set(envelope["data"]))
         self.assertEqual(1, envelope["data"]["scanned"])
         self.assertEqual(1, len(envelope["data"]["added"]))
         self.assertEqual(0, len(self.ledger()["rows"]))
@@ -1284,6 +1443,87 @@ class RegisterCliTest(RegisterCase):
         self.assertFalse(envelope["ok"])
         self.assertEqual("path_outside_root", envelope["code"])
         self.assertEqual(before, _snapshot_tree(self.root))
+
+    def test_explicit_paths_skip_gitkeep_and_dotfiles(self):
+        hidden = "raw/documents/.隐藏.md"
+        keep = "raw/documents/.gitkeep"
+        self.write(hidden, fixtures.build_md("隐藏内容\n"))
+        self.write(keep, b"")
+        code, envelope, stderr = self.register("--paths", hidden, keep)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(0, envelope["data"]["scanned"])
+        self.assertEqual([], envelope["data"]["added"])
+        self.assertEqual([], self.ledger()["rows"])
+
+    def test_text_write_failure_is_isolated_per_file(self):
+        failing = "raw/documents/简报/2026-02-05-会失败.md"
+        good = "raw/documents/简报/2026-02-06-正常.md"
+        self.write(failing, fixtures.build_md("会失败的内容\n"))
+        self.write(good, fixtures.build_md("正常内容\n"))
+        original = register_docs._write_text
+
+        def write_or_fail(root, sha, text):
+            if "会失败" in text:
+                raise OSError("disk full")
+            return original(root, sha, text)
+
+        with unittest.mock.patch.object(
+            register_docs, "_write_text", side_effect=write_or_fail
+        ):
+            code, envelope, stderr = self.register("--paths", failing, good)
+        self.assertEqual(3, code, stderr)
+        self.assertEqual(
+            [failing], [item["path"] for item in envelope["data"]["failed"]]
+        )
+        self.assertEqual("text_write_failed", envelope["data"]["failed"][0]["code"])
+        self.assertEqual(
+            [good], [item["path"] for item in envelope["data"]["added"]]
+        )
+        ledger = self.ledger()
+        self.assertEqual(2, len(ledger["rows"]))
+        self.assertEqual("需人工处理", ledger["by_path"][failing]["消化状态"])
+        self.assertEqual("", ledger["by_path"][failing]["正文路径"])
+        self.assertTrue(ledger["by_path"][good]["正文路径"].startswith(".kb-text/"))
+
+    def test_render_rows_error_maps_to_ledger_invalid(self):
+        relative = "raw/documents/简报/2026-02-11-坏行.md"
+        self.write(relative, fixtures.build_md("坏行\n"))
+        with unittest.mock.patch.object(
+            register_docs.tsv,
+            "render_rows",
+            side_effect=tsv.LedgerError("ledger_invalid", "坏行"),
+        ):
+            code, envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(2, code, stderr)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("ledger_invalid", envelope["code"])
+        self.assertEqual([], self.ledger()["rows"], "不得提交半截台账")
+        self.assertFalse(
+            os.path.exists(os.path.join(self.root, ".kb-journal.json"))
+        )
+
+    def test_register_requires_schema(self):
+        self.remove(".kb-schema.md")
+        relative = "raw/documents/简报/2026-02-07-无配置.md"
+        self.write(relative, fixtures.build_md("无配置\n"))
+        before = _snapshot_tree(self.root)
+        code, envelope, _stderr = self.register("--paths", relative)
+        self.assertEqual(2, code)
+        self.assertEqual("schema_missing", envelope["code"])
+        self.assertEqual(before, _snapshot_tree(self.root))
+
+    def test_log_appends_second_run(self):
+        first = "raw/documents/简报/2026-02-08-日志一.md"
+        second = "raw/documents/简报/2026-02-09-日志二.md"
+        self.write(first, fixtures.build_md("日志一\n"))
+        self.write(second, fixtures.build_md("日志二\n"))
+        code, _envelope, stderr = self.register("--paths", first)
+        self.assertEqual(0, code, stderr)
+        code, _envelope, stderr = self.register("--paths", second)
+        self.assertEqual(0, code, stderr)
+        log = self.read_text(LOG_NAME)
+        self.assertEqual(2, log.count("register 成功 1 / 跳过 0 / 失败 0"))
+        self.assertLess(log.index(first), log.index(second))
 
     def test_paths_and_dir_are_mutually_exclusive(self):
         code, envelope, _stderr = self.register(

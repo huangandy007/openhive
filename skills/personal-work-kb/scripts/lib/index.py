@@ -18,7 +18,7 @@ import re
 
 from . import constants, fsops, journal, tsv
 
-INDEX_NAME = "index.md"
+INDEX_NAME = constants.INDEX_NAME
 UNMARKED = "未标注"
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S+08:00"
 _GENERATED_RE = re.compile(

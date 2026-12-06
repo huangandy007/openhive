@@ -109,7 +109,9 @@ python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --
 - `台账.tsv` 5 行（表头 + 4 条）；
 - `.kb-text/` 3 个 `.txt`（docx/xlsx/md）；PDF 无正文（`正文路径` 为空）；
 - `index.md` 计数为 4；
-- xlsx 的 `data.added[].title` 有表名摘要，`extract_text` 的 `sheets` 非空。
+- xlsx 的 `data.added[].title` 是**文件名去扩展名**（与 data-model §3.3 一致）；
+  表名摘要在该行 `正文路径` 指向的 `.kb-text` 正文里（`## 工作表：…`），
+  `extract_text` 的 `sheets` 非空。
 
 去重与失败隔离：
 
@@ -120,7 +122,8 @@ python scripts/register_docs.py --root "$KB" --paths "raw/documents/上级文件
 
 printf 'not a zip' > "$KB/raw/documents/上级文件/2026/坏.docx"
 python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --recursive
-# 期望退出 3，failed 1 条（坏.docx）；其余 unchanged 跳过；台账仍 4 行
+# 期望退出 3，failed 1 条（坏.docx）；其余 unchanged 跳过；
+# 台账 5 行（坏 docx 也写一行，消化状态=需人工处理）
 ```
 
 ---

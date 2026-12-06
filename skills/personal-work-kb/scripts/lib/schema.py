@@ -1,0 +1,76 @@
+"""读取并校验 ``.kb-schema.md``（contracts/skill-cli.md §0.5）。
+
+登记与缓存脚本都必须先过这道闸：文件缺失报 ``schema_missing``，
+JSON 非法 / 版本不是 1 / limits 不是正整数报 ``schema_invalid``。
+只依赖 Python 标准库。
+"""
+
+import json
+import os
+import re
+
+from . import constants, fsops
+
+JSON_BLOCK_RE = re.compile(
+    r"```json[ \t]*\r?\n(?P<body>.*?)\r?\n```", re.DOTALL
+)
+
+
+class SchemaError(Exception):
+    """``.kb-schema.md`` 缺失或结构非法。"""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def load(root):
+    """返回 ``(limits, units)``；不合法时抛 :class:`SchemaError`。"""
+    target = fsops.resolve_within(root, ".kb-schema.md")
+    if not os.path.isfile(target):
+        raise SchemaError("schema_missing", "找不到 .kb-schema.md，请先运行 init_kb.py")
+    with open(target, "rb") as handle:
+        raw = handle.read()
+    try:
+        content = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise SchemaError(
+            "schema_invalid", ".kb-schema.md 不是 UTF-8 编码：%s" % error
+        )
+    match = JSON_BLOCK_RE.search(content)
+    if match is None:
+        raise SchemaError("schema_invalid", ".kb-schema.md 缺少 json 代码块")
+    try:
+        payload = json.loads(match.group("body"))
+    except ValueError as error:
+        raise SchemaError("schema_invalid", ".kb-schema.md 的 json 无法解析：%s" % error)
+    if not isinstance(payload, dict):
+        raise SchemaError("schema_invalid", ".kb-schema.md 的 json 顶层必须是对象")
+    if payload.get("kb_schema_version") != constants.SCHEMA_VERSION:
+        raise SchemaError(
+            "schema_invalid",
+            "不支持的 kb_schema_version：%r" % (payload.get("kb_schema_version"),),
+        )
+
+    merged = dict(constants.SCHEMA_LIMITS)
+    limits = payload.get("limits")
+    if not isinstance(limits, dict):
+        raise SchemaError("schema_invalid", ".kb-schema.md 缺少 limits 对象")
+    for key, value in limits.items():
+        if key not in merged:
+            continue  # 未知键前向兼容
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise SchemaError(
+                "schema_invalid", "limits.%s 必须是正整数：%r" % (key, value)
+            )
+        merged[key] = value
+
+    units = payload.get("units", [])
+    if units is None:
+        units = []
+    if not isinstance(units, list) or any(
+        not isinstance(unit, str) for unit in units
+    ):
+        raise SchemaError("schema_invalid", ".kb-schema.md 的 units 必须是字符串列表")
+    return merged, [unit for unit in units if unit]
