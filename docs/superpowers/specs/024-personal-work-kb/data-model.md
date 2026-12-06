@@ -299,7 +299,7 @@ tags: [反诈, 宣传]
 ### 7.3 `wiki/topics/<slug>.md`
 
 frontmatter 增加 `topic: <规范名>`；正文必备：`核心观点`、`来源`、`关键概念`、`待解问题`。
-由来源编译带出的 topic/entity 才有 AUTO 托管块（每份来源一块）：
+topic/entity 页的 AUTO 托管块按来源 stem 一份；来源编译与 `--update-blocks` 合并都会产生：
 
 ```markdown
 <!-- AUTO:BEGIN source:<source-page-stem> -->
