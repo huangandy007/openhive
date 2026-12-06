@@ -14,8 +14,8 @@ dce97256cd77e201e8479afa1c74710dcf60cb8ddf223217326ad83b1a9f2a39  HERMES.md
 605d5d285a52c754969e59c73385a64b9f271a98fdc400005a39fafb578b0fbc  README.en.md
 78902af857bd238933bf2585cafd9f4ffb19b38bc6e33e34a8b4251f116df38d  README.md
 a3fb7ad6a83beb3378a592c4305f6ea9e20b6b6aadc698e80500a3fbc8704ffb  SKILL.md
-f45aa15aa7855e5260da0ef0246f8c1190ce76d43383784df8ec43afc402caf2  assets/graph-demo.gif
-754bb0e4f05c80625afe9cbc20ab8f33620a853f40f50da8cafd7647d650e58f  assets/graph-preview.png
+99af157fbea17def2b23bf670e0cbbf3a8d9dcc12a3cfae65f121e1a336efa9f  assets/graph-demo.gif
+9dd243242800dc50e1e4a4ebfef84aee23107ab64db35c6cccb67907114d75d5  assets/graph-preview.png
 3e6849627f74ff73c257a3ae1efb574015d94fc1035c05ec3c15805165efcbc4  deps/LICENSE-d3.txt
 8e3a3f82f59a60958f56ca08f445647c32a4733dc7ca6c2c46f6eb898471ab9c  deps/LICENSE-marked.txt
 7de658e2401fe36e2a3965a5a11a560d2fffe768194849718a4b58c75bf84bda  deps/LICENSE-purify.txt
@@ -50,7 +50,7 @@ f7a96a702331113ff708d210cf0210f731c8025bcc620c55eceda542663c16bd  designs/commun
 3ab15587b5f3f5c5136840b028d897d23477ff7cbf9e56d9d0f3850ebdc31de1  designs/graph-edge-legibility/graph-edge-treatments.html
 780821797e2d0af6706510a7d2443b731ce734e41e629a62a971b40e3589042d  designs/pr82-drawer-redesign/_d_meta.json
 975c76face91479527fe289093e51ef6fe7dae61359c9edd99fe215ceead12d1  designs/pr82-drawer-redesign/index.html
-e396ef7098d2bb39066d1f565d3bc0a4667b71ddbb6f90d043e32c8fd2c086b1  designs/pr82-drawer-redesign/preview.png
+29bf90a575d19b3a1ab4fe46da74234387a108931455af78989f9cb860066ae6  designs/pr82-drawer-redesign/preview.png
 94a024cbbcd8c216a127376ac7b32900c19154d8e676f9d7aae39be4fd380484  docs/adr/0001-select-pi-agent-not-vercel-ai-sdk-or-mastra.md
 99615e5438c9d0359fa5e63b65e15d02cbef29bdc4cf3b522ae0ab25bd9bd062  docs/adr/0002-conversation-center-not-graph-center.md
 c4bfdc207e71e1d74876f51c709ddf7eb3cc97d8048394a23a3c67022d29ffeb  docs/adr/0003-sse-not-websocket.md
@@ -110,8 +110,8 @@ e4e8894e6b48631aae3b617bcbd9f111aa6ddb4cb66d08abdc62095b8bb2c380  docs/archive/g
 664c8f1f084eb17e8039c0a9145c0447a86cc3833e565d410d52a4557b768fbd  docs/archive/graph/performance/2026-07-18-issue-282-post-migration-acceptance.md
 772f213053fe9ce2ae33c2ce04d104e52869b2ef2e1db6ef6e1e50e6354ac458  docs/archive/graph/performance/2026-07-18-issue-283-final-retirement-acceptance.md
 23d042ba2c7750931c92e78d886b524240a614f1b07c148e8ce660eb6f769549  docs/archive/graph/performance/artifacts/2026-06-18-phase-0-2/stage-4.5-offline-dense-wheel.json
-3aeca596db191fc1a47d728481f9e806366d69046b6deb15fb2d5221af014d89  docs/archive/graph/performance/artifacts/2026-06-18-phase-0-2/stage-4.5-offline-dense-wheel.png
-2cc8b84ccc891b555abe6910f3dfbc5d41ca9a8cddd5f0f9b41046cdff9b3384  docs/archive/graph/performance/artifacts/2026-06-18-phase-0-2/stage-4.5-offline-navigation.png
+c452ffacc69d5e772846826ec642cca09c58b491b0988abf2413cca97dbb6f6f  docs/archive/graph/performance/artifacts/2026-06-18-phase-0-2/stage-4.5-offline-dense-wheel.png
+ff5537848ae23fb882c7a2cf2a9b1be2925c299c022d4e01b2e5dee210f3c0c4  docs/archive/graph/performance/artifacts/2026-06-18-phase-0-2/stage-4.5-offline-navigation.png
 5dbfffe167230417fc146d4b73f4585d8d222568539bbea98f11da483c590579  docs/archive/graph/validation/path-identity-feasibility.mts
 b0602fb84b792edb426476dd892151d89d0292dcdff5186fcea6ffffa7f2b7d4  docs/archive/plans/2026-06-15-omp-tool-status-events-phased-plan.md
 8538c1fbd31a6ccd16bb72d6a00adaf975ba4a39c920368c4d579551ed95805f  docs/archive/plans/2026-06-15-omp-tool-status-events-progress.json
@@ -159,7 +159,7 @@ c7f6be5e8a21457121da8a3611179b4a1d894a5343a6f03423b21919f45da7cc  docs/archive/s
 fcdc7f2f2afbfa45ceacbff403f3414aa11d9a31e38c7b3f5483a1c804c3c5c5  docs/archive/superpowers/plans/2026-07-02-community-view-phase1.md
 941b4e3e157c90d54afc14e665c2df9c2e219642864db1b53aed051c41800968  docs/archive/superpowers/plans/2026-07-03-community-view-phase2-local-map.md
 fc5e550257e77e0cef02a89648bdd2f2375f4969c84661fc1663f392f303f4a3  docs/archive/superpowers/plans/2026-07-20-graph-id-collision-governance.md
-65eb73e8e7e0f6d586def8054fc955c75aa7cf59ed07ea76b68b5bfad91fa8a9  docs/archive/superpowers/plans/community-drawer-visual-standard-reference.png
+56285891221f60b95dc8f2e629e06698f2685b152845e9e37cc2589043eff43e  docs/archive/superpowers/plans/community-drawer-visual-standard-reference.png
 0145f2c33ae4be0d5d384f2a61e5484f72e05095cb510aeb21df65fd8c937756  docs/archive/superpowers/specs/2026-06-27-sigma-global-renderer-refactor-design.md
 a79976c6191303bc2e80dab11d9b355bef03984c5a27f3c57e3b167ac8fe197e  docs/archive/superpowers/specs/2026-06-28-unified-community-drawer-design.md
 989ea93d554c2993c406c3d62ea5fdf82901c1b358f1b29f9374124727da8a01  docs/archive/superpowers/specs/2026-06-30-community-drawer-visual-standard-design.md
@@ -175,7 +175,7 @@ e050d711506ca8ba7394840b91309ef2aea859b3542e5d493ca9a315cf6e2e03  docs/archive/s
 d1aa0406cc1b06aa99f2fa8a1355f52225cbe3ad6f7de59a1d297f2b332f8941  docs/archive/superpowers/specs/2026-07-11-workbench-http-routing-completion-audit-design.md
 d59d080b478ec06ee70dce119f2685a9a8715ea9b5e42beec71145e986ffec2e  docs/archive/superpowers/specs/2026-07-16-issue-159-graph-model-modules-design.md
 75dd071582da499b4fc93240914b9fac5e723a902f57fe3d2d1ab41223d0cb0e  docs/archive/superpowers/specs/2026-07-19-graph-id-collision-governance-design.md
-6be0d33ee5ea7663f8d84535c9f45f76409c84488f453fe120485b02363c7511  docs/archive/superpowers/specs/unified-community-drawer-v3-reference.png
+1518070ee29e2024f819408ec94a670acf90eac955c087170256eef5fca5e42d  docs/archive/superpowers/specs/unified-community-drawer-v3-reference.png
 fb51c3a623602be7c5358e5eb3c1b77769fc4017da3f3ffca7eadaf115e397cd  docs/contexts/skill-package/CONTEXT.md
 1942f93c34927d8c8eb8096cd05402292eb7221faf8bd4ce27b51e27654d5c3e  docs/design/oriental-atlas/DESIGN.md
 c729113345b719c829484b2b62537def538735503d6222f5e53b3dd5634290d5  docs/design/oriental-atlas/README.md

@@ -424,7 +424,6 @@ class LedgerTemplateTest(unittest.TestCase):
         self.assertEqual(expected, _canonical_bytes(_read_bytes("ledger.template.tsv")))
         raw = _canonical_bytes(_read_bytes("ledger.template.tsv"))
         self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "不得写 BOM")
-        self.assertNotIn(b"\r", raw)
         self.assertEqual(1, raw.count(b"\n"), "模板只能有表头一行")
         self.assertEqual(
             len(constants.LEDGER_COLUMNS), len(raw.split(b"\n")[0].split(b"\t"))

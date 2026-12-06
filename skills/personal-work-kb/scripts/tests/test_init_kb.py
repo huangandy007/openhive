@@ -368,10 +368,16 @@ class CrlfAssetTest(unittest.TestCase):
 
             for relative in init_kb.ASSET_COPIES:
                 path = os.path.join(root, *relative.split("/"))
+                template = os.path.join(
+                    init_kb.ASSETS_DIR, *init_kb.ASSET_COPIES[relative].split("/")
+                )
                 with self.subTest(target=relative):
                     with open(path, "rb") as handle:
                         data = handle.read()
+                    with open(template, "rb") as handle:
+                        expected = handle.read()
                     self.assertNotIn(b"\r", data, "CRLF 模板被原样复制进知识库")
+                    self.assertEqual(expected, data, "归一化改动了模板内容")
 
 
 if __name__ == "__main__":

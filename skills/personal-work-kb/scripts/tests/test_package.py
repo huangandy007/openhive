@@ -507,10 +507,39 @@ class FsopsTest(unittest.TestCase):
         self.assertEqual([], leftovers)
 
 
-def _canonical_sha256(data):
-    """按 LF 口径算哈希：检出时的 CRLF 不算快照改动。"""
-    canonical = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    return hashlib.sha256(canonical).hexdigest()
+def _index_blob_digests(root, prefix, relatives):
+    """按 Git index 中的 blob 字节算 sha256，不做任何行尾归一化。
+
+    检出时的 CRLF 是 Git 生成的，index/blob 始终保存仓库内容；二进制文件
+    也按原始字节校验（7 个 ``-text`` 快照含孤立 ``\\r``，归一化会改写哈希）。
+    """
+    request = "".join(":%s%s\n" % (prefix, item) for item in relatives).encode("utf-8")
+    result = subprocess.run(
+        ["git", "-C", root, "cat-file", "--batch"],
+        input=request,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            "git cat-file 失败：%s" % result.stderr.decode("utf-8", "replace")
+        )
+    data = result.stdout
+    position = 0
+    digests = {}
+    for relative in relatives:
+        newline = data.index(b"\n", position)
+        header = data[position:newline].split()
+        if len(header) < 3 or header[1] != b"blob":
+            raise AssertionError(
+                "git cat-file 未返回 blob：%r" % data[position:newline]
+            )
+        size = int(header[2])
+        start = newline + 1
+        content = data[start : start + size]
+        position = start + size + 1
+        digests[relative] = hashlib.sha256(content).hexdigest()
+    return digests
 
 
 def _tracked_snapshot_paths():
@@ -520,6 +549,7 @@ def _tracked_snapshot_paths():
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
     )
     if result.returncode != 0:
         raise AssertionError("git ls-files 失败：%s" % result.stderr)
@@ -535,12 +565,13 @@ class VendorManifestTest(unittest.TestCase):
     def test_fr_044_vendor_snapshot_matches_manifest(self):
         """FR-044: ``skills/llm-wiki/`` 快照只读，逐文件哈希必须与清单一致。
 
-        清单按 LF 口径生成，文件集合取 ``git ls-files``：既不受
-        ``core.autocrlf`` 检出影响，也不会把未跟踪/忽略的辅助文件算进来。
+        清单按 Git index 的 blob 字节生成，文件集合取 ``git ls-files``：
+        既不受 ``core.autocrlf`` 检出影响，也不会把未跟踪/忽略的辅助文件
+        算进来；二进制文件同样按原始字节校验。
         """
         if not os.path.isfile(VENDOR_MANIFEST):
             self.skipTest(
-                "vendor-manifest.sha256 缺失：%s（生成命令见 brief B 节）"
+                "vendor-manifest.sha256 缺失：%s（生成命令见 RELEASE.md）"
                 % VENDOR_MANIFEST
             )
         with open(VENDOR_MANIFEST, "r", encoding="utf-8") as handle:
@@ -571,29 +602,39 @@ class VendorManifestTest(unittest.TestCase):
         extra = sorted(set(actual) - set(paths))
         self.assertEqual([], missing + extra, "清单与快照文件集合不一致（缺/多）")
 
+        digests = _index_blob_digests(REPO_ROOT, "skills/llm-wiki/", actual)
         for digest, relative in entries:
             full = os.path.join(SNAPSHOT_DIR, *relative.split("/"))
             self.assertTrue(os.path.isfile(full), "清单中的文件不存在：%s" % relative)
-            with open(full, "rb") as handle:
-                real = _canonical_sha256(handle.read())
-            self.assertEqual(digest, real, "快照文件哈希不符（LF 口径）：%s" % relative)
+            self.assertEqual(
+                digest, digests[relative], "快照 blob 哈希不符：%s" % relative
+            )
 
-    def test_fr_044_manifest_hash_ignores_checkout_line_endings(self):
-        """FR-044: LF 与 CRLF 两种检出内容必须得到同一个清单哈希。"""
+    def test_fr_044_manifest_hash_reads_index_not_checkout(self):
+        """FR-044: 清单哈希取自 index/blob，CRLF 检出不改写它。"""
         with tempfile.TemporaryDirectory(prefix="pwk-eol-") as root:
-            lf = os.path.join(root, "lf.md")
-            crlf = os.path.join(root, "crlf.md")
-            with open(lf, "wb") as handle:
+            subprocess.run(
+                ["git", "init", "-q", root],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            path = os.path.join(root, "a.md")
+            with open(path, "wb") as handle:
                 handle.write(b"# title\n\nbody\n")
-            with open(crlf, "wb") as handle:
+            subprocess.run(
+                ["git", "-C", root, "add", "a.md"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            with open(path, "wb") as handle:
                 handle.write(b"# title\r\n\r\nbody\r\n")
-            with open(lf, "rb") as handle:
-                lf_digest = _canonical_sha256(handle.read())
-            with open(crlf, "rb") as handle:
-                crlf_digest = _canonical_sha256(handle.read())
-        self.assertEqual(lf_digest, crlf_digest)
+            with open(path, "rb") as handle:
+                self.assertIn(b"\r\n", handle.read(), "检出侧必须是 CRLF 才能验证")
+            digests = _index_blob_digests(root, "", ["a.md"])
         self.assertEqual(
-            hashlib.sha256(b"# title\n\nbody\n").hexdigest(), lf_digest
+            hashlib.sha256(b"# title\n\nbody\n").hexdigest(), digests["a.md"]
         )
 
 
