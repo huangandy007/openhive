@@ -18,6 +18,7 @@ journal，无法解析 / 版本或状态未知 ⇒ ``journal_unrecoverable`` 且
 
 import base64
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -378,3 +379,23 @@ def commit(root, op, entries):
     """
     prepare(root, op, entries)
     return apply(root)
+
+
+def write_entry(root, relative, data):
+    """把「整份写 ``relative``」构造成 journal write 条目（读旧内容做回滚备份）。"""
+    target = _entry_path(root, relative, "path")
+    try:
+        with open(target, "rb") as handle:
+            old = handle.read()
+    except FileNotFoundError:
+        old = None
+    return {
+        "kind": "write",
+        "path": relative,
+        "old_sha256": hashlib.sha256(old).hexdigest() if old is not None else None,
+        "old_content_b64": base64.b64encode(old).decode("ascii")
+        if old is not None
+        else None,
+        "new_sha256": hashlib.sha256(data).hexdigest(),
+        "new_content_b64": base64.b64encode(data).decode("ascii"),
+    }

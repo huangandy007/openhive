@@ -8,6 +8,12 @@
 SKILL_VERSION = "1.0.0"
 SCHEMA_VERSION = 1
 
+# 根目录固定文件名（T003/T005 欠账归一，避免各脚本另抄字面量）。
+LEDGER_NAME = "台账.tsv"
+CACHE_NAME = ".kb-cache.json"
+LOG_NAME = "log.md"
+INDEX_NAME = "index.md"
+
 # 台账 16 列（顺序固定，data-model §3.1 / contracts §1.1）。
 LEDGER_COLUMNS = (
     "标题",

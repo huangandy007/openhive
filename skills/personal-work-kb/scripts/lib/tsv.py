@@ -11,15 +11,17 @@
 """
 
 import datetime
+import json
 import re
 
 from . import constants, fsops
 
-LEDGER_NAME = "台账.tsv"
+LEDGER_NAME = constants.LEDGER_NAME
 TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%S+08:00"
 DATE_FORMAT = "%Y-%m-%d"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class LedgerError(ValueError):
@@ -98,17 +100,48 @@ def _load(root):
     return data_lines, rows, by_path
 
 
+def _read_cache_by_sha(root, by_path):
+    """从 ``.kb-cache.json`` 推导 ``{sha256: row}``；缺失/损坏一律返回空。
+
+    缓存**不是事实源**：这里只做索引，sha 是否可信由调用方对真实文件重算后决定。
+    """
+    try:
+        path = fsops.resolve_within(root, constants.CACHE_NAME)
+        with open(path, "rb") as handle:
+            payload = json.loads(handle.read().decode("utf-8"))
+    except (fsops.OutsideRoot, OSError, UnicodeDecodeError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return {}
+    files = payload.get("files")
+    if not isinstance(files, dict):
+        return {}
+    by_sha = {}
+    for relative, entry in files.items():
+        if not isinstance(relative, str) or not isinstance(entry, dict):
+            continue
+        sha = entry.get("sha256")
+        if not isinstance(sha, str) or _SHA256_RE.fullmatch(sha) is None:
+            continue
+        row = by_path.get(relative)
+        if row is not None:
+            by_sha.setdefault(sha, row)
+    return by_sha
+
+
 def read_ledger(root):
-    """读取台账，返回 ``{"header", "rows", "by_path"}``。
+    """读取台账，返回 ``{"header", "rows", "by_path", "by_sha"}``。
 
     ``rows`` 是按行序排列的字典列表（键为表头名）；``by_path`` 以唯一
-    ``原文路径`` 索引同一批字典。表头/列数不符抛 ``ledger_invalid``。
+    ``原文路径`` 索引同一批字典；``by_sha`` 由 ``.kb-cache.json`` 推导
+    （缺失或损坏时为空字典）。表头/列数不符抛 ``ledger_invalid``。
     """
     _, rows, by_path = _load(root)
     return {
         "header": list(constants.LEDGER_COLUMNS),
         "rows": rows,
         "by_path": by_path,
+        "by_sha": _read_cache_by_sha(root, by_path),
     }
 
 
@@ -164,6 +197,19 @@ def _new_timestamp():
 
 def _serialize(row):
     return "\t".join(_normalize_value(row[column]) for column in constants.LEDGER_COLUMNS)
+
+
+def render_rows(rows):
+    """把完整行列表序列化为台账字节（UTF-8 无 BOM、``\\n`` 结尾）。
+
+    供需要**单次 journal 提交**的批量脚本使用；逐行校验列集合与枚举，
+    不落盘。调用方负责把字节放进 journal 条目。
+    """
+    for row in rows:
+        _validate_row(row)
+    return (
+        "\n".join([_expected_header()] + [_serialize(row) for row in rows]) + "\n"
+    ).encode("utf-8")
 
 
 def _write(root, data_lines):
