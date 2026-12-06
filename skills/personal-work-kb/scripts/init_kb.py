@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""初始化个人业务知识库骨架（FR-001～FR-006、FR-036、FR-037、FR-040、FR-041）。
+
+调用形态::
+
+    python scripts/init_kb.py --root <项目根> --project-type private [--dry-run]
+
+约定（contracts/skill-cli.md §0、§1）：
+
+- stdout 只输出一个 JSON 信封；--root 不存在 ⇒ ``root_missing`` 退出 1；
+- 仅接受 ``--project-type private``，否则 ``not_private_project`` 退出 1；
+- 已存在知识库标记 ⇒ ``status=exists``、零写入、缺失项进 warning；
+- 已存在非知识库版 ``AGENTS.md`` ⇒ ``agents_conflict`` 退出 1、零写入；
+- 所有目标先 ``realpath`` 校验在根内（``fsops.resolve_within``），越界拒绝且不跟随；
+- 不覆盖任何已存在项；部分失败 ⇒ ``init_failed`` 退出 1，保留已创建项。
+
+只依赖 Python 标准库。
+"""
+
+import argparse
+import importlib
+import json
+import os
+import re
+import sys
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+SKILL_ROOT = os.path.dirname(SCRIPTS_DIR)
+if SKILL_ROOT not in sys.path:
+    sys.path.insert(0, SKILL_ROOT)
+
+from scripts.lib import constants, fsops, index  # noqa: E402
+
+ASSETS_DIR = os.path.join(SKILL_ROOT, "assets")
+
+# 模板文件 -> 初始化目标（逐字节复制；index.md / .kb-schema.md 等另行生成）。
+ASSET_COPIES = {
+    "AGENTS.md": "AGENTS.template.md",
+    "使用说明.md": "使用说明.template.md",
+    "purpose.md": "purpose.template.md",
+    "台账.tsv": "ledger.template.tsv",
+    "log.md": "log.template.md",
+    "工作区/_模板/文章.template.md": "工作区-模板/文章.template.md",
+    "工作区/_模板/方案.template.md": "工作区-模板/方案.template.md",
+    "工作区/_模板/简报.template.md": "工作区-模板/简报.template.md",
+}
+
+SCHEMA_JSON_BLOCK_RE = re.compile(r"```json\s*\n.*?\n```", re.DOTALL)
+
+
+def _read_agents_marker():
+    """从 T006 的 AGENTS 模板首行读取标记（唯一出处是模板，不另抄字面量）。"""
+    path = os.path.join(ASSETS_DIR, "AGENTS.template.md")
+    try:
+        with open(path, "rb") as handle:
+            first = handle.readline()
+    except OSError:
+        return ""
+    try:
+        return first.decode("utf-8-sig").rstrip("\r\n")
+    except UnicodeDecodeError:
+        return ""
+
+
+AGENTS_MARKER = _read_agents_marker()
+
+
+class UsageError(Exception):
+    """参数错误（映射 ``usage_error``，退出 2）。"""
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise UsageError(message)
+
+
+def _configure_stdout():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except (AttributeError, ValueError):  # 非 TextIOWrapper / 已关闭
+        pass
+
+
+def _emit(payload):
+    sys.stdout.write(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    )
+    sys.stdout.flush()
+
+
+def _success(message, data, warnings=None):
+    return {
+        "ok": True,
+        "code": "ok",
+        "message": message,
+        "data": data,
+        "warnings": warnings or [],
+        "errors": [],
+    }
+
+
+def _failure(code, message, data, exit_code, warnings=None, errors=None):
+    _emit(
+        {
+            "ok": False,
+            "code": code,
+            "message": message,
+            "data": data,
+            "warnings": warnings or [],
+            "errors": errors or [{"code": code, "message": message}],
+        }
+    )
+    return exit_code
+
+
+def resolve_target(root, relative):
+    """把项目相对路径解析为根内真实路径；越界抛 ``fsops.OutsideRoot``。"""
+    return fsops.resolve_within(root, relative)
+
+
+def probe_capabilities():
+    """按标准库可用性探测抽取能力（FR-040）。"""
+
+    def available(module):
+        try:
+            importlib.import_module(module)
+        except Exception:  # noqa: BLE001 - 探测失败即降级
+            return False
+        return True
+
+    zipfile_ok = available("zipfile")
+    xml_ok = available("xml.etree.ElementTree")
+    html_ok = available("html.parser")
+    office_ok = zipfile_ok and xml_ok
+    return {
+        "docx": office_ok,
+        "xlsx": office_ok,
+        "html": html_ok,
+        "pdf_metadata": True,
+    }
+
+
+def build_schema_bytes(created_at, capabilities):
+    """把 ``schema.template.md`` 的首个 json 块换成按 constants 生成的配置。"""
+    path = os.path.join(ASSETS_DIR, "schema.template.md")
+    with open(path, "r", encoding="utf-8") as handle:
+        template = handle.read()
+    payload = {
+        "kb_schema_version": constants.SCHEMA_VERSION,
+        "generator": "personal-work-kb",
+        "generator_version": constants.SKILL_VERSION,
+        "language": "zh-CN",
+        "created_at": created_at,
+        "project_type": "private",
+        "capabilities": capabilities,
+        "limits": constants.SCHEMA_LIMITS,
+    }
+    block = "```json\n%s\n```" % json.dumps(payload, ensure_ascii=False, indent=2)
+    replaced, count = SCHEMA_JSON_BLOCK_RE.subn(lambda _match: block, template, count=1)
+    if count != 1:
+        raise ValueError("schema.template.md 缺少 json 块")
+    return replaced.encode("utf-8")
+
+
+def _template_bytes(relative):
+    name = ASSET_COPIES[relative]
+    path = os.path.join(ASSETS_DIR, *name.split("/"))
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def build_file_bytes(relative, generated_at, capabilities):
+    """返回某个初始化目标应写入的字节（不落盘）。"""
+    if relative == "index.md":
+        return index.render_index([], generated_at=generated_at).encode("utf-8")
+    if relative == ".kb-schema.md":
+        return build_schema_bytes(generated_at, capabilities)
+    if relative == ".kb-cache.json":
+        cache = {"version": 1, "built_at": None, "files": {}}
+        return (json.dumps(cache, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
+    if relative == ".kb-text/.gitignore":
+        return b"*\n!.gitignore\n"
+    if relative.endswith("/.gitkeep"):
+        return b""
+    if relative in ASSET_COPIES:
+        return _template_bytes(relative)
+    raise ValueError("未知初始化文件: %s" % relative)
+
+
+def _directory_label(relative):
+    return relative + "/"
+
+
+def _first_line(path):
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.readline()
+    except OSError:
+        return None
+    try:
+        return raw.decode("utf-8-sig").rstrip("\r\n")
+    except UnicodeDecodeError:
+        return None
+
+
+def is_marked_agents(path):
+    """``AGENTS.md`` 首行是否为 T006 标记。"""
+    return bool(AGENTS_MARKER) and _first_line(path) == AGENTS_MARKER
+
+
+def detect_existing_marker(root):
+    """返回命中的知识库标记路径；无标记返回 ``None``。"""
+    for relative in (".kb-schema.md", "台账.tsv"):
+        if os.path.exists(resolve_target(root, relative)):
+            return relative
+    agents = resolve_target(root, "AGENTS.md")
+    if os.path.exists(agents) and is_marked_agents(agents):
+        return "AGENTS.md"
+    return None
+
+
+def inventory(root):
+    """扫描全部初始化目标，返回 ``(已存在, 缺失, warnings)``。"""
+    existing = []
+    missing = []
+    warnings = []
+    for relative in constants.INIT_DIRECTORIES:
+        label = _directory_label(relative)
+        try:
+            target = resolve_target(root, relative)
+        except fsops.OutsideRoot as error:
+            missing.append(label)
+            warnings.append(
+                {"code": "path_outside_root", "path": label, "message": str(error)}
+            )
+            continue
+        if os.path.exists(target):
+            existing.append(label)
+        else:
+            missing.append(label)
+            warnings.append(
+                {"code": "missing_item", "path": label, "message": "知识库缺少该目录"}
+            )
+    for relative in constants.INIT_FILE_TARGETS:
+        try:
+            target = resolve_target(root, relative)
+        except fsops.OutsideRoot as error:
+            missing.append(relative)
+            warnings.append(
+                {"code": "path_outside_root", "path": relative, "message": str(error)}
+            )
+            continue
+        if os.path.exists(target):
+            existing.append(relative)
+        else:
+            missing.append(relative)
+            warnings.append(
+                {"code": "missing_item", "path": relative, "message": "知识库缺少该文件"}
+            )
+    return existing, missing, warnings
+
+
+def preflight(root):
+    """在写入前解析全部目标；任一目标越界即抛 ``OutsideRoot``。"""
+    for relative in list(constants.INIT_DIRECTORIES) + list(constants.INIT_FILE_TARGETS):
+        resolve_target(root, relative)
+
+
+def plan(root):
+    """只计算将创建/保留的清单，不写任何文件。"""
+    created = []
+    kept = []
+    missing = []
+    warnings = []
+    for relative in constants.INIT_DIRECTORIES:
+        label = _directory_label(relative)
+        try:
+            target = resolve_target(root, relative)
+        except fsops.OutsideRoot as error:
+            missing.append(label)
+            warnings.append(
+                {"code": "path_outside_root", "path": label, "message": str(error)}
+            )
+            continue
+        (kept if os.path.exists(target) else created).append(label)
+    for relative in constants.INIT_FILE_TARGETS:
+        try:
+            target = resolve_target(root, relative)
+        except fsops.OutsideRoot as error:
+            missing.append(relative)
+            warnings.append(
+                {"code": "path_outside_root", "path": relative, "message": str(error)}
+            )
+            continue
+        (kept if os.path.exists(target) else created).append(relative)
+    return created, kept, missing, warnings
+
+
+def create(root, generated_at, capabilities):
+    """按 constants 顺序创建目录与文件；已存在项保留。"""
+    created = []
+    kept = []
+    missing = []
+    errors = []
+    for relative in constants.INIT_DIRECTORIES:
+        label = _directory_label(relative)
+        target = resolve_target(root, relative)
+        if os.path.exists(target):
+            kept.append(label)
+            continue
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError as error:
+            missing.append(label)
+            errors.append({"code": "init_failed", "path": label, "message": str(error)})
+            continue
+        created.append(label)
+    for relative in constants.INIT_FILE_TARGETS:
+        target = resolve_target(root, relative)
+        if os.path.exists(target):
+            kept.append(relative)
+            continue
+        try:
+            fsops.atomic_write(target, build_file_bytes(relative, generated_at, capabilities))
+        except (OSError, ValueError) as error:
+            missing.append(relative)
+            errors.append(
+                {"code": "init_failed", "path": relative, "message": str(error)}
+            )
+            continue
+        created.append(relative)
+    return created, kept, missing, errors
+
+
+def _data(status, created=None, kept=None, missing=None, degraded=False):
+    return {
+        "status": status,
+        "root": ".",
+        "created": created or [],
+        "kept": kept or [],
+        "missing": missing or [],
+        "schema_version": constants.SCHEMA_VERSION,
+        "generator_version": constants.SKILL_VERSION,
+        "degraded": degraded,
+    }
+
+
+def _parse(argv):
+    parser = _Parser(prog="init_kb.py", description="初始化个人业务知识库骨架")
+    parser.add_argument("--root", required=True, help="项目根（必须已存在）")
+    parser.add_argument("--project-type", help="仅接受 private")
+    parser.add_argument("--dry-run", action="store_true", help="只输出计划，不写文件")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    _configure_stdout()
+    try:
+        args = _parse(argv)
+    except UsageError as error:
+        return _failure("usage_error", str(error), {}, 2)
+
+    root = os.path.realpath(os.path.abspath(args.root))
+    if not os.path.isdir(root):
+        return _failure(
+            "root_missing",
+            "项目根不存在或不是目录：%s" % args.root,
+            {"path": args.root},
+            1,
+            errors=[
+                {"code": "root_missing", "path": args.root, "message": "项目根不存在或不是目录"}
+            ],
+        )
+
+    if args.project_type != "private":
+        return _failure(
+            "not_private_project",
+            "仅支持在私有项目中初始化（--project-type private）",
+            {"project_type": args.project_type},
+            1,
+            errors=[
+                {
+                    "code": "not_private_project",
+                    "message": "仅支持在私有项目中初始化，收到 --project-type=%r"
+                    % args.project_type,
+                }
+            ],
+        )
+
+    capabilities = probe_capabilities()
+    degraded = not all(capabilities.values())
+    warnings = []
+    if degraded:
+        warnings.append(
+            {
+                "code": "degraded",
+                "message": "缺少本地文档抽取能力，当前仅支持 md/txt",
+            }
+        )
+
+    try:
+        marker = detect_existing_marker(root)
+    except fsops.OutsideRoot as error:
+        return _failure("path_outside_root", str(error), {}, 1)
+
+    if marker is not None:
+        existing, missing, inventory_warnings = inventory(root)
+        warnings.extend(inventory_warnings)
+        _emit(
+            _success(
+                "知识库已存在",
+                _data("exists", kept=existing, missing=missing, degraded=degraded),
+                warnings,
+            )
+        )
+        return 0
+
+    try:
+        agents = resolve_target(root, "AGENTS.md")
+        if os.path.exists(agents) and not is_marked_agents(agents):
+            return _failure(
+                "agents_conflict",
+                "项目根已存在 AGENTS.md 且不是本技能生成",
+                {"path": "AGENTS.md"},
+                1,
+                errors=[
+                    {
+                        "code": "agents_conflict",
+                        "path": "AGENTS.md",
+                        "message": "项目根已存在 AGENTS.md 且不是本技能生成；不覆盖、不改名、不删除",
+                    }
+                ],
+            )
+        preflight(root)
+    except fsops.OutsideRoot as error:
+        return _failure("path_outside_root", str(error), {}, 1)
+
+    if args.dry_run:
+        created, kept, missing, plan_warnings = plan(root)
+        warnings.extend(plan_warnings)
+        _emit(
+            _success(
+                "将创建 %d 项" % len(created),
+                _data("planned", created, kept, missing, degraded),
+                warnings,
+            )
+        )
+        return 0
+
+    generated_at = index.now_timestamp()
+    created, kept, missing, errors = create(root, generated_at, capabilities)
+    data = _data("created", created, kept, missing, degraded)
+    if errors:
+        return _failure(
+            "init_failed",
+            "初始化未完全成功：%d 项失败" % len(errors),
+            data,
+            1,
+            warnings=warnings,
+            errors=errors,
+        )
+
+    _emit(_success("知识库已创建", data, warnings))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -81,6 +81,8 @@ stderr 只留 Python traceback（正常路径为空）。禁止在 stdout 打日
 | `internal_error` | 2 | 未捕获异常 |
 | `not_private_project` | 1 | `--project-type` 非 `private` |
 | `agents_conflict` | 1 | AGENTS.md 冲突 |
+| `root_missing` | 1 | `--root` 不存在或不是目录（零写入） |
+| `init_failed` | 1 | 初始化部分失败（已创建项保留，重跑幂等补齐） |
 | `ledger_invalid` | 2 | 表头/列数/枚举不合法 |
 | `commit_failed` | 4 | 写入失败，已回滚 |
 | `doc_not_found` | 1 | 台账无该行 |
