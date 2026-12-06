@@ -351,8 +351,23 @@ class TextFormatTest(_RootCase):
         self.assertEqual(0, code, envelope)
         data = envelope["data"]
         self.assertEqual("md", data["format"])
-        self.assertEqual("# 测试标题", data["title_hint"])
+        self.assertEqual("测试标题", data["title_hint"])
         self.assertEqual("# 测试标题\n正文第一段", self.extracted_text(envelope))
+
+    def test_title_hint_strips_markdown_heading_marker(self):
+        """M12: 行首 Markdown 标题标记（``#{1,6}`` + 可选空白）不进标题。"""
+        cases = (
+            ("raw/notes/一级.md", "# 工作简报\n正文\n", "工作简报"),
+            ("raw/notes/三级.md", "### 三级标题\n正文\n", "三级标题"),
+            ("raw/notes/无标记.md", "工作简报\n正文\n", "工作简报"),
+            ("raw/notes/纯井号.md", "#\n正文标题\n", "正文标题"),
+        )
+        for relative, text, expected in cases:
+            with self.subTest(relative=relative):
+                self.write(relative, text.encode("utf-8"))
+                code, envelope, _ = self.extract(relative)
+                self.assertEqual(0, code, envelope)
+                self.assertEqual(expected, envelope["data"]["title_hint"])
 
     def test_fr_012_txt_extracts_plain_text(self):
         self.write("工作区/草稿.txt", fixtures.build_txt("普通文本\n第二行\n"))

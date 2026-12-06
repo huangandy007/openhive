@@ -1049,6 +1049,14 @@ class RegisterMetadataTest(RegisterCase):
         ][0]
         self.assertEqual(["发文机关"], review["fields"])
 
+    def test_markdown_heading_title_is_stripped_in_ledger(self):
+        """M12: 首行 ``# 工作简报`` 登记后台账 ``标题`` 为 ``工作简报``。"""
+        relative = "raw/documents/简报/2026-03-12-工作简报.md"
+        self.write(relative, fixtures.build_md("# 工作简报\n正文内容。\n"))
+        code, envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("工作简报", self.row(relative)["标题"])
+
     def test_title_falls_back_to_filename_and_marks_review(self):
         relative = "raw/documents/简报/无标题.txt"
         self.write(relative, fixtures.build_txt(""))

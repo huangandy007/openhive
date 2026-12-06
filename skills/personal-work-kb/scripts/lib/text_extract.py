@@ -15,12 +15,14 @@ import html.parser
 import io
 import os
 import posixpath
+import re
 import xml.etree.ElementTree as ET
 import zipfile
 
 from . import constants
 
 TITLE_MAX_CHARS = 80
+MARKDOWN_HEADING_RE = re.compile(r"^#{1,6}\s*")
 
 # 二进制闸（移植 case-text.ts:45-58 的 ``怀疑二进制``）：
 # NUL 立即判二进制；其余控制字符（除 \t \n \r）按比例判，> 1% 才拒绝，
@@ -135,9 +137,9 @@ def _collapse_lines(raw):
 
 
 def title_hint_from_text(text, path):
-    """首个非空行，修剪后 ≤ 80 字；没有则回退文件名去扩展名。"""
+    """首个非空行去掉行首 Markdown 标题标记后 ≤ 80 字；没有则回退文件名去扩展名。"""
     for line in text.splitlines():
-        candidate = line.strip()
+        candidate = MARKDOWN_HEADING_RE.sub("", line.strip()).strip()
         if candidate:
             return candidate[:TITLE_MAX_CHARS]
     return filename_stem(path)
