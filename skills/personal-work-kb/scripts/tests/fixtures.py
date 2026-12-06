@@ -5,7 +5,9 @@
 ``word/document.xml`` 等部件，xlsx 含 workbook / rels / sharedStrings / worksheets。
 """
 
+import argparse
 import io
+import json
 import os
 import zipfile
 from xml.sax.saxutils import escape
@@ -329,3 +331,81 @@ def write_bytes(path, data):
     with open(path, "wb") as handle:
         handle.write(data)
     return path
+
+
+QUICKSTART_DOCS = (
+    ("通知.docx", lambda: build_docx(["关于做好反诈宣传工作的通知", "请各单位做好反诈宣传工作。"])),
+    ("统计.xlsx", build_xlsx),
+    ("简报.md", lambda: build_md("# 工作简报\n本周反诈宣传有序推进。\n")),
+    ("扫描.pdf", build_pdf),
+)
+
+QUICKSTART_SYNTHESIS = {
+    "title": "反诈工作汇编",
+    "format": "report",
+    "confirm_sources": True,
+    "sources": ["台账.tsv"],
+    "sections": {
+        "来源集": "补充说明：来源为台账登记的通知。",
+        "正文": "- 要求各单位做好反诈宣传工作。",
+        "待核实": "无",
+    },
+}
+
+QUICKSTART_SESSION = {
+    "title": "一次会话结晶",
+    "confirm_summary": True,
+    "sources": ["台账.tsv"],
+    "sections": {
+        "背景": "围绕反诈宣传工作整理材料。",
+        "核心洞见": "- 反诈宣传需要各警种协同。",
+        "关键决策与原因": "- 先汇编上级通知，再形成工作简报。",
+        "出处": "- 台账.tsv",
+        "后续": "补充本年度宣传数据。",
+    },
+}
+
+
+def write_quickstart_fixtures(docs_dir, json_dir):
+    """把 quickstart 需要的 6 个夹具写到两个目录，返回绝对路径列表。
+
+    - ``docs_dir``：``通知.docx`` / ``统计.xlsx`` / ``简报.md`` / ``扫描.pdf``；
+    - ``json_dir``：``synthesis-min.json`` / ``session-min.json``。
+
+    内容全部由本模块的内存构造器生成（不提交二进制夹具）。PDF 只要求是最小
+    合法占位；登记阶段只记录元数据，不解析正文。
+    """
+    os.makedirs(docs_dir, exist_ok=True)
+    os.makedirs(json_dir, exist_ok=True)
+    paths = []
+    for name, builder in QUICKSTART_DOCS:
+        paths.append(write_bytes(os.path.join(docs_dir, name), builder()))
+    for name, payload in (
+        ("synthesis-min.json", QUICKSTART_SYNTHESIS),
+        ("session-min.json", QUICKSTART_SESSION),
+    ):
+        paths.append(
+            write_bytes(
+                os.path.join(json_dir, name),
+                (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode(
+                    "utf-8"
+                ),
+            )
+        )
+    return paths
+
+
+def _main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="生成 quickstart 夹具（docx/xlsx/md/pdf + 汇编/结晶 JSON）"
+    )
+    parser.add_argument("--docs-dir", required=True, help="文档夹具输出目录")
+    parser.add_argument("--json-dir", required=True, help="JSON 夹具输出目录")
+    args = parser.parse_args(argv)
+    for path in write_quickstart_fixtures(args.docs_dir, args.json_dir):
+        print(path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

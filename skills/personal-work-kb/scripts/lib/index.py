@@ -2,7 +2,8 @@
 
 - :func:`render_index` 是**唯一渲染器**：重建与体检必须复用同一函数，
   否则「手改 / 计数漂移」可能被两套口径同时放过；
-- 计数口径：在库 = ``状态 != 已删除``；``已删除`` 单列，不计入总数与分类；
+- 计数口径：在库 = :func:`scripts.lib.tsv.is_live_row`（``状态 != 已删除``
+  且原文路径不在回收站前缀下）；``已删除`` 单列，不计入总数与分类；
 - 分类表按 :mod:`constants` 的枚举顺序输出全部类别（含 0 计数）；
   年度按数字升序、警种按名称排序，二者都把 ``未标注`` 放最后；
 - ``生成时间`` 行由调用方传入：``--check`` 用盘上已有时间重渲染以保持幂等，
@@ -52,7 +53,7 @@ def compute_counts(rows):
     返回 ``total`` / ``deleted`` / ``digest`` / ``types`` / ``years`` /
     ``units`` / ``classifications``；字典顺序即渲染顺序。
     """
-    in_library = [row for row in rows if row["状态"] != "已删除"]
+    in_library = tsv.live_rows(rows)
     counts = {
         "total": len(in_library),
         "deleted": len(rows) - len(in_library),
@@ -155,7 +156,7 @@ def render_index(rows, generated_at=None):
     if generated_at is None:
         generated_at = now_timestamp()
     counts = compute_counts(rows)
-    in_library = [row for row in rows if row["状态"] != "已删除"]
+    in_library = tsv.live_rows(rows)
 
     lines = [
         "# 知识库索引",

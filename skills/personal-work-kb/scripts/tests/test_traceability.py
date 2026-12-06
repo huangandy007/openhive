@@ -1,18 +1,21 @@
-"""FR-046 追溯护栏：全部测试源码里 FR-001～FR-046 每条至少出现一次。
+"""FR-046 追溯护栏：每条 FR-001～FR-046 至少有一个**用例方法名**含该编号。
 
 T001 落地时**故意为红**：真实覆盖全部 FR 的用例只会随各实现任务逐步出现。
 不要在实现任务里为了转绿而补假用例——转绿只能由真实覆盖该 FR 的用例完成。
 
+判据是方法名（``def test_...``），不是注释/正文里顺带提到编号：后者会让
+「同一文件里写过 FR-XXX」冒充覆盖（LEARNINGS #005-18 / #006-22）。
 扫描对象是 ``scripts/tests/*.py``（排除本文件自身，避免自我满足）。
 """
 
+import ast
 import os
 import re
 import unittest
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 SELF_PATH = os.path.abspath(__file__)
-FR_PATTERN = re.compile(r"\bFR-(\d{3})\b")
+NAME_FR_PATTERN = re.compile(r"(?i)fr[_-]?(\d{3})(?!\d)")
 EXPECTED = {"FR-%03d" % number for number in range(1, 47)}
 
 
@@ -26,12 +29,22 @@ def _test_source_files():
         yield path
 
 
+def _test_method_names(path):
+    """返回文件里所有 ``test`` 开头的方法名（只认定义名，不认注释）。"""
+    with open(path, "rb") as handle:
+        tree = ast.parse(handle.read(), filename=path)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test"):
+                yield node.name
+
+
 def missing_fr_references():
-    """返回 ``FR-001～FR-046`` 中尚未被任何测试源码引用的编号（已排序）。"""
+    """返回 ``FR-001～FR-046`` 中尚无任何用例方法名携带的编号（已排序）。"""
     found = set()
     for path in _test_source_files():
-        with open(path, "r", encoding="utf-8") as handle:
-            for match in FR_PATTERN.findall(handle.read()):
+        for name in _test_method_names(path):
+            for match in NAME_FR_PATTERN.findall(name):
                 found.add("FR-" + match)
     return sorted(EXPECTED - found)
 

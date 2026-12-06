@@ -245,12 +245,17 @@ class SchemaCheckTest(LintTestBase):
         self.assertNotIn("SCHEMA_MISSING", codes)
 
     def test_fr_033_schema_missing_text_format_prints_findings_then_exits_2(self):
-        """I1: --format text 也先打印 findings，再以退出码 2 结束。"""
+        """I1/M1: --format text 只输出文本（含 code/message），不追加 JSON 信封。"""
         self.remove(".kb-schema.md")
         code, text, _stderr = self.run_lint("--format", "text")
         self.assertEqual(2, code)
         self.assertIn("SCHEMA_MISSING", text)
         self.assertIn("error", text)
+        self.assertIn("schema_missing", text)
+        self.assertFalse(
+            any(line.startswith("{") for line in text.splitlines()),
+            "text 模式不得混入 JSON 信封：\n%s" % text,
+        )
 
 
 class DocumentCheckTest(LintTestBase):
@@ -314,6 +319,45 @@ class DocumentCheckTest(LintTestBase):
         codes = self.codes()
         self.assertNotIn("LEDGER_PATH_MISSING", codes)
         self.assertNotIn("PAGE_MISSING", codes)
+
+    def test_fr_033_recycle_row_with_archived_status_is_not_live(self):
+        """状态=归档 但原文路径在回收站前缀下，不算 live（不报路径缺失）。"""
+        self.write_ledger(
+            [
+                _row(
+                    状态="归档",
+                    存放位置="回收站",
+                    原文路径="raw/_回收站/20261206/归档旧文件.md",
+                    摘要页="",
+                    消化状态="已登记",
+                )
+            ]
+        )
+        self.assertNotIn("LEDGER_PATH_MISSING", self.codes())
+
+    @unittest.skipUnless(sys.platform == "win32", "大小写不敏感只在 Windows 成立")
+    def test_fr_033_recycle_prefix_is_case_insensitive_on_windows(self):
+        self.write_ledger(
+            [
+                _row(
+                    标题="小写回收站",
+                    状态="归档",
+                    存放位置="回收站",
+                    原文路径="raw/_回收站/20261206/小写.md",
+                    摘要页="",
+                    消化状态="已登记",
+                ),
+                _row(
+                    标题="大写回收站",
+                    状态="归档",
+                    存放位置="回收站",
+                    原文路径="Raw/_回收站/20261206/大写.md",
+                    摘要页="",
+                    消化状态="已登记",
+                ),
+            ]
+        )
+        self.assertNotIn("LEDGER_PATH_MISSING", self.codes())
 
     def test_fr_033_file_unregistered_warning(self):
         """FR-033: raw/、工作区/ 下支持格式且无台账行 ⇒ FILE_UNREGISTERED warning。"""

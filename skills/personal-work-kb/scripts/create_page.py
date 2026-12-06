@@ -451,9 +451,9 @@ def _normalize_source_path(root, value, ledger, errors):
         return None
     relative = os.path.relpath(target, root).replace(os.sep, "/")
     row = ledger["by_path"].get(relative)
-    if row is None or row.get("状态") == "已删除":
+    if row is None or not tsv.is_live_row(row):
         errors.append(
-            _error("source_not_found", "来源不在台账中（或已删除）：%r" % value)
+            _error("source_not_found", "来源不在台账中（或已删除/在回收站）：%r" % value)
         )
         return None
     return relative, row
@@ -949,6 +949,20 @@ def _render_log(old_text, now, page_relative):
     return old_text + "\n## %s compile %s\n" % (now, page_relative)
 
 
+def _classification_reminders(row):
+    """编译前密级提醒（FR-017）；只提醒、不阻断登记/编译。"""
+    level = row.get("密级", "")
+    if level in constants.MARKED_CLASSIFICATIONS:
+        message = "该文件标注为 %s 级，请确认是否允许进入知识库" % level
+        code = "classification_marked"
+    elif level in ("", "未标注"):
+        message = "该文件未标注密级，请人工确认后再流转"
+        code = "classification_unmarked"
+    else:
+        return []
+    return [{"path": row["原文路径"], "code": code, "message": message}]
+
+
 def _journal_exit(error):
     if error.code == "path_outside_root":
         return 1
@@ -1250,6 +1264,7 @@ def _execute(argv):
                     "path": page_relative,
                     "kind": "source",
                     "journal": "committed",
+                    "reminders": _classification_reminders(row),
                 },
             )
         )

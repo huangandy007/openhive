@@ -109,8 +109,14 @@ def _check_b64(entry, field, nullable):
         raise _invalid("%s 不是合法 base64：%s" % (field, error))
 
 
-def _validate_entry(root, entry):
-    """校验一条 journal 条目并返回副本；不合法抛 ``journal_invalid``。"""
+def _validate_entry(root, entry, check_move_target=True):
+    """校验一条 journal 条目并返回副本；不合法抛 ``journal_invalid``。
+
+    ``check_move_target`` 只在 ``prepare`` 时开启：move 的目标必须尚不存在，
+    否则拒绝提交（不覆盖既有文件）。``apply`` / ``recover`` 重读 journal 时关掉
+    ——此时目标存在可能正是崩溃前已完成的移动，交给 apply 的 TOCTOU 检查或
+    回滚逻辑处理。
+    """
     if not isinstance(entry, dict):
         raise _invalid("条目必须是对象：%r" % (entry,))
     kind = entry.get("kind")
@@ -129,7 +135,11 @@ def _validate_entry(root, entry):
         _check_b64(entry, "new_content_b64", nullable=False)
     elif kind == "move":
         _entry_path(root, entry["move_from"], "move_from")
-        _entry_path(root, entry["move_to"], "move_to")
+        target = _entry_path(root, entry["move_to"], "move_to")
+        if check_move_target and os.path.lexists(target):
+            raise _invalid(
+                "move 目标已存在（target_exists）：%r" % entry["move_to"]
+            )
         _check_sha(entry, "old_sha256", nullable=False)
     else:  # delete
         _entry_path(root, entry["path"], "path")
@@ -248,8 +258,8 @@ def _rollback_entry(root, entry):
     elif kind == "move":
         source = _entry_path(root, entry["move_from"], "move_from")
         target = _entry_path(root, entry["move_to"], "move_to")
-        if not os.path.exists(target) and os.path.exists(source):
-            return  # 移动未发生
+        if os.path.exists(source):
+            return  # 源仍在 ⇒ 移动未发生（含 TOCTOU 目标被抢注）
         directory = os.path.dirname(source)
         if directory:
             os.makedirs(directory, exist_ok=True)
@@ -304,9 +314,12 @@ def _read_journal(root):
     return payload
 
 
-def _checked_entries(root, payload):
+def _checked_entries(root, payload, check_move_target=False):
     try:
-        return [_validate_entry(root, entry) for entry in payload["entries"]]
+        return [
+            _validate_entry(root, entry, check_move_target=check_move_target)
+            for entry in payload["entries"]
+        ]
     except JournalError as error:
         raise _unrecoverable("journal 条目不合法：%s" % error)
 
@@ -332,6 +345,14 @@ def apply(root):
     entries = _checked_entries(root, payload)
     for index, entry in enumerate(entries):
         try:
+            if entry["kind"] == "move":
+                target = _entry_path(root, entry["move_to"], "move_to")
+                if os.path.lexists(target):
+                    # prepare 与 apply 之间目标被抢注：不覆盖，走回滚。
+                    raise RuntimeError(
+                        "move 目标已存在（target_exists）：%r"
+                        % entry["move_to"]
+                    )
             _apply_entry(root, entry)
         except Exception as error:
             rollback_errors = _rollback(root, entries[: index + 1])

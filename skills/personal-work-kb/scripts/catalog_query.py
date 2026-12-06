@@ -455,6 +455,9 @@ def _execute(argv):
             row
             for row in ledger["rows"]
             if _row_passes(row, args, statuses)
+            # 未显式给 --status 时按统一 live 口径排除回收站行；
+            # 显式列出状态（如「已删除」）时尊重用户的显式选择。
+            and (args.status is not None or tsv.is_live_row(row))
         ]
         matches = [
             match

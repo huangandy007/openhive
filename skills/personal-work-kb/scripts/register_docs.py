@@ -321,6 +321,15 @@ def _classification(text, relative, reminders):
     head = (text or "")[:2000]
     for level in CLASSIFICATION_ORDER:
         if level in head:
+            if level in constants.MARKED_CLASSIFICATIONS:
+                reminders.append(
+                    {
+                        "path": relative,
+                        "code": "classification_marked",
+                        "message": "该文件标注为 %s 级，请确认是否允许进入知识库"
+                        % level,
+                    }
+                )
             return level
     reminders.append(
         {
@@ -503,14 +512,6 @@ def _changed_fields(old, new, sha_changed=True):
     return changed
 
 
-def _live_row(row):
-    """台账里仍参与去重的行：未删除、且不在回收站。"""
-    return (
-        row["状态"] != "已删除"
-        and not row["原文路径"].startswith(constants.RECYCLE_PREFIX)
-    )
-
-
 def _sha_map(root, rows, by_sha, limits):
     """SHA -> 原文路径，用于跨路径去重。
 
@@ -522,20 +523,20 @@ def _sha_map(root, rows, by_sha, limits):
     mapping = {}
     known_paths = set()
     for row in rows:
-        if not _live_row(row):
+        if not tsv.is_live_row(row):
             continue
         sha = _sha_from_text_path(row["正文路径"])
         if sha is not None:
             mapping.setdefault(sha, row["原文路径"])
             known_paths.add(row["原文路径"])
     for sha, row in by_sha.items():
-        if _live_row(row):
+        if tsv.is_live_row(row):
             mapping.setdefault(sha, row["原文路径"])
             known_paths.add(row["原文路径"])
 
     for row in rows:
         relative = row["原文路径"]
-        if not _live_row(row) or relative in known_paths:
+        if not tsv.is_live_row(row) or relative in known_paths:
             continue
         try:
             target = fsops.resolve_within(root, relative)

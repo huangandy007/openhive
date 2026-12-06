@@ -251,7 +251,7 @@ class DerivedPageTestBase(unittest.TestCase):
 
 
 class SynthesisPageTest(DerivedPageTestBase):
-    def test_confirm_sources_missing_or_false_is_rejected_without_writes(self):
+    def test_fr_031_confirm_sources_missing_or_false_is_rejected_without_writes(self):
         for index, value in enumerate((None, False, 1, "true")):
             with self.subTest(confirm=value):
                 payload = _synthesis_payload(title="确认用例-%d" % index)
@@ -322,7 +322,7 @@ class SynthesisPageTest(DerivedPageTestBase):
 
         self.assert_success_side_effects(before_base, before_log, path)
 
-    def test_all_five_formats_are_accepted(self):
+    def test_fr_032_all_five_formats_are_accepted(self):
         """FR-032：report / compare / timeline / annual / writing-reference。"""
         for value in FORMATS:
             with self.subTest(format=value):
@@ -769,7 +769,7 @@ class SessionPageTest(DerivedPageTestBase):
         front, _body = frontmatter.parse(self.read_text(envelope["data"]["path"]))
         self.assertEqual("INFERRED", front["confidence"])
 
-    def test_sources_are_exactly_and_only_the_explicit_input(self):
+    def test_fr_035_sources_are_exactly_and_only_the_explicit_input(self):
         """库内有会话转录文件，但未列入 sources ⇒ 不进入页面；空 sources 亦不报成功。"""
         code, envelope, _ = self.run_page(
             _session_payload(sources=[DOC_PATH]), "--kind", "session"

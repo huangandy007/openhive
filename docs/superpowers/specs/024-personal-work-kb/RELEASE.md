@@ -43,14 +43,14 @@
 
 ## 1. 发布前置检查清单
 
-发布人执行 `create_skill_draft` **之前**逐项打勾。前 6 项已于 2026-12-06 在 HEAD
-`3c81599b3d` 本地实测；第 7–8 项只能在发布时执行，保持未勾选。
+发布人执行 `create_skill_draft` **之前**逐项打勾。前 6 项已于 2026-12-06 在最终复核修复轮
+（BASE `4c343e7716` + 本修复）本地实测；第 7–8 项只能在发布时执行，保持未勾选。
 
-- [x] **13 个 Python 测试文件全绿**：`cd skills/personal-work-kb && timeout 300 python -m unittest discover -s scripts/tests -v`
-      → `Ran 469 tests` / `OK`（20.079s，无 skip）。
+- [x] **13 个 Python 测试文件全绿**：逐个 `timeout 300 python -m unittest scripts.tests.<file>`
+      → 13 个文件全部 `OK`，合计 `Ran 486 tests`（无 skip）。
 - [x] **追溯 46/46**：`test_traceability.TraceabilityTest.test_every_functional_requirement_has_a_test_reference`
-      在套件中通过；`FR-001`～`FR-046` 每条至少一个用例引用
-      （`test_package.TraceabilityGateTest` 另断言 `missing_fr_references() == []`）。
+      在套件中通过，判据是 **`def test...` 方法名**含 `fr_NNN`/`FR-NNN`（不再认注释）；
+      `test_package.TraceabilityGateTest` 另断言 `missing_fr_references() == []`。
 - [x] **`vendor-manifest.sha256` 881 行校验通过**：行数实测 881；
       `test_package.VendorManifestTest` 校验 `skills/llm-wiki/` 快照逐文件哈希，包测试全绿无 skip。
 - [x] **零平台源码改动**：`git diff --stat packages/ skills/llm-wiki/` 输出为空。
@@ -260,6 +260,10 @@ P1–P10 全部通过才算发布验收完成；任一失败按 §5 处理并记
 | P1–P10 探针（§4） | **未跑** | 同上 + 私有测试项目已启用技能；内核/真栈浏览器 |
 | 回滚演练（§5.3） | **未跑** | 已发布版本 + 可回滚的 git tag/commit；真栈；作者 + 管理员账号 |
 | 打 tag（回滚点） | **未打** | 发布完成并经授权后，在发布提交上打 tag；本次无授权/无发布，未创建 |
+| 根 `bun run lint` | **实跑失败（既有平台基线，非本 feature 改动）** | 2026-12-06 在 worktree 实跑：`Found 9991 warnings and 32 errors.` / `error: script "lint" exited with code 1`；错误集中在 `packages/app/e2e/**` 等既有 TS 文件 |
+| 根 `bun run typecheck` | **实跑失败（既有平台基线，非本 feature 改动）** | 2026-12-06 实跑：`Tasks: 29 successful, 32 total` / `Failed: @opencode-ai/enterprise#typecheck`；另有 `@opencode-ai/console-app` 报找不到 `bun:test` / `vite` 等模块（TS2307） |
+| 受影响包 `bun test`（零回归证明） | **未跑** | 需先让上述 `lint`/`typecheck` 基线恢复或按 CI 口径单独执行 |
 
-**当前可确认的事实**：包本身通过了本地全部门禁（§1 前 6 项）；发布链路与运行期行为
-（assetId、资产状态、tag、P1–P10、回滚）**一律未验证**。发布前请按 §1–§5 在真栈逐项执行并回填。
+**当前可确认的事实**：包本身的 Python 门禁已通过（§1 前 6 项）；根 `lint`/`typecheck` 实跑失败，
+不得声称通过；发布链路与运行期行为（assetId、资产状态、tag、P1–P10、回滚）**一律未验证**。
+发布前请按 §1–§5 在真栈逐项执行并回填。

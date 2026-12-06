@@ -475,6 +475,32 @@ class RenderIndexTest(LedgerTestCase):
         )
 
 
+    def test_recycle_bin_row_is_not_counted_as_live(self):
+        """状态非已删除但原文路径在回收站前缀下 ⇒ 不计入总数。"""
+        normal = dict(ROW_ONE, 原文路径="raw/documents/方案计划/在库.md")
+        recycle = dict(
+            ROW_ONE,
+            状态="归档",
+            存放位置="回收站",
+            原文路径="raw/_回收站/20261206/旧.md",
+        )
+        counts = index.compute_counts([normal, recycle])
+        self.assertEqual(1, counts["total"])
+        text = index.render_index([normal, recycle], generated_at=GENERATED_AT)
+        self.assertIn("| 文档总数 | 1 |", text)
+
+    @unittest.skipUnless(sys.platform == "win32", "大小写不敏感只在 Windows 成立")
+    def test_recycle_prefix_comparison_is_case_insensitive_on_windows(self):
+        normal = dict(ROW_ONE, 原文路径="raw/documents/方案计划/在库.md")
+        recycle = dict(
+            ROW_ONE,
+            状态="归档",
+            存放位置="回收站",
+            原文路径="Raw/_回收站/20261206/旧.md",
+        )
+        self.assertEqual(1, index.compute_counts([normal, recycle])["total"])
+
+
 class RebuildIndexCliTest(LedgerTestCase):
     """FR-010：rebuild_index.py 的 --check / --write 与 journal 提交。"""
 
@@ -732,7 +758,7 @@ class RegisterCase(LedgerTestCase):
 
 
 class RegisterDedupTest(RegisterCase):
-    def test_same_content_different_filenames_adds_one_row(self):
+    def test_fr_013_same_content_different_filenames_adds_one_row(self):
         """FR-013: 同一内容重复入库被识别并跳过，只保留一行。"""
         first = "raw/documents/简报/2026-01-01-甲.md"
         second = "raw/documents/简报/2026-01-02-乙.md"
@@ -907,7 +933,7 @@ class RegisterDedupTest(RegisterCase):
 
 
 class RegisterCorruptTest(RegisterCase):
-    def test_corrupt_docx_does_not_block_batch_and_exits_3(self):
+    def test_fr_014_corrupt_docx_does_not_block_batch_and_exits_3(self):
         """FR-014: 单个文件失败不阻塞整批，报告成功/跳过/失败与原因。"""
         good = "raw/documents/简报/2026-01-06-好.md"
         bad = "raw/documents/上级文件/2026-01-07-坏.docx"
@@ -1125,7 +1151,49 @@ class RegisterMetadataTest(RegisterCase):
                 self.assertEqual(0, code, stderr)
                 self.assertEqual(expected, self.row(relative)["密级"])
 
-    def test_invalid_filename_date_is_left_empty_and_marked(self):
+    def test_fr_017_marked_classification_adds_reminder_without_blocking(self):
+        """命中绝密/机密/秘密时登记成功，并在 reminders 里给出密级提醒。"""
+        for level in ("绝密", "机密", "秘密"):
+            relative = "raw/documents/简报/2026-02-01-%s.md" % level
+            with self.subTest(level=level):
+                self.write(relative, fixtures.build_md("密级：%s\n" % level))
+                code, envelope, stderr = self.register("--paths", relative)
+                self.assertEqual(0, code, stderr)
+                self.assertTrue(envelope["ok"])
+                self.assertEqual(level, self.row(relative)["密级"])
+                marked = [
+                    item
+                    for item in envelope["data"]["reminders"]
+                    if item["code"] == "classification_marked"
+                    and item["path"] == relative
+                ]
+                self.assertEqual(1, len(marked), envelope["data"]["reminders"])
+                self.assertEqual(
+                    "该文件标注为 %s 级，请确认是否允许进入知识库" % level,
+                    marked[0]["message"],
+                )
+
+    def test_unmarked_classification_still_adds_unmarked_reminder(self):
+        """未标注时保持原提醒，登记成功（FR-017 不阻断）。"""
+        relative = "raw/documents/简报/2026-02-02-未标注.md"
+        self.write(relative, fixtures.build_md("普通正文\n"))
+        code, envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("未标注", self.row(relative)["密级"])
+        unmarked = [
+            item
+            for item in envelope["data"]["reminders"]
+            if item["code"] == "classification_unmarked"
+            and item["path"] == relative
+        ]
+        self.assertEqual(1, len(unmarked), envelope["data"]["reminders"])
+        self.assertEqual([], [
+            item
+            for item in envelope["data"]["reminders"]
+            if item["code"] == "classification_marked"
+        ])
+
+    def test_fr_009_invalid_filename_date_is_left_empty_and_marked(self):
         """FR-009: 无法确定的日期留空并标「需复核」，不编造。"""
         relative = "raw/documents/简报/通知2026-13-45.md"
         self.write(relative, fixtures.build_md("日期非法\n"))
@@ -1193,7 +1261,7 @@ class RegisterFormatsTest(RegisterCase):
 
 
 class RegisterBatchTest(RegisterCase):
-    def test_twenty_mixed_fixtures_register_in_one_batch(self):
+    def test_fr_007_twenty_mixed_fixtures_register_in_one_batch(self):
         files = {}
         for number in range(6):
             files["raw/documents/简报/2026-01-%02d-甲.md" % (number + 1)] = (
@@ -1351,6 +1419,46 @@ class RegisterCacheTest(RegisterCase):
             [item["path"] for item in envelope["data"]["orphans"]],
         )
 
+    def test_verify_lists_soft_deleted_entry_as_orphan(self):
+        """M7: 软删除保留缓存条目；verify 将其列为 orphan，rebuild 时清除。"""
+        first, _second = self._register_two()
+        self.cache("rebuild")
+        tsv.update_row(self.root, first, {"状态": "已删除"})
+
+        code, envelope, stderr = self.cache("verify")
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(
+            [first], [item["path"] for item in envelope["data"]["orphans"]]
+        )
+
+        code, envelope, stderr = self.cache("rebuild")
+        self.assertEqual(0, code, stderr)
+        self.assertNotIn(first, self.read_cache()["files"])
+
+    def test_clear_outside_root_emits_single_failure_envelope(self):
+        """缓存路径越界时只输出一行失败信封，退出 1（不叠 success）。"""
+        self.cache("rebuild")
+        original = cache_module.fsops.resolve_within
+
+        def guarded(root, relative):
+            if relative == CACHE_NAME:
+                raise fsops.OutsideRoot("缓存路径越出项目根")
+            return original(root, relative)
+
+        stdout = io.StringIO()
+        with unittest.mock.patch.object(
+            cache_module.fsops, "resolve_within", side_effect=guarded
+        ), contextlib.redirect_stdout(stdout):
+            code = cache_module.main(
+                ["--root", self.root, "--action", "clear"]
+            )
+        lines = [line for line in stdout.getvalue().splitlines() if line.strip()]
+        self.assertEqual(1, len(lines), stdout.getvalue())
+        envelope = json.loads(lines[0])
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("path_outside_root", envelope["code"])
+        self.assertEqual(1, code)
+
     def test_clear_removes_cache_and_dedup_still_works(self):
         first, _second = self._register_two()
         self.cache("rebuild")
@@ -1457,6 +1565,44 @@ class RegisterCacheTest(RegisterCase):
         self.assertIn(live, self.read_cache()["files"])
 
 
+    def test_rebuild_excludes_recycle_rows_even_when_status_is_not_deleted(self):
+        """状态=归档 但原文路径在回收站前缀下，也不算 live（统一口径）。"""
+        recycled = "raw/_回收站/2026-01-01-归档旧.md"
+        self.write(recycled, fixtures.build_md("回收站内容\n"))
+        tsv.append_row(
+            self.root,
+            dict(
+                ROW_ONE,
+                标题="回收站归档旧文件",
+                原文路径=recycled,
+                状态="归档",
+                存放位置="回收站",
+            ),
+        )
+        code, envelope, stderr = self.cache("rebuild")
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(0, envelope["data"]["entries"])
+        self.assertEqual({}, self.read_cache()["files"])
+
+    @unittest.skipUnless(sys.platform == "win32", "大小写不敏感只在 Windows 成立")
+    def test_rebuild_recycle_prefix_is_case_insensitive_on_windows(self):
+        recycled = "Raw/_回收站/2026-01-01-大写.md"
+        self.write(recycled, fixtures.build_md("大写回收站内容\n"))
+        tsv.append_row(
+            self.root,
+            dict(
+                ROW_ONE,
+                标题="大写回收站文件",
+                原文路径=recycled,
+                状态="归档",
+                存放位置="回收站",
+            ),
+        )
+        code, envelope, stderr = self.cache("rebuild")
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(0, envelope["data"]["entries"])
+
+
 class RegisterDryRunTest(RegisterCase):
     def test_dry_run_writes_nothing_and_reports_plan(self):
         relative = "raw/documents/简报/2026-01-22-演练.md"
@@ -1486,7 +1632,7 @@ class RegisterDryRunTest(RegisterCase):
 
 
 class RegisterCliTest(RegisterCase):
-    def test_recursive_skips_internal_directories(self):
+    def test_fr_006_recursive_skips_internal_directories(self):
         """FR-006: raw/ 下允许任意层级子目录，嵌套文件照常登记。"""
         wanted = (
             "raw/documents/上级文件/甲.md",

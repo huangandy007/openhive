@@ -76,7 +76,7 @@ skill 资产生命周期（`packages/asset-service/src/governance.ts:76-160`）�
 | IV | 权限下沉到执行层 | **PASS** | 资产可见性、项目启用、发布审核由既有服务端强制；技能不绕过、不保存凭据；健康检查不修权限 |
 | V | 侵入是「加」不是「改」 | **PASS** | 全部是新增目录/文件；不重构任何既有模块 |
 | 三 | 架构约束（依赖方向 / 两条轴） | **PASS** | 技能不 import 前后端源码；不绑定数据轴；知识库是工作空间轴内的项目文件 |
-| 五 | 质量门禁 | **PASS（计划见 Tests）** | 根 `bun run lint` / `bun run typecheck` + 受影响包 `bun test`（证明零回归）+ Python 套件 + 真栈手工探针 |
+| 五 | 质量门禁 | **设计阶段通过；执行门禁待跑，见 RELEASE.md §6** | Python 套件已全绿；根 `bun run lint` / `bun run typecheck` 当前实跑失败（既有平台基线），受影响包 `bun test` 与真栈手工探针未跑 |
 | 六 | 治理（plan 必含 Constitution Compliance） | **PASS** | 本文件末尾有独立自查段 |
 | 八 | 前端设计系统 | **不适用** | 无前端改动、无新视觉 |
 | 九 | TDD 纪律 | **PASS（强制）** | 每条 FR 先红后绿；变异验证；未跑写「未跑」 |
@@ -223,7 +223,7 @@ skills/
 | III 物理隔离 | **PASS** | 每个脚本入口先 `realpath_within(root, ...)`；测试覆盖 `..`、绝对路径、junction 逃逸 |
 | IV 权限下沉 | **PASS** | 发布/启用/可见性仍由资产服务强制；技能不新增鉴权分支，只做项目内文件 |
 | V 加不改 | **PASS** | 不新建平台模块；11 个脚本全在新目录 |
-| 五 质量门禁 | **PASS** | Python 套件 + 仓库根 `lint`/`typecheck` + 受影响包测试 + 真栈手工探针 |
+| 五 质量门禁 | **设计阶段通过；执行门禁待跑，见 RELEASE.md §6** | Python 套件全绿；根 `lint`/`typecheck` 实跑失败（既有平台基线），受影响包测试 + 真栈手工探针未跑 |
 | 九 TDD | **PASS** | 每个任务先红；`test_traceability.py` 防漏；变异记录进提交信息 |
 
 ## 实现顺序（TDD）

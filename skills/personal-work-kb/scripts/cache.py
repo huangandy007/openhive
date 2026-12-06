@@ -36,9 +36,6 @@ from scripts.lib import (  # noqa: E402
     tsv,
 )
 
-RECYCLE_PREFIX = constants.RECYCLE_PREFIX
-
-
 class UsageError(Exception):
     """参数错误（映射 ``usage_error``，退出 2）。"""
 
@@ -113,12 +110,7 @@ def _read_cache(root):
 
 
 def _live_rows(rows):
-    return [
-        row
-        for row in rows
-        if row["状态"] != "已删除"
-        and not row["原文路径"].startswith(RECYCLE_PREFIX)
-    ]
+    return tsv.live_rows(rows)
 
 
 def _file_facts(root, relative):
@@ -147,10 +139,8 @@ def _data(action, entries, stale=None, missing=None, orphans=None, rebuilt=False
 def _rebuild(root):
     rows = tsv.read_ledger(root)["rows"]
     files = {}
-    for row in rows:
+    for row in tsv.live_rows(rows):
         relative = row["原文路径"]
-        if row["状态"] == "已删除" or relative.startswith(RECYCLE_PREFIX):
-            continue
         try:
             target = fsops.resolve_within(root, relative)
         except fsops.OutsideRoot:
@@ -225,10 +215,9 @@ def _verify(root):
 
 
 def _clear(root):
-    try:
-        target = fsops.resolve_within(root, constants.CACHE_NAME)
-    except fsops.OutsideRoot:
-        return _failure("path_outside_root", "缓存路径越出项目根", {}, 1)
+    # 越界让 ``OutsideRoot`` 冒泡到 ``_execute``：与 rebuild/verify 一致，
+    # 只在最外层 emit 一次失败信封（否则会叠一条 success 且退出 0）。
+    target = fsops.resolve_within(root, constants.CACHE_NAME)
     if os.path.isfile(target):
         with open(target, "rb") as handle:
             old = handle.read()

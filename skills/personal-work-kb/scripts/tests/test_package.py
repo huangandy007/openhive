@@ -16,6 +16,7 @@
 import ast
 import hashlib
 import io
+import json
 import os
 import re
 import subprocess
@@ -25,6 +26,7 @@ import unittest
 import unittest.mock
 
 from scripts.lib import blocks, constants, fsops
+from scripts.tests import fixtures
 
 SKILL_DIR = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -409,7 +411,7 @@ class ScriptInventoryTest(unittest.TestCase):
 
 
 class ConstantsContractTest(unittest.TestCase):
-    def test_ledger_columns_are_the_exact_sixteen(self):
+    def test_fr_008_ledger_columns_are_the_exact_sixteen(self):
         self.assertEqual(EXPECTED_LEDGER_COLUMNS, constants.LEDGER_COLUMNS)
 
     def test_ledger_enum_columns_cover_only_the_contract_columns(self):
@@ -463,7 +465,7 @@ class FsopsTest(unittest.TestCase):
         with self.assertRaises(fsops.OutsideRoot):
             fsops.resolve_within(self.root, outside)
 
-    def test_resolve_within_rejects_link_escape(self):
+    def test_fr_038_resolve_within_rejects_link_escape(self):
         """FR-038: 符号链接 / junction 逃逸必须 fail-closed。"""
         outside = tempfile.mkdtemp(prefix="pwk-outside-")
         self.addCleanup(self._remove_tree, outside)
@@ -487,7 +489,7 @@ class FsopsTest(unittest.TestCase):
         ]
         self.assertEqual([], leftovers)
 
-    def test_atomic_write_preserves_old_content_when_replace_fails(self):
+    def test_fr_041_atomic_write_preserves_old_content_when_replace_fails(self):
         target = os.path.join(self.root, "sub", "note.bin")
         fsops.atomic_write(target, b"old")
         with unittest.mock.patch.object(
@@ -630,6 +632,36 @@ class TraceabilityGateTest(unittest.TestCase):
             missing,
             "有 FR 没有任何测试源码引用：%s" % " ".join(missing),
         )
+
+
+class QuickstartFixturesTest(unittest.TestCase):
+    def test_write_quickstart_fixtures_creates_six_non_empty_files(self):
+        with tempfile.TemporaryDirectory(prefix="pwk-quickstart-") as directory:
+            docs_dir = os.path.join(directory, "docs")
+            json_dir = os.path.join(directory, "json")
+            paths = fixtures.write_quickstart_fixtures(docs_dir, json_dir)
+            relative = {
+                os.path.relpath(path, directory).replace("\\", "/") for path in paths
+            }
+            self.assertEqual(
+                {
+                    "docs/通知.docx",
+                    "docs/统计.xlsx",
+                    "docs/简报.md",
+                    "docs/扫描.pdf",
+                    "json/synthesis-min.json",
+                    "json/session-min.json",
+                },
+                relative,
+            )
+            for path in paths:
+                self.assertGreater(
+                    os.path.getsize(path), 0, "夹具为空：%s" % path
+                )
+            for name in ("synthesis-min.json", "session-min.json"):
+                with open(os.path.join(json_dir, name), "rb") as handle:
+                    payload = json.loads(handle.read().decode("utf-8"))
+                self.assertIn("sections", payload)
 
 
 class BlocksTest(unittest.TestCase):

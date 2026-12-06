@@ -394,18 +394,8 @@ class Linter(object):
     # ---- 台账 vs 文件系统 -------------------------------------------------
 
     def _live_rows(self):
-        """状态非已删除、且不在回收站目录下的行（与 register / index 口径一致）。"""
-        live = []
-        for row in self.rows:
-            if row["状态"] == "已删除":
-                continue
-            relative = row["原文路径"].strip().replace("\\", "/")
-            if relative == constants.RECYCLE_PREFIX.rstrip("/") or relative.startswith(
-                constants.RECYCLE_PREFIX
-            ):
-                continue
-            live.append(row)
-        return live
+        """live 行（口径唯一出处 ``tsv.is_live_row``，与登记/索引一致）。"""
+        return tsv.live_rows(self.rows)
 
     def _check_ledger_paths(self):
         for row in self._live_rows():
@@ -839,17 +829,22 @@ def _execute(argv):
         None,
     )
     if schema_failure is not None:
-        # I1: schema 坏必须退出 2，不受 --fail-on 影响；text 也先打印 findings。
-        if args.format == "text":
-            _text_output(findings)
+        # I1: schema 坏必须退出 2，不受 --fail-on 影响。
         code = (
             "schema_missing"
             if schema_failure["code"] == "SCHEMA_MISSING"
             else "schema_invalid"
         )
+        message = "schema 校验失败：%s" % schema_failure["message"]
+        if args.format == "text":
+            # M1: text 模式只输出文本（含 code/message），不追加 JSON 信封。
+            _text_output(findings)
+            sys.stdout.write("error %s : %s\n" % (code, message))
+            sys.stdout.flush()
+            return 2
         return _failure(
             code,
-            "schema 校验失败：%s" % schema_failure["message"],
+            message,
             {"findings": findings, "counts": counts},
             2,
         )

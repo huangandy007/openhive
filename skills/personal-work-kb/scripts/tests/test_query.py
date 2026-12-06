@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -176,7 +177,7 @@ class DefaultLimitTest(QueryTestBase):
 
 
 class FilterTest(QueryTestBase):
-    def test_keyword_matches_title_doc_no_unit_and_digest_body(self):
+    def test_fr_023_keyword_matches_title_doc_no_unit_and_digest_body(self):
         """FR-023: 每条结果以 source_path 给出处，并标明命中标题/文号/发文机关。"""
         digest = "wiki/sources/digest.md"
         self.write_text(digest, "# 摘要页\n\n正文提到反诈工作。\n")
@@ -229,6 +230,32 @@ class FilterTest(QueryTestBase):
         both = self.ok_query("--status", "归档,已删除")
         self.assertEqual(2, both["total"])
         self.assertEqual(set(["归档通知", "已删除通知"]), {m["title"] for m in both["matches"]})
+
+    def test_recycle_row_is_not_returned_by_default(self):
+        """默认查询不回收站行，即使其状态未被标为已删除。"""
+        rows = [
+            make_row("raw/documents/其他/a.md", "正常归档通知"),
+            make_row(
+                "raw/_回收站/20261206/b.md",
+                "回收站通知",
+                状态="归档",
+                存放位置="回收站",
+            ),
+        ]
+        if sys.platform == "win32":
+            rows.append(
+                make_row(
+                    "Raw/_回收站/20261206/c.md",
+                    "大写回收站通知",
+                    状态="归档",
+                    存放位置="回收站",
+                )
+            )
+        self.write_ledger(*rows)
+
+        data = self.ok_query()
+        self.assertEqual(1, data["total"])
+        self.assertEqual(["正常归档通知"], [item["title"] for item in data["matches"]])
 
     def test_type_year_unit_and_classification_filters(self):
         self.write_ledger(
@@ -283,7 +310,7 @@ class FilterTest(QueryTestBase):
 
 
 class AliasTest(QueryTestBase):
-    def test_alias_and_canonical_both_participate_and_mapping_is_reported(self):
+    def test_fr_022_alias_and_canonical_both_participate_and_mapping_is_reported(self):
         self.write_ledger(
             make_row("raw/documents/其他/a.md", "反诈宣传方案"),
             make_row("raw/documents/其他/b.md", "电信网络诈骗整治方案"),
@@ -335,7 +362,7 @@ class ModeTest(QueryTestBase):
                 self.assertEqual(2, code)
                 self.assertEqual("bad_mode", envelope["code"])
 
-    def test_reference_returns_same_type_and_hints_when_fewer_than_three(self):
+    def test_fr_025_reference_returns_same_type_and_hints_when_fewer_than_three(self):
         """FR-025: reference 模式只给同类旧文，不足 3 篇时明确提示。"""
         self.write_ledger(
             make_row("raw/documents/方案计划/a.md", "方案甲", 类型="方案"),
@@ -436,6 +463,22 @@ class ModeTest(QueryTestBase):
         data = self.ok_query("--keyword", "反诈")
         self.assertIn("反诈", data["matches"][0]["excerpt"])
 
+    def test_fr_026_uncompiled_document_answers_from_body_excerpt(self):
+        """FR-026: 未编译文档也能用正文摘要回答（digest_page 为空、excerpt 非空）。"""
+        text_path, _sha = self.write_text_cache("反诈宣传要求各单位协同推进。\n")
+        self.write_ledger(
+            make_row(
+                "raw/documents/其他/a.md",
+                "反诈标题",
+                正文路径=text_path,
+            )
+        )
+        data = self.ok_query("--keyword", "反诈")
+        match = data["matches"][0]
+        self.assertIsNone(match["digest_page"])
+        self.assertEqual(text_path, match["text_path"])
+        self.assertIn("反诈宣传", match["excerpt"])
+
     def test_uncompiled_digest_page_and_absent_text_are_null(self):
         self.write_ledger(make_row("raw/documents/其他/a.md", "反诈标题"))
         data = self.ok_query("--keyword", "反诈")
@@ -461,7 +504,7 @@ class ModeTest(QueryTestBase):
         self.assertEqual(sha, match["sha256"])
         self.assertEqual("wiki/sources/a.md", match["digest_page"])
 
-    def test_no_match_is_ok_with_empty_matches_and_hint(self):
+    def test_fr_024_no_match_is_ok_with_empty_matches_and_hint(self):
         self.write_ledger(make_row("raw/documents/其他/a.md", "通知"))
         code, envelope, _ = self.run_query("--keyword", "库里没有的主题")
         self.assertEqual(0, code)

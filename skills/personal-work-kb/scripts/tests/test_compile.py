@@ -681,6 +681,52 @@ class SourcePageTest(CompilePageTestBase):
         self.assertIn("待核实-内容", body)
         self.assertNotIn("（登记后由脚本填入", text)
 
+    def test_source_compile_emits_classification_reminders(self):
+        """编译前按台账密级提醒：三级 ⇒ marked；未标注 ⇒ unmarked；均不阻断。"""
+        cases = (
+            ("绝密", "classification_marked"),
+            ("机密", "classification_marked"),
+            ("秘密", "classification_marked"),
+            ("未标注", "classification_unmarked"),
+        )
+        for level, expected in cases:
+            with self.subTest(level=level):
+                row = _compile_row(self.DOC_PATH, title="密级提醒%s" % level)
+                row["密级"] = level
+                self.write(
+                    constants.LEDGER_NAME, tsv.render_rows([row])
+                )
+                self.write(
+                    constants.INDEX_NAME,
+                    index.render_index(
+                        [row], generated_at="2026-03-12T09:00:00+08:00"
+                    ).encode("utf-8"),
+                )
+                code, envelope, _stderr = self.run_source(
+                    title="密级提醒%s" % level
+                )
+                self.assertEqual(0, code, envelope)
+                reminders = envelope["data"].get("reminders", [])
+                self.assertEqual(1, len(reminders), reminders)
+                self.assertEqual(expected, reminders[0]["code"])
+                self.assertEqual(self.DOC_PATH, reminders[0]["path"])
+                if expected == "classification_marked":
+                    self.assertEqual(
+                        "该文件标注为 %s 级，请确认是否允许进入知识库" % level,
+                        reminders[0]["message"],
+                    )
+
+    def test_source_path_in_recycle_bin_is_source_not_found(self):
+        """原文路径在回收站前缀下 ⇒ 不算 live 台账行，拒绝编译。"""
+        recycled = "raw/_回收站/20261206/通知.md"
+        self.write(recycled, self.DOC_CONTENT)
+        row = _compile_row(recycled, title="回收站旧文件")
+        row["状态"] = "归档"
+        row["存放位置"] = "回收站"
+        self.write(constants.LEDGER_NAME, tsv.render_rows([row]))
+        result = self.run_source(_source_payload(recycled, self.DOC_SHA))
+        self.assert_code(result, "source_not_found", 1)
+
     def test_fr018_doc_no_date_and_tags_are_rendered_when_present(self):
         """FR-018：可选 doc_no/date/tags 有值就落 frontmatter。"""
         result = self.run_source(

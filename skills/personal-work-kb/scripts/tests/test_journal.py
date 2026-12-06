@@ -157,9 +157,26 @@ class PrepareTest(JournalTestCase):
         self.assertEqual("journal_invalid", caught.exception.code)
         self.assert_no_journal()
 
+    def test_fr_021_prepare_rejects_move_target_that_already_exists(self):
+        """move 目标已存在 ⇒ journal_invalid（target_exists），零写入。"""
+        self.write("工作区/a.docx", b"A")
+        self.write("raw/documents/方案计划/a.docx", b"existing")
+        entry = self.move_entry(
+            "工作区/a.docx", "raw/documents/方案计划/a.docx", b"A"
+        )
+        with self.assertRaises(journal.JournalError) as caught:
+            journal.prepare(self.root, "archive", [entry])
+        self.assertEqual("journal_invalid", caught.exception.code)
+        self.assertIn("target_exists", str(caught.exception))
+        self.assert_no_journal()
+        self.assertEqual(b"A", self.read("工作区/a.docx"))
+        self.assertEqual(
+            b"existing", self.read("raw/documents/方案计划/a.docx")
+        )
+
 
 class ApplyTest(JournalTestCase):
-    def test_fr021_apply_overwrite_with_injected_exception_leaves_no_half_state(self):
+    def test_fr_011_fr_021_apply_overwrite_with_injected_exception_leaves_no_half_state(self):
         """FR-011: 台账 / 索引写入原子化，中途失败不留半状态。"""
         self.write("台账.tsv", b"old")
         entries = [
@@ -179,6 +196,27 @@ class ApplyTest(JournalTestCase):
         )
         self.assertEqual(b"old", self.read("台账.tsv"), "旧内容应恢复")
         self.assert_no_journal()
+
+    def test_fr_021_apply_rechecks_move_target_and_does_not_overwrite(self):
+        """prepare 后目标被抢注：apply 报 commit_failed、不覆盖、源文件仍在。"""
+        self.write("工作区/a.docx", b"A")
+        entry = self.move_entry(
+            "工作区/a.docx", "raw/documents/方案计划/a.docx", b"A"
+        )
+        journal.prepare(self.root, "archive", [entry])
+        # prepare 与 apply 之间，另一个进程创建了同名目标。
+        self.write("raw/documents/方案计划/a.docx", b"intruder")
+
+        with self.assertRaises(journal.JournalError) as caught:
+            journal.apply(self.root)
+        self.assertEqual("commit_failed", caught.exception.code)
+        self.assertIn("target_exists", str(caught.exception))
+        self.assert_no_journal()
+        self.assertTrue(self.exists("工作区/a.docx"))
+        self.assertEqual(b"A", self.read("工作区/a.docx"))
+        self.assertEqual(
+            b"intruder", self.read("raw/documents/方案计划/a.docx")
+        )
 
     def test_fr021_apply_rolls_back_move_and_delete(self):
         self.write("工作区/a.docx", b"A")

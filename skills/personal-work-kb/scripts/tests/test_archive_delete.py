@@ -224,7 +224,7 @@ class ArchiveSuccessTest(KbTestCase):
         ).encode("utf-8")
         self.write(constants.CACHE_NAME, self.cache)
 
-    def test_archive_moves_file_updates_ledger_index_log_in_one_commit(self):
+    def test_fr_027_archive_moves_file_updates_ledger_index_log_in_one_commit(self):
         before_cache = self.read(constants.CACHE_NAME)
         before_summary = self.read(self.summary)
         before_text = self.read(self.text_path)
@@ -322,7 +322,7 @@ class ArchiveErrorTest(KbTestCase):
             "source_not_in_workspace", 1, "--path", raw_path
         )
 
-    def test_existing_target_is_not_overwritten(self):
+    def test_fr_005_existing_target_is_not_overwritten(self):
         """FR-005: raw 只追加——目标已存在时拒绝覆盖并说明（零写入）。"""
         target = "raw/documents/方案计划/2026/通知.md"
         self.write(target, "已有内容\n".encode("utf-8"))
@@ -523,7 +523,7 @@ class SoftDeleteSuccessTest(SoftDeleteCase):
         )
         return self.read(constants.CACHE_NAME)
 
-    def test_soft_delete_moves_to_recycle_and_rewrites_references(self):
+    def test_fr_028_soft_delete_moves_to_recycle_and_rewrites_references(self):
         """FR-028: 软删移入回收站、台账标已删除、扫描并改写引用不留悬挂。"""
         page = self.make_page(
             "wiki/topics/反诈.md", ["sources/%s" % self.stem], link=self.stem
@@ -696,7 +696,7 @@ class SoftDeleteSuccessTest(SoftDeleteCase):
 
 
 class SoftDeleteCascadeTest(SoftDeleteCase):
-    def test_more_than_five_pages_requires_cascade_confirm(self):
+    def test_fr_030_more_than_five_pages_requires_cascade_confirm(self):
         pages = [
             self.make_page(
                 "wiki/topics/页%d.md" % number,
@@ -835,7 +835,7 @@ class PurgeCase(SoftDeleteCase):
 
 
 class PurgeSuccessTest(PurgeCase):
-    def test_purge_removes_files_row_cache_and_writes_snapshot(self):
+    def test_fr_029_purge_removes_files_row_cache_and_writes_snapshot(self):
         """FR-029: 彻底删除清理回收站文件、正文缓存、引用与缓存条目。"""
         self._prime_cache()
         topic = self.make_page(

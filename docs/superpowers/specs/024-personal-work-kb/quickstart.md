@@ -90,15 +90,15 @@ python scripts/init_kb.py --root "$KB" --project-type private   # 退出 1，age
 
 ## 3. 登记（docx / xlsx / md / txt / html / pdf）
 
-测试夹具在 `scripts/tests/fixtures/docs/`（实现 T003 时生成，含最小合法 docx/xlsx）。
-手工准备一份目录：
+测试夹具由 `scripts/tests/fixtures.py` 现场生成（仓库不提交二进制文件）。先产出一份目录：
 
 ```bash
 mkdir -p "$KB/raw/documents/上级文件/2026"
-cp scripts/tests/fixtures/docs/通知.docx   "$KB/raw/documents/上级文件/2026/"
-cp scripts/tests/fixtures/docs/统计.xlsx   "$KB/raw/documents/上级文件/2026/"
-cp scripts/tests/fixtures/docs/简报.md     "$KB/raw/documents/上级文件/2026/"
-cp scripts/tests/fixtures/docs/扫描.pdf    "$KB/raw/documents/上级文件/2026/"
+python scripts/tests/fixtures.py \
+  --docs-dir "$KB/raw/documents/上级文件/2026" \
+  --json-dir "$KB/fixtures"
+# 产出：通知.docx / 统计.xlsx / 简报.md / 扫描.pdf
+#       fixtures/synthesis-min.json / fixtures/session-min.json（§8 用）
 
 python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --recursive
 ```
@@ -248,7 +248,7 @@ python scripts/catalog_query.py --root "$KB" --keyword 通知 --limit 5
 
 ```bash
 mkdir -p "$KB/工作区/2026"
-cp scripts/tests/fixtures/docs/简报.md "$KB/工作区/2026/我的简报.md"
+cp "$KB/raw/documents/上级文件/2026/简报.md" "$KB/工作区/2026/我的简报.md"
 python scripts/register_docs.py --root "$KB" --paths "工作区/2026/我的简报.md"
 
 python scripts/archive_doc.py --root "$KB" --path "工作区/2026/我的简报.md" --category 简报
@@ -294,10 +294,10 @@ python scripts/rebuild_index.py --root "$KB"
 ## 8. 汇编与结晶
 
 ```bash
-python scripts/create_page.py --root "$KB" --kind synthesis --input scripts/tests/fixtures/synthesis-min.json
+python scripts/create_page.py --root "$KB" --kind synthesis --input "$KB/fixtures/synthesis-min.json"
 # 期望 wiki/synthesis/<主题>-report.md；frontmatter derived=true、format=report；来源集与输入一致
 
-python scripts/create_page.py --root "$KB" --kind session --input scripts/tests/fixtures/session-min.json
+python scripts/create_page.py --root "$KB" --kind session --input "$KB/fixtures/session-min.json"
 # 期望 wiki/synthesis/sessions/<主题>-<日期>.md；含 背景/核心洞见/关键决策与原因/出处/后续
 ```
 

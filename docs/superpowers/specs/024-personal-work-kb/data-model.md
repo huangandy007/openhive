@@ -239,8 +239,8 @@ wiki/queries/
 - **不是事实源**：去重时先按 `原文路径` 查台账，再对真实文件算 SHA256；缓存命中只是省一次哈希；
 - 删除/损坏后 `cache.py rebuild`：遍历台账每行 `原文路径`，存在的文件重新哈希，重建 `files`；
 - `cache.py verify`：对比缓存与真实文件，输出 `stale` / `missing` / `orphan`；
-- 缓存条目不得包含已删除行（软删除保留台账行但 `存放位置=回收站`，缓存可保留；
-  彻底删除后移除）。
+- 软删除保留缓存条目；`cache.py verify` 将其列为 `orphan`；`cache.py rebuild`
+  （只遍历 live 行）与彻底删除（purge）时清除。
 
 ---
 
@@ -371,7 +371,7 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 
 **计数口径**：
 
-- 总数 = 台账行数（含已删除？否：`状态 != 已删除` 为「在库数」；另列「已删除」）；
+- 总数 = **live 行**数（定义见 §12，本节不另写口径）；另列「已删除」；
 - 年度 = `日期` 的年份，空为「未标注」；
 - 警种 = 空为「未标注」；
 - 密级 = `未标注` 单列；
@@ -453,8 +453,8 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 | `extract_text.py` | 扩展名、文件大小、解压大小、字符数、zip 结构 | `unsupported_format` / `file_too_large` / `unzip_too_large` / `text_too_large` / `docx_invalid` / `xlsx_invalid` |
 | `register_docs.py` | 台账表头、列枚举、重复路径/哈希 | `ledger_invalid` / `duplicate_path` / `duplicate_hash`（后者不算错误，记为 skipped） |
 | `validate_step1.py` | JSON 结构、confidence 闭集、evidence | `analysis_invalid` |
-| `create_page.py` | 来源存在、摘要页不覆盖、sources 非空、journal 提交 | `source_missing` / `page_exists` / `sources_empty` / `commit_failed` |
-| `archive_doc.py` | 源在工作区、分类/年度合法、目标不冲突 | `source_not_in_workspace` / `target_exists` / `archive_failed` |
+| `create_page.py` | 来源存在、摘要页不覆盖、sources 非空、journal 提交 | `source_not_found` / `page_exists` / `sources_empty` / `commit_failed` |
+| `archive_doc.py` | 源在工作区、分类/年度合法、目标不冲突 | `source_not_in_workspace` / `target_exists` / `path_outside_root` / `commit_failed` |
 | `delete_doc.py` | 行存在、确认旗标、影响面 | `doc_not_found` / `confirm_required` / `impact_confirmation_required` |
 | `lint_kb.py` | 只读；见 §12 | 退出 0（无问题）/ 1（达到 `--fail-on`）/ 2（schema 坏、台账读不了、参数非法） |
 | `catalog_query.py` | `--limit` ≤ 5、模式合法 | `bad_limit` / `bad_mode` |
@@ -481,7 +481,10 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 | `JOURNAL_PENDING` | `.kb-journal.json` 存在（上次操作未收尾）。存在 ≠ 不可解析；lint 不解析 journal | error |
 | `UNPROCESSED` | **live** 行的 `需人工处理` / `需复核` 行数 | warning（只报数量与前 20 条） |
 
-**live 行**：`状态 != 已删除` 且 `原文路径` 不在 `raw/_回收站/` 下，与登记/索引口径一致。
+**live 行**（唯一定义；登记 / 索引 / 缓存 / 体检 / 检索共用
+`scripts/lib/tsv.py` 的 `is_live_row`）：`状态 != 已删除` 且 `原文路径` 不在
+`raw/_回收站/` 下。路径比较先 `strip()`、反斜杠转 `/`，再按 `os.path.normcase`
+比较（Windows 下 `Raw/_回收站/…` 同样不算 live）。
 
 **路径比较**：台账与盘上路径按 `os.path.normcase` 比较（Windows 大小写不敏感）。
 

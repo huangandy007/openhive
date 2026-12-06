@@ -90,11 +90,14 @@ stderr 只留 Python traceback（正常路径为空）。禁止在 stdout 打日
 | `confirm_required` | 1 | 缺少 `--yes` |
 | `impact_confirmation_required` | 1 | 有页面引用，需 `--cascade-confirm` |
 
-### 0.5 启动即执行的三件事（每个脚本）
+### 0.5 启动即执行的三件事（除 `init_kb.py` 外的每个脚本）
 
 1. `journal.recover(root)`：有残留先回滚/收尾；不可解析 ⇒ `journal_unrecoverable`；
 2. 读 `.kb-schema.md` 的 JSON 块并校验 `kb_schema_version == 1`；
 3. 解析 `--root` 的 realpath，后续所有路径以它为界。
+
+**例外**：`init_kb.py` 建库前既没有 `.kb-schema.md` 也没有 journal，因此只做第 3 步
+（解析 `--root`）与幂等标记检查，不执行 `journal.recover` / schema 校验。
 
 ---
 
@@ -153,7 +156,7 @@ python scripts/extract_text.py --root <项目根> --path <项目相对路径> [-
 ```json
 {
   "path": "raw/documents/上级文件/2026/a.docx",
-  "format": "docx|docx-xml|xlsx|xls|csv|html|md|txt|pdf|unsupported",
+  "format": "docx|xlsx|html|md|txt|csv|pdf|unsupported",
   "sha256": "<64 hex>",
   "size": 123456,
   "chars": 8123,
@@ -377,7 +380,10 @@ python scripts/create_page.py --root <项目根> --kind <source|topic|entity|syn
   退出 1，零写入；不扫描会话历史、不自动补来源）；
 - 一次提交：页面（含 topic/entity）+ 台账（`消化状态=已编译`、`摘要页`）+ `index.md` + `log.md`，
   同一 journal；失败整体回滚；
-- 成功 `data`：`{"status":"created|updated","path":"wiki/sources/….md","kind":"source","journal":"committed"}`。
+- 成功 `data`：`{"status":"created|updated","path":"wiki/sources/….md","kind":"source","journal":"committed","reminders":[…]}`；
+- `--kind source` 的 `data.reminders[]` 按台账该行 `密级` 给出编译前提醒（**不阻断**）：
+  `秘密`/`机密`/`绝密` ⇒ `{"code":"classification_marked","message":"该文件标注为 X 级，请确认是否允许进入知识库"}`；
+  `未标注` ⇒ `{"code":"classification_unmarked","message":"该文件未标注密级，请人工确认后再流转"}`；其余密级为空数组。
 
 ---
 
@@ -466,6 +472,7 @@ python scripts/lint_kb.py --root <项目根> [--format json|text] [--fail-on err
 
 - 退出：无达到阈值的项 ⇒ 0；有 ⇒ 1；`--fail-on warning` 时 warning 也算失败；配置坏 ⇒ 2；
 - `--format text`：一行一项 `level code path: message`，仍以退出码表达结果；
+  配置坏时**只输出文本**（含 `code` / `message`）并以退出码 2 结束，不追加 JSON 信封；
 - 不自动修（FR-034）；修复只能由 `rebuild_index.py` / 重新登记 / 重新编译完成。
 
 ---

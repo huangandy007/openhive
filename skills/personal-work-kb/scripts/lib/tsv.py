@@ -12,6 +12,7 @@
 
 import datetime
 import json
+import os
 import re
 
 from . import constants, fsops
@@ -31,6 +32,33 @@ class LedgerError(ValueError):
         super().__init__("%s: %s" % (code, message))
         self.code = code
         self.message = message
+
+
+def _live_path_key(value):
+    """live 判定用的路径键：``strip()`` → ``\\`` 转 ``/`` → ``os.path.normcase``。"""
+    return os.path.normcase((value or "").strip().replace("\\", "/"))
+
+
+def is_live_row(row):
+    """台账行是否仍「在库」（口径唯一出处，data-model §8 / §12）。
+
+    live = ``状态 != 已删除`` **且** ``原文路径`` 不在 ``raw/_回收站/`` 下。
+    路径先归一（去空白、反斜杠转斜杠、``os.path.normcase``）再比较，
+    Windows 下 ``Raw/_回收站/…`` 同样不算 live。
+    """
+    if row.get("状态") != "已删除":
+        prefix = os.path.normcase(constants.RECYCLE_PREFIX)
+        directory = prefix.rstrip("/\\")
+        normalized = _live_path_key(row.get("原文路径"))
+        return not (
+            normalized == directory or normalized.startswith(prefix)
+        )
+    return False
+
+
+def live_rows(rows):
+    """过滤出台账里的 live 行（顺序不变）。"""
+    return [row for row in rows if is_live_row(row)]
 
 
 def _ledger_path(root):
