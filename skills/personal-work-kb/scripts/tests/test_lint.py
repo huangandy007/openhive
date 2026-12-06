@@ -881,6 +881,38 @@ class JournalAndReadOnlyTest(LintTestBase):
             payload["data"]["counts"]["error"] + payload["data"]["counts"]["warning"],
         )
 
+    def test_early_exit_envelopes_omit_confidence_stats(self):
+        """M-4: LedgerError / OutsideRoot 早退信封省略置信度统计。
+
+        锁定契约 §10 的早退口径：只保留已收集的 findings/counts，
+        不输出 confidence_counts / low_confidence_pages。
+        """
+        cases = (
+            (
+                "ledger_invalid",
+                tsv.LedgerError("ledger_invalid", "台账坏了"),
+                2,
+            ),
+            (
+                "path_outside_root",
+                fsops.OutsideRoot("台账越界：台账.tsv"),
+                1,
+            ),
+        )
+        for label, error, expected_code in cases:
+            with self.subTest(label=label):
+                with unittest.mock.patch.object(
+                    lint_kb.tsv, "read_ledger", side_effect=error
+                ):
+                    code, payload = self.envelope()
+                self.assertEqual(expected_code, code, payload)
+                self.assertFalse(payload["ok"])
+                data = payload["data"]
+                self.assertIn("findings", data)
+                self.assertIn("counts", data)
+                self.assertNotIn("confidence_counts", data)
+                self.assertNotIn("low_confidence_pages", data)
+
     def test_fr_034_full_tree_sha256_unchanged(self):
         """FR-034: 体检只读——全树 SHA256 前后一致（含 journal / 坏页面）。"""
         self.write("raw/notes/额外.md", "# 额外\n".encode("utf-8"))

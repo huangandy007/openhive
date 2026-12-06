@@ -8,7 +8,8 @@
 
 行为要点：
 
-- 启动顺序同 §0.5：``journal.recover`` → ``schema.load`` → root realpath；
+- 启动顺序同 §0.5：``--root`` realpath → 不存在 ⇒ ``root_missing`` 退出 1 →
+  ``journal.recover`` → ``schema.load``；
 - 台账按 ``原文路径``（统一 ``/``）精确查找：无行 / 盘上无文件 ⇒ ``doc_not_found``；
   ``存放位置 != 工作区`` ⇒ ``source_not_in_workspace``；
 - ``category`` 缺省按台账 ``类型`` 映射（:data:`constants.ARCHIVE_CATEGORY_BY_TYPE`），

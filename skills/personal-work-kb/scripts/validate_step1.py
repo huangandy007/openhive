@@ -7,8 +7,8 @@
 
 行为要点：
 
-- 启动先 ``journal.recover(root)``，再读 ``.kb-schema.md``，最后以 ``--root``
-  的 realpath 为界（契约 §0.5）；
+- 启动顺序同 §0.5：``--root`` 取 realpath → 不存在 ⇒ ``root_missing`` 退出 1 →
+  ``journal.recover(root)`` → ``schema.load(root)``；
 - 顶层与每条 claim/topic/entity/connection 的 ``confidence`` 必须是闭集；
 - ``EXTRACTED`` / ``INFERRED`` 的条目必须有非空字符串 ``evidence``；
   ``AMBIGUOUS`` / ``UNVERIFIED`` 允许无证据（「缺置信度回退」）；

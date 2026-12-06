@@ -10,7 +10,8 @@
 
 - stdout 只输出一个 JSON 信封；``--path`` 必须 realpath 后落在根内，且位于
   ``raw/`` 或 ``工作区/`` 下（后者不满足 ⇒ ``usage_error`` 退出 2）；
-- 启动先 ``journal.recover(root)``，再 ``schema.load(root)``；残留 journal 不可解析
+- 启动顺序同 §0.5：``--root`` 取 realpath → 不存在 ⇒ ``root_missing`` 退出 1 →
+  ``journal.recover(root)`` → ``schema.load(root)``；残留 journal 不可解析
   ⇒ ``journal_unrecoverable`` 退出 2，配置缺失/非法 ⇒ ``schema_missing`` /
   ``schema_invalid`` 退出 2，均零写入；
 - 上限取 ``schema.load(root)`` 合并后的 ``limits``（唯一出处：``lib/schema.py``）；

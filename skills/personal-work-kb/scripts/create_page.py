@@ -13,7 +13,8 @@ T011 实现 ``source`` / ``topic`` / ``entity``；T014 打开 ``synthesis`` /
 
 行为要点：
 
-- 启动顺序同 §0.5：``journal.recover`` → ``schema.load`` → root realpath；
+- 启动顺序同 §0.5：``--root`` realpath → 不存在 ⇒ ``root_missing`` 退出 1 →
+  ``journal.recover`` → ``schema.load``；
 - ``--kind source`` 校验：``title`` / ``source_path``（台账内、未删除）/
   ``source_sha256``（64 位小写十六进制且与真实文件一致）/ ``confidence`` /
   ``sections`` 六个必需小节；``topics[]`` / ``entities[]`` 可同时创建或合并；

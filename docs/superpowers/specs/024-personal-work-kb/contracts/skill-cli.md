@@ -383,8 +383,8 @@ python scripts/create_page.py --root <项目根> --kind <source|topic|entity|syn
   **调用方义务**，`create_page.py` 不自动渲染 `出处`；
 - `session` 的 `sources` 必须非空且为显式传入（空数组/缺键 ⇒ `sources_not_confirmed`
   退出 1，零写入；不扫描会话历史、不自动补来源）；
-- 一次提交：页面（含 topic/entity）+ 台账（`消化状态=已编译`、`摘要页`）+ `index.md` + `log.md`，
-  同一 journal；失败整体回滚；
+- 一次提交：页面（含 topic/entity）+ 台账（`摘要页`；`消化状态`：`AMBIGUOUS`/`UNVERIFIED`
+  ⇒ `需复核`，其余 ⇒ `已编译`）+ `index.md` + `log.md`，同一 journal；失败整体回滚；
 - 成功 `data`：`{"status":"created|updated","path":"wiki/sources/….md","kind":"source","journal":"committed","reminders":[…]}`；
 - `--kind source` 的 `data.reminders[]` 按台账该行 `密级` 给出编译前提醒（**不阻断**）：
   `秘密`/`机密`/`绝密` ⇒ `{"code":"classification_marked","message":"该文件标注为 X 级，请确认是否允许进入知识库"}`；
@@ -471,13 +471,19 @@ python scripts/lint_kb.py --root <项目根> [--format json|text] [--fail-on err
 ```json
 {
   "findings": [{"code": "PAGE_STALE", "level": "warning", "path": "wiki/sources/….md", "message": "…"}],
-  "counts": {"error": 1, "warning": 4, "by_code": {"PAGE_STALE": 2}}
+  "counts": {"error": 1, "warning": 4, "by_code": {"PAGE_STALE": 2}},
+  "confidence_counts": {"EXTRACTED": 3, "INFERRED": 1, "AMBIGUOUS": 1, "UNVERIFIED": 1, "missing": 0},
+  "low_confidence_pages": ["wiki/sources/2026-03-12-x.md"]
 }
 ```
 
 - 退出：无达到阈值的项 ⇒ 0；有 ⇒ 1；`--fail-on warning` 时 warning 也算失败；配置坏 ⇒ 2；
-- `--format text`：一行一项 `level code path: message`，仍以退出码表达结果；
+- `--format text`：一行一项 `level code path: message`；findings 之后输出一行
+  `confidence EXTRACTED=… INFERRED=… AMBIGUOUS=… UNVERIFIED=… missing=…`，仍以退出码表达结果；
   配置坏时**只输出文本**（含 `code` / `message`）并以退出码 2 结束，不追加 JSON 信封；
+- 早退口径：`LedgerError` / `OutsideRoot` 早退信封**省略** `confidence_counts` /
+  `low_confidence_pages`（只保留已收集的 `findings` / `counts`）；schema 失败路径
+  携带已收集的部分统计；
 - 不自动修（FR-034）；修复只能由 `rebuild_index.py` / 重新登记 / 重新编译完成。
 
 ---

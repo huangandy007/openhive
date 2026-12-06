@@ -9,8 +9,8 @@
 
 行为要点：
 
-- 启动先 ``journal.recover(root)``，再读 ``.kb-schema.md``（含 ``## 别名表``），
-  最后以 ``--root`` 的 realpath 为界（契约 §0.5）；
+- 启动顺序同 §0.5：``--root`` 取 realpath → 不存在 ⇒ ``root_missing`` 退出 1 →
+  ``journal.recover(root)`` → ``schema.load(root)``（含 ``## 别名表``）；
 - 只查台账行：默认状态 ``归档,草稿,报送,定稿``（``已删除`` 必须显式列出才查）；
 - 关键词对 ``标题`` / ``文号`` / ``发文机关`` / 摘要页正文做大小写不敏感子串匹配；
   ``search`` / ``context`` / ``reference`` 还匹配 ``.kb-text`` 正文（``catalog`` 不读正文）；
