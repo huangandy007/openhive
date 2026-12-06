@@ -141,15 +141,21 @@ class PrepareTest(JournalTestCase):
         self.assert_no_journal()
 
     def test_fr021_prepare_rejects_path_outside_root(self):
-        cases = ("../escape.md", os.path.join(self.root, "absolute.md"))
-        for path in cases:
-            with self.subTest(path=path):
-                with self.assertRaises(journal.JournalError) as caught:
-                    journal.prepare(
-                        self.root, "compile", [self.write_entry(path, b"x")]
-                    )
-                self.assertEqual("journal_invalid", caught.exception.code)
-                self.assert_no_journal()
+        with self.assertRaises(journal.JournalError) as caught:
+            journal.prepare(
+                self.root, "compile", [self.write_entry("../escape.md", b"x")]
+            )
+        self.assertEqual("path_outside_root", caught.exception.code)
+        self.assertIn("../escape.md", str(caught.exception))
+        self.assert_no_journal()
+
+    def test_fr021_prepare_rejects_absolute_path_as_invalid(self):
+        # 绝对路径即使落在根内也违反「路径一律项目相对」，码为 journal_invalid。
+        path = os.path.join(self.root, "absolute.md")
+        with self.assertRaises(journal.JournalError) as caught:
+            journal.prepare(self.root, "compile", [self.write_entry(path, b"x")])
+        self.assertEqual("journal_invalid", caught.exception.code)
+        self.assert_no_journal()
 
 
 class ApplyTest(JournalTestCase):
@@ -195,6 +201,46 @@ class ApplyTest(JournalTestCase):
         self.assertEqual(b"G", self.read("raw/gone.txt"))
         self.assertFalse(self.exists("wiki/sources/boom.md"))
         self.assert_no_journal()
+
+    def test_fr021_incomplete_rollback_keeps_prepared_journal(self):
+        # 第一条覆盖已有二进制：old_sha256 非空但 old_content_b64=null，无法回滚；
+        # 第二条 apply 时注入失败。回滚不完整 ⇒ 保留 prepared journal 供 recover 重试。
+        self.write("raw/blob.bin", b"binary-old")
+        entries = [
+            {
+                "kind": "write",
+                "path": "raw/blob.bin",
+                "old_sha256": _sha(b"binary-old"),
+                "old_content_b64": None,
+                "new_sha256": _sha(b"new"),
+                "new_content_b64": _b64(b"new"),
+            },
+            self.write_entry("wiki/sources/boom.md", b"boom"),
+        ]
+        journal.prepare(self.root, "compile", entries)
+
+        real = journal._apply_entry
+
+        def flaky(root, entry):
+            if entry.get("path") == "wiki/sources/boom.md":
+                raise RuntimeError("injected failure")
+            return real(root, entry)
+
+        with unittest.mock.patch.object(
+            journal, "_apply_entry", side_effect=flaky
+        ):
+            with self.assertRaises(journal.JournalError) as caught:
+                journal.apply(self.root)
+
+        self.assertEqual("journal_unrecoverable", caught.exception.code)
+        self.assertIn("injected failure", str(caught.exception))
+        self.assertIn("无法恢复", str(caught.exception))
+        self.assertTrue(
+            os.path.exists(self.journal_path()), "回滚不完整时 journal 必须保留"
+        )
+        stored = json.loads(self.read_journal_bytes().decode("utf-8"))
+        self.assertEqual("prepared", stored["state"])
+        self.assertEqual(b"new", self.read("raw/blob.bin"))
 
     def test_fr021_rollback_is_reverse_order(self):
         # 同一路径连续两次写：逆序回滚应回到最初内容；正序会停在中间版本。

@@ -7,7 +7,8 @@
 2. :func:`apply` 按顺序落盘（write：临时文件 + ``os.replace``；move：
    ``os.replace``；delete：``os.unlink``），每步 ``fsync``。全部成功改
    ``state="applied"`` 后删除 journal；任一步异常则**逆序**回滚（恢复旧内容 /
-   移回原位 / 删除新建文件），删除 journal 并抛 ``commit_failed``。
+   移回原位 / 删除新建文件）。回滚完整 ⇒ 删除 journal 并抛 ``commit_failed``；
+   回滚不完整 ⇒ 保留 ``prepared`` journal 并抛 ``journal_unrecoverable``。
 
 :func:`recover` 在每个脚本启动时调用：``prepared`` 回滚，``applied`` 只删
 journal，无法解析 / 版本或状态未知 ⇒ ``journal_unrecoverable`` 且原文件不动。
@@ -77,7 +78,10 @@ def _entry_path(root, relative, field):
     try:
         return fsops.resolve_within(root, relative)
     except fsops.OutsideRoot:
-        raise _invalid("%s 解析后越出项目根：%r" % (field, relative))
+        raise JournalError(
+            "path_outside_root",
+            "%s 解析后越出项目根：%r" % (field, relative),
+        )
 
 
 def _check_sha(entry, field, nullable):
@@ -311,7 +315,12 @@ def _delete_journal(root):
 
 
 def apply(root):
-    """应用 ``prepared`` journal；异常 ⇒ 逆序回滚、删 journal、报 ``commit_failed``。"""
+    """应用 ``prepared`` journal；异常 ⇒ 逆序回滚。
+
+    回滚完整：删 journal、报 ``commit_failed``（已回滚）；
+    回滚不完整：保留 ``prepared`` journal（供下次 ``recover`` 重试）、报
+    ``journal_unrecoverable``，message 同时带原始异常与回滚错误。
+    """
     payload = _read_journal(root)
     if payload is None:
         raise JournalError("commit_failed", "找不到 %s" % JOURNAL_NAME)
@@ -325,11 +334,14 @@ def apply(root):
             _apply_entry(root, entry)
         except Exception as error:
             rollback_errors = _rollback(root, entries[: index + 1])
-            _delete_journal(root)
-            detail = str(error)
             if rollback_errors:
-                detail += "；回滚失败：" + " | ".join(rollback_errors)
-            raise JournalError("commit_failed", detail) from error
+                # 盘上可能残留半状态：保留 prepared journal，让 recover 重试。
+                raise _unrecoverable(
+                    "原始异常：%s；回滚失败：%s"
+                    % (error, " | ".join(rollback_errors))
+                ) from error
+            _delete_journal(root)
+            raise JournalError("commit_failed", str(error)) from error
 
     payload["state"] = "applied"
     payload["entries"] = entries
@@ -360,6 +372,9 @@ def recover(root):
 
 
 def commit(root, op, entries):
-    """``prepare`` + ``apply`` 的便捷入口（失败时 apply 已回滚并删 journal）。"""
+    """``prepare`` + ``apply`` 的便捷入口。
+
+    回滚完整时 apply 已删 journal；回滚不完整时保留 prepared journal 供 recover。
+    """
     prepare(root, op, entries)
     return apply(root)

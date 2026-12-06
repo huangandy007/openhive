@@ -75,6 +75,8 @@ stderr 只留 Python traceback（正常路径为空）。禁止在 stdout 打日
 | `schema_missing` | 2 | 找不到 `.kb-schema.md` |
 | `schema_invalid` | 2 | JSON 块缺失/非法/版本不支持 |
 | `path_outside_root` | 1 | 路径 realpath 后不在项目根内 |
+| `journal_invalid` | 2 | journal 条目结构/路径不合法（内部构造错误） |
+| `journal_too_large` | 2 | journal 序列化超过 5MB 上限 |
 | `journal_unrecoverable` | 2 | 残留 journal 无法解析，需人工处理 |
 | `internal_error` | 2 | 未捕获异常 |
 | `not_private_project` | 1 | `--project-type` 非 `private` |
