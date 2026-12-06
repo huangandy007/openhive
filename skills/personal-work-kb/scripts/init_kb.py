@@ -169,11 +169,16 @@ def build_schema_bytes(created_at, capabilities):
     return replaced.encode("utf-8")
 
 
+def _normalize_newlines(data):
+    """模板可能被 CRLF 检出；知识库文件统一 LF（``tsv`` 拒绝 ``\\r``）。"""
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
 def _template_bytes(relative):
     name = ASSET_COPIES[relative]
     path = os.path.join(ASSETS_DIR, *name.split("/"))
     with open(path, "rb") as handle:
-        return handle.read()
+        return _normalize_newlines(handle.read())
 
 
 def build_file_bytes(relative, generated_at, capabilities):

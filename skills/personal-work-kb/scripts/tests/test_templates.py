@@ -221,11 +221,16 @@ def _read_bytes(name):
         return handle.read()
 
 
+def _canonical_bytes(data):
+    """按 LF 口径比较：``core.autocrlf=true`` 检出会给模板加 ``\\r``。"""
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
 def _read(name):
     raw = _read_bytes(name)
     if raw.startswith(b"\xef\xbb\xbf"):
         raise AssertionError("%s 带 BOM，必须 UTF-8 无 BOM" % name)
-    return raw.decode("utf-8")
+    return _canonical_bytes(raw).decode("utf-8")
 
 
 def _scalar(raw):
@@ -416,8 +421,8 @@ class PurposeTemplateTest(unittest.TestCase):
 class LedgerTemplateTest(unittest.TestCase):
     def test_fr036_header_is_exactly_constants_columns(self):
         expected = ("\t".join(constants.LEDGER_COLUMNS) + "\n").encode("utf-8")
-        self.assertEqual(expected, _read_bytes("ledger.template.tsv"))
-        raw = _read_bytes("ledger.template.tsv")
+        self.assertEqual(expected, _canonical_bytes(_read_bytes("ledger.template.tsv")))
+        raw = _canonical_bytes(_read_bytes("ledger.template.tsv"))
         self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "不得写 BOM")
         self.assertNotIn(b"\r", raw)
         self.assertEqual(1, raw.count(b"\n"), "模板只能有表头一行")

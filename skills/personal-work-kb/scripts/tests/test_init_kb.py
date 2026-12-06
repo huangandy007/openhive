@@ -338,5 +338,41 @@ class CreateSkeletonTest(unittest.TestCase):
             self.assertEqual("", stderr)
 
 
+class CrlfAssetTest(unittest.TestCase):
+    """仓库被 ``core.autocrlf=true`` 检出时，assets 模板是 CRLF。
+
+    生成的知识库必须仍是 LF：``tsv`` 拒绝 ``\\r``（data-model §1.4），
+    且 md 正文按 ``\\n`` 拼接。这里把 assets 复制成 CRLF 副本后建库，
+    断言 8 个逐字节复制的目标全部是 LF。
+    """
+
+    def test_fr_004_crlf_asset_templates_are_written_as_lf(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory(prefix="pwk-init-") as root:
+            with tempfile.TemporaryDirectory(prefix="pwk-assets-") as assets:
+                for base, _dirnames, filenames in os.walk(init_kb.ASSETS_DIR):
+                    relative_root = os.path.relpath(base, init_kb.ASSETS_DIR)
+                    target_root = os.path.join(assets, relative_root)
+                    os.makedirs(target_root, exist_ok=True)
+                    for name in filenames:
+                        with open(os.path.join(base, name), "rb") as handle:
+                            data = handle.read()
+                        data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+                        with open(os.path.join(target_root, name), "wb") as handle:
+                            handle.write(data)
+
+                with unittest.mock.patch.object(init_kb, "ASSETS_DIR", assets):
+                    code, envelope, _ = _init(root)
+                self.assertEqual(0, code, envelope)
+
+            for relative in init_kb.ASSET_COPIES:
+                path = os.path.join(root, *relative.split("/"))
+                with self.subTest(target=relative):
+                    with open(path, "rb") as handle:
+                        data = handle.read()
+                    self.assertNotIn(b"\r", data, "CRLF 模板被原样复制进知识库")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -507,9 +507,37 @@ class FsopsTest(unittest.TestCase):
         self.assertEqual([], leftovers)
 
 
+def _canonical_sha256(data):
+    """按 LF 口径算哈希：检出时的 CRLF 不算快照改动。"""
+    canonical = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _tracked_snapshot_paths():
+    """``skills/llm-wiki/`` 的 tracked 文件，相对该目录、``/`` 分隔。"""
+    result = subprocess.run(
+        ["git", "-C", REPO_ROOT, "ls-files", "--", "skills/llm-wiki"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise AssertionError("git ls-files 失败：%s" % result.stderr)
+    prefix = "skills/llm-wiki/"
+    return sorted(
+        line[len(prefix) :]
+        for line in result.stdout.splitlines()
+        if line.startswith(prefix)
+    )
+
+
 class VendorManifestTest(unittest.TestCase):
     def test_fr_044_vendor_snapshot_matches_manifest(self):
-        """FR-044: ``skills/llm-wiki/`` 快照只读，逐文件哈希必须与清单一致。"""
+        """FR-044: ``skills/llm-wiki/`` 快照只读，逐文件哈希必须与清单一致。
+
+        清单按 LF 口径生成，文件集合取 ``git ls-files``：既不受
+        ``core.autocrlf`` 检出影响，也不会把未跟踪/忽略的辅助文件算进来。
+        """
         if not os.path.isfile(VENDOR_MANIFEST):
             self.skipTest(
                 "vendor-manifest.sha256 缺失：%s（生成命令见 brief B 节）"
@@ -537,12 +565,8 @@ class VendorManifestTest(unittest.TestCase):
         self.assertEqual(sorted(paths), paths, "清单必须按相对路径排序")
         self.assertEqual(len(paths), len(set(paths)), "清单路径不得重复")
 
-        actual = []
-        for base, _dirnames, filenames in os.walk(SNAPSHOT_DIR):
-            for name in filenames:
-                full = os.path.join(base, name)
-                actual.append(os.path.relpath(full, SNAPSHOT_DIR).replace(os.sep, "/"))
-        actual.sort()
+        actual = _tracked_snapshot_paths()
+        self.assertGreater(len(actual), 0, "git ls-files 结果为空，门禁会空转通过")
         missing = sorted(set(paths) - set(actual))
         extra = sorted(set(actual) - set(paths))
         self.assertEqual([], missing + extra, "清单与快照文件集合不一致（缺/多）")
@@ -551,8 +575,26 @@ class VendorManifestTest(unittest.TestCase):
             full = os.path.join(SNAPSHOT_DIR, *relative.split("/"))
             self.assertTrue(os.path.isfile(full), "清单中的文件不存在：%s" % relative)
             with open(full, "rb") as handle:
-                real = hashlib.sha256(handle.read()).hexdigest()
-            self.assertEqual(digest, real, "快照文件哈希不符：%s" % relative)
+                real = _canonical_sha256(handle.read())
+            self.assertEqual(digest, real, "快照文件哈希不符（LF 口径）：%s" % relative)
+
+    def test_fr_044_manifest_hash_ignores_checkout_line_endings(self):
+        """FR-044: LF 与 CRLF 两种检出内容必须得到同一个清单哈希。"""
+        with tempfile.TemporaryDirectory(prefix="pwk-eol-") as root:
+            lf = os.path.join(root, "lf.md")
+            crlf = os.path.join(root, "crlf.md")
+            with open(lf, "wb") as handle:
+                handle.write(b"# title\n\nbody\n")
+            with open(crlf, "wb") as handle:
+                handle.write(b"# title\r\n\r\nbody\r\n")
+            with open(lf, "rb") as handle:
+                lf_digest = _canonical_sha256(handle.read())
+            with open(crlf, "rb") as handle:
+                crlf_digest = _canonical_sha256(handle.read())
+        self.assertEqual(lf_digest, crlf_digest)
+        self.assertEqual(
+            hashlib.sha256(b"# title\n\nbody\n").hexdigest(), lf_digest
+        )
 
 
 def _tracked_package_paths():
