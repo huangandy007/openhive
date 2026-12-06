@@ -47,6 +47,13 @@ DIGEST_STATUSES = ("已登记", "已编译", "需复核", "需人工处理")
 # 页面置信度闭集（data-model §7.1；validate_step1 / create_page 共用）。
 CONFIDENCE_LEVELS = ("EXTRACTED", "INFERRED", "AMBIGUOUS", "UNVERIFIED")
 
+# 派生页（汇编 / 查询）的目录、格式闭集与固定置信度（data-model §7.5–7.6，
+# contracts/skill-cli.md §7）。
+SYNTHESIS_DIRECTORY = "wiki/synthesis"
+QUERY_DIRECTORY = "wiki/queries"
+SYNTHESIS_FORMATS = ("report", "compare", "timeline", "annual", "writing-reference")
+DERIVED_PAGE_CONFIDENCE = "INFERRED"
+
 # 归档目录映射（contracts §8 / data-model §4）与 Windows 保留名（唯一出处）。
 ARCHIVE_CATEGORY_BY_TYPE = {
     "文章": "本人文章",

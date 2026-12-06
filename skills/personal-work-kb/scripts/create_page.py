@@ -5,10 +5,11 @@ contracts/skill-cli.md §7）。
 调用形态::
 
     python scripts/create_page.py --root <项目根>
-        --kind <source|topic|entity> --input <json文件> [--update-blocks]
+        --kind <source|topic|entity|synthesis|query> --input <json文件>
+        [--update-blocks]
 
-本任务（T011）只实现 ``source`` / ``topic`` / ``entity``；``synthesis`` /
-``session`` / ``query`` 由后续任务接入，现在一律 ``usage_error``。
+T011 实现 ``source`` / ``topic`` / ``entity``；T014 打开 ``synthesis`` /
+``query``；``session`` 留给 T016，现在仍是 ``usage_error``。
 
 行为要点：
 
@@ -24,6 +25,12 @@ contracts/skill-cli.md §7）。
   ⇒ ``page_exists``，带上后只增/替换 ``<!-- AUTO:BEGIN source:<stem> -->`` 块与
   frontmatter ``sources``，块外内容不动；
 - ``--kind source`` 不覆盖摘要页：目标存在 ⇒ ``page_exists``；
+- ``--kind synthesis`` 必须有 ``confirm_sources: true``（否则
+  ``sources_not_confirmed`` 退出 1），``format`` 是闭集；``--kind query``
+  必填 ``question``，``confidence`` 缺省 ``INFERRED``；两者不写台账、不改
+  ``index.md``，但成功时与页面同一次 journal 追加 ``log.md``；
+- ``--update-blocks`` 只对 topic/entity 有意义；synthesis/query 传了也不合并，
+  目标已存在仍按 ``page_exists`` 处理；
 - 只依赖 Python 标准库。
 """
 
@@ -50,13 +57,22 @@ from scripts.lib import (  # noqa: E402
     tsv,
 )
 
-SUPPORTED_KINDS = ("source", "topic", "entity")
+SUPPORTED_KINDS = ("source", "topic", "entity", "synthesis", "query")
+LEDGER_KINDS = ("source", "topic", "entity")
+DERIVED_KINDS = ("synthesis", "query")
 SOURCE_DIRECTORY = "wiki/sources"
-KIND_DIRECTORIES = {"topic": "wiki/topics", "entity": "wiki/entities"}
+KIND_DIRECTORIES = {
+    "topic": "wiki/topics",
+    "entity": "wiki/entities",
+    "synthesis": constants.SYNTHESIS_DIRECTORY,
+    "query": constants.QUERY_DIRECTORY,
+}
 TEMPLATE_FILES = {
     "source": "source-page.template.md",
     "topic": "topic-page.template.md",
     "entity": "entity-page.template.md",
+    "synthesis": "synthesis-page.template.md",
+    "query": "query-page.template.md",
 }
 ASSETS_DIR = os.path.join(SKILL_ROOT, "assets")
 ENTITY_TYPES = ("单位", "法规", "系统", "人", "其他")
@@ -150,7 +166,9 @@ def _validate_single_line(value, field, errors, code="field_invalid"):
 def _parse(argv):
     parser = _Parser(prog="create_page.py", description="创建 wiki 页面")
     parser.add_argument("--root", required=True, help="知识库项目根")
-    parser.add_argument("--kind", required=True, help="source|topic|entity")
+    parser.add_argument(
+        "--kind", required=True, help="source|topic|entity|synthesis|query"
+    )
     parser.add_argument("--input", required=True, help="页面输入 JSON 文件")
     parser.add_argument(
         "--update-blocks", action="store_true", help="已存在 topic/entity 时合并托管块"
@@ -469,13 +487,61 @@ def _sha256_file(path):
     return digest.hexdigest()
 
 
-def _exists_within(root, relative, errors, original):
-    """存在性检查；路径经 realpath 越界时记 ``path_outside_root`` 并返回 None。"""
-    try:
+def _source_item_value(item, errors, label):
+    """sources 单项的共同前置校验（空项 / 单行 / URL / 越界）。
+
+    topic/entity 与 synthesis/query 共用；存在性检查再走
+    :func:`_resolve_source_reference`，两者只在解析顺序与返回值形态上不同。
+    """
+    if not isinstance(item, str) or not item.strip():
+        errors.append(_error("source_not_found", "%s 含空来源" % label))
+        return None
+    if not _validate_single_line(item, label, errors, code="source_invalid"):
+        return None
+    value = item.strip().replace("\\", "/")
+    if "://" in value:
+        errors.append(_error("source_invalid", "来源不得是 URL：%r" % value))
+        return None
+    if os.path.isabs(value) or value.startswith("/") or ".." in value.split("/"):
+        errors.append(
+            _error("path_outside_root", "来源路径越出项目根：%r" % value)
+        )
+        return None
+    return value
+
+
+def _resolve_source_reference(root, value, errors, derived):
+    """共同存在性检查，返回 ``path`` / ``stem`` / ``page`` / ``None``。
+
+    - ``derived=True``（汇编/查询）：先按项目相对路径找根内真实文件，找不到且
+      不含 ``/`` 时再按页面 stem 找 ``wiki/sources/<stem>.md``；
+    - ``derived=False``（topic/entity）：不含 ``/`` 时只按页面 stem 找，并额外支持
+      ``sources/<stem>`` 别名（映射到 ``wiki/sources/<stem>.md``）。
+    """
+    def is_file(relative):
         return os.path.isfile(fsops.resolve_within(root, relative))
+
+    try:
+        if "/" not in value:
+            if derived and is_file(value):
+                return "path"
+            if is_file("%s/%s.md" % (SOURCE_DIRECTORY, value)):
+                return "stem"
+            errors.append(_error("source_not_found", "来源不存在：%r" % value))
+            return None
+        if (
+            not derived
+            and value.startswith("sources/")
+            and is_file("wiki/%s.md" % value)
+        ):
+            return "page"
+        if is_file(value):
+            return "path"
+        errors.append(_error("source_not_found", "来源不存在：%r" % value))
+        return None
     except fsops.OutsideRoot:
         errors.append(
-            _error("path_outside_root", "来源路径越出项目根：%r" % original)
+            _error("path_outside_root", "来源路径越出项目根：%r" % value)
         )
         return None
 
@@ -487,44 +553,85 @@ def _validate_page_sources(root, values, errors, label="sources"):
         return []
     result = []
     for item in values:
-        if not isinstance(item, str) or not item.strip():
-            errors.append(_error("source_not_found", "%s 含空来源" % label))
+        value = _source_item_value(item, errors, label)
+        if value is None:
             continue
-        value = item.strip().replace("\\", "/")
-        if "://" in value:
-            errors.append(_error("source_invalid", "来源不得是 URL：%r" % value))
+        kind = _resolve_source_reference(root, value, errors, derived=False)
+        if kind is None:
             continue
-        if os.path.isabs(value) or ".." in value.split("/"):
-            errors.append(
-                _error("path_outside_root", "来源路径越出项目根：%r" % value)
-            )
-            continue
-        if "/" not in value:
-            exists = _exists_within(
-                root, "wiki/sources/%s.md" % value, errors, item
-            )
-            if exists is None:
-                continue
-            if exists:
-                value = "sources/%s" % value
-            else:
-                errors.append(
-                    _error("source_not_found", "来源页面不存在：%r" % item)
-                )
-                continue
-        if value.startswith("sources/"):
-            relative = "wiki/%s.md" % value
-        else:
-            relative = value
-        exists = _exists_within(root, relative, errors, item)
-        if exists is None:
-            continue
-        if not exists:
-            errors.append(_error("source_not_found", "来源不存在：%r" % item))
-            continue
+        if kind == "stem":
+            value = "sources/%s" % value
         if value not in result:
             result.append(value)
     return result
+
+
+def _validate_derived_sources(root, values, errors, label="sources"):
+    """校验汇编/查询页的 ``sources``（项目相对文件或 ``wiki/sources/<stem>.md``）。
+
+    与 topic/entity 的 ``_validate_page_sources`` 不同：返回值**严格等于输入列表**
+    （顺序与原文都保留，不去重、不改写成 ``sources/<stem>``），因为 data-model §7.5
+    要求「来源集与输入完全一致」；解析顺序也优先项目相对文件（``台账.tsv`` 这类
+    根级文件可直接用），再去按页面 stem 找。
+    """
+    if not isinstance(values, list):
+        errors.append(_error("invalid_list", "%s 必须是数组" % label))
+        return []
+    result = []
+    for item in values:
+        value = _source_item_value(item, errors, label)
+        if value is None:
+            continue
+        if _resolve_source_reference(root, value, errors, derived=True) is None:
+            continue
+        result.append(item)
+    return result
+
+
+def _validate_synthesis_payload(root, payload, errors):
+    title = _validate_title(payload.get("title"), errors)
+    sections = _validate_sections(payload.get("sections"), "synthesis", errors)
+    raw_sources = payload.get("sources")
+    if raw_sources is None:
+        errors.append(_error("sources_empty", "synthesis 的 sources 不能为空"))
+        sources = []
+    elif not isinstance(raw_sources, list):
+        errors.append(_error("invalid_list", "sources 必须是数组"))
+        sources = []
+    elif not raw_sources:
+        errors.append(_error("sources_empty", "synthesis 的 sources 不能为空"))
+        sources = []
+    else:
+        sources = _validate_derived_sources(root, raw_sources, errors)
+    return {"title": title, "sections": sections, "sources": sources}
+
+
+def _validate_query_payload(root, payload, errors):
+    title = _validate_title(payload.get("title"), errors)
+    question = payload.get("question")
+    if not isinstance(question, str) or not question.strip():
+        errors.append(_error("question_missing", "question 必须是非空字符串"))
+        question = None
+    elif not _validate_single_line(
+        question, "question", errors, code="question_invalid"
+    ):
+        question = None
+    else:
+        question = question.strip()
+    confidence = payload.get("confidence")
+    if "confidence" not in payload or confidence is None:
+        confidence = constants.DERIVED_PAGE_CONFIDENCE
+    else:
+        _validate_confidence(confidence, errors)
+    sections = _validate_sections(payload.get("sections"), "query", errors)
+    sources = _validate_derived_sources(root, payload.get("sources"), errors)
+    return {
+        "title": title,
+        "question": question,
+        "confidence": confidence,
+        "sections": sections,
+        "sources": sources,
+    }
 
 
 def _validate_block(value, errors, label, required=False):
@@ -765,6 +872,47 @@ def _topic_entity_values(kind, item, now, sources):
     }
 
 
+def _derived_values(kind, context, now, extra):
+    values = {
+        "type": kind,
+        "title": context["title"],
+        "created": now[:10],
+        "updated": now[:10],
+        "confidence": context["confidence"],
+        "sources": list(context["sources"]),
+        "derived": True,
+    }
+    values.update(extra)
+    return values
+
+
+def _synthesis_page_text(context, now):
+    values = _derived_values(
+        "synthesis",
+        context,
+        now,
+        {"format": context["format"]},
+    )
+    # R2：来源集由脚本确定性渲染，保证每个已校验 source 都在正文出现且顺序与
+    # frontmatter 一致；调用方文本只作补充，空行后追加，不能替代自动行。
+    sections = dict(context["sections"])
+    auto = "\n".join("- %s" % source for source in context["sources"])
+    extra = sections.get("来源集", "")
+    extra = "" if extra is None else str(extra).strip("\n")
+    sections["来源集"] = "%s\n\n%s" % (auto, extra) if extra else auto
+    return frontmatter.render_document(values, _new_body("synthesis", sections))
+
+
+def _query_page_text(context, now):
+    values = _derived_values(
+        "query",
+        context,
+        now,
+        {"question": context["question"]},
+    )
+    return frontmatter.render_document(values, _new_body("query", context["sections"]))
+
+
 def _read_optional(root, relative):
     try:
         with open(fsops.resolve_within(root, relative), "rb") as handle:
@@ -790,6 +938,7 @@ def _journal_exit(error):
 # 来源/路径类错误用具体码做顶层 code；小节/置信度类归 ``analysis_invalid``。
 _SPECIFIC_CODES = (
     "path_outside_root",
+    "sources_empty",
     "source_not_found",
     "source_stale",
     "source_sha_invalid",
@@ -819,6 +968,80 @@ def _commit(root, entries):
     journal.commit(root, "compile", entries)
 
 
+def _create_derived_page(root, args, payload, now):
+    """``--kind synthesis|query``：写页面 + 追加 log，不碰台账 / index。"""
+    errors = []
+    if args.kind == "synthesis":
+        if payload.get("confirm_sources") is not True:
+            return _failure(
+                "sources_not_confirmed",
+                "汇编前必须先确认来源集（confirm_sources: true）",
+                {"kind": "synthesis"},
+                1,
+            )
+        fmt = payload.get("format")
+        if not isinstance(fmt, str) or fmt not in constants.SYNTHESIS_FORMATS:
+            return _failure(
+                "usage_error",
+                "synthesis 的 format 必须是 %s 之一，收到 %r"
+                % (" / ".join(constants.SYNTHESIS_FORMATS), fmt),
+                {"kind": "synthesis", "format": fmt},
+                2,
+            )
+        context = _validate_synthesis_payload(root, payload, errors)
+        context["format"] = fmt
+        context["confidence"] = constants.DERIVED_PAGE_CONFIDENCE
+        if errors:
+            return _input_failure(errors)
+        page_relative = "%s/%s-%s.md" % (
+            constants.SYNTHESIS_DIRECTORY,
+            slugify(context["title"]),
+            fmt,
+        )
+        text = _synthesis_page_text(context, now)
+    else:
+        context = _validate_query_payload(root, payload, errors)
+        if errors:
+            return _input_failure(errors)
+        page_relative = "%s/%s-%s.md" % (
+            constants.QUERY_DIRECTORY,
+            slugify(context["title"]),
+            now[:10],
+        )
+        text = _query_page_text(context, now)
+
+    if os.path.exists(fsops.resolve_within(root, page_relative)):
+        return _failure(
+            "page_exists",
+            "目标页已存在，不覆盖",
+            {"path": page_relative},
+            1,
+        )
+    old_log = _read_optional(root, constants.LOG_NAME)
+    old_text = old_log.decode("utf-8") if old_log is not None else "# 操作日志\n"
+    log_bytes = _render_log(old_text, now, page_relative).encode("utf-8")
+    entries = [
+        journal.write_entry(root, page_relative, text.encode("utf-8")),
+        journal.write_entry(root, constants.LOG_NAME, log_bytes),
+    ]
+    try:
+        _commit(root, entries)
+    except journal.JournalError as error:
+        return _failure(error.code, error.message, {}, _journal_exit(error))
+    _emit(
+        _success(
+            "页面已创建：%s" % page_relative,
+            {
+                "status": "created",
+                "path": page_relative,
+                "kind": args.kind,
+                "journal": "committed",
+            },
+        )
+    )
+    return 0
+
+
 # ---- 主流程 ----------------------------------------------------------------
 
 
@@ -831,7 +1054,7 @@ def _execute(argv):
     if args.kind not in SUPPORTED_KINDS:
         return _failure(
             "usage_error",
-            "当前仅支持 --kind source|topic|entity，收到 %r" % args.kind,
+            "当前仅支持 --kind source|topic|entity|synthesis|query，收到 %r" % args.kind,
             {"kind": args.kind},
             2,
         )
@@ -862,16 +1085,22 @@ def _execute(argv):
     except UsageError as error:
         return _failure("usage_error", str(error), {}, 2)
 
-    try:
-        ledger = tsv.read_ledger(root)
-    except (tsv.LedgerError, fsops.OutsideRoot) as error:
-        code = getattr(error, "code", "path_outside_root")
-        return _failure(code, str(error), {}, 2 if code == "ledger_invalid" else 1)
+    if args.kind in LEDGER_KINDS:
+        try:
+            ledger = tsv.read_ledger(root)
+        except (tsv.LedgerError, fsops.OutsideRoot) as error:
+            code = getattr(error, "code", "path_outside_root")
+            return _failure(code, str(error), {}, 2 if code == "ledger_invalid" else 1)
+    else:
+        ledger = None
 
     now = index.now_timestamp()
     errors = []
     pending = {}
     status = "created"
+
+    if args.kind in DERIVED_KINDS:
+        return _create_derived_page(root, args, payload, now)
 
     if args.kind == "source":
         context = _validate_source_payload(root, payload, ledger, errors)

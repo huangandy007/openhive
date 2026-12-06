@@ -780,7 +780,8 @@ class SourcePageTest(CompilePageTestBase):
         self.assertEqual(before, self.snapshot(), "page_exists 必须零写入")
 
     def test_fr018_unsupported_kind_is_usage_error(self):
-        for kind in ("synthesis", "session", "query", "nope"):
+        # T014 打开了 synthesis / query；session 留给 T016，仍应拒绝。
+        for kind in ("session", "nope"):
             with self.subTest(kind=kind):
                 payload = _source_payload(self.DOC_PATH, self.DOC_SHA)
                 result = self.run_page(payload, "--kind", kind)

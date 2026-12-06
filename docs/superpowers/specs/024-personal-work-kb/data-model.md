@@ -315,12 +315,15 @@ frontmatter 增加 `entity_type: 单位|法规|系统|人|其他`、`aliases: []
 
 frontmatter：`type: synthesis`、`derived: true`、`format: report|compare|timeline|annual|writing-reference`、
 `sources: [<source-page-stem 或台账路径>]`、`confidence: INFERRED`。
-正文必备：`来源集`、`正文`、`待核实`。`来源集` 与 `--input` 的 `sources` 完全一致。
+`sources` 必须非空（空数组或缺键 ⇒ `sources_empty`）。
+正文必备：`来源集`、`正文`、`待核实`。`来源集` 由脚本按已校验 `sources` 确定性渲染：
+每项一行 `- <原样 source>`（保持输入顺序），调用方提供的「来源集」文本在空行后追加。
 
 ### 7.6 `wiki/queries/<主题>-<日期>.md`
 
 frontmatter：`type: query`、`derived: true`、`question`、`sources`、`confidence`。
-正文必备：`问题`、`回答`、`出处`。
+正文必备：`问题`、`回答`、`出处`。查询允许无来源（`sources: []`，FR-024），
+此时 `出处` 写「无」。
 
 ### 7.7 `wiki/synthesis/sessions/<主题>-<日期>.md`
 
@@ -395,7 +398,7 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 ```
 
 - **只追加**，不修改历史行；
-- 任何登记/编译/归档/删除/汇编/结晶/体检修复都必须追加一条；
+- 任何登记/编译/归档/删除/汇编/查询/结晶/体检修复都必须追加一条；
 - 失败原因写在这里（FR-014 的可追溯来源）；
 - `journal` 把「追加」当作写操作的一部分，可回滚。
 
