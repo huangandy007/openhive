@@ -301,8 +301,8 @@ class SkillFrontmatterTest(unittest.TestCase):
 
 
 class ReferencesTest(unittest.TestCase):
-    def test_fr_042_references_are_exactly_the_ten_named_files(self):
-        """FR-042: 产物的发布材料必需齐全（references/ 精确 10 份）。"""
+    def test_references_are_exactly_the_ten_named_files(self):
+        """发布材料齐全性检查；FR-042 的发布链路需真栈探针，见 RELEASE。"""
         self.assertEqual(EXPECTED_REFERENCES, set(os.listdir(REFERENCES_DIR)))
 
     def test_each_reference_starts_with_its_level_one_heading(self):
