@@ -313,6 +313,19 @@ class ReferencesTest(unittest.TestCase):
                 self.assertEqual("# " + name[: -len(".md")], heading)
 
 
+class StepOneExampleTest(unittest.TestCase):
+    def test_compile_reference_documents_validate_step1_input(self):
+        """整理.md 必须给出 validate_step1 的输入示例。
+
+        真栈实测（2026-12-06，RELEASE §4.1 G3）：缺示例时模型按 source-page.json
+        结构写，被 validate_step1 以 ``mode_missing`` / ``evidence_missing`` 拒绝，
+        多耗一轮往返。示例必须同时含 ``mode`` 与 ``evidence`` 两个关键字段。
+        """
+        text = _read(os.path.join("references", "整理.md"))
+        self.assertIn('"mode": "compile"', text)
+        self.assertIn('"evidence"', text)
+
+
 class ForbiddenDirectoryTest(unittest.TestCase):
     def test_fr_043_no_v1_out_of_scope_directories(self):
         """FR-043: MUST NOT 包含外网采集、工作台、平台适配等 v1 非目标内容。"""

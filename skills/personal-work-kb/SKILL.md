@@ -28,6 +28,9 @@ description: 面向民警的个人/岗位业务文档知识库：在私有项目
 - 所有 `--root` 必须是**当前项目根**；不确定时先 `pwd`。
 - `python` 不存在时改用 `python3`。
 - 只调用本技能 `scripts/` 下的脚本；先看 `--dry-run` 或影响面，`ok=false` 必须停。
+- 首次读取技能包内 `references/`、`scripts/` 文件时，平台可能弹出「访问项目目录之外的文件」；
+  点「始终允许」后继续，这不是错误。
+- 判断技能是否已启用用 `ls .opencode/skill/`（bash），不要用 glob：glob 不跟随 junction。
 
 ## 按需加载的规则文件
 
