@@ -122,7 +122,8 @@ python scripts/register_docs.py --root "$KB" --paths "raw/documents/上级文件
 
 printf 'not a zip' > "$KB/raw/documents/上级文件/2026/坏.docx"
 python scripts/register_docs.py --root "$KB" --dir raw/documents/上级文件 --recursive
-# 期望退出 3，failed 1 条（坏.docx）；其余 unchanged 跳过；
+# 期望退出 3：failed 1 条（坏.docx）、skipped 1 条（通知-副本 duplicate_hash）、
+# updated 1 条（扫描.pdf 无缓存无法证明未变）、其余 3 条 unchanged；
 # 台账 5 行（坏 docx 也写一行，消化状态=需人工处理）
 ```
 

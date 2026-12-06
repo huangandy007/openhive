@@ -683,12 +683,15 @@ class RegisterCase(LedgerTestCase):
             (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"),
         )
 
-    def write_schema(self, units=None):
+    def write_schema(self, units=None, max_file_bytes=None):
+        limits = dict(constants.SCHEMA_LIMITS)
+        if max_file_bytes is not None:
+            limits["max_file_bytes"] = max_file_bytes
         payload = {
             "kb_schema_version": 1,
             "generator": "personal-work-kb",
             "project_type": "private",
-            "limits": dict(constants.SCHEMA_LIMITS),
+            "limits": limits,
         }
         if units is not None:
             payload["units"] = list(units)
@@ -797,6 +800,64 @@ class RegisterDedupTest(RegisterCase):
         self.assertEqual(
             [first], [row["原文路径"] for row in self.ledger()["rows"]]
         )
+
+    def test_same_path_pdf_unchanged_without_cache_does_not_claim_sha_change(self):
+        relative = "raw/documents/上级文件/2026-02-14-扫描未变.pdf"
+        payload = fixtures.build_pdf()
+        self.write(relative, payload)
+        code, _envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(0, code, stderr)
+        if os.path.exists(self.cache_path()):
+            self.remove(CACHE_NAME)
+
+        code, envelope, stderr = self.register("--paths", relative)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(1, len(envelope["data"]["updated"]))
+        self.assertEqual([], envelope["data"]["updated"][0]["changed"])
+        self.assertEqual(1, len(self.ledger()["rows"]))
+
+    def test_backfill_skips_files_over_limit_without_reading(self):
+        self.write_schema(max_file_bytes=8)
+        big = "raw/documents/上级文件/2026-02-15-超大.pdf"
+        self.write(big, fixtures.build_pdf() + b"x" * 64)
+        row = dict(
+            ROW_ONE,
+            标题="超大 PDF",
+            类型="上级文件",
+            来源="上级下发",
+            日期="",
+            文号="",
+            发文机关="",
+            密级="未标注",
+            状态="归档",
+            存放位置="raw",
+            原文路径=big,
+            正文路径="",
+            摘要页="",
+            消化状态="需人工处理",
+        )
+        row["业务条线/警种"] = ""
+        tsv.append_row(self.root, row)
+        small = "raw/documents/简报/2026-02-16-小文件.md"
+        self.write(small, b"ok\n")
+        big_path = os.path.normcase(
+            os.path.realpath(os.path.join(self.root, *big.split("/")))
+        )
+        real_open = open
+        opened = []
+
+        def tracking_open(file, *args, **kwargs):
+            try:
+                opened.append(os.path.normcase(os.path.realpath(os.fspath(file))))
+            except TypeError:
+                pass
+            return real_open(file, *args, **kwargs)
+
+        with unittest.mock.patch("builtins.open", side_effect=tracking_open):
+            code, envelope, stderr = self.register("--paths", small)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(1, len(envelope["data"]["added"]))
+        self.assertNotIn(big_path, opened, "超限文件不得被读入内存")
 
     def test_same_path_pdf_changed_bytes_is_updated(self):
         relative = "raw/documents/上级文件/2026-02-01-扫描改.pdf"

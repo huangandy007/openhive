@@ -493,8 +493,8 @@ def _comparable(row):
     return {column: row[column] for column in constants.LEDGER_COLUMNS if column not in ignored}
 
 
-def _changed_fields(old, new):
-    changed = ["sha256"]
+def _changed_fields(old, new, sha_changed=True):
+    changed = ["sha256"] if sha_changed else []
     for column in constants.LEDGER_COLUMNS:
         if column in ("登记时间", "更新时间"):
             continue
@@ -511,7 +511,7 @@ def _live_row(row):
     )
 
 
-def _sha_map(root, rows, by_sha):
+def _sha_map(root, rows, by_sha, limits):
     """SHA -> 原文路径，用于跨路径去重。
 
     台账的 ``正文路径`` 只覆盖有正文的文件；PDF / 抽取失败行没有 SHA。
@@ -544,6 +544,8 @@ def _sha_map(root, rows, by_sha):
         if not os.path.isfile(target):
             continue
         try:
+            if os.path.getsize(target) > limits["max_file_bytes"]:
+                continue  # 超限文件本就不可能成功登记，不整块读入内存
             with open(target, "rb") as handle:
                 sha = hashlib.sha256(handle.read()).hexdigest()
         except OSError:
@@ -586,10 +588,8 @@ def _render_log(old_text, now, added, updated, skipped, failed):
     for item in added:
         lines.append("- 成功：%s" % _one_line(item["path"]))
     for item in successful_updates:
-        lines.append(
-            "- 更新：%s（%s）"
-            % (_one_line(item["path"]), "、".join(item["changed"]))
-        )
+        detail = "、".join(item["changed"]) or "历史 SHA 未知，按 updated 保守处理"
+        lines.append("- 更新：%s（%s）" % (_one_line(item["path"]), detail))
     for item in skipped:
         if item["reason"] == "duplicate_hash":
             lines.append(
@@ -672,7 +672,7 @@ def _execute(argv):
     rows = ledger["rows"]
     by_path = ledger["by_path"]
     by_sha = ledger["by_sha"]
-    sha_map = _sha_map(root, rows, by_sha)
+    sha_map = _sha_map(root, rows, by_sha, limits)
 
     now = index.now_timestamp()
     added = []
@@ -766,7 +766,11 @@ def _execute(argv):
             new_row["消化状态"] = (
                 "需人工处理" if failure is not None else "需复核"
             )
-            changed = _changed_fields(existing, new_row)
+            changed = _changed_fields(
+                existing,
+                new_row,
+                sha_changed=prior_sha is not None and sha256 is not None,
+            )
             existing.update(new_row)
             _drop_path_from_sha_map(sha_map, relative)
             if sha256 is not None:
