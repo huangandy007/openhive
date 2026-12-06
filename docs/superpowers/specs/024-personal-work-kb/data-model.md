@@ -456,7 +456,8 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 |---|---|---|
 | 全部脚本 | `.kb-schema.md` 存在、JSON 可解析、`kb_schema_version=1` | `schema_missing` / `schema_invalid` |
 | 全部脚本 | 每个路径 `realpath` 后仍在 `--root` 内 | `path_outside_root` |
-| 全部脚本 | journal 无残留（启动先 `recover`） | `journal_unrecoverable` |
+| 写脚本与查询/校验脚本 | journal 无残留（启动先 `recover`，异常态优先恢复；可能写盘） | `journal_unrecoverable` |
+| `lint_kb.py` | 绝对只读：只检测 journal 残留，不 `recover`、不写任何文件 | （报 `JOURNAL_PENDING`，不退出 2） |
 | `init_kb.py` | 项目类型、AGENTS 冲突、幂等标记 | `not_private_project` / `agents_conflict` / `exists` |
 | `extract_text.py` | 扩展名、文件大小、解压大小、字符数、zip 结构 | `unsupported_format` / `file_too_large` / `unzip_too_large` / `text_too_large` / `docx_invalid` / `xlsx_invalid` |
 | `register_docs.py` | 台账表头、列枚举、重复路径/哈希 | `ledger_invalid` / `duplicate_path` / `duplicate_hash`（后者不算错误，记为 skipped） |

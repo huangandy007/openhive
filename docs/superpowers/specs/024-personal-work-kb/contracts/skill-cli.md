@@ -90,14 +90,19 @@ stderr 只留 Python traceback（正常路径为空）。禁止在 stdout 打日
 | `confirm_required` | 1 | 缺少 `--yes` |
 | `impact_confirmation_required` | 1 | 有页面引用，需 `--cascade-confirm` |
 
-### 0.5 启动即执行的三件事（除 `init_kb.py` 外的每个脚本）
+### 0.5 启动即执行的三件事（写脚本与查询/校验脚本）
 
-1. `journal.recover(root)`：有残留先回滚/收尾；不可解析 ⇒ `journal_unrecoverable`；
-2. 读 `.kb-schema.md` 的 JSON 块并校验 `kb_schema_version == 1`；
-3. 解析 `--root` 的 realpath，后续所有路径以它为界。
+1. 解析 `--root` 的 realpath（不存在 ⇒ `root_missing` 退出 1），后续所有路径以它为界；
+2. `journal.recover(root)`：有残留先回滚/收尾；不可解析 ⇒ `journal_unrecoverable`；
+3. 读 `.kb-schema.md` 的 JSON 块并校验 `kb_schema_version == 1`。
 
-**例外**：`init_kb.py` 建库前既没有 `.kb-schema.md` 也没有 journal，因此只做第 3 步
+**例外一**：`init_kb.py` 建库前既没有 `.kb-schema.md` 也没有 journal，因此只做第 1 步
 （解析 `--root`）与幂等标记检查，不执行 `journal.recover` / schema 校验。
+
+**例外二**：`lint_kb.py` 是运行时脚本中**唯一**的绝对只读例外——只检测 journal 残留并报
+`JOURNAL_PENDING`，绝不调用 `journal.recover`，也不写任何文件。其余写脚本与
+`catalog_query.py` / `validate_step1.py` 等查询/校验脚本启动都会先 `journal.recover`
+（异常态优先恢复，可能写盘）。
 
 ---
 

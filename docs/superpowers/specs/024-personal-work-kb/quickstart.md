@@ -237,7 +237,8 @@ python scripts/catalog_query.py --root "$KB" --keyword 通知 --limit 5
 - `data.matches` ≤ 5，每条含 `source_path`、`digest_page`、`excerpt`；
 - 无命中时 `matches=[]`、`hint` 非空、退出 0；
 - `--limit 6` ⇒ 退出 2，`bad_limit`；
-- 不写任何文件（对 `$KB` 前后 `find -newer` 或 SHA256 快照比对）。
+- 正常态只读；若发现未完成 journal，启动会先回滚恢复（异常态可能写盘）。
+  正常态可对 `$KB` 前后做 `find -newer` 或 SHA256 快照比对。
 
 真栈路径：问「今年关于 X 的文件有哪些？」期望回答列出 1–5 份、每份带出处；
 再问一个库里没有的主题，期望明确说「没有找到」，不编造。
