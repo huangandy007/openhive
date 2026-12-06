@@ -1,4 +1,5 @@
 import { $ } from "bun"
+import type { Config } from "../../src/config/config"
 import * as fs from "fs/promises"
 import os from "os"
 import path from "path"

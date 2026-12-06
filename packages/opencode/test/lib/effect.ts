@@ -1,4 +1,5 @@
 import { test, type TestOptions } from "bun:test"
+import type { Config } from "@/config/config"
 import { Cause, Duration, Effect, Exit, Layer } from "effect"
 import * as Scope from "effect/Scope"
 import * as TestClock from "effect/testing/TestClock"
