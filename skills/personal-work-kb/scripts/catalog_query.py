@@ -13,6 +13,7 @@
   最后以 ``--root`` 的 realpath 为界（契约 §0.5）；
 - 只查台账行：默认状态 ``归档,草稿,报送,定稿``（``已删除`` 必须显式列出才查）；
 - 关键词对 ``标题`` / ``文号`` / ``发文机关`` / 摘要页正文做大小写不敏感子串匹配；
+  ``search`` / ``context`` / ``reference`` 还匹配 ``.kb-text`` 正文（``catalog`` 不读正文）；
   别名命中时别名与规范名同时参与，``data.query.aliases`` 回报 ``{别名: 规范名}``；
 - ``score`` = 命中字段数（无语义分）；排序 ``score`` 降序 → ``日期`` 降序（空值最后）
   → ``标题`` 升序；``total`` 是截断前条数，``matches`` 最多 ``--limit`` 条；
@@ -309,6 +310,11 @@ def _build_match(root, row, mode, groups, by_sha):
         if content is not None:
             digest_body = _strip_frontmatter(content)
 
+    # ``catalog`` 是纯元数据模式：不读正文；其余模式正文也参与命中（FR-022）。
+    text = None
+    if mode != "catalog" and row["正文路径"]:
+        text = _read_text(root, row["正文路径"])
+
     labels = []
     for label, value in (
         ("标题", row["标题"]),
@@ -319,12 +325,10 @@ def _build_match(root, row, mode, groups, by_sha):
             labels.append(label)
     if digest_body is not None and groups and _contains_any(digest_body, groups):
         labels.append("摘要页")
+    if groups and text is not None and _contains_any(text, groups):
+        labels.append("正文")
     if groups and not labels:
         return None
-
-    text = None
-    if mode != "catalog" and row["正文路径"]:
-        text = _read_text(root, row["正文路径"])
 
     excerpt = None
     if mode != "catalog":

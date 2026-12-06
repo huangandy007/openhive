@@ -515,6 +515,57 @@ class ModeTest(QueryTestBase):
         self.assertIn("没有找到", envelope["data"]["hint"])
 
 
+class BodyHitTest(QueryTestBase):
+    """FR-022：``search``/``context``/``reference`` 的正文也参与命中。"""
+
+    def _write_body_only_fixture(self):
+        text_path, _sha = self.write_text_cache(
+            "本段仅提及反诈关键词，其余字段不含。\n"
+        )
+        self.write_ledger(
+            make_row(
+                "raw/documents/其他/a.md",
+                "普通通知",
+                文号="",
+                发文机关="",
+                摘要页="",
+                正文路径=text_path,
+            )
+        )
+        return text_path
+
+    def test_fr_022_body_only_keyword_matches_in_search_mode(self):
+        text_path = self._write_body_only_fixture()
+
+        data = self.ok_query("--keyword", "反诈")
+
+        self.assertEqual(1, data["total"])
+        match = data["matches"][0]
+        self.assertEqual(["正文"], match["matched_in"])
+        self.assertEqual(1, match["score"])
+        self.assertEqual(text_path, match["text_path"])
+        self.assertIn("反诈", match["excerpt"])
+
+    def test_fr_022_body_only_keyword_is_ignored_in_catalog_mode(self):
+        self._write_body_only_fixture()
+
+        data = self.ok_query("--mode", "catalog", "--keyword", "反诈")
+
+        self.assertEqual(0, data["total"])
+        self.assertEqual([], data["matches"])
+
+    def test_fr_026_body_only_hit_answers_from_body_excerpt(self):
+        text_path = self._write_body_only_fixture()
+
+        data = self.ok_query("--keyword", "反诈")
+
+        match = data["matches"][0]
+        self.assertIsNone(match["digest_page"])
+        self.assertEqual(text_path, match["text_path"])
+        self.assertTrue(match["excerpt"])
+        self.assertIn("反诈", match["excerpt"])
+
+
 class OrderingTest(QueryTestBase):
     def test_score_then_date_then_title(self):
         self.write_ledger(

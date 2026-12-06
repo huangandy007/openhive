@@ -261,7 +261,7 @@ python scripts/catalog_query.py --root <项目根> [--keyword K]... [--type T] [
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--keyword` | 无 | 可重复；对 标题/文号/发文机关/摘要页正文 做子串匹配（大小写不敏感） |
+| `--keyword` | 无 | 可重复；对 标题/文号/发文机关/摘要页正文 做子串匹配；`search`/`context`/`reference` 还匹配 `.kb-text` 正文（`catalog` 不读正文）（大小写不敏感） |
 | `--type` | 无 | 仅接受台账枚举 |
 | `--year` | 无 | 4 位年份，匹配 `日期` 前缀 |
 | `--unit` | 无 | 警种精确匹配 |
