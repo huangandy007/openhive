@@ -407,7 +407,7 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 ```
 
 - **只追加**，不修改历史行；
-- 登记/编译/归档/删除/汇编/结晶/查询页创建，以及由脚本执行的修复，必须追加；
+- 登记 / 编译 / 归档 / 删除 / 汇编 / 结晶 / 查询页创建，以及重新登记 / 重新编译，必须追加；`rebuild_index.py` 只重建 `index.md`，不追加 `log.md`。
 - 失败原因写在这里（FR-014 的可追溯来源）；
 - `journal` 把「追加」当作写操作的一部分，可回滚。
 
