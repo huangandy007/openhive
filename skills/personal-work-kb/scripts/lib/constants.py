@@ -165,6 +165,27 @@ SCHEMA_LIMITS = {
     "max_xlsx_workbook_cells": 40_000_000,
 }
 
+# 支持抽取 / 登记的扩展名（唯一出处，data-model §1 / contracts §2）。
+# ``lib/text_extract.FORMAT_BY_EXTENSION`` 直接引用本表，lint 也只从这里取。
+FORMAT_BY_EXTENSION = {
+    ".docx": "docx",
+    ".xlsx": "xlsx",
+    ".html": "html",
+    ".htm": "html",
+    ".md": "md",
+    ".markdown": "md",
+    ".txt": "txt",
+    ".csv": "csv",
+    ".pdf": "pdf",
+}
+SUPPORTED_EXTENSIONS = tuple(FORMAT_BY_EXTENSION)
+
+# 体检扫描口径（data-model §12，lint_kb.py 专用）。
+LINT_TOP_DIRECTORIES = ("raw", "工作区")
+LINT_SKIP_PREFIXES = (RECYCLE_PREFIX.rstrip("/"), "工作区/_模板")
+LINT_REQUIRED_DOCS = ("AGENTS.md", "使用说明.md")
+LINT_UNPROCESSED_STATUSES = ("需人工处理", "需复核")
+
 # 发布包与 journal 上限（plan.md Constraints / data-model §10）。
 PACKAGE_MAX_FILES = 80
 PACKAGE_MAX_BYTES = 2 * 1024 * 1024

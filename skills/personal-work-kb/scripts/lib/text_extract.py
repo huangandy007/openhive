@@ -18,6 +18,8 @@ import posixpath
 import xml.etree.ElementTree as ET
 import zipfile
 
+from . import constants
+
 TITLE_MAX_CHARS = 80
 
 # 二进制闸（移植 case-text.ts:45-58 的 ``怀疑二进制``）：
@@ -25,17 +27,8 @@ TITLE_MAX_CHARS = 80
 # 单个 \f 的老日志不应被误杀。
 BINARY_CONTROL_RATIO = 0.01
 
-FORMAT_BY_EXTENSION = {
-    ".docx": "docx",
-    ".xlsx": "xlsx",
-    ".html": "html",
-    ".htm": "html",
-    ".md": "md",
-    ".markdown": "md",
-    ".txt": "txt",
-    ".csv": "csv",
-    ".pdf": "pdf",
-}
+# 扩展名表的唯一出处是 constants（lint 与抽取共用，避免两套白名单）。
+FORMAT_BY_EXTENSION = constants.FORMAT_BY_EXTENSION
 
 BLOCK_TAGS = frozenset(
     {

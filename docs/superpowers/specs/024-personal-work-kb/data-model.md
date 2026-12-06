@@ -378,8 +378,9 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 - 「最近登记/编译」按 `登记时间`/`更新时间` 倒序取 10；
 - 待办最多各列 20 条，超出写「等 N 条」。
 
-**一致性**：`lint_kb.py` 重新计算计数并与 `index.md` 文本比对；不一致报 `INDEX_DRIFT`，
-不自动改（FR-034）。重建由 `rebuild_index.py` 显式执行。
+**一致性**：`lint_kb.py` 用台账按 `index.md` 自身的 `生成时间` 重新渲染，与盘上整份文本
+比对；计数/条目/标题等任一不一致报 `INDEX_DRIFT`（`生成时间` 不参与判定），不自动改
+（FR-034）。重建由 `rebuild_index.py` 显式执行。
 
 ---
 
@@ -455,7 +456,7 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 | `create_page.py` | 来源存在、摘要页不覆盖、sources 非空、journal 提交 | `source_missing` / `page_exists` / `sources_empty` / `commit_failed` |
 | `archive_doc.py` | 源在工作区、分类/年度合法、目标不冲突 | `source_not_in_workspace` / `target_exists` / `archive_failed` |
 | `delete_doc.py` | 行存在、确认旗标、影响面 | `doc_not_found` / `confirm_required` / `impact_confirmation_required` |
-| `lint_kb.py` | 只读；见 §12 | 退出 0（无问题）/ 1（有问题） |
+| `lint_kb.py` | 只读；见 §12 | 退出 0（无问题）/ 1（达到 `--fail-on`）/ 2（schema 坏、台账读不了、参数非法） |
 | `catalog_query.py` | `--limit` ≤ 5、模式合法 | `bad_limit` / `bad_mode` |
 
 ---
@@ -466,19 +467,26 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 |---|---|---|
 | `SCHEMA_MISSING` / `SCHEMA_INVALID` | 配置文件缺失/坏 | error |
 | `DOC_MISSING` | `AGENTS.md` / `使用说明.md` 缺失 | error |
-| `LEDGER_PATH_MISSING` | 台账 `原文路径` 在盘上不存在（且状态非 `已删除`） | error |
+| `LEDGER_PATH_MISSING` | **live 行**的 `原文路径` 为空或在盘上不存在 | error |
 | `FILE_UNREGISTERED` | `raw/`、`工作区/` 下的支持格式文件没有台账行 | warning |
-| `DUP_HASH` | 两行 `正文路径` 相同或真实文件哈希相同 | error |
+| `DUP_HASH` | 两条 **live** 行的 `正文路径` 相同或真实文件哈希相同 | error |
 | `PAGE_MISSING` | 消化=已编译但 `摘要页` 不存在 | error |
-| `PAGE_UNLINKED` | 摘要页存在但台账未标已编译/路径不符 | error |
+| `PAGE_UNLINKED` | 摘要页存在但台账未标已编译；或 `source_path` 指向**另一条 live 行**且本页不是其摘要页、页内 sha 也不等于该行当前文件哈希（指向归档前旧路径属正常，归档不改摘要页） | error |
 | `PAGE_STALE` | 摘要页 `source_sha256` ≠ 台账当前文件哈希 | warning |
-| `LINK_BROKEN` | `[[...]]` 或相对链接指向不存在页面 | error |
+| `LINK_BROKEN` | `[[...]]` 或相对链接指向不存在页面（纯锚点/外链/行内 code 不算） | error |
 | `ORPHAN_PAGE` | wiki 页没有被任何页面/台账引用 | warning |
-| `INDEX_DRIFT` | `index.md` 计数与台账不一致 | warning |
+| `INDEX_DRIFT` | `index.md` 与台账渲染结果不一致（计数/条目/标题等；`生成时间` 不参与） | warning |
 | `CONFIDENCE_MISSING` | 页面 frontmatter 缺/非法 confidence | error |
-| `CLASSIFICATION_MISSING` | 台账 `密级=未标注` | warning |
-| `JOURNAL_PENDING` | `.kb-journal.json` 存在（上次操作未收尾） | error |
-| `UNPROCESSED` | `需人工处理` / `需复核` 行数 | warning（只报数量与前 20 条） |
+| `CLASSIFICATION_MISSING` | live 行 `密级=未标注` | warning |
+| `JOURNAL_PENDING` | `.kb-journal.json` 存在（上次操作未收尾）。存在 ≠ 不可解析；lint 不解析 journal | error |
+| `UNPROCESSED` | **live** 行的 `需人工处理` / `需复核` 行数 | warning（只报数量与前 20 条） |
+
+**live 行**：`状态 != 已删除` 且 `原文路径` 不在 `raw/_回收站/` 下，与登记/索引口径一致。
+
+**路径比较**：台账与盘上路径按 `os.path.normcase` 比较（Windows 大小写不敏感）。
+
+**schema 退出码**：`SCHEMA_MISSING` / `SCHEMA_INVALID` 仍附在 `data.findings` 中，但
+`lint_kb.py` **无条件退出 2**，不受 `--fail-on` 影响；`--format text` 也先打印 findings。
 
 **只读承诺**：`lint_kb.py` 不写任何文件；测试在运行前后对所有文件做 SHA256 快照比对。
 
