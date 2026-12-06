@@ -73,6 +73,7 @@ Batch 3（残留 5 条 Minor + 最终实测）。最终代码快照 `e3c94f7d9a`
 | `bun run typecheck` | 实跑失败（exit 2）：`Tasks: 29 successful, 32 total`，`Failed: @opencode-ai/enterprise#typecheck`（worktree 无完整 node_modules） |
 | 受影响包 `bun test` | 实跑失败：`packages/opencode` exit 1（`preload not found "@opentui/solid/preload"`）；`packages/asset-service` `102 pass / 23 fail / 23 errors`（既有平台基线，缺依赖） |
 | 10,000 份容量 / 容量上限 | 未跑（本机只做千级以下夹具；`kb-skill-capacity-limits` 记录约 3–4 千份为真实行长上限） |
+| `.markdown` 扩展的标题行为 | **已知边缘**：`.markdown` 在格式表映射为 `md`，但标题去 Markdown 标记仅对 `.md` 生效（B3-0d 按任务书字面实现）；`.markdown` 文件的 `title_hint` 会保留行首 `#`，无用例覆盖。修正需改代码并重新冻结 `FINAL_CODE_SHA`，本轮裁定为发布前缺口，不阻塞 |
 | 真栈探针 P1–P10 | 未跑，需在真栈手工执行（`RELEASE.md` §6 有期望值与记录表） |
 | 发布四步 / 回滚演练 | 未跑；`assetId`、tag 均未创建 |
 | 真模型回答质量 | 不在自动断言内；quickstart 覆盖无模型路径 |

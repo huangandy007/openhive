@@ -25,7 +25,7 @@
 
 | 命令 | 实得 |
 |---|---|
-| `git rev-parse HEAD` | `e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443`（`FINAL_CODE_SHA`） |
+| `git rev-parse e3c94f7d9a` | `e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443`（`FINAL_CODE_SHA`；B3-1/B3-2 文档提交后 HEAD 已前移，取包只认该 SHA，不要用 HEAD） |
 | `git ls-tree -r -l e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443 -- skills/personal-work-kb \| awk '{n++; s+=$4} END {print n, s}'` | `67 833207`（**唯一包体口径**） |
 | `git ls-files -- skills/personal-work-kb \| wc -l` | `67`（提交树即发布包全集） |
 | `wc -l docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256` | `881` |
@@ -39,7 +39,7 @@
 
 > `vendor-manifest.sha256` 位于 `docs/superpowers/specs/024-personal-work-kb/`，
 > 由 `test_package.VendorManifestTest.test_fr_044_vendor_snapshot_matches_manifest` 逐文件校验
-> `skills/llm-wiki/` 快照；本次 32 条包测试全绿且无 skip，即校验通过。
+> `skills/llm-wiki/` 快照；本次 33 条包测试全绿且无 skip，即校验通过。
 
 ---
 
@@ -50,7 +50,8 @@
 
 - [x] **14 个 Python 测试文件全绿**：`discover -s scripts/tests -p 'test_*.py'`
       → 合计 `Ran 508 tests`（无 skip；`FINAL_CODE_SHA` 实测）。
-- [x] **追溯 46/46**：`test_traceability.TraceabilityTest.test_every_functional_requirement_has_a_test_reference`
+- [x] **追溯 45 命中 + FR-042 UNVERIFIABLE（`missing == []`）**：
+      `test_traceability.TraceabilityTest.test_every_functional_requirement_has_a_test_reference`
       在套件中通过，判据是 **`def test...` 方法名**含 `fr_NNN`/`FR-NNN`（不再认注释）；
       `test_package.TraceabilityGateTest` 另断言 `missing_fr_references() == []`。
       FR-042（发布/启用/执行探针）标 **UNVERIFIABLE** —— 与 `test_traceability.UNVERIFIABLE`
@@ -103,7 +104,7 @@
 | 2 | 作者 `author` | 右栏 `submit_skill_for_review` | 只传 `assetId` | `status=in_review`；内容从 `/draft/<assetId>` 复制 | 确认状态进入 `in_review` |
 | 3 | 业务审核人 `business_reviewer` | 治理台 `approve_business`（**不是 MCP 工具**） | `assetId` | `in_review → pending_tech`；驳回则回 `draft` 且必须填理由 | 确认状态为 `pending_tech` |
 | 4 | 系统管理员 `admin` | 右栏 `publish_skill`（工具映射 `publish_tech`） | `assetId` + `visibility=global` | `pending_tech → published` | 确认状态为 `published`、`version=1` |
-| 5 | 管理员 `admin` | 治理台核对 | — | 列表可见；分类/标签正确；包内容与仓库 HEAD `e3c94f7d9a` 一致 | 抽查 `SKILL.md`、`references/` 10 份 |
+| 5 | 管理员 `admin` | 治理台核对 | — | 列表可见；分类/标签正确；包内容与 `FINAL_CODE_SHA` `e3c94f7d9a` 一致 | 抽查 `SKILL.md`、`references/` 10 份 |
 
 **禁止**（契约 §3.2）：
 
