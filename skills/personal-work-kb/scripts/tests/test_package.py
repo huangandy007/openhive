@@ -50,7 +50,77 @@ FORBIDDEN_DIRECTORIES = {
     "node_modules",
 }
 
-NETWORK_MODULE_ROOTS = {"socket", "urllib", "requests", "http"}
+NETWORK_MODULE_ROOTS = {"socket", "urllib", "requests", "http", "ftplib", "smtplib"}
+
+EXPECTED_LEDGER_COLUMNS = (
+    "标题",
+    "类型",
+    "来源",
+    "日期",
+    "文号",
+    "发文机关",
+    "业务条线/警种",
+    "密级",
+    "状态",
+    "存放位置",
+    "原文路径",
+    "正文路径",
+    "摘要页",
+    "消化状态",
+    "登记时间",
+    "更新时间",
+)
+
+EXPECTED_INIT_DIRECTORIES = (
+    "工作区",
+    "工作区/_模板",
+    "raw",
+    "raw/documents",
+    "raw/documents/上级文件",
+    "raw/documents/本人文章",
+    "raw/documents/方案计划",
+    "raw/documents/简报",
+    "raw/documents/考核数据",
+    "raw/notes",
+    "raw/assets",
+    "raw/_回收站",
+    ".kb-text",
+    "wiki",
+    "wiki/sources",
+    "wiki/topics",
+    "wiki/entities",
+    "wiki/synthesis",
+    "wiki/synthesis/sessions",
+    "wiki/queries",
+)
+
+EXPECTED_INIT_FILE_TARGETS = (
+    "AGENTS.md",
+    "使用说明.md",
+    "purpose.md",
+    "index.md",
+    "台账.tsv",
+    ".kb-schema.md",
+    ".kb-cache.json",
+    "log.md",
+    "工作区/_模板/文章.template.md",
+    "工作区/_模板/方案.template.md",
+    "工作区/_模板/简报.template.md",
+    ".kb-text/.gitignore",
+    "raw/documents/上级文件/.gitkeep",
+    "raw/documents/本人文章/.gitkeep",
+    "raw/documents/方案计划/.gitkeep",
+    "raw/documents/简报/.gitkeep",
+    "raw/documents/考核数据/.gitkeep",
+    "raw/notes/.gitkeep",
+    "raw/assets/.gitkeep",
+    "raw/_回收站/.gitkeep",
+    "wiki/sources/.gitkeep",
+    "wiki/topics/.gitkeep",
+    "wiki/entities/.gitkeep",
+    "wiki/synthesis/sessions/.gitkeep",
+    "wiki/queries/.gitkeep",
+)
 
 UPSTREAM_REPOSITORY = "https://github.com/sdyckjq-lab/llm-wiki-skill"
 UPSTREAM_COMMIT = "87ef029732a3175e65e9e6d77403e44892f9c045"
@@ -202,13 +272,19 @@ class NoNetworkImportTest(unittest.TestCase):
                 offenders[os.path.relpath(path, SKILL_DIR)] = sorted(hit)
         self.assertEqual({}, offenders)
 
+    def test_fr_039_scanner_covers_ftplib_and_smtplib(self):
+        """FR-039: contracts/skill-cli.md 明令禁止 ftplib / smtplib，扫描集合必须覆盖。"""
+        with tempfile.TemporaryDirectory(prefix="pwk-net-") as directory:
+            sample = os.path.join(directory, "sample.py")
+            with open(sample, "w", encoding="utf-8") as handle:
+                handle.write("import ftplib\nfrom smtplib import SMTP\n")
+            hit = _imported_roots(sample) & NETWORK_MODULE_ROOTS
+        self.assertEqual({"ftplib", "smtplib"}, hit)
+
 
 class ConstantsContractTest(unittest.TestCase):
-    def test_ledger_columns_are_sixteen_unique_with_fixed_ends(self):
-        self.assertEqual(16, len(constants.LEDGER_COLUMNS))
-        self.assertEqual(16, len(set(constants.LEDGER_COLUMNS)))
-        self.assertEqual("标题", constants.LEDGER_COLUMNS[0])
-        self.assertEqual("更新时间", constants.LEDGER_COLUMNS[-1])
+    def test_ledger_columns_are_the_exact_sixteen(self):
+        self.assertEqual(EXPECTED_LEDGER_COLUMNS, constants.LEDGER_COLUMNS)
 
     def test_ledger_enum_columns_cover_only_the_contract_columns(self):
         self.assertEqual(
@@ -220,11 +296,11 @@ class ConstantsContractTest(unittest.TestCase):
                 self.assertIn(column, constants.LEDGER_COLUMNS)
                 self.assertEqual(len(values), len(set(values)), "%s 枚举有重复" % column)
 
-    def test_init_directories_and_files_match_the_data_model_counts(self):
-        self.assertEqual(20, len(constants.INIT_DIRECTORIES))
-        self.assertEqual(20, len(set(constants.INIT_DIRECTORIES)))
-        self.assertEqual(25, len(constants.INIT_FILE_TARGETS))
-        self.assertEqual(25, len(set(constants.INIT_FILE_TARGETS)))
+    def test_init_directories_are_the_exact_twenty(self):
+        self.assertEqual(EXPECTED_INIT_DIRECTORIES, constants.INIT_DIRECTORIES)
+
+    def test_init_files_are_the_exact_twenty_five(self):
+        self.assertEqual(EXPECTED_INIT_FILE_TARGETS, constants.INIT_FILE_TARGETS)
 
     def test_schema_limits_are_the_contract_values(self):
         self.assertEqual(20 * 1024 * 1024, constants.SCHEMA_LIMITS["max_file_bytes"])
