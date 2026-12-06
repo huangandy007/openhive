@@ -10,10 +10,10 @@
 
 - stdout 只输出一个 JSON 信封；``--path`` 必须 realpath 后落在根内，且位于
   ``raw/`` 或 ``工作区/`` 下（后者不满足 ⇒ ``usage_error`` 退出 2）；
-- 启动先 ``journal.recover(root)``，残留 journal 不可解析 ⇒ ``journal_unrecoverable``
-  退出 2；
-- 上限读根内 ``.kb-schema.md`` 首个 json 块的 ``limits``；文件不存在时回退
-  ``constants.SCHEMA_LIMITS``；
+- 启动先 ``journal.recover(root)``，再 ``schema.load(root)``；残留 journal 不可解析
+  ⇒ ``journal_unrecoverable`` 退出 2，配置缺失/非法 ⇒ ``schema_missing`` /
+  ``schema_invalid`` 退出 2，均零写入；
+- 上限取 ``schema.load(root)`` 合并后的 ``limits``（唯一出处：``lib/schema.py``）；
 - PDF 只返回元数据（``code=pdf_metadata_only``、``chars=0``、``text_path=null``）；
 - 正文超上限截断并记 ``text_too_large`` warning（不算错误，退出 0）；
 - ``.kb-text/<sha>.txt`` 为纯派生数据：UTF-8 无 BOM、临时文件 + ``os.replace``；
@@ -26,7 +26,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import sys
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,21 +33,14 @@ SKILL_ROOT = os.path.dirname(SCRIPTS_DIR)
 if SKILL_ROOT not in sys.path:
     sys.path.insert(0, SKILL_ROOT)
 
-from scripts.lib import constants, fsops, journal, text_extract  # noqa: E402
+from scripts.lib import constants, fsops, journal, schema, text_extract  # noqa: E402
 
-SCHEMA_JSON_BLOCK_RE = re.compile(
-    r"```json[ \t]*\r?\n(?P<body>.*?)\r?\n```", re.DOTALL
-)
 ALLOWED_TOP_DIRECTORIES = ("raw", "工作区")
 TEXT_DIRECTORY = ".kb-text"
 
 
 class UsageError(Exception):
     """参数错误（映射 ``usage_error``，退出 2）。"""
-
-
-class SchemaError(Exception):
-    """``.kb-schema.md`` 缺失 json 块/结构非法（映射 ``schema_invalid``，退出 2）。"""
 
 
 class _Parser(argparse.ArgumentParser):
@@ -93,43 +85,6 @@ def _failure(code, message, data, exit_code, warnings=None, errors=None):
         }
     )
     return exit_code
-
-
-def load_limits(root):
-    """读根内 ``.kb-schema.md`` 的 limits；文件不存在回退 constants。"""
-    target = fsops.resolve_within(root, ".kb-schema.md")
-    if not os.path.isfile(target):
-        return dict(constants.SCHEMA_LIMITS)
-    with open(target, "rb") as handle:
-        raw = handle.read()
-    try:
-        content = raw.decode("utf-8-sig")
-    except UnicodeDecodeError as error:
-        raise SchemaError(".kb-schema.md 不是 UTF-8 编码：%s" % error)
-    match = SCHEMA_JSON_BLOCK_RE.search(content)
-    if match is None:
-        raise SchemaError(".kb-schema.md 缺少 json 代码块")
-    try:
-        payload = json.loads(match.group("body"))
-    except ValueError as error:
-        raise SchemaError(".kb-schema.md 的 json 无法解析：%s" % error)
-    if not isinstance(payload, dict):
-        raise SchemaError(".kb-schema.md 的 json 顶层必须是对象")
-    version = payload.get("kb_schema_version")
-    if version != constants.SCHEMA_VERSION:
-        raise SchemaError("不支持的 kb_schema_version：%r" % (version,))
-    limits = payload.get("limits")
-    if not isinstance(limits, dict):
-        raise SchemaError(".kb-schema.md 缺少 limits 对象")
-
-    merged = dict(constants.SCHEMA_LIMITS)
-    for key, value in limits.items():
-        if key not in merged:
-            continue  # 未知键前向兼容
-        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-            raise SchemaError("limits.%s 必须是正整数：%r" % (key, value))
-        merged[key] = value
-    return merged
 
 
 def _project_relative(root, target):
@@ -196,11 +151,11 @@ def _execute(argv):
         )
 
     try:
-        limits = load_limits(root)
+        limits, _units = schema.load(root)
     except fsops.OutsideRoot as error:
         return _failure("path_outside_root", str(error), {}, 1)
-    except SchemaError as error:
-        return _failure("schema_invalid", str(error), {}, 2)
+    except schema.SchemaError as error:
+        return _failure(error.code, error.message, {}, 2)
 
     try:
         target = fsops.resolve_within(root, args.path)

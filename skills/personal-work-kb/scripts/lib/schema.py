@@ -15,6 +15,7 @@ JSON_BLOCK_RE = re.compile(
     r"```json[ \t]*\r?\n(?P<body>.*?)\r?\n```", re.DOTALL
 )
 ALIAS_HEADING = "## 别名表"
+PLACEHOLDER_CELL = "（待填写）"
 HEADING_RE = re.compile(r"^#{1,6}\s")
 SEPARATOR_CELL_RE = re.compile(r"^:?-{3,}:?$")
 
@@ -91,6 +92,8 @@ def load_aliases(root):
     缺该小节视为无别名（不是错误）；表格行去掉首尾 ``|`` 后必须恰好有 2 个
     非空单元格，否则跳过并在 ``warnings`` 里记 ``alias_row_invalid``。
     表头（``别名`` / ``规范名``）与分隔行（``---``）不算数据行。
+    初始化模板的占位行 ``（待填写）`` 整行跳过；重复别名（大小写不敏感）
+    首次出现生效，其余记 ``alias_duplicate`` warning（含行号与词条），不中断查询。
     """
     content = _read_content(root)
     lines = content.splitlines()
@@ -103,6 +106,7 @@ def load_aliases(root):
         return {}, []
 
     aliases = {}
+    seen = set()
     warnings = []
     for offset in range(start, len(lines)):
         stripped = lines[offset].strip()
@@ -127,5 +131,19 @@ def load_aliases(root):
             )
             continue
         alias, canonical = filled
-        aliases.setdefault(alias, canonical)
+        if alias == PLACEHOLDER_CELL or canonical == PLACEHOLDER_CELL:
+            continue  # 初始化模板占位行
+        key = alias.casefold()
+        if key in seen:
+            warnings.append(
+                {
+                    "code": "alias_duplicate",
+                    "path": ".kb-schema.md",
+                    "message": "别名表第 %d 行的别名 %r 重复，已忽略（首次出现生效）"
+                    % (offset + 1, alias),
+                }
+            )
+            continue
+        seen.add(key)
+        aliases[alias] = canonical
     return aliases, warnings

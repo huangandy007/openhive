@@ -350,7 +350,7 @@ def _recycle_summary_paths(root):
     return paths
 
 
-def _row_source_hashes(root, row):
+def _row_source_hashes(root, row, warnings):
     """本行原文的当前哈希与缓存记录哈希（用于识别回收站摘要页归属）。"""
     relatives = {row["原文路径"]}
     original = _original_from_recycle(row["原文路径"])
@@ -361,8 +361,14 @@ def _row_source_hashes(root, row):
         try:
             with open(_abspath(root, relative), "rb") as handle:
                 hashes.add(_sha256_bytes(handle.read()))
-        except OSError:
-            pass
+        except OSError as error:
+            warnings.append(
+                {
+                    "code": "source_hash_unreadable",
+                    "path": relative,
+                    "message": "原文哈希不可读，已跳过：%s" % error,
+                }
+            )
     payload = _cache_payload(root)
     if payload is not None:
         for relative in relatives:
@@ -394,7 +400,7 @@ def _purge_recycle_summaries(root, row, remaining_rows, warnings):
     original = _original_from_recycle(row["原文路径"])
     if original is not None:
         source_paths.add(original)
-    hashes = _row_source_hashes(root, row)
+    hashes = _row_source_hashes(root, row, warnings)
     matched = []
     for relative in _recycle_summary_paths(root):
         try:
@@ -462,9 +468,8 @@ def _plan_purge(
         if relative in seen:
             continue
         seen.add(relative)
-        with open(_abspath(root, relative), "rb") as handle:
-            payload = handle.read()
-        encoded_size = 4 * ((len(payload) + 2) // 3)
+        # 只取大小估算 base64 预算，避免大文件为算长度再整读一遍。
+        encoded_size = 4 * ((os.path.getsize(_abspath(root, relative)) + 2) // 3)
         if inline_used + encoded_size > PURGE_INLINE_TOTAL_MAX_BYTES:
             files.append(
                 {

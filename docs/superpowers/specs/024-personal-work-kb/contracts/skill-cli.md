@@ -368,9 +368,11 @@ python scripts/create_page.py --root <项目根> --kind <source|topic|entity|syn
 - `synthesis` / `query` / `session` 成功时与页面**同一次 journal** 追加 `log.md`；不写台账、
   不改 `index.md`。失败路径不写任何文件；
 - `synthesis` 的 `sources` 必须非空（空数组或缺键 ⇒ `sources_empty` 退出 1，零写入）；
-  正文 `来源集` 由脚本按已校验 `sources` 确定性渲染：每项一行 `- <原样 source>`，
-  保持输入顺序；调用方提供的「来源集」文本在空行后追加；
-- `query` 允许 `sources: []`（FR-024：查询允许无来源），此时正文 `出处` 写「无」；
+  正文 `来源集` 的**来源列表由脚本自动生成**：按已校验 `sources` 确定性渲染，每项一行
+  `- <原样 source>`，保持输入顺序；输入 `sections.来源集` 只放**补充说明**文本，
+  脚本在自动列表后空一行追加——调用方不要重复列来源；
+- `query` 允许 `sources: []`（FR-024：查询允许无来源）；此时正文 `出处` 写「无」是
+  **调用方义务**，`create_page.py` 不自动渲染 `出处`；
 - `session` 的 `sources` 必须非空且为显式传入（空数组/缺键 ⇒ `sources_not_confirmed`
   退出 1，零写入；不扫描会话历史、不自动补来源）；
 - 一次提交：页面（含 topic/entity）+ 台账（`消化状态=已编译`、`摘要页`）+ `index.md` + `log.md`，

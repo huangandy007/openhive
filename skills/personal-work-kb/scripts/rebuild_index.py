@@ -8,7 +8,8 @@
 stdout 只输出一个 JSON 信封（§0.2）；``--check`` 无漂移退出 0，有漂移
 ``code=index_drift`` 退出 1。写盘走 journal（``op="index"``）。
 
-注意：``.kb-schema.md`` 的启动校验不在本脚本里，随 T007 统一接入。
+启动顺序同 §0.5：``journal.recover(root)`` → ``schema.load(root)`` → 读台账；
+配置缺失/非法 ⇒ ``schema_missing`` / ``schema_invalid`` 退出 2，零写入。
 """
 
 import argparse
@@ -21,7 +22,7 @@ SKILL_ROOT = os.path.dirname(SCRIPTS_DIR)
 if SKILL_ROOT not in sys.path:
     sys.path.insert(0, SKILL_ROOT)
 
-from scripts.lib import fsops, index, journal, tsv  # noqa: E402
+from scripts.lib import fsops, index, journal, schema, tsv  # noqa: E402
 
 
 class UsageError(Exception):
@@ -89,6 +90,7 @@ def main(argv=None):
     root = os.path.abspath(args.root)
     try:
         journal.recover(root)
+        schema.load(root)
         rows = tsv.read_ledger(root)["rows"]
         if args.check:
             drift = index.is_drift(root, rows)
@@ -122,6 +124,8 @@ def main(argv=None):
         else:
             exit_code = 2
         return _failure(error.code, error.message, {}, exit_code)
+    except schema.SchemaError as error:
+        return _failure(error.code, error.message, {}, 2)
     except tsv.LedgerError as error:
         exit_code = 1 if error.code == "doc_not_found" else 2
         return _failure(error.code, error.message, {}, exit_code)

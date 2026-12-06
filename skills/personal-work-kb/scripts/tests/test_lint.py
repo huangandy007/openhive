@@ -21,11 +21,13 @@ import hashlib
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
+import unittest.mock
 
-from scripts import archive_doc, create_page, lint_kb
-from scripts.lib import constants, frontmatter, index, tsv
+from scripts import archive_doc, create_page, delete_doc, lint_kb, register_docs
+from scripts.lib import constants, frontmatter, fsops, index, tsv
 
 GENERATED_AT = "2026-12-06T09:00:00+08:00"
 JOURNAL_NAME = ".kb-journal.json"
@@ -277,6 +279,7 @@ class DocumentCheckTest(LintTestBase):
         self.assertEqual("", findings[0]["path"])
         self.assertEqual("error", findings[0]["level"])
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows 大小写不敏感才可验证")
     def test_fr_033_ledger_path_case_insensitive_on_windows(self):
         """M4: 台账路径比较用 normcase；大小写不同的同一文件不算未登记。"""
         self.remove(DOC_REL)
@@ -566,6 +569,16 @@ class PageCheckTest(LintTestBase):
         """FR-033: 台账 摘要页 指向的页面不算孤立。"""
         self.assertNotIn("ORPHAN_PAGE", self.codes())
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows 大小写不敏感才可验证")
+    def test_fr_033_ledger_summary_page_case_insensitive_on_windows(self):
+        """M4: 台账 摘要页 大小写与盘上不同 ⇒ 不得误报 ORPHAN_PAGE。"""
+        self.write_ledger(
+            [_row(摘要页="wiki/sources/2026-03-12-测试文档.MD")]
+        )
+        codes = self.codes()
+        self.assertNotIn("ORPHAN_PAGE", codes)
+        self.assertIn(PAGE_REL, self.snapshot())
+
     def test_fr_033_confidence_missing(self):
         """FR-033: frontmatter 缺 confidence ⇒ CONFIDENCE_MISSING error。"""
         self.write_text(PAGE_REL, _page_text(include_confidence=False))
@@ -705,6 +718,25 @@ class ArchiveIntegrationTest(LintTestBase):
         finally:
             self.root = parent
 
+    def test_fr_033_real_soft_delete_then_reregister_is_not_dup_hash(self):
+        """I3: 真实 delete_doc 软删 → 原文件重新登记 → lint 不报 DUP_HASH。"""
+        code, envelope, _text = self.run_cli(
+            delete_doc, ["--root", self.root, "--path", DOC_REL, "--yes"]
+        )
+        self.assertEqual(0, code, envelope)
+        self.assertFalse(os.path.exists(self.abspath(DOC_REL)))
+
+        self.write(DOC_REL, DOC_CONTENT)
+        code, envelope, _text = self.run_cli(
+            register_docs, ["--root", self.root, "--paths", DOC_REL]
+        )
+        self.assertEqual(0, code, envelope)
+
+        rows = tsv.read_ledger(self.root)["rows"]
+        self.assertEqual(2, len(rows))
+        self.assertEqual(1, sum(1 for row in rows if row["状态"] == "已删除"))
+        self.assertNotIn("DUP_HASH", self.codes())
+
 
 class JournalAndReadOnlyTest(LintTestBase):
     def test_fr_033_journal_pending_without_touching_it(self):
@@ -717,6 +749,25 @@ class JournalAndReadOnlyTest(LintTestBase):
         self.assertIn("JOURNAL_PENDING", [item["code"] for item in envelope["data"]["findings"]])
         self.assertEqual(before, self.snapshot())
         self.assertEqual(payload, self.read(JOURNAL_NAME))
+
+    def test_fr_034_outside_root_failure_keeps_collected_findings(self):
+        """M5: 读台账越界 ⇒ path_outside_root 退出 1，已收集 findings 保留在信封。"""
+        self.remove("AGENTS.md")
+        with unittest.mock.patch.object(
+            lint_kb.tsv,
+            "read_ledger",
+            side_effect=fsops.OutsideRoot("台账越界：台账.tsv"),
+        ):
+            code, payload = self.envelope()
+        self.assertEqual(1, code, payload)
+        self.assertFalse(payload["ok"])
+        self.assertEqual("path_outside_root", payload["code"])
+        codes = [item["code"] for item in payload["data"]["findings"]]
+        self.assertIn("DOC_MISSING", codes)
+        self.assertEqual(
+            len(payload["data"]["findings"]),
+            payload["data"]["counts"]["error"] + payload["data"]["counts"]["warning"],
+        )
 
     def test_fr_034_full_tree_sha256_unchanged(self):
         """FR-034: 体检只读——全树 SHA256 前后一致（含 journal / 坏页面）。"""

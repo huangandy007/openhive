@@ -478,6 +478,22 @@ class RenderIndexTest(LedgerTestCase):
 class RebuildIndexCliTest(LedgerTestCase):
     """FR-010：rebuild_index.py 的 --check / --write 与 journal 提交。"""
 
+    def setUp(self):
+        super().setUp()
+        fsops.atomic_write(
+            os.path.join(self.root, ".kb-schema.md"),
+            (
+                "# 知识库配置\n\n```json\n%s\n```\n"
+                % json.dumps(
+                    {
+                        "kb_schema_version": 1,
+                        "limits": dict(constants.SCHEMA_LIMITS),
+                    },
+                    ensure_ascii=False,
+                )
+            ).encode("utf-8"),
+        )
+
     def index_path(self):
         return os.path.join(self.root, INDEX_NAME)
 
@@ -523,6 +539,18 @@ class RebuildIndexCliTest(LedgerTestCase):
         self.assertFalse(payload["data"]["drift"])
         self.assertFalse(payload["data"]["rebuilt"])
         self.assertEqual(written, self.read_index(), "--check 不得改写文件")
+
+    def test_missing_schema_is_schema_missing_exit_two_zero_writes(self):
+        """§0.5：rebuild_index 也必须在读台账/写索引前过 schema 闸。"""
+        self.write_ledger(ROW_ONE)
+        os.unlink(os.path.join(self.root, ".kb-schema.md"))
+        before = _snapshot_tree(self.root)
+        code, payload, _stderr = self.run_cli()
+        self.assertEqual(2, code)
+        self.assertFalse(payload["ok"])
+        self.assertEqual("schema_missing", payload["code"])
+        self.assertEqual(before, _snapshot_tree(self.root), "schema 缺失必须零写入")
+        self.assertFalse(os.path.exists(self.index_path()))
 
     def test_fr010_cli_check_reports_drift_after_manual_edit(self):
         self.write_ledger(ROW_ONE)
@@ -705,6 +733,7 @@ class RegisterCase(LedgerTestCase):
 
 class RegisterDedupTest(RegisterCase):
     def test_same_content_different_filenames_adds_one_row(self):
+        """FR-013: 同一内容重复入库被识别并跳过，只保留一行。"""
         first = "raw/documents/简报/2026-01-01-甲.md"
         second = "raw/documents/简报/2026-01-02-乙.md"
         content = fixtures.build_md("同一份内容\n")
@@ -879,6 +908,7 @@ class RegisterDedupTest(RegisterCase):
 
 class RegisterCorruptTest(RegisterCase):
     def test_corrupt_docx_does_not_block_batch_and_exits_3(self):
+        """FR-014: 单个文件失败不阻塞整批，报告成功/跳过/失败与原因。"""
         good = "raw/documents/简报/2026-01-06-好.md"
         bad = "raw/documents/上级文件/2026-01-07-坏.docx"
         self.write(good, fixtures.build_md("好的内容\n"))
@@ -1096,6 +1126,7 @@ class RegisterMetadataTest(RegisterCase):
                 self.assertEqual(expected, self.row(relative)["密级"])
 
     def test_invalid_filename_date_is_left_empty_and_marked(self):
+        """FR-009: 无法确定的日期留空并标「需复核」，不编造。"""
         relative = "raw/documents/简报/通知2026-13-45.md"
         self.write(relative, fixtures.build_md("日期非法\n"))
         code, envelope, stderr = self.register("--paths", relative)
@@ -1456,6 +1487,7 @@ class RegisterDryRunTest(RegisterCase):
 
 class RegisterCliTest(RegisterCase):
     def test_recursive_skips_internal_directories(self):
+        """FR-006: raw/ 下允许任意层级子目录，嵌套文件照常登记。"""
         wanted = (
             "raw/documents/上级文件/甲.md",
             "raw/documents/上级文件/子/乙.md",

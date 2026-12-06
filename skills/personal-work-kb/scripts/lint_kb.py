@@ -315,7 +315,7 @@ class Linter(object):
 
     def _resolve_wiki_page(self, target, page_relative=None):
         for candidate in self._candidates(target, page_relative):
-            if candidate in self._page_set:
+            if self._path_key(candidate) in self._page_set:
                 return candidate
         hits = self._stem_hits(target.strip().split("#", 1)[0].strip())
         return hits[0] if hits else None
@@ -677,8 +677,11 @@ class Linter(object):
         for row in self._live_rows():
             page = row["摘要页"].strip()
             normalized = self._normalize_inside(page) if page else None
-            if normalized in self._page_set:
-                referenced.add(self._path_key(normalized))
+            if normalized is None:
+                continue
+            key = self._path_key(normalized)
+            if key in self._page_set:
+                referenced.add(key)
 
         for page in self.pages:
             if self._path_key(page) in referenced:
@@ -718,7 +721,9 @@ class Linter(object):
                         os.path.relpath(full, self.root).replace(os.sep, "/")
                     )
         self.pages = sorted(pages)
-        self._page_set = set(self.pages)
+        # 与真实页面比较时统一走 ``_path_key``（Windows 大小写不敏感）；
+        # 台账 ``摘要页`` 大小写与盘上不同时不误报 ORPHAN_PAGE。
+        self._page_set = {self._path_key(page) for page in self.pages}
         self._stem_index = {}
         for page in self.pages:
             stem = posixpath.splitext(posixpath.basename(page))[0]

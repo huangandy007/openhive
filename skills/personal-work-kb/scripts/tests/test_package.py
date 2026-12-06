@@ -14,8 +14,13 @@
 """
 
 import ast
+import hashlib
+import io
 import os
+import re
+import subprocess
 import tempfile
+import tokenize
 import unittest
 import unittest.mock
 
@@ -26,6 +31,16 @@ SKILL_DIR = os.path.dirname(
 )
 REFERENCES_DIR = os.path.join(SKILL_DIR, "references")
 SKILL_MD = os.path.join(SKILL_DIR, "SKILL.md")
+REPO_ROOT = os.path.dirname(os.path.dirname(SKILL_DIR))
+SNAPSHOT_DIR = os.path.join(REPO_ROOT, "skills", "llm-wiki")
+VENDOR_MANIFEST = os.path.join(
+    REPO_ROOT,
+    "docs",
+    "superpowers",
+    "specs",
+    "024-personal-work-kb",
+    "vendor-manifest.sha256",
+)
 
 EXPECTED_REFERENCES = {
     "建库.md",
@@ -48,9 +63,16 @@ FORBIDDEN_DIRECTORIES = {
     "graph",
     ".git",
     "node_modules",
+    ".venv",
 }
 
 NETWORK_MODULE_ROOTS = {"socket", "urllib", "requests", "http", "ftplib", "smtplib"}
+
+EXEC_ATTRIBUTES = {"run", "call", "check_call", "check_output", "Popen"}
+FORBIDDEN_COMMANDS = {"jq", "perl", "node"}
+FORBIDDEN_COMMAND_PATTERN = re.compile(
+    r"(?<![\w.-])(jq|perl|node)(?:\.exe)?(?![\w.-])", re.IGNORECASE
+)
 
 EXPECTED_LEDGER_COLUMNS = (
     "标题",
@@ -194,6 +216,63 @@ def _script_sources():
     return sources
 
 
+def _is_external_exec_call(func):
+    """``subprocess.<exec>`` 或 ``os.system``（契约禁止的外部命令执行点）。"""
+    if not isinstance(func, ast.Attribute) or not isinstance(func.value, ast.Name):
+        return False
+    if func.value.id == "subprocess":
+        return func.attr in EXEC_ATTRIBUTES
+    return func.value.id == "os" and func.attr == "system"
+
+
+def _constant_strings(node):
+    """把命令参数里的静态字符串摊平（含 list/tuple、``+`` 拼接）。"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        result = []
+        for element in node.elts:
+            result.extend(_constant_strings(element))
+        return result
+    if isinstance(node, ast.BinOp):
+        return _constant_strings(node.left) + _constant_strings(node.right)
+    return []
+
+
+def _strip_comments(segment):
+    """删掉片段中的注释；语法不完整时原样返回（片段来自 AST，正常可解析）。"""
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(segment).readline))
+    except (tokenize.TokenError, IndentationError):
+        return segment
+    kept = [token for token in tokens if token.type != tokenize.COMMENT]
+    try:
+        return tokenize.untokenize(kept)
+    except (ValueError, IndentationError):
+        return segment
+
+
+def _external_command_hits(path):
+    """返回该脚本中外命令调用里的 ``jq`` / ``perl`` / ``node`` 命中。"""
+    with open(path, "r", encoding="utf-8") as handle:
+        source = handle.read()
+    tree = ast.parse(source, filename=path)
+    hits = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not _is_external_exec_call(node.func):
+            continue
+        command_parts = list(node.args) + [keyword.value for keyword in node.keywords]
+        for part in command_parts:
+            for literal in _constant_strings(part):
+                for match in FORBIDDEN_COMMAND_PATTERN.finditer(literal):
+                    hits.add(match.group(1).lower())
+        # 文本兜底：调用片段的非注释文本也扫一遍（覆盖 f-string / 动态拼接）。
+        segment = ast.get_source_segment(source, node) or ""
+        for match in FORBIDDEN_COMMAND_PATTERN.finditer(_strip_comments(segment)):
+            hits.add(match.group(1).lower())
+    return sorted(hits)
+
+
 class PackageSizeTest(unittest.TestCase):
     def test_fr_043_package_is_smaller_than_80_files_and_2mb(self):
         """FR-043: 发布包 MUST 小于 2MB、少于 80 个文件。"""
@@ -282,6 +361,53 @@ class NoNetworkImportTest(unittest.TestCase):
         self.assertEqual({"ftplib", "smtplib"}, hit)
 
 
+class NoExternalCommandTest(unittest.TestCase):
+    def test_fr_039_scripts_do_not_invoke_jq_perl_or_node(self):
+        """FR-039: 脚本 MUST NOT 通过 subprocess / os.system 调 jq/perl/node。"""
+        offenders = {}
+        for path in _script_sources():
+            hits = _external_command_hits(path)
+            if hits:
+                offenders[os.path.relpath(path, SKILL_DIR)] = hits
+        self.assertEqual({}, offenders)
+
+    def test_fr_039_detector_catches_literal_and_comment_is_ignored(self):
+        """FR-039: 检测器必须能抓字面量命令，且不把注释里的词当调用。"""
+        with tempfile.TemporaryDirectory(prefix="pwk-cmd-") as directory:
+            flagged = os.path.join(directory, "flagged.py")
+            with open(flagged, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "import subprocess\n"
+                    "subprocess.run(['jq', '.x'])\n"
+                    "subprocess.run('node script.js', shell=True)\n"
+                )
+            clean = os.path.join(directory, "clean.py")
+            with open(clean, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "import subprocess\n"
+                    "# subprocess.run(['jq', '.x']) 旧写法\n"
+                    "subprocess.run(['git', 'status'])\n"
+                )
+            self.assertEqual(
+                ["jq", "node"],
+                _external_command_hits(flagged),
+            )
+            self.assertEqual([], _external_command_hits(clean))
+
+
+class ScriptInventoryTest(unittest.TestCase):
+    def test_scripts_top_level_has_eleven_python_entry_points(self):
+        """包清单：``scripts/`` 顶层精确 11 个 .py（含 lint_kb）。"""
+        scripts_dir = os.path.join(SKILL_DIR, "scripts")
+        names = sorted(
+            name
+            for name in os.listdir(scripts_dir)
+            if name.endswith(".py") and os.path.isfile(os.path.join(scripts_dir, name))
+        )
+        self.assertEqual(11, len(names), names)
+        self.assertIn("lint_kb.py", names)
+
+
 class ConstantsContractTest(unittest.TestCase):
     def test_ledger_columns_are_the_exact_sixteen(self):
         self.assertEqual(EXPECTED_LEDGER_COLUMNS, constants.LEDGER_COLUMNS)
@@ -322,19 +448,23 @@ class FsopsTest(unittest.TestCase):
         shutil.rmtree(path, ignore_errors=True)
 
     def test_resolve_within_returns_realpath_for_inside_path(self):
+        """FR-038: 根内路径经 realpath 解析后仍可用于读写。"""
         target = fsops.resolve_within(self.root, "sub/a.txt")
         self.assertEqual(os.path.realpath(os.path.join(self.root, "sub", "a.txt")), target)
 
     def test_resolve_within_rejects_parent_escape(self):
+        """FR-038: ``..`` 越界必须 fail-closed。"""
         with self.assertRaises(fsops.OutsideRoot):
             fsops.resolve_within(self.root, "../outside.txt")
 
     def test_resolve_within_rejects_absolute_escape(self):
+        """FR-038: 根外绝对路径必须 fail-closed。"""
         outside = os.path.join(tempfile.gettempdir(), "pwk-outside.txt")
         with self.assertRaises(fsops.OutsideRoot):
             fsops.resolve_within(self.root, outside)
 
     def test_resolve_within_rejects_link_escape(self):
+        """FR-038: 符号链接 / junction 逃逸必须 fail-closed。"""
         outside = tempfile.mkdtemp(prefix="pwk-outside-")
         self.addCleanup(self._remove_tree, outside)
         link = os.path.join(self.root, "link")
@@ -373,6 +503,133 @@ class FsopsTest(unittest.TestCase):
             if name.endswith(".tmp")
         ]
         self.assertEqual([], leftovers)
+
+
+class VendorManifestTest(unittest.TestCase):
+    def test_fr_044_vendor_snapshot_matches_manifest(self):
+        """FR-044: ``skills/llm-wiki/`` 快照只读，逐文件哈希必须与清单一致。"""
+        if not os.path.isfile(VENDOR_MANIFEST):
+            self.skipTest(
+                "vendor-manifest.sha256 缺失：%s（生成命令见 brief B 节）"
+                % VENDOR_MANIFEST
+            )
+        with open(VENDOR_MANIFEST, "r", encoding="utf-8") as handle:
+            lines = [line.rstrip("\n") for line in handle if line.strip()]
+        entries = []
+        for number, line in enumerate(lines, 1):
+            parts = line.split("  ")
+            self.assertEqual(
+                2,
+                len(parts),
+                "第 %d 行不是「sha256␠␠相对路径」：%r" % (number, line),
+            )
+            digest, relative = parts
+            self.assertRegex(
+                digest, r"^[0-9a-f]{64}$", "第 %d 行 sha256 非法：%r" % (number, digest)
+            )
+            self.assertFalse(relative.startswith("/"), "第 %d 行路径不得以 / 开头" % number)
+            self.assertNotIn("\\", relative, "第 %d 行路径必须用 / 分隔" % number)
+            entries.append((digest, relative))
+
+        paths = [relative for _digest, relative in entries]
+        self.assertEqual(sorted(paths), paths, "清单必须按相对路径排序")
+        self.assertEqual(len(paths), len(set(paths)), "清单路径不得重复")
+
+        actual = []
+        for base, _dirnames, filenames in os.walk(SNAPSHOT_DIR):
+            for name in filenames:
+                full = os.path.join(base, name)
+                actual.append(os.path.relpath(full, SNAPSHOT_DIR).replace(os.sep, "/"))
+        actual.sort()
+        missing = sorted(set(paths) - set(actual))
+        extra = sorted(set(actual) - set(paths))
+        self.assertEqual([], missing + extra, "清单与快照文件集合不一致（缺/多）")
+
+        for digest, relative in entries:
+            full = os.path.join(SNAPSHOT_DIR, *relative.split("/"))
+            self.assertTrue(os.path.isfile(full), "清单中的文件不存在：%s" % relative)
+            with open(full, "rb") as handle:
+                real = hashlib.sha256(handle.read()).hexdigest()
+            self.assertEqual(digest, real, "快照文件哈希不符：%s" % relative)
+
+
+def _tracked_package_paths():
+    """``git ls-files`` 列出的技能包文件（只读、不写任何东西）。"""
+    result = subprocess.run(
+        ["git", "-C", REPO_ROOT, "ls-files", "--", "skills/personal-work-kb"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise AssertionError("git ls-files 失败：%s" % result.stderr)
+    return [line for line in result.stdout.splitlines() if line.strip()]
+
+
+class CommittedPackageTest(unittest.TestCase):
+    def test_fr_044_committed_package_has_no_pycache_or_pyc(self):
+        """FR-044: 提交树里不得有 ``__pycache__/`` 或 ``.pyc``；只校验提交树，
+        不校验未跟踪的运行期缓存。必须在 git 仓库内运行（与 FR-045 同）。"""
+        paths = _tracked_package_paths()
+        self.assertGreater(len(paths), 0, "git ls-files 结果为空，门禁会空转通过")
+        self.assertIn(
+            "skills/personal-work-kb/SKILL.md",
+            paths,
+            "git ls-files 未查到技能包，门禁会空转通过",
+        )
+        offenders = [
+            path
+            for path in paths
+            if "__pycache__/" in path or path.endswith(".pyc")
+        ]
+        self.assertEqual(
+            [],
+            offenders,
+            "发布包提交树里不得含缓存文件：\n%s" % "\n".join(offenders),
+        )
+
+
+class ZeroSourceDiffTest(unittest.TestCase):
+    def test_fr_045_packages_and_snapshot_have_no_worktree_changes(self):
+        """FR-045: 只校验门禁工作区，不校验历史提交；``packages/`` 与快照零改动。"""
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                REPO_ROOT,
+                "status",
+                "--porcelain",
+                "--",
+                "packages",
+                "skills/llm-wiki",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(
+            "",
+            result.stdout.strip(),
+            "packages/ 或 skills/llm-wiki/ 有工作区改动：\n%s" % result.stdout,
+        )
+
+
+class TraceabilityGateTest(unittest.TestCase):
+    def test_fr_046_traceability_expects_all_forty_six(self):
+        """FR-046: 追溯表定义 ``EXPECTED``（46 条），且实际扫描后无缺失引用。"""
+        from scripts.tests import test_traceability
+
+        expected = {"FR-%03d" % number for number in range(1, 47)}
+        self.assertTrue(hasattr(test_traceability, "EXPECTED"))
+        self.assertEqual(expected, set(test_traceability.EXPECTED))
+        self.assertEqual(46, len(test_traceability.EXPECTED))
+        missing = test_traceability.missing_fr_references()
+        self.assertEqual(
+            [],
+            missing,
+            "有 FR 没有任何测试源码引用：%s" % " ".join(missing),
+        )
 
 
 class BlocksTest(unittest.TestCase):

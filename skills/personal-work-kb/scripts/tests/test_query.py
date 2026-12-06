@@ -20,6 +20,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 
 from scripts import catalog_query
 from scripts.lib import constants, schema, tsv
@@ -92,6 +93,12 @@ class QueryTestBase(unittest.TestCase):
 
     def write_text(self, relative, text):
         self.write(relative, text.encode("utf-8"))
+
+    def write_schema(self, text, bom=False):
+        data = text.encode("utf-8")
+        if bom:
+            data = b"\xef\xbb\xbf" + data
+        self.write(".kb-schema.md", data)
 
     def write_text_cache(self, content):
         sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -170,6 +177,7 @@ class DefaultLimitTest(QueryTestBase):
 
 class FilterTest(QueryTestBase):
     def test_keyword_matches_title_doc_no_unit_and_digest_body(self):
+        """FR-023: 每条结果以 source_path 给出处，并标明命中标题/文号/发文机关。"""
         digest = "wiki/sources/digest.md"
         self.write_text(digest, "# 摘要页\n\n正文提到反诈工作。\n")
         rows = [
@@ -328,6 +336,7 @@ class ModeTest(QueryTestBase):
                 self.assertEqual("bad_mode", envelope["code"])
 
     def test_reference_returns_same_type_and_hints_when_fewer_than_three(self):
+        """FR-025: reference 模式只给同类旧文，不足 3 篇时明确提示。"""
         self.write_ledger(
             make_row("raw/documents/方案计划/a.md", "方案甲", 类型="方案"),
             make_row("raw/documents/方案计划/b.md", "方案乙", 类型="方案"),
@@ -349,6 +358,29 @@ class ModeTest(QueryTestBase):
         self.assertEqual(4, data["total"])
         self.assertEqual(3, len(data["matches"]))
         self.assertTrue(data["truncated"])
+
+    def test_reference_limit_two_keeps_total_and_truncates(self):
+        rows = [
+            make_row("raw/documents/方案计划/%d.md" % number, "方案%d" % number, 类型="方案")
+            for number in range(1, 5)
+        ]
+        self.write_ledger(*rows)
+        data = self.ok_query("--mode", "reference", "--type", "方案", "--limit", "2")
+        self.assertEqual(4, data["total"])
+        self.assertEqual(2, len(data["matches"]))
+        self.assertTrue(data["truncated"])
+
+    def test_reference_zero_matches_hint_contains_both_messages(self):
+        """零命中时 hint 同时含「没有找到」与 reference 具体提示（无命中在前）。"""
+        self.write_ledger(
+            make_row("raw/documents/上级文件/a.md", "上级文件", 类型="上级文件")
+        )
+        data = self.ok_query("--mode", "reference", "--type", "方案")
+        self.assertEqual(0, data["total"])
+        hint = data["hint"]
+        self.assertIn("没有找到", hint)
+        self.assertIn(catalog_query.REFERENCE_HINT, hint)
+        self.assertLess(hint.index("没有找到"), hint.index(catalog_query.REFERENCE_HINT))
 
     def test_catalog_returns_metadata_only_without_excerpt(self):
         text_path, _sha = self.write_text_cache("通知正文\n")
@@ -470,6 +502,140 @@ class OrderingTest(QueryTestBase):
             ["通知有日期", "通知无日期"],
             [match["title"] for match in data["matches"]],
         )
+
+
+class AliasEdgeTest(QueryTestBase):
+    def test_bom_schema_alias_table_is_read(self):
+        self.write_schema(
+            "# 知识库配置\n\n```json\n"
+            + json.dumps(
+                {"kb_schema_version": 1, "limits": {}}, ensure_ascii=False
+            )
+            + "\n```\n\n## 别名表\n\n| 别名 | 规范名 |\n|---|---|\n"
+            + "| 反诈 | 电信网络诈骗 |\n",
+            bom=True,
+        )
+        self.write_ledger(make_row("raw/documents/其他/a.md", "电信网络诈骗案件"))
+        data = self.ok_query("--keyword", "反诈")
+        self.assertEqual({"反诈": "电信网络诈骗"}, data["query"]["aliases"])
+        self.assertEqual(1, data["total"])
+
+    def test_alias_lookup_is_case_insensitive(self):
+        self.write_schema(
+            "# 知识库配置\n\n```json\n"
+            + json.dumps(
+                {"kb_schema_version": 1, "limits": {}}, ensure_ascii=False
+            )
+            + "\n```\n\n## 别名表\n\n| 别名 | 规范名 |\n|---|---|\n"
+            + "| Fraud | 诈骗 |\n",
+        )
+        self.write_ledger(make_row("raw/documents/其他/a.md", "诈骗案件"))
+        data = self.ok_query("--keyword", "fraud")
+        self.assertEqual({"fraud": "诈骗"}, data["query"]["aliases"])
+        self.assertEqual(1, data["total"])
+
+    def test_placeholder_alias_row_is_ignored_without_warning(self):
+        self.write_schema(
+            "# 知识库配置\n\n```json\n"
+            + json.dumps(
+                {"kb_schema_version": 1, "limits": {}}, ensure_ascii=False
+            )
+            + "\n```\n\n## 别名表\n\n| 别名 | 规范名 |\n|---|---|\n"
+            + "| （待填写） | （待填写） |\n",
+        )
+        self.write_ledger(make_row("raw/documents/其他/a.md", "通知"))
+        code, envelope, _ = self.run_query("--keyword", "通知")
+        self.assertEqual(0, code)
+        self.assertEqual({}, envelope["data"]["query"]["aliases"])
+        self.assertEqual([], envelope["warnings"])
+
+    def test_duplicate_alias_first_wins_and_warns(self):
+        self.write_schema(
+            "# 知识库配置\n\n```json\n"
+            + json.dumps(
+                {"kb_schema_version": 1, "limits": {}}, ensure_ascii=False
+            )
+            + "\n```\n\n## 别名表\n\n| 别名 | 规范名 |\n|---|---|\n"
+            + "| 反诈 | 电信网络诈骗 |\n| 反诈 | 旧规范名 |\n",
+        )
+        self.write_ledger(make_row("raw/documents/其他/a.md", "电信网络诈骗案件"))
+        code, envelope, _ = self.run_query("--keyword", "反诈")
+        self.assertEqual(0, code, envelope)
+        self.assertEqual(
+            {"反诈": "电信网络诈骗"}, envelope["data"]["query"]["aliases"]
+        )
+        warnings = envelope["warnings"]
+        duplicate = [item for item in warnings if item["code"] == "alias_duplicate"]
+        self.assertEqual(1, len(duplicate))
+        self.assertIn("反诈", duplicate[0]["message"])
+        self.assertIn("行", duplicate[0]["message"])
+
+
+class SegmentCapTest(QueryTestBase):
+    def test_scan_stops_at_fifteen_segments_total(self):
+        text = "\n".join("第%d段 关键词" % number for number in range(100))
+        groups = [("关键词",)]
+        true_calls = []
+        real_contains = catalog_query._contains_any
+
+        def counting(value, group_list):
+            result = real_contains(value, group_list)
+            if result:
+                true_calls.append(value)
+            return result
+
+        with unittest.mock.patch.object(
+            catalog_query, "_contains_any", side_effect=counting
+        ):
+            first = catalog_query._scan_first_hit(text, groups * 10)
+        self.assertIsNotNone(first)
+        # 每关键词最多 3 段：5 个关键词填满 15 段；第 6 个关键词只再做一次
+        # 上限检查就返回，因此共 16 次「命中」调用、实际计入 15 段。
+        self.assertEqual(16, len(true_calls))
+        self.assertIn("第0段", first[0])
+
+    def test_text_path_outside_root_is_rejected_without_reading(self):
+        outside = os.path.join(tempfile.gettempdir(), "pwk-query-secret.txt")
+        with open(outside, "wb") as handle:
+            handle.write("外部机密正文".encode("utf-8"))
+        self.addCleanup(os.remove, outside)
+        self.write_ledger(
+            make_row(
+                "raw/documents/其他/a.md",
+                "反诈标题",
+                正文路径="../pwk-query-secret.txt",
+            )
+        )
+        code, envelope, _ = self.run_query("--keyword", "反诈")
+        self.assertEqual(1, code)
+        self.assertEqual("path_outside_root", envelope["code"])
+        self.assertNotIn("外部机密正文", json.dumps(envelope, ensure_ascii=False))
+
+    def test_source_path_outside_root_is_rejected_without_output(self):
+        self.write_ledger(
+            make_row("../outside.txt", "反诈标题")
+        )
+        code, envelope, _ = self.run_query()
+        self.assertEqual(1, code)
+        self.assertEqual("path_outside_root", envelope["code"])
+        self.assertEqual([], envelope["data"].get("matches", []))
+
+    def test_missing_or_binary_text_falls_back_to_empty_excerpt(self):
+        missing = ".kb-text/%s.txt" % ("a" * 64)
+        binary = ".kb-text/%s.txt" % ("b" * 64)
+        self.write(binary, b"\xff\xfe\x00\x01\x02")
+        for text_path in (missing, binary):
+            with self.subTest(text_path=text_path):
+                self.write_ledger(
+                    make_row(
+                        "raw/documents/其他/a.md",
+                        "反诈标题",
+                        正文路径=text_path,
+                    )
+                )
+                data = self.ok_query("--keyword", "反诈")
+                self.assertEqual(1, data["total"])
+                self.assertEqual("", data["matches"][0]["excerpt"])
 
 
 class ReadOnlyTest(QueryTestBase):

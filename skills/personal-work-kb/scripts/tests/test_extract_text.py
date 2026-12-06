@@ -34,6 +34,8 @@ class _RootCase(unittest.TestCase):
         self._temp = tempfile.TemporaryDirectory(prefix="pwk-extract-")
         self.root = self._temp.name
         self.addCleanup(self._temp.cleanup)
+        # 契约 §0.5：所有脚本启动即要求合法 schema；默认写一份全量 limits 的配置。
+        self.schema({})
 
     def write(self, relative, data):
         return fixtures.write_bytes(
@@ -595,6 +597,18 @@ class ErrorCodeTest(_RootCase):
         code, envelope, _ = self.extract("raw/notes/幻灯片.pptx")
         self.assertEqual(1, code)
         self.assertEqual("unsupported_format", envelope["code"])
+
+    def test_missing_schema_is_schema_missing_exit_two_zero_writes(self):
+        """§0.5：没有 ``.kb-schema.md`` 必须失败，不得回退 constants。"""
+        os.unlink(os.path.join(self.root, ".kb-schema.md"))
+        self.write("raw/notes/a.txt", fixtures.build_txt())
+        before = sorted(os.listdir(self.root))
+        code, envelope, _ = self.extract("raw/notes/a.txt")
+        self.assertEqual(2, code)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual("schema_missing", envelope["code"])
+        self.assertEqual(before, sorted(os.listdir(self.root)))
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".kb-text")))
 
     def test_schema_without_json_block_is_invalid(self):
         self.write(".kb-schema.md", b"# \xe6\xb2\xa1\xe6\x9c\x89 json\n")

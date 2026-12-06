@@ -160,6 +160,7 @@ class PrepareTest(JournalTestCase):
 
 class ApplyTest(JournalTestCase):
     def test_fr021_apply_overwrite_with_injected_exception_leaves_no_half_state(self):
+        """FR-011: 台账 / 索引写入原子化，中途失败不留半状态。"""
         self.write("台账.tsv", b"old")
         entries = [
             self.write_entry("wiki/sources/new.md", b"created"),

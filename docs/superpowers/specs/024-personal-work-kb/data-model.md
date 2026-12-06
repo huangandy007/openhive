@@ -468,7 +468,7 @@ frontmatter：`type: session`、`derived: true`、`confidence: INFERRED`、`sour
 | `SCHEMA_MISSING` / `SCHEMA_INVALID` | 配置文件缺失/坏 | error |
 | `DOC_MISSING` | `AGENTS.md` / `使用说明.md` 缺失 | error |
 | `LEDGER_PATH_MISSING` | **live 行**的 `原文路径` 为空或在盘上不存在 | error |
-| `FILE_UNREGISTERED` | `raw/`、`工作区/` 下的支持格式文件没有台账行 | warning |
+| `FILE_UNREGISTERED` | `raw/`、`工作区/` 下的支持格式文件没有台账行（跳过 `raw/_回收站/`、`工作区/_模板/`） | warning |
 | `DUP_HASH` | 两条 **live** 行的 `正文路径` 相同或真实文件哈希相同 | error |
 | `PAGE_MISSING` | 消化=已编译但 `摘要页` 不存在 | error |
 | `PAGE_UNLINKED` | 摘要页存在但台账未标已编译；或 `source_path` 指向**另一条 live 行**且本页不是其摘要页、页内 sha 也不等于该行当前文件哈希（指向归档前旧路径属正常，归档不改摘要页） | error |

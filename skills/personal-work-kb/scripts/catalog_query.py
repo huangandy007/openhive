@@ -42,7 +42,6 @@ TEXT_DIRECTORY = ".kb-text/"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 YEAR_RE = re.compile(r"^[0-9]{4}$")
 FRONTMATTER_RE = re.compile(r"\A---\r?\n.*?\r?\n---[ \t]*\r?\n", re.DOTALL)
-MATCH_FIELD_ORDER = ("标题", "文号", "发文机关", "摘要页")
 NO_MATCH_HINT = "没有找到匹配的文档，可换关键词或放宽条件"
 TRUNCATED_HINT = "如需更多，请加 --keyword 或 --year 缩小范围"
 REFERENCE_HINT = "同类旧文不足 3 篇，可放宽类型或先登记更多"
@@ -297,6 +296,12 @@ def _row_passes(row, args, statuses):
 
 
 def _build_match(root, row, mode, groups, by_sha):
+    # 台账里的路径既可能被读取、也会原样输出；先过 realpath 闸，
+    # 越界一律 path_outside_root（退出 1），不读、不输出。
+    for relative in (row["原文路径"], row["摘要页"], row["正文路径"]):
+        if relative:
+            fsops.resolve_within(root, relative)
+
     digest_page = row["摘要页"]
     digest_body = None
     if digest_page:
@@ -366,9 +371,13 @@ def _sort_matches(matches):
 
 
 def _hint(mode, total, truncated):
-    if mode == "reference" and total < 3:
-        return REFERENCE_HINT
-    if total == 0:
+    if mode == "reference":
+        if total == 0:
+            # 无命中在前、reference 具体提示在后，两句都要。
+            return NO_MATCH_HINT + "；" + REFERENCE_HINT
+        if total < 3:
+            return REFERENCE_HINT
+    elif total == 0:
         return NO_MATCH_HINT
     if truncated:
         return TRUNCATED_HINT

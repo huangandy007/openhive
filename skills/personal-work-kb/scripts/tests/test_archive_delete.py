@@ -323,6 +323,7 @@ class ArchiveErrorTest(KbTestCase):
         )
 
     def test_existing_target_is_not_overwritten(self):
+        """FR-005: raw 只追加——目标已存在时拒绝覆盖并说明（零写入）。"""
         target = "raw/documents/方案计划/2026/通知.md"
         self.write(target, "已有内容\n".encode("utf-8"))
         self.write_ledger(_row(原文路径=self.source))
@@ -523,6 +524,7 @@ class SoftDeleteSuccessTest(SoftDeleteCase):
         return self.read(constants.CACHE_NAME)
 
     def test_soft_delete_moves_to_recycle_and_rewrites_references(self):
+        """FR-028: 软删移入回收站、台账标已删除、扫描并改写引用不留悬挂。"""
         page = self.make_page(
             "wiki/topics/反诈.md", ["sources/%s" % self.stem], link=self.stem
         )
@@ -834,6 +836,7 @@ class PurgeCase(SoftDeleteCase):
 
 class PurgeSuccessTest(PurgeCase):
     def test_purge_removes_files_row_cache_and_writes_snapshot(self):
+        """FR-029: 彻底删除清理回收站文件、正文缓存、引用与缓存条目。"""
         self._prime_cache()
         topic = self.make_page(
             "wiki/topics/反诈.md",
@@ -1004,6 +1007,60 @@ class PurgeSuccessTest(PurgeCase):
         self.assertEqual(0, code, stderr)
         self.assertTrue(envelope["ok"])
         self.assertFalse(self.exists(constants.CACHE_NAME))
+
+    def test_purge_keeps_recycled_summary_shared_with_other_ledger_row(self):
+        """回收站摘要页被另一台账行引用 ⇒ 保留并记 ``summary_scan_shared``。"""
+        shared = RECYCLE + "/wiki/sources/共享镜像.md"
+        self.make_source_page(shared, self.source)
+        self.write_ledger(
+            _row(
+                原文路径=self.source,
+                摘要页=self.summary,
+                正文路径=self.text_path,
+                消化状态="已编译",
+            ),
+            _row(
+                标题="引用者",
+                原文路径="工作区/其他/引用者.md",
+                摘要页=shared,
+                状态="归档",
+                存放位置="raw",
+                消化状态="已编译",
+            ),
+        )
+
+        code, envelope, stderr = self.delete(
+            "--path", self.source, "--purge", "--yes"
+        )
+        self.assertEqual(0, code, stderr)
+        self.assertTrue(envelope["ok"], envelope)
+        self.assertTrue(self.exists(shared), "被其他行引用的回收站摘要页不得删除")
+        self.assertNotIn(shared, envelope["data"]["removed"])
+        self.assertIn(
+            "summary_scan_shared",
+            [warning["code"] for warning in envelope["warnings"]],
+        )
+
+    def test_unreadable_source_hash_is_skipped_with_warning(self):
+        """``_row_source_hashes`` 不得静默吞 ``OSError``（LEARNINGS #006-28）。"""
+        code, _envelope, stderr = self.delete("--path", self.source, "--yes")
+        self.assertEqual(0, code, stderr)
+        recycled = self.recycle_path(self.source)
+        os.makedirs(self.abspath(self.source), exist_ok=True)
+
+        code, envelope, stderr = self.delete(
+            "--path", recycled, "--purge", "--yes"
+        )
+        self.assertEqual(0, code, stderr)
+        self.assertTrue(envelope["ok"], envelope)
+        warnings = [
+            warning
+            for warning in envelope["warnings"]
+            if warning["code"] == "source_hash_unreadable"
+        ]
+        self.assertEqual(1, len(warnings))
+        self.assertEqual(self.source, warnings[0]["path"])
+        self.assertTrue(warnings[0]["message"])
 
 
 class PurgePageInvalidTest(PurgeCase):

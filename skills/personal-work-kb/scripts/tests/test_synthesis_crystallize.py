@@ -223,15 +223,23 @@ class DerivedPageTestBase(unittest.TestCase):
             for name in (constants.LEDGER_NAME, constants.INDEX_NAME)
         }
 
+    def log_text(self):
+        return self.read_text(constants.LOG_NAME)
+
     def log_sha(self):
         return hashlib.sha256(self.read(constants.LOG_NAME)).hexdigest()
 
-    def assert_success_side_effects(self, before_base, before_log, path):
+    def assert_success_side_effects(self, before_base, before_log_text, path):
         self.assertEqual(
             before_base, self.base_files(), "汇编/查询页不得写台账或 index"
         )
+        after_log_text = self.log_text()
         self.assertNotEqual(
-            before_log, self.log_sha(), "成功创建派生页必须追加 log"
+            before_log_text, after_log_text, "成功创建派生页必须追加 log"
+        )
+        self.assertTrue(
+            after_log_text.startswith(before_log_text),
+            "旧 log 内容必须保留为新 log 的前缀（data-model §9 只追加）",
         )
         self.assertRegex(
             self.read_text(constants.LOG_NAME),
@@ -287,7 +295,7 @@ class SynthesisPageTest(DerivedPageTestBase):
 
     def test_report_page_frontmatter_and_body(self):
         before_base = self.base_files()
-        before_log = self.log_sha()
+        before_log = self.log_text()
         code, envelope, _ = self.run_page(
             _synthesis_payload(), "--kind", "synthesis"
         )
@@ -537,7 +545,7 @@ class SynthesisPageTest(DerivedPageTestBase):
 class QueryPageTest(DerivedPageTestBase):
     def test_query_page_frontmatter_and_body(self):
         before_base = self.base_files()
-        before_log = self.log_sha()
+        before_log = self.log_text()
         code, envelope, _ = self.run_page(_query_payload(), "--kind", "query")
         self.assertEqual(0, code, envelope)
         self.assertTrue(envelope["ok"])
@@ -726,7 +734,7 @@ class SessionPageTest(DerivedPageTestBase):
 
     def test_session_page_frontmatter_body_and_naming(self):
         before_base = self.base_files()
-        before_log = self.log_sha()
+        before_log = self.log_text()
         code, envelope, _ = self.run_page(_session_payload(), "--kind", "session")
         self.assertEqual(0, code, envelope)
         self.assertTrue(envelope["ok"])

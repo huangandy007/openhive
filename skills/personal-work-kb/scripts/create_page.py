@@ -521,7 +521,9 @@ def _resolve_source_reference(root, value, errors, derived):
     - ``derived=True``（汇编/查询）：先按项目相对路径找根内真实文件，找不到且
       不含 ``/`` 时再按页面 stem 找 ``wiki/sources/<stem>.md``；
     - ``derived=False``（topic/entity）：不含 ``/`` 时只按页面 stem 找，并额外支持
-      ``sources/<stem>`` 别名（映射到 ``wiki/sources/<stem>.md``）。
+      ``sources/<stem>`` 别名（映射到 ``wiki/sources/<stem>.md``）。该别名
+      **不回退**到根级同名真实文件——``wiki/sources/<stem>.md`` 不存在即
+      ``source_not_found``。
     """
     def is_file(relative):
         return os.path.isfile(fsops.resolve_within(root, relative))
@@ -534,12 +536,13 @@ def _resolve_source_reference(root, value, errors, derived):
                 return "stem"
             errors.append(_error("source_not_found", "来源不存在：%r" % value))
             return None
-        if (
-            not derived
-            and value.startswith("sources/")
-            and is_file("wiki/%s.md" % value)
-        ):
-            return "page"
+        if not derived and value.startswith("sources/"):
+            # topic/entity 的 ``sources/<stem>`` 只映射到 wiki 页面，
+            # 不得回退到根级 ``sources/<x>`` 真实文件。
+            if is_file("wiki/%s.md" % value):
+                return "page"
+            errors.append(_error("source_not_found", "来源不存在：%r" % value))
+            return None
         if is_file(value):
             return "path"
         errors.append(_error("source_not_found", "来源不存在：%r" % value))

@@ -26,15 +26,20 @@ def _test_source_files():
         yield path
 
 
+def missing_fr_references():
+    """返回 ``FR-001～FR-046`` 中尚未被任何测试源码引用的编号（已排序）。"""
+    found = set()
+    for path in _test_source_files():
+        with open(path, "r", encoding="utf-8") as handle:
+            for match in FR_PATTERN.findall(handle.read()):
+                found.add("FR-" + match)
+    return sorted(EXPECTED - found)
+
+
 class TraceabilityTest(unittest.TestCase):
     def test_every_functional_requirement_has_a_test_reference(self):
         """FR-046: 每条功能需求 MUST 至少有一条以 FR-XXX 编号命名的自动化用例。"""
-        found = set()
-        for path in _test_source_files():
-            with open(path, "r", encoding="utf-8") as handle:
-                for match in FR_PATTERN.findall(handle.read()):
-                    found.add("FR-" + match)
-        missing = sorted(EXPECTED - found)
+        missing = missing_fr_references()
         self.assertEqual(
             [],
             missing,

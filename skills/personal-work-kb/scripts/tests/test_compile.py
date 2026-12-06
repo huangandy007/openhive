@@ -947,6 +947,23 @@ class TopicEntityMergeTest(CompilePageTestBase):
         self.assertNotIn("  - 合并要点", text)
         self.assertIn("outside text", text)
 
+    def test_fr020_topic_sources_prefix_does_not_fall_back_to_root_file(self):
+        """topic/entity 的 ``sources/<x>`` 只映射 wiki 页面，不回退根级真实文件。"""
+        self.write("sources/foo", b"root-level\n")
+        before = self.snapshot()
+        result = self.run_page(
+            {
+                "title": "反诈",
+                "confidence": "EXTRACTED",
+                "sources": ["sources/foo"],
+                "sections": _sections(TOPIC_HEADINGS),
+            },
+            "--kind",
+            "topic",
+        )
+        self.assert_code(result, "source_not_found", 1)
+        self.assertEqual(before, self.snapshot(), "来源不存在必须零写入")
+
     def test_fr020_entity_kind_creates_page_with_required_shape(self):
         code, source, _ = self.run_source()
         self.assertEqual(0, code, source)
