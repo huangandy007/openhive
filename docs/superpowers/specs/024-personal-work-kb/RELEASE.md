@@ -14,26 +14,28 @@
 - assetId: **未创建**
 - 资产状态: **未发布**（无草稿、无审核记录）
 - tag: **未打**（`git tag --list '*024*'` 为空）
-- 包：`skills/personal-work-kb` @ `3c81599b3d763777372bd89ad12e94406d43f2bd`（T018 文档提交 `99a8c16c` 未改包内容）
-- 文件数/大小：**66 个文件 / 778,358 字节**（约 760 KiB；不含运行期 `__pycache__`）
-- 新增/修复：首版，无历史版本
+- 包：`skills/personal-work-kb` @ `e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443`（`FINAL_CODE_SHA`，修复轮 2 冻结）
+- 文件数/大小：**67 个文件 / 833,207 字节**（`git ls-tree -r -l e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443 -- skills/personal-work-kb` 的 blob 字节和与文件数；LF、仅 tracked、不含运行期缓存）
+- 新增/修复：首版，无历史版本；修复轮 2 后代码未发布
 - 已知缺口：发布四步、P1–P10 探针、回滚演练全部未跑（见 §6）
 - 探针：P1–P10 **全部未跑**（逐项见 §4）
-- 回滚点：`3c81599b3d763777372bd89ad12e94406d43f2bd`（commit；tag 未打）
+- 回滚点：`e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443`（commit；tag 未打）
 
 ### 本次实测（2026-12-06，工作区 `D:\project\study\openhive\openhive\.claude\worktrees\024-personal-work-kb`）
 
 | 命令 | 实得 |
 |---|---|
-| `git rev-parse HEAD` | `3c81599b3d763777372bd89ad12e94406d43f2bd`（T018 提交前实测；包内容与 `99a8c16c` 相同） |
-| `find skills/personal-work-kb -type f -not -path '*__pycache__*' \| wc -l` | `66` |
-| `find skills/personal-work-kb -type f -not -path '*__pycache__*' -printf '%s\n' \| awk '{s+=$1} END {print s}'` | `778358` |
-| `git ls-files -- skills/personal-work-kb \| wc -l` | `66`（与磁盘文件数一致，提交树即发布包全集） |
+| `git rev-parse HEAD` | `e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443`（`FINAL_CODE_SHA`） |
+| `git ls-tree -r -l e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443 -- skills/personal-work-kb \| awk '{n++; s+=$4} END {print n, s}'` | `67 833207`（**唯一包体口径**） |
+| `git ls-files -- skills/personal-work-kb \| wc -l` | `67`（提交树即发布包全集） |
 | `wc -l docs/superpowers/specs/024-personal-work-kb/vendor-manifest.sha256` | `881` |
-| `cd skills/personal-work-kb && timeout 300 python -m unittest discover -s scripts/tests -p 'test_package.py'` | `Ran 32 tests in 0.727s` / `OK`（耗时随机器波动） |
-| `cd skills/personal-work-kb && timeout 300 python -m unittest discover -s scripts/tests -v` | `Ran 469 tests in 20.079s` / `OK`（13 个 `test_*.py` 文件，无 skip；耗时随机器波动） |
+| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest scripts.tests.test_package` | `Ran 33 tests` / `OK`（耗时随机器波动） |
+| `cd skills/personal-work-kb && PYTHONDONTWRITEBYTECODE=1 timeout 300 python -m unittest discover -s scripts/tests -p 'test_*.py'` | `Ran 508 tests in 27.127s` / `OK`（14 个 `test_*.py` 文件，无 skip；耗时随机器波动） |
 | `git diff --stat packages/ skills/llm-wiki/` | 空 |
-| `git status --short` | 空（T018 开工时；运行测试生成的 `__pycache__` 已在提交前清理） |
+| `git status --porcelain` | 仅既有未跟踪 `?? skills/personal-work-kb/scripts/lib/__pycache__/`（未入库） |
+
+> 工作树 `find ... -printf '%s'` 口径为 `67` 文件 / `839,782` 字节；与 blob 口径相差 6,575 字节，
+> 差异来自 Git 检出时的 CRLF（blob 为 LF）。**发布与门禁只认 blob 口径 67 / 833,207。**
 
 > `vendor-manifest.sha256` 位于 `docs/superpowers/specs/024-personal-work-kb/`，
 > 由 `test_package.VendorManifestTest.test_fr_044_vendor_snapshot_matches_manifest` 逐文件校验
@@ -43,22 +45,24 @@
 
 ## 1. 发布前置检查清单
 
-发布人执行 `create_skill_draft` **之前**逐项打勾。前 6 项已于 2026-12-06 在最终复核修复轮
-（BASE `4c343e7716` + 本修复）本地实测；第 7–8 项只能在发布时执行，保持未勾选。
+发布人执行 `create_skill_draft` **之前**逐项打勾。前 6 项已于 2026-12-06 在
+`FINAL_CODE_SHA = e3c94f7d9aa9f9ccdba4a4fad0b0931639ec6443` 本地实测；第 7–8 项只能在发布时执行，保持未勾选。
 
-- [x] **13 个 Python 测试文件全绿**：逐个 `timeout 300 python -m unittest scripts.tests.<file>`
-      → 13 个文件全部 `OK`，合计 `Ran 486 tests`（无 skip）。
+- [x] **14 个 Python 测试文件全绿**：`discover -s scripts/tests -p 'test_*.py'`
+      → 合计 `Ran 508 tests`（无 skip；`FINAL_CODE_SHA` 实测）。
 - [x] **追溯 46/46**：`test_traceability.TraceabilityTest.test_every_functional_requirement_has_a_test_reference`
       在套件中通过，判据是 **`def test...` 方法名**含 `fr_NNN`/`FR-NNN`（不再认注释）；
       `test_package.TraceabilityGateTest` 另断言 `missing_fr_references() == []`。
+      FR-042（发布/启用/执行探针）标 **UNVERIFIABLE** —— 与 `test_traceability.UNVERIFIABLE`
+      一致，不应用任何改名包装用例冒充覆盖；本次 P1–P10 未跑，故未验证。
 - [x] **`vendor-manifest.sha256` 881 行校验通过**：行数实测 881；
       `test_package.VendorManifestTest` 校验 `skills/llm-wiki/` 快照逐文件哈希，包测试全绿无 skip。
 - [x] **零平台源码改动**：`git diff --stat packages/ skills/llm-wiki/` 输出为空。
-- [x] **提交树无运行期缓存**：`git ls-files -- skills/personal-work-kb` 共 66 条，无 `__pycache__/`、无 `.pyc`
+- [x] **提交树无运行期缓存**：`git ls-files -- skills/personal-work-kb` 共 67 条，无 `__pycache__/`、无 `.pyc`
       （`test_package` 的 `test_fr_044_committed_package_has_no_pycache_or_pyc` 同样钉住）。
-- [x] **工作区干净**：T018 开工时 `git status --short` 为空；提交前只新增本文件 `RELEASE.md`。
+- [x] **工作区干净**：`git status --porcelain` 仅既有未跟踪 `scripts/lib/__pycache__/`（未入库）；无已跟踪改动。
 - [ ] **准备发布副本时排除运行期缓存**（发布时执行）：用 `git archive <commit> skills/personal-work-kb`
-      解包，或只复制 `git ls-files -- skills/personal-work-kb` 列出的 66 个 tracked 文件；
+      解包，或只复制 `git ls-files -- skills/personal-work-kb` 列出的 67 个 tracked 文件；
       **不要**直接 `cp -r` 整个目录。若已复制，先执行
       `find <目标目录> -type d -name __pycache__ -prune -exec rm -rf {} +` 并确认无 `.pyc`。
       原因：包门禁只覆盖 tracked 文件（见 `.superpowers/sdd/tasks/task-17-report.md` §10.1），
@@ -99,7 +103,7 @@
 | 2 | 作者 `author` | 右栏 `submit_skill_for_review` | 只传 `assetId` | `status=in_review`；内容从 `/draft/<assetId>` 复制 | 确认状态进入 `in_review` |
 | 3 | 业务审核人 `business_reviewer` | 治理台 `approve_business`（**不是 MCP 工具**） | `assetId` | `in_review → pending_tech`；驳回则回 `draft` 且必须填理由 | 确认状态为 `pending_tech` |
 | 4 | 系统管理员 `admin` | 右栏 `publish_skill`（工具映射 `publish_tech`） | `assetId` + `visibility=global` | `pending_tech → published` | 确认状态为 `published`、`version=1` |
-| 5 | 管理员 `admin` | 治理台核对 | — | 列表可见；分类/标签正确；包内容与仓库 HEAD `3c81599b3d` 一致 | 抽查 `SKILL.md`、`references/` 10 份 |
+| 5 | 管理员 `admin` | 治理台核对 | — | 列表可见；分类/标签正确；包内容与仓库 HEAD `e3c94f7d9a` 一致 | 抽查 `SKILL.md`、`references/` 10 份 |
 
 **禁止**（契约 §3.2）：
 
