@@ -47,9 +47,10 @@ DIGEST_STATUSES = ("已登记", "已编译", "需复核", "需人工处理")
 # 页面置信度闭集（data-model §7.1；validate_step1 / create_page 共用）。
 CONFIDENCE_LEVELS = ("EXTRACTED", "INFERRED", "AMBIGUOUS", "UNVERIFIED")
 
-# 派生页（汇编 / 查询）的目录、格式闭集与固定置信度（data-model §7.5–7.6，
-# contracts/skill-cli.md §7）。
+# 派生页（汇编 / 查询 / 会话结晶）的目录、格式闭集与固定置信度（data-model
+# §7.5–7.7，contracts/skill-cli.md §7）。
 SYNTHESIS_DIRECTORY = "wiki/synthesis"
+SESSION_DIRECTORY = "wiki/synthesis/sessions"
 QUERY_DIRECTORY = "wiki/queries"
 SYNTHESIS_FORMATS = ("report", "compare", "timeline", "annual", "writing-reference")
 DERIVED_PAGE_CONFIDENCE = "INFERRED"
@@ -114,7 +115,7 @@ INIT_DIRECTORIES = (
     "wiki/topics",
     "wiki/entities",
     "wiki/synthesis",
-    "wiki/synthesis/sessions",
+    SESSION_DIRECTORY,
     "wiki/queries",
 )
 
@@ -146,7 +147,7 @@ INIT_GITKEEP_DIRECTORIES = (
     "wiki/sources",
     "wiki/topics",
     "wiki/entities",
-    "wiki/synthesis/sessions",
+    SESSION_DIRECTORY,
     "wiki/queries",
 )
 

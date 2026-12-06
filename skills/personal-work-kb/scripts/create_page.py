@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""创建摘要页 / 主题页 / 实体页（FR-018～FR-021、FR-031、FR-032、FR-035，
+"""创建摘要页 / 主题页 / 实体页 / 派生页（FR-018～FR-021、FR-031、FR-032、FR-035，
 contracts/skill-cli.md §7）。
 
 调用形态::
 
     python scripts/create_page.py --root <项目根>
-        --kind <source|topic|entity|synthesis|query> --input <json文件>
+        --kind <source|topic|entity|synthesis|session|query> --input <json文件>
         [--update-blocks]
 
 T011 实现 ``source`` / ``topic`` / ``entity``；T014 打开 ``synthesis`` /
-``query``；``session`` 留给 T016，现在仍是 ``usage_error``。
+``query``；T016 打开 ``session``。
 
 行为要点：
 
@@ -26,11 +26,14 @@ T011 实现 ``source`` / ``topic`` / ``entity``；T014 打开 ``synthesis`` /
   frontmatter ``sources``，块外内容不动；
 - ``--kind source`` 不覆盖摘要页：目标存在 ⇒ ``page_exists``；
 - ``--kind synthesis`` 必须有 ``confirm_sources: true``（否则
-  ``sources_not_confirmed`` 退出 1），``format`` 是闭集；``--kind query``
-  必填 ``question``，``confidence`` 缺省 ``INFERRED``；两者不写台账、不改
-  ``index.md``，但成功时与页面同一次 journal 追加 ``log.md``；
-- ``--update-blocks`` 只对 topic/entity 有意义；synthesis/query 传了也不合并，
-  目标已存在仍按 ``page_exists`` 处理；
+  ``sources_not_confirmed`` 退出 1），``format`` 是闭集；``--kind session``
+  必须有 ``confirm_summary: true``（否则 ``summary_not_confirmed`` 退出 1），
+  ``sources`` 非空且显式传入（空数组/缺键 ⇒ ``sources_not_confirmed`` 退出 1），
+  只接受显式来源、不扫描会话历史；``--kind query`` 必填 ``question``，
+  ``confidence`` 缺省 ``INFERRED``；三者不写台账、不改 ``index.md``，但成功时与
+  页面同一次 journal 追加 ``log.md``；
+- ``--update-blocks`` 只对 topic/entity 有意义；synthesis/session/query 传了也不
+  合并，目标已存在仍按 ``page_exists`` 处理；
 - 只依赖 Python 标准库。
 """
 
@@ -57,14 +60,15 @@ from scripts.lib import (  # noqa: E402
     tsv,
 )
 
-SUPPORTED_KINDS = ("source", "topic", "entity", "synthesis", "query")
+SUPPORTED_KINDS = ("source", "topic", "entity", "synthesis", "session", "query")
 LEDGER_KINDS = ("source", "topic", "entity")
-DERIVED_KINDS = ("synthesis", "query")
+DERIVED_KINDS = ("synthesis", "session", "query")
 SOURCE_DIRECTORY = "wiki/sources"
 KIND_DIRECTORIES = {
     "topic": "wiki/topics",
     "entity": "wiki/entities",
     "synthesis": constants.SYNTHESIS_DIRECTORY,
+    "session": constants.SESSION_DIRECTORY,
     "query": constants.QUERY_DIRECTORY,
 }
 TEMPLATE_FILES = {
@@ -72,6 +76,7 @@ TEMPLATE_FILES = {
     "topic": "topic-page.template.md",
     "entity": "entity-page.template.md",
     "synthesis": "synthesis-page.template.md",
+    "session": "session-page.template.md",
     "query": "query-page.template.md",
 }
 ASSETS_DIR = os.path.join(SKILL_ROOT, "assets")
@@ -167,7 +172,7 @@ def _parse(argv):
     parser = _Parser(prog="create_page.py", description="创建 wiki 页面")
     parser.add_argument("--root", required=True, help="知识库项目根")
     parser.add_argument(
-        "--kind", required=True, help="source|topic|entity|synthesis|query"
+        "--kind", required=True, help="source|topic|entity|synthesis|session|query"
     )
     parser.add_argument("--input", required=True, help="页面输入 JSON 文件")
     parser.add_argument(
@@ -606,6 +611,15 @@ def _validate_synthesis_payload(root, payload, errors):
     return {"title": title, "sections": sections, "sources": sources}
 
 
+def _validate_session_payload(root, payload, errors):
+    title = _validate_title(payload.get("title"), errors)
+    sections = _validate_sections(payload.get("sections"), "session", errors)
+    # 空 / 缺失 sources 由调用方先行拒绝（sources_not_confirmed，优先于来源校验）；
+    # 这里与 synthesis 共用同一存在性检查，返回值严格等于输入列表。
+    sources = _validate_derived_sources(root, payload.get("sources"), errors)
+    return {"title": title, "sections": sections, "sources": sources}
+
+
 def _validate_query_payload(root, payload, errors):
     title = _validate_title(payload.get("title"), errors)
     question = payload.get("question")
@@ -913,6 +927,11 @@ def _query_page_text(context, now):
     return frontmatter.render_document(values, _new_body("query", context["sections"]))
 
 
+def _session_page_text(context, now):
+    values = _derived_values("session", context, now, {})
+    return frontmatter.render_document(values, _new_body("session", context["sections"]))
+
+
 def _read_optional(root, relative):
     try:
         with open(fsops.resolve_within(root, relative), "rb") as handle:
@@ -969,7 +988,7 @@ def _commit(root, entries):
 
 
 def _create_derived_page(root, args, payload, now):
-    """``--kind synthesis|query``：写页面 + 追加 log，不碰台账 / index。"""
+    """``--kind synthesis|session|query``：写页面 + 追加 log，不碰台账 / index。"""
     errors = []
     if args.kind == "synthesis":
         if payload.get("confirm_sources") is not True:
@@ -999,6 +1018,39 @@ def _create_derived_page(root, args, payload, now):
             fmt,
         )
         text = _synthesis_page_text(context, now)
+    elif args.kind == "session":
+        if payload.get("confirm_summary") is not True:
+            return _failure(
+                "summary_not_confirmed",
+                "结晶前必须先确认摘要（confirm_summary: true）",
+                {"kind": "session"},
+                1,
+            )
+        raw_sources = payload.get("sources")
+        if raw_sources is None or (isinstance(raw_sources, list) and not raw_sources):
+            return _failure(
+                "sources_not_confirmed",
+                "结晶必须显式提供来源（sources 非空数组）",
+                {"kind": "session"},
+                1,
+            )
+        if not isinstance(raw_sources, list):
+            return _failure(
+                "usage_error",
+                "session 的 sources 必须是数组，收到 %r" % (raw_sources,),
+                {"kind": "session", "sources": raw_sources},
+                2,
+            )
+        context = _validate_session_payload(root, payload, errors)
+        context["confidence"] = constants.DERIVED_PAGE_CONFIDENCE
+        if errors:
+            return _input_failure(errors)
+        page_relative = "%s/%s-%s.md" % (
+            constants.SESSION_DIRECTORY,
+            slugify(context["title"]),
+            now[:10],
+        )
+        text = _session_page_text(context, now)
     else:
         context = _validate_query_payload(root, payload, errors)
         if errors:
@@ -1054,7 +1106,8 @@ def _execute(argv):
     if args.kind not in SUPPORTED_KINDS:
         return _failure(
             "usage_error",
-            "当前仅支持 --kind source|topic|entity|synthesis|query，收到 %r" % args.kind,
+            "当前仅支持 --kind source|topic|entity|synthesis|session|query，收到 %r"
+            % args.kind,
             {"kind": args.kind},
             2,
         )

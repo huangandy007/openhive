@@ -365,12 +365,14 @@ python scripts/create_page.py --root <项目根> --kind <source|topic|entity|syn
 - `--kind source` 的 `topics[]` / `entities[]` 与摘要页**同一 journal**处理：页面不存在则按
   契约小节建骨架（缺失小节留空标题），存在则只增/替换该来源的 AUTO 块与 frontmatter `sources`；
   这样 FR-020 与 FR-021 不靠第二次调用来「补一致性」；
-- `synthesis` / `query` 成功时与页面**同一次 journal** 追加 `log.md`；不写台账、
+- `synthesis` / `query` / `session` 成功时与页面**同一次 journal** 追加 `log.md`；不写台账、
   不改 `index.md`。失败路径不写任何文件；
 - `synthesis` 的 `sources` 必须非空（空数组或缺键 ⇒ `sources_empty` 退出 1，零写入）；
   正文 `来源集` 由脚本按已校验 `sources` 确定性渲染：每项一行 `- <原样 source>`，
   保持输入顺序；调用方提供的「来源集」文本在空行后追加；
 - `query` 允许 `sources: []`（FR-024：查询允许无来源），此时正文 `出处` 写「无」；
+- `session` 的 `sources` 必须非空且为显式传入（空数组/缺键 ⇒ `sources_not_confirmed`
+  退出 1，零写入；不扫描会话历史、不自动补来源）；
 - 一次提交：页面（含 topic/entity）+ 台账（`消化状态=已编译`、`摘要页`）+ `index.md` + `log.md`，
   同一 journal；失败整体回滚；
 - 成功 `data`：`{"status":"created|updated","path":"wiki/sources/….md","kind":"source","journal":"committed"}`。

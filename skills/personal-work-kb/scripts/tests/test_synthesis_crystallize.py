@@ -1,4 +1,5 @@
-"""汇编页与查询页（T014，FR-018～FR-021、FR-031 / contracts/skill-cli.md §7）。
+"""汇编页 / 查询页 / 会话结晶页（T014 + T016，FR-018～FR-021、FR-031、FR-035 /
+contracts/skill-cli.md §7）。
 
 断言对象是 CLI 契约行为，不是实现细节：
 
@@ -20,7 +21,14 @@
 - synthesis 的 ``## 来源集`` 由脚本按已校验 ``sources`` 确定性渲染：每项一行
   ``- <原样 source>``（保持顺序），调用方给的「来源集」文本空行后追加；
 - 五种 ``format`` 属 FR-032；
-- ``session`` 仍留给 T016，现在必须 ``usage_error``。
+- ``--kind session``：``confirm_summary`` 必须为布尔 ``true``，否则
+  ``summary_not_confirmed`` 退出 1 零写入；``sources`` 空数组/缺键 ⇒
+  ``sources_not_confirmed`` 退出 1 零写入（优先于来源存在性校验），类型非法 ⇒
+  ``usage_error`` 退出 2；来源校验与 synthesis 同一函数，且**只接受显式传入**——
+  不得扫描会话历史、不得自动补来源；
+- session 输出 ``wiki/synthesis/sessions/<slug>-<YYYY-MM-DD>.md``，正文五节逐字，
+  frontmatter ``type: session`` / ``derived: true`` / ``confidence: INFERRED`` /
+  ``sources`` 严格等于输入；成功与页面同一次 journal 追加 ``log.md``。
 """
 
 import contextlib
@@ -31,12 +39,15 @@ import os
 import re
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import create_page
 from scripts.lib import constants, frontmatter, index, journal, tsv
 
 SYNTH_HEADINGS = ("来源集", "正文", "待核实")
 QUERY_HEADINGS = ("问题", "回答", "出处")
+SESSION_HEADINGS = ("背景", "核心洞见", "关键决策与原因", "出处", "后续")
+SESSION_DIR = "wiki/synthesis/sessions"
 FORMATS = ("report", "compare", "timeline", "annual", "writing-reference")
 
 DOC_PATH = "raw/documents/方案计划/2026/反诈通知.md"
@@ -44,6 +55,9 @@ DOC_CONTENT = "反诈宣传原文\n".encode("utf-8")
 DOC_SHA = hashlib.sha256(DOC_CONTENT).hexdigest()
 SOURCE_STEM = "2026-03-12-反诈方案"
 SOURCE_PAGE = "wiki/sources/%s.md" % SOURCE_STEM
+# 会话历史 / 转录文件：未列入 sources 时不得被自动吸收（结晶只认显式来源）。
+TRANSCRIPT_PATH = "raw/notes/本次会话记录.md"
+TRANSCRIPT_MARKER = "会话原文标记：不该自动进入结晶页"
 
 SCHEMA_TEXT = (
     "# 知识库配置\n\n```json\n"
@@ -98,6 +112,17 @@ def _query_payload(**extra):
         "title": "反诈宣传查询",
         "sources": [DOC_PATH],
         "sections": _sections(QUERY_HEADINGS),
+    }
+    payload.update(extra)
+    return payload
+
+
+def _session_payload(**extra):
+    payload = {
+        "title": "一次会话结晶",
+        "confirm_summary": True,
+        "sources": [DOC_PATH],
+        "sections": _sections(SESSION_HEADINGS),
     }
     payload.update(extra)
     return payload
@@ -631,25 +656,230 @@ class QueryPageTest(DerivedPageTestBase):
                 self.assertEqual(before, self.snapshot())
 
 
-class UnsupportedKindTest(DerivedPageTestBase):
-    def test_session_still_usage_error(self):
-        payload = {
-            "title": "一次会话",
-            "sources": [DOC_PATH],
-            "confirm_summary": True,
-            "sections": {
-                "背景": "x",
-                "核心洞见": "x",
-                "关键决策与原因": "x",
-                "出处": "x",
-                "后续": "x",
-            },
-        }
+class SessionPageTest(DerivedPageTestBase):
+    """T016 / FR-035：会话结晶只接受显式来源，且保存前必须确认摘要。"""
+
+    def setUp(self):
+        super().setUp()
+        # 会话转录文件存在于库内，但未列入 sources —— 不得被自动吸收。
+        self.write(TRANSCRIPT_PATH, (TRANSCRIPT_MARKER + "\n").encode("utf-8"))
+
+    def test_missing_or_empty_sources_is_sources_not_confirmed(self):
+        for index, value in enumerate(([], None)):
+            with self.subTest(sources=value):
+                payload = _session_payload(title="空来源结晶-%d" % index)
+                if value is None:
+                    del payload["sources"]
+                else:
+                    payload["sources"] = value
+                before = self.snapshot()
+                result = self.run_page(payload, "--kind", "session")
+                self.assert_code(result, "sources_not_confirmed", 1)
+                self.assertIn("显式", result[1]["message"])
+                self.assertEqual(before, self.snapshot(), "来源未确认必须零写入")
+                self.assertFalse(self.exists(journal.JOURNAL_NAME))
+                if os.path.isdir(self.abspath(SESSION_DIR)):
+                    self.assertEqual(
+                        [],
+                        [
+                            name
+                            for name in os.listdir(self.abspath(SESSION_DIR))
+                            if name.startswith("空来源结晶")
+                        ],
+                        "来源未确认不得生成页面",
+                    )
+
+    def test_sources_non_list_is_usage_error(self):
+        for value in ("not-a-list", {"path": DOC_PATH}, 5):
+            with self.subTest(sources=value):
+                before = self.snapshot()
+                result = self.run_page(
+                    _session_payload(sources=value), "--kind", "session"
+                )
+                self.assert_code(result, "usage_error", 2)
+                self.assertEqual(before, self.snapshot())
+                self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
+    def test_confirm_summary_missing_or_false_is_rejected_without_writes(self):
+        for index, value in enumerate((None, False, 1, "true")):
+            with self.subTest(confirm=value):
+                payload = _session_payload(title="确认用例-%d" % index)
+                if value is None:
+                    del payload["confirm_summary"]
+                else:
+                    payload["confirm_summary"] = value
+                before = self.snapshot()
+                result = self.run_page(payload, "--kind", "session")
+                self.assert_code(result, "summary_not_confirmed", 1)
+                self.assertEqual(before, self.snapshot(), "未确认摘要必须零写入")
+                self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
+    def test_missing_source_path_or_stem_is_source_not_found(self):
+        for missing in ("raw/documents/不存在.md", "不存在页-stem"):
+            with self.subTest(source=missing):
+                before = self.snapshot()
+                result = self.run_page(
+                    _session_payload(sources=[missing]), "--kind", "session"
+                )
+                self.assert_code(result, "source_not_found", 1)
+                self.assertEqual(before, self.snapshot(), "来源不存在必须零写入")
+
+    def test_session_page_frontmatter_body_and_naming(self):
+        before_base = self.base_files()
+        before_log = self.log_sha()
+        code, envelope, _ = self.run_page(_session_payload(), "--kind", "session")
+        self.assertEqual(0, code, envelope)
+        self.assertTrue(envelope["ok"])
+        self.assertEqual("created", envelope["data"]["status"])
+        self.assertEqual("session", envelope["data"]["kind"])
+        self.assertEqual("committed", envelope["data"]["journal"])
+        today = index.now_timestamp()[:10]
+        path = envelope["data"]["path"]
+        self.assertEqual("%s/一次会话结晶-%s.md" % (SESSION_DIR, today), path)
+
+        front, body = frontmatter.parse(self.read_text(path))
+        self.assertEqual("session", front["type"])
+        self.assertEqual("一次会话结晶", front["title"])
+        self.assertEqual(today, front["created"])
+        self.assertEqual(front["created"], front["updated"])
+        # confidence 固定 INFERRED；另有用例验证输入值被忽略，避免只靠默认值通过。
+        self.assertEqual("INFERRED", front["confidence"])
+        self.assertEqual([DOC_PATH], front["sources"])
+        self.assertTrue(front["derived"])
+        self.assertNotIn("format", front)
+        self.assertEqual(list(SESSION_HEADINGS), _h2(body))
+        for heading in SESSION_HEADINGS:
+            self.assertIn("## %s\n\n内容-%s" % (heading, heading), body)
+
+        self.assert_success_side_effects(before_base, before_log, path)
+
+    def test_session_confidence_input_is_ignored(self):
+        code, envelope, _ = self.run_page(
+            _session_payload(confidence="UNVERIFIED"), "--kind", "session"
+        )
+        self.assertEqual(0, code, envelope)
+        front, _body = frontmatter.parse(self.read_text(envelope["data"]["path"]))
+        self.assertEqual("INFERRED", front["confidence"])
+
+    def test_sources_are_exactly_and_only_the_explicit_input(self):
+        """库内有会话转录文件，但未列入 sources ⇒ 不进入页面；空 sources 亦不报成功。"""
+        code, envelope, _ = self.run_page(
+            _session_payload(sources=[DOC_PATH]), "--kind", "session"
+        )
+        self.assertEqual(0, code, envelope)
+        path = envelope["data"]["path"]
+        front, body = frontmatter.parse(self.read_text(path))
+        self.assertEqual([DOC_PATH], front["sources"])
+        self.assertNotIn(TRANSCRIPT_PATH, body)
+        self.assertNotIn(TRANSCRIPT_MARKER, body)
+
+        # 同样存在转录文件，但 sources 为空 ⇒ 拒绝，绝不回退去扫描会话历史。
         before = self.snapshot()
-        result = self.run_page(payload, "--kind", "session")
-        self.assert_code(result, "usage_error", 2)
+        result = self.run_page(
+            _session_payload(title="无显式来源", sources=[]), "--kind", "session"
+        )
+        self.assert_code(result, "sources_not_confirmed", 1)
         self.assertEqual(before, self.snapshot())
 
+    def test_session_sources_keep_order_and_support_stem(self):
+        code, envelope, _ = self.run_page(
+            _session_payload(sources=[SOURCE_STEM, DOC_PATH]), "--kind", "session"
+        )
+        self.assertEqual(0, code, envelope)
+        front, _body = frontmatter.parse(self.read_text(envelope["data"]["path"]))
+        self.assertEqual([SOURCE_STEM, DOC_PATH], front["sources"])
+
+    def test_missing_or_unknown_section_is_analysis_invalid_zero_writes(self):
+        payload = _session_payload()
+        del payload["sections"]["后续"]
+        payload["sections"]["多余小节"] = "不该有"
+        before = self.snapshot()
+        result = self.run_page(payload, "--kind", "session")
+        self.assert_code(result, "analysis_invalid", 1)
+        codes = {(item.get("code"), item.get("section")) for item in result[1]["errors"]}
+        self.assertIn(("section_missing", "后续"), codes)
+        self.assertIn(("section_unknown", "多余小节"), codes)
+        self.assertEqual(before, self.snapshot())
+
+    def test_confirm_summary_is_checked_before_sources_shape(self):
+        """缺确认优先于来源校验：confirm 缺失 + sources 非数组 ⇒ summary_not_confirmed。"""
+        payload = _session_payload()
+        del payload["confirm_summary"]
+        payload["sources"] = "not-a-list"
+        before = self.snapshot()
+        result = self.run_page(payload, "--kind", "session")
+        self.assert_code(result, "summary_not_confirmed", 1)
+        self.assertEqual(before, self.snapshot(), "缺确认必须零写入")
+
+    def test_success_uses_a_single_journal_commit_for_page_and_log(self):
+        """原子性：页面与 log 必须在**同一次** journal 提交；拆成两次 commit 即红。"""
+        calls = []
+        original_commit = create_page._commit
+
+        def recording_commit(root, entries):
+            calls.append((root, entries))
+            return original_commit(root, entries)
+
+        with mock.patch.object(create_page, "_commit", recording_commit):
+            code, envelope, _ = self.run_page(_session_payload(), "--kind", "session")
+        self.assertEqual(0, code, envelope)
+        path = envelope["data"]["path"]
+        self.assertEqual(1, len(calls), "页面与 log 必须恰好一次 journal 提交")
+        committed = [entry["path"] for entry in calls[0][1]]
+        self.assertEqual(2, len(committed), committed)
+        self.assertEqual({path, constants.LOG_NAME}, set(committed))
+        self.assertTrue(self.exists(path))
+        self.assertTrue(self.exists(constants.LOG_NAME))
+        self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
+    def test_log_entry_failure_leaves_no_page_and_no_journal(self):
+        """log 条目构造失败 ⇒ 页面也不得落盘（同一 journal 的原子性）。"""
+        page_relative = "%s/一次会话结晶-%s.md" % (
+            SESSION_DIR,
+            index.now_timestamp()[:10],
+        )
+        original_write_entry = create_page.journal.write_entry
+
+        def flaky_write_entry(root, relative, data):
+            if relative == constants.LOG_NAME:
+                raise RuntimeError("模拟 log 条目构造失败")
+            return original_write_entry(root, relative, data)
+
+        before = self.snapshot()
+        with mock.patch.object(
+            create_page.journal, "write_entry", side_effect=flaky_write_entry
+        ):
+            code, envelope, _ = self.run_page(_session_payload(), "--kind", "session")
+        self.assertEqual(2, code)
+        self.assertEqual("internal_error", envelope["code"])
+        self.assertEqual(
+            before, self.snapshot(), "log 失败不得留下页面、log 变更或 journal"
+        )
+        self.assertFalse(self.exists(page_relative))
+        self.assertFalse(self.exists(journal.JOURNAL_NAME))
+
+    def test_page_exists_is_not_overwritten(self):
+        code, envelope, _ = self.run_page(_session_payload(), "--kind", "session")
+        self.assertEqual(0, code, envelope)
+        path = envelope["data"]["path"]
+        before = self.snapshot()
+        result = self.run_page(_session_payload(), "--kind", "session")
+        self.assert_code(result, "page_exists", 1)
+        self.assertEqual(path, result[1]["data"]["path"])
+        self.assertEqual(before, self.snapshot(), "page_exists 必须零写入")
+
+    def test_reserved_title_is_neutralized_in_filename(self):
+        code, envelope, _ = self.run_page(
+            _session_payload(title="CON"), "--kind", "session"
+        )
+        self.assertEqual(0, code, envelope)
+        self.assertEqual(
+            "%s/slug-CON-%s.md" % (SESSION_DIR, index.now_timestamp()[:10]),
+            envelope["data"]["path"],
+        )
+
+
+class UnsupportedKindTest(DerivedPageTestBase):
     def test_unknown_kind_is_usage_error(self):
         result = self.run_page(_synthesis_payload(), "--kind", "nope")
         self.assert_code(result, "usage_error", 2)
