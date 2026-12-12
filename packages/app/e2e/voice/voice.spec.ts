@@ -56,8 +56,10 @@ const 编辑器 = (page: Page) => 面板(page).locator('[data-component="prompt-
 interface 假后端 {
   /** 页面侧 WebSocket 连上后 resolve；用于在测试里主动发事件 / 关闭。 */
   连接: Promise<WebSocketRoute>
-  /** 客户端上行文本帧（二进制音频帧被忽略）。 */
+  /** 客户端上行文本帧。 */
   文本帧: string[]
+  /** 客户端上行二进制帧的字节长度（每个元素是一帧，用来钉住「真的有音频上行」）。 */
+  二进制帧长度: number[]
   /** 页面主动关闭或服务端关闭都会置真。 */
   关闭: { 已关闭: boolean; 关闭码?: number }
 }
@@ -65,20 +67,25 @@ interface 假后端 {
 /**
  * 挂一个假 STT 后端。
  *
- * `onText` 在客户端每发来一个**文本**帧时调用（音频是二进制、不记录）——
+ * `onText` 在客户端每发来一个**文本**帧时调用；二进制音频帧只记字节长度，
+ * 用来证明录音真的把 1280B 的 40ms 帧发上了 WS（而不是只进了录音态）。
  * 场景 4 用它「收到 input_done 才回 final + session.closed」，把假后端的反应钉在协议上，
  * 而不是靠墙钟等。
  */
 async function 挂假语音后端(page: Page, options: { onText?: (message: string, ws: WebSocketRoute) => void } = {}): Promise<假后端> {
   const 文本帧: string[] = []
+  const 二进制帧长度: number[] = []
   const 关闭: 假后端["关闭"] = { 已关闭: false }
   let 接上!: (ws: WebSocketRoute) => void
   const 连接 = new Promise<WebSocketRoute>((resolve) => (接上 = resolve))
 
   await page.routeWebSocket(/stt\/ws\/transcribe/, (ws) => {
     ws.onMessage((message) => {
-      // 上行音频是 ArrayBuffer → Playwright 给 Buffer；只收文本帧。
-      if (typeof message !== "string") return
+      // 上行音频是 ArrayBuffer → Playwright 给 Buffer；文本帧入文本列表，二进制帧只记长度。
+      if (typeof message !== "string") {
+        二进制帧长度.push(message.byteLength)
+        return
+      }
       文本帧.push(message)
       options.onText?.(message, ws)
     })
@@ -89,7 +96,7 @@ async function 挂假语音后端(page: Page, options: { onText?: (message: stri
     接上(ws)
   })
 
-  return { 连接, 文本帧, 关闭 }
+  return { 连接, 文本帧, 二进制帧长度, 关闭 }
 }
 
 /**
@@ -217,6 +224,10 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     await expect(按钮).toHaveAttribute("aria-pressed", "false")
 
     await 开始录音(page)
+
+    // 真音频上行：假麦克风出流后，worklet 每 40ms 发一帧 1280B PCM16；没有这条断言，
+    // 「录音态」可能只是 UI 进去了而采集链路是断的（评审 I-1）。
+    await expect.poll(() => 后端.二进制帧长度[0], { timeout: 15_000 }).toBe(1280)
 
     const 预览带 = 面板(page).locator('[data-slot="voice-preview-strip"]')
     await expect(预览带).toHaveCount(1)

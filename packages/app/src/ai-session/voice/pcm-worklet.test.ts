@@ -221,6 +221,30 @@ describe("createPcmWorkletProcessor（process 主循环）", () => {
     }
   })
 
+  test("48k：15 个 128-sample 量子跨 `process()` 累积 ⇒ 恰 1 帧 1280B（重采样余量不丢）", () => {
+    const 宿主 = globalThis as unknown as { sampleRate?: number }
+    const 原采样率 = 宿主.sampleRate
+    宿主.sampleRate = 48000
+    try {
+      const 处理器 = new (createPcmWorkletProcessor(假处理器基类))()
+      const 量子 = () => [[new Float32Array(128)]]
+
+      // 48k → 16k 是 3:1。14 × 128 = 1792 个源样本 ⇒ floor(1792 / 3) = 597 < 640，不发。
+      // 这一条守的是「上次 process() 的余数不能丢」：每量子独立取整会少样本。
+      for (let i = 0; i < 14; i++) expect(处理器.process(量子())).toBe(true)
+      expect(处理器.送出.length).toBe(0)
+
+      // 第 15 个量子后 1920 个源样本 ⇒ 恰 640 个目标样本 ⇒ 1 帧。
+      expect(处理器.process(量子())).toBe(true)
+      expect(处理器.送出.length).toBe(1)
+      const 帧 = 处理器.送出[0]!
+      expect(帧.数据 instanceof ArrayBuffer ? 帧.数据.byteLength : -1).toBe(1280)
+    } finally {
+      if (原采样率 === undefined) delete 宿主.sampleRate
+      else 宿主.sampleRate = 原采样率
+    }
+  })
+
   test("inputs[0] 缺失 ⇒ 不 post、返回 true", () => {
     const 宿主 = globalThis as unknown as { sampleRate?: number }
     const 原采样率 = 宿主.sampleRate

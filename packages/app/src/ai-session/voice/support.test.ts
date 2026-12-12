@@ -57,24 +57,16 @@ describe("缺一即 false（逐项拆，防止只看一个能力）", () => {
     expect(isVoiceSupported({ ...全都有, mediaDevices: { getUserMedia: "不是函数" } })).toBe(false)
   })
 
-  test("[FR-034] `AudioContext` 缺 `audioWorklet` ⇒ false（AudioWorkletNode 也不在时）", () => {
-    const 原节点 = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode")
-    Object.defineProperty(globalThis, "AudioWorkletNode", { value: undefined, configurable: true })
-    try {
-      function 无Worklet的构造器() {}
-      expect(isVoiceSupported({ ...全都有, AudioContext: 无Worklet的构造器 })).toBe(false)
-    } finally {
-      还原(globalThis, "AudioWorkletNode", 原节点)
-    }
-  })
-
-  test("`AudioContext.prototype` 没 `audioWorklet`，但全局 `AudioWorkletNode` 在 ⇒ true（兜底）", () => {
+  test("[FR-034] `AudioContext.prototype` 缺 `audioWorklet` ⇒ false（全局 AudioWorkletNode 在也不兜底）", () => {
+    // 非安全上下文实测：`AudioWorkletNode` 构造器存在，但 `audioContext.audioWorklet`
+    // 不可用、`addModule` 必失败。兜底会误判成「支持」，故此处故意装上全局节点，
+    // 断言结果仍是 false——删掉 prototype 分支的 `in` 判定时这条必须红。
     const 原节点 = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode")
     class 假AudioWorkletNode {}
     Object.defineProperty(globalThis, "AudioWorkletNode", { value: 假AudioWorkletNode, configurable: true })
     try {
       function 无Worklet的构造器() {}
-      expect(isVoiceSupported({ ...全都有, AudioContext: 无Worklet的构造器 })).toBe(true)
+      expect(isVoiceSupported({ ...全都有, AudioContext: 无Worklet的构造器 })).toBe(false)
     } finally {
       还原(globalThis, "AudioWorkletNode", 原节点)
     }
@@ -207,9 +199,10 @@ describe("浏览器语音依赖：三件能力的真实构造", () => {
  * `isVoiceSupported`，不设标志会刷屏）。
  */
 describe("不可用时控制台原因只提示一次", () => {
-  test("连续两次调用只记 1 次 console.debug，文案含中文原因与缺项；测试后还原 console", () => {
+  test("连续两次调用只记 1 次 console.info，文案含中文原因与缺项；测试后还原 console", () => {
     重置语音支持提示仅测试()
-    const spy = vi.spyOn(console, "debug").mockImplementation(() => {})
+    // 用 info 而不是 debug：DevTools 默认不显示 Verbose，民警/支持人员看不到原因。
+    const spy = vi.spyOn(console, "info").mockImplementation(() => {})
     try {
       const 缺 = { ...全都有, mediaDevices: { getUserMedia: "不是函数" } }
       expect(isVoiceSupported(缺)).toBe(false)

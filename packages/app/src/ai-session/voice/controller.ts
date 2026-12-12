@@ -459,6 +459,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
       const node = new AudioWorkletNode(audio, "pcm-worklet")
       workletNode = node
+      // 采集图必须闭环：麦克风源 → worklet → destination。少了 source→node 这一跳，
+      // worklet 的 process() 永远拿不到输入，UI 进得了录音态却一个音频字节都不会上行。
+      source.connect(node)
       node.port.onmessage = (event: MessageEvent) => {
         if (epoch !== myEpoch || phase !== "recording") return
         const frame: unknown = event.data

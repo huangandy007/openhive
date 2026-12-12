@@ -44,16 +44,18 @@ function 全局能力(): VoiceSupportEnv {
 /**
  * `AudioContext` 是否暴露 `AudioWorklet`（FR-034 / US3-5）。
  *
- * 优先看构造器的 `prototype.audioWorklet`；用 `in` 而不是读取值——浏览器里
+ * 只看构造器的 `prototype.audioWorklet`；用 `in` 而不是读取值——浏览器里
  * `audioWorklet` 是 `BaseAudioContext.prototype` 上的 getter，拿 prototype 当 receiver
- * 直接读会抛 `Illegal invocation`。原型上没有时兜底 `globalThis.AudioWorkletNode`。
+ * 直接读会抛 `Illegal invocation`。
+ *
+ * 不拿 `globalThis.AudioWorkletNode` 兜底：非安全上下文（非 HTTPS / 非 localhost）里
+ * 这个构造器**存在**，但 `audioWorklet` 不可用、`addModule` 必失败；用它兜底会把
+ * insecure 环境误判成「支持」，等用户按下麦克风才炸。
  */
 function 暴露AudioWorklet(audioContext: unknown): boolean {
   const 原型 = 取属性(audioContext, "prototype")
-  if (原型 !== null && (typeof 原型 === "object" || typeof 原型 === "function")) {
-    if ("audioWorklet" in (原型 as object)) return true
-  }
-  return 取属性(globalThis, "AudioWorkletNode") != null
+  if (原型 === null || (typeof 原型 !== "object" && typeof 原型 !== "function")) return false
+  return "audioWorklet" in (原型 as object)
 }
 
 /** 当前环境缺少的能力清单（中文名给控制台原因用；空数组 = 全部可用）。 */
@@ -80,7 +82,9 @@ export function isVoiceSupported(env: VoiceSupportEnv = 全局能力()): boolean
   if (缺.length === 0) return true
   if (!已提示原因) {
     已提示原因 = true
-    console.debug(`[voice] 浏览器语音不可用，缺少：${缺.join("、")}`)
+    // info 而不是 debug：DevTools 默认隐藏 Verbose 级别，而 FR-034 要求民警/支持人员
+    // 能直接看到「为什么没有麦克风按钮」。只提示一次，不刷屏。
+    console.info(`[voice] 浏览器语音不可用，缺少：${缺.join("、")}`)
   }
   return false
 }

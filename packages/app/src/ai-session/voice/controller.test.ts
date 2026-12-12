@@ -147,6 +147,8 @@ class FakeContext {
   模块地址: string[] = []
   关闭次数 = 0
   音源数 = 0
+  /** 每次 createMediaStreamSource 的源节点（记录它连到了谁）。 */
+  媒体源: Array<{ 连接数: number; 连到: unknown[]; disconnect: () => void }> = []
   destination = {}
   /** 页面前后台切换时浏览器可能把上下文挂起（FR-069）。 */
   state: "running" | "suspended" | "closed" = "running"
@@ -168,7 +170,17 @@ class FakeContext {
 
   createMediaStreamSource(_stream: MediaStream) {
     this.音源数++
-    return { disconnect: () => {} }
+    const 源 = {
+      连接数: 0,
+      连到: [] as unknown[],
+      connect: (node: unknown) => {
+        源.连接数++
+        源.连到.push(node)
+      },
+      disconnect: () => {},
+    }
+    this.媒体源.push(源)
+    return 源
   }
 
   /** 模拟切后台后 AudioContext 被浏览器挂起。 */
@@ -336,6 +348,10 @@ describe("状态迁移", () => {
     expect(FakeWorkletNode.instances.length).toBe(1)
     expect(FakeWorkletNode.instances[0].名称).toBe("pcm-worklet")
     expect(FakeWorkletNode.instances[0].连接数).toBe(1)
+    // 采集图必须闭环：麦克风源 → worklet。少了这一跳，worklet 永远收不到输入，
+    // 界面能进 recording 但一个音频帧都不会上行（e2e 真 Chromium 实测抓到的缺陷）。
+    expect(f.上下文[0].媒体源[0]!.连接数).toBe(1)
+    expect(f.上下文[0].媒体源[0]!.连到[0]).toBe(FakeWorkletNode.instances[0])
 
     f.controller.cancel()
   })
