@@ -1,0 +1,118 @@
+# 025 语音转写 · 开发运行报告
+
+**Date**: 2026-12-13 | **Branch**: `worktree-025-voice-transcription`（worktree 隔离，分叉自 `multi-tenant` 的 `c5bcdec81c`）| **基线与范围**: 47 个提交、57 个文件、+8960 / −87（不含本报告提交）
+
+本报告只写**实际跑过的命令与实得输出**。本机没有 docker/nginx、没有目标机与试点账号，运行期验收项一律记「未跑」，不写成已覆盖（`LEARNINGS #002-02`、`#006-29`）。
+
+---
+
+## 1. 交付内容
+
+### 1.1 服务端 / 部署（US2）
+
+| 文件 | 内容 |
+|---|---|
+| `packages/opencode/src/server/openhive/gateway.ts` | `features.voice`、`X-User-Id: policeNo`、`openhive_uid=<警号>.<hmac>` cookie（与会话 cookie 同数组下发）；内部头 `X-Openhive-Voice-Auth: 1` 下按 nginx 语义验签（原文逐字节相等 + 64 位小写十六进制规范形 + `timingSafeEqual`，匹配数 ≠ 1 fail-closed） |
+| `deploy/voice/nginx/templates/voice.conf.template` | Origin 403 → preaccess 限流（键 `$cookie_openhive_uid`）→ `auth_request` → WS 升级 → 内部 Bearer；`/openhive/` 剥内部头；审计 8 列元数据；`auth_request_set` 在 http 层先于 `log_format` |
+| `deploy/voice/{docker-compose.yaml,entrypoint.sh,nginx/entrypoint.sh,stt/openhive.yaml,models.sha256.example}` | stt-server 不发布宿主端口、token 只经 secret 注入、模型哈希只留 `.example`、stt-server 源码零改动 |
+| `deploy/voice/{check.sh,smoke.ts,.env.example,MODELS.md,README.md}` | 11 项状态码矩阵、5–10 路合成音频冒烟、部署变量模板、模型来源说明、部署与验收文档 |
+| `deploy/voice/assert-assets.ts` | 129 项静态断言（含 `sh -n` 实跑、变量声明顺序、哈希不入仓、SKIP 闸、未跑口径） |
+
+### 1.2 浏览器端（US1 / US3 / US4）
+
+| 文件 | 内容 |
+|---|---|
+| `packages/session-ui/src/v2/components/prompt-input/{insert.ts,interaction.ts,index.tsx}` | 抽出「插入文本到编辑器」单点；final 逐段插入并建立独立撤销边界（重置折叠 range、零 DOM 变更） |
+| `packages/app/src/ai-session/voice/{pcm-worklet.js,controller.ts,support.ts,insert-queue.ts,voice-button.tsx,voice-preview-strip.tsx,types.ts}` | 16 kHz PCM 采集与 40ms 帧；状态机/WS/超时/背压/竞态 epoch；插入队列（组合态暂缓、失败保留）；麦克风按钮；40px 预览带（自动滚到最新、红色呼吸点） |
+| `packages/app/src/ai-session/{session-panel.tsx,ai-session-slot.tsx}` | 录音期原地替换 `session-tools`、四条出口取消；0 轮卡片 / ≥1 轮「常用」菜单 |
+| `packages/app/src/i18n/{zh,en}.ts`、`packages/app/src/auth/gateway.ts` | 8 个 `voice.error.*` key（冻结）与 `session.common.menu`；`features.voice` fail-closed 读取 |
+| `packages/app/e2e/voice/{voice.spec.ts,voice-geometry.spec.ts}`、`playwright.config.ts` | 假麦克风全流程 9 条 + 右栏几何 2 条；`chromium-voice` project |
+
+---
+
+## 2. 实测门禁（2026-12-13）
+
+| 门禁 | 命令 | 实得 |
+|---|---|---|
+| 网关 | `cd packages/opencode && bun test test/server/openhive-gateway.test.ts` | **53 pass / 0 fail**（153 expect，72.07s） |
+| 插入/编辑器 | `cd packages/session-ui && bun test src/v2/components/prompt-input` | **33 pass / 0 fail** |
+| 语音纯逻辑 | app 内 `bun test --conditions=solid --preload ./happydom.ts`（voice 四个 .test.ts） | **79 pass / 0 fail** |
+| 语音组件 | app 内 `bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts`（button/preview/session-panel） | **162 pass / 0 fail** |
+| 控制器（终审修复后） | 同上 browser conditions，`controller.test.ts` | **49 pass / 0 fail**（292 expect） |
+| 假麦克风 e2e | `E2E_BROWSER=<chromium-1234> bunx playwright test --project=chromium-voice` | **11 passed**（`voice.spec.ts` 9 + `voice-geometry.spec.ts` 2） |
+| 部署静态断言 | `bun deploy/voice/assert-assets.ts` | **全部通过：129 项**，EXIT=0 |
+| 脚本语法 | `sh -n deploy/voice/check.sh` | 无输出，EXIT=0 |
+| 冒烟 dry | `bun deploy/voice/smoke.ts --dry` | EXIT=0，仅打印计划、不读文件、不连网 |
+| typecheck | `packages/opencode` / `packages/app` / `packages/session-ui` 各自 `bun run typecheck` | 三者 EXIT=0 |
+| lint | 仓库根 `bun run lint` | EXIT=1：**1 个既有 error**（`packages/session-ui/src/v2/components/prompt-input/index.tsx:173` 八进制转义，基线 `c5bcdec81c` 已存在）+ 7818 warnings；本 feature 未新增 error |
+| 锁文件 | `git diff --stat c5bcdec81c HEAD -- bun.lock` | 空（未新增依赖） |
+
+> 本机不设 `E2E_BROWSER` 时，Playwright 1.59.1 期望 `chromium_headless_shell-1217`，本机只有 1208/1234，11 条全部在 `browserType.launch` 失败——属环境，不是用例缺陷。
+
+---
+
+## 3. 关键几何与撤销实测（真 Chromium 1280×800）
+
+- 右栏几何：`H0=409px`、`H1=489px`，**净增 80px（判据 ≥70）**；卡片行 80px、卡片 2 张（测试侧注入的 P0 投影夹具，`toHaveCount(2)` 自检）。
+- 录音三时刻输入框上沿：`A1=A2=A3=653px`（完全相等）；录音中预览带 40px、`session-tools` 不在 DOM；结束恢复。
+- 撤销：两段 final 背靠背插入后，一次 `Control+z` 只删最后一段；删除 `建立撤销边界` 后同一用例**红**（`Expected "前缀第一段" / Received "前缀"`），证明护栏有牙。
+- 技能快捷条：0 轮 / ≥1 轮两态均可点并预填；两条用例均收集 `pageerror` 并断言为空。
+
+---
+
+## 4. 安全验证（网关单测 + 变异）
+
+- cookie 解析按 nginx 1.27.0 `ngx_http_parse_multi_header_lines` 逐条移植：头起点及每个 `;`/`,` 后重新认名、名后跳空格要求 `=`、值取到 `;`、取第一个匹配；**匹配数 ≠ 1 ⇒ 401**。
+- 逐字节相等 + 规范形闸 + `timingSafeEqual`；`openhive_uid` 只作限流桶键，身份仍由会话 JWT 决定。
+- 变异实红：把计数闸改成取第一个 ⇒ 2 条用例红（Expected 401 / Received 200）；把 `timingSafeEqual` 改成恒真 ⇒ 1 条红；把扫描改回 `split(";")` ⇒ 逗号绕过与正控制 2 条红；取最后一个匹配 ⇒ 2 条红。
+- 终审独立复现：删 `建立撤销边界` 时**已提交的旧 3b 用例仍绿**（假绿），改为背靠背发送后即红——该假绿已在本轮修复并复评确认。
+
+---
+
+## 5. 未跑 / 缺口（如实记录）
+
+| 项 | 原因 | 归属 |
+|---|---|---|
+| `check.sh` 11 项运行期矩阵 | 本机 Windows 无 docker/nginx | 目标机执行（命令见 `quickstart.md §3.3`、`deploy/voice/README.md §3`） |
+| 5–10 路真实冒烟、`stt_audio_dropped_total`、p95 | 需目标机与多账号 | 目标机（`quickstart.md §3.5`） |
+| 9 步真实听写与隔离、FR-030 抽检 | 需已部署前门 + 麦克风 + 试点账号 | 目标机（`quickstart.md §3.4`；抽检命令见 §3.6） |
+| 一级/二级/三级回滚演练 | 需目标机内核/容器 | 目标机（`quickstart.md §4`） |
+| CER 盲测 | 无真实民警录音 | 上线门禁 |
+| 20 / 40 路压测 | 无 32 核/64GB 目标硬件 | M2 |
+| 握手期 HTTP 429 的精确原因文案 | 浏览器 WS API 不暴露握手状态码；按契约给组合文案「语音服务繁忙，另一个窗口可能正在使用」并回 idle | 平台限制，已按契约处理 |
+| FR-070「已保留识别结果，可手动复制」的复制出口 | 失败段保留在内存队列并可下次重试，但界面暂无复制按钮/展示入口（终审 M4，按裁定 park） | 后续增强；当前文案已如实说明 |
+| 既有基线红 | `packages/app` `test:unit` 33 个 jsxDEV 假红；i18n parity 既有缺口（13 个 voice key + `session.common.menu` 未进其余 locale） | 非本 feature 引入 |
+
+`check.sh` 的假证据风险已在终审修复：第 7/8 项只有显式 `EXTERNAL_HOST=1` 才 PASS（否则 SKIP），第 10 项必须显式 `RATE_COOKIE_FILE`（不再回落 `COOKIE_FILE`）。
+
+---
+
+## 6. 开发期裁定与契约修订
+
+| 事项 | 裁定 / 修订 |
+|---|---|
+| nginx cookie 逗号分隔绕过 | 契约 `auth-me.md §3.1` 补逗号语义；网关按 nginx 源码扫描规则实现，匹配数 ≠ 1 即 401 |
+| `log_format` 变量未注册 | 契约 `nginx-security.md §5` 补声明顺序；模板把 `auth_request_set` 提到 http 层，并加静态顺序断言 |
+| 2024 草案 key 名与冻结 8 key 不一致 | 以 T002 冻结的 8 个 key 为准，data-model 草案旧命名不作数（报告已记偏差） |
+| `openhive_uid` 名字后 `=` 前空格 | 保留严格拒绝（fail-closed）——nginx 桶不会分叉，只会拒绝自己人；记最终报告 |
+| `content_type_of` 提前终止 | 函数内 `|| true` 恒返回 0；当前调用图因 `|| bad=1` 抑制 errexit 无法端到端复现，修复为防未来裸调用的纵深防御 |
+| 第 11 项 SKIP | SKIP ≠ PASS；必须设 `KERNEL_URL` 实跑 PASS 才计绿（契约「未过不得上线」，FR-057） |
+| M4 复制出口 | park 为已知缺口，不在本次扩面 |
+
+---
+
+## 7. 评审与修复轨迹
+
+- 每个任务：实现 → 独立 task review（Spec + 质量双 verdict）→ 修复轮 → scoped re-review。
+- 重点修复轮：网关验签 4 轮（规范形 → 原始文本 → nginx 语义 → 计数闸护栏）、撤销边界 2 轮、T015 错误映射 1 轮、T013 部署资产 1 轮、T014 验收脚本 1 轮、T017 几何夹具 + pageerror 2 轮、T018 验收口径 1 轮。
+- 整分支终审（opus）：无 Critical；3 条 Important 已修并经 scoped 复评 **Clean**；4 条 Minor 中 3 条已修（M1/M2/M3），M4 park。
+
+---
+
+## 8. 下一步（目标机）
+
+1. 按 `quickstart.md §3.1–3.2` 准备模型/镜像并起栈。
+2. 在**另一台主机**设 `EXTERNAL_HOST=1`，用独立测试账号设 `RATE_COOKIE_FILE`，执行 `deploy/voice/check.sh`，结果回填 `quickstart.md §3.6`。
+3. 执行 §3.4 九步人工验收与 §4 三级回滚演练，FR-030 抽检命令见 §3.6。
+4. 5 路冒烟与 p95 记录；20/40 路与 CER 按 M2/上线门禁另行安排。
+5. P0 把常用卡真正落进 `projection.common` 后，删除 `voice-geometry.spec.ts` 的模块夹具并把 `toHaveCount(2)` 改为真实卡数。

@@ -194,7 +194,7 @@ bun deploy/voice/smoke.ts --dry
 - **合成音频口径**：`smoke.ts` 用合成音频可能不触发 VAD（`final=0`）时仍 exit 0；这**不等同**绿判据满足，
   听写是否可用须以 §3.4 第 1 步的人工听写结果为准。
 
-**本机实跑（2026-12-13，运行期项未跑）**：`bun deploy/voice/assert-assets.ts` 121 项全过；
+**本机实跑（2026-12-13，运行期项未跑）**：`bun deploy/voice/assert-assets.ts` 129 项全过；
 `sh -n deploy/voice/check.sh`、`bun deploy/voice/smoke.ts --dry` 退出码 0；假麦克风 e2e
 `E2E_BROWSER=<chromium-1234/chrome.exe> bunx playwright test --project=chromium-voice` = `11 passed`。
 不设 `E2E_BROWSER` 时本机缺 `chromium_headless_shell-1217`，11 条都会在启动浏览器处失败——那是本机浏览器版本
