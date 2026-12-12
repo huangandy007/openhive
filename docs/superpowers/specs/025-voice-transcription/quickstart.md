@@ -179,6 +179,63 @@ bun deploy/voice/smoke.ts --url wss://<域>/stt/ws/transcribe?model=paraformer-z
 判据：5 路均收到 `final`；`stt_audio_dropped_total` 增量 0；p95 定稿延迟记录在案。
 20 路与 40 路属 M2（目标硬件），本机**不造假数据**。
 
+### 3.6 M1 验收记录（2026-12-13，本机）
+
+> 本机是 Windows，**无 docker / 无 nginx**，也没有目标机与 5–10 名试点账号。因此 M1 的**运行期项全部记「未跑」**，
+> 未跑原因与目标机命令写在「实际」列。本机只真跑了静态门禁与假麦克风 e2e；按 `LEARNINGS #003-03` 三类结论
+> 据实记录，不写「预期通过」「应通过」。
+
+**本机真跑结果（2026-12-13）**
+
+| 命令 | 实得 |
+|---|---|
+| `bun deploy/voice/assert-assets.ts` | `全部通过：121 项静态断言`，退出码 0 |
+| `sh -n deploy/voice/check.sh` | 无输出，退出码 0 |
+| `bun deploy/voice/smoke.ts --dry` | 打印 dry-run 计划（5 路 / 10s / 1280 bytes，未读文件），退出码 0 |
+| `bunx playwright test --project=chromium-voice --list` | `Total: 11 tests in 2 files`，退出码 0 |
+| `E2E_BROWSER=<chromium-1234/chrome.exe> bunx playwright test --project=chromium-voice` | `11 passed (22.2s)`，退出码 0。**注意**：本机不设 `E2E_BROWSER` 时缺 `chromium_headless_shell-1217`，11 条全部在 `browserType.launch` 处失败——是浏览器版本对不上，不是用例缺陷（见 `deploy/voice/README.md §7`） |
+
+**M1 验收项**
+
+| 项 | 期望 | 实际 | 结论 |
+|---|---|---|---|
+| M1 前置：目标机 + 试点账号 | Linux + docker + nginx；5–10 名已登录试点账号与合法 Cookie | 本机 Windows，无 docker/nginx；无目标机、无试点账号 | 未跑 |
+| `check.sh` 11 项矩阵（契约 §6） | 11 项逐项 PASS（第 4 项内部 4401 允许人工/SKIP；第 11 项无 `KERNEL_URL` 记 SKIP），退出码 0；任一 FAIL ⇒ 非 0 | 本机只跑 `sh -n`（退出码 0）与静态断言（121 项全过）；11 项运行判据**未执行**。目标机命令：`bash deploy/voice/check.sh`（env 见 `deploy/voice/README.md §3`） | 未跑 |
+| §3.4 真实听写与隔离 9 步 | 9 步全过（听写落字、撤销只删末段、第二路繁忙、停容器主业务正常、env=0/1 按钮消失/恢复、healthz/readyz、外机直连失败、审计仅元数据且无落盘/无文字） | 需已部署前门 + 浏览器麦克风 + 试点账号；本机无栈、无账号。目标机按 §3.4 表逐项执行 | 未跑 |
+| 5 路冒烟（§3.5） | 5 路均收到 `final`；`stt_audio_dropped_total` 增量 0；p95 定稿延迟记录在案；退出码 0 | 本机只跑 `smoke.ts --dry`（退出码 0，仅打印计划）；真实 5 路未执行。目标机见 `deploy/voice/README.md §4` | 未跑 |
+| 一级回滚：`OPENHIVE_VOICE_ENABLED=0` + 重启内核 + 刷新 | 麦克风按钮消失；文本输入/会话/案件分析零影响 | 需目标机内核重启。本机仅有假麦克风 e2e 覆盖「`features.voice=false` ⇒ 按钮不渲染」（属第 2 层，不是实栈回滚演练） | 未跑 |
+| 二级回滚：`docker compose stop stt-server nginx` | 语音不可用；openhive 主业务（不经 nginx 时）正常 | 本机无 docker，无法停容器 | 未跑 |
+| 三级回滚：切回应急直连 openhive 端口 | 语音消失、主业务恢复原路径 | 属上线前应急路径（FR-057）；本机无部署 | 未跑 |
+| FR-030 抽检：容器无新增落盘文件、日志无转写文字 | 录音前后容器内无可疑新增文件；容器日志无本次转写文字；审计日志 8 列且无 query/Cookie | 本机无容器与日志。抽检命令见 §3.6.1，目标机执行 | 未跑 |
+| CER 盲测 | 真实民警录音盲测 CER 达标 | 无真实民警录音 | 未跑 |
+| 20 / 40 路压测 | 目标硬件（32 核 / 64GB）下 20/40 路稳定 | 本机无目标硬件；属 M2 | 未跑 |
+| **M1 总结论** | 9 步 + 回滚全过；红：任一项失败即非 0 | 运行期项均未执行，不能判定 M1 通过 | 未跑 |
+
+#### 3.6.1 FR-030 抽检命令（目标机，占位文本，不填真实转写）
+
+```bash
+cd deploy/voice
+
+# ① 录音前在容器内打时间基线（以容器内时钟为准）
+docker compose exec stt-server sh -c 'date +%s > /tmp/voice-accept-baseline'
+
+# ② 浏览器完成 §3.4 第 1 步（说 10 秒普通话）并结束录音后，查“无新增落盘文件”
+#    只查可写与临时目录；/app/models 是只读挂载，正常不应出现新文件。期望：无输出
+docker compose exec stt-server sh -c \
+  'find /app /tmp /dev/shm -type f -newer /tmp/voice-accept-baseline ! -path /tmp/voice-accept-baseline'
+
+# ③ 日志无转写文字：用本次录音中的一句<转写片段占位>搜索。期望：无输出，grep 退出码 1
+docker compose logs --no-color stt-server | grep -F '<本次录音的转写片段占位>'
+
+# ④ 人工通读容器日志，确认只出现协议/会话元数据（如 session.opened、final 计数），无文字内容
+docker compose logs --no-color stt-server | tail -n 200
+
+# ⑤ 审计日志（§3.4 第 9 步 / check.sh 第 9 项）：8 列，且无 query、无 Cookie
+awk -F'\t' 'NF != 8 { print NR": "NF" 列" }' logs/stt-access.log   # 期望：无输出
+grep -F '?' logs/stt-access.log                                    # 期望：无输出（无 query）
+grep -i 'cookie' logs/stt-access.log                               # 期望：无输出（无 Cookie）
+```
+
 ---
 
 ## 4. 回滚演练

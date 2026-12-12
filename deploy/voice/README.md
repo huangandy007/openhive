@@ -149,3 +149,49 @@ bun deploy/voice/smoke.ts --dry
 - 三级：把流量切回应急直连 openhive 端口（上线前保留，FR-057）。
 
 详见 `contracts/deployment-config.md §7`。
+
+---
+
+## 7. 验收与回滚（M1 清单）
+
+> 本节是 [`quickstart.md §3.6`](../../docs/superpowers/specs/025-voice-transcription/quickstart.md)（2026-12-13 验收记录）的
+> 入口清单；权威判据仍是 `contracts/nginx-security.md §6` 与 `contracts/deployment-config.md §7`，这里不另立判据。
+> **运行期项只能在目标机执行**（Linux + docker + nginx，5–10 名试点账号）；本机（Windows，无 docker/nginx）
+> 只跑静态项，下表运行期项一律记「未跑（目标机）」。不复制模型哈希，不写真实域名 / token。
+
+**前置**：目标机 Linux + docker + nginx；5–10 名已登录试点账号（合法会话 Cookie，含 `openhive_uid`）；
+真实麦克风，页面经 HTTPS 或 `localhost`。
+
+### 7.1 9 步验收（同 `quickstart.md §3.4`）
+
+| 步骤 | 操作 | 通过判据 |
+|---|---|---|
+| 1 | 浏览器登录 → 点麦克风 → 说 10 秒普通话 | 预览带出字；结束后文字落进输入框 |
+| 2 | 撤销一次 | 只删最后一段 |
+| 3 | 第二标签页点麦克风 | 提示繁忙；第一路不中断 |
+| 4 | `docker compose stop stt-server` | 聊天 / 文本输入 / 案件分析正常；麦克风提示不可用 |
+| 5 | 内核 `OPENHIVE_VOICE_ENABLED=0` + 重启 + 刷新 | 按钮消失，其他零影响 |
+| 6 | 再把 env 置 1 + 重启 + 刷新 | 按钮恢复 |
+| 7 | `curl :8000/healthz`、`/readyz`（仅容器网络） | 200 / ready |
+| 8 | 从别的主机直连 8000 | 失败 |
+| 9 | 抽查 `/stt/` 审计 | 只有元数据，无 query/Cookie/文字；stt-server 容器无新增落盘文件、日志无转写文字（FR-030，抽检命令见 `quickstart.md §3.6.1`） |
+
+### 7.2 三级回滚
+
+| 级别 | 操作 | 期望 |
+|---|---|---|
+| 一级（入口） | 内核 `OPENHIVE_VOICE_ENABLED=0` + 重启内核 + 刷新 | 麦克风按钮消失；其他功能零影响 |
+| 二级（服务） | `docker compose stop stt-server nginx` | 语音不可用；主业务（不经 nginx 时）正常 |
+| 三级（应急） | 把流量切回应急直连 openhive 端口 | 语音消失；主业务恢复原路径（上线前保留，FR-057） |
+
+### 7.3 判据
+
+- **红**：`check.sh` / `smoke.ts` 任一失败退出码非 0；9 步或回滚演练任一失败即 M1 不通过。
+- **绿**：`check.sh` 11 项全过（第 4 项内部 4401 允许人工/SKIP、第 11 项无 `KERNEL_URL` 允许 SKIP）＋ 5 路冒烟成功
+  （均收到 `final`、`stt_audio_dropped_total` 增量 0）＋ 9 步全过 ＋ 一级/二级回滚演练通过。
+
+**本机实跑（2026-12-13，运行期项未跑）**：`bun deploy/voice/assert-assets.ts` 121 项全过；
+`sh -n deploy/voice/check.sh`、`bun deploy/voice/smoke.ts --dry` 退出码 0；假麦克风 e2e
+`E2E_BROWSER=<chromium-1234/chrome.exe> bunx playwright test --project=chromium-voice` = `11 passed`。
+不设 `E2E_BROWSER` 时本机缺 `chromium_headless_shell-1217`，11 条都会在启动浏览器处失败——那是本机浏览器版本
+对不上，不是用例缺陷；CI 不涉及此项。11 项矩阵、5 路冒烟、9 步与回滚演练均需在目标机执行。
