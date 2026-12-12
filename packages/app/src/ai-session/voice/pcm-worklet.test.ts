@@ -3,6 +3,8 @@ import {
   FRAME_BYTES,
   FRAME_SAMPLES,
   TARGET_SAMPLE_RATE,
+  consumeSourceBlock,
+  createResamplerState,
   downsample,
   floatToPcm16,
   sliceFrames,
@@ -38,6 +40,15 @@ function 最大幅度(samples: Float32Array): number {
   return max
 }
 
+/** 按固定长度切块，模拟 AudioWorklet 每轮 128 帧的渲染量子。 */
+function 切块(samples: Float32Array, size: number): Float32Array[] {
+  const blocks: Float32Array[] = []
+  for (let i = 0; i < samples.length; i += size) {
+    blocks.push(samples.subarray(i, Math.min(i + size, samples.length)))
+  }
+  return blocks
+}
+
 describe("冻结格式字面量", () => {
   test("16kHz、40ms 一帧 = 640 samples = 1280 bytes", () => {
     expect(TARGET_SAMPLE_RATE).toBe(16000)
@@ -60,12 +71,13 @@ describe("downsample", () => {
     expect(最大幅度(output)).toBeLessThanOrEqual(0.5)
   })
 
-  test("44.1k 正弦降到 16k：频率仍在容差内（钉死「比率不能写死 3」）", () => {
+  test("44.1k 正弦降到 16k：无越界、长度/频率/幅度在容差内（非整数倍比率）", () => {
     const input = 正弦(44100)
     const output = downsample(input, 44100, 16000)
 
     expect(output.length).toBe(16000)
-    // 写死比率 3 时，44100 不是 3 的整数倍 ⇒ 读数越过输入尾部，先在这里出 NaN。
+    // 写死比率 3 时，44100 不是 3 的整数倍 ⇒ 读数越过输入尾部，**这里**先出 NaN。
+    // 注意：零穿越计数在时间轴被压缩后恰好守恒，频率断言不承担变异判别（见报告自审）。
     expect(Array.from(output).every(Number.isFinite)).toBe(true)
     expect(估算频率(output, 16000)).toBeGreaterThan(980)
     expect(估算频率(output, 16000)).toBeLessThan(1020)
@@ -77,6 +89,52 @@ describe("downsample", () => {
     const output = downsample(input, 16000, 16000)
     expect(output.length).toBe(input.length)
     expect(Array.from(output)).toEqual(Array.from(input))
+  })
+
+  test("非法采样率抛错（0 / NaN / 目标为 0）", () => {
+    expect(() => downsample(new Float32Array(8), 0)).toThrow()
+    expect(() => downsample(new Float32Array(8), Number.NaN)).toThrow()
+    expect(() => downsample(new Float32Array(8), 48000, 0)).toThrow()
+  })
+})
+
+describe("consumeSourceBlock（跨 process 调用保留源侧余量）", () => {
+  test("48k 三个 128 采样块 ⇒ 累计 128 个 16k 采样，不丢每块尾部", () => {
+    const source = 正弦(48000, 1000, 384 / 48000)
+    let state = createResamplerState(48000, 16000)
+    const output: number[] = []
+
+    for (const block of 切块(source, 128)) {
+      const result = consumeSourceBlock(state, block)
+      state = result.state
+      output.push(...Array.from(result.output))
+    }
+
+    // floor(3 × 128 × 16000 / 48000) = 128；逐块独立降采样只会给 42×3 = 126。
+    expect(output.length).toBe(128)
+    // 与「一次性喂完整 384 采样」逐值一致 ⇒ 无重复、无丢失、无相位漂移。
+    expect(output).toEqual(Array.from(downsample(source, 48000, 16000)))
+  })
+
+  test("44.1k 非整数倍比率：跨块输出与一次性降采样逐值一致", () => {
+    const source = 正弦(44100, 500, 12800 / 44100)
+    let state = createResamplerState(44100, 16000)
+    const output: number[] = []
+
+    for (const block of 切块(source, 128)) {
+      const result = consumeSourceBlock(state, block)
+      state = result.state
+      output.push(...Array.from(result.output))
+    }
+
+    expect(output.length).toBe(Math.floor((12800 * 16000) / 44100))
+    expect(output).toEqual(Array.from(downsample(source, 44100, 16000)))
+  })
+
+  test("16k 输入：一块进一块出，不重复不丢", () => {
+    const source = 正弦(16000, 440, 128 / 16000)
+    const result = consumeSourceBlock(createResamplerState(16000, 16000), source)
+    expect(Array.from(result.output)).toEqual(Array.from(source))
   })
 })
 
@@ -120,10 +178,12 @@ describe("sliceFrames", () => {
 })
 
 describe("worklet 文件可被 Bun import（registerProcessor 守卫）", () => {
-  test("Bun 没有 AudioWorkletProcessor/registerProcessor 也不抛", () => {
+  test("模块可加载且导出纯函数（宿主没有 worklet 全局也不抛）", () => {
     // 若模块顶层无条件 `extends AudioWorkletProcessor` 或调用 `registerProcessor`，
-    // 上面那句 import 早就抛了，根本走不到这里。
-    expect(typeof (globalThis as Record<string, unknown>).AudioWorkletProcessor).toBe("undefined")
+    // 上面那句静态 import 早就抛了，根本走不到这里；不假设宿主一定缺哪些全局。
     expect(typeof downsample).toBe("function")
+    expect(typeof floatToPcm16).toBe("function")
+    expect(typeof sliceFrames).toBe("function")
+    expect(typeof consumeSourceBlock).toBe("function")
   })
 })

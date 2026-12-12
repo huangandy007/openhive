@@ -91,32 +91,90 @@ export function sliceFrames(pcm, frameBytes = FRAME_BYTES) {
   return frames
 }
 
+/**
+ * 跨 process 调用的重采样状态（源侧余量的载体）。
+ *
+ * - `pending`：尚未消费的源采样；
+ * - `pendingStart`：`pending[0]` 对应的**全局源采样下标**（整数）；
+ * - `emitted`：已产出的 16k 采样总数（下一帧的窗口从 `floor(emitted × ratio)` 开始）；
+ * - 采样率一并存入状态，便于纯函数自校验。
+ */
+export function createResamplerState(sourceRate, targetRate = TARGET_SAMPLE_RATE) {
+  if (!Number.isFinite(sourceRate) || sourceRate <= 0) throw new Error(`createResamplerState: 非法源采样率 ${sourceRate}`)
+  if (!Number.isFinite(targetRate) || targetRate <= 0) throw new Error(`createResamplerState: 非法目标采样率 ${targetRate}`)
+  return { pending: new Float32Array(0), pendingStart: 0, emitted: 0, sourceRate, targetRate }
+}
+
+/**
+ * 喂一块源采样，返回本轮能完整算出的 16k 采样与新状态。
+ *
+ * 关键：窗口按**全局**输出下标定位，未凑满一帧的源采样留在 `pending`，
+ * 下一块拼上再算 ⇒ 不会因为每个渲染量子各自 `floor(inLength × to / from)` 而丢尾巴。
+ */
+export function consumeSourceBlock(state, block) {
+  const ratio = state.sourceRate / state.targetRate
+  const merged = new Float32Array(state.pending.length + block.length)
+  merged.set(state.pending)
+  merged.set(block, state.pending.length)
+
+  // 全局源采样终点：pendingStart + 本轮新增后的长度。
+  const end = state.pendingStart + merged.length
+  const values = []
+  let emitted = state.emitted
+
+  // 只有「下一帧窗口的整体」都落在已到达的源采样里，才允许产出。
+  while (Math.ceil((emitted + 1) * ratio) <= end) {
+    const first = Math.floor(emitted * ratio) - state.pendingStart
+    const last = Math.ceil((emitted + 1) * ratio) - state.pendingStart
+    let sum = 0
+    for (let j = first; j < last; j++) sum += merged[j]
+    values.push(sum / (last - first))
+    emitted++
+  }
+
+  // 下一帧窗口从 floor(emitted × ratio) 开始；它之前的源采样已经用不到了。
+  const pendingStart = Math.floor(emitted * ratio)
+  const consumed = pendingStart - state.pendingStart
+
+  return {
+    output: Float32Array.from(values),
+    state: {
+      pending: merged.slice(consumed),
+      pendingStart,
+      emitted,
+      sourceRate: state.sourceRate,
+      targetRate: state.targetRate,
+    },
+  }
+}
+
 // ---- AudioWorklet 侧（浏览器里 addModule 后才存在） ----
 
 if (typeof AudioWorkletProcessor !== "undefined" && typeof registerProcessor === "function") {
   class PcmWorkletProcessor extends AudioWorkletProcessor {
-    constructor(options) {
+    constructor() {
       super()
-      // 上一轮没凑满一帧的尾采样，留到下一次 process 拼起来。
+      // 上一轮没凑满一帧（640 samples）的 PCM 尾巴，留到下一次 process 拼起来。
       this.residual = new Int16Array(0)
-      const processorOptions = (options && options.processorOptions) || {}
-      this.frameSamples = processorOptions.frameSamples || FRAME_SAMPLES
+      // 源侧重采样状态：跨 process 保留不足一帧的源采样，避免每块丢尾巴。
+      this.source = createResamplerState(sampleRate, TARGET_SAMPLE_RATE)
     }
 
     process(inputs) {
       const input = inputs[0] && inputs[0][0]
       if (!input) return true
 
-      // AudioContext({sampleRate:16000}) 若未生效，这里把真实采样率降下来（FR-004）。
-      const resampled = downsample(input, sampleRate, TARGET_SAMPLE_RATE)
-      const pcm = floatToPcm16(resampled)
+      // AudioContext({sampleRate:16000}) 若未生效，这里把真实采样率降到 16k（FR-004）。
+      const resampled = consumeSourceBlock(this.source, input)
+      this.source = resampled.state
+      const pcm = floatToPcm16(resampled.output)
 
       const merged = new Int16Array(this.residual.length + pcm.length)
       merged.set(this.residual)
       merged.set(pcm, this.residual.length)
 
-      const frames = sliceFrames(merged, this.frameSamples * 2)
-      this.residual = merged.slice(frames.length * this.frameSamples)
+      const frames = sliceFrames(merged, FRAME_BYTES)
+      this.residual = merged.slice(frames.length * FRAME_SAMPLES)
 
       for (const frame of frames) {
         // 转移所有权，避免主线程与 worklet 之间复制。
