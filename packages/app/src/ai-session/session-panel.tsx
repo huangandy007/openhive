@@ -310,7 +310,7 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   })
 
   /**
-   * 输入法组合态监听（T009 / FR-070）：挂在 `onEditor` 交回的那个元素上。
+   * 输入法组合态监听（T009 / FR-067）：挂在 `onEditor` 交回的那个元素上。
    * 组合期间队列只暂存、不动 DOM；`compositionend` 才逐段插入。
    *
    * ⚠️ 谁挂谁摘：卸载走 `onCleanup`（`LEARNINGS #005-03`）；重复交回元素时先摘旧的，
@@ -398,10 +398,14 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   }
 
   // 切换会话 ⇒ 旧会话的录音必须就地取消（本组件不重挂，controller 会跨会话活着）。
+  // 组合态里暂存的 final 同理属于旧会话：不清掉的话，`compositionend` 会把它插进新会话。
   createEffect(
     on(
       () => props.sessionID,
-      () => 语音取消(),
+      () => {
+        语音取消()
+        插入队列.clear()
+      },
       { defer: true },
     ),
   )

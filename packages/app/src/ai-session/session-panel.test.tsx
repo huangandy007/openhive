@@ -3387,7 +3387,7 @@ describe("025 T008：录音期原地替换与取消接缝", () => {
     expect(提交.length).toBe(0)
   })
 
-  test("FR-070：组合态期间不插入；compositionend 后按到达顺序逐段插入", async () => {
+  test("FR-067：组合态期间不插入；compositionend 后按到达顺序逐段插入", async () => {
     const 设施 = 造语音设施()
     const 切换: Array<() => void> = []
     const 宿主 = 摆语音右栏({
@@ -3410,6 +3410,31 @@ describe("025 T008：录音期原地替换与取消接缝", () => {
     编辑器!.dispatchEvent(new Event("compositionend"))
 
     expect(输入框里的话(宿主)).toBe("第一段第二段")
+  })
+
+  test("切会话清空组合态待插段：旧会话的 final 不落到新会话输入框", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const [会话id, set会话id] = createSignal("ses_1")
+    const 宿主 = 挂(() =>
+      语音右栏({ 语音可用: true, 语音依赖: 设施.deps, onVoiceToggleReady: (toggle) => 切换.push(toggle) }, 会话id),
+    )
+    await 开始录音(设施, 切换)
+
+    const 编辑器 = 宿主.querySelector<HTMLElement>('[data-component="prompt-input"]')
+    if (!编辑器) throw new Error("没找到 Hero 输入的编辑器")
+    编辑器.dispatchEvent(new Event("compositionstart"))
+    // 光标先在编辑器里：不清队列时，旧文字会真的插进来（不给它这条假绿的退路）。
+    把光标放进编辑器(编辑器)
+    设施.ws().下行({ type: "final", text: "旧会话的句子" })
+
+    // 组合还没结束就切走：旧会话的 final 仍暂存在队列里。
+    set会话id("ses_2")
+    await 排空()
+
+    编辑器.dispatchEvent(new Event("compositionend"))
+
+    expect(输入框里的话(宿主)).toBe("")
   })
 
   test("onCleanup 摘掉组合态监听（卸载时两个监听都被移除）", async () => {

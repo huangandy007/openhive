@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { createVoiceInsertQueue, type InsertQueueDeps } from "./insert-queue"
 
 /**
- * final 插入队列（025 T009 / US1 / FR-010、065、066、067、070）。
+ * final 插入队列（025 T009 / US1 / FR-010、011、065、067、070）。
  *
  * 这一层是**纯逻辑**：不碰 DOM 选区、不碰 toast 组件，只钉队列自己的判据（入队 / 暂缓 /
  * 出队顺序 / 失败保留）。真正「插到编辑器里」那一步由注入的 `insert` 承担——组件用例
@@ -116,6 +116,24 @@ describe("025 T009：语音 final 插入队列", () => {
     expect(文字(插入)).toEqual(["甲", "甲", "乙", "丙"])
     expect(队列.pending()).toBe(0)
     expect(提示.length).toBe(1)
+  })
+
+  test("clear：清空待插段、不提示；之后的 flush 触发点不再插入旧文字", () => {
+    const { deps, 插入, 提示 } = 造依赖()
+    const 队列 = createVoiceInsertQueue(deps)
+    // 组合态暂存一段（模拟旧会话的 final 还在等 compositionend）。
+    队列.setComposing(true)
+    队列.enqueue("旧会话的句子")
+    队列.setEditor(document.createElement("div"))
+    expect(队列.pending()).toBe(1)
+
+    队列.clear()
+
+    expect(队列.pending()).toBe(0)
+    // 清空不是失败：不提示；后续 compositionend / 编辑器就位都不得把旧文字插回来。
+    队列.setComposing(false)
+    expect(插入.length).toBe(0)
+    expect(提示.length).toBe(0)
   })
 
   test("空串跳过：不入队、不插入、不提示（不是只插一个空节点）", () => {
