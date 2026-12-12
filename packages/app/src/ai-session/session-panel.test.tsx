@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import type { Message, Part, Session } from "@opencode-ai/sdk/v2"
 import { DialogProvider } from "@opencode-ai/ui/context/dialog"
 import { FileComponentProvider } from "@opencode-ai/ui/context/file"
@@ -18,6 +18,7 @@ import { GENERIC_MODULE, type CapabilityManifest, type SkillCapability } from ".
 import { projectCapabilities } from "./projection"
 import { 取最近回复, 发送失败提示, 发送到会话, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
 import { 技能句子 } from "./skill-drop"
+import type { VoiceRuntimeDeps } from "./voice/support"
 
 /**
  * 右栏「最小可用会话」（T008 / FR-010 / DESIGN §4.7.5）。
@@ -82,9 +83,16 @@ const 假文件 = () => <div data-component="fake-file" />
  * 带 `fallback`（`locale: () => "en"`），不挂也不抛（`#004-13`：能一次解释掉全部现象的说法才是根因）。
  */
 const 原语环境 = (内容: () => JSX.Element) => (
-  <DialogProvider>
-    <FileComponentProvider component={假文件}>{内容()}</FileComponentProvider>
-  </DialogProvider>
+  // 025 T008：`SessionPanel` 自己也要 `useLanguage()`（语音错误的 toast 文案）⇒ Language 与它
+  // 依赖的 Platform 成了**所有**挂载的前提（`LEARNINGS #005-27`：加挂载前提要改「谁挂它」）。
+  // 早先只有语音那一组单独套；现在提到公共夹具里，免得两处各写一份（`LEARNINGS #002-06`）。
+  <PlatformProvider value={语音假平台}>
+    <LanguageProvider locale="en">
+      <DialogProvider>
+        <FileComponentProvider component={假文件}>{内容()}</FileComponentProvider>
+      </DialogProvider>
+    </LanguageProvider>
+  </PlatformProvider>
 )
 
 // ── 夹具：最小可渲染的会话数据 ───────────────────────────────────────────────
@@ -2934,38 +2942,51 @@ describe("拖技能卡片到右栏会话框（2026-10-29 用户提出）", () =>
 //
 // 这一组只钉**接线**：`语音可用` 不传时工具栏结构原样不动；传了之后 T006 的麦克风钮
 // 坐在工具栏动作区**首位**，并且 `onVoiceToggleReady` 把切换函数交上来。
-// 状态机行为属 T008；编辑器捕获在 `packages/session-ui` 的 prompt-input 用例里钉
-// （`onEditor` 是原生件的新接缝，SessionPanel 只把元素存进本地，进程内没有观测面）。
+// 状态机行为与「插入目标是编辑器」的观测在下面 T008 组（`onVoiceFinal` 接缝）。
 
-/** `LanguageProvider` 的 `init` 会取 platform；本组不测平台行为，只要一个 web 壳。 */
+/** `LanguageProvider` 的 `init` 会取 platform（经 `persisted`）；公共夹具只要一个 web 壳。 */
 // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- `Platform` 是巨型联合类型，本组只用到 `platform` 字段。
 const 语音假平台 = { platform: "web" } as unknown as Platform
 
 /**
- * `VoiceButton` 走 `useLanguage()`（无 provider 当场抛）⇒ 这一组要在 `原语环境` 外再套
- * Platform ＋ Language 两层。既有用例**不套**：它们不渲染语音钮，多包一层只会改变上下文现场。
+ * 语音用例的环境。T008 起 `原语环境` 已包含 Platform ＋ Language（`SessionPanel` 自己读
+ * `useLanguage`），这里只保留一个名字，避免两处各包一套。
  */
-const 语音原语环境 = (内容: () => JSX.Element) => (
-  <PlatformProvider value={语音假平台}>
-    <LanguageProvider locale="en">{原语环境(内容)}</LanguageProvider>
-  </PlatformProvider>
-)
+const 语音原语环境 = 原语环境
 
-function 摆语音右栏(props: { 语音可用?: boolean; onVoiceToggleReady?: (toggle: () => void) => void }) {
-  return 挂(() =>
-    语音原语环境(() => (
-      <SessionPanel
-        data={夹具数据()}
-        directory="/tmp/openhive-test"
-        sessionID="ses_1"
-        projection={空投影}
-        斜杠内建命令={{ 选项: () => [], 执行: () => {} }}
-        模型控件={<button data-probe="模型控件">右栏这一颗</button>}
-        showReasoningSummaries={false}
-        {...props}
-      />
-    )),
-  )
+/** 025 T008：右栏语音用例的注入面（三条真实工厂 ＋ 两个可观测接缝）。 */
+interface 语音右栏参 {
+  语音可用?: boolean
+  onVoiceToggleReady?: (toggle: () => void) => void
+  语音依赖?: VoiceRuntimeDeps
+  onVoiceFinal?: (text: string, 编辑器: HTMLElement | undefined) => void
+  onSubmitPrompt?: (text: string) => Promise<boolean> | void
+}
+
+/**
+ * 一棵右栏本体（不含挂载）。`会话id` 做成访问器：T008 的「切换会话取消」要靠它改 `sessionID`。
+ * 一份、不抄第二份——T007 与 T008 两组都用它（`LEARNINGS #002-06`）。
+ */
+const 语音右栏 = (props: 语音右栏参, 会话id: () => string) =>
+  语音原语环境(() => (
+    <SessionPanel
+      data={夹具数据()}
+      directory="/tmp/openhive-test"
+      sessionID={会话id()}
+      projection={空投影}
+      斜杠内建命令={{ 选项: () => [], 执行: () => {} }}
+      模型控件={<button data-probe="模型控件">右栏这一颗</button>}
+      showReasoningSummaries={false}
+      语音可用={props.语音可用}
+      onVoiceToggleReady={props.onVoiceToggleReady}
+      语音依赖={props.语音依赖}
+      onVoiceFinal={props.onVoiceFinal}
+      onSubmitPrompt={props.onSubmitPrompt}
+    />
+  ))
+
+function 摆语音右栏(props: 语音右栏参) {
+  return 挂(() => 语音右栏(props, () => "ses_1"))
 }
 
 /** 工具栏那一行（`flex h-11`，`form` 的最后一个子元素）。 */
@@ -3009,9 +3030,358 @@ describe("025 T007：右栏语音槽位（只接线，不含状态机）", () =>
     expect(附件 !== null).toBe(true)
     expect((钮!.compareDocumentPosition(附件!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
 
-    // 本任务还没有 controller ⇒ 交上来的是调用本地可变函数的**稳定入口**，调用不得抛。
+    // 交上来的是调用本地可变函数的**稳定入口**（T008 建 controller 后仍走这条转调）；省略
+    // `语音依赖` 时调用它会落到真实浏览器工厂（happy-dom 缺能力 ⇒ 走 error 分支），仍不得抛。
     expect(收到.length).toBe(1)
     expect(typeof 收到[0]).toBe("function")
     expect(() => 收到[0]()).not.toThrow()
+  })
+})
+
+// ── 025 T008：录音期原地替换 session-tools ＋ 四条取消接缝 ─────────────────────
+//
+// 这一组把 **T004 的真 controller** 接进右栏，只替换三件浏览器能力（`getUserMedia` /
+// `createWebSocket` / `createAudioContext`）。判据只钉**接线**：进入 recording / finalizing 时
+// 预览带占住工具条那一格、工具条不在 DOM；四条出口（取消钮、提交、切会话、卸载）都落到
+// `controller.cancel()`。几何（FR-040 输入框上沿不动）归 T017 真浏览器。
+
+/** controller 在 WS 握手成功后 `new AudioWorkletNode(...)`；happy-dom 没有这个全局。 */
+class 假工作节点 {
+  port = { onmessage: null as ((event: { data: unknown }) => void) | null }
+  connect(_destination: unknown) {}
+  disconnect() {}
+}
+
+/**
+ * `AudioWorkletNode` 只在测试期临时装到全局。读写走 `Reflect` 而不是断言 `globalThis`：
+ * 本仓同一手法见 `voice/support.ts`（Bun 的类型里不一定有这个全局）。
+ */
+let 原工作节点: unknown
+
+class 假语音轨道 {
+  停止次数 = 0
+  stop() {
+    this.停止次数++
+  }
+}
+
+/** T004 用例里那份假 WebSocket 的右栏版：只留本组要驱动的那几个动作。 */
+class 假语音套接字 {
+  url: string
+  sent: Array<string | ArrayBuffer> = []
+  bufferedAmount = 0
+  readyState = 0
+  closeCalls = 0
+  onopen: (() => void) | null = null
+  onmessage: ((event: { data: unknown }) => void) | null = null
+  onerror: (() => void) | null = null
+  onclose: (() => void) | null = null
+
+  constructor(url: string) {
+    this.url = url
+  }
+
+  send(data: string | ArrayBuffer) {
+    this.sent.push(data)
+  }
+
+  close() {
+    this.closeCalls++
+    this.readyState = 3
+  }
+
+  开启() {
+    this.readyState = 1
+    this.onopen?.()
+  }
+
+  下行(事件: unknown) {
+    this.onmessage?.({ data: JSON.stringify(事件) })
+  }
+
+  报错() {
+    this.onerror?.()
+  }
+}
+
+class 假音频上下文 {
+  destination = {}
+  audioWorklet = { addModule: (_url: string) => Promise.resolve() }
+  createMediaStreamSource(_stream: MediaStream) {
+    return { disconnect: () => {} }
+  }
+  async close() {}
+}
+
+/** 一套可观测的语音依赖（三条真实工厂的假件）。 */
+function 造语音设施() {
+  const 轨道 = new 假语音轨道()
+  const 套接字: 假语音套接字[] = []
+  const deps: VoiceRuntimeDeps = {
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件：只实现 controller 真用到的那一件（getTracks）。
+    getUserMedia: () => Promise.resolve({ getTracks: () => [轨道] } as unknown as MediaStream),
+    createWebSocket: (url) => {
+      const socket = new 假语音套接字(url)
+      套接字.push(socket)
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件：只实现 controller 真用到的那几件（send/close/回调位）。
+      return socket as unknown as WebSocket
+    },
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件：只实现 controller 真用到的那几件（audioWorklet/createMediaStreamSource）。
+    createAudioContext: () => new 假音频上下文() as unknown as AudioContext,
+  }
+  return {
+    deps,
+    轨道,
+    ws: () => {
+      const socket = 套接字.at(-1)
+      if (!socket) throw new Error("还没建 WebSocket（切换入口没接到 controller？）")
+      return socket
+    },
+  }
+}
+
+/** 排空微任务（授权返回、addModule 都是 promise 接续）。 */
+async function 排空() {
+  for (let i = 0; i < 12; i++) await Promise.resolve()
+}
+
+/**
+ * 走到 recording。
+ *
+ * 握手成功（`开启()`）之后主动回放一条 `partial`：controller 的 onPreview 是本任务唯一
+ * 会的「状态已变」回调——没有它，预览带要等组件的 100ms 轮询才出现。走真实那条链，不直接改 signal。
+ */
+async function 开始录音(设施: ReturnType<typeof 造语音设施>, 切换: Array<() => void>) {
+  const 入口 = 切换.at(-1)
+  if (!入口) throw new Error("没收到切换入口（onVoiceToggleReady？）")
+  入口()
+  await 排空()
+  设施.ws().开启()
+  await 排空()
+  设施.ws().下行({ type: "partial", seq: 1, stable_text: "你好", volatile_text: "世界" })
+}
+
+/** 等一个条件成立（组件对 `session.closed → idle` 只有 100ms 轮询这一条通知路径）。 */
+async function 等到(条件: () => boolean, 时限 = 1000) {
+  const 起 = Date.now()
+  while (!条件()) {
+    if (Date.now() - 起 > 时限) throw new Error("等待超时")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+/** 挂一棵树并按需**提前卸载**（卸载取消那条用例要它）；卸载幂等，afterEach 再收一次也无害。 */
+function 挂可卸(内容: () => JSX.Element) {
+  const 宿主 = document.createElement("div")
+  document.body.appendChild(宿主)
+  const 原生卸载 = render(内容, 宿主)
+  let 已卸 = false
+  const 卸载 = () => {
+    if (已卸) return
+    已卸 = true
+    原生卸载()
+  }
+  挂过的.push(卸载)
+  return { 宿主, 卸载 }
+}
+
+describe("025 T008：录音期原地替换与取消接缝", () => {
+  beforeEach(() => {
+    原工作节点 = Reflect.get(globalThis, "AudioWorkletNode")
+    Reflect.set(globalThis, "AudioWorkletNode", 假工作节点)
+  })
+
+  afterEach(() => {
+    if (原工作节点 === undefined) Reflect.deleteProperty(globalThis, "AudioWorkletNode")
+    else Reflect.set(globalThis, "AudioWorkletNode", 原工作节点)
+  })
+
+  test("FR-005/040：recording 时预览带占住 session-tools 的槽位，工具条不在 DOM", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+    })
+
+    // 基线：idle 时只有工具条，绝无预览带。
+    expect(宿主.querySelector('[data-slot="session-tools"]') !== null).toBe(true)
+    expect(宿主.querySelector('[data-slot="voice-preview-strip"]') === null).toBe(true)
+
+    await 开始录音(设施, 切换)
+
+    const 带 = 宿主.querySelector<HTMLElement>('[data-slot="voice-preview-strip"]')
+    expect(带 !== null).toBe(true)
+    // 40px 是用户给的数（`h-10`），与工具条同一槽位：紧贴在输入区之前。
+    expect(带!.classList.contains("h-10")).toBe(true)
+    const 输入区 = 宿主.querySelector<HTMLElement>('[data-slot="session-hero"]')
+    expect(输入区 !== null).toBe(true)
+    expect(带!.nextElementSibling === 输入区).toBe(true)
+    // 工具条**不在 DOM**（不是被隐藏）。
+    expect(宿主.querySelector('[data-slot="session-tools"]') === null).toBe(true)
+    // 预览内容来自真实下行的 partial。
+    expect(带!.querySelector('[data-slot="voice-preview-stable"]')?.textContent).toBe("你好")
+    expect(带!.querySelector('[data-slot="voice-preview-volatile"]')?.textContent).toBe("世界")
+    // 录音中麦克风钮仍在（工具条之外）。
+    expect(宿主.querySelector('button[aria-label="Stop voice input"]') !== null).toBe(true)
+  })
+
+  test("FR-009：finalizing 清空半成品、显示「正在完成…」；session.closed 后回 idle、工具条恢复", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+    })
+    await 开始录音(设施, 切换)
+
+    // 再按一次＝结束录音 ⇒ finalizing（同步发生，不靠轮询）。
+    切换.at(-1)!()
+    const 带 = 宿主.querySelector<HTMLElement>('[data-slot="voice-preview-strip"]')
+    expect(带 !== null).toBe(true)
+    expect(带!.querySelector('[data-slot="voice-preview-status"]')?.textContent).toBe("Finishing…")
+    expect(带!.querySelector('[data-slot="voice-preview-stable"]')?.textContent).toBe("")
+    expect(带!.querySelector('[data-slot="voice-preview-volatile"]')?.textContent).toBe("")
+
+    设施.ws().下行({ type: "session.closed" })
+    await 等到(() => 宿主.querySelector('[data-slot="session-tools"]') !== null)
+    expect(宿主.querySelector('[data-slot="voice-preview-strip"]') === null).toBe(true)
+
+    // 再起一轮：预览带不得先闪上一轮的残句（开录时清空）。
+    切换.at(-1)!()
+    await 排空()
+    设施.ws().开启()
+    await 等到(() => 宿主.querySelector('[data-slot="voice-preview-strip"]') !== null)
+    const 新一轮 = 宿主.querySelector('[data-slot="voice-preview-strip"]')
+    expect(新一轮!.querySelector('[data-slot="voice-preview-stable"]')?.textContent).toBe("")
+    expect(新一轮!.querySelector('[data-slot="voice-preview-volatile"]')?.textContent).toBe("")
+  })
+
+  test("取消接缝①：预览带右侧取消 ⇒ controller.cancel()，工具条当场恢复", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+    })
+    await 开始录音(设施, 切换)
+
+    const 取消钮 = 宿主.querySelector<HTMLElement>('[data-slot="voice-preview-strip"] button')
+    expect(取消钮 !== null).toBe(true)
+    取消钮!.click()
+
+    expect(设施.ws().closeCalls).toBe(1)
+    expect(宿主.querySelector('[data-slot="voice-preview-strip"]') === null).toBe(true)
+    expect(宿主.querySelector('[data-slot="session-tools"]') !== null).toBe(true)
+  })
+
+  test("取消接缝②：提交输入 ⇒ **先** cancel 再走提交（提交时 WS 已关）", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 提交时: Array<{ 正文: string; 关闭次数: number }> = []
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+      onSubmitPrompt: (正文) => {
+        提交时.push({ 正文, 关闭次数: 设施.ws().closeCalls })
+        return Promise.resolve(false)
+      },
+    })
+    await 开始录音(设施, 切换)
+
+    打字(宿主, "帮我看看这个账户")
+    回车(宿主)
+
+    expect(提交时.length).toBe(1)
+    expect(提交时[0].正文).toBe("帮我看看这个账户")
+    // 「先 cancel 再提交」：回调被调用的那一刻，取消已经发生（WS 已 close）。
+    expect(提交时[0].关闭次数).toBe(1)
+    expect(宿主.querySelector('[data-slot="session-tools"]') !== null).toBe(true)
+  })
+
+  test("取消接缝③：切换会话（sessionID 变化）⇒ 取消旧会话", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const [会话id, set会话id] = createSignal("ses_1")
+    const 宿主 = 挂(() =>
+      语音右栏(
+        { 语音可用: true, 语音依赖: 设施.deps, onVoiceToggleReady: (toggle) => 切换.push(toggle) },
+        会话id,
+      ),
+    )
+    await 开始录音(设施, 切换)
+
+    set会话id("ses_2")
+    await 排空()
+
+    expect(设施.ws().closeCalls).toBe(1)
+    await 等到(() => 宿主.querySelector('[data-slot="session-tools"]') !== null)
+  })
+
+  test("取消接缝④：组件卸载 ⇒ 取消在途录音（麦克风不得残留）", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const { 卸载 } = 挂可卸(() =>
+      语音右栏(
+        { 语音可用: true, 语音依赖: 设施.deps, onVoiceToggleReady: (toggle) => 切换.push(toggle) },
+        () => "ses_1",
+      ),
+    )
+    await 开始录音(设施, 切换)
+
+    卸载()
+
+    expect(设施.ws().closeCalls).toBe(1)
+    expect(设施.轨道.停止次数).toBe(1)
+  })
+
+  test("T007 顾虑：final 的插入目标是 onEditor 捕获的那个编辑器，且不自动提交", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 终稿: Array<{ 文本: string; 编辑器: HTMLElement | undefined }> = []
+    const 提交: string[] = []
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+      onVoiceFinal: (文本, 编辑器) => 终稿.push({ 文本, 编辑器 }),
+      onSubmitPrompt: (文本) => void 提交.push(文本),
+    })
+    await 开始录音(设施, 切换)
+
+    设施.ws().下行({ type: "final", text: "帮我看看这个账户" })
+
+    expect(终稿.length).toBe(1)
+    expect(终稿[0].文本).toBe("帮我看看这个账户")
+    // 插入目标**就是**原生件 `onEditor` 交回的那个元素（DOM 里唯一那个编辑器）。
+    const 编辑器 = 宿主.querySelector<HTMLElement>('[data-component="prompt-input"]')
+    expect(编辑器 !== null).toBe(true)
+    expect(终稿[0].编辑器 === 编辑器).toBe(true)
+    // 占位阶段不得自动提交（T009 才接插入队列）。
+    expect(提交.length).toBe(0)
+  })
+
+  test("onError ⇒ 翻译后的 toast 提示（不抛、不断链）", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 挂(() => (
+      <>
+        <ToastRegion v2={false} />
+        {语音右栏(
+          { 语音可用: true, 语音依赖: 设施.deps, onVoiceToggleReady: (toggle) => 切换.push(toggle) },
+          () => "ses_1",
+        )}
+      </>
+    ))
+    await 开始录音(设施, 切换)
+
+    设施.ws().报错()
+
+    await 等到(() => (document.body.textContent ?? "").includes("Voice service connection lost"))
+    expect(宿主.querySelector('[data-slot="voice-preview-strip"]') === null).toBe(true)
   })
 })

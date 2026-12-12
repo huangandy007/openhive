@@ -43,3 +43,36 @@ function 全局能力(): VoiceSupportEnv {
 export function isVoiceSupported(env: VoiceSupportEnv = 全局能力()): boolean {
   return env.mediaDevices != null && env.WebSocket != null && env.AudioContext != null
 }
+
+/**
+ * 语音运行时需要的三件浏览器能力（025 T008）。
+ *
+ * 形状**逐字对齐** `voice/controller.ts` 的 `VoiceControllerDeps` 三件工厂——controller 是这一层的
+ * 唯一消费者，不能在这里另立一套签名（`LEARNINGS #002-06`）。
+ */
+export interface VoiceRuntimeDeps {
+  getUserMedia: (constraints: MediaStreamConstraints) => Promise<MediaStream>
+  createWebSocket: (url: string) => WebSocket
+  createAudioContext: () => AudioContext
+}
+
+/**
+ * 真实浏览器工厂（025 T008）。
+ *
+ * ⚠️ **全局只在工厂里读，不在组件里读**：`SessionPanel` 收 `语音依赖?` 注入（测试喂假件），
+ * 不传时才调这个函数。组件里直接 `navigator` / `WebSocket` / `AudioContext` 会让组件测试
+ * 无法替换假件，也就无法驱动到 recording。
+ *
+ * ⚠️ **WS 地址不在这里拼**：`createWebSocket` 收的是 controller 已经按契约算好的同源地址
+ * （`/stt/ws/transcribe?model=...`，协议随页面 http/https ⇒ ws/wss，见 controller.ts 的
+ * `buildWsUrl`）。这一层只负责 `new WebSocket(url)`，不写第二份地址逻辑（`LEARNINGS #002-06`）。
+ *
+ * ⚠️ `sampleRate: 16000` 是契约采样率；浏览器给不出时由 T003 的 worklet 降采样兜住。
+ */
+export function 浏览器语音依赖(): VoiceRuntimeDeps {
+  return {
+    getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+    createWebSocket: (url) => new WebSocket(url),
+    createAudioContext: () => new AudioContext({ sampleRate: 16000 }),
+  }
+}

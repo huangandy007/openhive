@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { isVoiceSupported, type VoiceSupportEnv } from "./support"
+import { 浏览器语音依赖, isVoiceSupported, type VoiceSupportEnv } from "./support"
 
 /**
  * 语音能力探测（025 T006 / US1 / FR-036）。
@@ -97,6 +97,69 @@ describe("默认环境：读 globalThis 上的三件能力，不抛", () => {
       还原(globalThis, "AudioContext", 原AudioContext)
       还原(globalThis, "WebSocket", 原WebSocket)
       还原(navigator, "mediaDevices", 原MediaDevices)
+    }
+  })
+})
+
+/**
+ * 真实工厂（025 T008）。只钉**三件能力各自的构造参数**——地址拼接归 controller 的
+ * `buildWsUrl`（那一份有用例），采样率是契约值，约束原样透传。
+ */
+describe("浏览器语音依赖：三件能力的真实构造", () => {
+  test("`getUserMedia` 把约束原样交给 `navigator.mediaDevices.getUserMedia`", async () => {
+    const 原MediaDevices = Object.getOwnPropertyDescriptor(navigator, "mediaDevices")
+    const 收到: MediaStreamConstraints[] = []
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: {
+        getUserMedia: (constraints: MediaStreamConstraints) => {
+          收到.push(constraints)
+          return Promise.resolve({ getTracks: () => [] })
+        },
+      },
+      configurable: true,
+    })
+    try {
+      const 约束: MediaStreamConstraints = { audio: { channelCount: 1 } }
+      await 浏览器语音依赖().getUserMedia(约束)
+      expect(收到).toEqual([约束])
+    } finally {
+      还原(navigator, "mediaDevices", 原MediaDevices)
+    }
+  })
+
+  test("`createWebSocket` 用**传入的地址**构造（工厂不拼地址）", () => {
+    const 原WebSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")
+    const 造过的: string[] = []
+    class 假WebSocket {
+      constructor(public url: string) {
+        造过的.push(url)
+      }
+    }
+    Object.defineProperty(globalThis, "WebSocket", { value: 假WebSocket, configurable: true })
+    try {
+      const 地址 = "wss://example.test/stt/ws/transcribe?model=paraformer-zh-streaming"
+      浏览器语音依赖().createWebSocket(地址)
+      expect(造过的).toEqual([地址])
+    } finally {
+      还原(globalThis, "WebSocket", 原WebSocket)
+    }
+  })
+
+  test("`createAudioContext` 以 `sampleRate: 16000` 构造", () => {
+    const 原AudioContext = Object.getOwnPropertyDescriptor(globalThis, "AudioContext")
+    const 选项: Array<AudioContextOptions | undefined> = []
+    // 用普通 function 而不是只有构造器的 class：它可被 `new`（箭头函数不可），又避开
+    // oxlint 的 `no-extraneous-class`（只记录参数，不模拟上下文行为）。
+    function 假AudioContext(options?: AudioContextOptions) {
+      选项.push(options)
+      return {}
+    }
+    Object.defineProperty(globalThis, "AudioContext", { value: 假AudioContext, configurable: true })
+    try {
+      浏览器语音依赖().createAudioContext()
+      expect(选项).toEqual([{ sampleRate: 16000 }])
+    } finally {
+      还原(globalThis, "AudioContext", 原AudioContext)
     }
   })
 })
