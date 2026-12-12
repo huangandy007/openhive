@@ -473,6 +473,26 @@ const VOICE_AUTH_HEADER = "x-openhive-voice-auth"
 const SHA256_HEX = /^[0-9a-f]{64}$/
 
 /**
+ * 从 `Cookie` 头取**原始（未解码）**的具名值；没有则为 `undefined`。
+ *
+ * 为什么不复用 `UserIdentity.cookieValue`：那个函数会把整个值 `decodeURIComponent`
+ * （内核身份门需要解码后的令牌），而这里要判的恰恰是**原始文本**——`%61` 与 `a` 解码后
+ * 相同，nginx 却按原始 cookie 分桶。解析规则与它保持一致（按名找、无 `=` 的段跳过），
+ * 这份小的重复是为「原始文本」这个唯一差异付出的代价（`#002-06` 记在案）。
+ */
+function rawCookieValue(header: string | undefined, name: string) {
+  if (!header) return undefined
+  for (const part of header.split(";")) {
+    const separator = part.indexOf("=")
+    if (separator === -1) continue
+    if (part.slice(0, separator).trim() !== name) continue
+    const raw = part.slice(separator + 1).trim()
+    return raw.length > 0 ? raw : undefined
+  }
+  return undefined
+}
+
+/**
  * 内部子请求上的 `openhive_uid` 验签（auth-me 契约 §3.1）。
  *
  * 它**只回答一个问题**：这个限流桶是不是属于当前会话。身份仍只由会话 JWT 决定（`caller`）——
@@ -481,18 +501,22 @@ const SHA256_HEX = /^[0-9a-f]{64}$/
  * 为什么必须验：限流键是 cookie（`nginx-security.md` §2/§4）。不验的话，脚本每次握手换一个随机
  * uid 就换一个限流桶，「每用户 1 路 / 10 次每分钟」全部绕过。
  *
- * 比较分两步：**先过规范形闸**（原始字符串恰好 64 位小写十六进制），再用 `timingSafeEqual`
- * 比同长度 Buffer。规范形闸不能省：`Buffer.from(x, "hex")` 大小写不敏感、遇非法字符即截断，
- * 只比 Buffer 会让 `<合法hmac>zz` / 全大写 / 尾部 `%20` 都通过——而 nginx 的限流键是**原始
- * cookie**，每个写法都会被当成不同用户、各占一个桶，限流因此可无限绕过。
+ * `value` 是**原始（未解码）**的 cookie 文本（`rawCookieValue`），不是解码后的串：
+ * 限流键是原始 cookie，任何「解码后合法、原文不同」的写法都必须拒绝。
+ *
+ * 比较分两步：**先过规范形闸**（HMAC 段原始文本恰好 64 位小写十六进制），再用
+ * `timingSafeEqual` 比同长度 Buffer。规范形闸不能省：`Buffer.from(x, "hex")` 大小写不敏感、
+ * 遇非法字符即截断，只比 Buffer 会让 `<合法hmac>zz` / 全大写 / 尾部 `%20` 都通过；
+ * 而 `%61` 这类百分号重编码解码后仍是合法 `a`，所以闸必须判**原文**——nginx 按原文分桶，
+ * 每个写法都会被当成不同用户、各占一个桶，限流因此可无限绕过。
  */
 function uidMatches(value: string | undefined, policeNo: string, secret: string) {
   // ① cookie 缺失 / 空串 ⇒ 认不出。
   if (!value) return false
 
-  // ② 按**最后一个** `.` 拆分（HMAC 十六进制串不含 `.`）。前段 `decodeURIComponent` 后参与比较：
-  //    `cookieValue` 已对整个值解过一次编码，`.` 与十六进制都不受编码影响，这里按契约对
-  //    「前段编码」再解一次；警号里真含 `%xx` 时以会话里的警号为准，不一致即 401（安全方向）。
+  // ② 按**最后一个** `.` 拆分（HMAC 十六进制串不含 `.`）。前段是**原始**编码文本，
+  //    `decodeURIComponent` 后与当前会话警号比较：前缀允许 `encodeURIComponent(policeNo)`
+  //    的合法编码（含 `%2E` / 大写十六进制），只要求解码结果一致。
   const separator = value.lastIndexOf(".")
   if (separator <= 0 || separator === value.length - 1) return false
   let rawPoliceNo: string
@@ -508,10 +532,9 @@ function uidMatches(value: string | undefined, policeNo: string, secret: string)
   if (policeNo.length === 0) return false
   const expected = uidHmac(secret, policeNo)
 
-  // ④ 先过规范形闸（字符串），再做恒定时间比较。sha256 十六进制恒为 64 位小写；
+  // ④ 规范形闸判**原始文本**，再做恒定时间比较。sha256 十六进制恒为 64 位小写；
   //    `Buffer.from(x, "hex")` 大小写不敏感、遇非法字符即截断，只比 Buffer 会放行
-  //    `<合法hmac>zz` / 全大写 / 尾部 `%20`。而 nginx 的限流键是**原始 cookie**：
-  //    放行变体 = 同一用户每换一个写法就换一个桶，「每用户 1 路 / 10 次每分钟」全部绕过。
+  //    `<合法hmac>zz` / 全大写 / 尾部 `%20` / `%61` 重编码。
   if (actual.length !== expected.length) return false
   if (!SHA256_HEX.test(actual)) return false
   if (!timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"))) return false
@@ -543,7 +566,8 @@ function handleMe(
     // 它只是限流键，首次访问/旧浏览器没有它，那里 401 会让所有既有调用方一起红。
     // 失败一律走 `unauthorized()`：空体、无 `X-User-Id`、不重发任何 cookie（不把桶刷成新的有效期）。
     if (request.headers[VOICE_AUTH_HEADER] === "1") {
-      const uid = UserIdentity.cookieValue(request.headers.cookie, UID_COOKIE_NAME)
+      // 取**原始**文本：`cookieValue` 会解码，`%61` 与 `a` 在它眼里相同，而 nginx 按原文分桶。
+      const uid = rawCookieValue(request.headers.cookie, UID_COOKIE_NAME)
       if (!uidMatches(uid, subject.policeNo, secret)) return unauthorized()
     }
 

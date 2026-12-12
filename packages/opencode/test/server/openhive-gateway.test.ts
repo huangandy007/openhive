@@ -864,6 +864,59 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
     )
   }
 
+  /**
+   * 规范形闸必须看**原始 cookie 文本**，不是解码后的值：`%61` 解码后仍是合法的 `a`，
+   * 只判解码值会放行——而 nginx 的限流键是原始 cookie，`%61…` 与 `a…` 会被当成两个用户。
+   */
+  const 重编码Hmac = (uid: string) => {
+    const separator = uid.lastIndexOf(".")
+    const hmac = uid.slice(separator + 1)
+    const index = hmac.indexOf("a")
+    if (index === -1) throw new Error("夹具的 HMAC 里没有 a，换一个字符构造重编码")
+    return `${uid.slice(0, separator + 1)}${hmac.slice(0, index)}%61${hmac.slice(index + 1)}`
+  }
+
+  test(
+    "FR-023 内部头 + uid 的 HMAC 段被百分号重编码（a → %61）⇒ 401 —— 原始 cookie 才是限流键",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        // 解码后与规范值**逐字相同**，唯一差别是原始文本里多了一个 `%61`。
+        const uid = 重编码Hmac(uidValueOf(POLICE_NO))
+
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            headers: { Cookie: `${cookie}; ${UID_COOKIE_NAME}=${uid}`, [VOICE_AUTH_HEADER]: "1" },
+          }),
+        )
+
+        expect(response.status).toBe(401)
+        expect(namedCookie(response, UID_COOKIE_NAME)).toBeUndefined()
+      }),
+    30_000,
+  )
+
+  test(
+    "FR-023 内部头 + 警号前缀的合法百分号编码 ⇒ 200（只要求 HMAC 段是原文规范形）",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        // 前缀允许 `encodeURIComponent(policeNo)` 的合法编码：解码后与当前会话警号一致即可。
+        const 编码警号 = POLICE_NO.split("").map((c) => `%${c.charCodeAt(0).toString(16)}`).join("")
+        const uid = `${编码警号}.${hmacOf(POLICE_NO)}`
+
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            headers: { Cookie: `${cookie}; ${UID_COOKIE_NAME}=${uid}`, [VOICE_AUTH_HEADER]: "1" },
+          }),
+        )
+
+        expect(response.status).toBe(200)
+        expect(namedCookie(response, UID_COOKIE_NAME)).toContain(hmacOf(POLICE_NO))
+      }),
+    30_000,
+  )
+
   test(
     "FR-023 内部头 + 快到点会话 + 缺 uid ⇒ 401；会话续期属预期，但不重发 uid",
     () =>
