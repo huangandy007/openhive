@@ -18,7 +18,8 @@
 #
 # 可选环境变量：
 #   OPENHIVE_ORIGIN     合法 Origin（默认 = BASE_URL，必须与部署域精确一致）
-#   RATE_COOKIE_FILE    第 10 项专用账号 Cookie；必须是「未产生其他流量」的账号（默认 = COOKIE_FILE）
+#   EXTERNAL_HOST       设为 1 表示本脚本在**另一台主机**上运行（第 7/8 项才构成证据）；默认不设 ⇒ 第 7/8 项 SKIP
+#   RATE_COOKIE_FILE    第 10 项专用账号 Cookie；**必须显式设置**（且未产生其他流量），未设置 ⇒ 第 10 项 SKIP
 #   PROBE_PATH          第 11 项抽查的既有只读 GET 路径（默认 /openhive/categories）
 #   STT_ACCESS_LOG      第 9 项审计日志（默认脚本旁 logs/stt-access.log）
 #   STT_LOG_FILE        第 1 项可选：stt-server 日志文件（检查无 session.opened）
@@ -42,6 +43,9 @@ STT_HOST="${STT_HOST:-stt-server}"
 STT_PORT="${STT_PORT:-8000}"
 KERNEL_URL="${KERNEL_URL:-${OPENHIVE_UPSTREAM:-}}"
 PROBE_PATH="${PROBE_PATH:-/openhive/categories}"
+EXTERNAL_HOST="${EXTERNAL_HOST:-}"
+# 先记「是否显式设置」：后续默认回落 COOKIE_FILE 只是方便读文件，不能当成独立账号的证据。
+RATE_COOKIE_FILE_EXPLICIT="${RATE_COOKIE_FILE:+1}"
 RATE_COOKIE_FILE="${RATE_COOKIE_FILE:-$COOKIE_FILE}"
 RATE_COOKIE="${RATE_COOKIE:-$COOKIE}"
 STT_ACCESS_LOG="${STT_ACCESS_LOG:-$SCRIPT_DIR/logs/stt-access.log}"
@@ -312,22 +316,30 @@ check_06() {
 
 # ── 7. 从另一台主机直连 stt-server:8000 → 连接失败 ───────────────────────
 check_07() {
+  if [ "$EXTERNAL_HOST" != "1" ]; then
+    skip "[7/11]" "从另一台主机直连 ${STT_HOST}:${STT_PORT} 应失败" \
+      "同机执行不构成证据；请在另一台主机设 EXTERNAL_HOST=1 运行"
+    return 0
+  fi
   if tcp_open "$STT_HOST" "$STT_PORT"; then
     fail "[7/11]" "从另一台主机直连 ${STT_HOST}:${STT_PORT} 应失败" "TCP 连接成功（宿主端口已暴露）"
   else
     pass "[7/11]" "从另一台主机直连 ${STT_HOST}:${STT_PORT} 失败"
   fi
-  note "证据口径：本机/同机执行不构成证据；须从另一台主机运行本项"
 }
 
 # ── 8. /metrics 从另一台主机不可达 ───────────────────────────────────────
 check_08() {
+  if [ "$EXTERNAL_HOST" != "1" ]; then
+    skip "[8/11]" "从另一台主机访问 /metrics 应失败" \
+      "同机执行不构成证据；请在另一台主机设 EXTERNAL_HOST=1 运行"
+    return 0
+  fi
   if curl -s -o /dev/null --max-time "$CURL_MAX_TIME" "http://$STT_HOST:$STT_PORT/metrics" 2>/dev/null; then
     fail "[8/11]" "从另一台主机访问 /metrics 应失败" "得到 HTTP 响应（/metrics 被转发或端口已暴露）"
   else
     pass "[8/11]" "从另一台主机访问 /metrics 失败"
   fi
-  note "证据口径：本机/同机执行不构成证据；须从另一台主机运行本项"
 }
 
 # ── 9. 审计日志 8 列、无 query、无 Cookie ─────────────────────────────────
@@ -363,12 +375,14 @@ check_09() {
 
 # ── 10. 握手频率：前 6 次 101、第 7 次 429、6 秒后恢复 1 次 ───────────────
 check_10() {
-  if [ -z "$RATE_COOKIE" ]; then
-    fail "[10/11]" "握手频率 limit_req" "缺少 RATE_COOKIE / RATE_COOKIE_FILE"
+  # 第 3/5 项已消耗同账号令牌桶：回落 COOKIE_FILE 会让第 7 次（甚至更早）就 429，必须独立账号。
+  if [ -z "$RATE_COOKIE_FILE_EXPLICIT" ]; then
+    skip "[10/11]" "握手频率 limit_req" "第 10 项需独立测试账号；请显式设置 RATE_COOKIE_FILE（未产生其他流量）"
     return 0
   fi
-  if [ "$RATE_COOKIE_FILE" = "$COOKIE_FILE" ]; then
-    note "第 10 项：RATE_COOKIE_FILE 未单独提供；必须使用未产生其他流量的账号，否则前序 101 会占掉配额"
+  if [ -z "$RATE_COOKIE" ]; then
+    fail "[10/11]" "握手频率 limit_req" "已设置 RATE_COOKIE_FILE 但无法读取 Cookie"
+    return 0
   fi
   unexpected=""
   i=1

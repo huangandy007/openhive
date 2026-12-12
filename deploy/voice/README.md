@@ -68,8 +68,9 @@ bash deploy/voice/check.sh                        # 失败退出码非 0
 | `BASE_URL` | `https://$OPENHIVE_HOST` | 同源前门地址；也可直接给完整 URL |
 | `OPENHIVE_ORIGIN` | `BASE_URL` | 合法 Origin，必须与部署域精确一致 |
 | `COOKIE_FILE` / `COOKIE` | 无 | 合法会话 Cookie（会话 + `openhive_uid`） |
-| `RATE_COOKIE_FILE` | `COOKIE_FILE` | **第 10 项专用账号**；必须未产生其他流量 |
+| `RATE_COOKIE_FILE` | 无（**不回落** `COOKIE_FILE`） | **第 10 项专用账号**，必须显式设置且未产生其他流量；未设置 ⇒ 第 10 项 SKIP |
 | `TOKEN_FILE` | `/run/secrets/stt_internal_token` | 仅第 4 项构造客户端 `Authorization` 用；不打印 |
+| `EXTERNAL_HOST` | 无 | 设为 `1` 表示脚本在**另一台主机**运行；未设置 ⇒ 第 7/8 项 SKIP |
 | `STT_HOST` / `STT_PORT` | `stt-server` / `8000` | 第 7/8 项的直连探测目标 |
 | `KERNEL_URL` | `OPENHIVE_UPSTREAM` | 第 11 项直连内核；未设置则该项 SKIP |
 | `PROBE_PATH` | `/openhive/categories` | 第 11 项抽查的既有只读 GET 路径 |
@@ -95,8 +96,8 @@ bash deploy/voice/check.sh                        # 失败退出码非 0
 
 注意事项：
 
-- **第 10 项必须用未产流量的账号**（`RATE_COOKIE_FILE`）。前序第 3/5 项会消耗同一账号的令牌桶。
-- 第 7/8 项只有**在另一台主机执行**才构成证据；同机执行会打印口径提示。
+- **第 10 项必须用未产流量的账号**（`RATE_COOKIE_FILE`），且必须**显式设置**：脚本不再回落 `COOKIE_FILE`——前序第 3/5 项会消耗同一账号的令牌桶，回落跑出的 429 不是限流证据。未设置时该项记 SKIP。
+- 第 7/8 项只有**在另一台主机执行**才构成证据；须设 `EXTERNAL_HOST=1`，否则两项记 SKIP（同机探测不构成证据）。
 - 第 4 项的 4401 观测需要 `wscat`（握手 HTTP 码看不到关闭码），脚本如实记 SKIP/未跑。
 - 脚本不打印任何 token；所有 curl 带 `--max-time`；11 项逐项执行，失败不早停，最后汇总非 0。
 - 第 11 项未提供 `KERNEL_URL` 时记 SKIP（未跑清单），不伪造成 PASS。

@@ -452,6 +452,34 @@ if (checkSh) {
     CHECK_SH,
     "第 9 项失败文案完整（审计日志抽查（8 列 / 无 query / 无 Cookie））",
   )
+
+  // ── 终审 M2/M3：假证据闸（第 7/8/10 项）────────────────────────────
+  // 同机执行时探测目标本就不可达，旧逻辑却计 PASS；第 10 项回落 COOKIE_FILE 复用
+  // 第 3/5 项已消耗的令牌桶。两者都必须改记 SKIP，不得伪造成通过。
+  const gate07 = /check_07\(\)\s*\{([\s\S]*?)\n\}/.exec(checkSh)
+  const gate08 = /check_08\(\)\s*\{([\s\S]*?)\n\}/.exec(checkSh)
+  expect(gate07 !== null && gate08 !== null, CHECK_SH, "存在 check_07/check_08 函数（假证据闸探针）")
+  for (const [name, body] of [
+    ["第 7 项", gate07?.[1] ?? ""],
+    ["第 8 项", gate08?.[1] ?? ""],
+  ] as const) {
+    expect(/EXTERNAL_HOST/.test(body), CHECK_SH, `${name}以 EXTERNAL_HOST=1 为证据前提`)
+    expect(
+      /if \[ "\$EXTERNAL_HOST" != "1" \][\s\S]*?\bskip "\[/.test(body),
+      CHECK_SH,
+      `${name}未设 EXTERNAL_HOST 时 SKIP（不计 PASS）`,
+    )
+  }
+  const gate10 = /check_10\(\)\s*\{([\s\S]*?)\n\}/.exec(checkSh)
+  expect(gate10 !== null, CHECK_SH, "存在 check_10 函数（假证据闸探针）")
+  if (gate10) {
+    expect(/RATE_COOKIE_FILE_EXPLICIT/.test(gate10[1]!), CHECK_SH, "第 10 项以显式 RATE_COOKIE_FILE 为前提")
+    expect(
+      /if \[ -z "\$RATE_COOKIE_FILE_EXPLICIT" \][\s\S]*?\bskip "\[/.test(gate10[1]!),
+      CHECK_SH,
+      "未显式设 RATE_COOKIE_FILE 时 SKIP（不回落 COOKIE_FILE 冒充 PASS）",
+    )
+  }
 }
 
 const SMOKE_TS = "deploy/voice/smoke.ts"
