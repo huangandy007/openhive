@@ -136,3 +136,5 @@
 | check.sh SKIP ⇒ exit 2、验收口径同步、静态断言 134 项 | `9a28de9` |
 | spec 内部冲突裁定（US1-7/FR-052）与实现词典对齐 | `4142549` |
 | 本报告 §5/§9 与 tasks.md 勾选（本批 docs 提交） | `33b76aa` |
+| FR 追溯：测试标题/断言消息补 `[FR-XXX]`（不改断言与生产逻辑） | `ca6a7d2` |
+| TDD 证据与 72 条 FR↔用例矩阵（`evidence/tdd-evidence.md`） | `85cceeb` |
