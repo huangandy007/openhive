@@ -166,6 +166,57 @@ describe("insertPromptInputText", () => {
     expect(events.length).toBe(0)
   })
 
+  test("语音路径（insertText）成功后在光标处建立撤销边界：多一个空文本节点，文本与光标不变", () => {
+    const editor = 建编辑器("abcd")
+    放光标(editor.firstChild!, 2)
+    const events = 收input事件(editor)
+    let calls = 0
+    ;(document as 可改文档).execCommand = () => {
+      calls += 1
+      // 模拟浏览器 insertText：合并成一个文本节点并把光标移到插入内容之后。
+      editor.textContent = "abXYcd"
+      放光标(editor.firstChild!, 4)
+      return true
+    }
+    const 前子节点 = editor.childNodes.length
+
+    expect(insertPromptInputText(editor, "XY", "insertText")).toBe(true)
+
+    // 边界不得再调一次 execCommand（否则会多一个空撤销步）。
+    expect(calls).toBe(1)
+    expect(editor.textContent).toBe("abXYcd")
+    // 边界＝结构性 no-op：光标处多一个空文本节点；happy-dom 会把原文本节点切开，
+    // 所以只钉「节点数变多且存在空文本节点」，不钉具体切法。
+    expect(editor.childNodes.length).toBeGreaterThan(前子节点)
+    expect(Array.from(editor.childNodes).some((node) => node.nodeType === Node.TEXT_NODE && node.nodeValue === "")).toBe(
+      true,
+    )
+    // 光标落点归真浏览器（`LEARNINGS #005-32`）：happy-dom 的 Range.insertNode 会把选区
+    // 扩成非折叠，与 Chromium 不同；e2e 3a 用「插到中间」的证据钉住真实落点。
+    // execCommand 自己派发 input；边界是 DOM 结构变化，不额外派发 input。
+    expect(events.length).toBe(0)
+  })
+
+  test("粘贴路径（insertFromPaste）不建立撤销边界：DOM 结构与选区原样", () => {
+    const editor = 建编辑器("abcd")
+    放光标(editor.firstChild!, 2)
+    ;(document as 可改文档).execCommand = () => {
+      editor.textContent = "abXYcd"
+      放光标(editor.firstChild!, 4)
+      return true
+    }
+    const 前子节点 = editor.childNodes.length
+
+    expect(insertPromptInputText(editor, "XY", "insertFromPaste")).toBe(true)
+
+    expect(editor.textContent).toBe("abXYcd")
+    expect(editor.childNodes.length).toBe(前子节点)
+    expect(Array.from(editor.childNodes).some((node) => node.nodeType === Node.TEXT_NODE && node.nodeValue === "")).toBe(
+      false,
+    )
+    expect(window.getSelection()!.anchorOffset).toBe(4)
+  })
+
   test("拿不到 selection ⇒ 返回 false、不插入", () => {
     const editor = 建编辑器("abcd")
     放光标(editor.firstChild!, 2)

@@ -284,14 +284,13 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     expect(提交请求).toEqual([])
   })
 
-  test.fixme("场景 3b：FR-010 撤销边界 —— 背靠背 execCommand insertText 被 Chromium 合并为一个撤销组（修复任务 T019）", async ({
-    page,
-  }) => {
-    // ⚠️ 已知生产缺陷，本用例保留断言但以 fixme 标记；修复由 T019 承接（不在 e2e 里放宽）。
+  test("场景 3b：FR-010 撤销边界 —— 每段 final 各自一步可撤销（背靠背插入不合并）", async ({ page }) => {
+    // T019：背靠背 `execCommand("insertText")` 会落进 Chromium 同一个 typing 撤销组，
+    // 一次 Ctrl+z 删掉两段。helper 在每次成功后打断撤销合并（`insert.ts`）。
     //
-    // 2026-12-13 浏览器内探针对照：两段 final 背靠背插入后，第一次 Ctrl+z 删掉**两段**
-    // （实得「前缀」）；把两次插入拉开 1.5s，才会得到两次独立的撤销（先「前缀第一段」、
-    // 后「前缀」）。根因在插入 helper / 队列，不在 e2e。
+    // 2026-12-13 浏览器内探针对照：两段 final 背靠背插入后，第一次 Ctrl+z 曾删掉**两段**
+    // （实得「前缀」）；把两次插入拉开 1.5s，才会得到两次独立的撤销。根因在插入 helper /
+    // 队列，不在 e2e。
     const 后端 = await 挂假语音后端(page)
     await 准备页面(page, { voice: true })
 
