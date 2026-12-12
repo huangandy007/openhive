@@ -1,11 +1,14 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, describe, expect, test } from "bun:test"
 // session-ui 没有声明 `@happy-dom/global-registrator`（本任务不允许跑 `bun install` 改锁文件），
 // 而本包此前的用例都是纯逻辑、不需要 DOM。这里复用 app 包测试环境里已安装的 registrator，
-// 只在本文件注册全局 DOM，不给整个包加 preload。
-import { GlobalRegistrator } from "../../../../../app/node_modules/@happy-dom/global-registrator/lib/index.js"
+// 只在本文件注册全局 DOM，不给整个包加 preload；TODO 见 test/global-dom.ts。
+import { setupGlobalDOM, teardownGlobalDOM } from "../../../../test/global-dom"
 import { insertPromptInputText } from "./insert"
 
-GlobalRegistrator.register()
+setupGlobalDOM()
+afterAll(async () => {
+  await teardownGlobalDOM()
+})
 
 type 可改文档 = {
   execCommand?: (commandId: string, showUI?: boolean, value?: string) => boolean
@@ -45,6 +48,8 @@ afterEach(() => {
 
 describe("insertPromptInputText", () => {
   test("execCommand 不可用时走 Range：在光标处插入，光标落在插入内容之后", () => {
+    // 显式遮蔽：happy-dom 目前本就没有 execCommand，升版后若有实现也不会让本用例假绿走错分支。
+    Object.defineProperty(document, "execCommand", { value: undefined, configurable: true })
     const editor = 建编辑器("abcd")
     放光标(editor.firstChild!, 2)
     const events = 收input事件(editor)
@@ -133,5 +138,45 @@ describe("insertPromptInputText", () => {
     insertPromptInputText(editor, "XY", "insertFromPaste")
 
     expect(document.activeElement).toBe(editor)
+  })
+
+  test("转发调用方给的 inputType（非默认值）", () => {
+    const editor = 建编辑器("abcd")
+    放光标(editor.firstChild!, 4)
+    const events = 收input事件(editor)
+
+    expect(insertPromptInputText(editor, "!", "insertReplacementText")).toBe(true)
+
+    expect(editor.textContent).toBe("abcd!")
+    expect(events.length).toBe(1)
+    expect(events[0].inputType).toBe("insertReplacementText")
+  })
+
+  test("选区不在编辑器内 ⇒ 返回 false、不插入、不派发 input", () => {
+    const editor = 建编辑器("abcd")
+    const outside = document.createElement("p")
+    outside.textContent = "outside"
+    document.body.appendChild(outside)
+    放光标(outside.firstChild!, 3)
+    const events = 收input事件(editor)
+
+    expect(insertPromptInputText(editor, "XY", "insertFromPaste")).toBe(false)
+
+    expect(editor.textContent).toBe("abcd")
+    expect(events.length).toBe(0)
+  })
+
+  test("拿不到 selection ⇒ 返回 false、不插入", () => {
+    const editor = 建编辑器("abcd")
+    放光标(editor.firstChild!, 2)
+    const descriptor = Object.getOwnPropertyDescriptor(window, "getSelection")
+    Object.defineProperty(window, "getSelection", { value: () => null, configurable: true })
+    try {
+      expect(insertPromptInputText(editor, "XY", "insertFromPaste")).toBe(false)
+      expect(editor.textContent).toBe("abcd")
+    } finally {
+      if (descriptor) Object.defineProperty(window, "getSelection", descriptor)
+      else Reflect.deleteProperty(window, "getSelection")
+    }
   })
 })
