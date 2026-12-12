@@ -595,6 +595,9 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
   const uidValueOf = (policeNo: string) =>
     `${encodeURIComponent(policeNo)}.${createHmac("sha256", SECRET).update(policeNo).digest("hex")}`
 
+  /** 只取 HMAC 十六进制（规范形：64 位小写）。 */
+  const hmacOf = (policeNo: string) => createHmac("sha256", SECRET).update(policeNo).digest("hex")
+
   /** nginx `/_auth` 子请求注入的内部头（auth-me 契约 §3.1）；普通 `/me` 不带它。 */
   const VOICE_AUTH_HEADER = "x-openhive-voice-auth"
 
@@ -742,8 +745,9 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
 
         expect(response.status).toBe(401)
         expect(response.headers.get("x-user-id")).toBeNull()
-        // 「不重发任何 cookie」：401 上不能挂 uid（否则被拒的桶会被刷成新的有效期）。
-        expect(response.headers.getSetCookie()).toHaveLength(0)
+        // 「不重发 `openhive_uid`」——不是「任何 cookie」：快到点的会话仍会被既有身份中间件
+        // 滑动续期，那是预期行为；这条守的是**被拒的限流桶**不被刷成新的有效期。
+        expect(namedCookie(response, UID_COOKIE_NAME)).toBeUndefined()
         expect(await response.text()).toBe("")
       }),
     30_000,
@@ -774,7 +778,9 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
     () =>
       withAccount(async ({ gateway }) => {
         const cookie = cookieOf(await signIn(gateway))
-        // 这不是「伪造 hmac」：值是服务端真的会为乙签出的那个，只是不是当前会话的桶。
+        // 这不是「伪造 hmac」：值是服务端真的会为乙签出的那个。但它也不是靠「前段警号不符」
+        // 被拦下的——期望值是对**当前会话警号**算的，所以它在 **HMAC 比较处**就已被拒；
+        // 末尾的 `rawPoliceNo === policeNo` 只是纵深防御（攻击者不知道密钥，造不出这种情况）。
         const other = uidValueOf(OTHER_POLICE_NO)
 
         const response = await Effect.runPromise(
@@ -820,6 +826,61 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
         expect(近.status).toBe(200)
         expect(tokenOf(近)).not.toBe(旧)
         expect(namedCookie(近, UID_COOKIE_NAME)).toContain(`${UID_COOKIE_NAME}=${uid}`)
+      }),
+    30_000,
+  )
+
+  /**
+   * 规范形闸：`openhive_uid` 的十六进制段必须是**64 位小写**。
+   *
+   * nginx 的限流键是**原始** `$cookie_openhive_uid`，而 `Buffer.from(hex, "hex")` 大小写不敏感、
+   * 遇非法字符即截断：`<合法hmac>zz` / 全大写 / 尾部 `%20` 都能解码出同样 32 字节。
+   * 只比 Buffer 的话，同一用户每换一个变体就换一个限流桶 ⇒ 每用户 1 路 / 10 次每分钟全部绕过。
+   */
+  const 规范形变体 = [
+    ["全大写", () => `${encodeURIComponent(POLICE_NO)}.${hmacOf(POLICE_NO).toUpperCase()}`],
+    ["尾部 zz", () => `${uidValueOf(POLICE_NO)}zz`],
+    ["尾部 %20", () => `${uidValueOf(POLICE_NO)}%20`],
+    ["长度 63", () => `${encodeURIComponent(POLICE_NO)}.${hmacOf(POLICE_NO).slice(0, 63)}`],
+  ] as const
+
+  for (const [名字, 变体] of 规范形变体) {
+    test(
+      `FR-023 内部头 + uid 非规范形（${名字}）⇒ 401 —— 变体不得各自占一个限流桶`,
+      () =>
+        withAccount(async ({ gateway }) => {
+          const cookie = cookieOf(await signIn(gateway))
+
+          const response = await Effect.runPromise(
+            gateway(ME, {
+              headers: { Cookie: `${cookie}; ${UID_COOKIE_NAME}=${变体()}`, [VOICE_AUTH_HEADER]: "1" },
+            }),
+          )
+
+          expect(response.status).toBe(401)
+          expect(namedCookie(response, UID_COOKIE_NAME)).toBeUndefined()
+        }),
+      30_000,
+    )
+  }
+
+  test(
+    "FR-023 内部头 + 快到点会话 + 缺 uid ⇒ 401；会话续期属预期，但不重发 uid",
+    () =>
+      withAccount(async ({ id, gateway }) => {
+        const 旧 = await 快到点的凭证(id, 秒())
+
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            headers: { Cookie: `${SESSION_COOKIE_NAME}=${旧}`, [VOICE_AUTH_HEADER]: "1" },
+          }),
+        )
+
+        expect(response.status).toBe(401)
+        // 身份中间件的滑动续期**照常**发生（不为这条 401 改中间件行为）。
+        expect(namedCookie(response, SESSION_COOKIE_NAME)).toBeDefined()
+        // 被拒的限流桶不能被刷成新的有效期——uid cookie 一条都不许有。
+        expect(namedCookie(response, UID_COOKIE_NAME)).toBeUndefined()
       }),
     30_000,
   )

@@ -469,6 +469,9 @@ function caller(request: HttpServerRequest.HttpServerRequest, secret: string) {
 /** nginx `/_auth` 子请求注入的内部头（auth-me 契约 §3.1）。公开路径由 nginx 剥掉它。 */
 const VOICE_AUTH_HEADER = "x-openhive-voice-auth"
 
+/** SHA-256 十六进制摘要的规范形：64 位**小写**（与 `digest("hex")` 的输出一致）。 */
+const SHA256_HEX = /^[0-9a-f]{64}$/
+
 /**
  * 内部子请求上的 `openhive_uid` 验签（auth-me 契约 §3.1）。
  *
@@ -478,9 +481,10 @@ const VOICE_AUTH_HEADER = "x-openhive-voice-auth"
  * 为什么必须验：限流键是 cookie（`nginx-security.md` §2/§4）。不验的话，脚本每次握手换一个随机
  * uid 就换一个限流桶，「每用户 1 路 / 10 次每分钟」全部绕过。
  *
- * 恒定时间比较：先比长度，再用 `timingSafeEqual` 比**同长度 Buffer**（十六进制串先转 Buffer，
- * 不把长度差写进逐字节短路）。`Buffer.from(..., "hex")` 遇到非十六进制字符会截短，因此
- * 用 Buffer 长度而不是字符串长度判长度，避免 `timingSafeEqual` 因长度不等抛异常。
+ * 比较分两步：**先过规范形闸**（原始字符串恰好 64 位小写十六进制），再用 `timingSafeEqual`
+ * 比同长度 Buffer。规范形闸不能省：`Buffer.from(x, "hex")` 大小写不敏感、遇非法字符即截断，
+ * 只比 Buffer 会让 `<合法hmac>zz` / 全大写 / 尾部 `%20` 都通过——而 nginx 的限流键是**原始
+ * cookie**，每个写法都会被当成不同用户、各占一个桶，限流因此可无限绕过。
  */
 function uidMatches(value: string | undefined, policeNo: string, secret: string) {
   // ① cookie 缺失 / 空串 ⇒ 认不出。
@@ -504,11 +508,13 @@ function uidMatches(value: string | undefined, policeNo: string, secret: string)
   if (policeNo.length === 0) return false
   const expected = uidHmac(secret, policeNo)
 
-  // ④ 恒定时间比较。
-  const actualBytes = Buffer.from(actual, "hex")
-  const expectedBytes = Buffer.from(expected, "hex")
-  if (actualBytes.length !== expectedBytes.length) return false
-  if (!timingSafeEqual(actualBytes, expectedBytes)) return false
+  // ④ 先过规范形闸（字符串），再做恒定时间比较。sha256 十六进制恒为 64 位小写；
+  //    `Buffer.from(x, "hex")` 大小写不敏感、遇非法字符即截断，只比 Buffer 会放行
+  //    `<合法hmac>zz` / 全大写 / 尾部 `%20`。而 nginx 的限流键是**原始 cookie**：
+  //    放行变体 = 同一用户每换一个写法就换一个桶，「每用户 1 路 / 10 次每分钟」全部绕过。
+  if (actual.length !== expected.length) return false
+  if (!SHA256_HEX.test(actual)) return false
+  if (!timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"))) return false
 
   // ⑤ HMAC 合法还不够：它必须正是**当前会话这个警号**的签名（挡住「拿乙的合法 uid 当甲的桶」）。
   return rawPoliceNo === policeNo
