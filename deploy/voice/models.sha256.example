@@ -1,0 +1,12 @@
+# models.sha256.example —— 格式样例，不是真实哈希；容器不会读取本文件。
+#
+# 唯一哈希源 = 目标机模型目录生成的 models.sha256（按 quickstart §3.1）：
+#   (cd models && find . -type f -exec sha256sum {} \; | sed 's#  \./#  #' | sort) > models.sha256
+#
+# 每行格式：<64 位小写 hex><两个空格><相对 /app/models 的路径>
+# 容器入口（deploy/voice/entrypoint.sh）按它逐文件校验，不一致即退出非 0。
+
+0000000000000000000000000000000000000000000000000000000000000000  funasr/paraformer-zh-streaming/model.pt
+0000000000000000000000000000000000000000000000000000000000000000  funasr/paraformer-zh-streaming/config.yaml
+0000000000000000000000000000000000000000000000000000000000000000  funasr/paraformer-zh-streaming/tokens.json
+0000000000000000000000000000000000000000000000000000000000000000  silero_vad.onnx

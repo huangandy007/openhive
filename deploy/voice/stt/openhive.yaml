@@ -1,0 +1,30 @@
+vad:
+  kind: silero
+  model_path: /app/models/silero_vad.onnx
+  threshold: 0.5
+
+endpointing:
+  pre_roll_ms: 300
+  min_silence_ms: 500
+  max_utterance_ms: 30000
+
+stabilizer:
+  min_partials: 2
+  min_stable_ms: 400
+
+backends:
+  funasr:
+    type: funasr
+    options:
+      model: /app/models/funasr/paraformer-zh-streaming
+      pool_workers: 16
+      chunk_size: [0, 10, 5]
+
+models:
+  paraformer-zh-streaming: funasr
+
+limits:
+  max_sessions: 24
+  max_session_seconds: 300
+  audio_queue_chunks: 64
+  audio_overflow_policy: drop_oldest
