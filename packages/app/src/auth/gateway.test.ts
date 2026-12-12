@@ -358,7 +358,11 @@ describe("025 语音身份开关：features.voice 逐字段读取（fail-closed�
   const 带 = (features: unknown) => json({ ...IDENTITY, features })
 
   test("features 缺失 ⇒ 明确给 { voice: false }（老服务端按关闭处理）", async () => {
-    const { send } = stub(json(IDENTITY))
+    // 夹具必须真的不带 features：IDENTITY 自带 `features: { voice: false }`，
+    // 直接 stub(IDENTITY) 会让这条从没走到「缺失」分支（`LEARNINGS #005-47`）。
+    const { features: _未使用的features, ...无features } = IDENTITY
+    void _未使用的features
+    const { send } = stub(json(无features))
 
     expect(await probeSession(send)).toEqual({
       kind: "signed-in",
