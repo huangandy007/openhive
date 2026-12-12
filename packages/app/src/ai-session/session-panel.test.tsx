@@ -3264,7 +3264,8 @@ class 假音频上下文 {
   destination = {}
   audioWorklet = { addModule: (_url: string) => Promise.resolve() }
   createMediaStreamSource(_stream: MediaStream) {
-    return { disconnect: () => {} }
+    // controller 的采集图会做 source.connect(workletNode)；假件必须接受这一跳。
+    return { connect: (_node: unknown) => {}, disconnect: () => {} }
   }
   async close() {}
 }
