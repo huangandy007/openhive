@@ -221,7 +221,7 @@ const withAccounts = <T>(
 
 describe("T014 网关门面", () => {
   test(
-    "登录成功：下发 httpOnly 会话 Cookie，并回身份与 mustChangePw",
+    "[FR-029] 登录成功：下发 httpOnly 会话 Cookie，并回身份与 mustChangePw",
     () =>
       withAccount(async ({ id, gateway }) => {
         const response = await signIn(gateway)

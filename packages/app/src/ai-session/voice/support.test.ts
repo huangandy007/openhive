@@ -57,7 +57,7 @@ describe("缺一即 false（逐项拆，防止只看一个能力）", () => {
     expect(isVoiceSupported({ ...全都有, mediaDevices: { getUserMedia: "不是函数" } })).toBe(false)
   })
 
-  test("`AudioContext` 缺 `audioWorklet` ⇒ false（AudioWorkletNode 也不在时）", () => {
+  test("[FR-034] `AudioContext` 缺 `audioWorklet` ⇒ false（AudioWorkletNode 也不在时）", () => {
     const 原节点 = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode")
     Object.defineProperty(globalThis, "AudioWorkletNode", { value: undefined, configurable: true })
     try {
@@ -144,7 +144,7 @@ describe("默认环境：读 globalThis 上的三件能力，不抛", () => {
  * `buildWsUrl`（那一份有用例），采样率是契约值，约束原样透传。
  */
 describe("浏览器语音依赖：三件能力的真实构造", () => {
-  test("`getUserMedia` 把约束原样交给 `navigator.mediaDevices.getUserMedia`", async () => {
+  test("[FR-003] `getUserMedia` 把约束原样交给 `navigator.mediaDevices.getUserMedia`", async () => {
     const 原MediaDevices = Object.getOwnPropertyDescriptor(navigator, "mediaDevices")
     const 收到: MediaStreamConstraints[] = []
     Object.defineProperty(navigator, "mediaDevices", {

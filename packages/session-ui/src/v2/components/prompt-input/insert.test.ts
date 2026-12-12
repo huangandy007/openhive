@@ -166,7 +166,7 @@ describe("insertPromptInputText", () => {
     expect(events.length).toBe(0)
   })
 
-  test("语音路径（insertText）成功后在光标处建立撤销边界：选区仍折叠、DOM 零变更", () => {
+  test("[FR-010] 语音路径（insertText）成功后在光标处建立撤销边界：选区仍折叠、DOM 零变更", () => {
     const editor = 建编辑器("abcd")
     放光标(editor.firstChild!, 2)
     const events = 收input事件(editor)

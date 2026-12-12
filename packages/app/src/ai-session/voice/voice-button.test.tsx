@@ -122,7 +122,7 @@ function 键盘激活(钮: HTMLButtonElement, 键: "Enter" | " ") {
 }
 
 describe("FR-036：关闭态 DOM 里不渲染按钮", () => {
-  test("`available=false` ⇒ 连 button 都没有（布尔比较）", () => {
+  test("[FR-036] `available=false` ⇒ 连 button 都没有（布尔比较）", () => {
     const { 宿主 } = 挂({ available: false })
 
     expect(有按钮(宿主)).toBe(false)
@@ -201,7 +201,7 @@ describe("aria-pressed：只在 recording 为 true", () => {
 })
 
 describe("aria-label：走 i18n，recording 换成「结束」", () => {
-  test("en：idle 是 `voice.button.label`，recording 是 `voice.button.stop`", () => {
+  test("[FR-001] en：idle 是 `voice.button.label`，recording 是 `voice.button.stop`", () => {
     const idle = 挂({ state: { phase: "idle" } })
     const recording = 挂({ state: { phase: "recording" } })
 

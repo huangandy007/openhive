@@ -295,7 +295,7 @@ async function 断言技能快捷条可用(page: Page) {
 }
 
 test.describe("025 右栏几何（US4 · T017）", () => {
-  test("用例 A：0 轮 vs ≥1 轮消息区净增 ≥70px；021 快捷条两态都可点", async ({ page }) => {
+  test("[FR-041][FR-042] 用例 A：0 轮 vs ≥1 轮消息区净增 ≥70px；021 快捷条两态都可点", async ({ page }) => {
     // 「可点且不报错」的后半句：Playwright 默认**不会**因页面未捕获异常判失败，
     // 必须自己收 `pageerror` 并在收尾断言为空（同 `voice.spec.ts` 场景 6a/6b）。
     const 页面异常: string[] = []
@@ -341,7 +341,7 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     expect(页面异常).toEqual([])
   })
 
-  test("用例 B：录音前/中/后输入框上沿相等；录音中预览带 39–41px、session-tools 不在 DOM", async ({ page }) => {
+  test("[FR-040] 用例 B：录音前/中/后输入框上沿相等；录音中预览带 39–41px、session-tools 不在 DOM", async ({ page }) => {
     // 同用例 A：语音交互路径也不得抛未捕获异常。
     const 页面异常: string[] = []
     page.on("pageerror", (error) => 页面异常.push(error.message))

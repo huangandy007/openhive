@@ -127,7 +127,7 @@ const 歇两拍 = async () => {
 }
 
 describe("分段与配色：stable 正常色、volatile 灰色", () => {
-  test("recording：两段各渲染各的，状态文案走 `voice.preview.listening`", () => {
+  test("[FR-006] recording：两段各渲染各的，状态文案走 `voice.preview.listening`", () => {
     const { 宿主 } = 挂({ stable: "你好，", volatile: "今天天气" })
     const stable = 取槽(宿主, "voice-preview-stable")
     const volatile = 取槽(宿主, "voice-preview-volatile")
@@ -150,7 +150,7 @@ describe("分段与配色：stable 正常色、volatile 灰色", () => {
 })
 
 describe("`aria-live` 只播 stable，volatile 不进播报区", () => {
-  test("恰有一个 polite 播报区，内容逐字等于 stable；volatile 在它外面且 `aria-hidden`", () => {
+  test("[FR-007] 恰有一个 polite 播报区，内容逐字等于 stable；volatile 在它外面且 `aria-hidden`", () => {
     const { 宿主 } = 挂({ stable: "已经定的", volatile: "还在变" })
     const 播报区 = 宿主.querySelectorAll<HTMLElement>("[aria-live='polite']")
     const volatile = 取槽(宿主, "voice-preview-volatile")

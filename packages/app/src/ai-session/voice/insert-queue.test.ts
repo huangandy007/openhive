@@ -74,7 +74,7 @@ describe("025 T009：语音 final 插入队列", () => {
     expect(队列.pending()).toBe(0)
   })
 
-  test("组合态 ⇒ 暂缓（编辑器到了也不插）；setComposing(false) 后逐段插入", () => {
+  test("[FR-067] 组合态 ⇒ 暂缓（编辑器到了也不插）；setComposing(false) 后逐段插入", () => {
     const { deps, 插入 } = 造依赖()
     const 队列 = createVoiceInsertQueue(deps)
     队列.setComposing(true)
@@ -92,7 +92,7 @@ describe("025 T009：语音 final 插入队列", () => {
     expect(队列.pending()).toBe(0)
   })
 
-  test("插入失败 ⇒ 保留该段与后续段；同一次 flush 只提示一次；下一次机会重试", () => {
+  test("[FR-070] 插入失败 ⇒ 保留该段与后续段；同一次 flush 只提示一次；下一次机会重试", () => {
     let 失败 = true
     const { deps, 插入, 提示 } = 造依赖(() => !失败)
     const 队列 = createVoiceInsertQueue(deps)
@@ -136,7 +136,7 @@ describe("025 T009：语音 final 插入队列", () => {
     expect(提示.length).toBe(0)
   })
 
-  test("空串跳过：不入队、不插入、不提示（不是只插一个空节点）", () => {
+  test("[FR-065] 空串跳过：不入队、不插入、不提示（不是只插一个空节点）", () => {
     const { deps, 插入, 提示 } = 造依赖()
     const 队列 = createVoiceInsertQueue(deps)
     队列.setEditor(document.createElement("div"))

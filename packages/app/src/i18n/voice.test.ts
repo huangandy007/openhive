@@ -31,7 +31,7 @@ const enDict: Record<string, string> = en
 const zhDict: Record<string, string> = zh
 
 describe("025 语音 i18n key", () => {
-  test("en / zh 键集合一致（Object.keys 比对）", () => {
+  test("[FR-016] en / zh 键集合一致（Object.keys 比对）", () => {
     expect(Object.keys(enDict).sort()).toEqual(Object.keys(zhDict).sort())
   })
 

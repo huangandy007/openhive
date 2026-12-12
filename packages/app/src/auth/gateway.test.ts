@@ -357,7 +357,7 @@ describe("025 语音身份开关：features.voice 逐字段读取（fail-closed�
   /** `/me` 回包 = 原有身份 + 一个形状任意的 features。 */
   const 带 = (features: unknown) => json({ ...IDENTITY, features })
 
-  test("features 缺失 ⇒ 明确给 { voice: false }（老服务端按关闭处理）", async () => {
+  test("[FR-036] features 缺失 ⇒ 明确给 { voice: false }（老服务端按关闭处理）", async () => {
     // 夹具必须真的不带 features：IDENTITY 自带 `features: { voice: false }`，
     // 直接 stub(IDENTITY) 会让这条从没走到「缺失」分支（`LEARNINGS #005-47`）。
     const { features: _未使用的features, ...无features } = IDENTITY

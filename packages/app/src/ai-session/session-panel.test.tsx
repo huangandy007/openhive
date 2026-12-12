@@ -1338,7 +1338,7 @@ describe("常用卡片按轮次收起为「常用」菜单（025 T016 / US4）",
   const 建议数 = (宿主: HTMLElement) => 宿主.querySelectorAll("[data-suggestion-id]").length
   const 歇 = () => new Promise((r) => setTimeout(r, 10))
 
-  test("0 轮（新会话）⇒ 照旧渲染常用卡片行，且**没有**「常用」按钮（两者互斥）", () => {
+  test("[FR-037] 0 轮（新会话）⇒ 照旧渲染常用卡片行，且**没有**「常用」按钮（两者互斥）", () => {
     const 宿主 = 摆好({ 轮次: 0 })
 
     expect(宿主.querySelectorAll('[data-slot="card-row"]').length).toBe(1)
@@ -3434,7 +3434,7 @@ describe("025 T008：录音期原地替换与取消接缝", () => {
     expect(新一轮!.querySelector('[data-slot="voice-preview-volatile"]')?.textContent).toBe("")
   })
 
-  test("取消接缝①：预览带右侧取消 ⇒ controller.cancel()，工具条当场恢复", async () => {
+  test("[FR-012] 取消接缝①：预览带右侧取消 ⇒ controller.cancel()，工具条当场恢复", async () => {
     const 设施 = 造语音设施()
     const 切换: Array<() => void> = []
     const 宿主 = 摆语音右栏({
@@ -3514,7 +3514,7 @@ describe("025 T008：录音期原地替换与取消接缝", () => {
     expect(设施.轨道.停止次数).toBe(1)
   })
 
-  test("T009：final 落到 onEditor 捕获的编辑器（真 helper），且不自动提交", async () => {
+  test("[FR-010] T009：final 落到 onEditor 捕获的编辑器（真 helper），且不自动提交", async () => {
     const 设施 = 造语音设施()
     const 切换: Array<() => void> = []
     const 提交: string[] = []

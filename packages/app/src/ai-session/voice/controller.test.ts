@@ -303,7 +303,7 @@ async function 到录音(设施: 设施) {
 }
 
 describe("状态迁移", () => {
-  test("idle → requesting_permission → connecting → recording：每一步副作用恰一次", async () => {
+  test("[FR-002][FR-003] idle → requesting_permission → connecting → recording：每一步副作用恰一次", async () => {
     const f = 建立()
     expect(f.controller.state()).toEqual({ phase: "idle" })
     expect(f.controller.elapsedMs()).toBe(0)
@@ -417,7 +417,7 @@ describe("状态迁移", () => {
     f.controller.cancel()
   })
 
-  test("recording 时 toggle → finalizing：只发一次 input_done、停止采集、保留 WS", async () => {
+  test("[FR-009] recording 时 toggle → finalizing：只发一次 input_done、停止采集、保留 WS", async () => {
     const f = 建立()
     await 到录音(f)
 
@@ -464,7 +464,7 @@ describe("状态迁移", () => {
     expect(f.ws().closeCalls).toBe(1)
   })
 
-  test("recording 时 WS 断开（无 session.closed）→ error(voice.error.network)", async () => {
+  test("[FR-033] recording 时 WS 断开（无 session.closed）→ error(voice.error.network)", async () => {
     const f = 建立()
     await 到录音(f)
 
@@ -497,7 +497,7 @@ describe("音频帧上行与背压", () => {
     f.controller.cancel()
   })
 
-  test("bufferedAmount > 64KB 时丢帧，计数递增；阈值处仍发送", async () => {
+  test("[FR-013] bufferedAmount > 64KB 时丢帧，计数递增；阈值处仍发送", async () => {
     const f = 建立()
     await 到录音(f)
     const 处理 = FakeWorkletNode.instances[0].port.onmessage!
@@ -536,7 +536,7 @@ describe("音频帧上行与背压", () => {
 })
 
 describe("下行事件", () => {
-  test("partial 更新预览；重复/乱序 seq 丢弃", async () => {
+  test("[FR-008] partial 更新预览；重复/乱序 seq 丢弃", async () => {
     const f = 建立()
     await 到录音(f)
 
@@ -555,7 +555,7 @@ describe("下行事件", () => {
     f.controller.cancel()
   })
 
-  test("final 立即按原文插入一次；空串/纯空白/缺字段跳过", async () => {
+  test("[FR-011] final 立即按原文插入一次；空串/纯空白/缺字段跳过", async () => {
     const f = 建立()
     await 到录音(f)
 
@@ -590,7 +590,7 @@ describe("下行事件", () => {
     f.controller.cancel()
   })
 
-  test("cancel 后到达的 final 被 epoch 丢弃", async () => {
+  test("[FR-066] cancel 后到达的 final 被 epoch 丢弃", async () => {
     const f = 建立()
     await 到录音(f)
     const 下行 = f.ws().onmessage!
@@ -666,7 +666,7 @@ describe("FR-015 忽略事件记 debug 日志", () => {
     f.controller.cancel()
   })
 
-  test("stabilized / speech_start / speech_end：各记 1 条含 type 的日志，状态不变、不插入", async () => {
+  test("[FR-015] stabilized / speech_start / speech_end：各记 1 条含 type 的日志，状态不变、不插入", async () => {
     const f = 建立()
     await 到录音(f)
 
@@ -702,7 +702,7 @@ describe("FR-015 忽略事件记 debug 日志", () => {
 })
 
 describe("资源释放与 epoch", () => {
-  test("cancel 不发 input_done；track/ctx/WS 各停一次，重复 cancel 幂等", async () => {
+  test("[FR-012] cancel 不发 input_done；track/ctx/WS 各停一次，重复 cancel 幂等", async () => {
     // 计时器 spy 要在握手开始前装上：open 时清握手超时、收尾时清计时器，各一次。
     // 用 try/finally 还原：断言中途失败也不能把 spy 泄漏到后续用例。
     const 清间隔 = vi.spyOn(globalThis, "clearInterval")
@@ -880,7 +880,7 @@ describe("T015 错误事件映射（事件优先）", () => {
     expect(f.ws().closeCalls).toBe(1)
   })
 
-  test("error.session_timeout → idle/voice.error.sessionTimeout；已插入 final 保留、允许重试", async () => {
+  test("[FR-025] error.session_timeout → idle/voice.error.sessionTimeout；已插入 final 保留、允许重试", async () => {
     const f = 建立()
     await 到录音(f)
 
@@ -1133,7 +1133,7 @@ describe("buildWsUrl：协议随页面（http → ws、https → wss）", () => 
     else delete (globalThis as Record<string, unknown>).location
   }
 
-  test("https 页面 ⇒ wss:// 同源地址", async () => {
+  test("[FR-017] https 页面 ⇒ wss:// 同源地址", async () => {
     const 原描述 = 取location描述()
     try {
       设location("https://example.test/case/x")
@@ -1258,7 +1258,7 @@ describe("T015 边界：track.ended / visibilitychange / dispose", () => {
     f.controller.cancel()
   })
 
-  test("dispose() 与错误路径共用释放：停 track/关 ctx/关 WS/摘两类监听", async () => {
+  test("[FR-014] dispose() 与错误路径共用释放：停 track/关 ctx/关 WS/摘两类监听", async () => {
     const 文档 = new FakeDocument()
     const f = 建立({ document: 文档 as unknown as Document })
     await 到录音(f)

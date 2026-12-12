@@ -208,7 +208,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     await expect(面板(page).getByRole("button", { name: zh["voice.button.label"] })).toHaveCount(0)
   })
 
-  test("场景 1：点麦克风 ⇒ 预览带出现（40px）、替换 session-tools、按钮进入录音态", async ({ page }) => {
+  test("[FR-001][FR-005] 场景 1：点麦克风 ⇒ 预览带出现（40px）、替换 session-tools、按钮进入录音态", async ({ page }) => {
     const 后端 = await 挂假语音后端(page)
     await 准备页面(page, { voice: true })
 
@@ -236,7 +236,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     expect(ws.url()).toContain("model=paraformer-zh-streaming")
   })
 
-  test("场景 2：三个 partial ⇒ 预览带 = stable+volatile；输入框内容与撤销栈不变", async ({ page }) => {
+  test("[FR-008] 场景 2：三个 partial ⇒ 预览带 = stable+volatile；输入框内容与撤销栈不变", async ({ page }) => {
     const 后端 = await 挂假语音后端(page)
     await 准备页面(page, { voice: true })
     await 挂输入计数器(page)
@@ -256,7 +256,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     expect(await 输入次数(page)).toBe(0)
   })
 
-  test("场景 3a：两段 final 按序插入当前光标处（光标在中间）；焦点回输入框；不自动发送", async ({ page }) => {
+  test("[FR-010][FR-011] 场景 3a：两段 final 按序插入当前光标处（光标在中间）；焦点回输入框；不自动发送", async ({ page }) => {
     const 后端 = await 挂假语音后端(page)
     await 准备页面(page, { voice: true })
 
@@ -321,7 +321,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     await expect(输入框).toHaveText("前缀")
   })
 
-  test("场景 4：结束 ⇒ 收到 input_done ⇒ final + session.closed ⇒ 预览带消失、工具条回来", async ({ page }) => {
+  test("[FR-009] 场景 4：结束 ⇒ 收到 input_done ⇒ final + session.closed ⇒ 预览带消失、工具条回来", async ({ page }) => {
     // 假后端按协议反应：只有真收到 input_done 才回 final 与收尾信号。
     const 后端 = await 挂假语音后端(page, {
       onText: (message, ws) => {
@@ -345,7 +345,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     await expect(面板(page).getByRole("button", { name: zh["voice.button.label"] })).toHaveAttribute("aria-pressed", "false")
   })
 
-  test("场景 5：取消 ⇒ WS 关闭且未收到 input_done；半成品丢弃、已插入保留、工具条恢复", async ({ page }) => {
+  test("[FR-012] 场景 5：取消 ⇒ WS 关闭且未收到 input_done；半成品丢弃、已插入保留、工具条恢复", async ({ page }) => {
     const 后端 = await 挂假语音后端(page)
     await 准备页面(page, { voice: true })
     // 同场景 4：先把光标放进编辑器，才能验证「已插入的 final 保留」。
@@ -369,7 +369,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     expect(后端.文本帧.includes(JSON.stringify({ type: "input_done" }))).toBe(false)
   })
 
-  test("场景 6a：关闭码 4429 ⇒ 提示 busy（T015 映射）；页面不崩", async ({ page }) => {
+  test("[FR-032] 场景 6a：关闭码 4429 ⇒ 提示 busy（T015 映射）；页面不崩", async ({ page }) => {
     const 页面异常: string[] = []
     page.on("pageerror", (error) => 页面异常.push(error.message))
     const 后端 = await 挂假语音后端(page)
@@ -391,7 +391,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     expect(页面异常).toEqual([])
   })
 
-  test("场景 6b：1011 模拟 1006/异常断开 ⇒ 提示 network；页面不崩", async ({ page }) => {
+  test("[FR-035] 场景 6b：1011 模拟 1006/异常断开 ⇒ 提示 network；页面不崩", async ({ page }) => {
     const 页面异常: string[] = []
     page.on("pageerror", (error) => 页面异常.push(error.message))
     const 后端 = await 挂假语音后端(page)

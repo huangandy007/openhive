@@ -51,7 +51,7 @@ function 切块(samples: Float32Array, size: number): Float32Array[] {
 }
 
 describe("冻结格式字面量", () => {
-  test("16kHz、40ms 一帧 = 640 samples = 1280 bytes", () => {
+  test("[FR-003] 16kHz、40ms 一帧 = 640 samples = 1280 bytes", () => {
     expect(TARGET_SAMPLE_RATE).toBe(16000)
     expect(FRAME_SAMPLES).toBe(640)
     expect(FRAME_BYTES).toBe(1280)
@@ -59,7 +59,7 @@ describe("冻结格式字面量", () => {
 })
 
 describe("downsample", () => {
-  test("48k 正弦降到 16k：采样点数、频率、幅度都在容差内", () => {
+  test("[FR-004] 48k 正弦降到 16k：采样点数、频率、幅度都在容差内", () => {
     const input = 正弦(48000)
     const output = downsample(input, 48000, 16000)
 

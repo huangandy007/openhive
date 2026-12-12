@@ -142,12 +142,12 @@ if (compose) {
   const stt = serviceBlock(compose, "stt-server")
   expect(stt !== null, COMPOSE, "存在 services.stt-server 段")
   if (stt !== null) {
-    expect(!/^\s+ports\s*:/m.test(stt), COMPOSE, "stt-server 段内不写 ports:（不发布宿主端口）")
+    expect(!/^\s+ports\s*:/m.test(stt), COMPOSE, "[FR-026][FR-058] stt-server 段内不写 ports:（不发布宿主端口）")
     expect(/^\s+secrets\s*:/m.test(stt), COMPOSE, "stt-server 段挂载 secrets:")
     expect(
       /image:\s*openhive\/stt-server:9bd5e41c/.test(stt),
       COMPOSE,
-      "镜像为 openhive/stt-server:9bd5e41c",
+      "[FR-043] 镜像为 openhive/stt-server:9bd5e41c",
     )
     expect(
       /entrypoint:\s*\[\s*"\/bin\/sh"\s*,\s*"\/app\/entrypoint\.sh"\s*\]/.test(stt),
@@ -199,9 +199,28 @@ if (sttYaml) {
     ["limits.audio_queue_chunks", "64"],
     ["limits.audio_overflow_policy", "drop_oldest"],
   ]
+  // TDD-001 追溯：配置项对应的 FR 标签（只进断言消息，不参与判定）。
+  const FR_TAGS: Record<string, string> = {
+    "vad.kind": "[FR-051]",
+    "vad.model_path": "[FR-051]",
+    "vad.threshold": "[FR-051]",
+    "endpointing.pre_roll_ms": "[FR-051]",
+    "endpointing.min_silence_ms": "[FR-051]",
+    "endpointing.max_utterance_ms": "[FR-051]",
+    "backends.funasr.options.pool_workers": "[FR-052]",
+    "limits.max_sessions": "[FR-049][FR-053]",
+    "limits.max_session_seconds": "[FR-025]",
+    "limits.audio_queue_chunks": "[FR-050]",
+    "limits.audio_overflow_policy": "[FR-050]",
+  }
   for (const [key, want] of expected) {
     const got = values.get(key)
-    expect(got === want, STT_YAML, `${key} = ${want}${got === want ? "" : `（实得 ${got ?? "缺失"}）`}`)
+    const tag = FR_TAGS[key] ?? ""
+    expect(
+      got === want,
+      STT_YAML,
+      `${tag}${tag ? " " : ""}${key} = ${want}${got === want ? "" : `（实得 ${got ?? "缺失"}）`}`,
+    )
   }
   expect(
     !/^\s*auth\s*:/m.test(sttYaml),
@@ -214,7 +233,7 @@ if (sttYaml) {
 const CONF = "deploy/voice/nginx/templates/voice.conf.template"
 const conf = read(CONF)
 if (conf) {
-  expect(!/location\s+\/metrics\b/.test(conf), CONF, "不配置 location /metrics")
+  expect(!/location\s+\/metrics\b/.test(conf), CONF, "[FR-061] 不配置 location /metrics")
   expect(/map\s+\$http_origin\s+\$voice_origin_ok/.test(conf), CONF, "声明 map $http_origin $voice_origin_ok")
   expect(
     /"\$\{OPENHIVE_ORIGIN\}"\s+1;/.test(conf),
@@ -234,11 +253,11 @@ if (conf) {
   expect(
     /limit_req_zone\s+\$voice_user\s+zone=voice_req:10m\s+rate=10r\/m;/.test(conf),
     CONF,
-    "limit_req_zone 以 $voice_user（源自 cookie）为键",
+    "[FR-024] limit_req_zone 以 $voice_user（源自 cookie）为键",
   )
   expect(/limit_conn_status\s+429;/.test(conf), CONF, "limit_conn_status 429")
   expect(/limit_req_status\s+429;/.test(conf), CONF, "limit_req_status 429")
-  expect(/log_format\s+stt_meta\s+'/.test(conf), CONF, "定义 log_format stt_meta")
+  expect(/log_format\s+stt_meta\s+'/.test(conf), CONF, "[FR-027] 定义 log_format stt_meta")
   // nginx 在解析 log_format 时就编译其中的变量，未知变量会致 `nginx -t` 失败。
   // 因此 $openhive_user 必须先在 http 层注册（首处 auth_request_set）且早于 log_format。
   const userRegisteredAt = conf.indexOf("auth_request_set $openhive_user $upstream_http_x_user_id;")
@@ -256,7 +275,7 @@ if (conf) {
     expect(
       /proxy_pass\s+\$\{OPENHIVE_UPSTREAM\}\/openhive\/auth\/me;/.test(auth),
       CONF,
-      "/_auth 转发到 ${OPENHIVE_UPSTREAM}/openhive/auth/me",
+      "[FR-020] /_auth 转发到 ${OPENHIVE_UPSTREAM}/openhive/auth/me",
     )
     expect(/proxy_pass_request_body\s+off;/.test(auth), CONF, "/_auth 不透传请求体")
     expect(/proxy_set_header\s+Cookie\s+\$http_cookie;/.test(auth), CONF, "/_auth 透传 Cookie")
@@ -273,15 +292,15 @@ if (conf) {
     expect(
       /if\s*\(\$voice_origin_ok\s*=\s*0\)\s*\{\s*return\s+403;\s*\}/.test(stt),
       CONF,
-      "/stt/ 在 rewrite 阶段先判 Origin：if ($voice_origin_ok = 0) return 403",
+      "[FR-019] /stt/ 在 rewrite 阶段先判 Origin：if ($voice_origin_ok = 0) return 403",
     )
-    expect(/limit_conn\s+voice_conn\s+1;/.test(stt), CONF, "/stt/ limit_conn voice_conn 1")
+    expect(/limit_conn\s+voice_conn\s+1;/.test(stt), CONF, "[FR-023] /stt/ limit_conn voice_conn 1")
     expect(
       /limit_req\s+zone=voice_req\s+burst=5\s+nodelay;/.test(stt),
       CONF,
       "/stt/ limit_req zone=voice_req burst=5 nodelay",
     )
-    expect(/auth_request\s+\/_auth;/.test(stt), CONF, "/stt/ auth_request /_auth")
+    expect(/auth_request\s+\/_auth;/.test(stt), CONF, "[FR-018] /stt/ auth_request /_auth")
     expect(
       /auth_request_set\s+\$openhive_user\s+\$upstream_http_x_user_id;/.test(stt),
       CONF,
@@ -295,9 +314,9 @@ if (conf) {
     expect(
       /proxy_set_header\s+Authorization\s+"Bearer\s+\$\{STT_INTERNAL_TOKEN\}";/.test(stt),
       CONF,
-      "/stt/ 注入内部 Bearer（覆盖客户端值）",
+      "[FR-021] /stt/ 注入内部 Bearer（覆盖客户端值）",
     )
-    expect(/proxy_read_timeout\s+300s;/.test(stt), CONF, "/stt/ proxy_read_timeout 300s（半开兜底）")
+    expect(/proxy_read_timeout\s+300s;/.test(stt), CONF, "[FR-071] /stt/ proxy_read_timeout 300s（半开兜底）")
     expect(
       /access_log\s+\/var\/log\/nginx\/stt-access\.log\s+stt_meta;/.test(stt),
       CONF,
@@ -369,7 +388,7 @@ for (const rel of SCRIPTS) {
   if (!text) continue
   expect(!text.includes("\r"), rel, "LF 行尾（无 CR，Windows 上不写 CRLF）")
   expect(/^set -eu$/m.test(text), rel, "包含 set -eu")
-  expect(/\[ -n "\$TOKEN" \]/.test(text), rel, "token 为空则拒绝启动")
+  expect(/\[ -n "\$TOKEN" \]/.test(text), rel, "[FR-022] token 为空则拒绝启动")
   if (rel === "deploy/voice/entrypoint.sh") {
     expect(/TOKEN_FILE=\/run\/secrets\/stt_internal_token/.test(text), rel, "从 /run/secrets/stt_internal_token 读 token")
     expect(/export STT__AUTH__TOKENS=/.test(text), rel, "导出 STT__AUTH__TOKENS")
@@ -557,14 +576,14 @@ if (envExample) {
   expect(
     !/^\s*STT_INTERNAL_TOKEN\s*=/m.test(envExample),
     ENV_EXAMPLE,
-    "不含 STT_INTERNAL_TOKEN= 赋值（内部 token 不进 .env）",
+    "[FR-059] 不含 STT_INTERNAL_TOKEN= 赋值（内部 token 不进 .env）",
   )
 }
 
 const MODELS_MD = "deploy/voice/MODELS.md"
 const modelsMd = read(MODELS_MD)
 if (modelsMd) {
-  expect(modelsMd.includes("models.sha256"), MODELS_MD, "引用唯一哈希源 models.sha256")
+  expect(modelsMd.includes("models.sha256"), MODELS_MD, "[FR-048] 引用唯一哈希源 models.sha256")
   expect(
     !/\b[0-9a-f]{64}\b/.test(modelsMd),
     MODELS_MD,
