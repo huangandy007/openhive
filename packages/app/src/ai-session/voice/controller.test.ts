@@ -73,9 +73,14 @@ class FakeDocument {
     return this.监听.size
   }
 
+  /** 不改可见性、只派发一次 `visibilitychange`（用于「页面仍可见」的对照用例）。 */
+  派发() {
+    for (const 回调 of [...this.监听]) 回调()
+  }
+
   隐藏() {
     this.visibilityState = "hidden"
-    for (const 回调 of [...this.监听]) 回调()
+    this.派发()
   }
 }
 
@@ -1051,15 +1056,24 @@ describe("T015 边界：track.ended / visibilitychange / dispose", () => {
     expect(文档.监听数()).toBe(0)
   })
 
-  test("AudioContext 挂起但页面仍可见 → 不报错", async () => {
+  test("AudioContext 挂起但页面仍可见 → 不得报错（真的派发 visibilitychange）", async () => {
     const 文档 = new FakeDocument()
     const f = 建立({ document: 文档 as unknown as Document })
     await 到录音(f)
+    expect(文档.监听数()).toBe(1)
 
+    // 前提：页面可见（可见性来源缺省就是 visible），音频上下文被挂起；真的派发事件，
+    // 让用例走到 controller 的 hidden 判定，而不是只改状态属性空转（`LEARNINGS #005-18`）。
+    expect(文档.visibilityState).toBe("visible")
     f.上下文[0].挂起()
+    文档.派发()
 
     expect(f.controller.state()).toEqual({ phase: "recording" })
     expect(f.调用.onError).toEqual([])
+    expect(f.轨道.停止次数).toBe(0)
+    expect(f.上下文[0].关闭次数).toBe(0)
+    expect(f.ws().closeCalls).toBe(0)
+    expect(文档.监听数()).toBe(1)
 
     f.controller.cancel()
   })
