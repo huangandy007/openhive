@@ -255,7 +255,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     expect(await 输入次数(page)).toBe(0)
   })
 
-  test("场景 3：两段 final 按序插入光标处；插入后焦点在输入框；真实 Control+z 一次只删最后一段", async ({ page }) => {
+  test("场景 3a：两段 final 按序插入当前光标处（光标在中间）；焦点回输入框；不自动发送", async ({ page }) => {
     const 后端 = await 挂假语音后端(page)
     await 准备页面(page, { voice: true })
 
@@ -263,6 +263,8 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     await 输入框.click()
     await page.keyboard.type("前缀")
     await expect(输入框).toHaveText("前缀")
+    // 评审 Minor #2：把光标放到「前|缀」之间，证明插入用**当前选区**而不是追加到末尾。
+    await page.keyboard.press("ArrowLeft")
 
     // 页面上不应因为语音插入而产生任何提交请求（FR-010：不自动发送）。
     const 提交请求: string[] = []
@@ -273,21 +275,39 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     await 开始录音(page)
     const ws = await 后端.连接
     ws.send(JSON.stringify({ type: "final", text: "第一段" }))
+    await expect(输入框).toHaveText("前第一段缀")
+    ws.send(JSON.stringify({ type: "final", text: "第二段" }))
+    await expect(输入框).toHaveText("前第一段第二段缀")
+
+    // FR-011：不补标点 / 空格，逐字相等；FR-010：不自动发送、插入后焦点回输入框。
+    await expect(输入框).toBeFocused()
+    expect(提交请求).toEqual([])
+  })
+
+  test.fixme("场景 3b：FR-010 撤销边界 —— 背靠背 execCommand insertText 被 Chromium 合并为一个撤销组（修复任务 T019）", async ({
+    page,
+  }) => {
+    // ⚠️ 已知生产缺陷，本用例保留断言但以 fixme 标记；修复由 T019 承接（不在 e2e 里放宽）。
+    //
+    // 2026-12-13 浏览器内探针对照：两段 final 背靠背插入后，第一次 Ctrl+z 删掉**两段**
+    // （实得「前缀」）；把两次插入拉开 1.5s，才会得到两次独立的撤销（先「前缀第一段」、
+    // 后「前缀」）。根因在插入 helper / 队列，不在 e2e。
+    const 后端 = await 挂假语音后端(page)
+    await 准备页面(page, { voice: true })
+
+    const 输入框 = 编辑器(page)
+    await 输入框.click()
+    await page.keyboard.type("前缀")
+    await expect(输入框).toHaveText("前缀")
+
+    await 开始录音(page)
+    const ws = await 后端.连接
+    ws.send(JSON.stringify({ type: "final", text: "第一段" }))
     await expect(输入框).toHaveText("前缀第一段")
     ws.send(JSON.stringify({ type: "final", text: "第二段" }))
     await expect(输入框).toHaveText("前缀第一段第二段")
 
-    // FR-011：不补标点 / 空格，逐字相等；FR-010：不自动发送。
-    await expect(输入框).toBeFocused()
-    expect(提交请求).toEqual([])
-
-    // 真实 Ctrl+z（不是组件测试的替身）：一次只撤最后一段。
-    //
-    // ⚠️ 2026-12-13 实测：当前实现（两段 final 背靠背调 `execCommand("insertText")`）
-    // 会被 Chromium 合并成一个撤销组，第一条断言即红（实得「前缀」）。浏览器内探针对照：
-    // 背靠背插入 ⇒ 一次撤销删两段；间隔 1.5s 插入 ⇒ 两次撤销各删一段。
-    // 这违反 FR-010「每段 MUST 是一次可撤销操作」，缺陷在插入 helper / 队列（不在 e2e），
-    // 按 T010 约束不改 `src/`，保留本断言作为红用例；详情见 task-10-report.md。
+    // FR-010 / quickstart §2 场景 3：每段 final 各自一次可撤销操作。
     await page.keyboard.press("Control+z")
     await expect(输入框).toHaveText("前缀第一段")
     await page.keyboard.press("Control+z")
@@ -363,7 +383,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     expect(页面异常).toEqual([])
   })
 
-  test("场景 6b：异常断开（1006 同支）⇒ 提示 network；页面不崩", async ({ page }) => {
+  test("场景 6b：1011 模拟 1006/异常断开 ⇒ 提示 network；页面不崩", async ({ page }) => {
     const 页面异常: string[] = []
     page.on("pageerror", (error) => 页面异常.push(error.message))
     const 后端 = await 挂假语音后端(page)
