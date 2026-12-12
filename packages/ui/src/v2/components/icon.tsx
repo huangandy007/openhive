@@ -220,6 +220,13 @@ const icons = {
     viewBox: "0 0 16 16",
     body: `<circle cx="4" cy="5.4" r="1.1" fill="currentColor"/><path d="M7.2 5.4H14" stroke="currentColor" stroke-linecap="round"/><circle cx="4" cy="10.6" r="1.1" fill="currentColor"/><path d="M7.2 10.6H14" stroke="currentColor" stroke-linecap="round"/>`,
   },
+  // openhive 定制 · 【同步上游时保留】（025 T006，2026-12-12）：语音输入按钮要麦克风图形，
+  // 上游表里没有（名字不在表里时 `Icon` 静默回退 plus，按钮看着像「新建」）。
+  // 只追加键，不改表结构（项目第一号约束：最小化合并冲突）。
+  microphone: {
+    viewBox: "0 0 16 16",
+    body: `<rect x="5.7" y="1.6" width="4.6" height="7.6" rx="2.3" stroke="currentColor"/><path d="M3.4 7.8V8.4C3.4 10.94 5.46 13 8 13C10.54 13 12.6 10.94 12.6 8.4V7.8M8 13V14.5M5.9 14.5H10.1" stroke="currentColor" stroke-linecap="round"/>`,
+  },
 }
 
 const spriteID = "opencode-v2-icon-sprite"
