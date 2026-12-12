@@ -473,23 +473,34 @@ const VOICE_AUTH_HEADER = "x-openhive-voice-auth"
 const SHA256_HEX = /^[0-9a-f]{64}$/
 
 /**
- * 从 `Cookie` 头取**原始（未解码）**的具名值；没有则为 `undefined`。
+ * 从 `Cookie` 头按 **nginx 的解析语义**取具名值：
  *
- * 为什么不复用 `UserIdentity.cookieValue`：那个函数会把整个值 `decodeURIComponent`
- * （内核身份门需要解码后的令牌），而这里要判的恰恰是**原始文本**——`%61` 与 `a` 解码后
- * 相同，nginx 却按原始 cookie 分桶。解析规则与它保持一致（按名找、无 `=` 的段跳过），
- * 这份小的重复是为「原始文本」这个唯一差异付出的代价（`#002-06` 记在案）。
+ * - 名字**大小写不敏感**（nginx 用 `ngx_strncasecmp`）；
+ * - 段首允许空格（nginx 跳过 `' '`，不跳 `\t`）；
+ * - **值不做 trim、不做解码**（nginx 的 `$cookie_*` 原样包含尾随空白与 `%xx`）。
+ *
+ * 出现 0 个或多于 1 个匹配（含空值）都返回 `undefined`。后者 fail-closed：nginx 取**第一个**
+ * 匹配，内核若取了另一个，限流键与验签对象就不是同一个桶。
+ *
+ * 为什么不复用 `UserIdentity.cookieValue`：它做 trim ＋ `decodeURIComponent`，两者都会把
+ * 「nginx 眼里不同的桶」折叠成同一个串（`#002-06` 记在案：这份解析只服务原始文本这一件事）。
  */
 function rawCookieValue(header: string | undefined, name: string) {
   if (!header) return undefined
+  const wanted = name.toLowerCase()
+  let found: string | undefined
+  let matches = 0
   for (const part of header.split(";")) {
-    const separator = part.indexOf("=")
+    let start = 0
+    while (start < part.length && part[start] === " ") start++
+    const rest = part.slice(start)
+    const separator = rest.indexOf("=")
     if (separator === -1) continue
-    if (part.slice(0, separator).trim() !== name) continue
-    const raw = part.slice(separator + 1).trim()
-    return raw.length > 0 ? raw : undefined
+    if (rest.slice(0, separator).toLowerCase() !== wanted) continue
+    matches++
+    found = rest.slice(separator + 1)
   }
-  return undefined
+  return matches === 1 ? found : undefined
 }
 
 /**
@@ -501,46 +512,36 @@ function rawCookieValue(header: string | undefined, name: string) {
  * 为什么必须验：限流键是 cookie（`nginx-security.md` §2/§4）。不验的话，脚本每次握手换一个随机
  * uid 就换一个限流桶，「每用户 1 路 / 10 次每分钟」全部绕过。
  *
- * `value` 是**原始（未解码）**的 cookie 文本（`rawCookieValue`），不是解码后的串：
- * 限流键是原始 cookie，任何「解码后合法、原文不同」的写法都必须拒绝。
+ * `value` 是**原始（未解码、未 trim）**的 cookie 文本（`rawCookieValue`）。
  *
- * 比较分两步：**先过规范形闸**（HMAC 段原始文本恰好 64 位小写十六进制），再用
- * `timingSafeEqual` 比同长度 Buffer。规范形闸不能省：`Buffer.from(x, "hex")` 大小写不敏感、
- * 遇非法字符即截断，只比 Buffer 会让 `<合法hmac>zz` / 全大写 / 尾部 `%20` 都通过；
- * 而 `%61` 这类百分号重编码解码后仍是合法 `a`，所以闸必须判**原文**——nginx 按原文分桶，
- * 每个写法都会被当成不同用户、各占一个桶，限流因此可无限绕过。
+ * 判据：**原始值必须与规范值 `encodeURIComponent(policeNo) + "." + hmac` 逐字节相等**。
+ * nginx 不解码也不去空白，任何「解码/去空白后相同、原文不同」的写法都是另一个限流桶，
+ * 必须拒绝。前缀逐字节比较 + HMAC 段规范形闸 + `timingSafeEqual` 合起来等价于整串逐字节相等，
+ * 且最后一步仍是恒定时间（不把 HMAC 当预言机）。
  */
 function uidMatches(value: string | undefined, policeNo: string, secret: string) {
   // ① cookie 缺失 / 空串 ⇒ 认不出。
   if (!value) return false
 
-  // ② 按**最后一个** `.` 拆分（HMAC 十六进制串不含 `.`）。前段是**原始**编码文本，
-  //    `decodeURIComponent` 后与当前会话警号比较：前缀允许 `encodeURIComponent(policeNo)`
-  //    的合法编码（含 `%2E` / 大写十六进制），只要求解码结果一致。
+  // ② 当前会话没有警号 ⇒ 签不出可比的期望值（与 `features.voice` 同一前提，fail-closed）。
+  if (policeNo.length === 0) return false
+
+  // ③ 按**最后一个** `.` 拆分（HMAC 十六进制串不含 `.`）。前缀必须是
+  //    `encodeURIComponent(policeNo)` 的**原样输出**：`%30…` 这类重编码解码后虽相同，
+  //    nginx 却按原文分桶，放行它等于再送一个新桶。不做 decode 后比较。
   const separator = value.lastIndexOf(".")
   if (separator <= 0 || separator === value.length - 1) return false
-  let rawPoliceNo: string
-  try {
-    rawPoliceNo = decodeURIComponent(value.slice(0, separator))
-  } catch {
-    // 畸形的百分号编码：拆不出警号 ⇒ 拒绝（不在这里编一句「编码坏了」）。
-    return false
-  }
+  if (value.slice(0, separator) !== encodeURIComponent(policeNo)) return false
+
+  // ④ HMAC 段必须是规范形：64 位小写十六进制。`Buffer.from(x, "hex")` 大小写不敏感、
+  //    遇非法字符即截断，只比 Buffer 会放行 `<合法hmac>zz` / 全大写 / 尾部 `%20` / `%61`。
   const actual = value.slice(separator + 1)
-
-  // ③ 当前会话没有警号 ⇒ 签不出可比的期望值（与 `features.voice` 同一前提，fail-closed）。
-  if (policeNo.length === 0) return false
   const expected = uidHmac(secret, policeNo)
-
-  // ④ 规范形闸判**原始文本**，再做恒定时间比较。sha256 十六进制恒为 64 位小写；
-  //    `Buffer.from(x, "hex")` 大小写不敏感、遇非法字符即截断，只比 Buffer 会放行
-  //    `<合法hmac>zz` / 全大写 / 尾部 `%20` / `%61` 重编码。
   if (actual.length !== expected.length) return false
   if (!SHA256_HEX.test(actual)) return false
-  if (!timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"))) return false
 
-  // ⑤ HMAC 合法还不够：它必须正是**当前会话这个警号**的签名（挡住「拿乙的合法 uid 当甲的桶」）。
-  return rawPoliceNo === policeNo
+  // ⑤ 恒定时间比较（HMAC 是秘密派生值，不逐字节短路）。
+  return timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"))
 }
 
 /**

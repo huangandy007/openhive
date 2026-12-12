@@ -778,9 +778,9 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
     () =>
       withAccount(async ({ gateway }) => {
         const cookie = cookieOf(await signIn(gateway))
-        // 这不是「伪造 hmac」：值是服务端真的会为乙签出的那个。但它也不是靠「前段警号不符」
-        // 被拦下的——期望值是对**当前会话警号**算的，所以它在 **HMAC 比较处**就已被拒；
-        // 末尾的 `rawPoliceNo === policeNo` 只是纵深防御（攻击者不知道密钥，造不出这种情况）。
+        // 这不是「伪造 hmac」：值是服务端真的会为乙签出的那个。Fix round 3 起，前缀必须与
+        // `encodeURIComponent(当前会话警号)` **逐字节相等**，所以它在前缀闸就被拒；
+        // HMAC 的恒定时间比较仍是从「前缀已相同」之后守护值的最后一道。
         const other = uidValueOf(OTHER_POLICE_NO)
 
         const response = await Effect.runPromise(
@@ -897,11 +897,12 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
   )
 
   test(
-    "FR-023 内部头 + 警号前缀的合法百分号编码 ⇒ 200（只要求 HMAC 段是原文规范形）",
+    "FR-023 内部头 + 警号前缀被百分号重编码（%30…）⇒ 401 —— nginx 不解码，原文才是唯一规范形",
     () =>
       withAccount(async ({ gateway }) => {
         const cookie = cookieOf(await signIn(gateway))
-        // 前缀允许 `encodeURIComponent(policeNo)` 的合法编码：解码后与当前会话警号一致即可。
+        // 解码后与当前会话警号一致，但原文不是 `encodeURIComponent(policeNo)` 的输出：
+        // nginx 按原文分桶，放行它等于再送一个新桶。
         const 编码警号 = POLICE_NO.split("").map((c) => `%${c.charCodeAt(0).toString(16)}`).join("")
         const uid = `${编码警号}.${hmacOf(POLICE_NO)}`
 
@@ -911,8 +912,52 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
           }),
         )
 
-        expect(response.status).toBe(200)
-        expect(namedCookie(response, UID_COOKIE_NAME)).toContain(hmacOf(POLICE_NO))
+        expect(response.status).toBe(401)
+        expect(namedCookie(response, UID_COOKIE_NAME)).toBeUndefined()
+      }),
+    30_000,
+  )
+
+  test(
+    "FR-023 内部头 + uid 值带尾随空格或前置制表符 ⇒ 401 —— nginx 把空白原样计入限流键",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        const uid = uidValueOf(POLICE_NO)
+        // ⚠️ 末尾补一个哑段：Fetch `Headers` 会 trim **整条头**的首尾空白，若把空格放在头末尾，
+        // 它根本到不了处理器；放进 `;` 之前才等价于 nginx 从原始请求里看到的值。
+        const 请求 = (raw: string) =>
+          Effect.runPromise(
+            gateway(ME, {
+              headers: { Cookie: `${cookie}; ${UID_COOKIE_NAME}=${raw}; x=y`, [VOICE_AUTH_HEADER]: "1" },
+            }),
+          )
+
+        // 值两端**不做 trim**：尾随空格、前置制表符都是 nginx 限流键的一部分。
+        // 两边都先取下实得再一起断言——否则第一条失败会遮住第二条的证据。
+        const 尾随空格 = (await 请求(`${uid} `)).status
+        const 前置制表符 = (await 请求(`\t${uid}`)).status
+        expect({ 尾随空格, 前置制表符 }).toEqual({ 尾随空格: 401, 前置制表符: 401 })
+      }),
+    30_000,
+  )
+
+  test(
+    "FR-023 内部头 + cookie 名大小写不敏感出现多个同名 ⇒ 401（含空值，fail-closed）",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        const uid = uidValueOf(POLICE_NO)
+        const 请求 = (extra: string) =>
+          Effect.runPromise(
+            gateway(ME, { headers: { Cookie: `${cookie}; ${extra}; ${UID_COOKIE_NAME}=${uid}`, [VOICE_AUTH_HEADER]: "1" } }),
+          )
+
+        // nginx 用 `ngx_strncasecmp` 取第一个匹配 ⇒ 同名变体让它与内核认定的桶不一致；
+        // 多于一个匹配（无论大小写、无论空值）一律 fail-closed。
+        const 有值变体 = (await 请求("OpenHive_Uid=zzz")).status
+        const 空值变体 = (await 请求("OpenHive_Uid=")).status
+        expect({ 有值变体, 空值变体 }).toEqual({ 有值变体: 401, 空值变体: 401 })
       }),
     30_000,
   )
