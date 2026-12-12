@@ -78,7 +78,7 @@ nginx 的 `/_auth` 子请求会带内部头 `X-Openhive-Voice-Auth: 1`。内核�
     取 cookie openhive_uid → 拆成 <policeNo>.<hmac>
     期望值 = hex(hmacSha256(jwtSecret, 当前会话身份.policeNo))
     cookie 缺失 / 拆分失败 / HMAC 不符 / policeNo 与当前会话不符 / 当前会话 policeNo 为空
-        ⇒ 401（不返回 identity，不重发 cookie）
+        ⇒ 401（不返回 identity，不重发 openhive_uid；既有身份中间件对会话 cookie 的续期不受影响）
     相符 ⇒ 继续正常返回（并照常续期 cookie）
 否则（普通 /me）:
     忽略 openhive_uid 的取值，正常返回并按当前身份重发 cookie
@@ -90,6 +90,9 @@ nginx 的 `/_auth` 子请求会带内部头 `X-Openhive-Voice-Auth: 1`。内核�
   规范形闸不能省：`Buffer.from(hex, "hex")` 遇非法字符会截断且大小写不敏感，`<hmac>zz`、全大写、
   尾部 `%20` 都能解码出相同字节而通过比较——而 nginx 限流键是**原始 cookie 字符串**，
   每个变体都是一个新桶，同一合法用户即可无限分裂限流桶。
+  **校验必须作用于原始（未解码）cookie 文本**：HMAC 段原文须匹配 `^[0-9a-f]{64}$`；
+  若校验解码后的值，`%61` 这类百分号重编码会解码回合法十六进制，而 nginx 看到的是新原始串，
+  仍可分裂限流桶。前缀（policeNo）可 `decodeURIComponent` 后与当前会话比较。
 - **不改变既有调用语义**：普通 `/me` 不因 cookie 缺失/过期而 401（否则旧浏览器/首次访问全红）；
   只有带内部头的子请求才 fail-closed。
 - **不设第二种身份来源**：仍以会话 Cookie（JWT）判定身份；`openhive_uid` 只回答
