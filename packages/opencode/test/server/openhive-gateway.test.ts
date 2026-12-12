@@ -1045,6 +1045,62 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
     30_000,
   )
 
+  /**
+   * 计数闸回归护栏：**首个匹配本身合法**时也必须数「多于一个」。
+   *
+   * 只取第一个匹配的实现（`>= 1` 版）在这里会拿规范值放行——而 nginx 仍取第一个匹配当
+   * 限流键；只要头里还有第二个同名 cookie，分桶就可能与验签对象不一致（后续同名段的值
+   * 由客户端控制），因此「恰好一个匹配」是唯一可接受形态。
+   */
+  test(
+    "FR-023 内部头 + 同名重复（首个匹配也合法）⇒ 401 —— 计数闸回归护栏",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        const uid = uidValueOf(POLICE_NO)
+
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            headers: {
+              Cookie: `${cookie}; ${UID_COOKIE_NAME}=${uid}; ${UID_COOKIE_NAME}=${uid}`,
+              [VOICE_AUTH_HEADER]: "1",
+            },
+          }),
+        )
+
+        expect(response.status).toBe(401)
+        expect(response.headers.get("x-user-id")).toBeNull()
+        expect(namedCookie(response, UID_COOKIE_NAME)).toBeUndefined()
+      }),
+    30_000,
+  )
+
+  /**
+   * 更狠的同款：首个匹配合法、后面跟着伪造同名。取第一个的实现会 200，
+   * 但「存在多个同名」本身已说明限流键与验签对象不可判等，必须 fail-closed。
+   */
+  test(
+    "FR-023 内部头 + 首个匹配合法、后随伪造同名 ⇒ 401 —— 计数闸回归护栏",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            headers: {
+              Cookie: `${cookie}; ${UID_COOKIE_NAME}=${uidValueOf(POLICE_NO)}; ${UID_COOKIE_NAME}=zzz`,
+              [VOICE_AUTH_HEADER]: "1",
+            },
+          }),
+        )
+
+        expect(response.status).toBe(401)
+        expect(response.headers.get("x-user-id")).toBeNull()
+        expect(namedCookie(response, UID_COOKIE_NAME)).toBeUndefined()
+      }),
+    30_000,
+  )
+
   test(
     "FR-023 内部头 + 快到点会话 + 缺 uid ⇒ 401；会话续期属预期，但不重发 uid",
     () =>
