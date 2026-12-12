@@ -84,15 +84,18 @@ nginx 的 `/_auth` 子请求会带内部头 `X-Openhive-Voice-Auth: 1`。内核�
     忽略 openhive_uid 的取值，正常返回并按当前身份重发 cookie
 ```
 
-- **恒定时间比较**：先做**规范形闸**——实际值必须是恰 64 位小写十六进制（`^[0-9a-f]{64}$`），
-  与期望值**字符串**长度不等或含非规范字符 ⇒ 直接 401；再转同长度 Buffer 用 `crypto.timingSafeEqual` 比较；
-  不做逐字符短路比较（避免把 HMAC 当预言机）。
-  规范形闸不能省：`Buffer.from(hex, "hex")` 遇非法字符会截断且大小写不敏感，`<hmac>zz`、全大写、
-  尾部 `%20` 都能解码出相同字节而通过比较——而 nginx 限流键是**原始 cookie 字符串**，
-  每个变体都是一个新桶，同一合法用户即可无限分裂限流桶。
-  **校验必须作用于原始（未解码）cookie 文本**：HMAC 段原文须匹配 `^[0-9a-f]{64}$`；
-  若校验解码后的值，`%61` 这类百分号重编码会解码回合法十六进制，而 nginx 看到的是新原始串，
-  仍可分裂限流桶。前缀（policeNo）可 `decodeURIComponent` 后与当前会话比较。
+- **原始值必须与规范值逐字节相等**（这是「不可分裂」的唯一可靠判据）：
+  `rawCookieValue` 取原始 Cookie 头文本后，**不做 trim、不做任何解码**；要求
+  `raw === encodeURIComponent(当前警号) + "." + hex(hmacSha256(jwtSecret, 当前警号))`，
+  否则 401。在此基础上再做 HMAC 段的 `^[0-9a-f]{64}$` 规范形闸与 `crypto.timingSafeEqual`
+  （不做逐字符短路比较，避免把 HMAC 当预言机）。
+  理由（均按 nginx 1.27.0 源码核实）：
+  - nginx 的 `$cookie_<name>` 对**原始** Cookie 头取值，不做百分号解码，尾随空格原样进值；
+    网关若 trim 或解码后再判，`<hmac> `、`%61` 等变体在 nginx 侧是新桶。
+  - `Buffer.from(hex, "hex")` 遇非法字符截断且大小写不敏感，`<hmac>zz`、全大写都能解码出相同字节。
+  - nginx 的 cookie **名匹配大小写不敏感**且取**第一个**匹配；网关也须按大小写不敏感查找，
+    且若存在任何大小写变体同名 cookie（无论值是否合法）⇒ 401（fail-closed），
+    否则攻击者可让 nginx 用 `OpenHive_Uid=zzz` 分桶、网关读后面的规范值。
 - **不改变既有调用语义**：普通 `/me` 不因 cookie 缺失/过期而 401（否则旧浏览器/首次访问全红）；
   只有带内部头的子请求才 fail-closed。
 - **不设第二种身份来源**：仍以会话 Cookie（JWT）判定身份；`openhive_uid` 只回答
