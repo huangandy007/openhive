@@ -179,7 +179,7 @@ bun deploy/voice/smoke.ts --url wss://<域>/stt/ws/transcribe?model=paraformer-z
 判据：5 路均收到 `final`；`stt_audio_dropped_total` 增量 0；p95 定稿延迟记录在案。
 20 路与 40 路属 M2（目标硬件），本机**不造假数据**。
 
-### 3.6 M1 验收记录（2026-12-13，本机）
+### 3.6 M1 验收记录（2026-12-13 追加记录，本机）
 
 > 本机是 Windows，**无 docker / 无 nginx**，也没有目标机与 5–10 名试点账号。因此 M1 的**运行期项全部记「未跑」**，
 > 未跑原因与目标机命令写在「实际」列。本机只真跑了静态门禁与假麦克风 e2e；按 `LEARNINGS #003-03` 三类结论
@@ -200,7 +200,7 @@ bun deploy/voice/smoke.ts --url wss://<域>/stt/ws/transcribe?model=paraformer-z
 | 项 | 期望 | 实际 | 结论 |
 |---|---|---|---|
 | M1 前置：目标机 + 试点账号 | Linux + docker + nginx；5–10 名已登录试点账号与合法 Cookie | 本机 Windows，无 docker/nginx；无目标机、无试点账号 | 未跑 |
-| `check.sh` 11 项矩阵（契约 §6） | 11 项逐项 PASS（第 4 项内部 4401 允许人工/SKIP；第 11 项无 `KERNEL_URL` 记 SKIP），退出码 0；任一 FAIL ⇒ 非 0 | 本机只跑 `sh -n`（退出码 0）与静态断言（121 项全过）；11 项运行判据**未执行**。目标机命令：`bash deploy/voice/check.sh`（env 见 `deploy/voice/README.md §3`） | 未跑 |
+| `check.sh` 11 项矩阵（契约 §6） | 11 项逐项 PASS；第 4 项内部 4401 需人工/wscat 观测，第 11 项必须设 `KERNEL_URL` 实跑 PASS——两项的 SKIP 只代表未跑，**不计入全过**；退出码 0；任一 FAIL ⇒ 非 0 | 本机只跑 `sh -n`（退出码 0）与静态断言（121 项全过）；11 项运行判据**未执行**。目标机命令：`bash deploy/voice/check.sh`（env 见 `deploy/voice/README.md §3`） | 未跑 |
 | §3.4 真实听写与隔离 9 步 | 9 步全过（听写落字、撤销只删末段、第二路繁忙、停容器主业务正常、env=0/1 按钮消失/恢复、healthz/readyz、外机直连失败、审计仅元数据且无落盘/无文字） | 需已部署前门 + 浏览器麦克风 + 试点账号；本机无栈、无账号。目标机按 §3.4 表逐项执行 | 未跑 |
 | 5 路冒烟（§3.5） | 5 路均收到 `final`；`stt_audio_dropped_total` 增量 0；p95 定稿延迟记录在案；退出码 0 | 本机只跑 `smoke.ts --dry`（退出码 0，仅打印计划）；真实 5 路未执行。目标机见 `deploy/voice/README.md §4` | 未跑 |
 | 一级回滚：`OPENHIVE_VOICE_ENABLED=0` + 重启内核 + 刷新 | 麦克风按钮消失；文本输入/会话/案件分析零影响 | 需目标机内核重启。本机仅有假麦克风 e2e 覆盖「`features.voice=false` ⇒ 按钮不渲染」（属第 2 层，不是实栈回滚演练） | 未跑 |

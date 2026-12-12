@@ -187,8 +187,11 @@ bun deploy/voice/smoke.ts --dry
 ### 7.3 判据
 
 - **红**：`check.sh` / `smoke.ts` 任一失败退出码非 0；9 步或回滚演练任一失败即 M1 不通过。
-- **绿**：`check.sh` 11 项全过（第 4 项内部 4401 允许人工/SKIP、第 11 项无 `KERNEL_URL` 允许 SKIP）＋ 5 路冒烟成功
-  （均收到 `final`、`stt_audio_dropped_total` 增量 0）＋ 9 步全过 ＋ 一级/二级回滚演练通过。
+- **绿**：`check.sh` 11 项全过——**第 11 项必须设 `KERNEL_URL` 实跑 PASS 才计绿；SKIP 只代表未跑，不计入全过**
+  （契约 §6：第 11 项是回归门禁，未过不得上线，FR-057）；第 4 项内部 4401 需人工/wscat 观测，同样**不计入脚本自动全过**。
+  另需 5 路冒烟成功（均收到 `final`、`stt_audio_dropped_total` 增量 0）＋ 9 步全过 ＋ 一级/二级回滚演练通过。
+- **合成音频口径**：`smoke.ts` 用合成音频可能不触发 VAD（`final=0`）时仍 exit 0；这**不等同**绿判据满足，
+  听写是否可用须以 §3.4 第 1 步的人工听写结果为准。
 
 **本机实跑（2026-12-13，运行期项未跑）**：`bun deploy/voice/assert-assets.ts` 121 项全过；
 `sh -n deploy/voice/check.sh`、`bun deploy/voice/smoke.ts --dry` 退出码 0；假麦克风 e2e
