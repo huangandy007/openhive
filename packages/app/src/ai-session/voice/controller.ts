@@ -313,7 +313,11 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       }
       node.connect(audio.destination)
     } catch {
-      if (epoch === myEpoch) fail(VOICE_ERROR.network)
+      // 迟到的 rejection 只在「同一会话、且仍在录音」时才算断流。
+      // 不能只比 epoch：fail/finish/finishRecording 都不推进 epoch（finishRecording 更不能推进，
+      // 否则 finalizing 期间收不到本会话的 final / session.closed）；状态已离开 recording 时
+      // 再 fail 会把 finalizing 改写成 error、重复调 onError，或把 idle 推回 error。
+      if (epoch === myEpoch && phase === "recording") fail(VOICE_ERROR.network)
     }
   }
 

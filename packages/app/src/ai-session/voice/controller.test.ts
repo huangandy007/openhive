@@ -87,10 +87,20 @@ class FakeContext {
   关闭次数 = 0
   音源数 = 0
   destination = {}
-  audioWorklet = {
-    addModule: async (url: string) => {
-      this.模块地址.push(url)
-    },
+  /** `deferModule` 时由用例手动 resolve/reject，用来制造「addModule 迟到 rejection」。 */
+  模块: { resolve: () => void; reject: (reason?: unknown) => void } | undefined
+  audioWorklet: { addModule: (url: string) => Promise<void> }
+
+  constructor(挂起模块 = false) {
+    this.audioWorklet = {
+      addModule: (url) => {
+        this.模块地址.push(url)
+        if (!挂起模块) return Promise.resolve()
+        return new Promise<void>((resolve, reject) => {
+          this.模块 = { resolve, reject }
+        })
+      },
+    }
   }
 
   createMediaStreamSource(_stream: MediaStream) {
@@ -141,6 +151,8 @@ afterEach(() => {
 interface 建立选项 {
   deny?: boolean
   deferMedia?: boolean
+  /** 让 `audioWorklet.addModule` 挂起，用例随后手动 resolve/reject。 */
+  deferModule?: boolean
   now?: () => number
 }
 
@@ -180,7 +192,7 @@ function 建立(选项: 建立选项 = {}) {
       return socket as unknown as WebSocket
     },
     createAudioContext: () => {
-      const context = new FakeContext()
+      const context = new FakeContext(选项.deferModule === true)
       上下文.push(context)
       return context as unknown as AudioContext
     },
@@ -307,6 +319,20 @@ describe("状态迁移", () => {
     expect(f.调用.getUserMedia).toBe(1)
     expect(f.调用.createWebSocket).toBe(1)
 
+    f.controller.cancel()
+  })
+
+  test("重入被拒：requesting_permission 时再次 toggle 不重复请求授权", async () => {
+    const f = 建立({ deferMedia: true })
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("requesting_permission")
+
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("requesting_permission")
+    expect(f.调用.getUserMedia).toBe(1)
+
+    f.解开授权()
+    await 排空()
     f.controller.cancel()
   })
 
@@ -525,29 +551,32 @@ describe("下行事件", () => {
 describe("资源释放与 epoch", () => {
   test("cancel 不发 input_done；track/ctx/WS 各停一次，重复 cancel 幂等", async () => {
     // 计时器 spy 要在握手开始前装上：open 时清握手超时、收尾时清计时器，各一次。
+    // 用 try/finally 还原：断言中途失败也不能把 spy 泄漏到后续用例。
     const 清间隔 = vi.spyOn(globalThis, "clearInterval")
     const 清超时 = vi.spyOn(globalThis, "clearTimeout")
-    const f = 建立()
-    await 到录音(f)
-    const socket = f.ws()
+    try {
+      const f = 建立()
+      await 到录音(f)
+      const socket = f.ws()
 
-    f.controller.cancel()
-    expect(f.controller.state()).toEqual({ phase: "idle" })
-    expect(socket.sent).toEqual([])
-    expect(f.轨道.停止次数).toBe(1)
-    expect(f.上下文[0].关闭次数).toBe(1)
-    expect(socket.closeCalls).toBe(1)
+      f.controller.cancel()
+      expect(f.controller.state()).toEqual({ phase: "idle" })
+      expect(socket.sent).toEqual([])
+      expect(f.轨道.停止次数).toBe(1)
+      expect(f.上下文[0].关闭次数).toBe(1)
+      expect(socket.closeCalls).toBe(1)
 
-    f.controller.cancel()
-    expect(f.轨道.停止次数).toBe(1)
-    expect(f.上下文[0].关闭次数).toBe(1)
-    expect(socket.closeCalls).toBe(1)
-    // 握手定时器与计时器各清一次。
-    expect(清间隔).toHaveBeenCalledTimes(1)
-    expect(清超时).toHaveBeenCalledTimes(1)
-
-    清间隔.mockRestore()
-    清超时.mockRestore()
+      f.controller.cancel()
+      expect(f.轨道.停止次数).toBe(1)
+      expect(f.上下文[0].关闭次数).toBe(1)
+      expect(socket.closeCalls).toBe(1)
+      // 握手定时器与计时器各清一次。
+      expect(清间隔).toHaveBeenCalledTimes(1)
+      expect(清超时).toHaveBeenCalledTimes(1)
+    } finally {
+      清间隔.mockRestore()
+      清超时.mockRestore()
+    }
   })
 
   test("requesting_permission 阶段 cancel：迟到的授权结果停 track，不建 WS", async () => {
@@ -575,6 +604,46 @@ describe("资源释放与 epoch", () => {
     f.controller.cancel()
     expect(f.controller.state().phase).toBe("idle")
     expect(socket.closeCalls).toBe(1)
+  })
+
+  test("addModule 迟到 rejection 不得把 finalizing 改写成 error（epoch 未变但已离开 recording）", async () => {
+    const f = 建立({ deferModule: true })
+    await 到录音(f)
+    expect(f.controller.state().phase).toBe("recording")
+
+    // 用户在 addModule 挂起期间结束录音：进入 finalizing，等最后一段 final / session.closed。
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("finalizing")
+
+    f.上下文[0].模块!.reject(new Error("addModule failed"))
+    await 排空()
+
+    expect(f.controller.state().phase).toBe("finalizing")
+    expect(f.调用.onError).toEqual([])
+
+    // 收尾路径仍必须可走完。
+    f.ws().下行({ type: "session.closed" })
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+  })
+
+  test("addModule 迟到 rejection 不得把 error→idle 再推回 error，也不重复 onError", async () => {
+    const f = 建立({ deferModule: true })
+    await 到录音(f)
+
+    // 录音中断流：先正常进入 error，并产生一次 onError。
+    f.ws().服务端断开()
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+
+    // error 上 toggle 只回 idle（dismiss）。
+    f.controller.toggle()
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+
+    f.上下文[0].模块!.reject(new Error("addModule failed"))
+    await 排空()
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
   })
 
   test("state() 返回快照：外部改动不影响内部状态", () => {
