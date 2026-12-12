@@ -1,6 +1,6 @@
 # 025 语音转写 · TDD 证据与 FR↔用例矩阵
 
-**Date**: 2026-12-13 | **Worktree**: `D:\project\study\openhive\openhive\.claude\worktrees\025-voice-transcription` | **基线**: 分叉点 `c5bcdec81c`；修复波次基 `99874f3c3e`（本文件落盘时的 HEAD 是 `c5c4366983`，不是代码基线）
+**Date**: 2026-12-13 | **Worktree**: `D:\project\study\openhive\openhive\.claude\worktrees\025-voice-transcription` | **基线**: 分叉点 `c5bcdec81c`；修复波次基 `99874f3c3e`
 
 ## 1. 目的、范围与纪律
 

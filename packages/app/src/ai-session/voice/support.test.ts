@@ -60,7 +60,8 @@ describe("缺一即 false（逐项拆，防止只看一个能力）", () => {
   test("[FR-034] `AudioContext.prototype` 缺 `audioWorklet` ⇒ false（全局 AudioWorkletNode 在也不兜底）", () => {
     // 非安全上下文实测：`AudioWorkletNode` 构造器存在，但 `audioContext.audioWorklet`
     // 不可用、`addModule` 必失败。兜底会误判成「支持」，故此处故意装上全局节点，
-    // 断言结果仍是 false——删掉 prototype 分支的 `in` 判定时这条必须红。
+    // 断言结果仍是 false——把原型判定改成恒真时这条必须红；若改成恒假，红的是
+    // 「三能力齐全 ⇒ true」正例（本用例不再被兜底绕过，结论同样有牙）。
     const 原节点 = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode")
     class 假AudioWorkletNode {}
     Object.defineProperty(globalThis, "AudioWorkletNode", { value: 假AudioWorkletNode, configurable: true })
@@ -91,8 +92,8 @@ describe("默认环境：读 globalThis 上的三件能力，不抛", () => {
     const 原WebSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")
     const 原MediaDevices = Object.getOwnPropertyDescriptor(navigator, "mediaDevices")
 
-    // 默认路径必须走到 `AudioContext.prototype.audioWorklet`；显式确保兜底全局不在，
-    // 否则这条用例即使不读 prototype 也会靠 AudioWorkletNode 混过去。
+    // 默认路径必须走到 `AudioContext.prototype.audioWorklet`；这里同时确保全局没有
+    // 可冒名顶替的 AudioWorkletNode（兜底已删除，断言仍不依赖它）。
     const 原节点 = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode")
     function 全局假AudioContext() {}
     全局假AudioContext.prototype = { audioWorklet: {} }
