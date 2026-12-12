@@ -1,0 +1,151 @@
+# deploy/voice —— 语音同源前门部署与验收
+
+浏览器只看到同源 HTTPS；stt-server 端口不暴露；身份只在 nginx 与内核之间流转。
+本目录是 025-voice-transcription（US2）的部署资产与**验收工具**。
+
+- **权威判据**：`docs/superpowers/specs/025-voice-transcription/contracts/nginx-security.md §6`
+  （11 项状态码矩阵逐行定义，本文件只说明怎么跑，不另立判据）。
+- 部署步骤：`docs/superpowers/specs/025-voice-transcription/quickstart.md §3`。
+- 身份/Cookie 规则：`contracts/auth-me.md`；配置键与 env：`contracts/deployment-config.md`。
+
+> **运行期项只能在目标机执行**（Linux + docker + nginx）。本机（Windows，无 docker/nginx）只跑
+> 静态检查；11 项矩阵与真实冒烟一律记「未跑」，不得写成已覆盖。
+
+---
+
+## 1. 目录内容
+
+| 文件 | 作用 | 运行位置 |
+|---|---|---|
+| `docker-compose.yaml` | stt-server（无宿主端口）+ nginx（80/443） | 目标机 |
+| `entrypoint.sh` | stt-server 入口：token 非空 + `models.sha256` 逐文件校验 | 容器内 |
+| `nginx/entrypoint.sh` | 包装 entrypoint：先导出 `STT_INTERNAL_TOKEN` 再 exec 官方入口 | 容器内 |
+| `nginx/templates/voice.conf.template` | 同源前门：Origin → 限流 → auth_request → WS 升级 | 容器内 |
+| `stt/openhive.yaml` | VAD / endpointing / stabilizer / limits | 容器内 |
+| `models.sha256.example` | 哈希清单格式样例（真实文件目标机生成） | 目标机 |
+| `assert-assets.ts` | 全部部署资产的静态断言（本机可跑） | 本机 / CI |
+| `check.sh` | 11 项状态码矩阵（契约 §6） | **目标机** |
+| `smoke.ts` | 5–10 路合成音频冒烟 | **目标机** |
+| `.env.example` | compose 非敏感变量模板（Origin / Upstream / stt 端口） | 部署方填写 |
+| `MODELS.md` | 模型来源/许可；只引用 `models.sha256`，不复制哈希 | 文档 |
+
+`nginx/certs/`、`models/`、`models.sha256`、`secrets/`、`logs/` 由部署方在目标机生成，均不入 git。
+
+---
+
+## 2. 部署（摘要）
+
+```bash
+cd deploy/voice
+cp .env.example .env                       # 填 OPENHIVE_ORIGIN / OPENHIVE_UPSTREAM
+mkdir -p secrets nginx/certs
+openssl rand -hex 32 > secrets/stt_internal_token.txt && chmod 600 secrets/stt_internal_token.txt
+# nginx/certs/{server.crt,server.key} 由部署方放入
+# models/ 与 models.sha256 按 quickstart §3.1 准备
+docker compose up -d
+docker compose ps                           # stt-server 无端口映射；nginx 80/443
+curl -fsS https://<域>/openhive/auth/me -H "Cookie: <会话>"   # 200 且带 X-User-Id
+```
+
+内部 token **只**放 `secrets/stt_internal_token.txt`；不写 `.env`、不进 git、不打印。
+模型来源与许可见 [`MODELS.md`](./MODELS.md)；哈希只以目标机 `models.sha256` 为准。
+
+---
+
+## 3. `check.sh` —— 11 项状态码矩阵（目标机执行）
+
+```bash
+export BASE_URL="https://openhive.example.police"
+export COOKIE_FILE=/tmp/session-cookie.txt       # 合法会话 Cookie（含 openhive_uid）
+export TOKEN_FILE=/run/secrets/stt_internal_token
+export STT_HOST=stt-server STT_PORT=8000
+export KERNEL_URL="http://172.17.0.1:4096"       # 第 11 项直连内核对比
+bash deploy/voice/check.sh                        # 失败退出码非 0
+```
+
+| 输入（环境变量） | 默认 | 说明 |
+|---|---|---|
+| `BASE_URL` | `https://$OPENHIVE_HOST` | 同源前门地址；也可直接给完整 URL |
+| `OPENHIVE_ORIGIN` | `BASE_URL` | 合法 Origin，必须与部署域精确一致 |
+| `COOKIE_FILE` / `COOKIE` | 无 | 合法会话 Cookie（会话 + `openhive_uid`） |
+| `RATE_COOKIE_FILE` | `COOKIE_FILE` | **第 10 项专用账号**；必须未产生其他流量 |
+| `TOKEN_FILE` | `/run/secrets/stt_internal_token` | 仅第 4 项构造客户端 `Authorization` 用；不打印 |
+| `STT_HOST` / `STT_PORT` | `stt-server` / `8000` | 第 7/8 项的直连探测目标 |
+| `KERNEL_URL` | `OPENHIVE_UPSTREAM` | 第 11 项直连内核；未设置则该项 SKIP |
+| `PROBE_PATH` | `/openhive/categories` | 第 11 项抽查的既有只读 GET 路径 |
+| `STT_ACCESS_LOG` | `./logs/stt-access.log` | 第 9 项审计日志 |
+| `STT_LOG_FILE` | 无 | 第 1 项可选：检查无 `session.opened` |
+| `KERNEL_ACCESS_LOG` | 无 | 第 2 项可选：检查无新增 `/openhive/auth/me` |
+
+判据（与 `contracts/nginx-security.md §6` 一致，命令细节以该表为准）：
+
+| # | 操作 | 期望 |
+|---|---|---|
+| 1 | 无 Cookie 的 WS 握手 | `401`；stt-server 日志无 `session.opened`（需 `STT_LOG_FILE`） |
+| 2 | 非法 Origin + 合法 Cookie | `403`；内核无新增 `/openhive/auth/me`（需 `KERNEL_ACCESS_LOG`） |
+| 3 | 合法 Origin + 合法 Cookie | `101` |
+| 4 | 同上 + 客户端 `Authorization: Bearer wrong` | `101`（客户端 Bearer 被 nginx 覆盖）；**内部 4401 需 wscat/人工，脚本记 SKIP** |
+| 5 | 同一 Cookie 并发两路 | 第二路握手 `429` |
+| 6 | 伪造 `openhive_uid=deadbeef.0`，再连换 10 个随机 uid | 全部 `401`（内核验签失败） |
+| 7 | 从另一台主机直连 `stt-server:8000` | 连接失败（未发布宿主端口） |
+| 8 | 从另一台主机访问 `/metrics` | 连接失败（nginx 不转发） |
+| 9 | 审计日志抽查 | 8 列，无 query、无 Cookie |
+| 10 | 同一合法 Cookie 1 秒级连发 7 次握手 | 前 6 次 `101`、第 7 次 `429`；等 6 秒恢复 1 次 |
+| 11 | 既有 `/openhive/*` 经 nginx vs 直连内核 | 状态码 / `content-type` / 响应体等价（FR-057/SC-016） |
+
+注意事项：
+
+- **第 10 项必须用未产流量的账号**（`RATE_COOKIE_FILE`）。前序第 3/5 项会消耗同一账号的令牌桶。
+- 第 7/8 项只有**在另一台主机执行**才构成证据；同机执行会打印口径提示。
+- 第 4 项的 4401 观测需要 `wscat`（握手 HTTP 码看不到关闭码），脚本如实记 SKIP/未跑。
+- 脚本不打印任何 token；所有 curl 带 `--max-time`；11 项逐项执行，失败不早停，最后汇总非 0。
+- 第 11 项未提供 `KERNEL_URL` 时记 SKIP（未跑清单），不伪造成 PASS。
+
+---
+
+## 4. `smoke.ts` —— 5–10 路合成音频（目标机执行）
+
+```bash
+bun deploy/voice/smoke.ts --dry                  # 本机可跑：只打印计划，不连网
+BASE_URL=https://openhive.example.police \
+COOKIE_FILE=/tmp/cookies.txt N=5 SECONDS=10 \
+bun deploy/voice/smoke.ts
+```
+
+- 输入：`BASE_URL`（或 `--url`）、`COOKIE_FILE`、`TOKEN_FILE`、`N`（默认 5，上限 10）、`SECONDS`（默认 10）。
+- 音频：16 kHz / 单声道 / PCM16，40 ms 分片（1280 bytes），结束后发 `{"type":"input_done"}`。
+- 输出：每路握手状态、首包延迟、断连码、发送帧数、final 数；汇总成功/限流/失败。
+- **多路需要多账号**：网关按 `openhive_uid` 限「每用户 1 路」，同一账号并发第 2 路必然 429。
+  `COOKIE_FILE` 每行一个账号；账号数少于连接数时，429 记为「限流（预期）」而非失败。
+- 直连 stt-server 时由 `TOKEN_FILE` 构造 `Authorization`；经 nginx 时 Bearer 被网关覆盖，带 Cookie 即可。
+- 审计口径：不打印音频、Cookie、token 与转写文字。合成音频可能不触发 VAD（`final=0` 只提示）；
+  真实听写质量按 `quickstart.md §3.4` 人工验收。
+
+---
+
+## 5. 静态门禁与本机未跑清单
+
+```bash
+sh -n deploy/voice/check.sh
+bun deploy/voice/assert-assets.ts
+bun deploy/voice/smoke.ts --dry
+```
+
+本机（无 docker/nginx）实际执行且通过的只有上述静态项。以下运行期项记 **「未跑（目标机）」**：
+
+| 项 | 原因 |
+|---|---|
+| `check.sh` 第 1–11 项的运行期结果 | 本机无 nginx/docker |
+| `check.sh` 第 4 项内部 4401 观测 | 需 wscat/人工 |
+| `smoke.ts` 真实 5–10 路 | 需目标机与多账号 |
+| 真机听写 / 20/40 路压测 / CER | 见 `quickstart.md §5` |
+
+---
+
+## 6. 回滚
+
+- 一级：内核 `OPENHIVE_VOICE_ENABLED=0` + 重启 → 按钮消失，其他零影响。
+- 二级：`docker compose stop stt-server nginx` → 语音不可用。
+- 三级：把流量切回应急直连 openhive 端口（上线前保留，FR-057）。
+
+详见 `contracts/deployment-config.md §7`。

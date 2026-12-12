@@ -396,6 +396,100 @@ for (const rel of SCRIPTS) {
   }
 }
 
+// ─────────────────────────── T014 验收工具与交付文档 ───────────────────────────
+// 覆盖 deploy/voice/{check.sh,smoke.ts,.env.example,MODELS.md,README.md}。
+// 运行期行为（11 项矩阵、真实冒烟）在本机无 nginx/docker，只做静态兜底。
+const CHECK_SH = "deploy/voice/check.sh"
+const checkSh = read(CHECK_SH)
+if (checkSh) {
+  expect(!checkSh.includes("\r"), CHECK_SH, "LF 行尾（无 CR，Windows 上不写 CRLF）")
+  expect(/^set -euo pipefail$/m.test(checkSh), CHECK_SH, "包含 set -euo pipefail（失败退出）")
+  expect(!/set -x/.test(checkSh), CHECK_SH, "不启用运行时命令回显（避免 token 泄露）")
+  const markers = new Set<number>()
+  for (const match of checkSh.matchAll(/\[(\d{1,2})\/11\]/g)) markers.add(Number(match[1]))
+  const missingMarkers: number[] = []
+  for (let i = 1; i <= 11; i++) if (!markers.has(i)) missingMarkers.push(i)
+  expect(
+    missingMarkers.length === 0,
+    CHECK_SH,
+    `11 项编号标记 [1/11]…[11/11] 齐全${missingMarkers.length === 0 ? "" : `（缺 ${missingMarkers.join(",")}）`}`,
+  )
+  for (const key of ["BASE_URL", "COOKIE_FILE", "TOKEN_FILE", "STT_HOST", "STT_PORT", "KERNEL_URL"]) {
+    expect(checkSh.includes(key), CHECK_SH, `输入走环境变量 ${key}`)
+  }
+  expect(/--max-time/.test(checkSh), CHECK_SH, "curl 带 --max-time（不无限等待）")
+  expect(/未跑/.test(checkSh), CHECK_SH, "运行期项在脚本头部注明本机未跑")
+  const result = spawnSync("sh", ["-n", resolve(ROOT, CHECK_SH)], { encoding: "utf8" })
+  if (result.error) {
+    expect(false, CHECK_SH, `无法执行 sh -n（${result.error.message}）；不静默跳过`)
+  } else {
+    const stderr = (result.stderr ?? "").trim()
+    expect(result.status === 0, CHECK_SH, `sh -n 通过${result.status === 0 ? "" : `（status=${result.status}，stderr=${stderr}）`}`)
+  }
+}
+
+const SMOKE_TS = "deploy/voice/smoke.ts"
+const smokeTs = read(SMOKE_TS)
+if (smokeTs) {
+  const specifiers = [...smokeTs.matchAll(/^\s*import\s+(?:[^"';\n]*?\sfrom\s+)?["']([^"']+)["']/gm)].map((m) => m[1]!)
+  const thirdParty = specifiers.filter(
+    (spec) => !spec.startsWith("node:") && spec !== "bun" && !spec.startsWith("bun:"),
+  )
+  expect(
+    thirdParty.length === 0,
+    SMOKE_TS,
+    `只依赖 node:/bun 内置模块${thirdParty.length === 0 ? "" : `（第三方：${thirdParty.join(", ")}）`}`,
+  )
+  expect(/CHUNK_BYTES\s*=\s*1280/.test(smokeTs), SMOKE_TS, "40ms 分片常量 CHUNK_BYTES = 1280")
+  expect(/MAX_CONNECTIONS\s*=\s*10/.test(smokeTs), SMOKE_TS, "并发上限常量 MAX_CONNECTIONS = 10")
+  expect(/--dry/.test(smokeTs), SMOKE_TS, "支持 --dry（本机只打印计划、不连网）")
+  expect(/16000/.test(smokeTs), SMOKE_TS, "采样率 16000 Hz")
+  expect(/input_done/.test(smokeTs), SMOKE_TS, "结束发送 input_done 控制帧")
+}
+
+const ENV_EXAMPLE = "deploy/voice/.env.example"
+const envExample = read(ENV_EXAMPLE)
+if (envExample) {
+  for (const key of ["OPENHIVE_ORIGIN", "OPENHIVE_UPSTREAM", "STT__SERVER__PORT"]) {
+    expect(new RegExp(`^${key}=`, "m").test(envExample), ENV_EXAMPLE, `包含 ${key}=（与 deployment-config env 表同键）`)
+  }
+  expect(!/[0-9a-fA-F]{64}/.test(envExample), ENV_EXAMPLE, "不含 64 位 token 值（token 只走 secrets/）")
+  expect(
+    !/^\s*STT_INTERNAL_TOKEN\s*=/m.test(envExample),
+    ENV_EXAMPLE,
+    "不含 STT_INTERNAL_TOKEN= 赋值（内部 token 不进 .env）",
+  )
+}
+
+const MODELS_MD = "deploy/voice/MODELS.md"
+const modelsMd = read(MODELS_MD)
+if (modelsMd) {
+  expect(modelsMd.includes("models.sha256"), MODELS_MD, "引用唯一哈希源 models.sha256")
+  expect(
+    !/\b[0-9a-f]{64}\b/.test(modelsMd),
+    MODELS_MD,
+    "不含 64 位十六进制哈希（只引用 models.sha256，不复制哈希）",
+  )
+  expect(/许可|license/i.test(modelsMd), MODELS_MD, "记录来源/许可")
+  expect(modelsMd.includes("paraformer-zh-streaming"), MODELS_MD, "记录 FunASR 模型 paraformer-zh-streaming")
+  expect(modelsMd.includes("silero"), MODELS_MD, "记录 silero_vad")
+}
+
+const README_MD = "deploy/voice/README.md"
+const readmeMd = read(README_MD)
+if (readmeMd) {
+  expect(
+    /contracts\/nginx-security\.md/.test(readmeMd) && readmeMd.includes("§6"),
+    README_MD,
+    "引用 contracts/nginx-security.md §6（11 项判据权威来源）",
+  )
+  expect(readmeMd.includes("check.sh"), README_MD, "引用 check.sh")
+  expect(readmeMd.includes("smoke.ts"), README_MD, "引用 smoke.ts")
+  expect(readmeMd.includes("MODELS.md"), README_MD, "引用 MODELS.md")
+  expect(readmeMd.includes("目标机"), README_MD, "运行期项写明「目标机执行」")
+  expect(readmeMd.includes("未跑"), README_MD, "本机跑不了的项如实标注「未跑」")
+}
+
 // ─────────────────────────── 汇总 ───────────────────────────
 console.log("")
 if (failures.length > 0) {
