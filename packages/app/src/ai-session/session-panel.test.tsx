@@ -2942,7 +2942,7 @@ describe("拖技能卡片到右栏会话框（2026-10-29 用户提出）", () =>
 //
 // 这一组只钉**接线**：`语音可用` 不传时工具栏结构原样不动；传了之后 T006 的麦克风钮
 // 坐在工具栏动作区**首位**，并且 `onVoiceToggleReady` 把切换函数交上来。
-// 状态机行为与「插入目标是编辑器」的观测在下面 T008 组（`onVoiceFinal` 接缝）。
+// 状态机行为与「final 插入到编辑器」的观测在下面 T008 / T009 组。
 
 /** `LanguageProvider` 的 `init` 会取 platform（经 `persisted`）；公共夹具只要一个 web 壳。 */
 // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- `Platform` 是巨型联合类型，本组只用到 `platform` 字段。
@@ -2959,7 +2959,6 @@ interface 语音右栏参 {
   语音可用?: boolean
   onVoiceToggleReady?: (toggle: () => void) => void
   语音依赖?: VoiceRuntimeDeps
-  onVoiceFinal?: (text: string, 编辑器: HTMLElement | undefined) => void
   onSubmitPrompt?: (text: string) => Promise<boolean> | void
 }
 
@@ -2980,7 +2979,6 @@ const 语音右栏 = (props: 语音右栏参, 会话id: () => string) =>
       语音可用={props.语音可用}
       onVoiceToggleReady={props.onVoiceToggleReady}
       语音依赖={props.语音依赖}
-      onVoiceFinal={props.onVoiceFinal}
       onSubmitPrompt={props.onSubmitPrompt}
     />
   ))
@@ -3021,7 +3019,13 @@ describe("025 T007：右栏语音槽位（只接线，不含状态机）", () =>
 
   test("传 `语音可用` ⇒ 麦克风钮坐在动作区首位（在附件钮之前），并交上切换函数", () => {
     const 收到: Array<() => void> = []
-    const 宿主 = 摆语音右栏({ 语音可用: true, onVoiceToggleReady: (toggle) => 收到.push(toggle) })
+    // T008 评审 Minor #5：注入假件，别让「入口能调」这条落到真 navigator / WebSocket / AudioContext。
+    const 设施 = 造语音设施()
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 收到.push(toggle),
+    })
 
     const 钮 = 宿主.querySelector<HTMLElement>('button[aria-label="Voice input"]')
     expect(钮 !== null).toBe(true)
@@ -3030,8 +3034,8 @@ describe("025 T007：右栏语音槽位（只接线，不含状态机）", () =>
     expect(附件 !== null).toBe(true)
     expect((钮!.compareDocumentPosition(附件!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
 
-    // 交上来的是调用本地可变函数的**稳定入口**（T008 建 controller 后仍走这条转调）；省略
-    // `语音依赖` 时调用它会落到真实浏览器工厂（happy-dom 缺能力 ⇒ 走 error 分支），仍不得抛。
+    // 交上来的是调用本地可变函数的**稳定入口**（T008 建 controller 后仍走这条转调）；调用它
+    // 会驱动真 controller，但三件浏览器能力都换成了假件（T008 评审 Minor #5），不得抛。
     expect(收到.length).toBe(1)
     expect(typeof 收到[0]).toBe("function")
     expect(() => 收到[0]()).not.toThrow()
@@ -3170,6 +3174,23 @@ async function 等到(条件: () => boolean, 时限 = 1000) {
   }
 }
 
+/**
+ * 把光标收进编辑器末尾。
+ *
+ * T001 的 `insertPromptInputText` 在浏览器没有 `execCommand` 时走 Range 回退，而回退要求
+ * 「选区锚点在目标元素内」；happy-dom 没有 `execCommand` ⇒ 不先放光标，插入会按失败返回。
+ * 这是**测试装置**，不是产品行为：真实浏览器走 `execCommand` 分支，不依赖这里的选区。
+ */
+function 把光标放进编辑器(编辑器: HTMLElement) {
+  const 范围 = document.createRange()
+  范围.selectNodeContents(编辑器)
+  范围.collapse(false)
+  const 选区 = window.getSelection()
+  if (!选区) throw new Error("happy-dom 没有 Selection")
+  选区.removeAllRanges()
+  选区.addRange(范围)
+}
+
 /** 挂一棵树并按需**提前卸载**（卸载取消那条用例要它）；卸载幂等，afterEach 再收一次也无害。 */
 function 挂可卸(内容: () => JSX.Element) {
   const 宿主 = document.createElement("div")
@@ -3244,6 +3265,8 @@ describe("025 T008：录音期原地替换与取消接缝", () => {
     expect(带!.querySelector('[data-slot="voice-preview-status"]')?.textContent).toBe("Finishing…")
     expect(带!.querySelector('[data-slot="voice-preview-stable"]')?.textContent).toBe("")
     expect(带!.querySelector('[data-slot="voice-preview-volatile"]')?.textContent).toBe("")
+    // T008 评审 Minor #4：finalizing 阶段工具条**不在 DOM**（不是被遮住）。布尔比较，见 `#013-12`。
+    expect(宿主.querySelector('[data-slot="session-tools"]') === null).toBe(true)
 
     设施.ws().下行({ type: "session.closed" })
     await 等到(() => 宿主.querySelector('[data-slot="session-tools"]') !== null)
@@ -3339,30 +3362,82 @@ describe("025 T008：录音期原地替换与取消接缝", () => {
     expect(设施.轨道.停止次数).toBe(1)
   })
 
-  test("T007 顾虑：final 的插入目标是 onEditor 捕获的那个编辑器，且不自动提交", async () => {
+  test("T009：final 落到 onEditor 捕获的编辑器（真 helper），且不自动提交", async () => {
     const 设施 = 造语音设施()
     const 切换: Array<() => void> = []
-    const 终稿: Array<{ 文本: string; 编辑器: HTMLElement | undefined }> = []
     const 提交: string[] = []
     const 宿主 = 摆语音右栏({
       语音可用: true,
       语音依赖: 设施.deps,
       onVoiceToggleReady: (toggle) => 切换.push(toggle),
-      onVoiceFinal: (文本, 编辑器) => 终稿.push({ 文本, 编辑器 }),
       onSubmitPrompt: (文本) => void 提交.push(文本),
     })
     await 开始录音(设施, 切换)
 
-    设施.ws().下行({ type: "final", text: "帮我看看这个账户" })
-
-    expect(终稿.length).toBe(1)
-    expect(终稿[0].文本).toBe("帮我看看这个账户")
-    // 插入目标**就是**原生件 `onEditor` 交回的那个元素（DOM 里唯一那个编辑器）。
+    // 插入目标**就是**原生件 `onEditor` 交回的那个元素（DOM 里唯一那个编辑器）；
+    // 真 helper 的 Range 回退要求光标在编辑器内，所以先把光标放进去。
     const 编辑器 = 宿主.querySelector<HTMLElement>('[data-component="prompt-input"]')
     expect(编辑器 !== null).toBe(true)
-    expect(终稿[0].编辑器 === 编辑器).toBe(true)
-    // 占位阶段不得自动提交（T009 才接插入队列）。
+    把光标放进编辑器(编辑器!)
+
+    设施.ws().下行({ type: "final", text: "帮我看看这个账户" })
+
+    // 文字真的进了编辑器（不是只走到某个内部回调），且不自动发送。
+    expect(输入框里的话(宿主)).toBe("帮我看看这个账户")
     expect(提交.length).toBe(0)
+  })
+
+  test("FR-070：组合态期间不插入；compositionend 后按到达顺序逐段插入", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+    })
+    await 开始录音(设施, 切换)
+
+    const 编辑器 = 宿主.querySelector<HTMLElement>('[data-component="prompt-input"]')
+    expect(编辑器 !== null).toBe(true)
+    编辑器!.dispatchEvent(new Event("compositionstart"))
+
+    把光标放进编辑器(编辑器!)
+    设施.ws().下行({ type: "final", text: "第一段" })
+    设施.ws().下行({ type: "final", text: "第二段" })
+    // 组合串还在候选框里：一个字都不许动 DOM。
+    expect(输入框里的话(宿主)).toBe("")
+
+    编辑器!.dispatchEvent(new Event("compositionend"))
+
+    expect(输入框里的话(宿主)).toBe("第一段第二段")
+  })
+
+  test("onCleanup 摘掉组合态监听（卸载时两个监听都被移除）", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const { 宿主, 卸载 } = 挂可卸(() =>
+      语音右栏(
+        { 语音可用: true, 语音依赖: 设施.deps, onVoiceToggleReady: (toggle) => 切换.push(toggle) },
+        () => "ses_1",
+      ),
+    )
+    await 开始录音(设施, 切换)
+
+    const 编辑器 = 宿主.querySelector<HTMLElement>('[data-component="prompt-input"]')
+    if (!编辑器) throw new Error("没找到 Hero 输入的编辑器")
+    // 监听是组件在 `onEditor` 里用**这个元素**挂的；卸载时它必须原样摘掉。
+    // 包一层 `removeEventListener` 才能从外面看到「摘」这个动作本身（不是只看不抛）。
+    const 摘掉: string[] = []
+    const 原生移除 = 编辑器.removeEventListener.bind(编辑器)
+    编辑器.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | EventListenerOptions) => {
+      摘掉.push(type)
+      if (listener) 原生移除(type, listener, options)
+    }) as typeof 编辑器.removeEventListener
+
+    卸载()
+
+    expect(摘掉.includes("compositionstart")).toBe(true)
+    expect(摘掉.includes("compositionend")).toBe(true)
   })
 
   test("onError ⇒ 翻译后的 toast 提示（不抛、不断链）", async () => {
@@ -3383,5 +3458,7 @@ describe("025 T008：录音期原地替换与取消接缝", () => {
 
     await 等到(() => (document.body.textContent ?? "").includes("Voice service connection lost"))
     expect(宿主.querySelector('[data-slot="voice-preview-strip"]') === null).toBe(true)
+    // T008 评审 Minor #4：error 阶段工具条**恢复**（且仍是 DOM 节点，不是隐藏）。
+    expect(宿主.querySelector('[data-slot="session-tools"]') !== null).toBe(true)
   })
 })

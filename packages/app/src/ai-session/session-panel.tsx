@@ -6,6 +6,7 @@ import {
   type PromptInputV2Suggestion,
 } from "@opencode-ai/session-ui/v2/prompt-input"
 import { createPromptInputV2Controller } from "@opencode-ai/session-ui/v2/prompt-input/interaction"
+import { insertPromptInputText } from "@opencode-ai/session-ui/v2/prompt-input/insert"
 import { createPromptInputV2Store } from "@opencode-ai/session-ui/v2/prompt-input/store"
 import { createAutoScroll } from "@opencode-ai/ui/hooks"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
@@ -18,6 +19,7 @@ import { 技能句子, 技能载荷型, 松手偏移, 拖入技能 } from "./ski
 import { VoiceButton } from "./voice/voice-button"
 import { VoicePreviewStrip } from "./voice/voice-preview-strip"
 import { createVoiceController } from "./voice/controller"
+import { createVoiceInsertQueue } from "./voice/insert-queue"
 import { 浏览器语音依赖, type VoiceRuntimeDeps } from "./voice/support"
 import type { VoiceState } from "./voice/types"
 import { projectCapabilities } from "./projection"
@@ -251,13 +253,6 @@ export interface SessionPanelProps {
    * 否则测试无法替换，真实路径也就没有观测面（`LEARNINGS #005-18`：假绿四问之一）。
    */
   语音依赖?: VoiceRuntimeDeps
-  /**
-   * 025 T008：`final` 的**占位出口**（T009 换成插入队列，落点是 `onEditor` 捕获的那个编辑器）。
-   *
-   * 第二个参数逐字是编辑器元素：T007 只在本地存了它、进程内没有观测面 ⇒ 这一条接缝让
-   * 「插入目标就是编辑器」变成会红的断言（而不是一句注释）。⚠️ 本任务**不自动提交**。
-   */
-  onVoiceFinal?: (text: string, 编辑器: HTMLElement | undefined) => void
 }
 
 /** 021：右栏技能快捷按钮的一条（只要有名字就能画）。 */
@@ -293,11 +288,9 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
    * - `语音切换` 先用空函数占位，controller 建好后替换成本地转调；`onVoiceToggleReady` 交给
    *   调用方的是 `() => 语音切换()`——**转调，不是当时的值**，所以替换对已登记的 `voice.toggle`
    *   立即生效（`LEARNINGS #005-48`）。
-   * - `_编辑器元素` 由原生件的新接缝 `onEditor` 交回；`onVoiceFinal` 的占位出口把它带给
-   *   调用方（T009 的插入队列落点），本任务**不自动提交**。
+   * - 编辑器由原生件的新接缝 `onEditor` 交回（T009）：它只喂给插入队列；本任务**不自动提交**。
    */
   let 语音切换 = () => {}
-  let _编辑器元素: HTMLElement | undefined
   onMount(() => {
     // 无条件交：按钮出现与否由 `语音可用` 决定，而可用性可能在挂载之后才到
     // （身份 / 能力探测都不在挂载这一刻定稿）；命令那端自己按可用性出空表。
@@ -305,6 +298,36 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   })
 
   const language = useLanguage()
+
+  /**
+   * final 的插入队列（T009）。纯逻辑在 `voice/insert-queue.ts`，这里只注入两件真依赖：
+   * T001 的插入 helper（**唯一**的插入配方出处，`LEARNINGS #002-06`）与翻译后的 toast。
+   * 空 final 已由 controller 过滤，队列仍容错一次（契约要求）。
+   */
+  const 插入队列 = createVoiceInsertQueue({
+    insert: insertPromptInputText,
+    toast: (key) => showToast(language.t(key as Parameters<typeof language.t>[0])),
+  })
+
+  /**
+   * 输入法组合态监听（T009 / FR-070）：挂在 `onEditor` 交回的那个元素上。
+   * 组合期间队列只暂存、不动 DOM；`compositionend` 才逐段插入。
+   *
+   * ⚠️ 谁挂谁摘：卸载走 `onCleanup`（`LEARNINGS #005-03`）；重复交回元素时先摘旧的，
+   * 免得同一段被两个监听各触发一次 flush。
+   */
+  let 解绑组合监听: (() => void) | undefined
+  function 监听组合态(element: HTMLElement) {
+    解绑组合监听?.()
+    const 组合开始 = () => 插入队列.setComposing(true)
+    const 组合结束 = () => 插入队列.setComposing(false)
+    element.addEventListener("compositionstart", 组合开始)
+    element.addEventListener("compositionend", 组合结束)
+    解绑组合监听 = () => {
+      element.removeEventListener("compositionstart", 组合开始)
+      element.removeEventListener("compositionend", 组合结束)
+    }
+  }
 
   /** 本地镜像的三个槽：阶段（含错误 key）、两段预览文本、录音计时。 */
   const [语音状态, set语音状态] = createSignal<VoiceState>({ phase: "idle" })
@@ -343,8 +366,8 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
    */
   const 语音控制器 = createVoiceController({
     ...(props.语音依赖 ?? 浏览器语音依赖()),
-    // 占位出口：T009 换插入队列。第二个参数是 `onEditor` 捕获的那个元素。
-    onFinal: (text) => props.onVoiceFinal?.(text, _编辑器元素),
+    // final 落到 `onEditor` 捕获的编辑器：进队列，不在回调里直接动 DOM（组合态要暂缓）。
+    onFinal: (text) => 插入队列.enqueue(text),
     onPreview: (stable, volatile) => {
       set语音预览({ stable, volatile })
       同步语音状态()
@@ -387,6 +410,7 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   onCleanup(() => {
     语音控制器.cancel()
     停止语音轮询()
+    解绑组合监听?.()
   })
 
   /** 预览带只在 recording / finalizing 占槽；其余阶段（含 requesting_permission / connecting）仍是工具条。 */
@@ -1290,9 +1314,10 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
                 <VoiceButton state={语音状态()} available onToggle={() => 语音切换()} />
               ) : undefined
             }
-            // 编辑器挂上时存到本地（T009 插入 queue 要它）；`onVoiceFinal` 的占位出口读它。
+            // 编辑器挂上时交给插入队列（T009 的 final 落点）；组合态监听也挂在这个元素上。
             onEditor={(element) => {
-              _编辑器元素 = element
+              插入队列.setEditor(element)
+              监听组合态(element)
             }}
           />
         </div>
