@@ -1102,6 +1102,68 @@ describe("T015 关闭码兜底", () => {
   })
 })
 
+describe("T015 WS 建连同步抛错（createWebSocket 工厂异常）", () => {
+  test("异常带 status=429 ⇒ idle/voice.error.rateLimited；允许重试", async () => {
+    const f = 建立({ wsThrow: Object.assign(new Error("429"), { status: 429 }) })
+    f.controller.toggle()
+    await 排空()
+
+    // 原生 WebSocket 拿不到握手状态；注入工厂透出 429 时按限流处理，且回 idle（可重试）。
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual(["voice.error.rateLimited"])
+  })
+
+  test("异常无 status（普通 Error）⇒ error/voice.error.network", async () => {
+    const f = 建立({ wsThrow: new Error("boom") })
+    f.controller.toggle()
+    await 排空()
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+  })
+})
+
+describe("buildWsUrl：协议随页面（http → ws、https → wss）", () => {
+  const 取location描述 = () => Object.getOwnPropertyDescriptor(globalThis, "location")
+  function 设location(href: string) {
+    Object.defineProperty(globalThis, "location", { value: { href }, configurable: true })
+  }
+  function 还原location(描述: PropertyDescriptor | undefined) {
+    if (描述) Object.defineProperty(globalThis, "location", 描述)
+    else delete (globalThis as Record<string, unknown>).location
+  }
+
+  test("https 页面 ⇒ wss:// 同源地址", async () => {
+    const 原描述 = 取location描述()
+    try {
+      设location("https://example.test/case/x")
+      const f = 建立()
+      f.controller.toggle()
+      await 排空()
+
+      expect(f.ws().url.startsWith("wss://example.test/stt/ws/transcribe")).toBe(true)
+      f.controller.cancel()
+    } finally {
+      还原location(原描述)
+    }
+  })
+
+  test("http 页面 ⇒ ws:// 同源地址", async () => {
+    const 原描述 = 取location描述()
+    try {
+      设location("http://example.test/case/x")
+      const f = 建立()
+      f.controller.toggle()
+      await 排空()
+
+      expect(f.ws().url.startsWith("ws://example.test/stt/ws/transcribe")).toBe(true)
+      f.controller.cancel()
+    } finally {
+      还原location(原描述)
+    }
+  })
+})
+
 describe("T015 边界：track.ended / visibilitychange / dispose", () => {
   test("recording 中 track.ended → error/voice.error.network，释放资源并摘监听（FR-068）", async () => {
     const f = 建立()
