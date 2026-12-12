@@ -32,6 +32,7 @@
 
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test"
 import { base64Encode } from "@opencode-ai/core/util/encode"
+import { dict as zh } from "../../src/i18n/zh"
 import { mockOpenCodeServer } from "../utils/mock-server"
 
 declare global {
@@ -181,7 +182,7 @@ async function 准备页面(page: Page, options: { voice: boolean }) {
 
 /** 点麦克风开始录音，并等预览带出现（＝ WS 已 open、controller 进入 recording）。 */
 async function 开始录音(page: Page) {
-  await 面板(page).getByRole("button", { name: "语音输入" }).click()
+  await 面板(page).getByRole("button", { name: zh["voice.button.label"] }).click()
   await expect(面板(page).locator('[data-slot="voice-preview-strip"]')).toBeVisible()
 }
 
@@ -204,14 +205,14 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     await 准备页面(page, { voice: false })
     // 先立「面板真的挂上了」这个前提，避免「元素还没渲染」冒充「按开关正确隐藏」。
     await expect(编辑器(page)).toBeVisible()
-    await expect(面板(page).getByRole("button", { name: "语音输入" })).toHaveCount(0)
+    await expect(面板(page).getByRole("button", { name: zh["voice.button.label"] })).toHaveCount(0)
   })
 
   test("场景 1：点麦克风 ⇒ 预览带出现（40px）、替换 session-tools、按钮进入录音态", async ({ page }) => {
     const 后端 = await 挂假语音后端(page)
     await 准备页面(page, { voice: true })
 
-    const 按钮 = 面板(page).getByRole("button", { name: "语音输入" })
+    const 按钮 = 面板(page).getByRole("button", { name: zh["voice.button.label"] })
     await expect(按钮).toBeVisible()
     await expect(按钮).toHaveAttribute("aria-pressed", "false")
 
@@ -220,7 +221,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     const 预览带 = 面板(page).locator('[data-slot="voice-preview-strip"]')
     await expect(预览带).toHaveCount(1)
     await expect(面板(page).locator('[data-slot="session-tools"]')).toHaveCount(0)
-    await expect(面板(page).getByRole("button", { name: "结束语音输入" })).toHaveAttribute("aria-pressed", "true")
+    await expect(面板(page).getByRole("button", { name: zh["voice.button.stop"] })).toHaveAttribute("aria-pressed", "true")
 
     // 粗检：预览带 40px（39–41 容差）。其余几何（消息区 / 输入框上沿）归 T017。
     const 盒 = await 预览带.boundingBox()
@@ -335,13 +336,13 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     await 编辑器(page).click()
     await 开始录音(page)
 
-    await 面板(page).getByRole("button", { name: "结束语音输入" }).click()
+    await 面板(page).getByRole("button", { name: zh["voice.button.stop"] }).click()
 
     await expect.poll(() => 后端.文本帧.includes(JSON.stringify({ type: "input_done" }))).toBe(true)
     await expect(面板(page).locator('[data-slot="voice-preview-strip"]')).toHaveCount(0)
     await expect(面板(page).locator('[data-slot="session-tools"]')).toBeVisible()
     await expect(编辑器(page)).toHaveText("最后一段")
-    await expect(面板(page).getByRole("button", { name: "语音输入" })).toHaveAttribute("aria-pressed", "false")
+    await expect(面板(page).getByRole("button", { name: zh["voice.button.label"] })).toHaveAttribute("aria-pressed", "false")
   })
 
   test("场景 5：取消 ⇒ WS 关闭且未收到 input_done；半成品丢弃、已插入保留、工具条恢复", async ({ page }) => {
@@ -357,7 +358,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     ws.send(JSON.stringify({ type: "partial", stable_text: "半成品", volatile_text: "还没定", seq: 1 }))
     await expect(面板(page).locator('[data-slot="voice-preview-stable"]')).toHaveText("半成品")
 
-    await 面板(page).getByRole("button", { name: "取消语音输入" }).click()
+    await 面板(page).getByRole("button", { name: zh["voice.preview.cancel"] }).click()
 
     await expect(面板(page).locator('[data-slot="voice-preview-strip"]')).toHaveCount(0)
     await expect(面板(page).locator('[data-slot="session-tools"]')).toBeVisible()
@@ -383,7 +384,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     // 本用例写于 T015 之前，原断言的是旧的「一律 network」行为，故随 T015 更新）。
     // 选择器注意：`showToastV2(string)` 走 sonner 的默认渲染，描述节点是 `[data-description]`；
     // `[data-slot="toast-v2-description"]` 只有自定义 `toasterV2.show(render)` 才用（实测）。
-    await expect(page.locator('.toast-v2 [data-description]').filter({ hasText: "语音服务繁忙，另一个窗口可能正在使用，请稍后重试" })).toBeVisible()
+    await expect(page.locator('.toast-v2 [data-description]').filter({ hasText: zh["voice.error.busy"] })).toBeVisible()
     await expect(面板(page).locator('[data-slot="voice-preview-strip"]')).toHaveCount(0)
     await expect(面板(page).locator('[data-slot="session-tools"]')).toBeVisible()
     await expect(面板(page)).toBeVisible()
@@ -403,7 +404,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     // 与 1006 走同一支 → voice.error.network。
     await ws.close({ code: 1011, reason: "abnormal" })
 
-    await expect(page.locator('.toast-v2 [data-description]').filter({ hasText: "语音服务连接中断，请重试" })).toBeVisible()
+    await expect(page.locator('.toast-v2 [data-description]').filter({ hasText: zh["voice.error.network"] })).toBeVisible()
     await expect(面板(page).locator('[data-slot="voice-preview-strip"]')).toHaveCount(0)
     await expect(面板(page).locator('[data-slot="session-tools"]')).toBeVisible()
     await expect(面板(page)).toBeVisible()

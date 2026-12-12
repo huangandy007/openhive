@@ -56,6 +56,7 @@
 
 import { expect, test, type Page } from "@playwright/test"
 import { base64Encode } from "@opencode-ai/core/util/encode"
+import { dict as zh } from "../../src/i18n/zh"
 import { mockOpenCodeServer } from "../utils/mock-server"
 
 const directory = "C:/OpenHive/VoiceGeometryE2E"
@@ -351,7 +352,7 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     const A1 = await 量输入框上沿(page)
 
     // 录音中：点麦克风，等预览带出现（＝ WS 已连上、进入 recording）。
-    await 面板(page).getByRole("button", { name: "语音输入" }).click()
+    await 面板(page).getByRole("button", { name: zh["voice.button.label"] }).click()
     await expect(预览带(page)).toBeVisible()
     await expect(工具条(page)).toHaveCount(0)
     const A2 = await 量输入框上沿(page)
@@ -364,7 +365,7 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     expect(预览高).toBeLessThanOrEqual(41)
 
     // 录音后：结束 ⇒ 假后端回 session.closed ⇒ 预览带消失、工具条回来，量 A3。
-    await 面板(page).getByRole("button", { name: "结束语音输入" }).click()
+    await 面板(page).getByRole("button", { name: zh["voice.button.stop"] }).click()
     await expect(预览带(page)).toHaveCount(0)
     await expect(工具条(page)).toBeVisible()
     const A3 = await 量输入框上沿(page)
