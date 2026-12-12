@@ -150,8 +150,14 @@ export function consumeSourceBlock(state, block) {
 
 // ---- AudioWorklet 侧（浏览器里 addModule 后才存在） ----
 
-if (typeof AudioWorkletProcessor !== "undefined" && typeof registerProcessor === "function") {
-  class PcmWorkletProcessor extends AudioWorkletProcessor {
+/**
+ * 构造处理器类：基类可注入，单测因此能真正执行 `process()`。
+ *
+ * 浏览器注册处只传 `AudioWorkletProcessor`，运行时行为与原来的类定义**逐行一致**；
+ * AudioWorklet 模块按 ESM 加载，export 不会影响 `registerProcessor("pcm-worklet", ...)`。
+ */
+export function createPcmWorkletProcessor(Base) {
+  return class PcmWorkletProcessor extends Base {
     constructor() {
       super()
       // 上一轮没凑满一帧（640 samples）的 PCM 尾巴，留到下一次 process 拼起来。
@@ -184,6 +190,8 @@ if (typeof AudioWorkletProcessor !== "undefined" && typeof registerProcessor ===
       return true
     }
   }
+}
 
-  registerProcessor("pcm-worklet", PcmWorkletProcessor)
+if (typeof AudioWorkletProcessor !== "undefined" && typeof registerProcessor === "function") {
+  registerProcessor("pcm-worklet", createPcmWorkletProcessor(AudioWorkletProcessor))
 }

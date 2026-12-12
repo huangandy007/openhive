@@ -4,6 +4,7 @@ import {
   FRAME_SAMPLES,
   TARGET_SAMPLE_RATE,
   consumeSourceBlock,
+  createPcmWorkletProcessor,
   createResamplerState,
   downsample,
   floatToPcm16,
@@ -174,6 +175,66 @@ describe("sliceFrames", () => {
     expect(frames.length).toBe(2)
     expect(frames[0].byteLength).toBe(8)
     expect(() => sliceFrames(new Int16Array(4), 3)).toThrow()
+  })
+})
+
+/**
+ * `process()` 主循环的执行级用例（FR-004 / FR-013 / FR-055）。
+ *
+ * 前面的纯函数用例守不住「处理器怎么把量子拼成 40ms 帧」：这里喂真量子，
+ * 断言恰好按 640 samples 出帧、transfer 是同一 buffer、空输入不 post。
+ */
+class 假处理器基类 {
+  readonly 送出: Array<{ 数据: unknown; 转移: unknown[] | undefined }> = []
+  port = {
+    postMessage: (数据: unknown, 转移?: unknown[]) => {
+      this.送出.push({ 数据, 转移 })
+    },
+  }
+}
+
+describe("createPcmWorkletProcessor（process 主循环）", () => {
+  test("3+2 个 128-sample 量子 ⇒ 1 帧 1280B 且 transfer 是同一 buffer；再 5 个 ⇒ 第 2 帧", () => {
+    const 宿主 = globalThis as unknown as { sampleRate?: number }
+    const 原采样率 = 宿主.sampleRate
+    宿主.sampleRate = 16000
+    try {
+      const 处理器 = new (createPcmWorkletProcessor(假处理器基类))()
+      const 量子 = () => [[new Float32Array(128)]]
+
+      for (let i = 0; i < 3; i++) expect(处理器.process(量子())).toBe(true)
+      // 3 × 128 = 384 < 640：还不足一帧，不发。
+      expect(处理器.送出.length).toBe(0)
+
+      for (let i = 0; i < 2; i++) expect(处理器.process(量子())).toBe(true)
+      expect(处理器.送出.length).toBe(1)
+      const 第一帧 = 处理器.送出[0]!
+      expect(第一帧.数据 instanceof ArrayBuffer ? 第一帧.数据.byteLength : -1).toBe(1280)
+      expect(Array.isArray(第一帧.转移)).toBe(true)
+      expect((第一帧.转移 as unknown[])[0]).toBe(第一帧.数据)
+
+      for (let i = 0; i < 5; i++) expect(处理器.process(量子())).toBe(true)
+      expect(处理器.送出.length).toBe(2)
+    } finally {
+      if (原采样率 === undefined) delete 宿主.sampleRate
+      else 宿主.sampleRate = 原采样率
+    }
+  })
+
+  test("inputs[0] 缺失 ⇒ 不 post、返回 true", () => {
+    const 宿主 = globalThis as unknown as { sampleRate?: number }
+    const 原采样率 = 宿主.sampleRate
+    宿主.sampleRate = 16000
+    try {
+      const 处理器 = new (createPcmWorkletProcessor(假处理器基类))()
+
+      expect(处理器.process([])).toBe(true)
+      expect(处理器.process([[]])).toBe(true)
+      expect(处理器.送出.length).toBe(0)
+    } finally {
+      if (原采样率 === undefined) delete 宿主.sampleRate
+      else 宿主.sampleRate = 原采样率
+    }
   })
 })
 

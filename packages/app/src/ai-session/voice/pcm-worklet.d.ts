@@ -27,3 +27,13 @@ export declare function consumeSourceBlock(
   state: ResamplerState,
   block: Float32Array,
 ): { output: Float32Array; state: ResamplerState }
+
+/** 处理器基类需要的最小形状：单测注入假基类，浏览器传 `AudioWorkletProcessor`。 */
+export interface PcmWorkletProcessorBase {
+  port: { postMessage(message: unknown, transfer?: unknown[]): void }
+}
+
+/** 构造处理器类（注册处与单测共用；不改变 `pcm-worklet` 的运行时行为）。 */
+export declare function createPcmWorkletProcessor<T extends PcmWorkletProcessorBase>(
+  Base: new () => T,
+): new () => T & { process(inputs: Float32Array[][]): boolean }
