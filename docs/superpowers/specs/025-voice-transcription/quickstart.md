@@ -189,7 +189,7 @@ bun deploy/voice/smoke.ts --url wss://<域>/stt/ws/transcribe?model=paraformer-z
 
 | 命令 | 实得 |
 |---|---|
-| `bun deploy/voice/assert-assets.ts` | `全部通过：129 项静态断言`，退出码 0 |
+| `bun deploy/voice/assert-assets.ts` | `全部通过：134 项静态断言`，退出码 0 |
 | `sh -n deploy/voice/check.sh` | 无输出，退出码 0 |
 | `bun deploy/voice/smoke.ts --dry` | 打印 dry-run 计划（5 路 / 10s / 1280 bytes，未读文件），退出码 0 |
 | `bunx playwright test --project=chromium-voice --list` | `Total: 11 tests in 2 files`，退出码 0 |
@@ -200,7 +200,7 @@ bun deploy/voice/smoke.ts --url wss://<域>/stt/ws/transcribe?model=paraformer-z
 | 项 | 期望 | 实际 | 结论 |
 |---|---|---|---|
 | M1 前置：目标机 + 试点账号 | Linux + docker + nginx；5–10 名已登录试点账号与合法 Cookie | 本机 Windows，无 docker/nginx；无目标机、无试点账号 | 未跑 |
-| `check.sh` 11 项矩阵（契约 §6） | 11 项逐项 PASS；第 4 项内部 4401 需人工/wscat 观测，第 11 项必须设 `KERNEL_URL` 实跑 PASS——两项的 SKIP 只代表未跑，**不计入全过**；退出码 0；任一 FAIL ⇒ 非 0 | 本机只跑 `sh -n`（退出码 0）与静态断言（129 项全过）；11 项运行判据**未执行**。目标机命令：`bash deploy/voice/check.sh`（env 见 `deploy/voice/README.md §3`）。**第 7/8 项须在另一台主机设 `EXTERNAL_HOST=1`，第 10 项须显式设 `RATE_COOKIE_FILE`，否则记 SKIP；SKIP 不计全过** | 未跑 |
+| `check.sh` 11 项矩阵（契约 §6） | 11 项逐项 PASS；第 4 项内部 4401 需人工/wscat 观测，第 11 项必须设 `KERNEL_URL` 实跑 PASS——两项的 SKIP 只代表未跑，**不计入全过**；退出码：全 PASS=0，存在 SKIP=2（未全过），任一 FAIL=1 | 本机只跑 `sh -n`（退出码 0）与静态断言（134 项全过）；11 项运行判据**未执行**。目标机命令：`bash deploy/voice/check.sh`（env 见 `deploy/voice/README.md §3`）。**第 7/8 项须在另一台主机设 `EXTERNAL_HOST=1`，第 10 项须显式设 `RATE_COOKIE_FILE`，否则记 SKIP；SKIP ⇒ 退出码 2，不计全过** | 未跑 |
 | §3.4 真实听写与隔离 9 步 | 9 步全过（听写落字、撤销只删末段、第二路繁忙、停容器主业务正常、env=0/1 按钮消失/恢复、healthz/readyz、外机直连失败、审计仅元数据且无落盘/无文字） | 需已部署前门 + 浏览器麦克风 + 试点账号；本机无栈、无账号。目标机按 §3.4 表逐项执行 | 未跑 |
 | 5 路冒烟（§3.5） | 5 路均收到 `final`；`stt_audio_dropped_total` 增量 0；p95 定稿延迟记录在案；退出码 0 | 本机只跑 `smoke.ts --dry`（退出码 0，仅打印计划）；真实 5 路未执行。目标机见 `deploy/voice/README.md §4` | 未跑 |
 | 一级回滚：`OPENHIVE_VOICE_ENABLED=0` + 重启内核 + 刷新 | 麦克风按钮消失；文本输入/会话/案件分析零影响 | 需目标机内核重启。本机仅有假麦克风 e2e 覆盖「`features.voice=false` ⇒ 按钮不渲染」（属第 2 层，不是实栈回滚演练） | 未跑 |

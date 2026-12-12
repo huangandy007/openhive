@@ -16,7 +16,7 @@
 | `deploy/voice/nginx/templates/voice.conf.template` | Origin 403 → preaccess 限流（键 `$cookie_openhive_uid`）→ `auth_request` → WS 升级 → 内部 Bearer；`/openhive/` 剥内部头；审计 8 列元数据；`auth_request_set` 在 http 层先于 `log_format` |
 | `deploy/voice/{docker-compose.yaml,entrypoint.sh,nginx/entrypoint.sh,stt/openhive.yaml,models.sha256.example}` | stt-server 不发布宿主端口、token 只经 secret 注入、模型哈希只留 `.example`、stt-server 源码零改动 |
 | `deploy/voice/{check.sh,smoke.ts,.env.example,MODELS.md,README.md}` | 11 项状态码矩阵、5–10 路合成音频冒烟、部署变量模板、模型来源说明、部署与验收文档 |
-| `deploy/voice/assert-assets.ts` | 129 项静态断言（含 `sh -n` 实跑、变量声明顺序、哈希不入仓、SKIP 闸、未跑口径） |
+| `deploy/voice/assert-assets.ts` | 134 项静态断言（含 `sh -n` 实跑、变量声明顺序、哈希不入仓、SKIP 闸、未跑口径） |
 
 ### 1.2 浏览器端（US1 / US3 / US4）
 
@@ -40,7 +40,7 @@
 | 语音组件 | app 内 `bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts`（button/preview/session-panel） | **162 pass / 0 fail** |
 | 控制器（终审修复后） | 同上 browser conditions，`controller.test.ts` | **49 pass / 0 fail**（292 expect） |
 | 假麦克风 e2e | `E2E_BROWSER=<chromium-1234> bunx playwright test --project=chromium-voice` | **11 passed**（`voice.spec.ts` 9 + `voice-geometry.spec.ts` 2） |
-| 部署静态断言 | `bun deploy/voice/assert-assets.ts` | **全部通过：129 项**，EXIT=0 |
+| 部署静态断言 | `bun deploy/voice/assert-assets.ts` | **全部通过：134 项**，EXIT=0 |
 | 脚本语法 | `sh -n deploy/voice/check.sh` | 无输出，EXIT=0 |
 | 冒烟 dry | `bun deploy/voice/smoke.ts --dry` | EXIT=0，仅打印计划、不读文件、不连网 |
 | typecheck | `packages/opencode` / `packages/app` / `packages/session-ui` 各自 `bun run typecheck` | 三者 EXIT=0 |

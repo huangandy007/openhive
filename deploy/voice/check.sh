@@ -29,7 +29,7 @@
 #   WS_MODEL            WS 查询参数 model（默认 paraformer-zh-streaming）
 #
 # 安全：绝不打印内部 token；关闭运行时命令回显。
-# 失败不早停：11 项全部执行后统一汇总，任一 FAIL ⇒ 退出码 1。
+# 失败不早停：11 项全部执行后统一汇总，任一 FAIL ⇒ 1；存在 SKIP ⇒ 2（未全过）；全 PASS ⇒ 0。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -498,5 +498,9 @@ if [ "$FAILS" -gt 0 ]; then
   printf '失败项：%s\n' "$FAILED_ITEMS" >&2
   exit 1
 fi
-printf '11 项矩阵通过（本机未跑项见上）。\n'
+if [ "$SKIPS" -gt 0 ]; then
+  printf '矩阵未全过：SKIP %d 项未跑（不计入全过）\n' "$SKIPS" >&2
+  exit 2
+fi
+printf '11 项矩阵通过（无 SKIP、无 FAIL）\n'
 exit 0

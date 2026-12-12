@@ -480,6 +480,43 @@ if (checkSh) {
       "未显式设 RATE_COOKIE_FILE 时 SKIP（不回落 COOKIE_FILE 冒充 PASS）",
     )
   }
+
+  // ── 终审 I-7：SKIP 不得混作全过 ──────────────────────────────────────────
+  // 旧结尾只在 FAIL 时 exit 1、SKIP 不进退出码，却无条件打印「11 项矩阵通过」，
+  // 与 README/quickstart「SKIP 不计全过」矛盾。SKIP>0 必须 exit 2。
+  const skipGateAt = checkSh.indexOf('if [ "$SKIPS" -gt 0 ]')
+  expect(skipGateAt >= 0, CHECK_SH, '含 SKIP 闸 if [ "$SKIPS" -gt 0 ]')
+  const skipGate = /if \[ "\$SKIPS" -gt 0 \]([\s\S]*?)\bfi\b/.exec(checkSh)
+  expect(
+    skipGate !== null && /\bexit 2\b/.test(skipGate[1]!),
+    CHECK_SH,
+    "SKIP 闸分支内 exit 2（存在 SKIP 即未全过）",
+  )
+  const passMsgAt = checkSh.indexOf("11 项矩阵通过（无 SKIP、无 FAIL）")
+  expect(
+    skipGateAt >= 0 && passMsgAt > skipGateAt,
+    CHECK_SH,
+    "「矩阵通过」文案只在 SKIP 闸之后、无 SKIP 无 FAIL 时打印",
+  )
+
+  const skipReadme = "deploy/voice/README.md"
+  const skipReadmeText = read(skipReadme)
+  if (skipReadmeText) {
+    expect(
+      /SKIP[^\n]*退出码 2|退出码 2[^\n]*SKIP/.test(skipReadmeText) && skipReadmeText.includes("不计入全过"),
+      skipReadme,
+      "写明 SKIP ⇒ 退出码 2 且不计入全过",
+    )
+  }
+  const skipQuickstart = "docs/superpowers/specs/025-voice-transcription/quickstart.md"
+  const skipQuickstartText = read(skipQuickstart)
+  if (skipQuickstartText) {
+    expect(
+      /SKIP[^\n]*退出码 2|退出码 2[^\n]*SKIP/.test(skipQuickstartText) && skipQuickstartText.includes("不计全过"),
+      skipQuickstart,
+      "写明 SKIP ⇒ 退出码 2 且不计全过",
+    )
+  }
 }
 
 const SMOKE_TS = "deploy/voice/smoke.ts"

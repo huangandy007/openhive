@@ -183,3 +183,5 @@ log_format stt_meta '$time_iso8601\t$openhive_user\t$remote_addr\t$request_metho
 >
 > 脚本**不打印**内部 token；`set -euo pipefail`；失败退出码非 0。本机无 nginx/docker 时脚本不执行，
 > 在交付说明中记「未跑」（TDD-009）。
+>
+> 退出码口径：全 PASS ⇒ 0；任一 FAIL ⇒ 1；存在 SKIP ⇒ 2（未全过，不计入全过）。
