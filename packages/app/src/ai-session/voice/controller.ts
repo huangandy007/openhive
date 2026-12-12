@@ -385,9 +385,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     try {
       parsed = JSON.parse(data)
     } catch {
-      return // 非法 JSON：记 debug 的出口留给 T015，这里先保证不改状态。
+      // FR-015：非法 JSON 记 debug 日志，不改状态、不插入。
+      console.debug("[voice] 忽略下行：非法 JSON")
+      return
     }
-    if (!isRecord(parsed)) return
+    if (!isRecord(parsed)) {
+      // FR-015：非对象（含数组）同样只记日志。
+      console.debug("[voice] 忽略下行：不是对象")
+      return
+    }
     const event = parsed
 
     switch (event.type) {
@@ -430,7 +436,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         return
       }
       default:
-        // 未知 type 按 FR-015 忽略，不改状态、不插入。
+        // FR-015：未知 type（含 stabilized / speech_start / speech_end）只记 debug 日志，
+        // 不改状态、不插入。
+        console.debug(`[voice] 忽略下行：未知 type ${String(event.type)}`)
         return
     }
   }

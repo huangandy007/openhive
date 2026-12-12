@@ -24,6 +24,17 @@ async function 排空() {
   for (let i = 0; i < 12; i++) await Promise.resolve()
 }
 
+/** 捕获一次动作期间的 console.debug 输出；动作结束立刻还原 console，避免污染其他用例。 */
+function 捕获日志(动作: () => void): string[] {
+  const spy = vi.spyOn(console, "debug").mockImplementation(() => {})
+  try {
+    动作()
+    return spy.mock.calls.map((参数) => 参数.map(String).join(" "))
+  } finally {
+    spy.mockRestore()
+  }
+}
+
 class FakeTrack {
   停止次数 = 0
   private 监听 = new Map<string, Set<() => void>>()
@@ -614,6 +625,78 @@ describe("下行事件", () => {
     expect(f.调用.onFinal).toEqual([])
     expect(新ws.sent).toHaveLength(0)
     expect(f.controller.droppedFrames()).toBe(0)
+
+    f.controller.cancel()
+  })
+})
+
+/**
+ * FR-015 / 契约 §3.2：`stabilized`、`speech_start`、`speech_end`、未知 type、非法 JSON、
+ * 非对象都必须**记 debug 日志**，且不改状态、不插入。
+ */
+describe("FR-015 忽略事件记 debug 日志", () => {
+  test("非法 JSON：记 1 条原因日志，状态不变、不插入", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 前 = f.controller.state()
+
+    const 日志 = 捕获日志(() => f.ws().原始下行("不是 JSON"))
+
+    expect(日志).toHaveLength(1)
+    expect(日志[0]!.includes("非法 JSON")).toBe(true)
+    expect(f.controller.state()).toEqual(前)
+    expect(f.调用.onFinal).toEqual([])
+    expect(f.调用.onPreview).toEqual([])
+
+    f.controller.cancel()
+  })
+
+  test("非对象（数组）：记 1 条原因日志，状态不变、不插入", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 前 = f.controller.state()
+
+    const 日志 = 捕获日志(() => f.ws().原始下行(JSON.stringify([1, 2])))
+
+    expect(日志).toHaveLength(1)
+    expect(日志[0]!.includes("不是对象")).toBe(true)
+    expect(f.controller.state()).toEqual(前)
+    expect(f.调用.onFinal).toEqual([])
+    expect(f.调用.onPreview).toEqual([])
+
+    f.controller.cancel()
+  })
+
+  test("stabilized / speech_start / speech_end：各记 1 条含 type 的日志，状态不变、不插入", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    for (const type of ["stabilized", "speech_start", "speech_end"]) {
+      const 前 = f.controller.state()
+      const 日志 = 捕获日志(() => f.ws().下行({ type, text: "x" }))
+
+      expect(日志).toHaveLength(1)
+      expect(日志[0]!.includes(type)).toBe(true)
+      expect(f.controller.state()).toEqual(前)
+    }
+    expect(f.调用.onFinal).toEqual([])
+    expect(f.调用.onPreview).toEqual([])
+
+    f.controller.cancel()
+  })
+
+  test("未知 type：记 1 条含 type 的日志，状态不变、不插入", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 前 = f.controller.state()
+
+    const 日志 = 捕获日志(() => f.ws().下行({ type: "未知事件", text: "x" }))
+
+    expect(日志).toHaveLength(1)
+    expect(日志[0]!.includes("未知事件")).toBe(true)
+    expect(f.controller.state()).toEqual(前)
+    expect(f.调用.onFinal).toEqual([])
+    expect(f.调用.onPreview).toEqual([])
 
     f.controller.cancel()
   })
