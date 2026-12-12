@@ -295,6 +295,10 @@ async function 断言技能快捷条可用(page: Page) {
 
 test.describe("025 右栏几何（US4 · T017）", () => {
   test("用例 A：0 轮 vs ≥1 轮消息区净增 ≥70px；021 快捷条两态都可点", async ({ page }) => {
+    // 「可点且不报错」的后半句：Playwright 默认**不会**因页面未捕获异常判失败，
+    // 必须自己收 `pageerror` 并在收尾断言为空（同 `voice.spec.ts` 场景 6a/6b）。
+    const 页面异常: string[] = []
+    page.on("pageerror", (error) => 页面异常.push(error.message))
     let 轮次数 = 0
     await 准备页面(page, { 轮次数: () => 轮次数 })
 
@@ -332,9 +336,14 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     // FR-041 / D14 的可测代理。前提是 `projection.common` 里**真有卡**：本 spec 用文件头
     // 那套模块夹具注入两张（模拟 P0 后的内容），所以卡片行是「标题 + 一行卡」的 ~80px。
     expect(H1 - H0).toBeGreaterThanOrEqual(70)
+    // 两态技能条都点过（0 轮 + ≥1 轮）：点完到收尾都不得有未捕获异常。
+    expect(页面异常).toEqual([])
   })
 
   test("用例 B：录音前/中/后输入框上沿相等；录音中预览带 39–41px、session-tools 不在 DOM", async ({ page }) => {
+    // 同用例 A：语音交互路径也不得抛未捕获异常。
+    const 页面异常: string[] = []
+    page.on("pageerror", (error) => 页面异常.push(error.message))
     await 准备页面(page, { 轮次数: () => 0 })
 
     // 录音前：工具条在，量 A1。
@@ -363,5 +372,6 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     console.log(`[T017-B] A1=${A1}px A2=${A2}px A3=${A3}px 预览带=${预览高}px`)
     expect(A2).toBe(A1)
     expect(A3).toBe(A1)
+    expect(页面异常).toEqual([])
   })
 })
