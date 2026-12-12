@@ -20,6 +20,7 @@ const IDENTITY = {
   isAdmin: false,
   mustChangePw: true,
   governance: [] as string[],
+  features: { voice: false },
 }
 
 /** 替身记下的**发出的请求**——这是本层对外契约里唯一值得断言的部分。 */
@@ -340,5 +341,87 @@ describe("T015 退出登录", () => {
     const { send } = stub(new Error("offline"))
 
     expect(await logout(send)).toEqual({ kind: "failed", message: "退出请求失败" })
+  })
+})
+
+/**
+ * 025 T002 · 语音身份开关。
+ *
+ * `/me` 回包在身份上多带一个 `features.voice`，但**按字段逐项挑**、只认显式 `true`：
+ * 缺字段（老服务端）、字符串、未知子键、非对象一律 `false`——这叫 fail-closed，
+ * 判反了等于给所有还没升级的服务端悄悄打开语音入口。
+ *
+ * 这一层的职责只是把开关**读成布尔**；它不决定按钮怎么显示（T005 的事）。
+ */
+describe("025 语音身份开关：features.voice 逐字段读取（fail-closed）", () => {
+  /** `/me` 回包 = 原有身份 + 一个形状任意的 features。 */
+  const 带 = (features: unknown) => json({ ...IDENTITY, features })
+
+  test("features 缺失 ⇒ 明确给 { voice: false }（老服务端按关闭处理）", async () => {
+    const { send } = stub(json(IDENTITY))
+
+    expect(await probeSession(send)).toEqual({
+      kind: "signed-in",
+      identity: { ...IDENTITY, features: { voice: false } },
+    })
+  })
+
+  test('{voice:"yes"}（字符串）⇒ false：只认布尔 true', async () => {
+    const { send } = stub(带({ voice: "yes" }))
+
+    expect(await probeSession(send)).toEqual({
+      kind: "signed-in",
+      identity: { ...IDENTITY, features: { voice: false } },
+    })
+  })
+
+  test("{voice:true} ⇒ true", async () => {
+    const { send } = stub(带({ voice: true }))
+
+    expect(await probeSession(send)).toEqual({
+      kind: "signed-in",
+      identity: { ...IDENTITY, features: { voice: true } },
+    })
+  })
+
+  test("未知子键：{voicex:true} ⇒ false；同层无关子键不改变 voice 判定", async () => {
+    const 只有未知键 = stub(带({ voicex: true }))
+    expect(await probeSession(只有未知键.send)).toEqual({
+      kind: "signed-in",
+      identity: { ...IDENTITY, features: { voice: false } },
+    })
+
+    const 混着未知键 = stub(带({ voice: true, experimental: "on" }))
+    expect(await probeSession(混着未知键.send)).toEqual({
+      kind: "signed-in",
+      identity: { ...IDENTITY, features: { voice: true } },
+    })
+  })
+
+  test("features 不是对象（字符串 / 数组 / null / 数字）⇒ false", async () => {
+    for (const features of ["yes", ["voice"], null, 1]) {
+      const { send } = stub(带(features))
+
+      expect(await probeSession(send)).toEqual({
+        kind: "signed-in",
+        identity: { ...IDENTITY, features: { voice: false } },
+      })
+    }
+  })
+
+  test("features 再怎么怪也不影响其他字段", async () => {
+    const { send } = stub(带({ voice: "yes" }))
+
+    const 会话 = await probeSession(send)
+    expect(会话.kind).toBe("signed-in")
+    if (会话.kind !== "signed-in") return
+
+    expect(会话.identity.id).toBe(IDENTITY.id)
+    expect(会话.identity.policeNo).toBe(IDENTITY.policeNo)
+    expect(会话.identity.name).toBe(IDENTITY.name)
+    expect(会话.identity.isAdmin).toBe(IDENTITY.isAdmin)
+    expect(会话.identity.mustChangePw).toBe(IDENTITY.mustChangePw)
+    expect(会话.identity.governance).toEqual(IDENTITY.governance)
+    expect(会话.identity.features).toEqual({ voice: false })
   })
 })

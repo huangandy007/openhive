@@ -48,6 +48,11 @@ export interface Identity {
    * 这个数组改大只能多看见几项，点进去也做不成事。
    */
   governance: string[]
+  /**
+   * 服务端下发的功能开关（025 语音）。**只认显式 `true`**：缺字段、字符串、未知子键一律按关处理
+   * （见 `readIdentity`），所以消费端写 `identity.features?.voice === true` 即可，不必再判空。
+   */
+  features?: { voice?: boolean }
 }
 
 /**
@@ -208,6 +213,10 @@ function readIdentity(body: unknown): Identity | undefined {
     return undefined
   }
 
+  // 语音开关（025 T002）：先认「是不是对象」，再只认 `voice === true`。
+  // 缺字段 / 字符串 / 未知子键一律 false——fail-closed，判反了等于给所有还没升级的服务端悄悄开入口。
+  const features = 是对象(body.features) ? body.features : undefined
+
   return {
     id: body.id,
     policeNo: body.policeNo,
@@ -219,6 +228,7 @@ function readIdentity(body: unknown): Identity | undefined {
     governance: Array.isArray(body.governance)
       ? body.governance.filter((board): board is string => typeof board === "string")
       : [],
+    features: { voice: features?.voice === true },
   }
 }
 

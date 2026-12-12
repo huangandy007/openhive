@@ -1162,4 +1162,18 @@ export const dict = {
   "workspace.reset.archived.one": "1 session will be archived.",
   "workspace.reset.archived.many": "{{count}} sessions will be archived.",
   "workspace.reset.note": "This will reset the workspace to match the default branch.",
+
+  "voice.button.label": "Voice input",
+  "voice.button.stop": "Stop voice input",
+  "voice.preview.listening": "Listening…",
+  "voice.preview.finalizing": "Finishing…",
+  "voice.preview.cancel": "Cancel voice input",
+  "voice.error.permission": "Microphone permission denied. Allow it in your browser settings and try again.",
+  "voice.error.unsupported": "Voice input is not supported in this browser",
+  "voice.error.busy": "Voice channel is busy. Please try again later.",
+  "voice.error.network": "Voice service connection lost. Please try again.",
+  "voice.error.auth": "Your session has expired. Please sign in again.",
+  "voice.error.sessionTimeout": "This voice input session timed out. The recognized text has been kept.",
+  "voice.error.rateLimited": "Too many voice requests. Please try again later.",
+  "voice.error.insertFailed": "Failed to insert text. The recognized text has been kept; you can copy it manually.",
 }
