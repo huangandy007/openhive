@@ -154,6 +154,11 @@ log_format stt_meta '$time_iso8601\t$openhive_user\t$remote_addr\t$request_metho
 - **不含** `$args`（模型名也不进）、`$http_cookie`、请求体。
 - 鉴权失败时 `$openhive_user` 为空，落 `-`（`log_format` 的空变量会写 `-`）。
 - 允许额外字段：部署方的 `$connection`、`$upstream_addr`；**禁止**任何内容类字段。
+- **声明顺序（会致启动失败）**：nginx 在解析 `log_format` 时就编译并解析其中的变量，变量必须
+  先由 `auth_request_set` 注册。`auth_request_set $openhive_user $upstream_http_x_user_id;`
+  必须出现在 **http 层、`log_format` 之前**（location 内可再写一条，二者不冲突）；
+  否则 `nginx -t` 报 `unknown "openhive_user" variable`，整份配置起不来。
+  `assert-assets.ts` 以文本顺序断言这一点（无 nginx 环境时的静态兜底）。
 
 ---
 
