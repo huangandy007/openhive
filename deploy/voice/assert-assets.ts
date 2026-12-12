@@ -39,7 +39,29 @@ function read(rel: string): string | null {
     expect(false, rel, "文件不存在")
     return null
   }
-  return readFileSync(abs, "utf8")
+  const text = readFileSync(abs, "utf8")
+  // 空文件必须报失败：否则调用方 `if (x)` 会静默跳过该文件的全部断言（不计失败）。
+  if (text === "") {
+    expect(false, rel, "文件存在但为空")
+    return null
+  }
+  return text
+}
+
+/**
+ * 判某个仓库相对路径是否被 git 跟踪。
+ * 返回 true=已跟踪，false=未跟踪，null=git 或仓库不可用（调用方退回 existsSync）。
+ * `git ls-files --error-unmatch` 退出码：0 已跟踪、1 未跟踪、128 不在仓库内/工具缺失。
+ */
+function gitTracked(rel: string): boolean | null {
+  const result = spawnSync("git", ["ls-files", "--error-unmatch", "--", rel], {
+    cwd: ROOT,
+    encoding: "utf8",
+  })
+  if (result.error || result.status === null) return null
+  if (result.status === 0) return true
+  if (result.status === 1) return false
+  return null
 }
 
 function toLines(text: string): string[] {
@@ -217,6 +239,15 @@ if (conf) {
   expect(/limit_conn_status\s+429;/.test(conf), CONF, "limit_conn_status 429")
   expect(/limit_req_status\s+429;/.test(conf), CONF, "limit_req_status 429")
   expect(/log_format\s+stt_meta\s+'/.test(conf), CONF, "定义 log_format stt_meta")
+  // nginx 在解析 log_format 时就编译其中的变量，未知变量会致 `nginx -t` 失败。
+  // 因此 $openhive_user 必须先在 http 层注册（首处 auth_request_set）且早于 log_format。
+  const userRegisteredAt = conf.indexOf("auth_request_set $openhive_user $upstream_http_x_user_id;")
+  const logFormatAt = conf.indexOf("log_format stt_meta")
+  expect(
+    userRegisteredAt >= 0 && logFormatAt >= 0 && userRegisteredAt < logFormatAt,
+    CONF,
+    `$openhive_user 在 log_format 之前注册（auth_request_set@${userRegisteredAt} 须早于 log_format@${logFormatAt}）`,
+  )
 
   const auth = nginxBlock(conf, /location\s+=\s+\/_auth\s*\{/)
   expect(auth !== null, CONF, "存在 location = /_auth")
@@ -295,11 +326,22 @@ if (conf) {
 
 // ─────────────────────── 4. models.sha256.example ───────────────────────
 const MODELS_EXAMPLE = "deploy/voice/models.sha256.example"
-expect(
-  !existsSync(resolve(ROOT, "deploy/voice/models.sha256")),
-  "deploy/voice/models.sha256",
-  "真实哈希文件不入仓（唯一哈希源由目标机生成，仓库只放 .example）",
-)
+const MODELS_SHA = "deploy/voice/models.sha256"
+const modelsShaTracked = gitTracked(MODELS_SHA)
+if (modelsShaTracked === null) {
+  // fail-closed：git/仓库不可用时退回文件存在性判定。
+  expect(
+    !existsSync(resolve(ROOT, MODELS_SHA)),
+    MODELS_SHA,
+    "真实哈希文件不入仓（git 不可用，退回 existsSync：仓库内不得存在该文件）",
+  )
+} else {
+  expect(
+    !modelsShaTracked,
+    MODELS_SHA,
+    "真实哈希文件不被 git 跟踪（判据：git ls-files --error-unmatch 退出码非 0；目标机本地生成的文件允许存在）",
+  )
+}
 const modelsExample = read(MODELS_EXAMPLE)
 if (modelsExample) {
   const rows = toLines(modelsExample)

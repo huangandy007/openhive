@@ -18,6 +18,11 @@ limit_req_zone  $voice_user zone=voice_req:10m rate=10r/m;
 limit_conn_status 429;        # 默认是 503
 limit_req_status  429;        # 默认是 503
 
+# 变量注册：nginx 解析 log_format 时就会编译其中的变量，$openhive_user 必须先在 http 层
+# 由 auth_request_set 注册，否则 `nginx -t` 报 unknown "openhive_user" variable。
+# 此处只负责注册变量；实际赋值仍在 location /stt/ 内的 auth_request_set（两者不冲突）。
+auth_request_set $openhive_user $upstream_http_x_user_id;
+
 # 审计：只记元数据；不含 $args / $http_cookie / 请求体。
 log_format stt_meta '$time_iso8601\t$openhive_user\t$remote_addr\t$request_method $uri\t'
                     '$status\t$request_time\t$bytes_sent\t$http_user_agent';
