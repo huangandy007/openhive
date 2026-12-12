@@ -1,9 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test"
-import {
-  VOICE_AUDIO_CONSTRAINTS,
-  VOICE_MAX_BUFFERED_BYTES,
-  createVoiceController,
-} from "./controller"
+import { VOICE_MAX_BUFFERED_BYTES, createVoiceController } from "./controller"
 
 /**
  * 语音状态机与 WS 协议骨架（025 T004）的用例。
@@ -317,7 +313,10 @@ describe("状态迁移", () => {
     expect(f.调用.getUserMedia).toBe(1)
     expect(f.调用.createWebSocket).toBe(0)
     // 采集参数逐字来自 data-model/契约：单声道 + 回声消除/降噪/自动增益。
-    expect(f.约束()).toEqual(VOICE_AUDIO_CONSTRAINTS)
+    // 期望值写死字面量，不引用实现同一份常量——否则断言只是同义反复（`LEARNINGS #005-47`）。
+    expect(f.约束()).toEqual({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    })
 
     await 排空()
     expect(f.controller.state().phase).toBe("connecting")
