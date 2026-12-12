@@ -680,6 +680,7 @@ export const dict = {
   "home.sessions.group.older": "Older",
   "home.providerTip": "Connect to 75+ providers to use other models, including Claude, GPT, Gemini, etc",
 
+  "session.common.menu": "Common",
   "session.tab.session": "Session",
   "session.tab.review": "Review",
   "session.tab.context": "Context",
@@ -1162,4 +1163,18 @@ export const dict = {
   "workspace.reset.archived.one": "1 session will be archived.",
   "workspace.reset.archived.many": "{{count}} sessions will be archived.",
   "workspace.reset.note": "This will reset the workspace to match the default branch.",
+
+  "voice.button.label": "Voice input",
+  "voice.button.stop": "Stop voice input",
+  "voice.preview.listening": "Listening…",
+  "voice.preview.finalizing": "Finishing…",
+  "voice.preview.cancel": "Cancel voice input",
+  "voice.error.permission": "Microphone permission was denied. Open the site settings in the address bar → Microphone → Allow, then retry",
+  "voice.error.unsupported": "Voice input is not supported in this browser",
+  "voice.error.busy": "Voice service is busy. Another window may be using it. Please try again later.",
+  "voice.error.network": "Voice service connection lost. Please try again.",
+  "voice.error.auth": "Your session has expired. Please sign in again.",
+  "voice.error.sessionTimeout": "This voice input session timed out. The recognized text has been kept.",
+  "voice.error.rateLimited": "Voice service is busy. Another window may be using it. Please try again later.",
+  "voice.error.insertFailed": "Failed to insert text. The recognized text has been kept; you can copy it manually.",
 }

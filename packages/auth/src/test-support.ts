@@ -147,6 +147,11 @@ export async function startProductionDb(options: { dataDir?: string } = {}): Pro
     PG_USER: "postgres",
     PG_PASSWORD: "postgres",
     PG_DATABASE: "postgres",
+    // PGlite 把池里多条连接汇进同一个 PG 会话，命名预编译语句（`P0`…）会跨连接重名
+    // ⇒ `42P05`（见本文件上方与 `db.ts`）。夹具把 db 收成单连接并退回简单查询协议；
+    // 被测应用从 `process.env` 建连时同样继承这两个值，两个客户端才能共存。
+    PG_POOL_MAX: "1",
+    PG_PREPARE: "false",
   }
   const saved = restorePoint(env)
 

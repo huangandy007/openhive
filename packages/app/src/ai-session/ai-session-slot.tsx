@@ -1,6 +1,7 @@
 import { useLocation, useNavigate } from "@solidjs/router"
 import { createMemo, Show, type JSX } from "solid-js"
 import type { ProjectEnablement } from "@/ai-assets/enable-state"
+import { useAuthSession } from "@/auth/session-context"
 import { useCommand } from "@/context/command"
 import { useLanguage } from "@/context/language"
 import { LocalProvider, useLocal } from "@/context/local"
@@ -29,6 +30,7 @@ import { 删除后去哪, 在途守卫, 导出会话, 建会话, 删会话, 重�
 import { SessionDocks } from "./session-docks"
 import { 技能快捷二簇 } from "./skill-buttons"
 import { SessionPanel } from "./session-panel"
+import { isVoiceSupported } from "./voice/support"
 import { submitRightPanePrompt } from "./submit-prompt"
 
 /**
@@ -255,6 +257,34 @@ function 右栏主体(props: { 源: 右栏源; enablement?: ProjectEnablement })
   // `/` 面板里属于上游内建命令的那一半。`CommandProvider` 挂在 `app.tsx` 的 `SharedProviders`
   // （路由根），右栏在它下面 ⇒ 与 `usePermission()` 同一层拿得到。
   const command = useCommand()
+
+  /**
+   * 025 T007：语音开关的两条来源——服务端显式开放（`identity.features.voice === true`）
+   * **且**本机浏览器三能力齐全（`isVoiceSupported`）。两个条件缺一不可，这里只算一次。
+   *
+   * ⚠️ 在**这一层**读 `useAuthSession()`：右栏主体在 `<AuthGate>` 子树内；`SessionPanel`
+   * 在组件测试里裸挂、没有 `AuthSessionProvider`（`LEARNINGS #005-27`：加挂载前提要改「谁挂它」）。
+   */
+  const 会话 = useAuthSession()
+  const 语音可用 = () => 会话?.identity?.features?.voice === true && isVoiceSupported()
+  /**
+   * `SessionPanel` 交上来的切换入口。先存进一个可变盒子，`onSelect` 每次**现读**——
+   * 面板替换本地函数后，已登记的 `voice.toggle` 不必重新注册（`LEARNINGS #005-48`）。
+   */
+  const 语音开关: { 当前?: () => void } = {}
+  // 只在真正可用时才把命令放进面板（不可用时是空表，不是一条按不动的死项）。
+  command.register("voice", () =>
+    语音可用()
+      ? [
+          {
+            id: "voice.toggle",
+            title: language.t("voice.button.label"),
+            category: language.t("command.category.session"),
+            onSelect: () => 语音开关.当前?.(),
+          },
+        ]
+      : [],
+  )
   // 底栏模型那一半。**它就是本轮改造的全部要点**：这一句在 `AiSessionSlot` 里取不到
   // （那一层没有 `LocalProvider`），所以本体才必须整个挪进来。
   const local = useLocal()
@@ -373,6 +403,11 @@ function 右栏主体(props: { 源: 右栏源; enablement?: ProjectEnablement })
           // ⚠️ 只在这一层读：`SessionPanel` 的测试 harness 没有 `SettingsProvider`，在那边
           // 取会让那整个测试文件的每一处挂载当场抛（见 `session-panel.tsx` 该 prop 的注释）。
           showReasoningSummaries={设置.general.showReasoningSummaries()}
+          // 025 T007：语音只接线（麦克风钮 ＋ `voice.toggle`），状态机在 T008。
+          语音可用={语音可用()}
+          onVoiceToggleReady={(toggle) => {
+            语音开关.当前 = toggle
+          }}
           // 底栏那颗钮：**原生那颗**（搜索 / 分组 / 滚动 / 管理模型），本组件只负责把它挂上。
           // 它自己从 `useLocal()` 里读「显示哪个、选中写哪」（`model-control.tsx` 文件头）。
           // 右侧跟一颗上下文用量环（2026-12-12 用户裁定 A＋D）：模型按**访问器**交进去，

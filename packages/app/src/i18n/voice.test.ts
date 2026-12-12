@@ -1,0 +1,63 @@
+/**
+ * 025 T002 · 语音 i18n key 一次建齐。
+ *
+ * `en.ts` 是类型源（`zh.ts` 的 `Keys = keyof typeof en`），所以两侧键集合必须一致；
+ * 中文文案是**唯一对外口径**，en 侧只放英文占位。T005–T007 会按这里冻结的名字引用，
+ * 所以 key 不许改名、不许只建一部分、也不许多建。
+ */
+
+import { describe, expect, test } from "bun:test"
+import { dict as en } from "./en"
+import { dict as zh } from "./zh"
+
+/** brief 冻结的 13 个 key 与中文文案（key 名不改；permission/busy/rateLimited 文案随终审 I2/I3 更新）。 */
+const VOICE_ZH: Record<string, string> = {
+  "voice.button.label": "语音输入",
+  "voice.button.stop": "结束语音输入",
+  "voice.preview.listening": "正在听…",
+  "voice.preview.finalizing": "正在完成…",
+  "voice.preview.cancel": "取消语音输入",
+  "voice.error.permission": "麦克风权限被拒绝。请点击地址栏的站点设置图标 → 麦克风 → 允许，然后重试",
+  "voice.error.unsupported": "当前浏览器不支持语音输入",
+  "voice.error.busy": "语音服务繁忙，另一个窗口可能正在使用，请稍后重试",
+  "voice.error.network": "语音服务连接中断，请重试",
+  "voice.error.auth": "登录状态已失效，请重新登录",
+  "voice.error.sessionTimeout": "本次语音输入已超时结束，已识别内容已保留",
+  "voice.error.rateLimited": "语音服务繁忙，另一个窗口可能正在使用，请稍后重试",
+  "voice.error.insertFailed": "文字插入失败，已保留识别结果，可手动复制",
+}
+
+const enDict: Record<string, string> = en
+const zhDict: Record<string, string> = zh
+
+describe("025 语音 i18n key", () => {
+  test("[FR-016] en / zh 键集合一致（Object.keys 比对）", () => {
+    expect(Object.keys(enDict).sort()).toEqual(Object.keys(zhDict).sort())
+  })
+
+  test("13 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
+    expect(Object.keys(VOICE_ZH)).toHaveLength(13)
+
+    for (const [key, 文案] of Object.entries(VOICE_ZH)) {
+      expect(typeof enDict[key]).toBe("string")
+      expect(enDict[key].length).toBeGreaterThan(0)
+      expect(zhDict[key]).toBe(文案)
+    }
+  })
+
+  test("voice.* 只有这 13 个 key（不多建）", () => {
+    const 已有 = (dict: Record<string, string>) =>
+      Object.keys(dict)
+        .filter((key) => key.startsWith("voice."))
+        .sort()
+
+    expect(已有(enDict)).toEqual(Object.keys(VOICE_ZH).sort())
+    expect(已有(zhDict)).toEqual(Object.keys(VOICE_ZH).sort())
+  })
+
+  test("en 是英文占位，不是照抄中文", () => {
+    for (const key of Object.keys(VOICE_ZH)) {
+      expect(enDict[key]).not.toBe(zhDict[key])
+    }
+  })
+})

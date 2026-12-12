@@ -1,0 +1,5 @@
+# entrypoint 与模板在 Linux 容器内执行/渲染，必须 LF。
+# 本机 core.autocrlf=true 时，若不强制，Windows 检出的 .sh 会变 CRLF ⇒ /bin/sh 启动失败。
+*.sh            text eol=lf
+*.template      text eol=lf
+docker-compose.yaml text eol=lf

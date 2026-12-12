@@ -1,0 +1,104 @@
+# 语音同源前门（模板）——由 nginx 官方镜像 /docker-entrypoint.d/20-envsubst-on-templates.sh
+# 渲染到 /etc/nginx/conf.d/。${...} 由 envsubst 替换；nginx 自带 $variable 不受影响。
+#
+# 证书由部署方放入 ./nginx/certs/（不入 git）：
+#   /etc/nginx/certs/server.crt、/etc/nginx/certs/server.key
+
+# —— 限流键（cookie 在请求解析早期可用）——
+# 不用 $openhive_user：limit_conn / limit_req 在 preaccess 阶段执行，而 auth_request_set
+# 在 access 阶段之后才赋值，届时为空串 ⇒ nginx 对空 key 不计入 ⇒ 限流静默失效。
+map $cookie_openhive_uid $voice_user { default $cookie_openhive_uid; "" ""; }
+map $http_origin $voice_origin_ok {
+    default 0;
+    "${OPENHIVE_ORIGIN}" 1;   # 由模板变量渲染；精确匹配，含端口
+}
+
+limit_conn_zone $voice_user zone=voice_conn:10m;
+limit_req_zone  $voice_user zone=voice_req:10m rate=10r/m;
+limit_conn_status 429;        # 默认是 503
+limit_req_status  429;        # 默认是 503
+
+# 变量注册：nginx 解析 log_format 时就会编译其中的变量，$openhive_user 必须先在 http 层
+# 由 auth_request_set 注册，否则 `nginx -t` 报 unknown "openhive_user" variable。
+# 此处只负责注册变量；实际赋值仍在 location /stt/ 内的 auth_request_set（两者不冲突）。
+auth_request_set $openhive_user $upstream_http_x_user_id;
+
+# 审计：只记元数据；不含 $args / $http_cookie / 请求体。
+log_format stt_meta '$time_iso8601\t$openhive_user\t$remote_addr\t$request_method $uri\t'
+                    '$status\t$request_time\t$bytes_sent\t$http_user_agent';
+
+server {
+    listen 80;
+    server_name _;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name _;
+
+    ssl_certificate     /etc/nginx/certs/server.crt;
+    ssl_certificate_key /etc/nginx/certs/server.key;
+
+    # 内部鉴权子请求：内核在这条子请求上验签 openhive_uid。
+    location = /_auth {
+        internal;
+        proxy_pass ${OPENHIVE_UPSTREAM}/openhive/auth/me;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header X-Openhive-Voice-Auth "1";   # 让内核验签 openhive_uid
+        proxy_set_header Upgrade "";                  # 子请求不是 WS，别把 Upgrade 带过去
+        proxy_set_header Connection "";
+    }
+
+    # 语音入口：Origin 校验（403）先于 auth_request，限流键来自签名 cookie。
+    location /stt/ {
+        if ($voice_origin_ok = 0) { return 403; }
+
+        limit_conn voice_conn 1;
+        limit_req zone=voice_req burst=5 nodelay;
+
+        auth_request /_auth;
+        auth_request_set $openhive_user $upstream_http_x_user_id;
+
+        proxy_pass ${STT_UPSTREAM}/;          # /stt/ws/transcribe → /ws/transcribe
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Authorization "Bearer ${STT_INTERNAL_TOKEN}";
+        # 仅排障用：stt-server 源码不消费该头，服务端任何判定都不得依赖它
+        proxy_set_header X-User-Id $openhive_user;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_read_timeout 300s;              # 半开连接的唯一兜底
+        proxy_send_timeout 300s;
+        access_log /var/log/nginx/stt-access.log stt_meta;
+    }
+
+    # 内核 API / 身份：普通反代，不套 auth_request（否则递归）；
+    # 剥掉客户端自带的内部头，防止伪造。
+    location /openhive/ {
+        proxy_set_header X-Openhive-Voice-Auth "";
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        proxy_pass ${OPENHIVE_UPSTREAM};
+    }
+
+    # SPA 静态资源与前端路由。
+    location / {
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+        proxy_pass ${OPENHIVE_UPSTREAM};
+    }
+}

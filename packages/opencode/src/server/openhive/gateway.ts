@@ -47,6 +47,7 @@ export * as AuthGateway from "./gateway"
  * 那是网络策略的事，代码侧只有门那道验签兜底。
  */
 
+import { createHmac, timingSafeEqual } from "node:crypto"
 import { UserIdentity } from "@/server/user-identity"
 import { touchActivity } from "@opencode-ai/auth/activity"
 import { bootstrapAdmin } from "@opencode-ai/auth/bootstrap"
@@ -77,7 +78,7 @@ import {
   type VerifiedSession,
 } from "@opencode-ai/auth/token"
 import { Context, Effect, Option, Schema } from "effect"
-import { Headers, HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { Cookies, Headers, HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 
 export const PREFIX = "/openhive/auth"
 
@@ -260,6 +261,47 @@ function sessionOf(token: string | undefined, secret: string): Effect.Effect<Ver
 }
 
 /**
+ * 服务端能力开关（auth-me 契约 §1）。**登录与 `/me` 都从这里取**，`#002-06`：
+ * 两处各写一份 `process.env` 判断，迟早只有一处跟着改，症状是「登录后能看到按钮、刷新后消失」。
+ *
+ * 只认字面量 `"1"`：`"0"` / `"true"` / 未设都算关（fail-closed）。每次请求现读环境变量；
+ * 开关变化需要重启进程，这是研究 D4 已接受的部署事实，不在这里做热更新。
+ *
+ * ⚠️ **警号为空时强制关**：警号是语音限流键（契约 §3 的前置是「非空且唯一」）。拿不到它
+ * 就签不出可用的 `openhive_uid`，此时若仍回 `voice: true`，前端会亮出一个注定 401 的按钮。
+ */
+function featuresFor(policeNo: string) {
+  return { voice: policeNo.length > 0 && process.env.OPENHIVE_VOICE_ENABLED === "1" }
+}
+
+/**
+ * `openhive_uid` 的签名：`hex(hmacSha256(secret, policeNo))`。
+ *
+ * 签发（`uidCookie`）与验签（`uidMatches`）**共用**这一个函数（`LEARNINGS #002-06`）：
+ * 两处各写一遍 `createHmac`，将来改算法/编码时只会有一处跟着改，症状是
+ * 「登录好好的，语音子请求恒 401」。密钥复用登录用的 `AUTH_JWT_SECRET`，不引第二个秘密。
+ */
+function uidHmac(secret: string, policeNo: string) {
+  return createHmac("sha256", secret).update(policeNo).digest("hex")
+}
+
+/**
+ * `openhive_uid` 的 Cookie 描述：`${encodeURIComponent(policeNo)}.${hex(hmacSha256(secret, policeNo))}`。
+ *
+ * 值在这里拼成**未编码**的 `policeNo.hmac`，由 `setCookieHeader` 统一做一次 `encodeURIComponent`——
+ * `.` 与十六进制串都是 unreserved，所以结果恰好等于契约要求的「前段编码、后段不变」，
+ * 而属性串（`HttpOnly` / `SameSite` / `Path` / `Max-Age`）因此只有 `setCookieHeader` 一处定义。
+ */
+function uidCookie(policeNo: string, secret: string): SessionCookie {
+  return {
+    name: UID_COOKIE_NAME,
+    value: `${policeNo}.${uidHmac(secret, policeNo)}`,
+    // `secure` 跟随会话 cookie 的默认（当前关，部署项 D-09）。
+    options: { httpOnly: true, secure: false, sameSite: "lax", path: "/", maxAge: UID_COOKIE_MAX_AGE },
+  }
+}
+
+/**
  * 活跃续期（2026-10-13 用户裁定：滑动 ＋ 绝对上限 24h）。**该续就在这一次的响应上加一条
  * `Set-Cookie`**，把凭证有效期往后推。
  *
@@ -273,8 +315,10 @@ function reissue(session: VerifiedSession, secret: string): Effect.Effect<void, 
     const now = nowSeconds()
     const cookie = yield* Effect.promise(() => reissuedCookie(session, secret, now))
     if (!cookie) return
+    // 续期是**追加**：`/me` 自己已经挂了 `openhive_uid`，用 `setHeader` 写 `set-cookie`
+    // 会把那一整组覆盖掉（用户看着像「登录后立刻掉线」）——这正是 `appendSetCookie` 存在的理由。
     yield* HttpEffect.appendPreResponseHandler((_request, response) =>
-      Effect.succeed(HttpServerResponse.setHeader(response, "set-cookie", setCookieHeader(cookie))),
+      Effect.succeed(appendSetCookie(response, [setCookieHeader(cookie)])),
     )
   })
 }
@@ -308,7 +352,7 @@ export const routes = HttpRouter.use((router) =>
     const database = () => (db ??= connect(process.env))
 
     yield* router.add("POST", PATH.login, (request) => handleLogin(request, database, secret))
-    yield* router.add("POST", PATH.logout, () => Effect.succeed(handleLogout()))
+    yield* router.add("POST", PATH.logout, () => Effect.succeed(handleLogout(secret)))
     yield* router.add("GET", PATH.me, (request) => handleMe(request, database, secret))
     yield* router.add("POST", PATH.changePassword, (request) =>
       handleChangePassword(request, database, secret, dispatchedPassword),
@@ -320,6 +364,16 @@ const BAD_REQUEST = 400
 const UNAUTHORIZED = 401
 /** 改密没有内容可回：成功与否已经由状态码说完，再回一段 JSON 只会多一个要跟着改的契约。 */
 const NO_CONTENT = 204
+
+/**
+ * 语音限流饼干（auth-me 契约 §3）：**仅供 nginx 当限流键**，不是授权凭证。
+ *
+ * 值与属性都不能随手改：值 `policeNo.hmac` 是 nginx 拿来做稳定桶的，属性差一个就会让
+ * 「退出登录」清不掉它（清理只认「名 + Path + Domain」）。
+ */
+const UID_COOKIE_NAME = "openhive_uid"
+/** 30 天；登录与 `/me` 都续期（会话本身有 24h 绝对上限，以更短者为准不影响它的用途）。 */
+const UID_COOKIE_MAX_AGE = 2592000
 
 const LoginBody = Schema.Struct({ policeNo: Schema.String, password: Schema.String })
 
@@ -345,7 +399,7 @@ function handleLogin(
       // `signedIn` 要查一次治理授权（见它自己的注释），所以是 effectful 的一步。
       Effect.flatMap((result) =>
         Effect.tryPromise({
-          try: () => signedIn(result, database),
+          try: () => signedIn(result, database, secret),
           catch: (cause) => cause,
         }),
       ),
@@ -373,22 +427,27 @@ function handleLogin(
  * 与 `sessionIdentity()` **同一个投影函数**（`governanceBoards`），不是照抄一份过滤逻辑：
  * 两处各写一份的话，`is_admin` 这道总开关迟早只有一处生效（`LEARNINGS #002-06`）。
  */
-async function signedIn(result: LoginResult, database: () => ReturnType<typeof connect>) {
+async function signedIn(result: LoginResult, database: () => ReturnType<typeof connect>, secret: string) {
   const isAdmin = result.subject.isAdmin
   const grants = isAdmin ? await governanceGrants(database(), result.subject.id) : []
   const governance = governanceBoards(grants, isAdmin)
+  const policeNo = result.subject.policeNo
 
-  return HttpServerResponse.jsonUnsafe(
-    {
-      id: result.subject.id,
-      policeNo: result.subject.policeNo,
-      name: result.subject.name,
-      isAdmin: result.subject.isAdmin,
-      mustChangePw: result.mustChangePw,
-      governance,
-    },
-    { headers: { "set-cookie": setCookieHeader(result.cookie) } },
-  )
+  const response = HttpServerResponse.jsonUnsafe({
+    id: result.subject.id,
+    policeNo,
+    name: result.subject.name,
+    isAdmin: result.subject.isAdmin,
+    mustChangePw: result.mustChangePw,
+    governance,
+    features: featuresFor(policeNo),
+  })
+
+  // 会话 cookie 永远下发；`openhive_uid` 只在**拿得到非空警号**时签发（契约 §3 前置，fail-closed）。
+  // 两条走同一个追加 helper，谁也不会覆盖谁（`#010-06`：同一份响应上的两个写者必须合并，不能先后 set）。
+  const cookies = [setCookieHeader(result.cookie)]
+  if (policeNo.length > 0) cookies.push(setCookieHeader(uidCookie(policeNo, secret)))
+  return appendSetCookie(response, cookies)
 }
 
 /**
@@ -405,6 +464,103 @@ function caller(request: HttpServerRequest.HttpServerRequest, secret: string) {
   return sessionOf(UserIdentity.cookieValue(request.headers.cookie, UserIdentity.COOKIE_NAME), secret).pipe(
     Effect.map((session) => session?.subject),
   )
+}
+
+/** nginx `/_auth` 子请求注入的内部头（auth-me 契约 §3.1）。公开路径由 nginx 剥掉它。 */
+const VOICE_AUTH_HEADER = "x-openhive-voice-auth"
+
+/** SHA-256 十六进制摘要的规范形：64 位**小写**（与 `digest("hex")` 的输出一致）。 */
+const SHA256_HEX = /^[0-9a-f]{64}$/
+
+/**
+ * 从 `Cookie` 头按 **nginx 的解析语义**取具名值（1.27.0 `ngx_http_parse_multi_header_lines`）：
+ *
+ * - 重新认名的位置是**头起点**以及**每个 `;` 或 `,` 之后**——逗号也是分隔符，不是普通文本；
+ * - 每个位置先跳过 `' '`（仅空格，不跳 `\t`），再对名字做**大小写不敏感**比较
+ *   （nginx 用 `ngx_strncasecmp`）；
+ * - 名字匹配后**再**跳过 `' '`，要求下一个字符是 `=`；否则该位置不算匹配；
+ * - 值从 `=` 后取到 **`;`** 为止（`;` 不含）；**逗号在值内是普通字符**，不截断；
+ * - **值不做 trim、不做解码**（nginx 的 `$cookie_*` 原样包含尾随空白与 `%xx`）。
+ *
+ * 出现 0 个或多于 1 个匹配（含空值）都返回 `undefined`。后者 fail-closed：nginx 取**第一个**
+ * 匹配，内核若取了另一个，限流键与验签对象就不是同一个桶。
+ *
+ * 为什么不能 `split(";")` 近似：`x=,openhive_uid=zzz` 在 nginx 眼里是名为 `openhive_uid`
+ * 的 cookie（值 `zzz`），按 `;` 切分却只看到名为 `x` 的一段 ⇒ 限流键与验签对象脱节，
+ * 每次换一个 `zzz` 就换一个桶（这是「限流桶分裂」绕过的入口）。
+ *
+ * 为什么不复用 `UserIdentity.cookieValue`：它做 trim ＋ `decodeURIComponent`，两者都会把
+ * 「nginx 眼里不同的桶」折叠成同一个串（`#002-06` 记在案：这份解析只服务原始文本这一件事）。
+ */
+function rawCookieValue(header: string | undefined, name: string) {
+  if (!header) return undefined
+  const wanted = name.toLowerCase()
+  const found: string[] = []
+  let position = 0
+  // 扫描位置：头起点，以及每个 `;` / `,` 之后。
+  while (position <= header.length) {
+    let start = position
+    while (start < header.length && header[start] === " ") start++
+    const nameEnd = start + name.length
+    if (nameEnd <= header.length && header.slice(start, nameEnd).toLowerCase() === wanted) {
+      // 名字匹配后再跳过空格、要求 `=`；不满足则只是「名字前缀相同」，不算匹配。
+      let separator = nameEnd
+      while (separator < header.length && header[separator] === " ") separator++
+      if (separator < header.length && header[separator] === "=") {
+        // 值到 `;` 为止；逗号在值内是普通字符（下一步仍会在它之后重新认名，用于计数）。
+        const end = header.indexOf(";", separator + 1)
+        found.push(end === -1 ? header.slice(separator + 1) : header.slice(separator + 1, end))
+      }
+    }
+    // 走到下一个 `;` 或 `,` 之后；没有分隔符就扫完了。
+    const semicolon = header.indexOf(";", position)
+    const comma = header.indexOf(",", position)
+    if (semicolon === -1 && comma === -1) break
+    const next = semicolon === -1 ? comma : comma === -1 ? semicolon : Math.min(semicolon, comma)
+    position = next + 1
+  }
+  return found.length === 1 ? found[0] : undefined
+}
+
+/**
+ * 内部子请求上的 `openhive_uid` 验签（auth-me 契约 §3.1）。
+ *
+ * 它**只回答一个问题**：这个限流桶是不是属于当前会话。身份仍只由会话 JWT 决定（`caller`）——
+ * `openhive_uid` 不是授权凭证，验签通过也不会给出任何额外权限。
+ *
+ * 为什么必须验：限流键是 cookie（`nginx-security.md` §2/§4）。不验的话，脚本每次握手换一个随机
+ * uid 就换一个限流桶，「每用户 1 路 / 10 次每分钟」全部绕过。
+ *
+ * `value` 是**原始（未解码、未 trim）**的 cookie 文本（`rawCookieValue`）。
+ *
+ * 判据：**原始值必须与规范值 `encodeURIComponent(policeNo) + "." + hmac` 逐字节相等**。
+ * nginx 不解码也不去空白，任何「解码/去空白后相同、原文不同」的写法都是另一个限流桶，
+ * 必须拒绝。前缀逐字节比较 + HMAC 段规范形闸 + `timingSafeEqual` 合起来等价于整串逐字节相等，
+ * 且最后一步仍是恒定时间（不把 HMAC 当预言机）。
+ */
+function uidMatches(value: string | undefined, policeNo: string, secret: string) {
+  // ① cookie 缺失 / 空串 ⇒ 认不出。
+  if (!value) return false
+
+  // ② 当前会话没有警号 ⇒ 签不出可比的期望值（与 `features.voice` 同一前提，fail-closed）。
+  if (policeNo.length === 0) return false
+
+  // ③ 按**最后一个** `.` 拆分（HMAC 十六进制串不含 `.`）。前缀必须是
+  //    `encodeURIComponent(policeNo)` 的**原样输出**：`%30…` 这类重编码解码后虽相同，
+  //    nginx 却按原文分桶，放行它等于再送一个新桶。不做 decode 后比较。
+  const separator = value.lastIndexOf(".")
+  if (separator <= 0 || separator === value.length - 1) return false
+  if (value.slice(0, separator) !== encodeURIComponent(policeNo)) return false
+
+  // ④ HMAC 段必须是规范形：64 位小写十六进制。`Buffer.from(x, "hex")` 大小写不敏感、
+  //    遇非法字符即截断，只比 Buffer 会放行 `<合法hmac>zz` / 全大写 / 尾部 `%20` / `%61`。
+  const actual = value.slice(separator + 1)
+  const expected = uidHmac(secret, policeNo)
+  if (actual.length !== expected.length) return false
+  if (!SHA256_HEX.test(actual)) return false
+
+  // ⑤ 恒定时间比较（HMAC 是秘密派生值，不逐字节短路）。
+  return timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"))
 }
 
 /**
@@ -426,6 +582,15 @@ function handleMe(
     const subject = yield* caller(request, secret)
     if (!subject) return unauthorized()
 
+    // nginx `/_auth` 子请求才验 `openhive_uid`（auth-me 契约 §3.1）。**普通 `/me` 不看它**：
+    // 它只是限流键，首次访问/旧浏览器没有它，那里 401 会让所有既有调用方一起红。
+    // 失败一律走 `unauthorized()`：空体、无 `X-User-Id`、不重发任何 cookie（不把桶刷成新的有效期）。
+    if (request.headers[VOICE_AUTH_HEADER] === "1") {
+      // 取**原始**文本：`cookieValue` 会解码，`%61` 与 `a` 在它眼里相同，而 nginx 按原文分桶。
+      const uid = rawCookieValue(request.headers.cookie, UID_COOKIE_NAME)
+      if (!uidMatches(uid, subject.policeNo, secret)) return unauthorized()
+    }
+
     const identity = yield* Effect.tryPromise({
       try: () => sessionIdentity(database(), subject.id),
       catch: (cause) => cause,
@@ -434,7 +599,16 @@ function handleMe(
     // 查不到（账号没了）与已停用，在 `sessionIdentity` 里是同一个 `undefined`，对外也同一个 401。
     if (!identity) return unauthorized()
 
-    return HttpServerResponse.jsonUnsafe(identity)
+    // 与登录成功**同一个投影**（`featuresFor`，`#002-06`）：前端因此只有一套身份结构要认。
+    const response = HttpServerResponse.jsonUnsafe(
+      { ...identity, features: featuresFor(identity.policeNo) },
+      // `X-User-Id` 只在 200 且有身份时下发，值是**警号**不是 UUID（契约 §2 / research D5）。
+      { headers: identity.policeNo.length > 0 ? { "x-user-id": identity.policeNo } : undefined },
+    )
+
+    // 警号为空 ⇒ 不签发 `openhive_uid`（与 `features.voice=false` 同一前提，fail-closed）。
+    if (identity.policeNo.length === 0) return response
+    return appendSetCookie(response, [setCookieHeader(uidCookie(identity.policeNo, secret))])
   })
 }
 
@@ -511,26 +685,33 @@ function unauthorized() {
 }
 
 /**
- * 登出：把同一个 Cookie 用 `Max-Age=0` 覆盖掉。
+ * 登出：把会话与 `openhive_uid` **两条**都用 `Max-Age=0` 覆盖掉。
  *
- * 描述复用 `sessionCookie("")` 再改 `maxAge`，而不是另写一句字面量——名字、`Path`、
+ * 描述复用 `sessionCookie("")` / `uidCookie("")` 再改 `maxAge`，而不是另写一句字面量——名字、`Path`、
  * `SameSite`、`HttpOnly` 就都只有一处定义，改一处两边同时生效。
+ *
+ * ⚠️ 只清会话会留下一个 30 天的 `openhive_uid`：nginx 会把「已经退出的人」继续算进同一个
+ * 限流桶，换人登录后更容易撞 429。删除只认「名 + Path」，所以 uid 那条属性必须与会话同名同 Path。
  */
-function handleLogout() {
-  const cleared = sessionCookie("")
-  return HttpServerResponse.empty({
-    status: 204,
-    headers: { "set-cookie": setCookieHeader({ ...cleared, options: { ...cleared.options, maxAge: 0 } }) },
+function handleLogout(secret: string) {
+  const expire = (cookie: SessionCookie): SessionCookie => ({
+    ...cookie,
+    value: "",
+    options: { ...cookie.options, maxAge: 0 },
   })
+
+  return appendSetCookie(HttpServerResponse.empty({ status: NO_CONTENT }), [
+    setCookieHeader(expire(sessionCookie(""))),
+    setCookieHeader(expire(uidCookie("", secret))),
+  ])
 }
 
 /**
  * 把 `SessionCookie` 描述拼成 `Set-Cookie` 头。
  *
- * 自己在网关这侧拼、不走框架的 `cookies` 通道：本仓库此前没有任何一处下发过 Cookie，
- * 用框架特性等于把「Cookie 到底有没有出现在响应头上」这件事押在一个**本项目没验过**的
- * 行为上，而它恰恰是「登录拿不到凭证」这类故障唯一的表现面。
- * 拼出来的字符串有测试逐项守着（`HttpOnly` / `SameSite` / `Path` / `Max-Age`）。
+ * **字符串只由本函数拼**：属性（`HttpOnly` / `SameSite` / `Path` / `Max-Age`）是契约的一部分，
+ * 拼出来的结果有测试逐项守着。挂到响应上走 `appendSetCookie`（Effect 的 `Cookies` 通道），
+ * 本函数不负责那一步。
  */
 function setCookieHeader(cookie: SessionCookie) {
   const attributes = [
@@ -542,4 +723,20 @@ function setCookieHeader(cookie: SessionCookie) {
   ].filter((attribute) => attribute !== undefined)
 
   return [`${cookie.name}=${encodeURIComponent(cookie.value)}`, ...attributes].join("; ")
+}
+
+/**
+ * 往响应上**追加** `Set-Cookie`，已有的一条都不动。全模块（登录、`/me`、续期、登出）只走这里。
+ *
+ * 为什么不直接把一个字符串数组塞进 `headers["set-cookie"]`：本版 Effect 的 `Headers.fromInput`
+ * 会把数组**用 `", "` 拼成一个头**，`HttpServerResponse.toWeb` 再原样交给 Web `Headers`，
+ * 于是 Bun 的 `getSetCookie()` 只看到**一条**（实测）。两条 cookie 拼在一个头里的形态，
+ * 浏览器不保证能解析出第二条——症状正是「会话在、`openhive_uid` 丢」。
+ * Effect 自带的 `cookies` 通道（`Cookies` 集合）才会在 `toWeb` 时逐条 append，`getSetCookie()`
+ * 因此稳定拿到两条；`mergeCookies` 按 cookie 名合并，所以「续期时追加会话」不会碰 `openhive_uid`，
+ * 反过来也一样（`#010-06`：同一份响应上的多个写者只能合并，不能先后 `setHeader` 覆盖）。
+ */
+function appendSetCookie(response: HttpServerResponse.HttpServerResponse, values: readonly string[]) {
+  if (values.length === 0) return response
+  return HttpServerResponse.mergeCookies(response, Cookies.fromSetCookie(values))
 }

@@ -132,7 +132,7 @@ location /stt/ {
 | 模型未映射 | 101 后 `error` + 4404 | 是（随即关闭） | 可精确提示 |
 
 **已知不可精确化**：浏览器 WebSocket API 不暴露握手 HTTP 状态码 ⇒ 前三类网关级拒绝只能给
-「语音服务繁忙或不可用，另一个窗口可能正在使用」的组合文案（FR-032 的原话），不谎称具体原因。
+「语音服务繁忙，另一个窗口可能正在使用，请稍后重试」的组合文案（与 zh 词典 `voice.error.busy` / `voice.error.rateLimited` 一致），不谎称具体原因。
 
 **半开连接（FR-071）**：stt-server 的 `max_session_seconds` **只在收到入站消息时检查**（源码注释：
 无后台定时器）⇒ 浏览器崩溃后不再发音频时，服务端不会自行超时。清理路径靠 nginx
@@ -154,6 +154,11 @@ log_format stt_meta '$time_iso8601\t$openhive_user\t$remote_addr\t$request_metho
 - **不含** `$args`（模型名也不进）、`$http_cookie`、请求体。
 - 鉴权失败时 `$openhive_user` 为空，落 `-`（`log_format` 的空变量会写 `-`）。
 - 允许额外字段：部署方的 `$connection`、`$upstream_addr`；**禁止**任何内容类字段。
+- **声明顺序（会致启动失败）**：nginx 在解析 `log_format` 时就编译并解析其中的变量，变量必须
+  先由 `auth_request_set` 注册。`auth_request_set $openhive_user $upstream_http_x_user_id;`
+  必须出现在 **http 层、`log_format` 之前**（location 内可再写一条，二者不冲突）；
+  否则 `nginx -t` 报 `unknown "openhive_user" variable`，整份配置起不来。
+  `assert-assets.ts` 以文本顺序断言这一点（无 nginx 环境时的静态兜底）。
 
 ---
 
@@ -178,3 +183,5 @@ log_format stt_meta '$time_iso8601\t$openhive_user\t$remote_addr\t$request_metho
 >
 > 脚本**不打印**内部 token；`set -euo pipefail`；失败退出码非 0。本机无 nginx/docker 时脚本不执行，
 > 在交付说明中记「未跑」（TDD-009）。
+>
+> 退出码口径：全 PASS ⇒ 0；任一 FAIL ⇒ 1；存在 SKIP ⇒ 2（未全过，不计入全过）。

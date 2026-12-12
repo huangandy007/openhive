@@ -1,0 +1,52 @@
+services:
+  stt-server:
+    image: openhive/stt-server:9bd5e41c        # 上游镜像原样；不派生新镜像
+    restart: unless-stopped
+    networks: [voice]
+    entrypoint: ["/bin/sh", "/app/entrypoint.sh"]
+    volumes:
+      - ./entrypoint.sh:/app/entrypoint.sh:ro
+      - ./stt/openhive.yaml:/app/configs/openhive.yaml:ro
+      - ./models:/app/models:ro
+      - ./models.sha256:/app/models.sha256:ro
+    secrets: [stt_internal_token]
+    environment:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      STT__SERVER__PORT: "8000"
+      STT__LIMITS__MAX_SESSIONS: "24"
+      STT__LIMITS__MAX_SESSION_SECONDS: "300"
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).getcode()==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 120s                      # 模型加载慢，首轮别判死
+    # 注意：不写 ports:
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on: [stt-server]
+    networks: [voice, edge]
+    ports: ["80:80", "443:443"]
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    volumes:
+      - ./nginx/entrypoint.sh:/entrypoint.sh:ro
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+      - ./logs:/var/log/nginx
+    environment:
+      OPENHIVE_ORIGIN: "${OPENHIVE_ORIGIN}"
+      OPENHIVE_UPSTREAM: "${OPENHIVE_UPSTREAM}"
+      STT_UPSTREAM: "http://stt-server:8000"
+    secrets: [stt_internal_token]
+
+networks:
+  voice: { internal: true }
+  edge: {}
+
+secrets:
+  stt_internal_token:
+    file: ./secrets/stt_internal_token.txt

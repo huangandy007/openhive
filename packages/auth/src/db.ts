@@ -63,6 +63,10 @@ export function connect(env: Record<string, string | undefined> = process.env) {
       url: resolveDatabaseUrl(env),
       connectionTimeout: CONNECTION_TIMEOUT_SECONDS,
       ...(max === undefined ? {} : { max }),
+      // 测试夹具（PGlite 经 TCP）把多条连接汇进同一个 PG 会话，命名预编译语句
+      // （bun 的 `P0`…）会跨连接重名 ⇒ `42P05`。生产默认保持预编译；夹具用
+      // `PG_PREPARE=false` 退回简单查询协议。开关只影响该连接，不改变默认行为。
+      ...(env.PG_PREPARE === "false" ? { prepare: false } : {}),
     },
   })
 }

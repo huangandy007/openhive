@@ -52,7 +52,7 @@ Set-Cookie: openhive_uid=<policeNo>.<hmac>; Max-Age=2592000; HttpOnly; SameSite=
 
 | 项 | 规则 |
 |---|---|
-| 值 | `${encodeURIComponent(policeNo)}.${hex(hmacSha256(jwtSecret, policeNo))}`；解析时**按最后一个 `.` 拆分**（HMAC 十六进制串不含 `.`），前段 `decodeURIComponent` 后参与比较 |
+| 值 | `${encodeURIComponent(policeNo)}.${hex(hmacSha256(jwtSecret, policeNo))}`；解析时**按最后一个 `.` 拆分**（HMAC 十六进制串不含 `.`）；**不做任何解码**，原始值须与规范值逐字节相等（判据见 §3.1） |
 | 下发方式 | 与既有会话 cookie 放进**同一个** `set-cookie` 数组交给 `jsonUnsafe(..., { headers })`（`Headers.Input` 支持数组）；**不得**再 `setHeader("set-cookie", …)` 一次——那会覆盖会话 cookie，用户直接被登出 |
 | 确定性 | 同一用户每次同值（不因请求变化）⇒ 不抖动、可被 nginx 作稳定限流键 |
 | HMAC 密钥 | 复用 `AUTH_JWT_SECRET`（启动期已校验 ≥32 字符） |
@@ -78,14 +78,29 @@ nginx 的 `/_auth` 子请求会带内部头 `X-Openhive-Voice-Auth: 1`。内核�
     取 cookie openhive_uid → 拆成 <policeNo>.<hmac>
     期望值 = hex(hmacSha256(jwtSecret, 当前会话身份.policeNo))
     cookie 缺失 / 拆分失败 / HMAC 不符 / policeNo 与当前会话不符 / 当前会话 policeNo 为空
-        ⇒ 401（不返回 identity，不重发 cookie）
+        ⇒ 401（不返回 identity，不重发 openhive_uid；既有身份中间件对会话 cookie 的续期不受影响）
     相符 ⇒ 继续正常返回（并照常续期 cookie）
 否则（普通 /me）:
     忽略 openhive_uid 的取值，正常返回并按当前身份重发 cookie
 ```
 
-- **恒定时间比较**：先比较长度，再用 `crypto.timingSafeEqual` 比较同长度 Buffer；
-  不做逐字符短路比较（避免把 HMAC 当预言机）。
+- **原始值必须与规范值逐字节相等**（这是「不可分裂」的唯一可靠判据）：
+  `rawCookieValue` 取原始 Cookie 头文本后，**不做 trim、不做任何解码**；要求
+  `raw === encodeURIComponent(当前警号) + "." + hex(hmacSha256(jwtSecret, 当前警号))`，
+  否则 401。在此基础上再做 HMAC 段的 `^[0-9a-f]{64}$` 规范形闸与 `crypto.timingSafeEqual`
+  （不做逐字符短路比较，避免把 HMAC 当预言机）。
+  理由（均按 nginx 1.27.0 源码核实）：
+  - nginx 的 `$cookie_<name>` 对**原始** Cookie 头取值，不做百分号解码，尾随空格原样进值；
+    网关若 trim 或解码后再判，`<hmac> `、`%61` 等变体在 nginx 侧是新桶。
+  - `Buffer.from(hex, "hex")` 遇非法字符截断且大小写不敏感，`<hmac>zz`、全大写都能解码出相同字节。
+  - nginx 的 cookie **名匹配大小写不敏感**且取**第一个**匹配；网关也须按大小写不敏感查找，
+    且若存在任何大小写变体同名 cookie（无论值是否合法）⇒ 401（fail-closed），
+    否则攻击者可让 nginx 用 `OpenHive_Uid=zzz` 分桶、网关读后面的规范值。
+  - nginx 的 `ngx_http_parse_multi_header_lines` 在名字失配后的 skip 循环把 **`;` 与 `,` 都当
+    分隔符**；名字匹配后跳过 `' '` 再要求 `=`，值取到 **`;`** 为止（逗号在值内是普通字符）。
+    网关**不得**用 `split(";")` 近似：`x=,openhive_uid=zzz` 在 nginx 侧是名为
+    `openhive_uid` 的 cookie（值 `zzz`），网关却只看得到名为 `x` 的段 ⇒ 分桶与鉴权脱节。
+    必须按同一扫描规则在头起点及每个 `;`/`,` 之后重新认名，取**第一个**匹配值后再比较。
 - **不改变既有调用语义**：普通 `/me` 不因 cookie 缺失/过期而 401（否则旧浏览器/首次访问全红）；
   只有带内部头的子请求才 fail-closed。
 - **不设第二种身份来源**：仍以会话 Cookie（JWT）判定身份；`openhive_uid` 只回答

@@ -44,6 +44,10 @@ export type PromptInputV2Props = {
   variantControlVisible?: boolean
   attachKeybind?: string[]
   attachShortcut?: string
+  /** 工具栏首位的前置动作（025 T007：右栏在这里挂语音钮）。不传则 DOM 不变。 */
+  leadingActions?: JSX.Element
+  /** 编辑器挂上时交一次，供外部接语音等能力；不传则 DOM 不变。 */
+  onEditor?: (element: HTMLElement) => void
 }
 
 export function PromptInputV2(props: PromptInputV2Props) {
@@ -51,6 +55,7 @@ export function PromptInputV2(props: PromptInputV2Props) {
   const state = props.controller.state
   const view = props.controller.view
   let editor: HTMLDivElement | undefined
+  let 已交编辑器 = false
   let localInput = false
   const updateCursor = () => {
     if (!editor || !window.getSelection()?.isCollapsed) return
@@ -149,6 +154,11 @@ export function PromptInputV2(props: PromptInputV2Props) {
               editor = element
               props.controller.setEditor(element)
               renderPromptInputV2Editor(element, props.controller.parts())
+              // 只在真挂上时交一次：Solid 在卸载时会以空值回调 ref，不能把 undefined 交出去。
+              if (element && !已交编辑器) {
+                已交编辑器 = true
+                props.onEditor?.(element)
+              }
             }}
             data-component="prompt-input"
             role="textbox"
@@ -202,6 +212,7 @@ export function PromptInputV2(props: PromptInputV2Props) {
             inert={state.mode === "shell" ? true : undefined}
             style={buttons()}
           >
+            {props.leadingActions}
             <PromptInputV2AddMenu
               disabled={state.mode === "shell"}
               title={i18n.t("ui.promptInput.add")}

@@ -6,22 +6,31 @@ import {
   type PromptInputV2Suggestion,
 } from "@opencode-ai/session-ui/v2/prompt-input"
 import { createPromptInputV2Controller } from "@opencode-ai/session-ui/v2/prompt-input/interaction"
+import { insertPromptInputText } from "@opencode-ai/session-ui/v2/prompt-input/insert"
 import { createPromptInputV2Store } from "@opencode-ai/session-ui/v2/prompt-input/store"
 import { createAutoScroll } from "@opencode-ai/ui/hooks"
+import { MenuV2 } from "@opencode-ai/ui/v2/menu-v2"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { 右栏选中命令, 右栏斜杠命令, 右栏斜杠源, type 内建命令条, type 服务端命令条 } from "./command-palette"
 import { CommonCards } from "./common-cards"
 import { 拖入正文, 拖入路径 } from "./drop-reference"
 import { 技能句子, 技能载荷型, 松手偏移, 拖入技能 } from "./skill-drop"
-import { projectCapabilities } from "./projection"
+import { VoiceButton } from "./voice/voice-button"
+import { VoicePreviewStrip } from "./voice/voice-preview-strip"
+import { createVoiceController } from "./voice/controller"
+import { createVoiceInsertQueue } from "./voice/insert-queue"
+import { 浏览器语音依赖, type VoiceRuntimeDeps } from "./voice/support"
+import type { VoiceState } from "./voice/types"
+import { projectCapabilities, type ProjectedCard } from "./projection"
 import { 可列出的会话 } from "./session-actions"
 import { SessionNav, type 可索引的一轮 } from "./session-nav"
 import { 会话重命名输入 } from "./session-rename"
 import { 最后回复文本 } from "./last-reply"
 import { 发送到会话, 发送失败提示, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
 import { SkillDrawer } from "./skill-drawer"
+import { useLanguage } from "@/context/language"
 import type { 案件动作定义 } from "@/project/case-actions"
 import { showToast } from "@/utils/toast"
 
@@ -222,6 +231,29 @@ export interface SessionPanelProps {
   其他技能?: readonly 技能快捷项[]
   /** 021：点一次技能钮 / 成功拖入一张技能卡后调用（使用计数）。省略 = 不计数。 */
   on技能使用?: (name: string) => void
+  /**
+   * 025 T007：这台浏览器＋这个身份能不能用语音输入（`identity.features.voice` ＋ 三能力探测）。
+   *
+   * **只接线、不判定**：判断由 `ai-session-slot.tsx` 解好喂进来（本组件在测试里裸挂，
+   * 自己读 `useAuthSession()` 会多一条挂载前提——`LEARNINGS #005-27`）。
+   * 省略 / `false` ⇒ 工具栏与现在逐字相同，不出现麦克风钮。
+   */
+  语音可用?: boolean
+  /**
+   * 025 T007：把「切换语音」的稳定入口交给调用方（`ai-session-slot.tsx` 用它接 `voice.toggle`）。
+   *
+   * 交上来的是 `() => 语音切换()`，不是当时的函数值——T008 创建 controller 后替换本地那个
+   * 可变函数即可，调用方不必重新登记命令（`LEARNINGS #005-48`：别把整份状态冻进闭包）。
+   */
+  onVoiceToggleReady?: (toggle: () => void) => void
+  /**
+   * 025 T008：三件浏览器能力的**注入点**（`getUserMedia` / `createWebSocket` / `createAudioContext`）。
+   *
+   * 省略 ⇒ `浏览器语音依赖()`（真实浏览器）。组件测试喂假件，把状态机（T004 的真 controller）
+   * 驱动到 recording / finalizing——**组件里不直接读 `navigator` / `WebSocket` / `AudioContext`**，
+   * 否则测试无法替换，真实路径也就没有观测面（`LEARNINGS #005-18`：假绿四问之一）。
+   */
+  语音依赖?: VoiceRuntimeDeps
 }
 
 /** 021：右栏技能快捷按钮的一条（只要有名字就能画）。 */
@@ -250,6 +282,147 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
    * design-v2 §8.2 与 `2026-09-12-AI资产-design.md` 都把它画在**输入框旁边**。
    */
   const [抽屉开, set抽屉开] = createSignal(false)
+
+  /**
+   * 语音这一根线的本地槽（025 T008 起接真状态机）。
+   *
+   * - `语音切换` 先用空函数占位，controller 建好后替换成本地转调；`onVoiceToggleReady` 交给
+   *   调用方的是 `() => 语音切换()`——**转调，不是当时的值**，所以替换对已登记的 `voice.toggle`
+   *   立即生效（`LEARNINGS #005-48`）。
+   * - 编辑器由原生件的新接缝 `onEditor` 交回（T009）：它只喂给插入队列；本任务**不自动提交**。
+   */
+  let 语音切换 = () => {}
+  onMount(() => {
+    // 无条件交：按钮出现与否由 `语音可用` 决定，而可用性可能在挂载之后才到
+    // （身份 / 能力探测都不在挂载这一刻定稿）；命令那端自己按可用性出空表。
+    props.onVoiceToggleReady?.(() => 语音切换())
+  })
+
+  const language = useLanguage()
+
+  /**
+   * final 的插入队列（T009）。纯逻辑在 `voice/insert-queue.ts`，这里只注入两件真依赖：
+   * T001 的插入 helper（**唯一**的插入配方出处，`LEARNINGS #002-06`）与翻译后的 toast。
+   * 空 final 已由 controller 过滤，队列仍容错一次（契约要求）。
+   */
+  const 插入队列 = createVoiceInsertQueue({
+    insert: insertPromptInputText,
+    toast: (key) => showToast(language.t(key as Parameters<typeof language.t>[0])),
+  })
+
+  /**
+   * 输入法组合态监听（T009 / FR-067）：挂在 `onEditor` 交回的那个元素上。
+   * 组合期间队列只暂存、不动 DOM；`compositionend` 才逐段插入。
+   *
+   * ⚠️ 谁挂谁摘：卸载走 `onCleanup`（`LEARNINGS #005-03`）；重复交回元素时先摘旧的，
+   * 免得同一段被两个监听各触发一次 flush。
+   */
+  let 解绑组合监听: (() => void) | undefined
+  function 监听组合态(element: HTMLElement) {
+    解绑组合监听?.()
+    const 组合开始 = () => 插入队列.setComposing(true)
+    const 组合结束 = () => 插入队列.setComposing(false)
+    element.addEventListener("compositionstart", 组合开始)
+    element.addEventListener("compositionend", 组合结束)
+    解绑组合监听 = () => {
+      element.removeEventListener("compositionstart", 组合开始)
+      element.removeEventListener("compositionend", 组合结束)
+    }
+  }
+
+  /** 本地镜像的三个槽：阶段（含错误 key）、两段预览文本、录音计时。 */
+  const [语音状态, set语音状态] = createSignal<VoiceState>({ phase: "idle" })
+  const [语音预览, set语音预览] = createSignal({ stable: "", volatile: "" })
+  const [语音计时, set语音计时] = createSignal(0)
+
+  /**
+   * 状态 / 计时的拉取式同步。
+   *
+   * ⚠️ **为什么需要轮询**：T004 的 controller 公开面只有 `toggle` / `cancel` / `state` /
+   * `elapsedMs` / `droppedFrames`，**没有订阅口**；而 `finalizing` →（服务端 `session.closed`）
+   * → `idle` 这条收尾**没有任何回调**会落到组件。只靠 onPreview / onError 的回调同步，
+   * 预览带会永远停在「正在完成…」。100ms 只在**有语音会话在途**时挂着，结束即停
+   * （`onCleanup` 再兜一次，`LEARNINGS #005-03`：谁建的定时器谁收）。
+   */
+  let 语音轮询: ReturnType<typeof setInterval> | undefined
+  function 停止语音轮询() {
+    if (语音轮询 === undefined) return
+    clearInterval(语音轮询)
+    语音轮询 = undefined
+  }
+  function 开始语音轮询() {
+    if (语音轮询 !== undefined) return
+    语音轮询 = setInterval(() => 同步语音状态(), 100)
+  }
+  function 同步语音状态() {
+    const 态 = 语音控制器.state()
+    set语音状态(态)
+    set语音计时(语音控制器.elapsedMs())
+    if (态.phase === "idle" || 态.phase === "error") 停止语音轮询()
+  }
+
+  /**
+   * controller 由**本组件**创建（派发者裁定）：生产走 `浏览器语音依赖()`，测试经 `语音依赖`
+   * 注入假件。两个回调都只做「搬进本地 signal」，不在这里加业务判断。
+   */
+  const 语音控制器 = createVoiceController({
+    ...(props.语音依赖 ?? 浏览器语音依赖()),
+    // final 落到 `onEditor` 捕获的编辑器：进队列，不在回调里直接动 DOM（组合态要暂缓）。
+    onFinal: (text) => 插入队列.enqueue(text),
+    onPreview: (stable, volatile) => {
+      set语音预览({ stable, volatile })
+      同步语音状态()
+    },
+    onError: (key) => {
+      // `key` 是 `voice.error.*`（T002 冻结）；`t` 的入参是字典键的联合类型，这里按仓里既有写法收窄。
+      showToast(language.t(key as Parameters<typeof language.t>[0]))
+      同步语音状态()
+    },
+  })
+
+  语音切换 = () => {
+    const 之前 = 语音控制器.state().phase
+    语音控制器.toggle()
+    // 从 idle / error 起一轮新录音 ⇒ 清掉上一轮残句，免得预览带先闪一下旧文本
+    // （`finalizing` / `recording` 上的 toggle 是「收尾」，不能清）。
+    if (之前 === "idle" || 之前 === "error") set语音预览({ stable: "", volatile: "" })
+    同步语音状态()
+    const 阶段 = 语音控制器.state().phase
+    if (阶段 !== "idle" && 阶段 !== "error") 开始语音轮询()
+  }
+
+  /** 四条取消接缝的**唯一出口**（预览带、提交、切会话、卸载都走它；`#002-06`）。 */
+  function 语音取消() {
+    语音控制器.cancel()
+    同步语音状态()
+    set语音预览({ stable: "", volatile: "" })
+  }
+
+  // 切换会话 ⇒ 旧会话的录音必须就地取消（本组件不重挂，controller 会跨会话活着）。
+  // 组合态里暂存的 final 同理属于旧会话：不清掉的话，`compositionend` 会把它插进新会话。
+  createEffect(
+    on(
+      () => props.sessionID,
+      () => {
+        语音取消()
+        插入队列.clear()
+      },
+      { defer: true },
+    ),
+  )
+
+  // 卸载 ⇒ 停麦克风 / 关 WS / 停轮询（`LEARNINGS #005-03`：mount 侧建的资源必须收）。
+  onCleanup(() => {
+    语音控制器.cancel()
+    停止语音轮询()
+    解绑组合监听?.()
+  })
+
+  /** 预览带只在 recording / finalizing 占槽；其余阶段（含 requesting_permission / connecting）仍是工具条。 */
+  const 录音阶段 = (): "recording" | "finalizing" | undefined => {
+    const 阶段 = 语音状态().phase
+    return 阶段 === "recording" || 阶段 === "finalizing" ? 阶段 : undefined
+  }
 
   /**
    * 「待删的是**哪一场**」——存 id，不存 `boolean`（T015）。
@@ -551,6 +724,10 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
         // 用例钉着（`session-panel.test.tsx`）：
         // 没接回调 ⇒ 一个字都不动；回话 `false` ⇒ 正文留着；回话 `true` ⇒ 清空。
         onSubmit: () => {
+          // 025 T008：提交前先收掉在途录音（四条取消接缝之一，与预览带取消同一个出口）。
+          // 放在最前：后面的 `onSubmitPrompt` 是真正的发送动作，录音不该跨过它继续活着。
+          // 语音没在用时 `cancel()` 是空操作（controller 自己在 idle 上早退）。
+          语音取消()
           const 正文 = 取正文()
           const 回话 = props.onSubmitPrompt?.(正文)
           // 没接回调（`undefined`）就到此为止：**清空的含义是「已经交出去了」**，
@@ -689,6 +866,17 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
 
   /** 草稿正文。定义在 `controller` **之后**只为避开 TS 的循环推断；只在 `onSubmit` 被调时才求值。 */
   const 取正文 = () => controller.value()
+
+  /**
+   * 选中一张常用卡（025 T016 / US4）——**卡片行与「常用」菜单共用这一条出口**。
+   *
+   * 落点仍是状态机自己那条程序化改文的道：`input.changed` ⇒ `draft.setText`（卡片行一直这么写）。
+   * 菜单项**不另写**「直接写草稿」：`dispatch` 除了改文还会把 interaction state 一并归位
+   * （例如已开着的 `/` 弹层），直写会漏掉这一半——两条入口就此分家（`LEARNINGS #002-06`：
+   * 同一个动作不要两处各写一份）。
+   */
+  const 选中常用卡 = (卡: ProjectedCard) =>
+    controller.dispatch({ type: "input.changed", value: 卡.prompt })
 
   /**
    * 一颗技能快捷按钮（021）。
@@ -896,11 +1084,14 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
               卡的句子了。§4.7.1 给的判据本就是**相等**（「输入框里那句话来自这张卡」）。
               ⇒ 它是 `controller.value()`（读 store 的响应式表达式），不是 `createSignal`。
               代价是「一改就掉」——§4.7.1 那句 ⚠️ 点名的就是它，本处按设计原文落地。 */}
-        <CommonCards
-          cards={props.projection.common}
-          activePrompt={controller.value()}
-          onPick={(卡) => controller.dispatch({ type: "input.changed", value: 卡.prompt })}
-        />
+        {/* 025 T016（US4）：卡片行与下面的「常用」菜单**互斥**，判据只有一个——有没有轮次。
+            新会话（0 轮）还没有「常用」可言，卡片平铺在最顺手的位置；一旦有了轮次，
+            那一行常驻卡片就挤占消息流，收进 `session-tools` 右端的「常用」菜单。
+
+            ⚠️ `onPick` 与菜单项共用 `选中常用卡`（`#002-06`：同一个动作只有一处实现）。 */}
+        <Show when={轮次().length === 0}>
+          <CommonCards cards={props.projection.common} activePrompt={controller.value()} onPick={选中常用卡} />
+        </Show>
 
         {/* oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- 这两条只对 **DOM 元素上的 JSX 事件属性**生效，而 `onClick` 在这里不是「点击动作」、是**观察**（`handleInteraction` 内部只在 `window.getSelection()` 非空时才 `stop()`，即「用户正在选文本 ⇒ 别再抢他的视野」），**没有**可键盘触发的动作，补一个空 `onKeyDown` 只是哄门。上游把同一个回调挂在 `<ScrollView onClick>`（组件）上、经 `{...rest}` 落到 div —— DOM 形状与这里逐字相同，只是 jsx-a11y **看不见跨组件的那一跳**，所以上游不报。我们用的是裸 div，报得对，故按本仓 `oxlint-disable-next-line -- 理由` 的惯例据实标注（`LEARNINGS #001-05` 同族：门的判据要据实，别为了让门闭嘴去改行为）。 */}
         {/* 2026-10-08 用户裁定：内容区左右各留 **16px**（`px-4`）。
@@ -1040,6 +1231,22 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
         {/* 待答的闸门（权限 / 提问）。位置与理由见 prop 上那段注释。 */}
         <Show when={props.dock}>{props.dock}</Show>
 
+        {/* 025 T008：录音期**原地替换**工具条（FR-005）。
+            预览带与下面的 `session-tools` 共享同一槽位（输入框正上方、40px 高），二者互斥：
+            `recording` / `finalizing` 时工具条**不在 DOM**，其余阶段恢复。几何（输入框上沿不动，
+            FR-040）归 T017 真浏览器；组件测试只钉 DOM 结构与 `h-10`。 */}
+        <Show when={录音阶段()}>
+          {(阶段) => (
+            <VoicePreviewStrip
+              phase={阶段()}
+              stable={语音预览().stable}
+              volatile={语音预览().volatile}
+              elapsedMs={语音计时()}
+              onCancel={语音取消}
+            />
+          )}
+        </Show>
+
         {/* ③ 输入框正上方那一行：案件项目给**快捷动作**（收口 / 归档 / 刷新索引），
             其余项目给**抽屉入口**（T006 📥 ③）。两者不并存——用户 2026-11-30 裁定
             「更多 skill 的预留区域应当让位给这种快捷输入」。
@@ -1053,10 +1260,13 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
             与提醒条的 `py-1 + text-[12px]` 同高；按钮再加 `py-0.5` 会把带顶到 34px。
             按钮多了要能横排：带自己 `overflow-x-auto`（只在溢出时出滚动条），内层壳与按钮
             都 `shrink-0`，否则 flex 会把它们压扁而不是出滚动。 */}
-        <div
-          data-slot="session-tools"
-          class="flex w-full shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-y border-v2-border-border-muted px-3 py-1 text-[12px] text-v2-text-text-muted"
-        >
+
+        {/* 录音期这一格让给预览带（见上）；`idle` / `error` / 握手前恢复工具条。 */}
+        <Show when={!录音阶段()}>
+          <div
+            data-slot="session-tools"
+            class="flex w-full shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-y border-v2-border-border-muted px-3 py-1 text-[12px] text-v2-text-text-muted"
+          >
           {/* 固定簇：案件动作（或「▸ 更多 skill」）＋ 固定技能（021 的「专案内勤」）。
               不参与横向滚动——频次再高的技能按钮只能排在它右边。 */}
           <div data-slot="session-tools-fixed" class="flex shrink-0 items-center gap-1">
@@ -1105,13 +1315,60 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
               </div>
             )}
           </Show>
-        </div>
+          {/* 025 T016（US4）：有轮次之后，常用卡片收进这一行右端的「常用」菜单。
+              浮层用原生 `MenuV2`（同 `instruction-cards.tsx` 的溢出菜单），不另造一套浮层规格。
+
+              ⚠️ 与卡片行**互斥**（判据同一个 `轮次()`）：0 轮时这里一颗钮都不渲染，
+              ≥1 轮时卡片行整段不渲染。两颗入口若同时出现，用户会看到两份「常用」。
+              ⚠️ 键盘可达走原生 `MenuV2.Trigger`（渲染成 `<button>`，Enter / Space 由 Kobalte 接）；
+              关闭后焦点归还同样由 Kobalte 的 `DropdownMenuContent.onCloseAutoFocus` 负责
+              （组件测试里 `Presence` 不摘节点，见 `LEARNINGS #005-29`，焦点归还归真栈验）。 */}
+          <Show when={轮次().length > 0}>
+            <MenuV2>
+              <MenuV2.Trigger
+                data-slot="common-menu"
+                aria-label={language.t("session.common.menu")}
+                class="ml-auto shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+              >
+                {language.t("session.common.menu")}
+              </MenuV2.Trigger>
+              <MenuV2.Portal>
+                <MenuV2.Content>
+                  <For each={props.projection.common}>
+                    {(卡) => (
+                      <MenuV2.Item data-slot="common-menu-item" onSelect={() => 选中常用卡(卡)}>
+                        {卡.label}
+                      </MenuV2.Item>
+                    )}
+                  </For>
+                </MenuV2.Content>
+              </MenuV2.Portal>
+            </MenuV2>
+          </Show>
+          </div>
+        </Show>
 
         {/* Hero 输入：钉在底部（`shrink-0`）——「对话优先」的视觉中心，§4.7.5 的表就这一条。 */}
         <div data-slot="session-hero" class="w-full shrink-0 p-3">
           {/* 底栏那一颗模型钮：**原生口优先**——喂了 `modelControl` 就渲染它，没喂时才退回
               原生件自己那颗平铺的 `PromptInputV2ConfiguredSelect`（`index.tsx:228-244`）。 */}
-          <PromptInputV2 controller={controller} modelControl={props.模型控件} />
+          <PromptInputV2
+            controller={controller}
+            modelControl={props.模型控件}
+            // 025 T007：语音钮坐在工具栏动作区**首位**；不通语音时传 `undefined`，
+            // 原生件不插任何节点（DOM 与加这根线之前逐字相同）。
+            // 025 T008：状态换成真状态机的本地镜像（录音中 `aria-pressed` / 停止文案才有牙）。
+            leadingActions={
+              props.语音可用 ? (
+                <VoiceButton state={语音状态()} available onToggle={() => 语音切换()} />
+              ) : undefined
+            }
+            // 编辑器挂上时交给插入队列（T009 的 final 落点）；组合态监听也挂在这个元素上。
+            onEditor={(element) => {
+              插入队列.setEditor(element)
+              监听组合态(element)
+            }}
+          />
         </div>
 
         {/* ③ 抽屉本体放在最后：它是 `absolute inset-0`，DOM 顺序决定同层级的覆盖先后。 */}

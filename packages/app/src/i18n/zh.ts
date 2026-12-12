@@ -755,6 +755,7 @@ export const dict = {
   "home.sessions.group.older": "更早",
   "home.providerTip": "连接 75 个以上的提供商，使用包括 Claude、GPT、Gemini 在内的更多模型",
 
+  "session.common.menu": "常用",
   "session.tab.session": "会话",
   "session.tab.review": "审查",
   "session.tab.context": "上下文",
@@ -1239,4 +1240,18 @@ export const dict = {
   "error.childStore.persistedProjectIconCreateFailed": "创建持久化项目图标失败",
   "error.childStore.storeCreateFailed": "创建存储失败",
   "terminal.connectionLost.abnormalClose": "WebSocket 异常关闭：{{code}}",
+
+  "voice.button.label": "语音输入",
+  "voice.button.stop": "结束语音输入",
+  "voice.preview.listening": "正在听…",
+  "voice.preview.finalizing": "正在完成…",
+  "voice.preview.cancel": "取消语音输入",
+  "voice.error.permission": "麦克风权限被拒绝。请点击地址栏的站点设置图标 → 麦克风 → 允许，然后重试",
+  "voice.error.unsupported": "当前浏览器不支持语音输入",
+  "voice.error.busy": "语音服务繁忙，另一个窗口可能正在使用，请稍后重试",
+  "voice.error.network": "语音服务连接中断，请重试",
+  "voice.error.auth": "登录状态已失效，请重新登录",
+  "voice.error.sessionTimeout": "本次语音输入已超时结束，已识别内容已保留",
+  "voice.error.rateLimited": "语音服务繁忙，另一个窗口可能正在使用，请稍后重试",
+  "voice.error.insertFailed": "文字插入失败，已保留识别结果，可手动复制",
 } satisfies Partial<Record<Keys, string>>
