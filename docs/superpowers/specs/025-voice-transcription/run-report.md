@@ -141,3 +141,36 @@
 | **收口（评审 I-1/I-2 + Minor）**：e2e 断言二进制音频帧；补 `source.connect(node)`（真 Chromium 抓到「录音图不闭环」Critical）；worklet 48k 跨调用用例；AudioWorklet 探测去掉 insecure 误判 + `console.info`；T018 口径、证据基线、spec 引文 | `5172fe0`（代码/测试）＋ 本条（文档） |
 
 > **收口后门禁复跑（2026-12-13）**：app 纯逻辑 **131 pass / 560 expect**；`controller.test.ts` **57 pass**；语音组件子集 **30 pass**；e2e **11 passed (33.0s)**；`packages/app` typecheck EXIT=0；改动文件 oxlint **0 errors / 26 warnings**（均为测试里的类型断言告警，仓库根基线 error 未新增）；`bun.lock` 无改动。收口新增的红/绿/变异记录见 `evidence/tdd-evidence.md §7`。
+
+---
+
+## 10. 交付总览（合并前）
+
+**一句话**：025 把「民警按住麦克风说话 → 文字落进当前会话输入框」做成同源、可回滚、可验收的完整链路；浏览器只依赖 `/stt/ws/transcribe` 同源路径，stt-server 不暴露宿主端口，内部 Bearer 浏览器不可见。
+
+### 10.1 服务端与部署（US2）
+
+- **网关**（`packages/opencode/src/server/openhive/gateway.ts`）：`features.voice` 运行时开关；`/me` 下发 `X-User-Id: policeNo`；签发 `openhive_uid=<警号>.<hmac>` cookie；内部头 `X-Openhive-Voice-Auth: 1` 下按 nginx 1.27.0 cookie 解析语义验签（逐字节相等 + 64 位小写十六进制规范形 + `timingSafeEqual`，匹配数 ≠ 1 fail-closed）。
+- **nginx 前门**（`deploy/voice/nginx/templates/voice.conf.template`）：Origin 403 → 按 `openhive_uid` 限流 → `auth_request` → WS 升级 → 注入内部 Bearer；`/openhive/` 剥内部头；审计 8 列仅元数据；`auth_request_set` 声明顺序有静态断言。
+- **容器与模型**（`deploy/voice/{docker-compose.yaml,entrypoint.sh,stt/openhive.yaml,models.sha256.example,MODELS.md}`）：stt-server 不发布宿主端口；token 只经 compose secret；入口校验 token 非空 + 模型逐文件 sha256；**stt-server 源码零修改**，仓库只有哈希格式样例。
+- **验收工具**（`check.sh` / `smoke.ts` / `assert-assets.ts` / README / quickstart）：11 项状态码矩阵（全 PASS=0、存在 SKIP=2、任一 FAIL=1）、5–10 路合成音频冒烟、134 项部署资产静态断言；运行期项本机无 docker/nginx，一律记「未跑」。
+
+### 10.2 浏览器端（US1 / US3 / US4）
+
+- **采集链路**：`getUserMedia`（单声道 / AEC / NS / AGC）→ `MediaStreamAudioSourceNode` → AudioWorklet（节点内降采样到 16k、PCM16、40ms=640 samples=1280B）→ WS 二进制帧。**麦克风源 → worklet → destination 已闭环**（收口时真 Chromium 抓出并修复的 Critical）。
+- **状态机与连接**（`voice/controller.ts`）：idle → requesting_permission → connecting → recording → finalizing；epoch 防迟到回调；握手 3s 超时；`bufferedAmount > 64KB` 背压丢帧计数；401/429/4429/4408/断连/TrackEnded/页面隐藏/切会话/退出登录全部有出口；同一页面拒绝重入；同源 `http→ws`、`https→wss`。
+- **UI**：麦克风按钮（能力探测 + `features.voice` fail-closed，不可用时给控制台原因）；40px 预览带（stable/volatile 分段、`aria-live` 只播 stable、自动滚到最新、红色呼吸点、取消）；录音期原地替换 `session-tools`，输入框上沿三时刻完全相等；0 轮/≥1 轮「常用」菜单保持可用。
+- **插入与撤销**（`session-ui/.../prompt-input/{insert.ts,interaction.ts}`、`voice/insert-queue.ts`）：final 逐段在光标处插入、每段独立撤销边界、组合态暂缓、失败保留并提示、不补标点/空格/不自动发送、焦点回输入框。
+- **国际化**：8 个 `voice.error.*` key 冻结，`zh`/`en` 键集合一致；e2e 断言词典值与行为，不焊死中文。
+
+### 10.3 质量证据
+
+- 72 条 FR 的「实现位置 ↔ 代表用例/静态断言 ↔ 实得结果」矩阵：`evidence/tdd-evidence.md`（含例外清单与变异记录）。
+- 每条关键修复都有「红 → 绿 → 拆掉修复必红」记录；收口新增录音图、48k 余量、AudioWorklet insecure 三组变异。
+- 合并前最终门禁：网关 53、session-ui 33、app 纯逻辑 131/560、app 组件 162/427、e2e 11、assert-assets 134、三包 typecheck 全 0、`bun.lock` 无改动。
+
+### 10.4 明确未覆盖（不写成已验收）
+
+- M1 运行期项（`check.sh` 11 项、真实 5 路冒烟、9 步听写、三级回滚、FR-030 抽检）需目标机与试点账号，当前记「未跑」。
+- e2e 用假后端 + 假麦克风，只证明前端契约与音频帧上行，不证明真 STT 识别质量。
+- 20/40 路压测属 M2；CER 盲测属上线门禁；FR-070 复制出口按裁定 park。
