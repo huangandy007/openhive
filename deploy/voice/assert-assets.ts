@@ -426,6 +426,32 @@ if (checkSh) {
     const stderr = (result.stderr ?? "").trim()
     expect(result.status === 0, CHECK_SH, `sh -n 通过${result.status === 0 ? "" : `（status=${result.status}，stderr=${stderr}）`}`)
   }
+
+  // ── T014 fix round 1 回归探针 ──────────────────────────────────────────
+  // R3：缺 content-type 头时 grep 返回 1，pipefail ⇒ 函数非 0 ⇒ 赋值触发 set -e，
+  //     整个 11 项矩阵提前退出（无汇总）。函数必须自行吞掉失败（|| true）。
+  const contentFn = /content_type_of\(\)\s*\{([\s\S]*?)\n\}/.exec(checkSh)
+  expect(contentFn !== null, CHECK_SH, "存在 content_type_of 函数（R3 回归探针）")
+  expect(
+    contentFn !== null && /\|\| true/.test(contentFn[1]!),
+    CHECK_SH,
+    "content_type_of 吞掉 grep 失败（|| true）：缺 content-type 时返回空串而非触发 set -e 早停",
+  )
+  // R2：第 9 项按审计日志字段内容匹配 cookie 头（cookie:，大小写不敏感），
+  //     不得用整行裸词 *Cookie*（User-Agent 含 Cookie 会误报）。
+  const check09 = /check_09\(\)\s*\{([\s\S]*?)\n\}/.exec(checkSh)
+  expect(check09 !== null, CHECK_SH, "存在 check_09 函数（R2 回归探针）")
+  if (check09) {
+    expect(!/\*Cookie\*/.test(check09[1]!), CHECK_SH, "第 9 项不按整行裸词 *Cookie* 判定")
+    expect(/cookie:/.test(check09[1]!), CHECK_SH, "第 9 项按字段内容匹配 cookie: 头（大小写不敏感）")
+  }
+  // 注意：skip 行本来就含完整文案，因此还需断言残缺文案「审计日志抽查）」已不存在。
+  expect(!checkSh.includes('"审计日志抽查）"'), CHECK_SH, "第 9 项无残缺文案「审计日志抽查）」")
+  expect(
+    checkSh.includes('"审计日志抽查（8 列 / 无 query / 无 Cookie）"'),
+    CHECK_SH,
+    "第 9 项失败文案完整（审计日志抽查（8 列 / 无 query / 无 Cookie））",
+  )
 }
 
 const SMOKE_TS = "deploy/voice/smoke.ts"
@@ -445,6 +471,15 @@ if (smokeTs) {
   expect(/--dry/.test(smokeTs), SMOKE_TS, "支持 --dry（本机只打印计划、不连网）")
   expect(/16000/.test(smokeTs), SMOKE_TS, "采样率 16000 Hz")
   expect(/input_done/.test(smokeTs), SMOKE_TS, "结束发送 input_done 控制帧")
+  // --dry：dry 分支必须在读取 Cookie/token 文件之前，否则输出「未读取」与实际（已读取）不符。
+  const dryAt = smokeTs.indexOf('flag(args, "dry")')
+  const readCookiesAt = smokeTs.indexOf("readLines(cookieFile)")
+  const readTokenAt = smokeTs.indexOf("readSecret(tokenFile)")
+  expect(
+    dryAt >= 0 && readCookiesAt > dryAt && readTokenAt > dryAt,
+    SMOKE_TS,
+    "--dry 分支在读 Cookie/token 文件之前（dry 不读文件，输出「未读取」名副其实）",
+  )
 }
 
 const ENV_EXAMPLE = "deploy/voice/.env.example"

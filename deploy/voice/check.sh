@@ -338,7 +338,7 @@ check_09() {
   fi
   line="$(grep -v '^[[:space:]]*$' "$STT_ACCESS_LOG" 2>/dev/null | tail -n 1 || true)"
   if [ -z "$line" ]; then
-    fail "[9/11]" "审计日志抽查）" "日志为空（前序 101 应产生记录）"
+    fail "[9/11]" "审计日志抽查（8 列 / 无 query / 无 Cookie）" "日志为空（前序 101 应产生记录）"
     return 0
   fi
   nf="$(printf '%s\n' "$line" | awk -F '\t' '{ print NF }')"
@@ -348,9 +348,12 @@ check_09() {
   case "$req" in
     *\?*) problems="${problems}请求行含 query; " ;;
   esac
-  case "$line" in
-    *Cookie*) problems="${problems}含 Cookie; " ;;
-  esac
+  # R2：按审计日志 8 列的字段内容判定（大小写不敏感，匹配 cookie: 头），
+  # 不按整行裸词匹配 Cookie——否则 User-Agent 等字段里含「Cookie」会误报。
+  if printf '%s\n' "$line" | tr '[:upper:]' '[:lower:]' \
+    | awk -F '\t' '{ for (i = 1; i <= NF; i++) if ($i ~ /cookie:/) { found = 1 } } END { exit(found ? 0 : 1) }'; then
+    problems="${problems}字段含 Cookie 头; "
+  fi
   if [ -z "$problems" ]; then
     pass "[9/11]" "审计日志 8 列、无 query、无 Cookie（末行）"
   else
@@ -397,8 +400,11 @@ check_10() {
 
 # ── 11. 既有 /openhive/* 路径经 nginx 与直连内核等价 ──────────────────────
 content_type_of() {
+  # R3：文件缺 content-type 行时 grep 返回 1（pipefail 下即函数非 0），赋值调用会触发 set -e，
+  # 使整个矩阵提前终止、无汇总。函数内吞掉该失败：恒返回 0，缺头部时输出空串，
+  # 由调用方 [ "$via_ct" != "$direct_ct" ] 如实判「不等」。
   grep -i '^content-type:' "$1" 2>/dev/null | head -n 1 | tr -d '\r' \
-    | tr '[:upper:]' '[:lower:]' | sed -e 's/[[:space:]]*$//'
+    | tr '[:upper:]' '[:lower:]' | sed -e 's/[[:space:]]*$//' || true
 }
 
 normalize_body() {

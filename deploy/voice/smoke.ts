@@ -287,24 +287,25 @@ async function main() {
     "SECONDS/--seconds",
   )
   const singleCookie = value(args, "cookie", Bun.env.COOKIE)
-  const cookies = singleCookie ? [singleCookie] : cookieFile ? readLines(cookieFile) : []
-  const token = readSecret(tokenFile)
   const url = baseUrl ? toWsUrl(baseUrl) : ""
   const framesPerConnection = Math.max(1, Math.round((seconds * 1000) / CHUNK_MS))
 
+  // --dry 完全不读 Cookie/token 文件（R2）：dry 分支保持在文件读取之前，输出「未读取」才名副其实。
   if (flag(args, "dry")) {
-    console.log("[smoke] dry-run（不连网，只打印计划）")
+    console.log("[smoke] dry-run（不连网、不读取文件，只打印计划）")
     console.log(`  url        : ${url || "（未设置 BASE_URL/--url）"}`)
     console.log(`  连接数     : ${N}（上限 ${MAX_CONNECTIONS}）`)
     console.log(`  每路时长   : ${seconds}s（${framesPerConnection} 帧 × ${CHUNK_MS}ms）`)
     console.log(`  分片       : ${SAMPLE_RATE} Hz / PCM16 / 单声道 / ${CHUNK_BYTES} bytes`)
     console.log(`  Cookie     : ${cookieFile ? `文件 ${cookieFile}（未读取/未回显）` : singleCookie ? "命令行传入（未回显）" : "未设置"}`)
     console.log(`  内部 token : ${tokenFile ? `文件 ${tokenFile}（未读取/未回显）` : "未设置"}`)
-    const allowLimitedDry = cookies.length < N
-    console.log(`  429 口径   : ${allowLimitedDry ? "账号数 < 连接数，429 记为「限流（预期）」" : "429 记为失败"}`)
+    console.log("  429 口径   : 账号数 < 连接数时记「限流（预期）」，否则失败（dry 不读文件，账号数以实跑为准）")
     console.log("  审计       : 不打印音频、Cookie、token 与转写文字")
     return 0
   }
+
+  const cookies = singleCookie ? [singleCookie] : cookieFile ? readLines(cookieFile) : []
+  const token = readSecret(tokenFile)
 
   if (!url) {
     console.error("smoke: 缺少 BASE_URL 或 --url")
