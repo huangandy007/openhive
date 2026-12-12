@@ -330,21 +330,24 @@ describe("状态迁移", () => {
     f.controller.cancel()
   })
 
-  test("麦克风被拒 → error(voice.error.permission) 恰一次；error 上 toggle 只回 idle 不自动重试", async () => {
-    const f = 建立({ deny: true })
+  test("麦克风被拒 → idle(voice.error.permission) 恰一次；再次 toggle 直接重新发起（FR-031）", async () => {
+    const f = 建立({ deferMedia: true })
     f.controller.toggle()
+    f.拒绝授权()
     await 排空()
 
-    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.permission" })
+    // FR-031：按钮回到 idle（不是 error 终止态），提示 key 仍是冻结的 permission。
+    expect(f.controller.state()).toEqual({ phase: "idle" })
     expect(f.调用.onError).toEqual(["voice.error.permission"])
     expect(f.调用.createWebSocket).toBe(0)
 
+    // idle 上再次点击直接重新发起授权，不需要先 dismiss 一步。
     f.controller.toggle()
-    expect(f.controller.state()).toEqual({ phase: "idle" })
-    expect(f.调用.getUserMedia).toBe(1)
+    expect(f.controller.state().phase).toBe("requesting_permission")
+    expect(f.调用.getUserMedia).toBe(2)
   })
 
-  test("connecting 3s 握手超时 → error(voice.error.network)，只提示一次并关 WS", async () => {
+  test("connecting 3s 握手超时 → idle(voice.error.busy)，只提示一次并关 WS（FR-032）", async () => {
     vi.useFakeTimers()
     try {
       const f = 建立()
@@ -356,22 +359,23 @@ describe("状态迁移", () => {
       expect(f.controller.state().phase).toBe("connecting")
       vi.advanceTimersByTime(1)
 
-      expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
-      expect(f.调用.onError).toEqual(["voice.error.network"])
+      // 握手期拿不到 HTTP 状态：网关级 429 / 第二窗口都表现为「连不上」，按繁忙 + idle 处理。
+      expect(f.controller.state()).toEqual({ phase: "idle" })
+      expect(f.调用.onError).toEqual(["voice.error.busy"])
       expect(f.ws().closeCalls).toBe(1)
     } finally {
       vi.useRealTimers()
     }
   })
 
-  test("connecting 阶段 WS onerror → error(voice.error.network)", async () => {
+  test("connecting 阶段 WS onerror（无状态码）→ idle(voice.error.busy)", async () => {
     const f = 建立()
     f.controller.toggle()
     await 排空()
 
     f.ws().报错()
-    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
-    expect(f.调用.onError).toEqual(["voice.error.network"])
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual(["voice.error.busy"])
     expect(f.ws().closeCalls).toBe(1)
   })
 
@@ -753,7 +757,8 @@ describe("资源释放与 epoch", () => {
  *
  * 约定的单一出处是 `exports.VOICE_ERROR`（T002 冻结的 8 个 key）：
  * - 事件优先、关闭码兜底，同一会话只提示一次（`reported` 标记 + 释放时摘 handlers）；
- * - 401/backend/异常断线 → `error`；429/4429/4408 → `idle`（允许重试，已插入 final 保留）；
+ * - 401/backend/已建立连接后异常断线 → `error`；429/4429/4408/权限拒绝/握手期连不上 → `idle`
+ *   （允许重试，已插入 final 保留）；
  * - 所有错误路径与 `cancel()` / `dispose()` 复用同一个 `release()`（`LEARNINGS #002-06`）。
  */
 describe("T015 错误事件映射（事件优先）", () => {
@@ -962,6 +967,37 @@ describe("T015 关闭码兜底", () => {
 
     expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.auth" })
     expect(f.调用.onError).toEqual(["voice.error.auth"])
+    expect(f.ws().closeCalls).toBe(1)
+  })
+
+  test("connecting 阶段异常关闭 1006 → idle/voice.error.busy；允许重试（FR-032）", async () => {
+    const f = 建立()
+    f.controller.toggle()
+    await 排空()
+    expect(f.controller.state().phase).toBe("connecting")
+
+    // 网关级 429 拒绝 / 第二窗口：浏览器只看到握手失败或立即关闭，拿不到状态码。
+    f.ws().服务端断开(1006)
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual(["voice.error.busy"])
+    expect(f.ws().closeCalls).toBe(1)
+
+    f.controller.toggle()
+    await 排空()
+    expect(f.调用.getUserMedia).toBe(2)
+
+    f.controller.cancel()
+  })
+
+  test("open 之后异常断开 1006 → error/voice.error.network（真断线语义不变）", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().服务端断开(1006)
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
     expect(f.ws().closeCalls).toBe(1)
   })
 

@@ -15,9 +15,9 @@
  *
  * ## 明确不在本 spec 里的两件事
  *
- * 1. **关闭码 4429 → `voice.error.rateLimited` 的映射尚未落地**（T015 的任务）：当前
- *    `controller.ts` 的 `onclose` 对 recording/finalizing 一律给 `voice.error.network`。
- *    本 spec 按**当前真实行为**断言 network 文案，并在用例名里写清；T015 落地后这里要同步改。
+ * 1. **关闭码 4429 → `voice.error.busy` / idle 已落地**（T015）：`controller.ts` 的
+ *    `closeOutcome` 负责显式关闭码；握手期（connecting）拿不到 HTTP 状态时同样按 busy/idle
+ *    兜底（FR-032）。本 spec 场景 6a 按此断言。
  * 2. **1006 不能出现在关闭帧里**（WebSocket 规范保留码）。这里用 Playwright 的
  *    `WebSocketRoute.close()` 模拟「服务端异常断开」；client 的 `onclose` 不按码分支，
  *    因此与 1006 走同一支（network）。报告里如实记这笔。
@@ -301,8 +301,10 @@ test.describe("025 语音 · 假麦克风全流程", () => {
 
     await 开始录音(page)
     const ws = await 后端.连接
+    // 两段 final 必须**背靠背**发送：中间夹 `await expect(...)` 会让 Chromium 的 typing
+    // 合并窗口自然过期，撤销边界即使被删掉用例也仍 green（终审实测 #005-47 假绿）。
+    // 断言统一放到两段都插入后，一次性验「一次 Ctrl+z 只删最后一段」。
     ws.send(JSON.stringify({ type: "final", text: "第一段" }))
-    await expect(输入框).toHaveText("前缀第一段")
     ws.send(JSON.stringify({ type: "final", text: "第二段" }))
     await expect(输入框).toHaveText("前缀第一段第二段")
 
@@ -381,7 +383,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     // 本用例写于 T015 之前，原断言的是旧的「一律 network」行为，故随 T015 更新）。
     // 选择器注意：`showToastV2(string)` 走 sonner 的默认渲染，描述节点是 `[data-description]`；
     // `[data-slot="toast-v2-description"]` 只有自定义 `toasterV2.show(render)` 才用（实测）。
-    await expect(page.locator('.toast-v2 [data-description]').filter({ hasText: "语音通道繁忙，请稍后再试" })).toBeVisible()
+    await expect(page.locator('.toast-v2 [data-description]').filter({ hasText: "语音服务繁忙，另一个窗口可能正在使用，请稍后重试" })).toBeVisible()
     await expect(面板(page).locator('[data-slot="voice-preview-strip"]')).toHaveCount(0)
     await expect(面板(page).locator('[data-slot="session-tools"]')).toBeVisible()
     await expect(面板(page)).toBeVisible()

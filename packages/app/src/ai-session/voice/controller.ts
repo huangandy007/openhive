@@ -17,7 +17,8 @@ import type { VoicePhase, VoiceState } from "./types"
  * ## 状态可达性（`LEARNINGS #008-04`）
  *
  * `error` 与 `idle` 两种失败出口都由真实事件可达：4401/4404/未知码/断线/track 结束/后台挂起
- * 走 `error`；4429/429/4408 走 `idle`（工具条恢复、允许用户重试）。不存在「写得出来但到不了」的态。
+ * 走 `error`；4429/429/4408/权限拒绝/握手期连不上 走 `idle`（工具条恢复、允许用户重试）。
+ * 不存在「写得出来但到不了」的态。
  *
  * ## 竞态纪律
  *
@@ -491,8 +492,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     handshakeTimer = setTimeout(() => {
       handshakeTimer = undefined
       if (epoch !== myEpoch || phase !== "connecting") return
-      // 3s 未 open：按「语音服务不可用」处理（FR-033）。
-      fail(VOICE_ERROR.network)
+      // 3s 未 open：浏览器拿不到握手 HTTP 状态。网关级 429 / 第二窗口都表现为连不上，
+      // 按「繁忙，另一个窗口可能正在使用」处理并回 idle（FR-032）。
+      fail(VOICE_ERROR.busy, "idle")
     }, VOICE_HANDSHAKE_TIMEOUT_MS)
 
     socket.onopen = () => {
@@ -519,8 +521,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         fail(VOICE_ERROR.rateLimited, "idle")
         return
       }
-      if (phase === "connecting" || phase === "recording" || phase === "finalizing")
-        fail(VOICE_ERROR.network)
+      // 握手期无状态码的 onerror：与 3s 超时同义（网关级拒绝/第二窗口），给繁忙并回 idle。
+      if (phase === "connecting") {
+        fail(VOICE_ERROR.busy, "idle")
+        return
+      }
+      if (phase === "recording" || phase === "finalizing") fail(VOICE_ERROR.network)
     }
 
     socket.onclose = (event) => {
@@ -532,6 +538,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         return
       }
       const { key, outcome } = closeOutcome(event.code)
+      // 握手期拿不到 HTTP 状态：默认兜底（1006/1011/未知码）不是「已建立的连接断了」，
+      // 而是没连上（网关 429 / 第二窗口），按繁忙 + idle 处理，允许直接重试（FR-032）。
+      if (phase === "connecting" && outcome === "error" && key === VOICE_ERROR.network) {
+        fail(VOICE_ERROR.busy, "idle")
+        return
+      }
       fail(key, outcome)
     }
   }
@@ -546,7 +558,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     try {
       request = Promise.resolve(deps.getUserMedia(VOICE_AUDIO_CONSTRAINTS))
     } catch {
-      fail(VOICE_ERROR.permission)
+      // FR-031：权限被拒回 idle（按钮恢复），下一次点击直接重新发起。
+      fail(VOICE_ERROR.permission, "idle")
       return
     }
 
@@ -562,7 +575,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         connect(myEpoch)
       },
       () => {
-        if (epoch === myEpoch) fail(VOICE_ERROR.permission)
+        if (epoch === myEpoch) fail(VOICE_ERROR.permission, "idle")
       },
     )
   }

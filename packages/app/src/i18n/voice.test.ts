@@ -10,20 +10,20 @@ import { describe, expect, test } from "bun:test"
 import { dict as en } from "./en"
 import { dict as zh } from "./zh"
 
-/** brief 冻结的 13 个 key 与中文文案（逐字对应，勿改）。 */
+/** brief 冻结的 13 个 key 与中文文案（key 名不改；permission/busy/rateLimited 文案随终审 I2/I3 更新）。 */
 const VOICE_ZH: Record<string, string> = {
   "voice.button.label": "语音输入",
   "voice.button.stop": "结束语音输入",
   "voice.preview.listening": "正在听…",
   "voice.preview.finalizing": "正在完成…",
   "voice.preview.cancel": "取消语音输入",
-  "voice.error.permission": "麦克风权限被拒绝，请在浏览器设置中允许后重试",
+  "voice.error.permission": "麦克风权限被拒绝。请点击地址栏的站点设置图标 → 麦克风 → 允许，然后重试",
   "voice.error.unsupported": "当前浏览器不支持语音输入",
-  "voice.error.busy": "语音通道繁忙，请稍后再试",
+  "voice.error.busy": "语音服务繁忙，另一个窗口可能正在使用，请稍后重试",
   "voice.error.network": "语音服务连接中断，请重试",
   "voice.error.auth": "登录状态已失效，请重新登录",
   "voice.error.sessionTimeout": "本次语音输入已超时结束，已识别内容已保留",
-  "voice.error.rateLimited": "语音请求过于频繁，请稍后再试",
+  "voice.error.rateLimited": "语音服务繁忙，另一个窗口可能正在使用，请稍后重试",
   "voice.error.insertFailed": "文字插入失败，已保留识别结果，可手动复制",
 }
 
