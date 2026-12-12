@@ -9,12 +9,13 @@ import { createPromptInputV2Controller } from "@opencode-ai/session-ui/v2/prompt
 import { createPromptInputV2Store } from "@opencode-ai/session-ui/v2/prompt-input/store"
 import { createAutoScroll } from "@opencode-ai/ui/hooks"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { 右栏选中命令, 右栏斜杠命令, 右栏斜杠源, type 内建命令条, type 服务端命令条 } from "./command-palette"
 import { CommonCards } from "./common-cards"
 import { 拖入正文, 拖入路径 } from "./drop-reference"
 import { 技能句子, 技能载荷型, 松手偏移, 拖入技能 } from "./skill-drop"
+import { VoiceButton } from "./voice/voice-button"
 import { projectCapabilities } from "./projection"
 import { 可列出的会话 } from "./session-actions"
 import { SessionNav, type 可索引的一轮 } from "./session-nav"
@@ -222,6 +223,21 @@ export interface SessionPanelProps {
   其他技能?: readonly 技能快捷项[]
   /** 021：点一次技能钮 / 成功拖入一张技能卡后调用（使用计数）。省略 = 不计数。 */
   on技能使用?: (name: string) => void
+  /**
+   * 025 T007：这台浏览器＋这个身份能不能用语音输入（`identity.features.voice` ＋ 三能力探测）。
+   *
+   * **只接线、不判定**：判断由 `ai-session-slot.tsx` 解好喂进来（本组件在测试里裸挂，
+   * 自己读 `useAuthSession()` 会多一条挂载前提——`LEARNINGS #005-27`）。
+   * 省略 / `false` ⇒ 工具栏与现在逐字相同，不出现麦克风钮。
+   */
+  语音可用?: boolean
+  /**
+   * 025 T007：把「切换语音」的稳定入口交给调用方（`ai-session-slot.tsx` 用它接 `voice.toggle`）。
+   *
+   * 交上来的是 `() => 语音切换()`，不是当时的函数值——T008 创建 controller 后替换本地那个
+   * 可变函数即可，调用方不必重新登记命令（`LEARNINGS #005-48`：别把整份状态冻进闭包）。
+   */
+  onVoiceToggleReady?: (toggle: () => void) => void
 }
 
 /** 021：右栏技能快捷按钮的一条（只要有名字就能画）。 */
@@ -250,6 +266,24 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
    * design-v2 §8.2 与 `2026-09-12-AI资产-design.md` 都把它画在**输入框旁边**。
    */
   const [抽屉开, set抽屉开] = createSignal(false)
+
+  /**
+   * 语音这一根线的两个**本地槽**（025 T007 只接线，状态机在 T008）。
+   *
+   * - `语音切换` 先放一个空函数；T008 建的 controller 会把它替换掉。
+   * - `_编辑器元素` 由原生件的新接缝 `onEditor` 交回（T009 的插入队列要它）。
+   *
+   * `onVoiceToggleReady` 交给调用方的是 `() => 语音切换()`——**转调，不是当时的值**，
+   * 所以本地替换对已登记的 `voice.toggle` 立即生效（`LEARNINGS #005-48`）。
+   */
+  let 语音切换 = () => {}
+  // 前缀 `_`：本任务只捕获、不消费（T009 的插入队列才读它），见 oxlint 的 no-unused-vars。
+  let _编辑器元素: HTMLElement | undefined
+  onMount(() => {
+    // 无条件交：按钮出现与否由 `语音可用` 决定，而可用性可能在挂载之后才到
+    // （身份 / 能力探测都不在挂载这一刻定稿）；命令那端自己按可用性出空表。
+    props.onVoiceToggleReady?.(() => 语音切换())
+  })
 
   /**
    * 「待删的是**哪一场**」——存 id，不存 `boolean`（T015）。
@@ -1111,7 +1145,21 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
         <div data-slot="session-hero" class="w-full shrink-0 p-3">
           {/* 底栏那一颗模型钮：**原生口优先**——喂了 `modelControl` 就渲染它，没喂时才退回
               原生件自己那颗平铺的 `PromptInputV2ConfiguredSelect`（`index.tsx:228-244`）。 */}
-          <PromptInputV2 controller={controller} modelControl={props.模型控件} />
+          <PromptInputV2
+            controller={controller}
+            modelControl={props.模型控件}
+            // 025 T007：语音钮坐在工具栏动作区**首位**；不通语音时传 `undefined`，
+            // 原生件不插任何节点（DOM 与加这根线之前逐字相同）。
+            leadingActions={
+              props.语音可用 ? (
+                <VoiceButton state={{ phase: "idle" }} available onToggle={() => 语音切换()} />
+              ) : undefined
+            }
+            // 编辑器挂上时存到本地（T009 插入 queue 要它）；本任务不消费。
+            onEditor={(element) => {
+              _编辑器元素 = element
+            }}
+          />
         </div>
 
         {/* ③ 抽屉本体放在最后：它是 `absolute inset-0`，DOM 顺序决定同层级的覆盖先后。 */}

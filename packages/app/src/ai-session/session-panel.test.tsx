@@ -8,6 +8,8 @@ import { createSignal, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { render } from "solid-js/web"
 import { ToastRegion } from "@/utils/toast"
+import { LanguageProvider } from "@/context/language"
+import { PlatformProvider, type Platform } from "@/context/platform"
 import { 内容菜单 } from "@/center/content-menu"
 import { 案件动作列表, type 案件动作定义 } from "@/project/case-actions"
 import { SessionPanel, type SessionPanelData } from "./session-panel"
@@ -2925,5 +2927,91 @@ describe("拖技能卡片到右栏会话框（2026-10-29 用户提出）", () =>
 
     expect(输入框里的话(宿主)).toBe(技能句子("话单分析"))
     expect(计数).toEqual(["话单分析"])
+  })
+})
+
+// ── 025 T007：右栏的语音槽位 ─────────────────────────────────────────────────
+//
+// 这一组只钉**接线**：`语音可用` 不传时工具栏结构原样不动；传了之后 T006 的麦克风钮
+// 坐在工具栏动作区**首位**，并且 `onVoiceToggleReady` 把切换函数交上来。
+// 状态机行为属 T008；编辑器捕获在 `packages/session-ui` 的 prompt-input 用例里钉
+// （`onEditor` 是原生件的新接缝，SessionPanel 只把元素存进本地，进程内没有观测面）。
+
+/** `LanguageProvider` 的 `init` 会取 platform；本组不测平台行为，只要一个 web 壳。 */
+// oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- `Platform` 是巨型联合类型，本组只用到 `platform` 字段。
+const 语音假平台 = { platform: "web" } as unknown as Platform
+
+/**
+ * `VoiceButton` 走 `useLanguage()`（无 provider 当场抛）⇒ 这一组要在 `原语环境` 外再套
+ * Platform ＋ Language 两层。既有用例**不套**：它们不渲染语音钮，多包一层只会改变上下文现场。
+ */
+const 语音原语环境 = (内容: () => JSX.Element) => (
+  <PlatformProvider value={语音假平台}>
+    <LanguageProvider locale="en">{原语环境(内容)}</LanguageProvider>
+  </PlatformProvider>
+)
+
+function 摆语音右栏(props: { 语音可用?: boolean; onVoiceToggleReady?: (toggle: () => void) => void }) {
+  return 挂(() =>
+    语音原语环境(() => (
+      <SessionPanel
+        data={夹具数据()}
+        directory="/tmp/openhive-test"
+        sessionID="ses_1"
+        projection={空投影}
+        斜杠内建命令={{ 选项: () => [], 执行: () => {} }}
+        模型控件={<button data-probe="模型控件">右栏这一颗</button>}
+        showReasoningSummaries={false}
+        {...props}
+      />
+    )),
+  )
+}
+
+/** 工具栏那一行（`flex h-11`，`form` 的最后一个子元素）。 */
+const 语音工具行 = (宿主: HTMLElement) => {
+  const form = 宿主.querySelector<HTMLElement>('[data-component="prompt-input-v2"]')
+  if (!form) throw new Error("没找到 prompt-input-v2 外壳")
+  const 行 = form.lastElementChild
+  if (!(行 instanceof HTMLElement)) throw new Error("外壳的最后一个子元素不是工具栏")
+  return 行
+}
+
+/** 工具栏里的动作区（内建件的 `flex min-w-0 flex-1` 那一簇）。 */
+const 语音动作区 = (宿主: HTMLElement) => {
+  const 子 = 语音工具行(宿主).firstElementChild
+  if (!(子 instanceof HTMLElement)) throw new Error("工具栏没有动作区")
+  return 子
+}
+
+describe("025 T007：右栏语音槽位（只接线，不含状态机）", () => {
+  test("不传 `语音可用` ⇒ 工具栏结构原样：两个直接子元素、动作顺序不变、没有麦克风钮", () => {
+    const 宿主 = 摆语音右栏({})
+
+    const 行 = 语音工具行(宿主)
+    expect(行.children.length).toBe(2)
+    // 动作区仍是「附件触发 ＋ 模型控件」两件（本组没传 agent / variant）。
+    expect(语音动作区(宿主).children.length).toBe(2)
+    expect(
+      [...行.querySelectorAll<HTMLElement>("[data-action]")].map((元素) => 元素.dataset.action),
+    ).toEqual(["prompt-attach", "prompt-submit"])
+    expect(宿主.querySelector('button[aria-label="Voice input"]') === null).toBe(true)
+  })
+
+  test("传 `语音可用` ⇒ 麦克风钮坐在动作区首位（在附件钮之前），并交上切换函数", () => {
+    const 收到: Array<() => void> = []
+    const 宿主 = 摆语音右栏({ 语音可用: true, onVoiceToggleReady: (toggle) => 收到.push(toggle) })
+
+    const 钮 = 宿主.querySelector<HTMLElement>('button[aria-label="Voice input"]')
+    expect(钮 !== null).toBe(true)
+    expect(语音动作区(宿主).firstElementChild === 钮).toBe(true)
+    const 附件 = 宿主.querySelector<HTMLElement>('[data-action="prompt-attach"]')
+    expect(附件 !== null).toBe(true)
+    expect((钮!.compareDocumentPosition(附件!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
+
+    // 本任务还没有 controller ⇒ 交上来的是调用本地可变函数的**稳定入口**，调用不得抛。
+    expect(收到.length).toBe(1)
+    expect(typeof 收到[0]).toBe("function")
+    expect(() => 收到[0]()).not.toThrow()
   })
 })
