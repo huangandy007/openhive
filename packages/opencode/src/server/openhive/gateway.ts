@@ -47,7 +47,7 @@ export * as AuthGateway from "./gateway"
  * 那是网络策略的事，代码侧只有门那道验签兜底。
  */
 
-import { createHmac } from "node:crypto"
+import { createHmac, timingSafeEqual } from "node:crypto"
 import { UserIdentity } from "@/server/user-identity"
 import { touchActivity } from "@opencode-ai/auth/activity"
 import { bootstrapAdmin } from "@opencode-ai/auth/bootstrap"
@@ -275,19 +275,27 @@ function featuresFor(policeNo: string) {
 }
 
 /**
+ * `openhive_uid` 的签名：`hex(hmacSha256(secret, policeNo))`。
+ *
+ * 签发（`uidCookie`）与验签（`uidMatches`）**共用**这一个函数（`LEARNINGS #002-06`）：
+ * 两处各写一遍 `createHmac`，将来改算法/编码时只会有一处跟着改，症状是
+ * 「登录好好的，语音子请求恒 401」。密钥复用登录用的 `AUTH_JWT_SECRET`，不引第二个秘密。
+ */
+function uidHmac(secret: string, policeNo: string) {
+  return createHmac("sha256", secret).update(policeNo).digest("hex")
+}
+
+/**
  * `openhive_uid` 的 Cookie 描述：`${encodeURIComponent(policeNo)}.${hex(hmacSha256(secret, policeNo))}`。
  *
  * 值在这里拼成**未编码**的 `policeNo.hmac`，由 `setCookieHeader` 统一做一次 `encodeURIComponent`——
  * `.` 与十六进制串都是 unreserved，所以结果恰好等于契约要求的「前段编码、后段不变」，
  * 而属性串（`HttpOnly` / `SameSite` / `Path` / `Max-Age`）因此只有 `setCookieHeader` 一处定义。
- *
- * 密钥复用登录用的 `AUTH_JWT_SECRET`（`startupSecret` 已校验 ≥32 字符），不引第二个秘密。
  */
 function uidCookie(policeNo: string, secret: string): SessionCookie {
-  const hmac = createHmac("sha256", secret).update(policeNo).digest("hex")
   return {
     name: UID_COOKIE_NAME,
-    value: `${policeNo}.${hmac}`,
+    value: `${policeNo}.${uidHmac(secret, policeNo)}`,
     // `secure` 跟随会话 cookie 的默认（当前关，部署项 D-09）。
     options: { httpOnly: true, secure: false, sameSite: "lax", path: "/", maxAge: UID_COOKIE_MAX_AGE },
   }
@@ -458,6 +466,54 @@ function caller(request: HttpServerRequest.HttpServerRequest, secret: string) {
   )
 }
 
+/** nginx `/_auth` 子请求注入的内部头（auth-me 契约 §3.1）。公开路径由 nginx 剥掉它。 */
+const VOICE_AUTH_HEADER = "x-openhive-voice-auth"
+
+/**
+ * 内部子请求上的 `openhive_uid` 验签（auth-me 契约 §3.1）。
+ *
+ * 它**只回答一个问题**：这个限流桶是不是属于当前会话。身份仍只由会话 JWT 决定（`caller`）——
+ * `openhive_uid` 不是授权凭证，验签通过也不会给出任何额外权限。
+ *
+ * 为什么必须验：限流键是 cookie（`nginx-security.md` §2/§4）。不验的话，脚本每次握手换一个随机
+ * uid 就换一个限流桶，「每用户 1 路 / 10 次每分钟」全部绕过。
+ *
+ * 恒定时间比较：先比长度，再用 `timingSafeEqual` 比**同长度 Buffer**（十六进制串先转 Buffer，
+ * 不把长度差写进逐字节短路）。`Buffer.from(..., "hex")` 遇到非十六进制字符会截短，因此
+ * 用 Buffer 长度而不是字符串长度判长度，避免 `timingSafeEqual` 因长度不等抛异常。
+ */
+function uidMatches(value: string | undefined, policeNo: string, secret: string) {
+  // ① cookie 缺失 / 空串 ⇒ 认不出。
+  if (!value) return false
+
+  // ② 按**最后一个** `.` 拆分（HMAC 十六进制串不含 `.`）。前段 `decodeURIComponent` 后参与比较：
+  //    `cookieValue` 已对整个值解过一次编码，`.` 与十六进制都不受编码影响，这里按契约对
+  //    「前段编码」再解一次；警号里真含 `%xx` 时以会话里的警号为准，不一致即 401（安全方向）。
+  const separator = value.lastIndexOf(".")
+  if (separator <= 0 || separator === value.length - 1) return false
+  let rawPoliceNo: string
+  try {
+    rawPoliceNo = decodeURIComponent(value.slice(0, separator))
+  } catch {
+    // 畸形的百分号编码：拆不出警号 ⇒ 拒绝（不在这里编一句「编码坏了」）。
+    return false
+  }
+  const actual = value.slice(separator + 1)
+
+  // ③ 当前会话没有警号 ⇒ 签不出可比的期望值（与 `features.voice` 同一前提，fail-closed）。
+  if (policeNo.length === 0) return false
+  const expected = uidHmac(secret, policeNo)
+
+  // ④ 恒定时间比较。
+  const actualBytes = Buffer.from(actual, "hex")
+  const expectedBytes = Buffer.from(expected, "hex")
+  if (actualBytes.length !== expectedBytes.length) return false
+  if (!timingSafeEqual(actualBytes, expectedBytes)) return false
+
+  // ⑤ HMAC 合法还不够：它必须正是**当前会话这个警号**的签名（挡住「拿乙的合法 uid 当甲的桶」）。
+  return rawPoliceNo === policeNo
+}
+
 /**
  * 会话自查：把「我现在是谁、还要不要强制改密」告诉前端。
  *
@@ -476,6 +532,14 @@ function handleMe(
   return Effect.gen(function* () {
     const subject = yield* caller(request, secret)
     if (!subject) return unauthorized()
+
+    // nginx `/_auth` 子请求才验 `openhive_uid`（auth-me 契约 §3.1）。**普通 `/me` 不看它**：
+    // 它只是限流键，首次访问/旧浏览器没有它，那里 401 会让所有既有调用方一起红。
+    // 失败一律走 `unauthorized()`：空体、无 `X-User-Id`、不重发任何 cookie（不把桶刷成新的有效期）。
+    if (request.headers[VOICE_AUTH_HEADER] === "1") {
+      const uid = UserIdentity.cookieValue(request.headers.cookie, UID_COOKIE_NAME)
+      if (!uidMatches(uid, subject.policeNo, secret)) return unauthorized()
+    }
 
     const identity = yield* Effect.tryPromise({
       try: () => sessionIdentity(database(), subject.id),
@@ -595,10 +659,9 @@ function handleLogout(secret: string) {
 /**
  * 把 `SessionCookie` 描述拼成 `Set-Cookie` 头。
  *
- * 自己在网关这侧拼、不走框架的 `cookies` 通道：本仓库此前没有任何一处下发过 Cookie，
- * 用框架特性等于把「Cookie 到底有没有出现在响应头上」这件事押在一个**本项目没验过**的
- * 行为上，而它恰恰是「登录拿不到凭证」这类故障唯一的表现面。
- * 拼出来的字符串有测试逐项守着（`HttpOnly` / `SameSite` / `Path` / `Max-Age`）。
+ * **字符串只由本函数拼**：属性（`HttpOnly` / `SameSite` / `Path` / `Max-Age`）是契约的一部分，
+ * 拼出来的结果有测试逐项守着。挂到响应上走 `appendSetCookie`（Effect 的 `Cookies` 通道），
+ * 本函数不负责那一步。
  */
 function setCookieHeader(cookie: SessionCookie) {
   const attributes = [

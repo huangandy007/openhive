@@ -235,7 +235,11 @@ describe("T014 网关门面", () => {
           mustChangePw: true,
         })
 
-        const cookie = response.headers.get("set-cookie")
+        // ⚠️ 必须**按名取会话那一条**：响应里现在还有 `openhive_uid`，而 Bun 1.4.4 的
+        // `headers.get("set-cookie")` 会把两条逗号拼成一条——`toContain("HttpOnly")` 可能
+        // 由 uid cookie 满足（`LEARNINGS #005-47` 的假绿）。属性要逐项落在**会话**这条上。
+        const cookie = namedCookie(response, SESSION_COOKIE_NAME)
+        expect(cookie).toBeDefined()
         expect(cookie).toContain(`${SESSION_COOKIE_NAME}=`)
         // `HttpOnly` 是「脚本读不到凭证」这条的全部依据，掉一个字符就作废。
         expect(cookie).toContain("HttpOnly")
@@ -287,7 +291,9 @@ describe("T014 网关门面", () => {
     const response = await Effect.runPromise(app(ON)(AuthGateway.PATH.logout, { method: "POST" }))
 
     expect(response.status).toBe(204)
-    const cookie = response.headers.get("set-cookie")
+    // 同登录那条：按名取会话那一条，避免被 `openhive_uid` 的 `Max-Age=0` 满足（`#005-47`）。
+    const cookie = namedCookie(response, SESSION_COOKIE_NAME)
+    expect(cookie).toBeDefined()
     expect(cookie).toContain(`${SESSION_COOKIE_NAME}=;`)
     // `Max-Age=0` 才是「删掉」；只把值置空，浏览器会留下一条空 Cookie。
     expect(cookie).toContain("Max-Age=0")
@@ -589,6 +595,9 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
   const uidValueOf = (policeNo: string) =>
     `${encodeURIComponent(policeNo)}.${createHmac("sha256", SECRET).update(policeNo).digest("hex")}`
 
+  /** nginx `/_auth` 子请求注入的内部头（auth-me 契约 §3.1）；普通 `/me` 不带它。 */
+  const VOICE_AUTH_HEADER = "x-openhive-voice-auth"
+
   test(
     "FR-020 /me 下发 X-User-Id 且值为 policeNo（不是 id UUID）",
     () =>
@@ -712,6 +721,105 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
         const 重发 = namedCookie(response, UID_COOKIE_NAME)
         expect(重发).toContain(`${UID_COOKIE_NAME}=${uidValueOf(POLICE_NO)}`)
         expect(重发).not.toContain(uidValueOf(OTHER_POLICE_NO))
+      }),
+    30_000,
+  )
+
+  /*
+   * §3.1 · 内部子请求验签（nginx `/_auth`）。三条拒绝 + 一条放行：
+   * 身份**始终**由会话 JWT 决定（`caller`）；`openhive_uid` 只回答「这个限流桶是否属于当前会话」。
+   * 不符时走 `unauthorized()`（空体、无 `X-User-Id`、不重发任何 cookie）。
+   */
+  test(
+    "FR-023 内部头 + 缺失 uid ⇒ 401（不返回 identity、不重发 cookie）",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+
+        const response = await Effect.runPromise(
+          gateway(ME, { headers: { Cookie: cookie, [VOICE_AUTH_HEADER]: "1" } }),
+        )
+
+        expect(response.status).toBe(401)
+        expect(response.headers.get("x-user-id")).toBeNull()
+        // 「不重发任何 cookie」：401 上不能挂 uid（否则被拒的桶会被刷成新的有效期）。
+        expect(response.headers.getSetCookie()).toHaveLength(0)
+        expect(await response.text()).toBe("")
+      }),
+    30_000,
+  )
+
+  test(
+    "FR-023 内部头 + 伪造 uid（HMAC 不符）⇒ 401",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        // 长度与真 HMAC 相同（64 个十六进制字符），确保走到恒定时间比较而不是长度短路。
+        const forged = `${encodeURIComponent(POLICE_NO)}.${"0".repeat(64)}`
+
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            headers: { Cookie: `${cookie}; ${UID_COOKIE_NAME}=${forged}`, [VOICE_AUTH_HEADER]: "1" },
+          }),
+        )
+
+        expect(response.status).toBe(401)
+        expect(response.headers.get("x-user-id")).toBeNull()
+      }),
+    30_000,
+  )
+
+  test(
+    "FR-023 内部头 + uid 属于别人（HMAC 合法但与当前会话不符）⇒ 401",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        // 这不是「伪造 hmac」：值是服务端真的会为乙签出的那个，只是不是当前会话的桶。
+        const other = uidValueOf(OTHER_POLICE_NO)
+
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            headers: { Cookie: `${cookie}; ${UID_COOKIE_NAME}=${other}`, [VOICE_AUTH_HEADER]: "1" },
+          }),
+        )
+
+        expect(response.status).toBe(401)
+        expect(response.headers.get("x-user-id")).toBeNull()
+      }),
+    30_000,
+  )
+
+  test(
+    "FR-023 内部头 + 正确 uid ⇒ 200：与普通 /me 同体，并续期两条 cookie",
+    () =>
+      withAccount(async ({ id, gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        const uid = uidValueOf(POLICE_NO)
+        const both = `${cookie}; ${UID_COOKIE_NAME}=${uid}`
+
+        const 普通 = await Effect.runPromise(gateway(ME, { headers: { Cookie: both } }))
+        const 内部 = await Effect.runPromise(
+          gateway(ME, { headers: { Cookie: both, [VOICE_AUTH_HEADER]: "1" } }),
+        )
+
+        expect(内部.status).toBe(200)
+        // 「与普通 /me 同体」：验签只决定放行，不改回包形状。
+        expect(await 内部.json()).toEqual(await 普通.json())
+        expect(namedCookie(内部, UID_COOKIE_NAME)).toContain(`${UID_COOKIE_NAME}=${uid}`)
+
+        // 会话快到点时，两条 cookie 一起续期——验签不应挡掉续期这条既有路径。
+        const 旧 = await 快到点的凭证(id, 秒())
+        const 近 = await Effect.runPromise(
+          gateway(ME, {
+            headers: {
+              Cookie: `${SESSION_COOKIE_NAME}=${旧}; ${UID_COOKIE_NAME}=${uid}`,
+              [VOICE_AUTH_HEADER]: "1",
+            },
+          }),
+        )
+        expect(近.status).toBe(200)
+        expect(tokenOf(近)).not.toBe(旧)
+        expect(namedCookie(近, UID_COOKIE_NAME)).toContain(`${UID_COOKIE_NAME}=${uid}`)
       }),
     30_000,
   )
