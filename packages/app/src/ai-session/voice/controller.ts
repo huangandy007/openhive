@@ -1,15 +1,23 @@
 import type { VoicePhase, VoiceState } from "./types"
 
 /**
- * 语音状态机与 WS 协议骨架（025 T004 / US1）。
+ * 语音状态机与 WS 协议骨架（025 T004 / US1；错误映射与边界见 T015 / US3）。
  *
  * ## 职责边界
  *
  * 只做「状态迁移 + 建连 + 搬运帧 + 消费四类下行事件」：
  * - 采样率转换、降采样、40ms 切帧全部在 `pcm-worklet.js`（T003）里，controller 收到
  *   `ArrayBuffer` 就原样 `ws.send`，**不重算**（`LEARNINGS #002-06`：同一前提只留一个出处）。
- * - 错误码 → 文案 key 的完整映射（4401/4404/4408/4429/1006、`error.code`）留给 T015；
- *   本任务只保证状态机能进入 `error` 并释放资源，只用 `permission` / `busy` / `network` 三个 key。
+ * - 错误码 → 文案 key 的映射（`error.code` 与关闭码 4401/4404/4408/4429/1006、握手 429、
+ *   `track.ended`、`visibilitychange`）集中在下方 `errorEventOutcome` / `closeOutcome` 两个函数；
+ *   所有出口只认 `VOICE_ERROR`（T002 冻结的 8 个 key），不另立 key。
+ * - **事件优先、关闭码兜底**：同一会话只提示一次（`reported` 标记），且错误路径统一走
+ *   `release()`，与 `cancel()` / `dispose()` 共用（`LEARNINGS #002-06`）。
+ *
+ * ## 状态可达性（`LEARNINGS #008-04`）
+ *
+ * `error` 与 `idle` 两种失败出口都由真实事件可达：4401/4404/未知码/断线/track 结束/后台挂起
+ * 走 `error`；4429/429/4408 走 `idle`（工具条恢复、允许用户重试）。不存在「写得出来但到不了」的态。
  *
  * ## 竞态纪律
  *
@@ -67,11 +75,18 @@ export interface VoiceControllerDeps {
   onError: (key: string) => void
   /** 计时注入点；不给就用 `Date.now`。 */
   now?: () => number
+  /**
+   * 可见性来源（FR-069）。缺省 `globalThis.document`；测试注入假对象。
+   * 只加可选字段，既有必填字段名与形状保持不变（T004/T007 已按现形状接线）。
+   */
+  document?: Document
 }
 
 export interface VoiceController {
   toggle(): void
   cancel(): void
+  /** 全量释放（组件卸载等）：与错误路径共用 `release()`，不产生提示。 */
+  dispose(): void
   state(): VoiceState
   elapsedMs(): number
   /**
@@ -110,14 +125,75 @@ function buildWsUrl(): string {
   return url.toString()
 }
 
+/** 失败落点：`error` 是终止态（需用户 dismiss）；`idle` 是工具条恢复、允许重试的收尾。 */
+type 失败出口 = "error" | "idle"
+
+interface 失败结果 {
+  key: string
+  outcome: 失败出口
+}
+
+/**
+ * 下行 `error` 事件 → 文案 key + 落点（契约 §3.1/§4）。
+ * 未知码按「语音不可用」兜底，不得静默继续。
+ */
+function errorEventOutcome(code: string): 失败结果 {
+  switch (code) {
+    case "unauthorized":
+      return { key: VOICE_ERROR.auth, outcome: "error" }
+    case "backend_unavailable":
+      return { key: VOICE_ERROR.network, outcome: "error" }
+    case "session_timeout":
+      // 已收到的 final 已由 T009 逐段落字；这里只回 idle，不撤销已插入内容。
+      return { key: VOICE_ERROR.sessionTimeout, outcome: "idle" }
+    case "capacity":
+      return { key: VOICE_ERROR.busy, outcome: "idle" }
+    default:
+      return { key: VOICE_ERROR.network, outcome: "error" }
+  }
+}
+
+/**
+ * WS 关闭码 → 文案 key + 落点（契约 §3.3）。
+ * 只在「没收到 `error` 事件」时兜底；4408/4429 仍回 idle（允许重试、保留已插入 final）。
+ */
+function closeOutcome(code: number | undefined): 失败结果 {
+  switch (code) {
+    case 4401:
+      return { key: VOICE_ERROR.auth, outcome: "error" }
+    case 4404:
+      return { key: VOICE_ERROR.network, outcome: "error" }
+    case 4408:
+      return { key: VOICE_ERROR.sessionTimeout, outcome: "idle" }
+    case 4429:
+      return { key: VOICE_ERROR.busy, outcome: "idle" }
+    // 原生 WebSocket 不暴露握手 HTTP 状态；若注入工厂把 429 透到事件/异常上，按限流处理。
+    case 429:
+      return { key: VOICE_ERROR.rateLimited, outcome: "idle" }
+    default:
+      return { key: VOICE_ERROR.network, outcome: "error" }
+  }
+}
+
+/** 从注入工厂抛出的异常或 error 事件上读 HTTP 状态码（原生浏览器通常读不到）。 */
+function httpStatusOf(value: unknown): number | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const status = Reflect.get(value, "status")
+  return typeof status === "number" ? status : undefined
+}
+
 export function createVoiceController(deps: VoiceControllerDeps): VoiceController {
   const now = deps.now ?? (() => Date.now())
+  const 文档: Document | undefined =
+    deps.document ?? (globalThis as { document?: Document }).document
 
   let phase: VoicePhase = "idle"
   let errorKey: string | undefined
   let epoch = 0
   let dropped = 0
   let lastPartialSeq = -1
+  /** 本会话是否已提示过错误：`error` 事件 + 关闭码 / 重复事件只允许一次 onError。 */
+  let reported = false
 
   let recordingStartedAt = 0
   let elapsed = 0
@@ -129,6 +205,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let ctx: AudioContext | undefined
   let sourceNode: MediaStreamAudioSourceNode | undefined
   let workletNode: AudioWorkletNode | undefined
+
+  /** track `ended` 的摘除函数；release 时逐个调用（`LEARNINGS #002-06`：只存一处）。 */
+  let trackCleanups: Array<() => void> = []
+  let visibilityListener: (() => void) | undefined
 
   function setPhase(next: VoicePhase, error?: string) {
     phase = next
@@ -193,7 +273,67 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (media) for (const track of media.getTracks()) track.stop()
   }
 
-  /** 全量收尾：定时器、采集、WS 各一次。 */
+  /** 给每个音轨挂 `ended`（FR-068）；摘除函数统一存进 `trackCleanups`，由 release 收口。 */
+  function watchTrackEnded(media: MediaStream, myEpoch: number) {
+    for (const track of media.getTracks()) {
+      if (typeof track.addEventListener !== "function") continue
+      const 结束 = () => {
+        if (epoch !== myEpoch) return
+        // 只在采集会话内算错误；已取消/已收尾的会话被新会话复用 phase 时由 epoch 拦住。
+        if (phase !== "recording" && phase !== "finalizing") return
+        fail(VOICE_ERROR.network)
+      }
+      track.addEventListener("ended", 结束)
+      trackCleanups.push(() => {
+        if (typeof track.removeEventListener === "function") {
+          try {
+            track.removeEventListener("ended", 结束)
+          } catch {
+            // 个别假件/实现不认已摘的监听，忽略。
+          }
+        }
+      })
+    }
+  }
+
+  function clearTrackWatchers() {
+    const 清理 = trackCleanups
+    trackCleanups = []
+    for (const 摘除 of 清理) 摘除()
+  }
+
+  /**
+   * 后台节流检测（FR-069）：只有「页面已隐藏 **且** 音频上下文被挂起」才算采集中断。
+   * 不采用「隐藏就一律取消」——可见但上下文被挂起的场景不能误伤。
+   */
+  function watchVisibility(myEpoch: number) {
+    if (!文档 || typeof 文档.addEventListener !== "function") return
+    detachVisibility()
+    const 处理 = () => {
+      if (epoch !== myEpoch) return
+      if (phase !== "recording" && phase !== "finalizing") return
+      if (文档.visibilityState !== "hidden") return
+      const audio = ctx
+      // finalizing 时采集已正常停止（ctx 已关），没有「被挂起」可判；不把缺失当挂起。
+      if (!audio || audio.state === "running") return
+      fail(VOICE_ERROR.network)
+    }
+    visibilityListener = 处理
+    文档.addEventListener("visibilitychange", 处理)
+  }
+
+  function detachVisibility() {
+    const 处理 = visibilityListener
+    visibilityListener = undefined
+    if (!处理 || !文档 || typeof 文档.removeEventListener !== "function") return
+    try {
+      文档.removeEventListener("visibilitychange", 处理)
+    } catch {
+      // 同上：已摘的监听重复摘可忽略。
+    }
+  }
+
+  /** 全量收尾：定时器、采集、WS、两类边界监听各一次。 */
   function release() {
     if (handshakeTimer !== undefined) {
       clearTimeout(handshakeTimer)
@@ -204,6 +344,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       elapsedTimer = undefined
     }
     elapsed = 0
+    detachVisibility()
+    clearTrackWatchers()
     stopCapture()
 
     const socket = ws
@@ -221,8 +363,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     }
   }
 
-  function fail(key: string) {
-    setPhase("error", key)
+  /** 统一失败出口：同一会话只提示一次；`idle` 落点不携带 error key（工具条恢复）。 */
+  function fail(key: string, outcome: 失败出口 = "error") {
+    if (reported) return
+    reported = true
+    if (outcome === "idle") setPhase("idle")
+    else setPhase("error", key)
     release()
     deps.onError(key)
   }
@@ -263,6 +409,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         deps.onFinal(text)
         return
       }
+      case "error": {
+        if (phase === "idle" || phase === "error") return
+        // 事件优先：先到这里就按事件码落 key；随后到达的关闭码由 `reported` 拦掉。
+        const { key, outcome } = errorEventOutcome(asString(event.code))
+        fail(key, outcome)
+        return
+      }
       case "session.closed": {
         if (phase === "finalizing") {
           finish()
@@ -276,7 +429,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         return
       }
       default:
-        // `error` 事件与未知 type 的错误映射归 T015；本任务按 FR-015 忽略。
+        // 未知 type 按 FR-015 忽略，不改状态、不插入。
         return
     }
   }
@@ -327,8 +480,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     let socket: WebSocket
     try {
       socket = deps.createWebSocket(buildWsUrl())
-    } catch {
-      fail(VOICE_ERROR.busy)
+    } catch (error) {
+      // 原生 WebSocket 拿不到握手 HTTP 状态；注入工厂若把 429 透出来则按限流（可重试）。
+      if (httpStatusOf(error) === 429) fail(VOICE_ERROR.rateLimited, "idle")
+      else fail(VOICE_ERROR.network)
       return
     }
     ws = socket
@@ -336,8 +491,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     handshakeTimer = setTimeout(() => {
       handshakeTimer = undefined
       if (epoch !== myEpoch || phase !== "connecting") return
-      // 3s 未 open：按通道繁忙处理（本任务冻结的三个 key 里最贴近握手失败的一个）。
-      fail(VOICE_ERROR.busy)
+      // 3s 未 open：按「语音服务不可用」处理（FR-033）。
+      fail(VOICE_ERROR.network)
     }, VOICE_HANDSHAKE_TIMEOUT_MS)
 
     socket.onopen = () => {
@@ -347,6 +502,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         handshakeTimer = undefined
       }
       setPhase("recording")
+      // 后台节流只在真实采集期有意义；随 release 一并摘除。
+      watchVisibility(myEpoch)
       startClock(myEpoch)
       void startCapture(myEpoch)
     }
@@ -356,22 +513,33 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       handleIncoming(event.data)
     }
 
-    socket.onerror = () => {
+    socket.onerror = (event) => {
       if (epoch !== myEpoch) return
-      if (phase === "connecting") fail(VOICE_ERROR.busy)
-      else if (phase === "recording" || phase === "finalizing") fail(VOICE_ERROR.network)
+      if (httpStatusOf(event) === 429) {
+        fail(VOICE_ERROR.rateLimited, "idle")
+        return
+      }
+      if (phase === "connecting" || phase === "recording" || phase === "finalizing")
+        fail(VOICE_ERROR.network)
     }
 
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (epoch !== myEpoch) return
-      if (phase === "connecting") fail(VOICE_ERROR.busy)
-      else if (phase === "recording" || phase === "finalizing") fail(VOICE_ERROR.network)
+      if (phase === "error" || phase === "idle") return
+      // 正常收尾：finalizing 下 1000 = 服务端发完 session.closed 后的正常关闭。
+      if (phase === "finalizing" && event.code === 1000) {
+        finish()
+        return
+      }
+      const { key, outcome } = closeOutcome(event.code)
+      fail(key, outcome)
     }
   }
 
   function start() {
     const myEpoch = ++epoch
     lastPartialSeq = -1
+    reported = false
     setPhase("requesting_permission")
 
     let request: Promise<MediaStream>
@@ -390,6 +558,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
           return
         }
         stream = media
+        watchTrackEnded(media, myEpoch)
         connect(myEpoch)
       },
       () => {
@@ -430,13 +599,23 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // requesting_permission / connecting / finalizing：重入一律忽略，状态不变。
   }
 
-  function cancel() {
-    if (phase === "idle") return
+  /** 取消 / 卸载共用：epoch++ 让在途回调失效，随后只走一个 `release()`。 */
+  function teardown() {
     // epoch++：让所有在途回调（授权、open、message、音频帧）失效（data-model §1.3 不变量 2）。
     epoch++
     setPhase("idle")
     release()
   }
 
-  return { toggle, cancel, state, elapsedMs, droppedFrames: () => dropped }
+  function cancel() {
+    if (phase === "idle") return
+    teardown()
+  }
+
+  function dispose() {
+    // 即便当前已是 idle 也走一遍 release，允许调用方把「最后一次清理」交给它。
+    teardown()
+  }
+
+  return { toggle, cancel, dispose, state, elapsedMs, droppedFrames: () => dropped }
 }

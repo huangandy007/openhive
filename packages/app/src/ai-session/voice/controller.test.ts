@@ -26,8 +26,56 @@ async function 排空() {
 
 class FakeTrack {
   停止次数 = 0
+  private 监听 = new Map<string, Set<() => void>>()
+
+  addEventListener(type: string, 回调: () => void) {
+    let 组 = this.监听.get(type)
+    if (!组) {
+      组 = new Set()
+      this.监听.set(type, 组)
+    }
+    组.add(回调)
+  }
+
+  removeEventListener(type: string, 回调: () => void) {
+    this.监听.get(type)?.delete(回调)
+  }
+
+  /** 该类型还剩几个监听：释放路径必须摘干净（`#005-03`）。 */
+  监听数(type: string): number {
+    return this.监听.get(type)?.size ?? 0
+  }
+
+  /** 模拟设备拔出 / 轨道被系统结束（FR-068）。 */
+  触发结束() {
+    for (const 回调 of [...(this.监听.get("ended") ?? [])]) 回调()
+  }
+
   stop() {
     this.停止次数++
+  }
+}
+
+/** 可注入的可见性来源：只实现 controller 用到的三件事（`add/removeEventListener` + `visibilityState`）。 */
+class FakeDocument {
+  visibilityState: "visible" | "hidden" = "visible"
+  private 监听 = new Set<() => void>()
+
+  addEventListener(type: string, 回调: () => void) {
+    if (type === "visibilitychange") this.监听.add(回调)
+  }
+
+  removeEventListener(type: string, 回调: () => void) {
+    if (type === "visibilitychange") this.监听.delete(回调)
+  }
+
+  监听数(): number {
+    return this.监听.size
+  }
+
+  隐藏() {
+    this.visibilityState = "hidden"
+    for (const 回调 of [...this.监听]) 回调()
   }
 }
 
@@ -39,8 +87,9 @@ class FakeWebSocket {
   closeCalls = 0
   onopen: (() => void) | null = null
   onmessage: ((event: { data: unknown }) => void) | null = null
-  onerror: (() => void) | null = null
-  onclose: (() => void) | null = null
+  /** 握手失败事件；部分注入工厂会把 HTTP 状态码挂在事件上（原生浏览器通常拿不到）。 */
+  onerror: ((event: { status?: number }) => void) | null = null
+  onclose: ((event: { code: number }) => void) | null = null
 
   constructor(url: string) {
     this.url = url
@@ -71,14 +120,14 @@ class FakeWebSocket {
     this.onmessage?.({ data })
   }
 
-  报错() {
-    this.onerror?.()
+  报错(状态?: number) {
+    this.onerror?.(状态 === undefined ? {} : { status: 状态 })
   }
 
-  /** 模拟服务端断开（触发 close，但不经过 `session.closed` 事件）。 */
-  服务端断开() {
+  /** 模拟服务端断开（触发 close，但不经过 `session.closed` 事件）；默认 1006 异常断开。 */
+  服务端断开(码 = 1006) {
     this.readyState = 3
-    this.onclose?.()
+    this.onclose?.({ code: 码 })
   }
 }
 
@@ -87,6 +136,8 @@ class FakeContext {
   关闭次数 = 0
   音源数 = 0
   destination = {}
+  /** 页面前后台切换时浏览器可能把上下文挂起（FR-069）。 */
+  state: "running" | "suspended" | "closed" = "running"
   /** `deferModule` 时由用例手动 resolve/reject，用来制造「addModule 迟到 rejection」。 */
   模块: { resolve: () => void; reject: (reason?: unknown) => void } | undefined
   audioWorklet: { addModule: (url: string) => Promise<void> }
@@ -106,6 +157,11 @@ class FakeContext {
   createMediaStreamSource(_stream: MediaStream) {
     this.音源数++
     return { disconnect: () => {} }
+  }
+
+  /** 模拟切后台后 AudioContext 被浏览器挂起。 */
+  挂起() {
+    this.state = "suspended"
   }
 
   async close() {
@@ -154,6 +210,10 @@ interface 建立选项 {
   /** 让 `audioWorklet.addModule` 挂起，用例随后手动 resolve/reject。 */
   deferModule?: boolean
   now?: () => number
+  /** 可见性来源注入（缺省走 `globalThis.document`）。 */
+  document?: Document
+  /** 让 `createWebSocket` 同步抛错（模拟注入工厂在握手前就失败）。 */
+  wsThrow?: unknown
 }
 
 /** 组装一套全部注入的控制器与可观测假件。 */
@@ -188,6 +248,7 @@ function 建立(选项: 建立选项 = {}) {
     },
     createWebSocket: (url) => {
       调用.createWebSocket++
+      if (选项.wsThrow !== undefined) throw 选项.wsThrow
       socket = new FakeWebSocket(url)
       return socket as unknown as WebSocket
     },
@@ -200,6 +261,7 @@ function 建立(选项: 建立选项 = {}) {
     onPreview: (stable, volatile) => 调用.onPreview.push({ stable, volatile }),
     onError: (key) => 调用.onError.push(key),
     now: 选项.now,
+    ...(选项.document === undefined ? {} : { document: 选项.document }),
   })
 
   return {
@@ -277,7 +339,7 @@ describe("状态迁移", () => {
     expect(f.调用.getUserMedia).toBe(1)
   })
 
-  test("connecting 3s 握手超时 → error(voice.error.busy)，只提示一次并关 WS", async () => {
+  test("connecting 3s 握手超时 → error(voice.error.network)，只提示一次并关 WS", async () => {
     vi.useFakeTimers()
     try {
       const f = 建立()
@@ -289,22 +351,22 @@ describe("状态迁移", () => {
       expect(f.controller.state().phase).toBe("connecting")
       vi.advanceTimersByTime(1)
 
-      expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.busy" })
-      expect(f.调用.onError).toEqual(["voice.error.busy"])
+      expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+      expect(f.调用.onError).toEqual(["voice.error.network"])
       expect(f.ws().closeCalls).toBe(1)
     } finally {
       vi.useRealTimers()
     }
   })
 
-  test("connecting 阶段 WS onerror → error(voice.error.busy)", async () => {
+  test("connecting 阶段 WS onerror → error(voice.error.network)", async () => {
     const f = 建立()
     f.controller.toggle()
     await 排空()
 
     f.ws().报错()
-    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.busy" })
-    expect(f.调用.onError).toEqual(["voice.error.busy"])
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
     expect(f.ws().closeCalls).toBe(1)
   })
 
@@ -678,5 +740,350 @@ describe("资源释放与 epoch", () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+/**
+ * T015 / US3：错误码映射与边界路径。
+ *
+ * 约定的单一出处是 `exports.VOICE_ERROR`（T002 冻结的 8 个 key）：
+ * - 事件优先、关闭码兜底，同一会话只提示一次（`reported` 标记 + 释放时摘 handlers）；
+ * - 401/backend/异常断线 → `error`；429/4429/4408 → `idle`（允许重试，已插入 final 保留）；
+ * - 所有错误路径与 `cancel()` / `dispose()` 复用同一个 `release()`（`LEARNINGS #002-06`）。
+ */
+describe("T015 错误事件映射（事件优先）", () => {
+  test("error.unauthorized → error/voice.error.auth；释放资源且不自动重试", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().下行({ type: "error", code: "unauthorized", recoverable: false })
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.auth" })
+    expect(f.调用.onError).toEqual(["voice.error.auth"])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+    expect(f.ws().closeCalls).toBe(1)
+
+    // 不自动重试：等一轮事件循环也不得发起新会话。
+    await 排空()
+    expect(f.调用.getUserMedia).toBe(1)
+    expect(f.调用.createWebSocket).toBe(1)
+
+    // error 上 toggle = dismiss：回 idle，仍不自动开始。
+    f.controller.toggle()
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.getUserMedia).toBe(1)
+  })
+
+  test("error.backend_unavailable → error/voice.error.network", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().下行({ type: "error", code: "backend_unavailable", recoverable: false })
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+    expect(f.ws().closeCalls).toBe(1)
+  })
+
+  test("error.session_timeout → idle/voice.error.sessionTimeout；已插入 final 保留、允许重试", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().下行({ type: "final", text: "已插入的一段" })
+    f.ws().下行({ type: "error", code: "session_timeout", recoverable: false })
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual(["voice.error.sessionTimeout"])
+    // 已插入的 final 不得撤销/清空（engine 只负责交出去，不会回调删除）。
+    expect(f.调用.onFinal).toEqual(["已插入的一段"])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+    expect(f.ws().closeCalls).toBe(1)
+
+    // 空闲态允许用户再次发起（重试）。
+    f.controller.toggle()
+    await 排空()
+    expect(f.调用.getUserMedia).toBe(2)
+    expect(f.调用.createWebSocket).toBe(2)
+    expect(f.ws()).not.toBe(undefined)
+
+    f.controller.cancel()
+  })
+
+  test("error.capacity → idle/voice.error.busy；允许重试", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().下行({ type: "error", code: "capacity", recoverable: false })
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual(["voice.error.busy"])
+    expect(f.调用.onFinal).toEqual([])
+    expect(f.ws().closeCalls).toBe(1)
+
+    f.controller.toggle()
+    await 排空()
+    expect(f.调用.getUserMedia).toBe(2)
+
+    f.controller.cancel()
+  })
+
+  test("未知 error.code / bad_request → error/voice.error.network", async () => {
+    for (const code of ["bad_request", "未来新增码", ""]) {
+      const f = 建立()
+      await 到录音(f)
+      f.ws().下行({ type: "error", code, recoverable: false })
+      expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+      expect(f.调用.onError).toEqual(["voice.error.network"])
+      expect(f.轨道.停止次数).toBe(1)
+      expect(f.上下文[0].关闭次数).toBe(1)
+      expect(f.ws().closeCalls).toBe(1)
+    }
+  })
+
+  test("事件优先于关闭码：先收 error.unauthorized，随后 4408 关闭不得改写、不重复提示", async () => {
+    const f = 建立()
+    await 到录音(f)
+    // 关闭回调会在 fail 时被摘掉；这里先抓住引用，模拟「关闭事件已在队列里」。
+    const 关闭 = f.ws().onclose!
+
+    f.ws().下行({ type: "error", code: "unauthorized", recoverable: false })
+    关闭({ code: 4408 })
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.auth" })
+    expect(f.调用.onError).toEqual(["voice.error.auth"])
+    expect(f.ws().closeCalls).toBe(1)
+  })
+
+  test("同一会话只提示一次：重复 error 事件不重复 onError", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 下行 = f.ws().onmessage!
+
+    下行({ data: JSON.stringify({ type: "error", code: "capacity", recoverable: false }) })
+    下行({ data: JSON.stringify({ type: "error", code: "unauthorized", recoverable: false }) })
+
+    expect(f.调用.onError).toEqual(["voice.error.busy"])
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+  })
+})
+
+describe("T015 关闭码兜底", () => {
+  test("4401 → error/voice.error.auth", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().服务端断开(4401)
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.auth" })
+    expect(f.调用.onError).toEqual(["voice.error.auth"])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+  })
+
+  test("4404 → error/voice.error.network", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().服务端断开(4404)
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+  })
+
+  test("4408 → idle/voice.error.sessionTimeout；已插入 final 保留", async () => {
+    const f = 建立()
+    await 到录音(f)
+    f.ws().下行({ type: "final", text: "超时前已定稿" })
+
+    f.ws().服务端断开(4408)
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual(["voice.error.sessionTimeout"])
+    expect(f.调用.onFinal).toEqual(["超时前已定稿"])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.ws().closeCalls).toBe(1)
+  })
+
+  test("4429 → idle/voice.error.busy；允许重试", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().服务端断开(4429)
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual(["voice.error.busy"])
+
+    f.controller.toggle()
+    await 排空()
+    expect(f.调用.getUserMedia).toBe(2)
+
+    f.controller.cancel()
+  })
+
+  test("1005 / 未知关闭码 → error/voice.error.network", async () => {
+    for (const code of [1005, 4000]) {
+      const f = 建立()
+      await 到录音(f)
+      f.ws().服务端断开(code)
+      expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+      expect(f.调用.onError).toEqual(["voice.error.network"])
+    }
+  })
+
+  test("finalizing 收到 1000 → idle（正常收尾，不报错）", async () => {
+    const f = 建立()
+    await 到录音(f)
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("finalizing")
+
+    f.ws().服务端断开(1000)
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual([])
+    expect(f.ws().closeCalls).toBe(1)
+  })
+
+  test("connecting 阶段关闭码 4401 → error/voice.error.auth（error 事件丢失时兜底）", async () => {
+    const f = 建立()
+    f.controller.toggle()
+    await 排空()
+    expect(f.controller.state().phase).toBe("connecting")
+
+    f.ws().服务端断开(4401)
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.auth" })
+    expect(f.调用.onError).toEqual(["voice.error.auth"])
+    expect(f.ws().closeCalls).toBe(1)
+  })
+
+  test("HTTP 429 握手（注入工厂在 error 上暴露 status）→ idle/voice.error.rateLimited；允许重试", async () => {
+    const f = 建立()
+    f.controller.toggle()
+    await 排空()
+
+    f.ws().报错(429)
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual(["voice.error.rateLimited"])
+    expect(f.ws().closeCalls).toBe(1)
+
+    f.controller.toggle()
+    await 排空()
+    expect(f.调用.getUserMedia).toBe(2)
+
+    f.controller.cancel()
+  })
+})
+
+describe("T015 边界：track.ended / visibilitychange / dispose", () => {
+  test("recording 中 track.ended → error/voice.error.network，释放资源并摘监听（FR-068）", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.轨道.触发结束()
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+    expect(f.ws().closeCalls).toBe(1)
+    expect(f.轨道.监听数("ended")).toBe(0)
+  })
+
+  test("finalizing 中 track.ended 也不得静默继续 → error/voice.error.network", async () => {
+    const f = 建立()
+    await 到录音(f)
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("finalizing")
+
+    f.轨道.触发结束()
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+    expect(f.轨道.监听数("ended")).toBe(0)
+  })
+
+  test("取消后 track.ended 不得报复性报错", async () => {
+    const f = 建立()
+    await 到录音(f)
+    f.controller.cancel()
+
+    f.轨道.触发结束()
+
+    expect(f.调用.onError).toEqual([])
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.轨道.监听数("ended")).toBe(0)
+  })
+
+  test("recording 中 hidden + AudioContext 挂起 → error/voice.error.network，释放并摘监听（FR-069）", async () => {
+    const 文档 = new FakeDocument()
+    const f = 建立({ document: 文档 as unknown as Document })
+    await 到录音(f)
+
+    f.上下文[0].挂起()
+    文档.隐藏()
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+    expect(f.ws().closeCalls).toBe(1)
+    expect(文档.监听数()).toBe(0)
+  })
+
+  test("hidden 但 AudioContext 仍 running → 不得取消（不是「隐藏就一律取消」）", async () => {
+    const 文档 = new FakeDocument()
+    const f = 建立({ document: 文档 as unknown as Document })
+    await 到录音(f)
+
+    文档.隐藏()
+
+    expect(f.controller.state()).toEqual({ phase: "recording" })
+    expect(f.调用.onError).toEqual([])
+    expect(f.轨道.停止次数).toBe(0)
+    expect(f.ws().closeCalls).toBe(0)
+
+    f.controller.cancel()
+    expect(文档.监听数()).toBe(0)
+  })
+
+  test("AudioContext 挂起但页面仍可见 → 不报错", async () => {
+    const 文档 = new FakeDocument()
+    const f = 建立({ document: 文档 as unknown as Document })
+    await 到录音(f)
+
+    f.上下文[0].挂起()
+
+    expect(f.controller.state()).toEqual({ phase: "recording" })
+    expect(f.调用.onError).toEqual([])
+
+    f.controller.cancel()
+  })
+
+  test("dispose() 与错误路径共用释放：停 track/关 ctx/关 WS/摘两类监听", async () => {
+    const 文档 = new FakeDocument()
+    const f = 建立({ document: 文档 as unknown as Document })
+    await 到录音(f)
+    expect(f.轨道.监听数("ended")).toBe(1)
+    expect(文档.监听数()).toBe(1)
+
+    f.controller.dispose()
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+    expect(f.ws().closeCalls).toBe(1)
+    expect(f.轨道.监听数("ended")).toBe(0)
+    expect(文档.监听数()).toBe(0)
+
+    // 释放后迟到的边界事件不得再改写状态。
+    文档.隐藏()
+    f.轨道.触发结束()
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.onError).toEqual([])
   })
 })
