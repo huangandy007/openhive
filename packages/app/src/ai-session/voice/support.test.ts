@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test"
-import { 浏览器语音依赖, isVoiceSupported, type VoiceSupportEnv } from "./support"
+import { describe, expect, test, vi } from "bun:test"
+import { 浏览器语音依赖, isVoiceSupported, 重置语音支持提示仅测试, type VoiceSupportEnv } from "./support"
 
 /**
  * 语音能力探测（025 T006 / US1 / FR-036）。
@@ -18,10 +18,14 @@ import { 浏览器语音依赖, isVoiceSupported, type VoiceSupportEnv } from ".
  * 又不受运行环境影响。
  */
 
+/** 假 AudioContext 构造器：探测点在 `prototype.audioWorklet`，不读实例 getter。 */
+function 假AudioContext构造器() {}
+假AudioContext构造器.prototype = { audioWorklet: {} }
+
 const 全都有: VoiceSupportEnv = {
   mediaDevices: { getUserMedia: () => Promise.resolve() },
   WebSocket: { readyState: 0 },
-  AudioContext: { state: "suspended" },
+  AudioContext: 假AudioContext构造器,
 }
 
 /** 还原一条临时属性：原来有描述符就按原样写回，否则删掉我们加的那条。 */
@@ -49,6 +53,33 @@ describe("缺一即 false（逐项拆，防止只看一个能力）", () => {
     expect(isVoiceSupported({ ...全都有, AudioContext: undefined })).toBe(false)
   })
 
+  test("`mediaDevices.getUserMedia` 不是函数 ⇒ false（只判非空不够）", () => {
+    expect(isVoiceSupported({ ...全都有, mediaDevices: { getUserMedia: "不是函数" } })).toBe(false)
+  })
+
+  test("`AudioContext` 缺 `audioWorklet` ⇒ false（AudioWorkletNode 也不在时）", () => {
+    const 原节点 = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode")
+    Object.defineProperty(globalThis, "AudioWorkletNode", { value: undefined, configurable: true })
+    try {
+      function 无Worklet的构造器() {}
+      expect(isVoiceSupported({ ...全都有, AudioContext: 无Worklet的构造器 })).toBe(false)
+    } finally {
+      还原(globalThis, "AudioWorkletNode", 原节点)
+    }
+  })
+
+  test("`AudioContext.prototype` 没 `audioWorklet`，但全局 `AudioWorkletNode` 在 ⇒ true（兜底）", () => {
+    const 原节点 = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode")
+    class 假AudioWorkletNode {}
+    Object.defineProperty(globalThis, "AudioWorkletNode", { value: 假AudioWorkletNode, configurable: true })
+    try {
+      function 无Worklet的构造器() {}
+      expect(isVoiceSupported({ ...全都有, AudioContext: 无Worklet的构造器 })).toBe(true)
+    } finally {
+      还原(globalThis, "AudioWorkletNode", 原节点)
+    }
+  })
+
   test("三个全缺 ⇒ false", () => {
     expect(isVoiceSupported({ mediaDevices: undefined, WebSocket: undefined, AudioContext: undefined })).toBe(false)
   })
@@ -68,7 +99,13 @@ describe("默认环境：读 globalThis 上的三件能力，不抛", () => {
     const 原WebSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")
     const 原MediaDevices = Object.getOwnPropertyDescriptor(navigator, "mediaDevices")
 
-    Object.defineProperty(globalThis, "AudioContext", { value: { state: "suspended" }, configurable: true })
+    // 默认路径必须走到 `AudioContext.prototype.audioWorklet`；显式确保兜底全局不在，
+    // 否则这条用例即使不读 prototype 也会靠 AudioWorkletNode 混过去。
+    const 原节点 = Object.getOwnPropertyDescriptor(globalThis, "AudioWorkletNode")
+    function 全局假AudioContext() {}
+    全局假AudioContext.prototype = { audioWorklet: {} }
+    Object.defineProperty(globalThis, "AudioContext", { value: 全局假AudioContext, configurable: true })
+    Object.defineProperty(globalThis, "AudioWorkletNode", { value: undefined, configurable: true })
     Object.defineProperty(globalThis, "WebSocket", { value: { readyState: 0 }, configurable: true })
     Object.defineProperty(navigator, "mediaDevices", {
       value: { getUserMedia: () => Promise.resolve() },
@@ -78,6 +115,7 @@ describe("默认环境：读 globalThis 上的三件能力，不抛", () => {
       expect(isVoiceSupported()).toBe(true)
     } finally {
       还原(globalThis, "AudioContext", 原AudioContext)
+      还原(globalThis, "AudioWorkletNode", 原节点)
       还原(globalThis, "WebSocket", 原WebSocket)
       还原(navigator, "mediaDevices", 原MediaDevices)
     }
@@ -160,6 +198,30 @@ describe("浏览器语音依赖：三件能力的真实构造", () => {
       expect(选项).toEqual([{ sampleRate: 16000 }])
     } finally {
       还原(globalThis, "AudioContext", 原AudioContext)
+    }
+  })
+})
+
+/**
+ * FR-034 / US3-5：不可用时必须在控制台给出原因，且**只给一次**（面板每次渲染都会调用
+ * `isVoiceSupported`，不设标志会刷屏）。
+ */
+describe("不可用时控制台原因只提示一次", () => {
+  test("连续两次调用只记 1 次 console.debug，文案含中文原因与缺项；测试后还原 console", () => {
+    重置语音支持提示仅测试()
+    const spy = vi.spyOn(console, "debug").mockImplementation(() => {})
+    try {
+      const 缺 = { ...全都有, mediaDevices: { getUserMedia: "不是函数" } }
+      expect(isVoiceSupported(缺)).toBe(false)
+      expect(isVoiceSupported(缺)).toBe(false)
+
+      expect(spy).toHaveBeenCalledTimes(1)
+      const 文案 = spy.mock.calls[0]!.map(String).join(" ")
+      expect(文案.includes("语音不可用")).toBe(true)
+      expect(文案.includes("getUserMedia")).toBe(true)
+    } finally {
+      spy.mockRestore()
+      重置语音支持提示仅测试()
     }
   })
 })

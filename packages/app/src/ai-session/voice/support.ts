@@ -1,10 +1,12 @@
 /**
  * 浏览器语音能力探测（025 T006 / US1 / FR-036）。
  *
- * 三件能力缺一即不可用：
- * - `navigator.mediaDevices`：权限请求与 `getUserMedia`；
+ * 三件能力缺一即不可用（且要验到子能力，不能只看非空）：
+ * - `navigator.mediaDevices.getUserMedia`：必须是函数（权限请求入口）；
  * - `WebSocket`：识别结果的下行通道；
- * - `AudioContext`：`AudioWorklet` 音频采集。
+ * - `AudioContext` 且暴露 `audioWorklet`：`AudioWorklet` 音频采集。
+ *
+ * 不可用时在控制台给出**一次**中文原因（含缺项清单），避免面板每次渲染刷屏（FR-034）。
  *
  * 默认从 `globalThis` 读，**不抛**：Bun / SSR 下 `AudioContext` 可能整个不存在，
  * 裸引用 `AudioContext` 会 ReferenceError。用 `globalThis as ...` 取属性（缺了就是 `undefined`），
@@ -39,9 +41,48 @@ function 全局能力(): VoiceSupportEnv {
   }
 }
 
+/**
+ * `AudioContext` 是否暴露 `AudioWorklet`（FR-034 / US3-5）。
+ *
+ * 优先看构造器的 `prototype.audioWorklet`；用 `in` 而不是读取值——浏览器里
+ * `audioWorklet` 是 `BaseAudioContext.prototype` 上的 getter，拿 prototype 当 receiver
+ * 直接读会抛 `Illegal invocation`。原型上没有时兜底 `globalThis.AudioWorkletNode`。
+ */
+function 暴露AudioWorklet(audioContext: unknown): boolean {
+  const 原型 = 取属性(audioContext, "prototype")
+  if (原型 !== null && (typeof 原型 === "object" || typeof 原型 === "function")) {
+    if ("audioWorklet" in (原型 as object)) return true
+  }
+  return 取属性(globalThis, "AudioWorkletNode") != null
+}
+
+/** 当前环境缺少的能力清单（中文名给控制台原因用；空数组 = 全部可用）。 */
+function 缺失能力(env: VoiceSupportEnv): string[] {
+  const 缺: string[] = []
+  if (typeof 取属性(env.mediaDevices, "getUserMedia") !== "function") 缺.push("navigator.mediaDevices.getUserMedia")
+  if (env.WebSocket == null) 缺.push("WebSocket")
+  if (env.AudioContext == null) 缺.push("AudioContext")
+  else if (!暴露AudioWorklet(env.AudioContext)) 缺.push("AudioWorklet")
+  return 缺
+}
+
+/** 不可用原因是否已提示过（面板每次渲染都会调用探测，只允许刷一次）。 */
+let 已提示原因 = false
+
+/** 仅测试用：重置「不可用原因已提示」标志。生产代码不得调用。 */
+export function 重置语音支持提示仅测试(): void {
+  已提示原因 = false
+}
+
 /** 三能力齐全才算支持；`null` / `undefined` 都按缺失算。 */
 export function isVoiceSupported(env: VoiceSupportEnv = 全局能力()): boolean {
-  return env.mediaDevices != null && env.WebSocket != null && env.AudioContext != null
+  const 缺 = 缺失能力(env)
+  if (缺.length === 0) return true
+  if (!已提示原因) {
+    已提示原因 = true
+    console.debug(`[voice] 浏览器语音不可用，缺少：${缺.join("、")}`)
+  }
+  return false
 }
 
 /**
