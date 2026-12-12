@@ -8,7 +8,7 @@ import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
 import { TextInputV2 } from "@opencode-ai/ui/v2/text-input-v2"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
 import { flattenFileTreeV2, type FileTreeV2Node } from "@/components/file-tree-v2-model"
-import { buildProjectFileTreeModel } from "@/project/file-tree-model"
+import { buildProjectFileTreeModel, createFileTreeRowStabilizer } from "@/project/file-tree-model"
 import { FileCreateDialog } from "@/project/file-create-dialog"
 import { FileDeleteDialog } from "@/project/file-delete-dialog"
 import type { ArchiveKind } from "@/project/archive-name"
@@ -916,11 +916,19 @@ export function FileTree(props: FileTreeProps) {
     setExpanded(下一份)
   }
 
+  /**
+   * 行对象复用（2026-12-07 用户实报「点开子文件夹跳回顶部」的根因）：`flattenFileTreeV2`
+   * 每次都新建行对象，`<For>` 会因此销毁重建整表 DOM，连带删掉用户刚点、**带着焦点**的那枚
+   * 箭头，Blink 于是把滚动容器的 `scrollTop` 重置为 0。复用器按 `node.path` 保住既有行对象，
+   * 只让真正新增 / 删除的行换节点。根因与对照探针见 `file-tree-model.ts` 的同名函数。
+   */
+  const 稳定行 = createFileTreeRowStabilizer()
+
   /** 搜索态下模型只含命中项及其祖先 ⇒ 全部展开即「父级路径自动展开」（设计 §6.1 原话）。 */
   const 行列表 = createMemo(() => {
     const k = 词()
     const 模型 = k ? buildProjectFileTreeModel(全部().filter((path) => path.toLowerCase().includes(k))) : 全模型()
-    return flattenFileTreeV2(模型, k ? () => true : 展开)
+    return 稳定行(flattenFileTreeV2(模型, k ? () => true : 展开))
   })
 
   /**

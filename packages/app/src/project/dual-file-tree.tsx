@@ -5,7 +5,7 @@ import { ResizeHandle } from "@opencode-ai/ui/resize-handle"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
 import { createMemo, createSignal, For, Show, splitProps } from "solid-js"
 import { flattenFileTreeV2 } from "@/components/file-tree-v2-model"
-import { buildProjectFileTreeModel } from "@/project/file-tree-model"
+import { buildProjectFileTreeModel, createFileTreeRowStabilizer } from "@/project/file-tree-model"
 import { FileTree, type FileTreeProps } from "@/project/file-tree"
 import { 格式化字节 } from "@/project/format-bytes"
 import type { BackupSnapshot } from "@/project/openhive-backup"
@@ -370,7 +370,10 @@ function MinioTree(props: {
   // **不让同一份清单形状在两棵树上各有一套建树规则**（`LEARNINGS #002-06`：两套漂了不报错，
   // 症状是「上树看得见、下树看不见」而看不出为什么）。
   const 模型 = createMemo(() => buildProjectFileTreeModel(props.backups ?? []))
-  const 行列表 = createMemo(() => flattenFileTreeV2(模型(), 展开))
+  // 与上树同一个复用器（2026-12-07「点开子文件夹跳回顶部」的根因，见 `file-tree-model.ts`）：
+  // 行对象一换，`<For>` 就重建整表 DOM，用户点箭头时带着焦点的那枚按钮被删 ⇒ `scrollTop` 归零。
+  const 稳定行 = createFileTreeRowStabilizer()
+  const 行列表 = createMemo(() => 稳定行(flattenFileTreeV2(模型(), 展开)))
 
   function 展开(path: string) {
     return expanded().has(path)

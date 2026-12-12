@@ -37,6 +37,7 @@ import {
   normalizeFileTreeV2Path,
   type FileTreeV2Model,
   type FileTreeV2Node,
+  type FileTreeV2Row,
 } from "@/components/file-tree-v2-model"
 
 /**
@@ -79,4 +80,37 @@ export function buildProjectFileTreeModel(paths: readonly string[]): FileTreeV2M
     children.set(parent, 留下)
   }
   return { children, total }
+}
+
+/**
+ * 行对象**复用器**：让 Solid 的 `<For>` 在展开 / 收起时保住既有行的 DOM 与焦点。
+ *
+ * ## 为什么需要（2026-12-07 用户实报「点开子文件夹跳回顶部」的根因）
+ *
+ * `flattenFileTreeV2` 每次调用都给每一行**新建** `{node, level}` 对象；`<For>` 按**引用**
+ * 比对，于是展开态一变就销毁重建整表行 DOM。用户真实鼠标点击的那枚箭头按钮因此**带着焦点
+ * 被删除**——Blink 在「焦点元素被移除」时把所在滚动容器的 `scrollTop` 重置为 0。
+ * 真栈探针（同一位置、同一动作）：`mousedown` 阻止默认聚焦 ⇒ `scrollTop` 保持 3000；
+ * 聚焦箭头再触发重建 ⇒ 跳 0。
+ *
+ * 本函数按 `node.path` 缓存行对象：`node` 引用与 `level` 都没变的行**原样复用**，只有真正
+ * 新增 / 删除 / 换层的行才换对象。焦点留在原按钮上，滚动容器不被重置；顺带把「每次都重画
+ * 整棵树」的开销也去掉。
+ *
+ * 缓存每次调用都换成「本次可见行」的集合——不累积、不泄漏（上限就是可见行数）。
+ * 每棵树的组件实例各持一份（`createFileTreeRowStabilizer()` 在组件 setup 里调一次）。
+ */
+export function createFileTreeRowStabilizer() {
+  let 缓存 = new Map<string, FileTreeV2Row>()
+  return (rows: readonly FileTreeV2Row[]): FileTreeV2Row[] => {
+    const next = new Map<string, FileTreeV2Row>()
+    const 稳定 = rows.map((row) => {
+      const 旧 = 缓存.get(row.node.path)
+      const 用 = 旧 !== undefined && 旧.node === row.node && 旧.level === row.level ? 旧 : row
+      next.set(row.node.path, 用)
+      return 用
+    })
+    缓存 = next
+    return 稳定
+  }
 }

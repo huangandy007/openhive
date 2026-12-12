@@ -569,6 +569,29 @@ describe("DualFileTree 下树的展开态（默认全收缩 / 全部展开 / 全
     箭头()?.click()
     expect(箭头()?.getAttribute("aria-label")).toBe("收起")
   })
+
+  /**
+   * 2026-12-07 用户实报「点开子文件夹跳回顶部」的同株落点：下树也是 `<For>` 直渲染
+   * `flattenFileTreeV2` 的行对象，根因与上树一字不差（见 `file-tree-model.ts` 的复用器）。
+   * 这里钉的同样是**上游事实**：展开后既有行与那枚被点的箭头都不换 DOM 节点。
+   */
+  test("展开 / 收起不重建整表——既有行节点原样复用（同上树那条）", () => {
+    const { host } = 挂({ open: true, backups: ["资金流水/支付宝.xlsx", "报告.docx"] })
+    const 流水行 = 行(host, "minio", "资金流水")
+    const 报告行 = 行(host, "minio", "报告.docx")
+    if (!流水行 || !报告行) throw new Error("前提坏了：顶层行不在下树")
+    const 箭头 = 槽(流水行, "minio-tree-chevron")
+    if (!箭头) throw new Error("前提坏了：资金流水的箭头不在")
+
+    箭头.focus()
+    箭头.click()
+
+    // 前提：确实展开了
+    expect(不存在(行(host, "minio", "资金流水/支付宝.xlsx"))).toBe(false)
+    expect(行(host, "minio", "资金流水") === 流水行).toBe(true)
+    expect(行(host, "minio", "报告.docx") === 报告行).toBe(true)
+    expect(document.activeElement === 箭头).toBe(true)
+  })
 })
 
 /**

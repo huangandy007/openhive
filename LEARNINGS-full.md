@@ -23,6 +23,37 @@ tool-quirk(工具怪癖) / ai-stuck(AI 卡点) / arch(架构教训)。
 > **合并条**（2026-10-09 压缩）：正文并入主条后，原号**只留一行指引**（`→ 并入 #主条`）。
 > **号一律不删、不重排、不合并**——全仓有大量 `#NNN-MM` 引用，`grep '^## #NNN-MM'` 必须仍取得到。
 
+## #013-13 · 2026-12-07 · pitfall · 左栏文件树（用户实报「点开子文件夹跳回顶部」）
+
+**现象 / 决策**：文件一多（真栈 339 行可见），点目录箭头展开 / 收起，滚动位置每跳回顶部。
+JS 侧没有任何主动滚动（`scrollTo` / `scrollIntoView` / `scrollTop=` 探针 0 命中、容器未重挂载
+`sameRegion=true`）。真栈对照探针（同一位置、同一动作、同一页面）锁定根因链：
+
+| 探针 | 聚焦情况 | `scrollTop` |
+|---|---|---|
+| 真实点击箭头 | 浏览器把焦点落到按钮；整表重建把它删掉 | 3000 → **0**（第 2–3 帧） |
+| 真实点击 + `mousedown` `preventDefault()` | 不聚焦 | 3000 → **3000** |
+| 程序化 `.focus()` 箭头 + `.click()` | 焦点在箭头，重建删除 | 3000 → **0**（第 0 帧） |
+| 程序化 `.click()`（不聚焦） | 无焦点 | 3000 → **3000** |
+
+即 `flattenFileTreeV2` 每次展开态变化都新建行对象 ⇒ Solid `<For>` 按引用比对，销毁重建整表
+行 DOM ⇒ 用户刚点、**带着焦点**的箭头按钮被删除 ⇒ Blink 在「焦点元素被移除」时把所在滚动容器
+的 `scrollTop` 重置为 0。修复：`file-tree-model.ts` 的 `createFileTreeRowStabilizer()` 按
+`node.path` 复用行对象（node 引用与 level 不变才复用），上树 `file-tree.tsx` 与下树
+`dual-file-tree.tsx` 各持一份。真栈复测：展开 / 深层收起 / 深层展开三轮 `scrollTop` 2500→2500，
+行节点与焦点原地保留。
+
+**应对**：①「点击后位置跳顶、但 JS 没主动滚动」先分清**真实输入**与程序化事件——真实点击会
+聚焦被点元素，`el.click()` 不会；用 `mousedown` `preventDefault()` 做「无焦点」对照，一次就能
+判死。②`<For>` 的 item 必须**引用稳定**（按下标/路径缓存行对象），否则每次重算整表换 DOM，
+焦点、滚动、动画、输入法全受影响。③组件测试里钉「既有行节点原样复用 + 焦点仍在」，不钉滚动
+（happy-dom 无布局）；滚动归真栈探针。
+
+**应用范围**：任何「行列表 = memo(flatten(...))」再 `<For>` 直渲染的列表；点击行内按钮导致列表
+重算的场景。同类落点已逐个核过：`components/file-tree-v2.tsx`（会话侧）按 `path` 字符串 key
+渲染 `<For each={virtualRowKeys()}>` 且已有「只在 active 变化时滚动」守卫，不受影响；树形展平
+函数只有 `flattenFileTreeV2` / `flattenLiveFileTreeV2` 两个入口。
+
 ## #013-12 · 2026-11-16 · tool-quirk · 013-新建文件类型选择
 
 **现象 / 决策**：`packages/app` 的弹窗用例里，`expect(项.querySelector("[data-slot='file-create-suffix-check']")).toBeNull()`

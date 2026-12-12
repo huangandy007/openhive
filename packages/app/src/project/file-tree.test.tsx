@@ -666,7 +666,8 @@ describe("FileTree 文件树（FR-005）", () => {
       expect(行(host)[0]?.getAttribute("aria-expanded")).toBe("false")
 
       箭头(行(host)[0])?.click()
-      // 重新取一次：行是 `<For>` 渲染的，重算后节点会换 ⇒ **不跨重渲染持节点引用**
+      // 重新取一次槽位：**断言口径**不依赖节点引用（2026-12-07 起行对象已复用、节点不再换，
+      // 但这里仍按「现取现判」写——用例要钉的是 ARIA 属性，不是节点身份；节点身份另有专条）。
       expect(行(host)[0]?.getAttribute("aria-expanded")).toBe("true")
     })
 
@@ -705,6 +706,60 @@ describe("FileTree 文件树（FR-005）", () => {
       箭头(行(host)[0])?.click()
 
       expect(箭头(行(host)[0])?.getAttribute("aria-label")).toBe("收起")
+    })
+  })
+
+  /**
+   * 2026-12-07 用户实报：文件一多，点开/收起子文件夹时**滚动位置跳回顶部**。
+   *
+   * 真栈探针定到的根因链：`行列表()` 每次展开态变化都产出**全新行对象** ⇒ Solid 的 `<For>`
+   * 按引用比对，把整表行 DOM 销毁重建；用户真实鼠标点击的那枚箭头**带着焦点**被一并删除，
+   * Blink 在「焦点元素被移除」时把所在滚动容器的 `scrollTop` 重置为 0。
+   * 对照探针（同一位置、同一动作）：`mousedown` 阻止默认聚焦 ⇒ `scrollTop` 保持 3000；
+   * 聚焦箭头再触发重建 ⇒ 跳 0。完整推演见 `LEARNINGS #013-13`。
+   *
+   * happy-dom 没有布局，量不了 `scrollTop`——这里钉的是**同一根因的上游事实**：展开 / 收起
+   * 前后既有行的 DOM 节点必须**原地复用**（用户点的那枚箭头不许换节点），焦点才不会被打回
+   * `body`。真浏览器滚动行为的回归在真实栈上手工验证（组件测试无法覆盖滚动）。
+   */
+  describe("展开 / 收起不重建整表（2026-12-07 用户实报「跳回顶部」的根因）", () => {
+    test("展开后既有行的 DOM 节点与焦点原样保留——整表重建才是跳顶的来源", () => {
+      const host = mount(() => <FileTree paths={树("资料/a.txt", "笔记.md")} />)
+      // 先立节点引用（展开前的「既有行」）。节点不在就抛，别让断言空转（`#005-36`）。
+      const 资料行 = 行按路径(host, "资料")
+      const 笔记行 = 行按路径(host, "笔记.md")
+      const 资料箭头 = 箭头(资料行)
+      if (!资料箭头) throw new Error("资料行的箭头不在——前提坏了，后面的断言无从谈起")
+
+      // 真实鼠标点击会把焦点落到这枚按钮上；同一时序显式聚焦。
+      资料箭头.focus()
+      expect(document.activeElement === 资料箭头).toBe(true)
+
+      资料箭头.click()
+
+      // 前提：确实展开了（否则「节点没换」可能只是什么都没发生）
+      expect(路径(host)).toContain("资料/a.txt")
+      // 布尔比较，不用 `toBeNull()`（`#013-12`：DOM 断言假绿）
+      expect(行按路径(host, "资料") === 资料行).toBe(true)
+      expect(行按路径(host, "笔记.md") === 笔记行).toBe(true)
+      // 焦点仍在这枚箭头上：它没被删，Blink 就不会因「焦点元素消失」重置滚动
+      expect(document.activeElement === 资料箭头).toBe(true)
+    })
+
+    test("收起后同理——点第二次不许把行节点整体换掉", () => {
+      const host = mount(() => <FileTree paths={树("资料/a.txt", "笔记.md")} />)
+      动作(host, "expand-all")?.click()
+
+      const 资料行 = 行按路径(host, "资料")
+      const 资料箭头 = 箭头(资料行)
+      if (!资料箭头) throw new Error("资料行的箭头不在——前提坏了")
+      资料箭头.focus()
+
+      资料箭头.click()
+
+      expect(路径(host)).not.toContain("资料/a.txt")
+      expect(行按路径(host, "资料") === 资料行).toBe(true)
+      expect(document.activeElement === 资料箭头).toBe(true)
     })
   })
 
