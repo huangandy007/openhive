@@ -5,10 +5,38 @@
 
 ## 前提
 
-- 包管理器 **bun 1.4.2**（根 `package.json` 的 `packageManager` pin 值）：`bun --version`
+- 包管理器 **bun 1.4.4**（根 `package.json` 的 `packageManager` pin 值）：`bun --version`
 - 依赖已装：`bun install`
   - ⚠️ 跑完**必查** `git diff --stat bun.lock` 应为空——本机 `~/.npmrc` 指向镜像源，bun 会把锁文件里
     一列空串填成镜像 URL。被污染就 `git checkout -- bun.lock` 还原。详见 `CLAUDE.md`「锁文件污染」。
+
+---
+
+## 本机启动总览（先看这一节）
+
+本机日常要起三样东西，分属三份文档。**启动前先判活，已经在跑的就不要重复拉起**——三份文档都假设自己从零开始，
+重复启动会撞端口，或悄悄换一套栈共写状态目录。
+
+| 组件 | 端口 | 常驻？ | 判活 | 启动文档 |
+|---|---|---|---|---|
+| 真全栈（内核 + PG + 前门） | 4711 / 3010 | 否，会话级 | `STACK_READY` 行的 `db` 是远端地址 | 本文件「方式一」 |
+| 语音后端 stt-server（二遍） | 8002 | 否 | `curl :8002/readyz` → `{"status":"ready"}` | `../启动_stt-server.md` |
+| GoNavi Remote MCP | 8765 | **是**，Windows 计划任务开机自启 | `curl :8765/healthz` → `ok` | `../启动_mcp.md` |
+
+```bash
+netstat -ano | grep -E ':(4711|3010|8002|8765) .*LISTEN'
+curl -s --max-time 3 http://127.0.0.1:8002/readyz    # 语音
+curl -s --max-time 3 http://127.0.0.1:8765/healthz   # GoNavi
+```
+
+规则：
+
+- **端口在听 ≠ 服务可用**：8002 看 `readyz`，8765 看 `healthz`，3010 看 `STACK_READY` 的 `db` 字段。
+- **要测语音**，真栈必须**从一开始**带 `OPENHIVE_VOICE_ENABLED=1` 与 `REAL_STACK_STT_PORT=8002` 起
+  （见下方「语音联调变体」）。栈已经在跑时这两个变量加不进去，只能重启栈，或临时开 3012 前门
+  （见 `../启动_stt-server.md` 第八节）。
+- **不要重复启动**：3010/4711 有残留先按「改代码怎么生效」里的端口检查杀掉；8765 由计划任务常驻，
+  不要再手工跑 `start-gonavi-mcp.cmd`。
 
 ---
 
@@ -43,6 +71,29 @@ bun e2e/real-stack/stack.ts
 | `REAL_STACK_DB=remote` | 静默回退到本地 PGlite，页面照开，库不是你以为了那个 | 本机固定连远端 `openhive_dev`（2026-10-26 定规） |
 | `REAL_STACK_STATE_DIR` | 用 `mkdtempSync` 临时目录，**一停栈沙箱/工作区全没** | 固定 `D:\openhive-stack-state`：`%TEMP%` 下那份曾被 C 盘清理删掉过一次 |
 | `OPENHIVE_ASSETS_ROOT` | 回落到 `/assets`，在 Windows 上解析成**当前盘符根**（现在恰好也是 `D:\assets`） | 显式钉死，免得哪天 cwd 换盘就指向别处、AI 资产「凭空消失」 |
+
+### 语音联调变体（要测语音转文字时用这一条）
+
+基础命令上**只加两个变量**，其余不动：
+
+```bash
+cd packages/app
+REAL_STACK_STATE_DIR="D:/openhive-stack-state" \
+OPENHIVE_ASSETS_ROOT="D:/assets" \
+REAL_STACK_DB=remote \
+OPENHIVE_VOICE_ENABLED=1 \
+REAL_STACK_STT_PORT=8002 \
+bun e2e/real-stack/stack.ts
+```
+
+| 变量 | 作用 | 漏了会怎样 |
+|---|---|---|
+| `OPENHIVE_VOICE_ENABLED=1` | 内核身份 `features.voice=true`（`packages/opencode/src/server/openhive/gateway.ts:274`） | 麦克风按钮不出现 |
+| `REAL_STACK_STT_PORT=8002` | 3010 前门把 `/stt` 转到语音后端（`stack.ts` 的 `sttProxy`） | 点麦克风报「语音服务繁忙」，控制台 WS 握手建不起来 |
+
+- 前提：8002 已 `readyz`（启动方法见 `../启动_stt-server.md`）；stt-server 与栈谁先起都行，但**栈必须带变量起**。
+- 不设 `REAL_STACK_STT_PORT` 时行为与原来完全一致，真栈不依赖 stt-server 是否在跑。
+- 栈已经在跑且没带变量 ⇒ 只能重启栈，或临时开 3012 前门（`../启动_stt-server.md` 第八节）。
 
 **起栈后核对** `STACK_READY` 那行：
 

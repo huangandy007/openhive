@@ -40,6 +40,24 @@ import { createServer } from "vite"
 const KERNEL_PORT = Number(process.env.REAL_STACK_KERNEL_PORT ?? 4711)
 /** 前门端口 = **页面同源**（浏览器看到的一切都来自它）。 */
 const FRONT_PORT = Number(process.env.REAL_STACK_FRONT_PORT ?? 3010)
+/**
+ * 可选：给前门加 `/stt` 同源代理（025 语音联调）。
+ *
+ * 不设这个变量时行为与原来完全一致——真栈不依赖 stt-server 是否在跑。
+ * 设成 stt-server 端口（如 `REAL_STACK_STT_PORT=8002`）后，浏览器在**前门同源**
+ * 路径 `/stt/ws/transcribe` 就能连到语音后端，不必再开 3012 的第二前门。
+ * 代理必须排在 `/` catch-all 之前，否则 WS/数据面请求会被 catch-all 转给内核。
+ */
+const STT_PORT = process.env.REAL_STACK_STT_PORT
+const sttProxy = STT_PORT
+  ? {
+      "/stt": {
+        target: `http://127.0.0.1:${STT_PORT}`,
+        ws: true,
+        rewrite: (path: string) => path.replace(/^\/stt/, ""),
+      },
+    }
+  : {}
 const STACK_FILE = path.join(tmpdir(), "openhive-real-stack.json")
 
 const repoRoot = path.resolve(import.meta.dir, "../../../..")
@@ -105,6 +123,8 @@ const vite = await createServer({
     port: FRONT_PORT,
     strictPort: true,
     proxy: {
+      // 语音后端（可选，`REAL_STACK_STT_PORT` 设置时才启用）。
+      ...sttProxy,
       // ⚠️ **必须先于 `/` 显式补上这一条**（实测 2026-10-08 的第二个坑）。
       // `vite.config.ts` 自己有一条 `/openhive` 规则，target 取
       // `VITE_OPENCODE_SERVER_HOST/PORT`；而下面为了「页面同源」我们把那两个变量指成了**前门自己**

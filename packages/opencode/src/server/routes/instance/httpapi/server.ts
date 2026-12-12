@@ -137,6 +137,7 @@ import { OpenhiveCaseFactRoutes } from "@/server/openhive/case-fact-routes"
 import { OpenhiveCaseUiRoutes } from "@/server/openhive/case-ui-routes"
 import { OpenhiveHgraphOps } from "@/server/openhive/hgraph-ops"
 import { OpenhiveModelConfig } from "@/server/openhive/model-config-routes"
+import { OpenhiveVoiceProofread } from "@/server/openhive/voice-proofread"
 import { OpenhiveGovernanceAccounts } from "@/server/openhive/governance-accounts"
 import { OpenhiveGovernanceAssets } from "@/server/openhive/governance-assets"
 import { OpenhiveGovernanceAssetGroups } from "@/server/openhive/governance-asset-groups"
@@ -466,6 +467,14 @@ export function createRoutes(
     // 只读 `Config.Service`——它在 `app` 层已供上（与 `governance-assets.ts` 同一个先例）。
     // 【保留的定制 · 同步上游时不要丢】—— AI 能力工程化（模型统一配置）。
     OpenhiveModelConfig.routes,
+    // openhive 语音定稿校对出口（025 扩展，2026-12-13）：`POST /openhive/voice/proofread`。
+    // 用右栏当前选定的模型对整段转写做一次「编辑清单」式校对；模型不可用一律 200 + 原文
+    // （fail-open），不让校对失败打断口述。校验与落地全在 `voice-proofread.ts`。
+    // 依赖 `Provider.Service` / `InstanceStore.Service`——都在 `app` 层已供上；本模块在
+    // **层构造期**捕获它们（普通 HttpRouter 出口的请求期上下文里没有层服务），请求期再用
+    // `InstanceStore.provide` 补 `InstanceRef`。
+    // 【保留的定制 · 同步上游时不要丢】—— openhive 语音转写（025）。
+    OpenhiveVoiceProofread.routes,
     // openhive 账号管理出口（010 T005）：列表 / 详情 / 录入 / 重置 / 停用 / 启用 / 批量停用（FR-004）。
     // 沙箱根与项目出口共用同一个 `AnchorWorkspace.Config`（`provisionUser` 要在这里建目录——
     // 两处漂了就是「账号建在 A、文件树去 B 找」）；业务 PG 与上面几项共用同一个实例

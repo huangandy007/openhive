@@ -19,10 +19,15 @@ import { 拖入正文, 拖入路径 } from "./drop-reference"
 import { 技能句子, 技能载荷型, 松手偏移, 拖入技能 } from "./skill-drop"
 import { VoiceButton } from "./voice/voice-button"
 import { VoicePreviewStrip } from "./voice/voice-preview-strip"
+import { VoiceProofreadStrip } from "./voice/voice-proofread-strip"
 import { createVoiceController } from "./voice/controller"
 import { createVoiceInsertQueue } from "./voice/insert-queue"
+import { ensureCaretInEditor } from "./voice/caret"
+import { createProofreadApi, type ProofreadApi } from "./voice/proofread-api"
+import { createProofreadRun, type ProofreadPhase } from "./voice/proofread-run"
+import { 替换校对片段 } from "./voice/proofread-replace"
 import { 浏览器语音依赖, type VoiceRuntimeDeps } from "./voice/support"
-import type { VoiceState } from "./voice/types"
+import type { VoicePhase, VoiceState } from "./voice/types"
 import { projectCapabilities, type ProjectedCard } from "./projection"
 import { 可列出的会话 } from "./session-actions"
 import { SessionNav, type 可索引的一轮 } from "./session-nav"
@@ -254,6 +259,19 @@ export interface SessionPanelProps {
    * 否则测试无法替换，真实路径也就没有观测面（`LEARNINGS #005-18`：假绿四问之一）。
    */
   语音依赖?: VoiceRuntimeDeps
+  /**
+   * 025 扩展（2026-12-13）：校对用**右栏当前选定的模型**（`ai-session-slot.tsx` 的
+   * `现在认的模型` 原样喂进来）。
+   *
+   * **只接线、不判定**：省略 / 认不出（`undefined`）⇒ 本轮收尾不发起校对（一次模型都不调），
+   * 原文照旧。与 `语音可用` 同一条口径——本组件在测试里裸挂，不自己去读模型上下文。
+   */
+  当前模型?: () => { readonly providerID: string; readonly modelID: string } | undefined
+  /**
+   * 025 扩展：校对请求的注入点。省略 ⇒ 真实 `fetch`（`createProofreadApi()`）；
+   * 组件测试注入假件，把 `checking` 停在屏幕上再手动落定结果。
+   */
+  校对接口?: ProofreadApi
 }
 
 /** 021：右栏技能快捷按钮的一条（只要有名字就能画）。 */
@@ -306,7 +324,12 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
    * 空 final 已由 controller 过滤，队列仍容错一次（契约要求）。
    */
   const 插入队列 = createVoiceInsertQueue({
-    insert: insertPromptInputText,
+    // 2026-12-13 实测：没先点输入框就点麦克风时，选区锚点在 BODY，插入两条路径都会失败。
+    // 插入前兜底把光标放进编辑器（有光标则原样保留）；配方见 `voice/caret.ts`。
+    insert: (element, text, inputType) => {
+      ensureCaretInEditor(element)
+      return insertPromptInputText(element, text, inputType)
+    },
     toast: (key) => showToast(language.t(key as Parameters<typeof language.t>[0])),
   })
 
@@ -336,6 +359,46 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   const [语音计时, set语音计时] = createSignal(0)
 
   /**
+   * 025 扩展（2026-12-13）：定稿后的 LLM 校对。
+   *
+   * 触发只有一条：一轮语音从 `finalizing` **自然收尾**到 `idle`（服务端 `session.closed`
+   * 经 100ms 轮询到达）。用户取消 / 切会话 / 提交 / 卸载都不算——它们走 `语音取消()` 的
+   * `跳过校对` 那条口，虽然也会立刻落回 idle，但不是「说完了」。
+   *
+   * 原文 = 本轮 final 按到达顺序拼接；编辑器来自 `onEditor`。五道前置（没编辑器 / 还在插
+   * 入队列 / 没有原文 / 认不出模型 / 原文不唯一）不调模型，代次作废在 `voice/proofread-run.ts`。
+   * `checking` 一直留到结果落地；终态只停 2 秒，然后把 40px 槽位还给工具条。
+   */
+  let 编辑器: HTMLElement | undefined
+  let 本轮定稿: string[] = []
+  let 上一阶段: VoicePhase = "idle"
+  const [校对相位, set校对相位] = createSignal<ProofreadPhase | undefined>(undefined)
+  let 校对清除: ReturnType<typeof setTimeout> | undefined
+  function 设校对相位(相位: ProofreadPhase | undefined) {
+    if (校对清除 !== undefined) {
+      clearTimeout(校对清除)
+      校对清除 = undefined
+    }
+    set校对相位(相位)
+    if (相位 !== undefined && 相位 !== "checking") {
+      校对清除 = setTimeout(() => {
+        set校对相位(undefined)
+        校对清除 = undefined
+      }, 2000)
+    }
+  }
+  const 校对 = createProofreadRun({
+    editor: () => 编辑器,
+    raw: () => 本轮定稿.join(""),
+    pending: () => 插入队列.pending(),
+    model: () => props.当前模型?.(),
+    api: props.校对接口 ?? createProofreadApi(),
+    // 与语音 final 走同一条插入配方（`#002-06`：替换不另造第二条写 DOM 的路）。
+    replace: (输入) => 替换校对片段({ ...输入, insert: insertPromptInputText }),
+    setPhase: 设校对相位,
+  })
+
+  /**
    * 状态 / 计时的拉取式同步。
    *
    * ⚠️ **为什么需要轮询**：T004 的 controller 公开面只有 `toggle` / `cancel` / `state` /
@@ -354,11 +417,16 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     if (语音轮询 !== undefined) return
     语音轮询 = setInterval(() => 同步语音状态(), 100)
   }
-  function 同步语音状态() {
+  function 同步语音状态(跳过校对 = false) {
+    const 之前 = 上一阶段
     const 态 = 语音控制器.state()
     set语音状态(态)
     set语音计时(语音控制器.elapsedMs())
+    上一阶段 = 态.phase
     if (态.phase === "idle" || 态.phase === "error") 停止语音轮询()
+    // 025 扩展：只有**自然收尾**（finalizing → idle）才校对；取消 / 切会话 / 提交 / 卸载
+    // 会带着 `跳过校对` 调进来（它们同样立刻落回 idle，但不是「说完了」）。
+    if (!跳过校对 && 之前 === "finalizing" && 态.phase === "idle") void 校对.start()
   }
 
   /**
@@ -368,7 +436,11 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   const 语音控制器 = createVoiceController({
     ...(props.语音依赖 ?? 浏览器语音依赖()),
     // final 落到 `onEditor` 捕获的编辑器：进队列，不在回调里直接动 DOM（组合态要暂缓）。
-    onFinal: (text) => 插入队列.enqueue(text),
+    // 同一段文本同时记进本轮定稿（校对原文的唯一出处，避免事后从 DOM 反推）。
+    onFinal: (text) => {
+      本轮定稿.push(text)
+      插入队列.enqueue(text)
+    },
     onPreview: (stable, volatile) => {
       set语音预览({ stable, volatile })
       同步语音状态()
@@ -385,7 +457,12 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     语音控制器.toggle()
     // 从 idle / error 起一轮新录音 ⇒ 清掉上一轮残句，免得预览带先闪一下旧文本
     // （`finalizing` / `recording` 上的 toggle 是「收尾」，不能清）。
-    if (之前 === "idle" || 之前 === "error") set语音预览({ stable: "", volatile: "" })
+    // 上一轮的校对相位与定稿也当场作废：旧一轮的字不该再被改。
+    if (之前 === "idle" || 之前 === "error") {
+      set语音预览({ stable: "", volatile: "" })
+      本轮定稿 = []
+      校对.cancel()
+    }
     同步语音状态()
     const 阶段 = 语音控制器.state().phase
     if (阶段 !== "idle" && 阶段 !== "error") 开始语音轮询()
@@ -394,8 +471,11 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   /** 四条取消接缝的**唯一出口**（预览带、提交、切会话、卸载都走它；`#002-06`）。 */
   function 语音取消() {
     语音控制器.cancel()
-    同步语音状态()
+    // `跳过校对`：取消也会立刻落回 idle，但那不是「说完了」，不许触发校对。
+    同步语音状态(true)
     set语音预览({ stable: "", volatile: "" })
+    校对.cancel()
+    本轮定稿 = []
   }
 
   // 切换会话 ⇒ 旧会话的录音必须就地取消（本组件不重挂，controller 会跨会话活着）。
@@ -411,11 +491,17 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     ),
   )
 
-  // 卸载 ⇒ 停麦克风 / 关 WS / 停轮询（`LEARNINGS #005-03`：mount 侧建的资源必须收）。
+  // 卸载 ⇒ 停麦克风 / 关 WS / 停轮询 / 撤校对相位（`LEARNINGS #005-03`：mount 侧建的资源必须收）。
   onCleanup(() => {
     语音控制器.cancel()
     停止语音轮询()
     解绑组合监听?.()
+    校对.cancel()
+    if (校对清除 !== undefined) {
+      clearTimeout(校对清除)
+      校对清除 = undefined
+    }
+    编辑器 = undefined
   })
 
   /** 预览带只在 recording / finalizing 占槽；其余阶段（含 requesting_permission / connecting）仍是工具条。 */
@@ -1247,6 +1333,13 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
           )}
         </Show>
 
+        {/* 025 扩展：收尾后**同一格**换成校对状态（仍在录音阶段时归预览带）。相位由容器
+            在终态停两秒后清掉，随后工具条恢复——`checking` 期间工具条不在 DOM，与预览带
+            同一条互斥规则（`#002-06`：一个槽位只有一条判据）。 */}
+        <Show when={录音阶段() === undefined ? 校对相位() : undefined}>
+          {(相位) => <VoiceProofreadStrip phase={相位()} />}
+        </Show>
+
         {/* ③ 输入框正上方那一行：案件项目给**快捷动作**（收口 / 归档 / 刷新索引），
             其余项目给**抽屉入口**（T006 📥 ③）。两者不并存——用户 2026-11-30 裁定
             「更多 skill 的预留区域应当让位给这种快捷输入」。
@@ -1261,8 +1354,8 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
             按钮多了要能横排：带自己 `overflow-x-auto`（只在溢出时出滚动条），内层壳与按钮
             都 `shrink-0`，否则 flex 会把它们压扁而不是出滚动。 */}
 
-        {/* 录音期这一格让给预览带（见上）；`idle` / `error` / 握手前恢复工具条。 */}
-        <Show when={!录音阶段()}>
+        {/* 录音期这一格让给预览带、收尾后让给校对状态带（见上）；`idle` / `error` / 握手前恢复工具条。 */}
+        <Show when={!录音阶段() && 校对相位() === undefined}>
           <div
             data-slot="session-tools"
             class="flex w-full shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-y border-v2-border-border-muted px-3 py-1 text-[12px] text-v2-text-text-muted"
@@ -1365,6 +1458,8 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
             }
             // 编辑器挂上时交给插入队列（T009 的 final 落点）；组合态监听也挂在这个元素上。
             onEditor={(element) => {
+              // 校对替换的落点与插入共用同一个元素（`onEditor` 是唯一的编辑器交出点）。
+              编辑器 = element
               插入队列.setEditor(element)
               监听组合态(element)
             }}

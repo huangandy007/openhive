@@ -10,7 +10,12 @@ import { describe, expect, test } from "bun:test"
 import { dict as en } from "./en"
 import { dict as zh } from "./zh"
 
-/** brief 冻结的 13 个 key 与中文文案（key 名不改；permission/busy/rateLimited 文案随终审 I2/I3 更新）。 */
+/**
+ * brief 冻结的 13 个 key 与中文文案（key 名不改；permission/busy/rateLimited 文案随终审 I2/I3 更新）。
+ *
+ * 2026-12-13 追加 4 个 `voice.proofread.*`（025 扩展：定稿后 LLM 校对的状态带）。
+ * 原 13 个不动；「不多建」的下限随之从 13 提到 17。
+ */
 const VOICE_ZH: Record<string, string> = {
   "voice.button.label": "语音输入",
   "voice.button.stop": "结束语音输入",
@@ -25,6 +30,10 @@ const VOICE_ZH: Record<string, string> = {
   "voice.error.sessionTimeout": "本次语音输入已超时结束，已识别内容已保留",
   "voice.error.rateLimited": "语音服务繁忙，另一个窗口可能正在使用，请稍后重试",
   "voice.error.insertFailed": "文字插入失败，已保留识别结果，可手动复制",
+  "voice.proofread.checking": "正在校对…（期间编辑将跳过校对）",
+  "voice.proofread.corrected": "已校对，可按 Ctrl+Z 撤销",
+  "voice.proofread.skipped": "已跳过校对，保留原文",
+  "voice.proofread.failed": "校对未完成，已保留原文",
 }
 
 const enDict: Record<string, string> = en
@@ -35,8 +44,8 @@ describe("025 语音 i18n key", () => {
     expect(Object.keys(enDict).sort()).toEqual(Object.keys(zhDict).sort())
   })
 
-  test("13 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
-    expect(Object.keys(VOICE_ZH)).toHaveLength(13)
+  test("17 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
+    expect(Object.keys(VOICE_ZH)).toHaveLength(17)
 
     for (const [key, 文案] of Object.entries(VOICE_ZH)) {
       expect(typeof enDict[key]).toBe("string")
@@ -45,7 +54,7 @@ describe("025 语音 i18n key", () => {
     }
   })
 
-  test("voice.* 只有这 13 个 key（不多建）", () => {
+  test("voice.* 只有这 17 个 key（不多建）", () => {
     const 已有 = (dict: Record<string, string>) =>
       Object.keys(dict)
         .filter((key) => key.startsWith("voice."))

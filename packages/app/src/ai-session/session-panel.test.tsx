@@ -19,6 +19,7 @@ import { projectCapabilities } from "./projection"
 import { 取最近回复, 发送失败提示, 发送到会话, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
 import { 技能句子 } from "./skill-drop"
 import type { VoiceRuntimeDeps } from "./voice/support"
+import type { ProofreadApi, ProofreadOutcome } from "./voice/proofread-api"
 
 /**
  * 右栏「最小可用会话」（T008 / FR-010 / DESIGN §4.7.5）。
@@ -3112,6 +3113,10 @@ interface 语音右栏参 {
   onVoiceToggleReady?: (toggle: () => void) => void
   语音依赖?: VoiceRuntimeDeps
   onSubmitPrompt?: (text: string) => Promise<boolean> | void
+  /** 025 扩展：右栏当前选定的模型（生产由 `ai-session-slot.tsx` 的 `现在认的模型` 喂）。 */
+  当前模型?: () => { providerID: string; modelID: string } | undefined
+  /** 025 扩展：校对请求的注入点（省略 = 真 `fetch`；本组一律注入假件）。 */
+  校对接口?: ProofreadApi
 }
 
 /**
@@ -3132,6 +3137,8 @@ const 语音右栏 = (props: 语音右栏参, 会话id: () => string) =>
       onVoiceToggleReady={props.onVoiceToggleReady}
       语音依赖={props.语音依赖}
       onSubmitPrompt={props.onSubmitPrompt}
+      当前模型={props.当前模型}
+      校对接口={props.校对接口}
     />
   ))
 
@@ -3540,6 +3547,31 @@ describe("025 T008：录音期原地替换与取消接缝", () => {
     expect(提交.length).toBe(0)
   })
 
+  test("[FR-010][FR-070] T009：编辑器从未获得焦点（未点输入框就点麦克风）时，final 仍落到编辑器末尾", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+    })
+    await 开始录音(设施, 切换)
+
+    const 编辑器 = 宿主.querySelector<HTMLElement>('[data-component="prompt-input"]')
+    expect(编辑器 !== null).toBe(true)
+    // 复现真实浏览器实测（2026-12-13，3012 + 真 Chromium）：点麦克风后
+    // `document.activeElement` 是按钮，`Selection.anchorNode` 是 `BODY`——
+    // 用户没先点输入框时，文档选区根本不在编辑器里。
+    const 当前焦点 = document.activeElement
+    if (当前焦点 instanceof HTMLElement) 当前焦点.blur()
+    window.getSelection()?.removeAllRanges()
+
+    设施.ws().下行({ type: "final", text: "帮我看看这个账户" })
+
+    // 期望：插入前把光标兜底放进编辑器（末尾），文字落地而不是只弹「插入失败」。
+    expect(输入框里的话(宿主)).toBe("帮我看看这个账户")
+  })
+
   test("FR-067：组合态期间不插入；compositionend 后按到达顺序逐段插入", async () => {
     const 设施 = 造语音设施()
     const 切换: Array<() => void> = []
@@ -3638,5 +3670,235 @@ describe("025 T008：录音期原地替换与取消接缝", () => {
     expect(宿主.querySelector('[data-slot="voice-preview-strip"]') === null).toBe(true)
     // T008 评审 Minor #4：error 阶段工具条**恢复**（且仍是 DOM 节点，不是隐藏）。
     expect(宿主.querySelector('[data-slot="session-tools"]') !== null).toBe(true)
+  })
+})
+
+// ── 025 扩展：定稿后的 LLM 校对（2026-12-13）─────────────────────────────────
+//
+// 这一组只钉**接线**：一轮语音**自然收尾**（`finalizing` → 服务端 `session.closed` → `idle`）
+// 触发一次校对，请求正文 = 本轮 final 按到达顺序拼接、模型 = 右栏当前选定；`checking`
+// 期间状态带原地占住工具条那一格；结果按 `corrected` 落地或跳过。四条更细的编排前置
+// （无编辑器 / 还在插入 / 无原文 / 原文不唯一 / 代次）在 `voice/proofread-run.test.ts` 已钉。
+
+interface 校对记录 {
+  text: string
+  providerID: string
+  modelID: string
+}
+
+/** 可**手动落定**的假校对接口：先让 `checking` 停在屏幕上，再由用例决定结果。 */
+function 造价校对() {
+  const 请求: 校对记录[] = []
+  let 落定: ((结果: ProofreadOutcome) => void) | undefined
+  const api: ProofreadApi = {
+    proofread: (输入) => {
+      请求.push({ text: 输入.text, providerID: 输入.providerID, modelID: 输入.modelID })
+      return new Promise<ProofreadOutcome>((resolve) => {
+        落定 = resolve
+      })
+    },
+  }
+  return {
+    api,
+    请求,
+    落定(结果: ProofreadOutcome) {
+      if (!落定) throw new Error("还没有校对请求，无从落定")
+      落定(结果)
+    },
+  }
+}
+
+const 校对状态文本 = (宿主: HTMLElement) =>
+  宿主.querySelector('[data-slot="voice-proofread-status"]')?.textContent
+
+describe("025 扩展：定稿后校对接线", () => {
+  // 与 T008 同一套装置：controller 握手后 `new AudioWorkletNode(...)`，happy-dom 没有这个全局。
+  beforeEach(() => {
+    原工作节点 = Reflect.get(globalThis, "AudioWorkletNode")
+    Reflect.set(globalThis, "AudioWorkletNode", 假工作节点)
+  })
+
+  afterEach(() => {
+    if (原工作节点 === undefined) Reflect.deleteProperty(globalThis, "AudioWorkletNode")
+    else Reflect.set(globalThis, "AudioWorkletNode", 原工作节点)
+  })
+
+  test("自然收尾触发一次校对：正文＝本轮定稿、模型＝当前模型；checking 占槽，校正原地落地", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 校对 = 造价校对()
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+      当前模型: () => ({ providerID: "prov", modelID: "mod" }),
+      校对接口: 校对.api,
+    })
+    await 开始录音(设施, 切换)
+    设施.ws().下行({ type: "final", text: "这个帐户进账" })
+    expect(输入框里的话(宿主)).toBe("这个帐户进账")
+
+    切换.at(-1)!() // 结束录音 ⇒ finalizing
+    设施.ws().下行({ type: "session.closed" })
+
+    // 组件只有 100ms 轮询这一条路看到 idle；等状态带出现即已发起校对。
+    await 等到(() => 宿主.querySelector('[data-slot="voice-proofread-strip"]') !== null)
+    expect(校对.请求).toEqual([{ text: "这个帐户进账", providerID: "prov", modelID: "mod" }])
+    // checking 期间状态带占住工具条那一格（工具条不在 DOM），文案说明期间编辑会跳过。
+    expect(宿主.querySelector('[data-slot="session-tools"]') === null).toBe(true)
+    expect(校对状态文本(宿主)).toBe("Proofreading… (editing now will skip it)")
+
+    校对.落定({ kind: "ok", text: "这个账户进账", corrected: true })
+    await 等到(() => 输入框里的话(宿主) === "这个账户进账")
+    expect(校对状态文本(宿主)).toBe("Proofread applied. Press Ctrl+Z to undo.")
+    // 终态停留的两秒里槽位仍归校状态，工具条不许提前回来。
+    expect(宿主.querySelector('[data-slot="session-tools"]') === null).toBe(true)
+  })
+
+  test("校对期间用户改了编辑器 ⇒ 放弃替换，用户文字原样保留", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 校对 = 造价校对()
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+      当前模型: () => ({ providerID: "prov", modelID: "mod" }),
+      校对接口: 校对.api,
+    })
+    await 开始录音(设施, 切换)
+    设施.ws().下行({ type: "final", text: "这个帐户进账" })
+    切换.at(-1)!()
+    设施.ws().下行({ type: "session.closed" })
+    await 等到(() => 校对.请求.length === 1)
+
+    打字(宿主, "我自己改过的内容")
+    校对.落定({ kind: "ok", text: "这个账户进账", corrected: true })
+
+    await 等到(() => 校对状态文本(宿主) === "Proofread skipped; your original text is kept.")
+    expect(输入框里的话(宿主)).toBe("我自己改过的内容")
+  })
+
+  test("finalizing 途中取消 ⇒ 一次模型都不调，工具条直接恢复", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 校对 = 造价校对()
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+      当前模型: () => ({ providerID: "prov", modelID: "mod" }),
+      校对接口: 校对.api,
+    })
+    await 开始录音(设施, 切换)
+    设施.ws().下行({ type: "final", text: "不要校对这一句" })
+    切换.at(-1)!() // finalizing
+
+    const 取消钮 = 宿主.querySelector<HTMLElement>('[data-slot="voice-preview-strip"] button')
+    expect(取消钮 !== null).toBe(true)
+    取消钮!.click()
+    await 排空()
+
+    expect(校对.请求.length).toBe(0)
+    expect(宿主.querySelector('[data-slot="voice-proofread-strip"]') === null).toBe(true)
+    expect(宿主.querySelector('[data-slot="session-tools"]') !== null).toBe(true)
+  })
+
+  test("认不出当前模型 ⇒ 一次模型都不调，也不显示状态带（原文照旧）", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 校对 = 造价校对()
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+      当前模型: () => undefined,
+      校对接口: 校对.api,
+    })
+    await 开始录音(设施, 切换)
+    设施.ws().下行({ type: "final", text: "这个帐户进账" })
+    切换.at(-1)!()
+    设施.ws().下行({ type: "session.closed" })
+
+    await 等到(() => 宿主.querySelector('[data-slot="session-tools"]') !== null)
+    await 排空()
+    expect(校对.请求.length).toBe(0)
+    expect(宿主.querySelector('[data-slot="voice-proofread-strip"]') === null).toBe(true)
+    expect(输入框里的话(宿主)).toBe("这个帐户进账")
+  })
+
+  test("两段 final ⇒ 校对请求正文按到达顺序拼接（无分隔）", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 校对 = 造价校对()
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+      当前模型: () => ({ providerID: "prov", modelID: "mod" }),
+      校对接口: 校对.api,
+    })
+    await 开始录音(设施, 切换)
+    设施.ws().下行({ type: "final", text: "第一段" })
+    设施.ws().下行({ type: "final", text: "第二段" })
+    expect(输入框里的话(宿主)).toBe("第一段第二段")
+
+    切换.at(-1)!()
+    设施.ws().下行({ type: "session.closed" })
+    await 等到(() => 校对.请求.length === 1)
+    expect(校对.请求[0].text).toBe("第一段第二段")
+  })
+
+  test("新一轮录音清掉上一轮定稿：第二次收尾的请求正文只含新一轮", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 校对 = 造价校对()
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+      当前模型: () => ({ providerID: "prov", modelID: "mod" }),
+      校对接口: 校对.api,
+    })
+    await 开始录音(设施, 切换)
+    设施.ws().下行({ type: "final", text: "第一轮" })
+    切换.at(-1)!()
+    设施.ws().下行({ type: "session.closed" })
+    await 等到(() => 校对.请求.length === 1)
+    校对.落定({ kind: "failed" })
+    await 等到(() => 校对状态文本(宿主) === "Proofread did not finish; your original text is kept.")
+
+    // 第二轮：新起一轮录音，收尾后的请求正文必须只含本轮的字。
+    切换.at(-1)!()
+    await 排空()
+    设施.ws().开启()
+    await 排空()
+    设施.ws().下行({ type: "final", text: "第二轮" })
+    切换.at(-1)!()
+    设施.ws().下行({ type: "session.closed" })
+    await 等到(() => 校对.请求.length === 2)
+    expect(校对.请求[1].text).toBe("第二轮")
+  })
+
+  test("校对请求失败 ⇒ failed 状态，原文保留", async () => {
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 校对 = 造价校对()
+    const 宿主 = 摆语音右栏({
+      语音可用: true,
+      语音依赖: 设施.deps,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+      当前模型: () => ({ providerID: "prov", modelID: "mod" }),
+      校对接口: 校对.api,
+    })
+    await 开始录音(设施, 切换)
+    设施.ws().下行({ type: "final", text: "这个帐户进账" })
+    切换.at(-1)!()
+    设施.ws().下行({ type: "session.closed" })
+    await 等到(() => 校对.请求.length === 1)
+
+    校对.落定({ kind: "failed" })
+    await 等到(() => 校对状态文本(宿主) === "Proofread did not finish; your original text is kept.")
+    expect(输入框里的话(宿主)).toBe("这个帐户进账")
   })
 })
