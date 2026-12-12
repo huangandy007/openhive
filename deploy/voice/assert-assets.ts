@@ -1,0 +1,365 @@
+// deploy/voice 部署资产静态断言（T013）
+//
+// 只使用 node/bun 内置模块（fs / node:path / node:child_process），不依赖 yq，
+// 不引入任何第三方依赖。用法（仓库根）：
+//
+//   bun deploy/voice/assert-assets.ts
+//
+// 断言覆盖 5 类：
+//   1. docker-compose.yaml：stt-server 段存在且无 ports:，secrets: 挂载存在；
+//   2. stt/openhive.yaml：逐键存在且值等于 data-model.md §7.3；
+//   3. nginx 模板：必需指令齐全（Origin 403 先于 auth、cookie 限流键、内部头开关、
+//      审计格式），且不配置 location /metrics；
+//   4. models.sha256.example：sha256sum 文本格式；真实 models.sha256 不入仓；
+//   5. 两个 entrypoint .sh：LF 行尾 + `sh -n` 语法检查（sh 不可用则明确失败）。
+//
+// 任一失败：逐条打印「哪个文件、缺哪一条」，最后 process.exit(1)。
+import { spawnSync } from "node:child_process"
+import { existsSync, readFileSync } from "node:fs"
+import { resolve } from "node:path"
+
+const ROOT = resolve(import.meta.dir, "../..")
+
+const failures: string[] = []
+let passed = 0
+
+function expect(cond: boolean, file: string, message: string) {
+  if (cond) {
+    passed++
+    console.log(`PASS ${file}: ${message}`)
+    return
+  }
+  failures.push(`${file}: ${message}`)
+  console.log(`FAIL ${file}: ${message}`)
+}
+
+function read(rel: string): string | null {
+  const abs = resolve(ROOT, rel)
+  if (!existsSync(abs)) {
+    expect(false, rel, "文件不存在")
+    return null
+  }
+  return readFileSync(abs, "utf8")
+}
+
+function toLines(text: string): string[] {
+  return text.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line))
+}
+
+/** 取 compose 中某个 service 段（2 空格缩进的服务名，缩进大于 2 的行归入该段）。 */
+function serviceBlock(text: string, name: string): string | null {
+  const all = toLines(text)
+  const pattern = new RegExp(`^ {2}${name}:\\s*$`)
+  const start = all.findIndex((line) => pattern.test(line))
+  if (start < 0) return null
+  const out: string[] = []
+  for (let i = start + 1; i < all.length; i++) {
+    const line = all[i]!
+    if (line.trim() === "") {
+      out.push(line)
+      continue
+    }
+    const indent = line.length - line.trimStart().length
+    if (indent <= 2) break
+    out.push(line)
+  }
+  return out.join("\n")
+}
+
+/** 取 nginx `{ ... }` 块内容：header 正则需匹配到左花括号为止。 */
+function nginxBlock(text: string, header: RegExp): string | null {
+  const match = header.exec(text)
+  if (!match) return null
+  const open = match.index + match[0].length
+  let depth = 1
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "{") depth++
+    else if (text[i] === "}") {
+      depth--
+      if (depth === 0) return text.slice(open, i)
+    }
+  }
+  return text.slice(open)
+}
+
+/** 极简 YAML 标量解析：只支持「缩进 + key: value」，足够校验本任务的扁平配置。 */
+function yamlScalars(text: string): Map<string, string> {
+  const map = new Map<string, string>()
+  const stack: Array<{ indent: number; key: string }> = []
+  for (const raw of toLines(text)) {
+    const trimmed = raw.trim()
+    if (trimmed === "" || trimmed.startsWith("#")) continue
+    const match = /^(\s*)([^#\s][^:]*?):\s*(.*)$/.exec(raw)
+    if (!match) continue
+    const indent = match[1]!.length
+    const key = match[2]!.trim()
+    let value = match[3]!.trim()
+    while (stack.length > 0 && stack[stack.length - 1]!.indent >= indent) stack.pop()
+    const path = [...stack.map((item) => item.key), key].join(".")
+    if (value === "") {
+      stack.push({ indent, key })
+      map.set(path, "")
+      continue
+    }
+    value = value.replace(/\s+#.*$/, "").trim()
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1)
+    }
+    map.set(path, value)
+  }
+  return map
+}
+
+// ─────────────────────────── 1. docker-compose.yaml ───────────────────────────
+const COMPOSE = "deploy/voice/docker-compose.yaml"
+const compose = read(COMPOSE)
+if (compose) {
+  const stt = serviceBlock(compose, "stt-server")
+  expect(stt !== null, COMPOSE, "存在 services.stt-server 段")
+  if (stt !== null) {
+    expect(!/^\s+ports\s*:/m.test(stt), COMPOSE, "stt-server 段内不写 ports:（不发布宿主端口）")
+    expect(/^\s+secrets\s*:/m.test(stt), COMPOSE, "stt-server 段挂载 secrets:")
+    expect(
+      /image:\s*openhive\/stt-server:9bd5e41c/.test(stt),
+      COMPOSE,
+      "镜像为 openhive/stt-server:9bd5e41c",
+    )
+    expect(
+      /entrypoint:\s*\[\s*"\/bin\/sh"\s*,\s*"\/app\/entrypoint\.sh"\s*\]/.test(stt),
+      COMPOSE,
+      "entrypoint 指向 /app/entrypoint.sh",
+    )
+    expect(
+      /\.\/models\.sha256:\/app\/models\.sha256:ro/.test(stt),
+      COMPOSE,
+      "models.sha256 只读挂载",
+    )
+  }
+  expect(/^ {2}nginx:\s*$/m.test(compose), COMPOSE, "存在 nginx 段")
+  expect(
+    /^secrets:\s*\n {2}stt_internal_token:\s*\n {4}file:\s*\.\/secrets\/stt_internal_token\.txt/m.test(
+      compose,
+    ),
+    COMPOSE,
+    "顶层 secrets.stt_internal_token 指向 ./secrets/stt_internal_token.txt",
+  )
+  expect(
+    /STT_UPSTREAM:\s*"http:\/\/stt-server:8000"/.test(compose),
+    COMPOSE,
+    "STT_UPSTREAM=http://stt-server:8000",
+  )
+}
+
+// ─────────────────────────── 2. stt/openhive.yaml ───────────────────────────
+const STT_YAML = "deploy/voice/stt/openhive.yaml"
+const sttYaml = read(STT_YAML)
+if (sttYaml) {
+  const values = yamlScalars(sttYaml)
+  const expected: Array<[string, string]> = [
+    ["vad.kind", "silero"],
+    ["vad.model_path", "/app/models/silero_vad.onnx"],
+    ["vad.threshold", "0.5"],
+    ["endpointing.pre_roll_ms", "300"],
+    ["endpointing.min_silence_ms", "500"],
+    ["endpointing.max_utterance_ms", "30000"],
+    ["stabilizer.min_partials", "2"],
+    ["stabilizer.min_stable_ms", "400"],
+    ["backends.funasr.type", "funasr"],
+    ["backends.funasr.options.model", "/app/models/funasr/paraformer-zh-streaming"],
+    ["backends.funasr.options.pool_workers", "16"],
+    ["backends.funasr.options.chunk_size", "[0, 10, 5]"],
+    ["models.paraformer-zh-streaming", "funasr"],
+    ["limits.max_sessions", "24"],
+    ["limits.max_session_seconds", "300"],
+    ["limits.audio_queue_chunks", "64"],
+    ["limits.audio_overflow_policy", "drop_oldest"],
+  ]
+  for (const [key, want] of expected) {
+    const got = values.get(key)
+    expect(got === want, STT_YAML, `${key} = ${want}${got === want ? "" : `（实得 ${got ?? "缺失"}）`}`)
+  }
+  expect(
+    !/^\s*auth\s*:/m.test(sttYaml),
+    STT_YAML,
+    "不硬编码 auth.tokens（token 只经 secret/env 注入）",
+  )
+}
+
+// ─────────────────── 3. nginx 同源前门模板 ───────────────────
+const CONF = "deploy/voice/nginx/templates/voice.conf.template"
+const conf = read(CONF)
+if (conf) {
+  expect(!/location\s+\/metrics\b/.test(conf), CONF, "不配置 location /metrics")
+  expect(/map\s+\$http_origin\s+\$voice_origin_ok/.test(conf), CONF, "声明 map $http_origin $voice_origin_ok")
+  expect(
+    /"\$\{OPENHIVE_ORIGIN\}"\s+1;/.test(conf),
+    CONF,
+    "Origin 精确匹配 ${OPENHIVE_ORIGIN}（模板占位）",
+  )
+  expect(
+    /map\s+\$cookie_openhive_uid\s+\$voice_user/.test(conf),
+    CONF,
+    "限流键映射自 $cookie_openhive_uid（鉴权前即可用）",
+  )
+  expect(
+    /limit_conn_zone\s+\$voice_user\s+zone=voice_conn:10m;/.test(conf),
+    CONF,
+    "limit_conn_zone 以 $voice_user（源自 cookie）为键",
+  )
+  expect(
+    /limit_req_zone\s+\$voice_user\s+zone=voice_req:10m\s+rate=10r\/m;/.test(conf),
+    CONF,
+    "limit_req_zone 以 $voice_user（源自 cookie）为键",
+  )
+  expect(/limit_conn_status\s+429;/.test(conf), CONF, "limit_conn_status 429")
+  expect(/limit_req_status\s+429;/.test(conf), CONF, "limit_req_status 429")
+  expect(/log_format\s+stt_meta\s+'/.test(conf), CONF, "定义 log_format stt_meta")
+
+  const auth = nginxBlock(conf, /location\s+=\s+\/_auth\s*\{/)
+  expect(auth !== null, CONF, "存在 location = /_auth")
+  if (auth !== null) {
+    expect(/\binternal;/.test(auth), CONF, "/_auth 是 internal")
+    expect(
+      /proxy_pass\s+\$\{OPENHIVE_UPSTREAM\}\/openhive\/auth\/me;/.test(auth),
+      CONF,
+      "/_auth 转发到 ${OPENHIVE_UPSTREAM}/openhive/auth/me",
+    )
+    expect(/proxy_pass_request_body\s+off;/.test(auth), CONF, "/_auth 不透传请求体")
+    expect(/proxy_set_header\s+Cookie\s+\$http_cookie;/.test(auth), CONF, "/_auth 透传 Cookie")
+    expect(
+      /proxy_set_header\s+X-Openhive-Voice-Auth\s+"1";/.test(auth),
+      CONF,
+      "/_auth 注入内部头 X-Openhive-Voice-Auth: 1",
+    )
+  }
+
+  const stt = nginxBlock(conf, /location\s+\/stt\/\s*\{/)
+  expect(stt !== null, CONF, "存在 location /stt/")
+  if (stt !== null) {
+    expect(
+      /if\s*\(\$voice_origin_ok\s*=\s*0\)\s*\{\s*return\s+403;\s*\}/.test(stt),
+      CONF,
+      "/stt/ 在 rewrite 阶段先判 Origin：if ($voice_origin_ok = 0) return 403",
+    )
+    expect(/limit_conn\s+voice_conn\s+1;/.test(stt), CONF, "/stt/ limit_conn voice_conn 1")
+    expect(
+      /limit_req\s+zone=voice_req\s+burst=5\s+nodelay;/.test(stt),
+      CONF,
+      "/stt/ limit_req zone=voice_req burst=5 nodelay",
+    )
+    expect(/auth_request\s+\/_auth;/.test(stt), CONF, "/stt/ auth_request /_auth")
+    expect(
+      /auth_request_set\s+\$openhive_user\s+\$upstream_http_x_user_id;/.test(stt),
+      CONF,
+      "/stt/ auth_request_set 取 X-User-Id",
+    )
+    expect(
+      /proxy_pass\s+\$\{STT_UPSTREAM\}\/;/.test(stt),
+      CONF,
+      "/stt/ proxy_pass ${STT_UPSTREAM}/（剥掉 /stt/ 前缀）",
+    )
+    expect(
+      /proxy_set_header\s+Authorization\s+"Bearer\s+\$\{STT_INTERNAL_TOKEN\}";/.test(stt),
+      CONF,
+      "/stt/ 注入内部 Bearer（覆盖客户端值）",
+    )
+    expect(/proxy_read_timeout\s+300s;/.test(stt), CONF, "/stt/ proxy_read_timeout 300s（半开兜底）")
+    expect(
+      /access_log\s+\/var\/log\/nginx\/stt-access\.log\s+stt_meta;/.test(stt),
+      CONF,
+      "/stt/ 使用 stt_meta 审计格式",
+    )
+  }
+
+  const openhive = nginxBlock(conf, /location\s+\/openhive\/\s*\{/)
+  expect(openhive !== null, CONF, "存在 location /openhive/")
+  if (openhive !== null) {
+    expect(
+      /proxy_set_header\s+X-Openhive-Voice-Auth\s+"";/.test(openhive),
+      CONF,
+      "/openhive/ 剥掉客户端自带的 X-Openhive-Voice-Auth",
+    )
+    expect(!/auth_request/.test(openhive), CONF, "/openhive/ 不套 auth_request（避免递归）")
+    expect(
+      /proxy_pass\s+\$\{OPENHIVE_UPSTREAM\};/.test(openhive),
+      CONF,
+      "/openhive/ 反向代理到 ${OPENHIVE_UPSTREAM}",
+    )
+  }
+
+  expect(/location\s+\/\s*\{/.test(conf), CONF, "存在 SPA location /")
+}
+
+// ─────────────────────── 4. models.sha256.example ───────────────────────
+const MODELS_EXAMPLE = "deploy/voice/models.sha256.example"
+expect(
+  !existsSync(resolve(ROOT, "deploy/voice/models.sha256")),
+  "deploy/voice/models.sha256",
+  "真实哈希文件不入仓（唯一哈希源由目标机生成，仓库只放 .example）",
+)
+const modelsExample = read(MODELS_EXAMPLE)
+if (modelsExample) {
+  const rows = toLines(modelsExample)
+  const data = rows.filter((line) => line.trim() !== "" && !line.trim().startsWith("#"))
+  expect(data.length >= 4, MODELS_EXAMPLE, "至少 4 行 <64 hex>  <相对路径> 样例")
+  const bad = data.filter((line) => !/^[0-9a-f]{64} {2}\S+$/.test(line))
+  expect(
+    bad.length === 0,
+    MODELS_EXAMPLE,
+    `每行形如 <64 hex>  <相对路径>${bad.length === 0 ? "" : `（不合规：${bad.join(" | ")}）`}`,
+  )
+  expect(rows.some((line) => line.trim().startsWith("#")), MODELS_EXAMPLE, "含注释说明（非真实哈希）")
+  expect(
+    modelsExample.includes("funasr/paraformer-zh-streaming/model.pt"),
+    MODELS_EXAMPLE,
+    "样例含 FunASR 模型相对路径",
+  )
+  expect(modelsExample.includes("silero_vad.onnx"), MODELS_EXAMPLE, "样例含 silero_vad.onnx")
+}
+
+// ─────────────────────── 5. 两个 entrypoint（LF + sh -n） ───────────────────────
+const SCRIPTS = ["deploy/voice/entrypoint.sh", "deploy/voice/nginx/entrypoint.sh"]
+for (const rel of SCRIPTS) {
+  const text = read(rel)
+  if (!text) continue
+  expect(!text.includes("\r"), rel, "LF 行尾（无 CR，Windows 上不写 CRLF）")
+  expect(/^set -eu$/m.test(text), rel, "包含 set -eu")
+  expect(/\[ -n "\$TOKEN" \]/.test(text), rel, "token 为空则拒绝启动")
+  if (rel === "deploy/voice/entrypoint.sh") {
+    expect(/TOKEN_FILE=\/run\/secrets\/stt_internal_token/.test(text), rel, "从 /run/secrets/stt_internal_token 读 token")
+    expect(/export STT__AUTH__TOKENS=/.test(text), rel, "导出 STT__AUTH__TOKENS")
+    expect(/\/app\/models\.sha256/.test(text), rel, "启动前逐文件校验 models.sha256")
+    expect(
+      /exec stt-server --config \/app\/configs\/openhive\.yaml --host 0\.0\.0\.0/.test(text),
+      rel,
+      "exec stt-server（openhive.yaml + 0.0.0.0）",
+    )
+  } else {
+    expect(/export STT_INTERNAL_TOKEN="\$TOKEN"/.test(text), rel, "导出 STT_INTERNAL_TOKEN 供 envsubst 渲染")
+    expect(
+      /exec \/docker-entrypoint\.sh nginx -g 'daemon off;'/.test(text),
+      rel,
+      "exec 官方 /docker-entrypoint.sh（同进程继承 env）",
+    )
+  }
+  const result = spawnSync("sh", ["-n", resolve(ROOT, rel)], { encoding: "utf8" })
+  if (result.error) {
+    expect(false, rel, `无法执行 sh -n（${result.error.message}）；不静默跳过`)
+  } else {
+    const stderr = (result.stderr ?? "").trim()
+    expect(result.status === 0, rel, `sh -n 通过${result.status === 0 ? "" : `（status=${result.status}，stderr=${stderr}）`}`)
+  }
+}
+
+// ─────────────────────────── 汇总 ───────────────────────────
+console.log("")
+if (failures.length > 0) {
+  console.log(`断言失败：${failures.length} 项（通过 ${passed} 项）`)
+  for (const failure of failures) console.error(` - ${failure}`)
+  process.exit(1)
+}
+console.log(`全部通过：${passed} 项静态断言`)
+console.log("运行期项（docker compose config / 起容器 / 11 项状态码矩阵）本机无 docker/nginx，未跑。")

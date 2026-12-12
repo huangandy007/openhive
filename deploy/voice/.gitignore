@@ -1,0 +1,10 @@
+# 目标机生成 / 部署方提供的部署输入，不入 git。
+# 证书：部署方放入 nginx/certs/server.crt 与 server.key（README 归 T014 说明）。
+nginx/certs/
+# 模型权重与唯一哈希源由目标机生成；仓库只放 models.sha256.example。
+models/
+models.sha256
+# 内部 token：只在目标机 secrets/stt_internal_token.txt（chmod 600）。
+secrets/
+# nginx 审计日志挂载目录。
+logs/
