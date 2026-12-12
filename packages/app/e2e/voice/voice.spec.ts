@@ -306,6 +306,11 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     ws.send(JSON.stringify({ type: "final", text: "第二段" }))
     await expect(输入框).toHaveText("前缀第一段第二段")
 
+    // I-1：语音落字后选区必须仍是折叠光标 —— `interaction.ts` 的上箭头历史导航与
+    // `index.tsx` 的 `updateCursor` 在非折叠时都会早退。2026-12-13 实测：插入空文本节点
+    // 的边界实现会把 range 扩成零宽非折叠区间，真 Chromium 与 happy-dom 一致。
+    expect(await page.evaluate(() => window.getSelection()?.isCollapsed ?? null)).toBe(true)
+
     // FR-010 / quickstart §2 场景 3：每段 final 各自一次可撤销操作。
     await page.keyboard.press("Control+z")
     await expect(输入框).toHaveText("前缀第一段")

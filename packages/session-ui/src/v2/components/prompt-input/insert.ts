@@ -15,18 +15,20 @@
  *
  * Chromium 会把打字合并窗口内连续的 `execCommand("insertText")` 并进**同一个**撤销组：
  * 两段语音 final 背靠背插入后，一次 `Ctrl+z` 会把两段一起删掉（T010 评审在真 Chromium 1234
- * 实测）。浏览器没有公开的「结束当前撤销组」API；最小副作用的可行做法是**在插入成功后
- * 于光标处插入一个空文本节点**（结构性 no-op：`textContent` 不变、光标不动），下一段插入
- * 就落在新的合并窗口里，于是每段 final 各自一步可撤销。
+ * 实测）。浏览器没有公开的「结束当前撤销组」API；最小副作用的可行做法是插入成功后
+ * **重置同一选区**（`removeAllRanges()` ＋ `addRange(克隆的折叠光标)`）：选区变化会结束
+ * 当前 typing 合并窗口，于是每段 final 各自一步可撤销。
  *
- * ⚠️ 2026-12-13 本机 Chromium 1234 实测：`splitText`（brief 里的候选方案 A）在
- * 「光标已在节点末尾」时**并不能**打断合并（两次撤销仍一次删两段）；在节点中间切分还会
- * 把光标挪错、下一段插到错误位置。空文本节点与「重置同一选区」都能得到逐段撤销，
- * 这里选前者：只依赖结构性 no-op，不依赖 `selectionchange` 的时序。
+ * ⚠️ 2026-12-13 本机 Chromium 1234 实测（`LEARNINGS #003-04`：不照抄结论，当场复现）：
+ * - `splitText`（brief 候选方案 A）在「光标已在节点末尾」时**不能**打断合并；在节点中间
+ *   切分还会把光标挪错、下一段插到错误位置；
+ * - 在光标处插空文本节点能打断合并，但会把选区扩成**零宽非折叠**区间（`isCollapsed=false`），
+ *   让上箭头历史导航 / `updateCursor` 早退一次，且每次插入累积空节点；
+ * - 重置同一选区：撤销仍逐段分层，选区保持折叠，DOM 零变更（不累积空节点）。
  *
  * 只在语音路径（`inputType === "insertText"`，T009 队列固定用它）生效：粘贴用的是
  * `insertFromPaste`，行为保持不变。`LEARNINGS #005-32`：撤销栈只能在真浏览器里验，
- * 这里的结构契约由 happy-dom 单测钉，撤销分层由 e2e 场景 3b 钉。
+ * 这里的结构契约由 happy-dom 单测钉，撤销分层与选区折叠由 e2e 场景 3b 钉。
  *
  * @returns 是否插入成功（空文本、选区不在编辑器内、没有可用选区都算失败）
  */
@@ -52,12 +54,12 @@ export function insertPromptInputText(target: HTMLElement, text: string, inputTy
 }
 
 /**
- * 在光标处插入一个空文本节点，打断 Chromium 的 typing 撤销合并窗口。
+ * 重置同一选区，打断 Chromium 的 typing 撤销合并窗口。
  *
- * 只做结构变化：新节点没有内容，`textContent` 不变；光标仍停在插入点之后，
- * 所以上层 `onInput` / 草稿同步读到的文本与光标位置都不变。拿不到可用选区
- * （例如选区不在编辑器内）时**什么都不做**——宁可这一段与下一段合并撤销，
- * 也不制造额外空撤销步。
+ * 克隆当前折叠光标后 `removeAllRanges()` / `addRange()`：选区内容与位置都不变
+ * （`isCollapsed` 仍为 `true`），也不做任何 DOM 变更，所以上层 `onInput` / 草稿同步 /
+ * 上箭头历史导航 / `updateCursor` 都读到与插入后完全一样的状态。拿不到可用选区时
+ * **什么都不做**——宁可这一段与下一段合并撤销，也不制造额外空撤销步。
  */
 function 建立撤销边界(target: HTMLElement) {
   const selection = window.getSelection()
@@ -65,7 +67,9 @@ function 建立撤销边界(target: HTMLElement) {
   const range = selection.getRangeAt(0)
   if (!range.collapsed || !target.contains(range.startContainer)) return
   try {
-    range.insertNode(document.createTextNode(""))
+    const caret = range.cloneRange()
+    selection.removeAllRanges()
+    selection.addRange(caret)
   } catch {
     // 选区失效时忽略：插入本身已经成功，撤销边界是尽力而为。
   }
