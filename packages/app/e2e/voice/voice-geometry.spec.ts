@@ -23,6 +23,20 @@
  * - `[data-skill="…"]`：021 技能快捷钮（`session-panel.tsx` 的 `画技能钮`）。
  * - `[data-slot="card-row"]` / `[data-slot="common-menu"]`：卡片行与「常用」菜单触发器（T016）。
  *
+ * ## 投影夹具（为什么必须拦模块、而不是走 route mock）
+ *
+ * ⚠️ 本仓 `MANIFESTS` 的 `cards` 今天**全为空**（`capabilities.ts` 有意：006 只造机制、内容归 P0）。
+ * 卡片行没有卡时只有标题与内边距（48px），「收起释放 ≥70px」这条判据在空内容下**不可达**。
+ *
+ * 而 `projection.common` 没有服务端来源：`ai-session-slot.tsx:354` 直接
+ * `projectCapabilities(MANIFESTS, …)`，`MANIFESTS` 是静态 import。要让 e2e 拿到「有卡」的
+ * 生产布局，只能用 Vite dev server 的模块出口做夹具：拦截 `/src/ai-session/capabilities.ts`，
+ * 在模块求值末尾往通用清单追加两张常用卡。这是**测试侧注入**，不改 `src`；它模拟的正是
+ * P0 把内容落进 `MANIFESTS` 后的布局。收紧判据的「0 轮卡片行在、≥1 轮卡片行不在」互斥断言
+ * 仍然独立成立 —— 它不依赖卡片内容。
+ *
+ * P0 真正落卡后，本夹具可删（断言本身不需要它）；删之前不要放宽 ≥70。
+ *
  * ## 021 快捷条为什么要在本 spec 里补两处 mock
  *
  * 仓库里没有现成的技能快捷条 e2e；这两个钮的数据来自生产出口
@@ -67,6 +81,33 @@ const 预览带 = (page: Page) => 面板(page).locator('[data-slot="voice-previe
 const 固定技能 = "专案内勤"
 /** 点击技能钮后应写进输入框的整句（`skill-drop.ts` 的 `技能句子`）。 */
 const 技能预填 = `请使用“${固定技能}”技能帮我：`
+
+/**
+ * 投影夹具：两张 `layer: "common"` 的卡（形状照 `InstructionCard`）。
+ *
+ * 句子刻意避开状态机三个特殊分支（`!` / 整句 `/…` / 空白领起的 `@…`，见 `capabilities.ts`
+ * 的 `prompt` 注释）——即使本 spec 不点它们，也别让夹具本身是个坏样本。
+ */
+const 常用卡夹具 = [
+  { label: "资金流向分析", prompt: "分析资金流向：", layer: "common" },
+  { label: "关联账户", prompt: "找出关联账户：", layer: "common" },
+] as const
+
+/**
+ * 在 Vite 模块出口追加常用卡（详见文件头「投影夹具」）。
+ *
+ * 必须在 `mockOpenCodeServer` **之后**注册：它先注册了全通配兜底路由，Playwright 后注册先匹配，
+ * 这一条才轮得到。匹配不到时不会静默失败——用例 A 会因卡片数不是 2 当场红。
+ */
+async function 注入常用卡夹具(page: Page) {
+  await page.route(/\/src\/ai-session\/capabilities\.ts(\?.*)?$/, async (route) => {
+    const 响应 = await route.fetch()
+    const 源 = await 响应.text()
+    // 模块已求值到 `export const MANIFESTS`，追加的语句在同一模块作用域执行。
+    const 追加 = `\nMANIFESTS[0].capabilities[0].cards.push(...${JSON.stringify(常用卡夹具)});\n`
+    await route.fulfill({ response: 响应, body: 源 + 追加 })
+  })
+}
 
 /** 一条用户消息（v1 legacy 分页的 `{ info, parts }` 包封，`fetchMessages` 直接读 `info`）。 */
 const 用户消息 = {
@@ -148,6 +189,9 @@ async function 准备页面(page: Page, options: { 轮次数: () => number }) {
     ],
     pageMessages: () => ({ items: options.轮次数() > 0 ? [用户消息] : [] }),
   })
+
+  // 投影夹具必须在 mock 兜底之后注册（后注册先匹配）。
+  await 注入常用卡夹具(page)
 
   // 身份 mock 必须**后注册**（Playwright 路由后注册先匹配）：`mockOpenCodeServer` 对
   // `/openhive/*` 走 `route.fallback()` / 空对象，这条才盖得住它。
@@ -259,8 +303,10 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     const 卡片行 = 面板(page).locator('[data-slot="card-row"]')
     await expect(卡片行).toBeVisible()
     await expect(面板(page).locator('[data-slot="common-menu"]')).toHaveCount(0)
-    // 诊断：卡片行自身多高、里面真有几张卡。`projection.common` 空时这行只有标题与内边距，
-    // 高度会明显小于「一行卡」应有的 ~80px——它直接决定 H1−H0 能不能到 70。
+    // 夹具自检：卡必须真落进 `projection.common`（夹具没接上时在这里红，而不是让高度假绿）。
+    await expect(卡片行.locator('[data-slot="card"]')).toHaveCount(2)
+    // 诊断：卡片行自身多高、里面真有几张卡。一行卡（h-8）应让这行到 ~80px；
+    // 它直接决定 H1−H0 能不能到 70。
     const 卡片行高 = Math.round((await 卡片行.boundingBox())!.height)
     const 卡片数 = await 卡片行.locator('[data-slot="card"]').count()
     const H0 = await 量轮次区高(page)
@@ -283,8 +329,8 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     // 先钉「收起方向」：收起后消息区只会变大。变异（恒渲染卡片）下这句先红，比 70 更能
     // 直接说明「T016 的互斥被破坏」——它不依赖卡片内容是否存在。
     expect(H1).toBeGreaterThan(H0)
-    // FR-041 / D14 的可测代理。注意：它的成立前提是 `projection.common` 里**真有卡**
-    // （一行卡 ≈80px）；本仓 `MANIFESTS` 目前 cards 全为空，所以这一行只剩标题与内边距。
+    // FR-041 / D14 的可测代理。前提是 `projection.common` 里**真有卡**：本 spec 用文件头
+    // 那套模块夹具注入两张（模拟 P0 后的内容），所以卡片行是「标题 + 一行卡」的 ~80px。
     expect(H1 - H0).toBeGreaterThanOrEqual(70)
   })
 

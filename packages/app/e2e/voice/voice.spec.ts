@@ -366,7 +366,7 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     expect(后端.文本帧.includes(JSON.stringify({ type: "input_done" }))).toBe(false)
   })
 
-  test("场景 6a：关闭码 4429 ⇒ 当前提示 network（rateLimited 映射归 T015）；页面不崩", async ({ page }) => {
+  test("场景 6a：关闭码 4429 ⇒ 提示 busy（T015 映射）；页面不崩", async ({ page }) => {
     const 页面异常: string[] = []
     page.on("pageerror", (error) => 页面异常.push(error.message))
     const 后端 = await 挂假语音后端(page)
@@ -377,10 +377,11 @@ test.describe("025 语音 · 假麦克风全流程", () => {
     // 服务端主动关闭（stt-server 在 error 事件后随即关闭；这里只验关闭这一支）。
     await ws.close({ code: 4429, reason: "capacity" })
 
-    // ⚠️ 当前实现（T015 之前）：onclose 一律 voice.error.network。
+    // T015 已落：4429 ⇒ `voice.error.busy` / idle（`controller.ts` 的 `closeOutcome`；
+    // 本用例写于 T015 之前，原断言的是旧的「一律 network」行为，故随 T015 更新）。
     // 选择器注意：`showToastV2(string)` 走 sonner 的默认渲染，描述节点是 `[data-description]`；
     // `[data-slot="toast-v2-description"]` 只有自定义 `toasterV2.show(render)` 才用（实测）。
-    await expect(page.locator('.toast-v2 [data-description]').filter({ hasText: "语音服务连接中断，请重试" })).toBeVisible()
+    await expect(page.locator('.toast-v2 [data-description]').filter({ hasText: "语音通道繁忙，请稍后再试" })).toBeVisible()
     await expect(面板(page).locator('[data-slot="voice-preview-strip"]')).toHaveCount(0)
     await expect(面板(page).locator('[data-slot="session-tools"]')).toBeVisible()
     await expect(面板(page)).toBeVisible()
