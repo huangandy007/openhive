@@ -473,14 +473,21 @@ const VOICE_AUTH_HEADER = "x-openhive-voice-auth"
 const SHA256_HEX = /^[0-9a-f]{64}$/
 
 /**
- * 从 `Cookie` 头按 **nginx 的解析语义**取具名值：
+ * 从 `Cookie` 头按 **nginx 的解析语义**取具名值（1.27.0 `ngx_http_parse_multi_header_lines`）：
  *
- * - 名字**大小写不敏感**（nginx 用 `ngx_strncasecmp`）；
- * - 段首允许空格（nginx 跳过 `' '`，不跳 `\t`）；
+ * - 重新认名的位置是**头起点**以及**每个 `;` 或 `,` 之后**——逗号也是分隔符，不是普通文本；
+ * - 每个位置先跳过 `' '`（仅空格，不跳 `\t`），再对名字做**大小写不敏感**比较
+ *   （nginx 用 `ngx_strncasecmp`）；
+ * - 名字匹配后**再**跳过 `' '`，要求下一个字符是 `=`；否则该位置不算匹配；
+ * - 值从 `=` 后取到 **`;`** 为止（`;` 不含）；**逗号在值内是普通字符**，不截断；
  * - **值不做 trim、不做解码**（nginx 的 `$cookie_*` 原样包含尾随空白与 `%xx`）。
  *
  * 出现 0 个或多于 1 个匹配（含空值）都返回 `undefined`。后者 fail-closed：nginx 取**第一个**
  * 匹配，内核若取了另一个，限流键与验签对象就不是同一个桶。
+ *
+ * 为什么不能 `split(";")` 近似：`x=,openhive_uid=zzz` 在 nginx 眼里是名为 `openhive_uid`
+ * 的 cookie（值 `zzz`），按 `;` 切分却只看到名为 `x` 的一段 ⇒ 限流键与验签对象脱节，
+ * 每次换一个 `zzz` 就换一个桶（这是「限流桶分裂」绕过的入口）。
  *
  * 为什么不复用 `UserIdentity.cookieValue`：它做 trim ＋ `decodeURIComponent`，两者都会把
  * 「nginx 眼里不同的桶」折叠成同一个串（`#002-06` 记在案：这份解析只服务原始文本这一件事）。
@@ -488,19 +495,31 @@ const SHA256_HEX = /^[0-9a-f]{64}$/
 function rawCookieValue(header: string | undefined, name: string) {
   if (!header) return undefined
   const wanted = name.toLowerCase()
-  let found: string | undefined
-  let matches = 0
-  for (const part of header.split(";")) {
-    let start = 0
-    while (start < part.length && part[start] === " ") start++
-    const rest = part.slice(start)
-    const separator = rest.indexOf("=")
-    if (separator === -1) continue
-    if (rest.slice(0, separator).toLowerCase() !== wanted) continue
-    matches++
-    found = rest.slice(separator + 1)
+  const found: string[] = []
+  let position = 0
+  // 扫描位置：头起点，以及每个 `;` / `,` 之后。
+  while (position <= header.length) {
+    let start = position
+    while (start < header.length && header[start] === " ") start++
+    const nameEnd = start + name.length
+    if (nameEnd <= header.length && header.slice(start, nameEnd).toLowerCase() === wanted) {
+      // 名字匹配后再跳过空格、要求 `=`；不满足则只是「名字前缀相同」，不算匹配。
+      let separator = nameEnd
+      while (separator < header.length && header[separator] === " ") separator++
+      if (separator < header.length && header[separator] === "=") {
+        // 值到 `;` 为止；逗号在值内是普通字符（下一步仍会在它之后重新认名，用于计数）。
+        const end = header.indexOf(";", separator + 1)
+        found.push(end === -1 ? header.slice(separator + 1) : header.slice(separator + 1, end))
+      }
+    }
+    // 走到下一个 `;` 或 `,` 之后；没有分隔符就扫完了。
+    const semicolon = header.indexOf(";", position)
+    const comma = header.indexOf(",", position)
+    if (semicolon === -1 && comma === -1) break
+    const next = semicolon === -1 ? comma : comma === -1 ? semicolon : Math.min(semicolon, comma)
+    position = next + 1
   }
-  return matches === 1 ? found : undefined
+  return found.length === 1 ? found[0] : undefined
 }
 
 /**

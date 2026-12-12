@@ -962,6 +962,89 @@ describe("FR-020/023/036 身份回包扩展（语音前置）", () => {
     30_000,
   )
 
+  /**
+   * 逗号也是 nginx 的「重新认名」位置（auth-me 契约 §3.1 / 1.27.0
+   * `ngx_http_parse_multi_header_lines`）：名字失配后的跳跃循环把 `;` **与** `,` 都当分隔符。
+   *
+   * `x=,openhive_uid=zzz` 在 nginx 眼里是名为 `openhive_uid` 的 cookie（值 `zzz`），
+   * 而 `split(";")` 只看到名为 `x` 的一段 ⇒ 限流键 `zzz`、网关却读后面的规范值 ⇒ 每次换一个
+   * `zzz` 就换一个桶。所以在逗号后必须重新认名，且匹配数 ≠ 1 一律 401。
+   */
+  test(
+    "FR-023 内部头 + 逗号分隔的同名伪造值 ⇒ 401 —— nginx 在逗号后重新认名",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        const uid = uidValueOf(POLICE_NO)
+
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            // nginx 取第一个匹配 `zzz` 当限流键；网关若只认 `;` 就会漏掉它、拿规范值放行。
+            headers: {
+              Cookie: `${cookie}; x=,${UID_COOKIE_NAME}=zzz; ${UID_COOKIE_NAME}=${uid}`,
+              [VOICE_AUTH_HEADER]: "1",
+            },
+          }),
+        )
+
+        expect(response.status).toBe(401)
+        expect(response.headers.get("x-user-id")).toBeNull()
+        expect(namedCookie(response, UID_COOKIE_NAME)).toBeUndefined()
+      }),
+    30_000,
+  )
+
+  /**
+   * 正控制：**不是「见逗号就拒」**。逗号后只有一个规范匹配时，nginx 的限流键与网关验签的是
+   * 同一个值，必须照常放行——过修会让正常浏览器的 cookie 串莫名 401。
+   */
+  test(
+    "FR-023 内部头 + 逗号分隔但仅一个规范匹配 ⇒ 200 —— 正控制",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+        // 逗号只是普通分隔位置：`x=zzz` 的名字不是目标名，之后才是唯一匹配。
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            headers: {
+              Cookie: `${cookie}; x=zzz, ${UID_COOKIE_NAME}=${uidValueOf(POLICE_NO)}`,
+              [VOICE_AUTH_HEADER]: "1",
+            },
+          }),
+        )
+
+        expect(response.status).toBe(200)
+        expect(response.headers.get("x-user-id")).toBe(POLICE_NO)
+      }),
+    30_000,
+  )
+
+  /**
+   * 名字与 `=` 之间允许空格：nginx 匹配名字后跳过 `' '` 再要求 `=`，限流键仍是同一个规范值，
+   * 网关必须同样认。此前按 `split(";")` + 精确名比较会把它当成 `openhive_uid `（带空格）而 401，
+   * 属**过度拒绝**——与 nginx 的分桶不一致，也会误伤合法客户端。
+   */
+  test(
+    "FR-023 内部头 + cookie 名后带空格 ⇒ 200 —— 与 nginx 一致",
+    () =>
+      withAccount(async ({ gateway }) => {
+        const cookie = cookieOf(await signIn(gateway))
+
+        const response = await Effect.runPromise(
+          gateway(ME, {
+            headers: {
+              Cookie: `${cookie}; ${UID_COOKIE_NAME} =${uidValueOf(POLICE_NO)}`,
+              [VOICE_AUTH_HEADER]: "1",
+            },
+          }),
+        )
+
+        expect(response.status).toBe(200)
+        expect(response.headers.get("x-user-id")).toBe(POLICE_NO)
+      }),
+    30_000,
+  )
+
   test(
     "FR-023 内部头 + 快到点会话 + 缺 uid ⇒ 401；会话续期属预期，但不重发 uid",
     () =>
