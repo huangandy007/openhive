@@ -1,0 +1,613 @@
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test"
+import {
+  VOICE_AUDIO_CONSTRAINTS,
+  VOICE_MAX_BUFFERED_BYTES,
+  createVoiceController,
+} from "./controller"
+
+/**
+ * 语音状态机与 WS 协议骨架（025 T004）的用例。
+ *
+ * 全部依赖注入假件：假 MediaStreamTrack / 假 WebSocket / 假 AudioContext / 假 AudioWorkletNode；
+ * 不连真浏览器、真 WS、真音频设备。状态与迁移的唯一权威是
+ * `docs/superpowers/specs/025-voice-transcription/data-model.md` §1。
+ *
+ * 这里钉住的核心不变量：
+ * - 每条迁移的副作用**恰一次**；非 idle 的重入被拒（状态不变、不建第二条会话）；
+ * - 过期 epoch 的授权 / WS / 音频回调一律丢弃（`LEARNINGS #010-05`：后到不得覆盖已取消会话）；
+ * - `input_done` 后必须等 `session.closed` 才回 `idle`；空 `final` 跳过；
+ * - `bufferedAmount > 64KB` 丢帧且计数递增（FR-013）。
+ */
+
+/** 清空微任务队列：授权返回、`audioWorklet.addModule` 都是 promise 接续。 */
+async function 排空() {
+  for (let i = 0; i < 12; i++) await Promise.resolve()
+}
+
+class FakeTrack {
+  停止次数 = 0
+  stop() {
+    this.停止次数++
+  }
+}
+
+class FakeWebSocket {
+  url: string
+  sent: Array<string | ArrayBuffer> = []
+  bufferedAmount = 0
+  readyState = 0
+  closeCalls = 0
+  onopen: (() => void) | null = null
+  onmessage: ((event: { data: unknown }) => void) | null = null
+  onerror: (() => void) | null = null
+  onclose: (() => void) | null = null
+
+  constructor(url: string) {
+    this.url = url
+  }
+
+  send(data: string | ArrayBuffer) {
+    this.sent.push(data)
+  }
+
+  close() {
+    this.closeCalls++
+    this.readyState = 3
+  }
+
+  /** 模拟握手成功。 */
+  开启() {
+    this.readyState = 1
+    this.onopen?.()
+  }
+
+  /** 回放一个 JSON 下行事件。 */
+  下行(事件: unknown) {
+    this.onmessage?.({ data: JSON.stringify(事件) })
+  }
+
+  /** 回放原始 data（用于非 JSON / 二进制用例）。 */
+  原始下行(data: unknown) {
+    this.onmessage?.({ data })
+  }
+
+  报错() {
+    this.onerror?.()
+  }
+
+  /** 模拟服务端断开（触发 close，但不经过 `session.closed` 事件）。 */
+  服务端断开() {
+    this.readyState = 3
+    this.onclose?.()
+  }
+}
+
+class FakeContext {
+  模块地址: string[] = []
+  关闭次数 = 0
+  音源数 = 0
+  destination = {}
+  audioWorklet = {
+    addModule: async (url: string) => {
+      this.模块地址.push(url)
+    },
+  }
+
+  createMediaStreamSource(_stream: MediaStream) {
+    this.音源数++
+    return { disconnect: () => {} }
+  }
+
+  async close() {
+    this.关闭次数++
+  }
+}
+
+class FakeWorkletNode {
+  static instances: FakeWorkletNode[] = []
+  名称: string
+  port: { onmessage: ((event: { data: unknown }) => void) | null } = { onmessage: null }
+  连接数 = 0
+  断开次数 = 0
+
+  constructor(_context: unknown, 名称: string) {
+    this.名称 = 名称
+    FakeWorkletNode.instances.push(this)
+  }
+
+  connect(_destination: unknown) {
+    this.连接数++
+  }
+
+  disconnect() {
+    this.断开次数++
+  }
+}
+
+const 宿主 = globalThis as unknown as { AudioWorkletNode?: typeof AudioWorkletNode }
+let 原节点: typeof AudioWorkletNode | undefined
+
+beforeEach(() => {
+  原节点 = 宿主.AudioWorkletNode
+  宿主.AudioWorkletNode = FakeWorkletNode as unknown as typeof AudioWorkletNode
+  FakeWorkletNode.instances = []
+})
+
+afterEach(() => {
+  if (原节点 === undefined) delete 宿主.AudioWorkletNode
+  else 宿主.AudioWorkletNode = 原节点
+})
+
+interface 建立选项 {
+  deny?: boolean
+  deferMedia?: boolean
+  now?: () => number
+}
+
+/** 组装一套全部注入的控制器与可观测假件。 */
+function 建立(选项: 建立选项 = {}) {
+  const 轨道 = new FakeTrack()
+  const stream = { getTracks: () => [轨道] } as unknown as MediaStream
+  const 上下文: FakeContext[] = []
+  let socket: FakeWebSocket | undefined
+  let 约束: MediaStreamConstraints | undefined
+  let 解开授权: ((value: MediaStream) => void) | undefined
+  let 拒绝授权: ((reason?: unknown) => void) | undefined
+
+  const 调用 = {
+    getUserMedia: 0,
+    createWebSocket: 0,
+    onFinal: [] as string[],
+    onPreview: [] as Array<{ stable: string; volatile: string }>,
+    onError: [] as string[],
+  }
+
+  const controller = createVoiceController({
+    getUserMedia: (constraints) => {
+      调用.getUserMedia++
+      约束 = constraints
+      if (选项.deny) return Promise.reject(new Error("permission denied"))
+      if (选项.deferMedia)
+        return new Promise<MediaStream>((resolve, reject) => {
+          解开授权 = resolve
+          拒绝授权 = reject
+        })
+      return Promise.resolve(stream)
+    },
+    createWebSocket: (url) => {
+      调用.createWebSocket++
+      socket = new FakeWebSocket(url)
+      return socket as unknown as WebSocket
+    },
+    createAudioContext: () => {
+      const context = new FakeContext()
+      上下文.push(context)
+      return context as unknown as AudioContext
+    },
+    onFinal: (text) => 调用.onFinal.push(text),
+    onPreview: (stable, volatile) => 调用.onPreview.push({ stable, volatile }),
+    onError: (key) => 调用.onError.push(key),
+    now: 选项.now,
+  })
+
+  return {
+    controller,
+    调用,
+    轨道,
+    上下文,
+    约束: () => 约束,
+    ws: () => {
+      if (!socket) throw new Error("尚未创建 WebSocket")
+      return socket
+    },
+    解开授权: () => 解开授权?.(stream),
+    拒绝授权: () => 拒绝授权?.(new Error("denied")),
+  }
+}
+
+type 设施 = ReturnType<typeof 建立>
+
+/** 把会话推进到 `recording`（授权成功 → WS open → worklet 接好）。 */
+async function 到录音(设施: 设施) {
+  设施.controller.toggle()
+  await 排空()
+  设施.ws().开启()
+  await 排空()
+  expect(设施.controller.state().phase).toBe("recording")
+}
+
+describe("状态迁移", () => {
+  test("idle → requesting_permission → connecting → recording：每一步副作用恰一次", async () => {
+    const f = 建立()
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.controller.elapsedMs()).toBe(0)
+
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("requesting_permission")
+    expect(f.调用.getUserMedia).toBe(1)
+    expect(f.调用.createWebSocket).toBe(0)
+    // 采集参数逐字来自 data-model/契约：单声道 + 回声消除/降噪/自动增益。
+    expect(f.约束()).toEqual(VOICE_AUDIO_CONSTRAINTS)
+
+    await 排空()
+    expect(f.controller.state().phase).toBe("connecting")
+    expect(f.调用.getUserMedia).toBe(1)
+    expect(f.调用.createWebSocket).toBe(1)
+    const url = new URL(f.ws().url)
+    expect(url.pathname).toBe("/stt/ws/transcribe")
+    expect(url.searchParams.get("model")).toBe("paraformer-zh-streaming")
+
+    f.ws().开启()
+    await 排空()
+    expect(f.controller.state().phase).toBe("recording")
+    expect(f.上下文.length).toBe(1)
+    expect(f.上下文[0].模块地址.length).toBe(1)
+    expect(f.上下文[0].模块地址[0]!.endsWith("/voice/pcm-worklet.js")).toBe(true)
+    expect(f.上下文[0].音源数).toBe(1)
+    expect(FakeWorkletNode.instances.length).toBe(1)
+    expect(FakeWorkletNode.instances[0].名称).toBe("pcm-worklet")
+    expect(FakeWorkletNode.instances[0].连接数).toBe(1)
+
+    f.controller.cancel()
+  })
+
+  test("麦克风被拒 → error(voice.error.permission) 恰一次；error 上 toggle 只回 idle 不自动重试", async () => {
+    const f = 建立({ deny: true })
+    f.controller.toggle()
+    await 排空()
+
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.permission" })
+    expect(f.调用.onError).toEqual(["voice.error.permission"])
+    expect(f.调用.createWebSocket).toBe(0)
+
+    f.controller.toggle()
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.getUserMedia).toBe(1)
+  })
+
+  test("connecting 3s 握手超时 → error(voice.error.busy)，只提示一次并关 WS", async () => {
+    vi.useFakeTimers()
+    try {
+      const f = 建立()
+      f.controller.toggle()
+      await 排空()
+      expect(f.controller.state().phase).toBe("connecting")
+
+      vi.advanceTimersByTime(2999)
+      expect(f.controller.state().phase).toBe("connecting")
+      vi.advanceTimersByTime(1)
+
+      expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.busy" })
+      expect(f.调用.onError).toEqual(["voice.error.busy"])
+      expect(f.ws().closeCalls).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test("connecting 阶段 WS onerror → error(voice.error.busy)", async () => {
+    const f = 建立()
+    f.controller.toggle()
+    await 排空()
+
+    f.ws().报错()
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.busy" })
+    expect(f.调用.onError).toEqual(["voice.error.busy"])
+    expect(f.ws().closeCalls).toBe(1)
+  })
+
+  test("重入被拒：connecting 时再次 toggle 不建第二条连接、状态不变", async () => {
+    const f = 建立()
+    f.controller.toggle()
+    await 排空()
+    expect(f.controller.state().phase).toBe("connecting")
+
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("connecting")
+    expect(f.调用.getUserMedia).toBe(1)
+    expect(f.调用.createWebSocket).toBe(1)
+
+    f.controller.cancel()
+  })
+
+  test("recording 时 toggle → finalizing：只发一次 input_done、停止采集、保留 WS", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("finalizing")
+    expect(f.ws().sent).toEqual(['{"type":"input_done"}'])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+    expect(f.ws().closeCalls).toBe(0)
+
+    // finalizing 再 toggle 是重入，不得重复发 input_done。
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("finalizing")
+    expect(f.ws().sent).toHaveLength(1)
+
+    f.ws().下行({ type: "session.closed" })
+    expect(f.controller.state().phase).toBe("idle")
+  })
+
+  test("finalizing 收到 final 仍保持 finalizing，等 session.closed 才回 idle", async () => {
+    const f = 建立()
+    await 到录音(f)
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("finalizing")
+
+    f.ws().下行({ type: "final", text: "最后一段" })
+    expect(f.调用.onFinal).toEqual(["最后一段"])
+    expect(f.controller.state().phase).toBe("finalizing")
+
+    f.ws().下行({ type: "session.closed" })
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.ws().closeCalls).toBe(1)
+    expect(f.轨道.停止次数).toBe(1)
+  })
+
+  test("recording 时收到 session.closed → error(voice.error.network)：异常断流", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().下行({ type: "session.closed" })
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.ws().closeCalls).toBe(1)
+  })
+
+  test("recording 时 WS 断开（无 session.closed）→ error(voice.error.network)", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().服务端断开()
+    expect(f.controller.state()).toEqual({ phase: "error", error: "voice.error.network" })
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+    expect(f.ws().closeCalls).toBe(1)
+  })
+})
+
+describe("音频帧上行与背压", () => {
+  test("worklet 出的 ArrayBuffer 原样 send；非 ArrayBuffer 忽略", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 处理 = FakeWorkletNode.instances[0].port.onmessage!
+
+    const 帧一 = new ArrayBuffer(1280)
+    const 帧二 = new ArrayBuffer(1280)
+    处理({ data: 帧一 })
+    处理({ data: 帧二 })
+    处理({ data: "不是帧" })
+    处理({ data: new Uint8Array(1280) })
+
+    expect(f.ws().sent).toHaveLength(2)
+    // 逐引用相同：controller 不复制、不重算降采样/切帧（那是 worklet 的职责）。
+    expect(f.ws().sent[0]).toBe(帧一)
+    expect(f.ws().sent[1]).toBe(帧二)
+    expect(f.controller.droppedFrames()).toBe(0)
+
+    f.controller.cancel()
+  })
+
+  test("bufferedAmount > 64KB 时丢帧，计数递增；阈值处仍发送", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 处理 = FakeWorkletNode.instances[0].port.onmessage!
+
+    // 恰好 64KB：S 端背压阈值是「大于」，等于时仍发送。
+    f.ws().bufferedAmount = VOICE_MAX_BUFFERED_BYTES
+    处理({ data: new ArrayBuffer(1280) })
+    expect(f.ws().sent).toHaveLength(1)
+
+    f.ws().bufferedAmount = VOICE_MAX_BUFFERED_BYTES + 1
+    const 被丢的帧 = new ArrayBuffer(1280)
+    处理({ data: 被丢的帧 })
+    处理({ data: new ArrayBuffer(1280) })
+    expect(f.ws().sent).toHaveLength(1)
+    expect(f.controller.droppedFrames()).toBe(2)
+
+    f.ws().bufferedAmount = 0
+    处理({ data: new ArrayBuffer(1280) })
+    expect(f.ws().sent).toHaveLength(2)
+    expect(f.controller.droppedFrames()).toBe(2)
+
+    f.controller.cancel()
+  })
+
+  test("cancel 后到达的音频回调被 epoch 丢弃", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 处理 = FakeWorkletNode.instances[0].port.onmessage!
+
+    f.controller.cancel()
+    处理({ data: new ArrayBuffer(1280) })
+
+    expect(f.ws().sent).toHaveLength(0)
+    expect(f.controller.droppedFrames()).toBe(0)
+  })
+})
+
+describe("下行事件", () => {
+  test("partial 更新预览；重复/乱序 seq 丢弃", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().下行({ type: "partial", stable_text: "我们要查", volatile_text: "一下", seq: 1 })
+    expect(f.调用.onPreview).toEqual([{ stable: "我们要查", volatile: "一下" }])
+
+    f.ws().下行({ type: "partial", stable_text: "旧", volatile_text: "", seq: 1 })
+    f.ws().下行({ type: "partial", stable_text: "旧", volatile_text: "", seq: 0 })
+    expect(f.调用.onPreview).toHaveLength(1)
+
+    f.ws().下行({ type: "partial", stable_text: "我们要查", volatile_text: "资金", seq: 2 })
+    expect(f.调用.onPreview).toHaveLength(2)
+    expect(f.调用.onPreview[1]).toEqual({ stable: "我们要查", volatile: "资金" })
+    expect(f.controller.state().phase).toBe("recording")
+
+    f.controller.cancel()
+  })
+
+  test("final 立即按原文插入一次；空串/纯空白/缺字段跳过", async () => {
+    const f = 建立()
+    await 到录音(f)
+
+    f.ws().下行({ type: "final", text: "我们要查一下。" })
+    f.ws().下行({ type: "final", text: "   " })
+    f.ws().下行({ type: "final", text: "" })
+    f.ws().下行({ type: "final" })
+
+    expect(f.调用.onFinal).toEqual(["我们要查一下。"])
+    expect(f.controller.state().phase).toBe("recording")
+
+    f.controller.cancel()
+  })
+
+  test("非法 JSON / 非对象 / 未知 type / stabilized 一律忽略，不改状态不插入", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 前 = f.controller.state()
+
+    f.ws().原始下行("不是 JSON")
+    f.ws().原始下行(JSON.stringify([1, 2]))
+    f.ws().原始下行(JSON.stringify({ type: "stabilized", text: "x" }))
+    f.ws().原始下行(JSON.stringify({ type: "speech_start" }))
+    f.ws().原始下行(JSON.stringify({ type: "speech_end" }))
+    f.ws().原始下行(JSON.stringify({ type: "未知事件", text: "x" }))
+    f.ws().原始下行(new ArrayBuffer(4))
+
+    expect(f.调用.onFinal).toEqual([])
+    expect(f.调用.onPreview).toEqual([])
+    expect(f.controller.state()).toEqual(前)
+
+    f.controller.cancel()
+  })
+
+  test("cancel 后到达的 final 被 epoch 丢弃", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 下行 = f.ws().onmessage!
+
+    f.controller.cancel()
+    下行({ data: JSON.stringify({ type: "final", text: "迟到的" }) })
+
+    expect(f.调用.onFinal).toEqual([])
+    expect(f.controller.state().phase).toBe("idle")
+  })
+
+  test("旧会话 epoch 的 final / 音频帧，在下一会话录音中也必须丢弃", async () => {
+    const f = 建立()
+    await 到录音(f)
+    const 旧ws = f.ws()
+    const 旧下行 = 旧ws.onmessage!
+    const 旧帧 = FakeWorkletNode.instances[0].port.onmessage!
+
+    f.controller.cancel()
+    expect(f.controller.state().phase).toBe("idle")
+
+    // 开第二个会话并进入 recording：此时 phase 已是 recording，只有 epoch 能拦住旧回调。
+    await 到录音(f)
+    const 新ws = f.ws()
+    expect(新ws).not.toBe(旧ws)
+    expect(FakeWorkletNode.instances.length).toBe(2)
+
+    旧下行({ data: JSON.stringify({ type: "final", text: "旧会话的尾巴" }) })
+    旧帧({ data: new ArrayBuffer(1280) })
+
+    expect(f.调用.onFinal).toEqual([])
+    expect(新ws.sent).toHaveLength(0)
+    expect(f.controller.droppedFrames()).toBe(0)
+
+    f.controller.cancel()
+  })
+})
+
+describe("资源释放与 epoch", () => {
+  test("cancel 不发 input_done；track/ctx/WS 各停一次，重复 cancel 幂等", async () => {
+    // 计时器 spy 要在握手开始前装上：open 时清握手超时、收尾时清计时器，各一次。
+    const 清间隔 = vi.spyOn(globalThis, "clearInterval")
+    const 清超时 = vi.spyOn(globalThis, "clearTimeout")
+    const f = 建立()
+    await 到录音(f)
+    const socket = f.ws()
+
+    f.controller.cancel()
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(socket.sent).toEqual([])
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+    expect(socket.closeCalls).toBe(1)
+
+    f.controller.cancel()
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.上下文[0].关闭次数).toBe(1)
+    expect(socket.closeCalls).toBe(1)
+    // 握手定时器与计时器各清一次。
+    expect(清间隔).toHaveBeenCalledTimes(1)
+    expect(清超时).toHaveBeenCalledTimes(1)
+
+    清间隔.mockRestore()
+    清超时.mockRestore()
+  })
+
+  test("requesting_permission 阶段 cancel：迟到的授权结果停 track，不建 WS", async () => {
+    const f = 建立({ deferMedia: true })
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("requesting_permission")
+
+    f.controller.cancel()
+    expect(f.controller.state().phase).toBe("idle")
+
+    f.解开授权()
+    await 排空()
+
+    expect(f.轨道.停止次数).toBe(1)
+    expect(f.调用.createWebSocket).toBe(0)
+    expect(f.controller.state().phase).toBe("idle")
+  })
+
+  test("connecting 阶段 cancel：关 WS、状态回 idle", async () => {
+    const f = 建立()
+    f.controller.toggle()
+    await 排空()
+    const socket = f.ws()
+
+    f.controller.cancel()
+    expect(f.controller.state().phase).toBe("idle")
+    expect(socket.closeCalls).toBe(1)
+  })
+
+  test("state() 返回快照：外部改动不影响内部状态", () => {
+    const f = 建立()
+    const 快照 = f.controller.state()
+    快照.phase = "recording"
+
+    expect(f.controller.state().phase).toBe("idle")
+  })
+
+  test("elapsedMs 从进入 recording 起算，finalizing 期间继续，清理后归零", async () => {
+    vi.useFakeTimers()
+    try {
+      let 时钟 = 1000
+      const f = 建立({ now: () => 时钟 })
+      await 到录音(f)
+      expect(f.controller.elapsedMs()).toBe(0)
+
+      时钟 = 3500
+      vi.advanceTimersByTime(1000)
+      expect(f.controller.elapsedMs()).toBe(2500)
+
+      f.controller.toggle()
+      expect(f.controller.state().phase).toBe("finalizing")
+      时钟 = 4500
+      vi.advanceTimersByTime(1000)
+      expect(f.controller.elapsedMs()).toBe(3500)
+
+      f.ws().下行({ type: "session.closed" })
+      expect(f.controller.state().phase).toBe("idle")
+      expect(f.controller.elapsedMs()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
