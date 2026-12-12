@@ -680,6 +680,7 @@ export const dict = {
   "home.sessions.group.older": "Older",
   "home.providerTip": "Connect to 75+ providers to use other models, including Claude, GPT, Gemini, etc",
 
+  "session.common.menu": "Common",
   "session.tab.session": "Session",
   "session.tab.review": "Review",
   "session.tab.context": "Context",

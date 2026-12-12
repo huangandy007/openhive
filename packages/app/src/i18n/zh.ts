@@ -755,6 +755,7 @@ export const dict = {
   "home.sessions.group.older": "更早",
   "home.providerTip": "连接 75 个以上的提供商，使用包括 Claude、GPT、Gemini 在内的更多模型",
 
+  "session.common.menu": "常用",
   "session.tab.session": "会话",
   "session.tab.review": "审查",
   "session.tab.context": "上下文",

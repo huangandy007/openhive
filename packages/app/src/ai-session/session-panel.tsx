@@ -9,6 +9,7 @@ import { createPromptInputV2Controller } from "@opencode-ai/session-ui/v2/prompt
 import { insertPromptInputText } from "@opencode-ai/session-ui/v2/prompt-input/insert"
 import { createPromptInputV2Store } from "@opencode-ai/session-ui/v2/prompt-input/store"
 import { createAutoScroll } from "@opencode-ai/ui/hooks"
+import { MenuV2 } from "@opencode-ai/ui/v2/menu-v2"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
@@ -22,7 +23,7 @@ import { createVoiceController } from "./voice/controller"
 import { createVoiceInsertQueue } from "./voice/insert-queue"
 import { 浏览器语音依赖, type VoiceRuntimeDeps } from "./voice/support"
 import type { VoiceState } from "./voice/types"
-import { projectCapabilities } from "./projection"
+import { projectCapabilities, type ProjectedCard } from "./projection"
 import { 可列出的会话 } from "./session-actions"
 import { SessionNav, type 可索引的一轮 } from "./session-nav"
 import { 会话重命名输入 } from "./session-rename"
@@ -867,6 +868,17 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   const 取正文 = () => controller.value()
 
   /**
+   * 选中一张常用卡（025 T016 / US4）——**卡片行与「常用」菜单共用这一条出口**。
+   *
+   * 落点仍是状态机自己那条程序化改文的道：`input.changed` ⇒ `draft.setText`（卡片行一直这么写）。
+   * 菜单项**不另写**「直接写草稿」：`dispatch` 除了改文还会把 interaction state 一并归位
+   * （例如已开着的 `/` 弹层），直写会漏掉这一半——两条入口就此分家（`LEARNINGS #002-06`：
+   * 同一个动作不要两处各写一份）。
+   */
+  const 选中常用卡 = (卡: ProjectedCard) =>
+    controller.dispatch({ type: "input.changed", value: 卡.prompt })
+
+  /**
    * 一颗技能快捷按钮（021）。
    *
    * 点击与「拖技能卡进来」走**同一个出口** `发送到会话(技能句子(name))`——插在光标处、
@@ -1072,11 +1084,14 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
               卡的句子了。§4.7.1 给的判据本就是**相等**（「输入框里那句话来自这张卡」）。
               ⇒ 它是 `controller.value()`（读 store 的响应式表达式），不是 `createSignal`。
               代价是「一改就掉」——§4.7.1 那句 ⚠️ 点名的就是它，本处按设计原文落地。 */}
-        <CommonCards
-          cards={props.projection.common}
-          activePrompt={controller.value()}
-          onPick={(卡) => controller.dispatch({ type: "input.changed", value: 卡.prompt })}
-        />
+        {/* 025 T016（US4）：卡片行与下面的「常用」菜单**互斥**，判据只有一个——有没有轮次。
+            新会话（0 轮）还没有「常用」可言，卡片平铺在最顺手的位置；一旦有了轮次，
+            那一行常驻卡片就挤占消息流，收进 `session-tools` 右端的「常用」菜单。
+
+            ⚠️ `onPick` 与菜单项共用 `选中常用卡`（`#002-06`：同一个动作只有一处实现）。 */}
+        <Show when={轮次().length === 0}>
+          <CommonCards cards={props.projection.common} activePrompt={controller.value()} onPick={选中常用卡} />
+        </Show>
 
         {/* oxlint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- 这两条只对 **DOM 元素上的 JSX 事件属性**生效，而 `onClick` 在这里不是「点击动作」、是**观察**（`handleInteraction` 内部只在 `window.getSelection()` 非空时才 `stop()`，即「用户正在选文本 ⇒ 别再抢他的视野」），**没有**可键盘触发的动作，补一个空 `onKeyDown` 只是哄门。上游把同一个回调挂在 `<ScrollView onClick>`（组件）上、经 `{...rest}` 落到 div —— DOM 形状与这里逐字相同，只是 jsx-a11y **看不见跨组件的那一跳**，所以上游不报。我们用的是裸 div，报得对，故按本仓 `oxlint-disable-next-line -- 理由` 的惯例据实标注（`LEARNINGS #001-05` 同族：门的判据要据实，别为了让门闭嘴去改行为）。 */}
         {/* 2026-10-08 用户裁定：内容区左右各留 **16px**（`px-4`）。
@@ -1299,6 +1314,36 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
                 <For each={其余()}>{(技能) => 画技能钮(技能)}</For>
               </div>
             )}
+          </Show>
+          {/* 025 T016（US4）：有轮次之后，常用卡片收进这一行右端的「常用」菜单。
+              浮层用原生 `MenuV2`（同 `instruction-cards.tsx` 的溢出菜单），不另造一套浮层规格。
+
+              ⚠️ 与卡片行**互斥**（判据同一个 `轮次()`）：0 轮时这里一颗钮都不渲染，
+              ≥1 轮时卡片行整段不渲染。两颗入口若同时出现，用户会看到两份「常用」。
+              ⚠️ 键盘可达走原生 `MenuV2.Trigger`（渲染成 `<button>`，Enter / Space 由 Kobalte 接）；
+              关闭后焦点归还同样由 Kobalte 的 `DropdownMenuContent.onCloseAutoFocus` 负责
+              （组件测试里 `Presence` 不摘节点，见 `LEARNINGS #005-29`，焦点归还归真栈验）。 */}
+          <Show when={轮次().length > 0}>
+            <MenuV2>
+              <MenuV2.Trigger
+                data-slot="common-menu"
+                aria-label={language.t("session.common.menu")}
+                class="ml-auto shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+              >
+                {language.t("session.common.menu")}
+              </MenuV2.Trigger>
+              <MenuV2.Portal>
+                <MenuV2.Content>
+                  <For each={props.projection.common}>
+                    {(卡) => (
+                      <MenuV2.Item data-slot="common-menu-item" onSelect={() => 选中常用卡(卡)}>
+                        {卡.label}
+                      </MenuV2.Item>
+                    )}
+                  </For>
+                </MenuV2.Content>
+              </MenuV2.Portal>
+            </MenuV2>
           </Show>
           </div>
         </Show>

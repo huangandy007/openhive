@@ -1179,11 +1179,14 @@ describe("常用操作行 + 更多 skill 抽屉（T004 📥 / T006 📥 交来�
 
   const 投影 = (能力集: CapabilityManifest[]) => projectCapabilities(能力集, undefined)
 
+  // 025 T016（US4）：常用卡片只在 **0 轮**（新会话）渲染；≥1 轮收起为「常用」菜单
+  // （见下面 `常用卡片按轮次收起为「常用」菜单` 那组）。本组钉的是卡片**本身**的接线，
+  // 所以夹具用 0 轮——用 1 轮会连卡片都不渲染，红的样子与「接线坏了」分不开。
   const 摆好 = (能力集: CapabilityManifest[] = [造清单([通用两张卡])]) =>
     挂(() =>
       原语环境(() => (
         <SessionPanel
-          data={夹具数据()}
+          data={夹具数据(0)}
           directory="/tmp/openhive-test"
           sessionID="ses_1"
           projection={投影(能力集)}
@@ -1261,6 +1264,154 @@ describe("常用操作行 + 更多 skill 抽屉（T004 📥 / T006 📥 交来�
     宿主.querySelector<HTMLElement>('[aria-label="关闭更多 skill"]')!.click()
 
     expect(宿主.querySelector('[data-slot="skill-drawer"]')).toBeNull()
+  })
+})
+
+/**
+ * 常用卡片按轮次收起为「常用」菜单（025 T016 / US4）。
+ *
+ * 裁定（task-16-brief）：`轮次().length === 0`（新会话）⇒ 照旧渲染 `CommonCards`；
+ * `>= 1` ⇒ **不渲染**卡片行，改在 `session-tools` 这一行的右端渲染「常用」按钮 ＋ `MenuV2`
+ * 浮层。两者**互斥**——同一时刻只能有一个入口。
+ *
+ * 菜单项的出处与卡片**同一支**（`props.projection.common`），顺序与文字逐个对应；
+ * 选中走**同一条** `onPick` 路径（`input.changed`），不另写填充逻辑（`LEARNINGS #002-06`：
+ * 同一个判断/动作不要两处各写一份）。
+ *
+ * ⚠️ 浮层开合的判据按 `LEARNINGS #005-29`：Kobalte 的 `Presence` 等退场动画，而组件测试
+ * 没样式表 ⇒ 节点**永不摘除**。本组因此**不**断「菜单关了没有」，只断「开着时列出了什么」
+ * 与「选中后输入框里是什么」。
+ */
+describe("常用卡片按轮次收起为「常用」菜单（025 T016 / US4）", () => {
+  const 造能力 = (skill: string, name: string, cards: SkillCapability["cards"]): SkillCapability => ({
+    skill,
+    name,
+    description: "通用",
+    group: "业务研判",
+    cards,
+  })
+
+  /** 两张常用卡：选中**第二张**才能在实得值上把「填了第一张」与「填了那张」分开。 */
+  const 两张卡 = 造能力("analysis-common", "通用分析", [
+    { label: "资金穿透", prompt: "帮我做资金穿透", layer: "common" },
+    { label: "关系图谱", prompt: "帮我画关系图谱", layer: "common" },
+  ])
+  const 投影 = projectCapabilities([{ module: GENERIC_MODULE, capabilities: [两张卡] }], undefined)
+  const 卡文字 = ["资金穿透", "关系图谱"]
+  const 卡的句子 = ["帮我做资金穿透", "帮我画关系图谱"]
+
+  const 摆好 = (选项: { 轮次?: number; 内建?: 内建命令条[] } = {}) =>
+    挂(() =>
+      原语环境(() => (
+        <SessionPanel
+          data={夹具数据(选项.轮次 ?? 1)}
+          directory="/tmp/openhive-test"
+          sessionID="ses_1"
+          projection={投影}
+          斜杠内建命令={{ 选项: () => 选项.内建 ?? [], 执行: () => {} }}
+          模型控件={<button data-probe="模型控件">右栏这一颗</button>}
+          showReasoningSummaries={false}
+        />
+      )),
+    )
+
+  const 常用钮 = (宿主: HTMLElement) => 宿主.querySelector<HTMLElement>('[data-slot="common-menu"]')
+
+  /**
+   * 开「常用」菜单。
+   *
+   * ⚠️ **不能用 `.click()`**：Kobalte 的 Trigger 只在 `pointerdown`（主键、非 touch）时开
+   * （`dropdown-menu` 的 `MenuTrigger.onPointerDown`），`click` 那条分支只服务 touch。
+   * 同 `common-cards.test.tsx` 的 `开菜单`（那里已实测过一次）。
+   */
+  const 开菜单 = (钮: HTMLElement) =>
+    钮.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "" }))
+
+  /** 菜单项在 Portal 里（`document.body`），宿主里查不到——同 `common-cards.test.tsx` 的 `体槽`。 */
+  const 菜单项 = () => [...document.body.querySelectorAll<HTMLElement>('[data-slot="common-menu-item"]')]
+
+  /** Kobalte 的 Item 在 **`pointerup`（主键）**时选中（`menu-item-base` 的 `onPointerUp`）。 */
+  const 点菜单项 = (项: HTMLElement) =>
+    项.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0 }))
+
+  /** `/` 弹层里列出的建议条数（`useFilteredList` 底下是 `createResource`，要等一拍）。 */
+  const 建议数 = (宿主: HTMLElement) => 宿主.querySelectorAll("[data-suggestion-id]").length
+  const 歇 = () => new Promise((r) => setTimeout(r, 10))
+
+  test("0 轮（新会话）⇒ 照旧渲染常用卡片行，且**没有**「常用」按钮（两者互斥）", () => {
+    const 宿主 = 摆好({ 轮次: 0 })
+
+    expect(宿主.querySelectorAll('[data-slot="card-row"]').length).toBe(1)
+    expect(宿主.querySelectorAll('[data-slot="card"]').length).toBe(2)
+    // 反面：0 轮时不许同时出现菜单入口——互斥的另一半。
+    expect(常用钮(宿主) === null).toBe(true)
+  })
+
+  test("≥1 轮 ⇒ 卡片行不渲染，改成 `session-tools` 右端的「常用」按钮", () => {
+    const 宿主 = 摆好({ 轮次: 1 })
+
+    // 用布尔/计数比较，不用 `toBeNull()`（`LEARNINGS #013-12`：happy-dom 里它假绿过）。
+    expect(宿主.querySelectorAll('[data-slot="card-row"]').length).toBe(0)
+    expect(宿主.querySelectorAll('[data-slot="card"]').length).toBe(0)
+
+    const 钮 = 常用钮(宿主)
+    expect(钮 === null).toBe(false)
+    // 位置：就在输入框上方那一行里（`session-tools` 内）。
+    expect(宿主.querySelector('[data-slot="session-tools"] [data-slot="common-menu"]') === null).toBe(false)
+    // 键盘可达：原生 `<button>`（Tab 聚焦；Enter / Space 由 Kobalte Trigger 接）。
+    expect(钮!.tagName).toBe("BUTTON")
+    // 可见文字与可读名都走 i18n（en 侧 `Common`），不是硬编码中文字面量。
+    expect(钮!.textContent?.trim()).toBe("Common")
+    expect(钮!.getAttribute("aria-label")).toBe("Common")
+  })
+
+  test("键盘可达：焦点在「常用」按钮上按 Enter ⇒ 菜单打开并列出菜单项", () => {
+    const 宿主 = 摆好()
+
+    常用钮(宿主)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+
+    expect(菜单项().map((项) => 项.textContent)).toEqual(卡文字)
+  })
+
+  test("菜单项 = `projection.common` 的顺序与文字（与卡片一一对应）", () => {
+    const 宿主 = 摆好()
+
+    开菜单(常用钮(宿主)!)
+
+    expect(菜单项().map((项) => 项.textContent)).toEqual(卡文字)
+  })
+
+  test("选中菜单项 ⇒ 把**那一张**卡的句子填进输入框（读 DOM，不读 store）", () => {
+    const 宿主 = 摆好()
+
+    开菜单(常用钮(宿主)!)
+    expect(输入框里的话(宿主)).toBe("")
+
+    点菜单项(菜单项()[1])
+
+    // 点第二项：只点第一项时「填了第一张」与「填了任意一张」在实得值上分不开。
+    expect(输入框里的话(宿主)).toBe(卡的句子[1])
+  })
+
+  test("选中仍走 onPick 的 `input.changed` 路径：会经状态机顺手关掉已打 `/` 的弹层", async () => {
+    // 这一条是**变异探测器**：把菜单项点击改成 `草稿操作.setText(卡.prompt)` 直写草稿，
+    // 输入框里的字**一样**（dispatch 最终也是执行 `draft.setText`），唯一分得开的是
+    // 「经不经状态机」——`inputChanged` 会把非 `command-menu` 的 popover 关掉，直写不会。
+    const 宿主 = 摆好({ 内建: 内建夹具 })
+
+    打字(宿主, "/")
+    await 歇()
+    // 前置：弹层真开着（少了这条，「关掉了」在一个从没开过的实现上照样绿）。
+    expect(建议数(宿主) > 0).toBe(true)
+
+    开菜单(常用钮(宿主)!)
+    点菜单项(菜单项()[0])
+    await 歇()
+
+    expect(输入框里的话(宿主)).toBe(卡的句子[0])
+    // 走 `input.changed` ⇒ popover 被状态机置回 closed ⇒ 建议整段不在；
+    // 直写草稿不会碰 interaction state ⇒ 建议还挂着。
+    expect(建议数(宿主)).toBe(0)
   })
 })
 
@@ -1550,11 +1701,12 @@ describe("点指令卡 ＝ 填入一句话（T009 / FR-007；T004 📥 那一笔
     ],
   } satisfies SkillCapability
 
+  // 025 T016：卡片只在 0 轮（新会话）渲染；这里钉的是「点卡 ⇒ 填入」，所以夹具用 0 轮。
   const 摆好 = () =>
     挂(() =>
       原语环境(() => (
         <SessionPanel
-          data={夹具数据()}
+          data={夹具数据(0)}
           directory="/tmp/openhive-test"
           sessionID="ses_1"
           projection={projectCapabilities([造清单([两张卡])], undefined)}
