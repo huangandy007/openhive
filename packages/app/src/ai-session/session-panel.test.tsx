@@ -866,6 +866,26 @@ describe("会话行：新建与切换（FR-010 / 2026-10-07 裁定：做在右�
     expect(事件).toEqual(["切到 ses_2"])
   })
 
+  /**
+   * 2026-12-12 用户实报：「选择对应的会话后，下拉列表不收缩，让用户误认为还在跳转中」。
+   * 期望是**选中即收**——不等跳转完成（`onSelectSession` 只负责把 id 交出去，导航由调用方做）。
+   */
+  test("点列表里的一条 ⇒ 列表**立即**收起（不用再点一次 ▾）", () => {
+    const { 点, 宿主 } = 摆好()
+
+    点('[data-slot="session-toggle"]')
+    // 前置：真开着。少了这一条，「收起了」在一个从没展开过的实现上照样绿。
+    expect(宿主.querySelectorAll('[data-slot="session-option"]').length).toBe(2)
+
+    const 第二条 = 宿主.querySelectorAll<HTMLElement>('[data-slot="session-option"]')[1]
+    第二条.click()
+
+    // ⚠️ 断「不在」用**布尔比较**，不用 `toBeNull()`（`LEARNINGS #013-12`：happy-dom 里
+    // `toBeNull()` 在元素存在时也通过过）。选项个数是第二条同等判据。
+    expect(宿主.querySelector('[data-slot="session-list"]') === null).toBe(true)
+    expect(宿主.querySelectorAll('[data-slot="session-option"]').length).toBe(0)
+  })
+
   test("点「＋ 新会话」⇒ `onNewSession` 被调（且不误报成切换）", () => {
     const { 点, 事件 } = 摆好()
 

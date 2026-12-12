@@ -864,7 +864,13 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
                 <button
                   data-slot="session-option"
                   class="flex w-full min-w-0 cursor-pointer items-center rounded-md px-2 py-1 text-start text-[13px] text-v2-text-text-base hover:bg-v2-overlay-simple-overlay-hover"
-                  onClick={() => props.onSelectSession?.(会话.id)}
+                  onClick={() => {
+                    // 选中即收起（2026-12-12 用户实报：不收起会让用户误以为还在跳转）。
+                    // 先收再交出去：`onSelectSession` 只负责改路由，本组件不重挂
+                    // ⇒ 不收这一下，列表会一直停在展开态。
+                    set展开(false)
+                    props.onSelectSession?.(会话.id)
+                  }}
                 >
                   <span class="min-w-0 truncate">{会话.title}</span>
                 </button>
