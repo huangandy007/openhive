@@ -1,6 +1,6 @@
 # 025 语音转写 · TDD 证据与 FR↔用例矩阵
 
-**Date**: 2026-12-13 | **Worktree**: `D:\project\study\openhive\openhive\.claude\worktrees\025-voice-transcription` | **基线**: `c5c4366983`
+**Date**: 2026-12-13 | **Worktree**: `D:\project\study\openhive\openhive\.claude\worktrees\025-voice-transcription` | **基线**: 分叉点 `c5bcdec81c`；修复波次基 `99874f3c3e`（本文件落盘时的 HEAD 是 `c5c4366983`，不是代码基线）
 
 ## 1. 目的、范围与纪律
 
@@ -15,7 +15,7 @@
 ## 2. FR↔用例矩阵
 
 > 类型：单测 / 组件 / e2e / 静态（`assert-assets.ts`）/ 运行期。  
-> 「本次可复核结果」取自 2026-12-13 本 worktree 的门禁实跑：网关 53 pass、session-ui 33 pass、app 纯逻辑 131 pass、app 组件 162 pass、e2e 11 passed、assert-assets 134 项通过、typecheck EXIT 0。  
+> 「本次可复核结果」取自 2026-12-13 本 worktree 的门禁实跑：网关 53 pass、session-ui 33 pass、app 纯逻辑 131 pass（560 expect）、app 组件 162 pass、e2e 11 passed、assert-assets 134 项通过、typecheck EXIT 0。  
 > 静态断言的「通过」指 `bun deploy/voice/assert-assets.ts` 的 134 项全过；运行期行为仍按「未跑」记录。
 
 | FR | 实现位置 | 代表用例 / 静态断言（标题 + file:line） | 类型 | 本次可复核结果 | 备注 |
@@ -166,7 +166,7 @@ cd packages/session-ui && timeout 300 bun test src/v2/components/prompt-input
 cd packages/app && timeout 300 bun test --conditions=solid \
   --path-ignore-patterns="**/*.test.tsx" --preload ./happydom.ts \
   src/ai-session/voice src/i18n/voice.test.ts src/auth/gateway.test.ts
-# 实得：131 pass / 0 fail / 541 expect / 6 files
+# 实得（收口后复跑）：131 pass / 0 fail / 560 expect / 6 files
 
 # 4) app 组件（session-panel + 麦克风按钮 + 预览带）
 cd packages/app && timeout 300 bun test --conditions=browser \
@@ -179,7 +179,7 @@ cd packages/app && timeout 300 bun test --conditions=browser \
 # 5) 假麦克风 e2e
 cd packages/app && E2E_BROWSER="C:/Users/Administrator/AppData/Local/ms-playwright/chromium-1234/chrome-win64/chrome.exe" \
   PLAYWRIGHT_PORT=3011 timeout 600 bunx playwright test --project=chromium-voice
-# 实得：11 passed (32.2s)；日志中的 ECONNREFUSED 127.0.0.1:4096 是各 spec 自己 mock 后端的既有噪声
+# 实得（收口后复跑）：11 passed (33.0s)；日志中的 ECONNREFUSED 127.0.0.1:4096 是各 spec 自己 mock 后端的既有噪声
 
 # 6) 部署静态断言
 timeout 120 bun deploy/voice/assert-assets.ts
@@ -193,6 +193,35 @@ cd packages/app && timeout 300 bun run typecheck
 
 ## 6. 已知缺口与说明
 
-- e2e 使用 Playwright `routeWebSocket` 假后端 + mock `/openhive/auth/me`，只验证前端契约；真网关 cookie/`openhive_uid` → nginx `_auth` → WS 升级 → 真 STT 协议无自动化证据（目标机人工/冒烟）。
+- e2e 使用 Playwright `routeWebSocket` 假后端 + mock `/openhive/auth/me`，只验证前端契约；真网关 cookie/`openhive_uid` → nginx `_auth` → WS 升级 → 真 STT 协议无自动化证据（目标机人工/冒烟）。收口后 e2e 已额外断言**二进制音频帧真的上行**（首帧 `byteLength === 1280`），但帧内容是假麦克风信号，不证明 STT 识别质量。
 - FR-070 的「保留文字并可复制」已有队列保留与提示文案，但界面暂无复制出口；按终审裁定 park 为后续增强。
 - FR-049/050/051/052/053/058/059/061 的「通过」是**静态配置/资产断言**，不等于运行期行为已覆盖；行为项仍见例外清单或备注。
+
+## 7. 收口修复（2026-12-13，评审 I-1 / I-2 与 Minor）
+
+### 7.1 e2e 二进制帧断言挖出真实缺陷（Critical）
+
+- **现象**：给 e2e 假后端加「记录二进制帧」后，场景 1 在真 Chromium 里等 15s 收不到任何帧：
+  `expect(received).toBe(expected) // Expected: 1280 / Received: undefined / Timeout 15000ms exceeded`。
+- **根因（实测）**：`controller.ts` 的 `startCapture` 建了 `createMediaStreamSource(media)`，但只做了
+  `node.connect(audio.destination)`，**从未 `source.connect(node)`**。录音图不闭环，AudioWorklet
+  的 `process()` 永远拿不到输入——UI 能进 recording，但一个音频字节都不上行。此前单测只断言
+  worklet 节点连了 destination，没断言源节点连了 worklet，故全绿。
+- **修复**：补 `source.connect(node)`（`controller.ts:464`）。
+- **红 → 绿**：
+  - 红：修复前 e2e 场景 1 失败（上引 15s 超时，`Received: undefined`）。
+  - 绿：修复后 `11 passed (33.0s)`。
+- **变异**：删掉 `source.connect(node)` ⇒ `controller.test.ts` **56 pass / 1 fail**（新增断言
+  「媒体源连接数 = 1 且连到 worklet 节点」红），恢复后 57 pass / 0 fail。
+- **单测守卫**：`controller.test.ts` 的 FakeContext 记录源节点 `connect`，用例断言
+  `媒体源[0].连接数 === 1` 且 `连到[0] === FakeWorkletNode.instances[0]`。
+
+### 7.2 其他收口项
+
+| 项 | 处理 | 验证 |
+|---|---|---|
+| AudioWorklet 探测兜底误判 insecure 环境 | 删除 `globalThis.AudioWorkletNode` 兜底，只认 `AudioContext.prototype.audioWorklet`；控制台原因从 `debug` 改 `info`（DevTools 默认可见） | 用例改成「全局 AudioWorkletNode 存在但原型无 audioWorklet ⇒ false」；变异「强制 return true」⇒ 14 pass / **1 fail** |
+| worklet 48k 跨 `process()` 余量 | 新增 15×128 量子用例：14 个不发（1792→597），第 15 个恰 640→1 帧 1280B | 变异「每次 process 重置重采样状态」⇒ 16 pass / **1 fail** |
+| tasks.md T018 勾选语义 | 改为「记录 M1 验收缺口（运行期未跑，不代表 M1 通过）」 | 文档核对 |
+| TDD 证据基线 SHA | 改为分叉点 `c5bcdec81c` + 修复波次基 `99874f3c3e`，并注明落盘 HEAD 不是基线 | 文档核对 |
+| spec 三处近似引文 | 统一为 zh 词典原文「语音服务繁忙，另一个窗口可能正在使用，请稍后重试」 | 文档核对 |

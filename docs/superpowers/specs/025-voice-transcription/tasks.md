@@ -101,7 +101,7 @@ Web 应用 + 侧车部署资产。仓库根 `D:\project\study\openhive\openhive`
 
 ## Phase 7: 收尾（跨故事）
 
-- [x] T018 执行 M1 验收并记录缺口，在 `docs/superpowers/specs/025-voice-transcription/quickstart.md` §3、`deploy/voice/README.md`（入：目标机（Linux+docker+nginx）、5–10 名试点账号；出：`check.sh` 11 项全过、5 路冒烟、一级/二级回滚演练通过、stt-server 容器无新增落盘文件且日志无转写文字（FR-030 抽检）、CER 盲测与 20/40 路压测记「未跑/M2」；红：任一项失败即非 0；绿：9 步 + 回滚全过）
+- [x] T018 记录 M1 验收缺口（**运行期未跑，不代表 M1 通过**）：在 `docs/superpowers/specs/025-voice-transcription/quickstart.md` §3、`deploy/voice/README.md`（入：目标机（Linux+docker+nginx）、5–10 名试点账号；出：`check.sh` 11 项全过、5 路冒烟、一级/二级回滚演练通过、stt-server 容器无新增落盘文件且日志无转写文字（FR-030 抽检）、CER 盲测与 20/40 路压测记「未跑/M2」；红：任一项失败即非 0；绿：9 步 + 回滚全过）。本机只落缺口表，运行期判据均待目标机执行，见 `quickstart.md §3.6`
 
 ---
 

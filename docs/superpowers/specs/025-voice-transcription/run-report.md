@@ -81,7 +81,7 @@
 | 20 / 40 路压测 | 无 32 核/64GB 目标硬件 | M2 |
 | 握手期 HTTP 429 的精确原因文案 | 浏览器 WS API 不暴露握手状态码；按契约给组合文案「语音服务繁忙，另一个窗口可能正在使用」并回 idle | 平台限制，已按契约处理 |
 | FR-070「已保留识别结果，可手动复制」的复制出口 | 失败段保留在内存队列并可下次重试，但界面暂无复制按钮/展示入口（终审 M4，按裁定 park） | 后续增强；当前文案已如实说明 |
-| e2e 真栈链路 | e2e 用 `routeWebSocket` 假后端 + mock `/openhive/auth/me`，只验证前端契约；真网关 cookie/`openhive_uid` → nginx `_auth` → WS 升级 → 真 STT 协议无自动化证据 | 目标机人工/冒烟验证 |
+| e2e 真栈链路 | e2e 用 `routeWebSocket` 假后端 + mock `/openhive/auth/me`，只验证前端契约；真网关 cookie/`openhive_uid` → nginx `_auth` → WS 升级 → 真 STT 协议无自动化证据。收口后 e2e 已断言**二进制音频帧真上行**（首帧 1280B），但声音是假麦克风信号，不证明识别质量 | 目标机人工/冒烟验证 |
 | 既有基线红 | `packages/app` `test:unit` 33 个 jsxDEV 假红；i18n parity 既有缺口（13 个 voice key + `session.common.menu` 未进其余 locale） | 非本 feature 引入 |
 
 `check.sh` 的假证据风险已在终审修复：第 7/8 项只有显式 `EXTERNAL_HOST=1` 才 PASS（否则 SKIP），第 10 项必须显式 `RATE_COOKIE_FILE`（不再回落 `COOKIE_FILE`）。
@@ -138,3 +138,6 @@
 | 本报告 §5/§9 与 tasks.md 勾选（本批 docs 提交） | `33b76aa` |
 | FR 追溯：测试标题/断言消息补 `[FR-XXX]`（不改断言与生产逻辑） | `ca6a7d2` |
 | TDD 证据与 72 条 FR↔用例矩阵（`evidence/tdd-evidence.md`） | `85cceeb` |
+| **收口（评审 I-1/I-2 + Minor）**：e2e 断言二进制音频帧；补 `source.connect(node)`（真 Chromium 抓到「录音图不闭环」Critical）；worklet 48k 跨调用用例；AudioWorklet 探测去掉 insecure 误判 + `console.info`；T018 口径、证据基线、spec 引文 | `5172fe0`（代码/测试）＋ 本条（文档） |
+
+> **收口后门禁复跑（2026-12-13）**：app 纯逻辑 **131 pass / 560 expect**；`controller.test.ts` **57 pass**；语音组件子集 **30 pass**；e2e **11 passed (33.0s)**；`packages/app` typecheck EXIT=0；改动文件 oxlint **0 errors / 26 warnings**（均为测试里的类型断言告警，仓库根基线 error 未新增）；`bun.lock` 无改动。收口新增的红/绿/变异记录见 `evidence/tdd-evidence.md §7`。
