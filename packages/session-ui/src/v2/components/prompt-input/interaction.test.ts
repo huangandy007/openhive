@@ -13,6 +13,7 @@ const { createPromptInputV2Controller } = await import("./interaction")
 
 setupGlobalDOM()
 afterAll(async () => {
+  mock.restore()
   await teardownGlobalDOM()
 })
 
