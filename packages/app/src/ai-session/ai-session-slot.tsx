@@ -18,6 +18,7 @@ import { 是案件项目 } from "@/workspace/case-overview"
 import { downloadSessionExport } from "@/utils/session-export"
 import { showToast } from "@/utils/toast"
 import { MANIFESTS } from "./capabilities"
+import { 右栏上下文用量 } from "./context-usage"
 import { 右栏模型控件 } from "./model-control"
 import { projectCapabilities } from "./projection"
 import { useProjectionModule } from "./projection-module"
@@ -374,7 +375,14 @@ function 右栏主体(props: { 源: 右栏源; enablement?: ProjectEnablement })
           showReasoningSummaries={设置.general.showReasoningSummaries()}
           // 底栏那颗钮：**原生那颗**（搜索 / 分组 / 滚动 / 管理模型），本组件只负责把它挂上。
           // 它自己从 `useLocal()` 里读「显示哪个、选中写哪」（`model-control.tsx` 文件头）。
-          模型控件={<右栏模型控件 />}
+          // 右侧跟一颗上下文用量环（2026-12-12 用户裁定 A＋D）：模型按**访问器**交进去，
+          // 这个 element 只建一次，传值会冻在挂载那一刻（`context-usage.tsx` 文件头）。
+          模型控件={
+            <>
+              <右栏模型控件 />
+              <右栏上下文用量 模型={() => local.model.current()} />
+            </>
+          }
           提醒入口={<CaseAlertEntryConnected />}
           // 案件快捷动作（2026-11-30 用户裁定：坐在输入框上方、替代「更多 skill」）。
           // 判据复用 `是案件项目`（唯一判据），清单走模块级信号——`undefined`（还没回来）⇒ 不给，
