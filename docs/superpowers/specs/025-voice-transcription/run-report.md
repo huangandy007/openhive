@@ -135,3 +135,4 @@
 | `wsThrow` 429/普通错误与 `buildWsUrl` http/https 单测 | `fc47112` |
 | check.sh SKIP ⇒ exit 2、验收口径同步、静态断言 134 项 | `9a28de9` |
 | spec 内部冲突裁定（US1-7/FR-052）与实现词典对齐 | `4142549` |
+| 本报告 §5/§9 与 tasks.md 勾选（本批 docs 提交） | `33b76aa` |
