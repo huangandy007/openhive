@@ -3,7 +3,8 @@ export * as OpenhiveVoiceProofread from "./voice-proofread"
 import { User } from "@opencode-ai/core/user"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
-import { generateText } from "ai"
+import type { SharedV2ProviderOptions } from "@ai-sdk/provider"
+import { generateText, type LanguageModel } from "ai"
 import { Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { InstanceStore } from "@/project/instance-store"
@@ -30,6 +31,14 @@ import { Provider } from "@/provider/provider"
  * ## 不记转写文字
  *
  * 审计口径只记元数据。本模块不写任何日志，也不把 `text` 拼进错误信息。
+ *
+ * ## 为什么对 deepseek 关思考（2026-12-14）
+ *
+ * 实测 75 秒录音的 245 字转写：`deepseek-flash` 默认开思考，校对一次产出
+ * 2748–3871 个 reasoning token，墙钟 9.1–14.5 秒；同一文本 `thinking disabled`
+ * 后 0.47–0.68 秒，编辑清单质量不降（真实转写 4/4 合格、25 例回归 24/25）。
+ * 慢的是思考 token（随文本长度增长），不是网络或路由（开销 22–45ms）。
+ * 只对 `providerID === "deepseek"` 发这个键：其他 provider 不认识的字段可能被拒。
  */
 
 /** 客户端契约（前端 `proofread-api.ts` 另写一份字面量，刻意不共享）。 */
@@ -245,6 +254,44 @@ function 读取体(request: HttpServerRequest.HttpServerRequest) {
   )
 }
 
+/** 生成器的接线子集：测试注入假生成器用，不照抄 `generateText` 的完整类型。 */
+export interface 生成请求 {
+  readonly model: unknown
+  readonly system: string
+  readonly prompt: string
+  readonly temperature: number
+  readonly abortSignal: AbortSignal
+  readonly maxRetries: number
+  readonly providerOptions?: SharedV2ProviderOptions
+}
+
+export type 文本生成器 = (请求: 生成请求) => Promise<{ text: string }>
+
+/** 真生成器：把接线子集交给 AI SDK。 */
+const 默认生成: 文本生成器 = async (请求) => {
+  const 结果 = await generateText({
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 语言模型由 Provider 解析，接缝只透传。
+    model: 请求.model as LanguageModel,
+    system: 请求.system,
+    prompt: 请求.prompt,
+    temperature: 请求.temperature,
+    abortSignal: 请求.abortSignal,
+    maxRetries: 请求.maxRetries,
+    ...(请求.providerOptions === undefined ? {} : { providerOptions: 请求.providerOptions }),
+  })
+  return { text: 结果.text }
+}
+
+/**
+ * deepseek 系列默认开思考。校对是逐字比对，思考 token 会随文本长度涨到几千
+ * （245 字实测 2748–3871 个，墙钟 9–15 秒）；关掉后同一文本 0.47–0.68 秒。
+ * 只对 `deepseek` 发这个键：其他 provider 不认识的字段可能被上游拒绝。
+ */
+function 推理选项(providerID: string): SharedV2ProviderOptions | undefined {
+  if (providerID !== "deepseek") return undefined
+  return { deepseek: { thinking: { type: "disabled" } } }
+}
+
 /**
  * 按请求带来的 `providerID/modelID` 取语言模型，并包成 `ModelCall`。
  *
@@ -253,12 +300,16 @@ function 读取体(request: HttpServerRequest.HttpServerRequest) {
  * **任何失败都返回 `undefined`**（包括解析期缺陷）：校对是增强，模型没配好不该让
  * 用户的口述报错。`catchCause` 而不是 `catch`——`InstanceState` 缺实例时是 die，
  * typed `catch` 接不住。
+ *
+ * `生成` 是测试接缝（默认即 AI SDK）；`maxRetries: 1`：默认 2 会让失败重试把最坏墙钟放大三倍。
  */
-function 建模型调用(
+export function 建模型调用(
   provider: Provider.Interface,
   providerID: string,
   modelID: string,
+  生成: 文本生成器 = 默认生成,
 ): Effect.Effect<ModelCall | undefined> {
+  const 选项 = 推理选项(providerID)
   return Effect.gen(function* () {
     const resolved = yield* provider.getModel(ProviderV2.ID.make(providerID), ModelV2.ID.make(modelID))
     return yield* provider.getLanguage(resolved)
@@ -266,12 +317,14 @@ function 建模型调用(
     Effect.map(
       (语言): ModelCall =>
         async (input) => {
-          const 结果 = await generateText({
+          const 结果 = await 生成({
             model: 语言,
             system: input.system,
             prompt: input.prompt,
             temperature: 0,
             abortSignal: AbortSignal.timeout(模型超时ms),
+            maxRetries: 1,
+            ...(选项 === undefined ? {} : { providerOptions: 选项 }),
           })
           return 结果.text
         },
