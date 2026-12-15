@@ -41,6 +41,27 @@ const api: CaseDetailApi = {
   confirmFieldAlias: async () => ({ kind: "error", message: "本用例不写别名" }),
 }
 
+const 冲突测试文件 = JSON.stringify({
+  version: 1,
+  project: "case-001",
+  records: [
+    {
+      id: "cf-0000000000000001",
+      key: "person:P001|状态|台账/人员台账.md#P001|P001 状态=嫌疑人|张三不涉案",
+      status: "待处理",
+      type: "结论矛盾",
+      confidence: "须处理",
+      new_side: { path: "研判/人员研判报告.md", location: "结论", quote: "张三不涉案" },
+      old_side: { path: "台账/人员台账.md", location: "P001", quote: "P001 状态=嫌疑人" },
+      evidence: ["Z-017"],
+      discovered_at: "2026-12-15T10:30:00+08:00",
+      operation: { kind: "person_report", label: "人员研判报告生成确认", session_id: null },
+      fingerprint: `sha256:${"a".repeat(64)}`,
+      resolution: null,
+    },
+  ],
+})
+
 describe("案件视图外壳", () => {
   test("路径解析不了 ⇒ 说「打不开这个视图」，不去猜是谁", () => {
     const host = mount(() => <CaseView path="case://p-1/other/x" api={api} />)
@@ -223,28 +244,8 @@ describe("案件视图外壳", () => {
   })
 
   test("冲突路径 ⇒ 不提供 CaseDetailApi 也能渲染冲突清单（FR-045/FR-027）", async () => {
-    const 文件 = JSON.stringify({
-      version: 1,
-      project: "case-001",
-      records: [
-        {
-          id: "cf-0000000000000001",
-          key: "person:P001|状态|台账/人员台账.md#P001|P001 状态=嫌疑人|张三不涉案",
-          status: "待处理",
-          type: "结论矛盾",
-          confidence: "须处理",
-          new_side: { path: "研判/人员研判报告.md", location: "结论", quote: "张三不涉案" },
-          old_side: { path: "台账/人员台账.md", location: "P001", quote: "P001 状态=嫌疑人" },
-          evidence: ["Z-017"],
-          discovered_at: "2026-12-15T10:30:00+08:00",
-          operation: { kind: "person_report", label: "人员研判报告生成确认", session_id: null },
-          fingerprint: `sha256:${"a".repeat(64)}`,
-          resolution: null,
-        },
-      ],
-    })
     const host = mount(() => (
-      <CaseView path="case://p-1/conflicts/all" 读文件={async () => ({ type: "text", content: 文件 })} />
+      <CaseView path="case://p-1/conflicts/all" 读文件={async () => ({ type: "text", content: 冲突测试文件 })} />
     ))
     await 等(() => host.querySelectorAll("[data-slot='case-conflict-item']").length === 1)
     expect(document.body.contains(host)).toBe(true)
@@ -254,6 +255,26 @@ describe("案件视图外壳", () => {
     expect(host.querySelector("[data-slot='case-conflict-item']")!.getAttribute("data-conflict-id")).toBe(
       "cf-0000000000000001",
     )
+  })
+
+  test("冲突路径 ⇒ 注入的 去会话 透传到按钮出口（无 api 分支；FR-027 修复轮 1）", async () => {
+    const 收到: Array<{ 文本: string; sessionId: string | null | undefined }> = []
+    const host = mount(() => (
+      <CaseView
+        path="case://p-1/conflicts/all"
+        读文件={async () => ({ type: "text", content: 冲突测试文件 })}
+        去会话={(文本, sessionId) => 收到.push({ 文本, sessionId })}
+      />
+    ))
+    await 等(() => host.querySelector("[data-slot='case-conflict-go-session']") !== null)
+    expect(host.querySelector("[data-slot='case-view-not-wired']") === null).toBe(true)
+    host.querySelector<HTMLButtonElement>("[data-slot='case-conflict-go-session']")!.click()
+    expect(收到).toEqual([
+      {
+        文本: "冲突 cf-0000000000000001：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）",
+        sessionId: null,
+      },
+    ])
   })
 
   test("冲突路径 ⇒ 不调用 CaseDetailApi，也不调用提醒 API（与提醒页独立；FR-045/FR-048）", async () => {

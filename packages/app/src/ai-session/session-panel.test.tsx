@@ -16,7 +16,7 @@ import { SessionPanel, type SessionPanelData } from "./session-panel"
 import { type 内建命令条 } from "./command-palette"
 import { GENERIC_MODULE, type CapabilityManifest, type SkillCapability } from "./capabilities"
 import { projectCapabilities } from "./projection"
-import { 取最近回复, 发送失败提示, 发送到会话, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
+import { 取最近回复, 发送失败提示, 发送到会话, 登记待预填, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
 import { 技能句子 } from "./skill-drop"
 import type { VoiceRuntimeDeps } from "./voice/support"
 import type { ProofreadApi, ProofreadOutcome } from "./voice/proofread-api"
@@ -2973,6 +2973,115 @@ describe("中栏发来的文本（接线盒那一头，2026-10-14）", () => {
 
     挂过的.pop()!() // 卸载这一棵
     expect(取最近回复()).toBeUndefined()
+  })
+})
+
+/**
+ * 真实 SessionPanel 生命周期下的跨会话一次性预填槽（026 T016 修复轮 1）。
+ *
+ * ⚠️ 旧用例手工 `订阅会话输入` 替身、`活着` 默认 `() => true`，绕开了真生命周期的两个事实：
+ * ① `session-panel.tsx` 在 setup 阶段订阅，此时根节点 ref 尚未赋值 ⇒ `活着()` 初始为 false；
+ * ② 非 keyed `<Show>` 切会话不会重跑订阅。修复靠微任务排空，让 setup 返回、ref 赋值、DOM
+ * 连接完成后再消费。这一组所以**必须挂真 SessionPanel**，否则修复拆掉也不红（`#008-02`）。
+ */
+describe("真实 SessionPanel 生命周期下的跨会话待预填槽（026 T016 修复轮 1）", () => {
+  const 会话键 = "c2VydmVy"
+  const 会话页 = (id: string) => `/server/${会话键}/session/${id}`
+  const 暂歇 = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+  const 摆真右栏 = (提交: string[]) =>
+    挂(() =>
+      原语环境(() => (
+        <SessionPanel
+          data={夹具数据()}
+          directory="/tmp/openhive-test"
+          sessionID="ses_1"
+          projection={空投影}
+          斜杠内建命令={{ 选项: () => [], 执行: () => {} }}
+          模型控件={<button data-probe="模型控件">右栏这一颗</button>}
+          showReasoningSummaries={false}
+          onSubmitPrompt={async (文本) => {
+            提交.push(文本)
+            return true
+          }}
+        />
+      )),
+    )
+
+  test("FR-027：先登记再挂真右栏 ⇒ 等微任务后输入框 DOM 真的出现预填，且无自动发送", async () => {
+    const 文本 = "冲突 cf-1：我选 ④ 非冲突（记误报）"
+    const 提交: string[] = []
+    登记待预填(文本, "ses_1", () => 会话页("ses_1"))
+    const 宿主 = 摆真右栏(提交)
+    expect(document.body.contains(宿主)).toBe(true)
+
+    await 暂歇()
+
+    expect(输入框里的话(宿主)).toBe(文本)
+    expect(提交).toEqual([])
+  })
+
+  test("FR-027：无收件口时首轮排空留槽，随后挂真右栏仍能消费（订阅也要排微任务）", async () => {
+    const 文本 = "冲突 cf-2：我选 ① 以新为准"
+    const 提交: string[] = []
+    登记待预填(文本, "ses_1", () => 会话页("ses_1"))
+    await 暂歇() // 此时无收件口：首轮排空不能丢槽
+
+    const 宿主 = 摆真右栏(提交)
+    await 暂歇()
+
+    expect(输入框里的话(宿主)).toBe(文本)
+    expect(提交).toEqual([])
+  })
+
+  test("FR-027：槽只消费一次 ⇒ 第二块真右栏收不到同一条预填", async () => {
+    const 文本 = "冲突 cf-3：我选 ② 以旧为准"
+    const 提交甲: string[] = []
+    const 提交乙: string[] = []
+    登记待预填(文本, "ses_1", () => 会话页("ses_1"))
+    const 宿主甲 = 摆真右栏(提交甲)
+    await 暂歇()
+    expect(输入框里的话(宿主甲)).toBe(文本)
+
+    const 宿主乙 = 摆真右栏(提交乙)
+    await 暂歇()
+    expect(输入框里的话(宿主乙) ?? "").toBe("")
+  })
+
+  test("FR-027：当前路由不是目标 ⇒ 不消费且清槽；之后回到目标也不补发", async () => {
+    const 文本 = "冲突 cf-4：我选 ③ 暂存待核实"
+    let 当前 = 会话页("ses_其他")
+    const 提交甲: string[] = []
+    const 提交乙: string[] = []
+    登记待预填(文本, "ses_1", () => 当前)
+    const 宿主甲 = 摆真右栏(提交甲)
+    await 暂歇()
+    expect(输入框里的话(宿主甲) ?? "").toBe("")
+    expect(提交甲).toEqual([])
+
+    当前 = 会话页("ses_1")
+    const 宿主乙 = 摆真右栏(提交乙)
+    await 暂歇()
+    expect(输入框里的话(宿主乙) ?? "").toBe("")
+    expect(提交乙).toEqual([])
+  })
+
+  test("FR-027：卸载不泄漏 ⇒ 卸载后微任务不写旧面板，之后新面板仍可消费", async () => {
+    const 文本 = "冲突 cf-5：我选 ④ 非冲突（记误报）"
+    const 提交旧: string[] = []
+    const 提交新: string[] = []
+    登记待预填(文本, "ses_1", () => 会话页("ses_1"))
+    const 旧宿主 = 摆真右栏(提交旧)
+    挂过的.pop()!() // 立即卸载这一棵（真生命周期：setup 已跑、ref 随后被摘）
+    await 暂歇()
+    expect(旧宿主.querySelector("[data-component='session-panel']") === null).toBe(true)
+    expect(输入框里的话(旧宿主) ?? "").toBe("")
+    expect(提交旧).toEqual([])
+
+    const 新宿主 = 摆真右栏(提交新)
+    await 暂歇()
+    expect(输入框里的话(新宿主)).toBe(文本)
+    expect(提交新).toEqual([])
   })
 })
 

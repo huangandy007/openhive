@@ -83,6 +83,8 @@ function setUp(
     空态?: JSX.Element
     /** 案件视图的数据源（`CenterContentProps.caseApi`）。不传 = 没这个 prop。 */
     案件api?: CaseDetailApi
+    /** 「去会话处理」出口（`CenterContentProps.去会话`）。不传 = 没这个 prop。 */
+    去会话?: (文本: string, sessionId?: string | null) => void
   } = {},
 ) {
   let center!: CenterTabs
@@ -98,6 +100,7 @@ function setUp(
         load={options.load}
         save={options.save}
         caseApi={options.案件api}
+        去会话={options.去会话}
         pageVisible={options.页面可见?.()}
         empty={options.空态}
       >
@@ -828,5 +831,44 @@ describe("中栏：case:// 伪路径走案件视图（计划 7 裁定 3）", () 
     for (let i = 0; i < 100 && host.querySelector("[data-component='timeline']") === null; i += 1)
       await 落定()
     expect(host.querySelector("[data-component='timeline']")).not.toBeNull()
+  })
+
+  test("冲突 tab ⇒ 注入的 去会话 透传到冲突清单按钮（无 caseApi；FR-027 修复轮 1）", async () => {
+    const 冲突文件 = JSON.stringify({
+      version: 1,
+      project: "case-001",
+      records: [
+        {
+          id: "cf-0000000000000001",
+          key: "person:P001|状态|台账/人员台账.md#P001|P001 状态=嫌疑人|张三不涉案",
+          status: "待处理",
+          type: "结论矛盾",
+          confidence: "须处理",
+          new_side: { path: "研判/人员研判报告.md", location: "结论", quote: "张三不涉案" },
+          old_side: { path: "台账/人员台账.md", location: "P001", quote: "P001 状态=嫌疑人" },
+          evidence: ["Z-017"],
+          discovered_at: "2026-12-15T10:30:00+08:00",
+          operation: { kind: "person_report", label: "人员研判报告生成确认", session_id: null },
+          fingerprint: `sha256:${"a".repeat(64)}`,
+          resolution: null,
+        },
+      ],
+    })
+    const 收到: Array<{ 文本: string; sessionId: string | null | undefined }> = []
+    const { host, 开 } = setUp({
+      load: async () => ({ type: "text", content: 冲突文件 }),
+      去会话: (文本, sessionId) => 收到.push({ 文本, sessionId }),
+    })
+    await 开({ module: "project", title: "冲突", path: "case://p-1/conflicts/all" })
+    for (let i = 0; i < 100 && host.querySelector("[data-slot='case-conflict-go-session']") === null; i += 1)
+      await 落定()
+    expect(host.querySelector("[data-slot='case-view-not-wired']") === null).toBe(true)
+    host.querySelector<HTMLButtonElement>("[data-slot='case-conflict-go-session']")!.click()
+    expect(收到).toEqual([
+      {
+        文本: "冲突 cf-0000000000000001：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）",
+        sessionId: null,
+      },
+    ])
   })
 })

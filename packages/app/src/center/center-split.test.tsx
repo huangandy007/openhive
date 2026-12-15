@@ -305,6 +305,70 @@ describe("CenterSplit", () => {
 
     区.removeAllRanges()
   })
+
+  test("分屏两栏的冲突 tab 都能拿到注入的 去会话（FR-027 修复轮 1）", async () => {
+    const 冲突文件 = JSON.stringify({
+      version: 1,
+      project: "case-001",
+      records: [
+        {
+          id: "cf-0000000000000001",
+          key: "person:P001|状态|台账/人员台账.md#P001|P001 状态=嫌疑人|张三不涉案",
+          status: "待处理",
+          type: "结论矛盾",
+          confidence: "须处理",
+          new_side: { path: "研判/人员研判报告.md", location: "结论", quote: "张三不涉案" },
+          old_side: { path: "台账/人员台账.md", location: "P001", quote: "P001 状态=嫌疑人" },
+          evidence: ["Z-017"],
+          discovered_at: "2026-12-15T10:30:00+08:00",
+          operation: { kind: "person_report", label: "人员研判报告生成确认", session_id: null },
+          fingerprint: `sha256:${"a".repeat(64)}`,
+          resolution: null,
+        },
+      ],
+    })
+    const 收到: Array<{ 文本: string; sessionId: string | null | undefined }> = []
+    function 现场() {
+      const center = useCenterTabs()
+      return (
+        <button
+          data-slot="备"
+          onClick={() => {
+            center.open({ module: "project", title: "冲突甲", path: "case://p-1/conflicts/all" }, 0)
+            center.open({ module: "project", title: "冲突乙", path: "case://p-2/conflicts/all" }, 1)
+            center.splitPane("左右")
+          }}
+        />
+      )
+    }
+    const 宿主 = mount(() => (
+      <CenterTabsProvider initialModule="project">
+        <现场 />
+        <CenterSplit
+          registry={空注册表}
+          load={async () => ({ type: "text", content: 冲突文件 })}
+          去会话={(文本, sessionId) => 收到.push({ 文本, sessionId })}
+        />
+      </CenterTabsProvider>
+    ))
+    宿主.querySelector<HTMLElement>("[data-slot='备']")!.click()
+    for (let i = 0; i < 100 && 宿主.querySelectorAll("[data-slot='case-conflict-go-session']").length < 2; i += 1)
+      await 歇一拍()
+    const 按钮们 = [...宿主.querySelectorAll<HTMLButtonElement>("[data-slot='case-conflict-go-session']")]
+    expect(按钮们.length).toBe(2)
+    按钮们[0]?.click()
+    按钮们[1]?.click()
+    expect(收到).toEqual([
+      {
+        文本: "冲突 cf-0000000000000001：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）",
+        sessionId: null,
+      },
+      {
+        文本: "冲突 cf-0000000000000001：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）",
+        sessionId: null,
+      },
+    ])
+  })
 })
 
 /**

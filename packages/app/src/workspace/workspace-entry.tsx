@@ -113,6 +113,12 @@ export interface WorkspaceEntryProps {
    */
   caseDetailApi?: CaseDetailApi
   /**
+   * 「去会话处理」出口（026 T016 修复轮 1）：由 `pages/layout-new.tsx` 用 Router 能力构造后注入，
+   * 本组件只转发，不读 Router（与 `caseDetailApi` 同一条注入纪律）。
+   * 省略 = 冲突清单裸挂 / 未接线时退回默认同会话预填。
+   */
+  去会话?: (文本: string, sessionId?: string | null) => void
+  /**
    * **项目这件事的数据源**（T018）：清单 / 新建 / 项目文件三条链都从它走。
    *
    * 同样由应用入口注入（`pages/layout-new.tsx` 传生产的那一个 `PROJECT_DATA`），**不在这里
@@ -2631,6 +2637,7 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
               load={props.loadFile}
               save={props.saveFile}
               caseApi={props.caseDetailApi}
+              去会话={props.去会话}
               pageVisible={props.routePageVisible?.() ?? true}
               empty={
                 <div

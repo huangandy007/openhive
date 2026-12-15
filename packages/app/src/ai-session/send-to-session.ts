@@ -29,6 +29,8 @@
  * 已经在做同一件事（中栏接线进 `@/ai-session/session-actions`）。
  */
 
+import { routeSessionID } from "./route-session"
+
 /** 一次最多能发多少行（用户 2026-10-14 拍板：50）。 */
 export const 行数上界 = 50
 
@@ -65,17 +67,60 @@ type 登记 = { readonly 写: 收件口; readonly 活着: 活着 }
 const 收件口们: 登记[] = []
 
 /**
- * 跨会话「去会话处理」的一次性待预填文本（026 T016）。
+ * 跨会话「去会话处理」的一次性待预填槽（026 T016 修复轮 1）。
  *
- * 导航到目标会话后右栏会重新登记收件口；文本不能当场写进当前（旧）会话，否则会串会话。
- * 槽只被**下一次可见的** `订阅会话输入` 消费一次并清空，以「替换」写入输入框、绝不自动发送。
- * 没有登记槽时，既有的订阅 / 发送默认行为逐字不变。
+ * 槽绑定**目标会话**与**当前路径解析器**：导航后右栏在 setup 阶段先订阅（此时根节点 ref
+ * 还没赋值 ⇒ `活着()` 初始是 false），同步消费会误判「没有会话」。故登记与订阅都只排队
+ * 一个微任务，等 setup 返回、ref 赋值、DOM 连接后再排空：
+ * - 当前路由会话 ≠ 目标会话 ⇒ 清槽并放弃（fail-closed，不串会话、不泄漏）；
+ * - 没有还活着的收件口（`没有会话`）⇒ 留槽，等下一次订阅 / 排空；
+ * - `ok:true` / `行数超限` ⇒ 清槽（超限不重试、不部分写入）；
+ * - 只以「替换」写入，绝不自动发送；没有槽时既有订阅 / 发送行为逐字不变。
  */
-let 待预填文本: string | undefined
+type 预填槽 = {
+  readonly 文本: string
+  readonly 目标会话: string
+  readonly 取当前路径: () => string
+}
 
-/** 登记一段待右栏下一次登记收件口时消费的预填文本（覆盖未消费的旧值）。 */
-export function 登记待预填(文本: string): void {
-  待预填文本 = 文本
+let 待预填槽: 预填槽 | undefined
+let 预填微任务已排 = false
+
+const 默认取当前路径 = (): string => (typeof window === "undefined" ? "" : window.location.pathname)
+
+/** 排一个去重的微任务，把槽按当前路由与收件口状态排空。 */
+function 排空待预填(): void {
+  if (待预填槽 === undefined || 预填微任务已排) return
+  预填微任务已排 = true
+  queueMicrotask(() => {
+    预填微任务已排 = false
+    const 槽 = 待预填槽
+    if (槽 === undefined) return
+    if (routeSessionID(槽.取当前路径()) !== 槽.目标会话) {
+      待预填槽 = undefined
+      return
+    }
+    const 结果 = 发送到会话(槽.文本, "替换")
+    if (结果.ok || 结果.原因 === "行数超限") {
+      待预填槽 = undefined
+      return
+    }
+    // 「没有会话」：保留槽，等下一次订阅 / 排空（右栏尚未挂上或正处于切换中）。
+  })
+}
+
+/**
+ * 登记一段待右栏下一次排空时消费的预填文本。
+ *
+ * 槽只保留一条：后登记覆盖旧值；同时绑定目标会话与当前路径解析器，避免串会话。
+ */
+export function 登记待预填(
+  文本: string,
+  目标会话: string,
+  取当前路径: () => string = 默认取当前路径,
+): void {
+  待预填槽 = { 文本, 目标会话, 取当前路径 }
+  排空待预填()
 }
 
 /**
@@ -103,16 +148,12 @@ export function 数行(文本: string): number {
 export function 订阅会话输入(收: 收件口 | undefined, 活着: 活着 = () => true): () => void {
   if (收 === undefined) {
     收件口们.length = 0
-    待预填文本 = undefined
+    待预填槽 = undefined
     return () => {}
   }
   const 登记项: 登记 = { 写: 收, 活着 }
   收件口们.push(登记项)
-  if (待预填文本 !== undefined && 活着()) {
-    const 文本 = 待预填文本
-    待预填文本 = undefined
-    发送到会话(文本, "替换")
-  }
+  排空待预填()
   return () => {
     const 位置 = 收件口们.indexOf(登记项)
     if (位置 >= 0) 收件口们.splice(位置, 1)

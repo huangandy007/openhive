@@ -1,6 +1,11 @@
 import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js"
-import { useLocation, useNavigate } from "@solidjs/router"
-import { 登记待预填 } from "@/ai-session/send-to-session"
+import {
+  发送到会话,
+  发送失败提示,
+  登记待预填,
+  type 发送结果,
+  type 写入方式,
+} from "@/ai-session/send-to-session"
 import { routeSessionID } from "@/ai-session/route-session"
 import { 会话路径 } from "@/ai-session/session-actions"
 import { 发到会话 } from "@/center/ask-ai"
@@ -14,6 +19,7 @@ import {
 } from "@/project/conflict-file"
 import { LOAD_PROJECT_FILE } from "@/project/openhive-file-loader"
 import { requireServerKey, sessionHref } from "@/utils/session-route"
+import { showToast } from "@/utils/toast"
 
 /**
  * 中栏「冲突」清单页（026-Knowledge-Conflict，`contracts/conflict-ui.md` §4）。
@@ -31,12 +37,63 @@ export interface ConflictsProps {
   readonly projectId: string
   /** `.conflicts.json` 读取能力（测试可注入；省略 = `LOAD_PROJECT_FILE`）。 */
   readonly 读文件?: LoadFileContent
-  /** 「去会话处理」出口（测试可注入；省略 = 默认同会话预填 / 跨会话导航＋一次性槽）。 */
+  /** 「去会话处理」出口（测试可注入；省略 = 默认同会话预填）。 */
   readonly 去会话?: (文本: string, sessionId?: string | null) => void
-  /** 当前路由路径（测试注入；省略 = Router location，裸挂时退回 window.location）。 */
-  readonly 当前路径?: () => string
-  /** 路由跳转（测试注入；省略 = Router navigate，裸挂时退回 history）。 */
-  readonly 导航?: (路径: string) => void
+}
+
+/**
+ * 「去会话处理」的生产出口依赖（026 T016 修复轮 1）。
+ *
+ * 工厂住在叶组件这一层，但**不碰 Router**：能读 Router 的那一层（`pages/layout-new.tsx`）
+ * 把 `取当前路径` / `导航` 算好传进来（与 `WorkspaceEntry` 的同名注入纪律一致）。
+ */
+export interface 去会话依赖 {
+  readonly 取当前路径: () => string
+  readonly 导航: (路径: string) => void
+  readonly 发送?: (文本: string, 方式: 写入方式) => 发送结果
+  readonly 登记?: (文本: string, 目标会话: string, 取当前路径: () => string) => void
+  readonly 提示?: (信息: string) => void
+}
+
+const 目标不可达提示 = "找不到目标会话，无法跳转"
+const 跳转失败提示 = "打开目标会话失败，请重试"
+
+/**
+ * 构造生产用的 `去会话` 出口：
+ * - 同会话 / 未指定目标 ⇒ 以「替换」写进当前输入框；失败经 `提示` 暴露，绝不丢 `ok:false`；
+ * - 目标不同 ⇒ 从当前路径推导目标会话地址；推不出就 fail-closed 提示，**绝不回落当前会话**；
+ * - 只有 `导航` 成功后才 `登记` 一次性预填槽（导航抛错不得留下槽）。
+ */
+export function 创建去会话(依赖: 去会话依赖): (文本: string, sessionId?: string | null) => void {
+  const 发送 = 依赖.发送 ?? 发送到会话
+  const 登记 = 依赖.登记 ?? 登记待预填
+  const 提示 = 依赖.提示 ?? showToast
+
+  return (文本, sessionId) => {
+    const 指定 = sessionId?.trim() || undefined
+    const 当前路径 = 依赖.取当前路径()
+    const 当前会话 = routeSessionID(当前路径)
+    const 目标会话 = 指定 ?? 当前会话
+
+    if (目标会话 === undefined || 目标会话 === 当前会话) {
+      const 结果 = 发送(文本, "替换")
+      if (!结果.ok) 提示(发送失败提示(结果.原因))
+      return
+    }
+
+    const 目标路径 = 目标会话地址(当前路径, 目标会话)
+    if (目标路径 === undefined) {
+      提示(目标不可达提示)
+      return
+    }
+    try {
+      依赖.导航(目标路径)
+    } catch {
+      提示(跳转失败提示)
+      return
+    }
+    登记(文本, 目标会话, 依赖.取当前路径)
+  }
 }
 
 /** 四个固定处理选项（文案逐字来自 `conflict-definition.json` `storage.choices`）。 */
@@ -63,8 +120,7 @@ function 目标会话地址(当前路径: string, 目标会话: string): string 
   if (段[1] !== "server" || !段[2]) return undefined
   try {
     return sessionHref(requireServerKey(段[2]), 目标会话)
-  } catch (错误) {
-    if (!(错误 instanceof Error) || !错误.message.includes("Invalid server route")) throw 错误
+  } catch {
     return undefined
   }
 }
@@ -86,20 +142,6 @@ export function Conflicts(props: ConflictsProps): JSX.Element {
   const [选择们, 设选择们] = createSignal<ReadonlyMap<string, 冲突选择>>(new Map())
   /** 版本号：换项目 / 重读时递增，晚到的旧回包不得覆盖当前结果。 */
   let 版本 = 0
-  /**
-   * 路由能力。中栏组件在测试里会裸挂（无 Router，`useLocation()` 会抛），故按仓内惯例
-   * （`center-content.tsx` 文件头）由 props 注入优先；生产在 Router 内才取 hooks 兜底。
-   */
-  let 路由路径源: (() => string) | undefined
-  let 路由导航: ((路径: string) => void) | undefined
-  try {
-    const location = useLocation()
-    const navigate = useNavigate()
-    路由路径源 = () => location.pathname
-    路由导航 = (路径) => navigate(路径)
-  } catch (错误) {
-    if (!(错误 instanceof Error) || !错误.message.includes("router primitives")) throw 错误
-  }
 
   createEffect(() => {
     const projectId = props.projectId
@@ -162,48 +204,13 @@ export function Conflicts(props: ConflictsProps): JSX.Element {
     return `冲突 ${条.id}：我选 ${选项文案(选择)}`
   }
 
-  const 取当前路径 = (): string => {
-    const 注入 = props.当前路径?.()
-    if (注入 !== undefined) return 注入
-    const 路由 = 路由路径源?.()
-    if (路由 !== undefined) return 路由
-    return typeof window === "undefined" ? "" : window.location.pathname
-  }
-
-  const 执行导航 = (路径: string): void => {
-    if (props.导航) {
-      props.导航(路径)
-      return
-    }
-    if (路由导航) {
-      路由导航(路径)
-      return
-    }
-    if (typeof window !== "undefined") window.history.pushState({}, "", 路径)
-  }
-
   const 去会话处理 = (条: 冲突记录): void => {
     const 文本 = 预填文本(条)
-    const 当前路径 = 取当前路径()
-    const 当前会话 = routeSessionID(当前路径)
-    const 指定会话 = 条.operation.session_id?.trim() || undefined
-    const 目标会话 = 指定会话 ?? 当前会话
-
     if (props.去会话) {
-      props.去会话(文本, 目标会话 ?? null)
+      props.去会话(文本, 条.operation.session_id?.trim() || null)
       return
     }
-
-    if (目标会话 !== undefined && 目标会话 !== 当前会话) {
-      const 目标路径 = 目标会话地址(当前路径, 目标会话)
-      if (目标路径 !== undefined) {
-        登记待预填(文本)
-        执行导航(目标路径)
-        return
-      }
-    }
-
-    // 同会话/无目标：只替换当前输入框草稿，绝不自动发送。
+    // 裸挂 / 测试未注入出口时退回默认通道：只替换当前输入框草稿，绝不自动发送。
     发到会话(文本, "替换")
   }
 

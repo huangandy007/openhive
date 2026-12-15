@@ -58,6 +58,8 @@ export interface CenterSplitProps {
   save?: SaveFileContent
   /** 案件视图（`case://`）的数据源（计划 7）。**两栏都给**：两栏都能开一个案件视图。 */
   caseApi?: CaseDetailApi
+  /** 「去会话处理」出口（026 T016 修复轮 1）。**两栏都给**：两栏都能开冲突清单。 */
+  去会话?: (文本: string, sessionId?: string | null) => void
   /** 调用方页面此刻可不可以露（同 `CenterContent`，只有左/上那一栏承载它）。 */
   pageVisible?: boolean
   /** 「页面不露、也没有激活 tab」时的替身（只有左/上那一栏用）。 */
@@ -128,6 +130,7 @@ export function CenterSplit(props: CenterSplitProps): JSX.Element {
             load={props.load}
             save={props.save}
             caseApi={props.caseApi}
+            去会话={props.去会话}
             pageVisible={props.pageVisible}
             empty={props.empty}
           >
@@ -188,6 +191,7 @@ export function CenterSplit(props: CenterSplitProps): JSX.Element {
               load={props.load}
               save={props.save}
               caseApi={props.caseApi}
+              去会话={props.去会话}
               empty={undefined}
             />
           </div>

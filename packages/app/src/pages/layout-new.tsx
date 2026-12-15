@@ -1,4 +1,4 @@
-import { useLocation } from "@solidjs/router"
+import { useLocation, useNavigate } from "@solidjs/router"
 import { createEffect, createSignal, Suspense, type ParentProps } from "solid-js"
 import { createStore } from "solid-js/store"
 // ⚠️ openhive 定制（006 修复）：这是要保留的定制 —— 合并上游时两侧都留着。
@@ -25,6 +25,10 @@ import { usePlatform } from "@/context/platform"
 // 「AI 会话改了中栏打开着的文件」⇒ 那张 tab 上打标记、点一下才换新。挂在**这一层**的
 // 理由（要 `useServerSDK()`，而 `WorkspaceEntry` 被测试裸挂、挂不了 provider）见那个模块的文件头。
 import { 监听会话改过 } from "@/center/session-edits-wiring"
+// 【保留的定制 · 同步上游时不要丢】（026 T016 修复轮 1）：「去会话处理」跨会话出口。
+// 本层是 Router owner（useLocation / useNavigate 都在这里），只把算好的能力注入叶组件，
+// 叶层 Conflicts 不读 Router。
+import { 创建去会话 } from "@/center/case-views/conflicts"
 // ⚠️ openhive 定制（2026-10-09 #3 设置迁到 rail）：这是要保留的定制 —— 合并上游时两侧都留着。
 // 图标栏底部「系统设置」那颗对话框的**动作在这里取**：`useSettingsDialog()` 要 `useParams()`
 // 与 `useDialog()`，只有**落在路由根之内**的这一层拿得到（`WorkspaceEntry` 被测试裸挂，读不了
@@ -73,6 +77,11 @@ export default function NewLayout(props: ParentProps) {
   // ⚠️ openhive 定制（006 修复）：这是要保留的定制。本组件落在 `Router` 的 `root` 之内（`app.tsx`），
   // 所以 `useLocation()` 在这里可用——与 `AiSessionSlot` 读的是同一个产地。
   const location = useLocation()
+  const navigate = useNavigate()
+  const 去会话 = 创建去会话({
+    取当前路径: () => location.pathname,
+    导航: (路径) => navigate(路径),
+  })
   // ⚠️ openhive 定制（2026-10-08 顶栏改造）：这是要保留的定制。
   // 顶栏那颗主页按钮的**语义直接借上游的**：`command.trigger("home.toggle")` 打的就是上游
   // `components/titlebar.tsx` 里 `command.register("titlebar-home", …)` 注册的那条（上游那颗按钮
@@ -209,6 +218,7 @@ export default function NewLayout(props: ParentProps) {
             projectData={PROJECT_DATA}
             loadFile={LOAD_PROJECT_FILE}
             saveFile={SAVE_PROJECT_FILE_带引用}
+            去会话={去会话}
             // ⚠️ openhive 定制（006 T008）：这是要保留的定制 —— 合并上游时两侧都留着。
             // 右栏（AI 会话）在这里挂进 `ThreePane` 的 `right` 槽（FR-010）。
             // **传访问器、不传元素**：内容要读的时候才创建、且创建在 `WorkspaceEntry` 自己建的

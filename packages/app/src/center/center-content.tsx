@@ -30,6 +30,11 @@ export interface CenterContentProps {
    */
   caseApi?: CaseDetailApi
   /**
+   * 「去会话处理」出口（026 T016 修复轮 1）：由 `layout-new.tsx` 用 Router 能力构造、经
+   * `WorkspaceEntry → CenterSplit` 透传；本组件只认值，不读 Router。
+   */
+  去会话?: (文本: string, sessionId?: string | null) => void
+  /**
    * 这一份内容区属于哪一栏（`0` 左/上、`1` 右/下）。
    *
    * 省略 ＝ `0`：与引入本 prop 之前**逐字同行为**（那时中栏只有一栏）。
@@ -260,6 +265,7 @@ export function CenterContent(props: ParentProps<CenterContentProps>) {
                 path={current.path}
                 api={props.caseApi}
                 读文件={props.load}
+                去会话={props.去会话}
                 open={(输入, 选项) => {
                   const 本栏 = props.pane ?? 0
                   const 目标栏 =

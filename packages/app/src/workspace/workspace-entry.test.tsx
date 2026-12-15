@@ -4510,6 +4510,60 @@ describe("右栏（AI 会话）接进工作台（FR-010 出参）", () => {
 
     expect(host.querySelector("[data-slot='three-pane-right']")?.textContent).toBe("project")
   })
+
+  test("注入的 去会话 透传到中栏冲突 tab 的按钮出口（FR-027 修复轮 1）", async () => {
+    const 冲突文件 = JSON.stringify({
+      version: 1,
+      project: "case-001",
+      records: [
+        {
+          id: "cf-0000000000000001",
+          key: "person:P001|状态|台账/人员台账.md#P001|P001 状态=嫌疑人|张三不涉案",
+          status: "待处理",
+          type: "结论矛盾",
+          confidence: "须处理",
+          new_side: { path: "研判/人员研判报告.md", location: "结论", quote: "张三不涉案" },
+          old_side: { path: "台账/人员台账.md", location: "P001", quote: "P001 状态=嫌疑人" },
+          evidence: ["Z-017"],
+          discovered_at: "2026-12-15T10:30:00+08:00",
+          operation: { kind: "person_report", label: "人员研判报告生成确认", session_id: null },
+          fingerprint: `sha256:${"a".repeat(64)}`,
+          resolution: null,
+        },
+      ],
+    })
+    const 收到: Array<{ 文本: string; sessionId: string | null | undefined }> = []
+    const 打开冲突 = () => {
+      const center = useCenterTabs()
+      return (
+        <button
+          data-slot="开冲突"
+          onClick={() => center.open({ module: "project", title: "冲突", path: "case://p-1/conflicts/all" })}
+        >
+          冲突
+        </button>
+      )
+    }
+    const host = mount(() => (
+      <WorkspaceEntry
+        loadFile={async () => ({ type: "text" as const, content: 冲突文件 })}
+        去会话={(文本, sessionId) => 收到.push({ 文本, sessionId })}
+        right={() => <打开冲突 />}
+      >
+        中栏
+      </WorkspaceEntry>
+    ))
+    host.querySelector<HTMLButtonElement>("[data-slot='开冲突']")!.click()
+    for (let i = 0; i < 100 && host.querySelector("[data-slot='case-conflict-go-session']") === null; i += 1)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    host.querySelector<HTMLButtonElement>("[data-slot='case-conflict-go-session']")!.click()
+    expect(收到).toEqual([
+      {
+        文本: "冲突 cf-0000000000000001：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）",
+        sessionId: null,
+      },
+    ])
+  })
 })
 
 /**
