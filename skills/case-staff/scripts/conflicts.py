@@ -1,22 +1,17 @@
-"""专案侧知识冲突 CLI（feat 026，T004：候选抽取模式）。
+"""专案侧知识冲突 CLI（feat 026，T004 候选抽取 + T005 判定期）。
 
-本文件只实现 ``conflicts.py check`` 的 **无 judgments** 候选期：
-- 纯标准库、零 LLM、零网络、纯规则确定性；
-- 从现有专案结构化台账（P/A/E/Z/D/L/T/V/O/M、案件信息阶段看板）与
-  已定稿结论文档（``研判/`` 下已证实/已排除文档、已有人员研判报告）抽取旧侧原文；
-- 材料原文只作为只读证据引用，不作为旧侧权威来源；
-- 权威序：结构化台账 > 已定稿结论文档 > 材料原文；
-- 硬属性（身份/状态/身份证号/金额/时间/文号）在 facts 给出结构化新值且旧侧可机械
-  比对时直接产出 ``mode="hard"`` + ``hard={type,confidence,reason}``；``facts`` 中
-  每个非空硬属性都参与机械比对（不只当前 ``attribute``），按属性稳定排序产出 hard
-  候选；其余产出 ``mode="semantic"`` 交会话 AI 判定；
-- 不带 judgments 时不创建、不读取判定、不写 ``.conflicts.json``（候选期零写入）。
+本文件实现 ``conflicts.py check`` 的两个阶段：
+- 无 ``--judgments``：候选期（纯标准库、零 LLM、零网络、纯规则确定性；抽取旧侧，
+  硬属性产出 ``mode="hard"``，其余产出 ``mode="semantic"``；不写 ``.conflicts.json``）；
+- 带 ``--judgments``：判定期（按固定结构与候选匹配校验 AI 判定，合并硬冲突与合法
+  语义记录，按存储契约处理指纹抑制/待核实闭环/幂等，单文件原子写 ``.conflicts.json``
+  并输出 ``session_block`` / ``receipt``）。
 
 契约见 ``docs/superpowers/specs/026-knowledge-conflict/contracts/conflict-cli.md``、
 ``contracts/conflict-json.md`` 与 ``data-model.md``。口径全部读
 ``scripts/lib/conflict_definition.json`` 薄副本，不另写受控状态字面量。
 
-契约未写明的实现细节（最小确定性方案，详见 task-4-report.md）：
+契约未写明的实现细节（最小确定性方案，详见 task-4-report.md / task-5-report.md）：
 - ``compared_count`` 等于输入 ``items`` 条数；
 - 每条候选 ``candidate_id`` = ``cp-`` + sha256(project|anchor|attribute|mode|
   old_path#old_location|new_path#new_location|normalize(old_quote)|
@@ -27,6 +22,9 @@
   ``attribute`` 未命中硬冲突时再按需产出一条 semantic 候选（``attribute`` 为硬属性
   且 facts 已机械判定相等时不产 semantic，避免误报）；输出候选顺序为同一 item 内
   hard 候选按属性稳定排序、其后 semantic 候选；
+- 判定期：判定逐条校验，非法条目写入顶层 ``warnings``（含下标与 reject rule）并丢弃，
+  其余继续；匹配按 ``candidates`` 顺序遍历、每条候选取首个未消费的完整匹配判定，
+  每条判定最多生成一条记录；记录双方 quote 始终使用候选原文，不生成真伪结论；
 - 输出候选顺序即输入 items 顺序；同一命令内复用已加载 definition，``_norm`` 不再
   每次重读定义文件。
 
@@ -35,6 +33,7 @@
 """
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -65,6 +64,13 @@ _FINALIZED_STATUSES = ("已证实", "已排除")
 _CJK_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _ACTIVE_DEFINITION = None
+_OPERATION_LABELS = {
+    "oral_entry": "口述入账确认",
+    "z_d": "材料摘录与文书登记确认",
+    "person_report": "人员研判报告生成确认",
+    "closeout_plan": "收口清单确认",
+    "stage_board": "阶段看板核对确认",
+}
 _RAW_ENTITY_KINDS = (
     "身份证",
     "idcard",
@@ -163,6 +169,7 @@ def _build_parser():
     check.add_argument("--root", required=True)
     check.add_argument("--operation", required=True)
     check.add_argument("--input", required=True)
+    check.add_argument("--judgments")
     check.add_argument("--dry-run", action="store_true")
     check.add_argument("--project")
     check.add_argument("--operator")
@@ -188,14 +195,14 @@ def _write_stdout(payload):
         stream.flush()
 
 
-def _emit_success(data):
+def _emit_success(data, warnings=None):
     _write_stdout(
         {
             "ok": True,
             "code": "ok",
             "message": "",
             "data": data,
-            "warnings": [],
+            "warnings": list(warnings or []),
             "errors": [],
         }
     )
@@ -918,6 +925,463 @@ def _candidates_for_item(
 
 
 # --------------------------------------------------------------------------- #
+# 判定期（--judgments）
+# --------------------------------------------------------------------------- #
+
+
+def _judgment_warning(index, rule, detail):
+    return (
+        index,
+        "judgments[%d] 已丢弃（%s）：%s" % (index, rule, detail),
+    )
+
+
+def _inspect_side_value(value, label, side_keys, side_keys_set):
+    if not isinstance(value, dict) or set(value.keys()) != side_keys_set:
+        return None, "%s 必须恰好包含 %s 的非空字符串" % (
+            label,
+            "、".join(side_keys),
+        )
+    for side in side_keys:
+        if not _nonempty(value.get(side)):
+            return None, "%s.%s 必须是非空字符串" % (label, side)
+    return {side: value[side] for side in side_keys}, None
+
+
+def _inspect_judgments(raw_judgments, definition):
+    spec = definition.get("judgment", {})
+    keys = list(spec.get("keys", ()))
+    keys_set = set(keys)
+    side_keys = list(spec.get("side_keys", ()))
+    side_keys_set = set(side_keys)
+    semantic_types = set(spec.get("semantic_types", ()))
+    raw_confidences = set(spec.get("raw_confidence_values", ()))
+    valid = []
+    warning_entries = []
+    for index, raw in enumerate(raw_judgments):
+        if not isinstance(raw, dict):
+            warning_entries.append(
+                _judgment_warning(index, "missing_any_key", "判定必须是对象")
+            )
+            continue
+        if set(raw.keys()) != keys_set:
+            missing = [key for key in keys if key not in raw]
+            extra = sorted(key for key in raw if key not in keys_set)
+            detail = "判定必须恰好包含 %s" % "、".join(keys)
+            if missing:
+                detail += "；缺少 %s" % "、".join(missing)
+            if extra:
+                detail += "；多余 %s" % "、".join(extra)
+            warning_entries.append(
+                _judgment_warning(index, "missing_any_key", detail)
+            )
+            continue
+        quotes, quote_error = _inspect_side_value(
+            raw["双方引用原文"], "双方引用原文", side_keys, side_keys_set
+        )
+        if quote_error is not None:
+            warning_entries.append(
+                _judgment_warning(index, "missing_any_side_quote", quote_error)
+            )
+            continue
+        sources, source_error = _inspect_side_value(
+            raw["双方出处"], "双方出处", side_keys, side_keys_set
+        )
+        if source_error is not None:
+            warning_entries.append(
+                _judgment_warning(index, "missing_any_side_source", source_error)
+            )
+            continue
+        ctype = raw["类型"]
+        if not isinstance(ctype, str) or ctype not in semantic_types:
+            warning_entries.append(
+                _judgment_warning(
+                    index,
+                    "unknown_type",
+                    "类型必须属于 %s：%r"
+                    % ("、".join(spec.get("semantic_types", ())), ctype),
+                )
+            )
+            continue
+        confidence = raw["置信度"]
+        if not isinstance(confidence, str) or confidence not in raw_confidences:
+            warning_entries.append(
+                _judgment_warning(
+                    index,
+                    "unknown_confidence",
+                    "置信度必须属于 %s：%r"
+                    % (
+                        "、".join(spec.get("raw_confidence_values", ())),
+                        confidence,
+                    ),
+                )
+            )
+            continue
+        valid.append(
+            {
+                "index": index,
+                "type": ctype,
+                "raw_confidence": confidence,
+                "quotes": quotes,
+                "sources": sources,
+            }
+        )
+    return valid, warning_entries
+
+
+def _source_ref(side):
+    return "%s#%s" % (side["path"], side["location"])
+
+
+def _quote_in_candidate_side(judged_quote, candidate_quote, definition):
+    normalized = _norm(judged_quote, definition)
+    if not normalized:
+        return False
+    return normalized in _norm(candidate_quote, definition)
+
+
+def _judgment_quotes_match(judgment, candidate, definition):
+    return _quote_in_candidate_side(
+        judgment["quotes"]["本次"], candidate["new_side"]["quote"], definition
+    ) and _quote_in_candidate_side(
+        judgment["quotes"]["已有"], candidate["old_side"]["quote"], definition
+    )
+
+
+def _judgment_matches_candidate(judgment, candidate, definition):
+    return (
+        _judgment_quotes_match(judgment, candidate, definition)
+        and judgment["sources"]["本次"] == _source_ref(candidate["new_side"])
+        and judgment["sources"]["已有"] == _source_ref(candidate["old_side"])
+    )
+
+
+def _match_judgments(valid_judgments, candidates, definition, warning_entries):
+    semantic_positions = [
+        pos
+        for pos, candidate in enumerate(candidates)
+        if candidate.get("mode") == "semantic"
+    ]
+    consumed = set()
+    matched_positions = {}
+    for pos in semantic_positions:
+        candidate = candidates[pos]
+        for judgment in valid_judgments:
+            if judgment["index"] in consumed:
+                continue
+            if _judgment_matches_candidate(judgment, candidate, definition):
+                consumed.add(judgment["index"])
+                matched_positions[pos] = judgment
+                break
+    for judgment in valid_judgments:
+        if judgment["index"] in consumed:
+            continue
+        if any(
+            _judgment_matches_candidate(judgment, candidates[pos], definition)
+            for pos in semantic_positions
+        ):
+            # 同一候选的重复判定：按候选顺序取第一条，其余静默忽略
+            continue
+        quotes_match_any = any(
+            _judgment_quotes_match(judgment, candidates[pos], definition)
+            for pos in semantic_positions
+        )
+        if quotes_match_any:
+            warning_entries.append(
+                _judgment_warning(
+                    judgment["index"],
+                    "source_mismatch_with_candidate",
+                    "出处必须等于同一候选对应侧的 path#location",
+                )
+            )
+        else:
+            warning_entries.append(
+                _judgment_warning(
+                    judgment["index"],
+                    "quote_not_substring_of_candidate",
+                    "双方引文必须是同一候选对应侧 quote 的子串",
+                )
+            )
+    return matched_positions
+
+
+def _judged_specs(candidates, matched_positions, definition):
+    matching = definition.get("matching", {})
+    confidence_map = definition.get("judgment", {}).get(
+        "semantic_type_confidence", {}
+    )
+    specs = []
+    for pos, candidate in enumerate(candidates):
+        if candidate.get("mode") == "hard":
+            hard = candidate.get("hard") or {}
+            specs.append(
+                {
+                    "candidate": candidate,
+                    "type": hard.get(
+                        "type", matching.get("hard_type", "硬冲突")
+                    ),
+                    "confidence": hard.get(
+                        "confidence", matching.get("hard_confidence", "须处理")
+                    ),
+                }
+            )
+        elif pos in matched_positions:
+            judgment = matched_positions[pos]
+            ctype = judgment["type"]
+            specs.append(
+                {
+                    "candidate": candidate,
+                    "type": ctype,
+                    "confidence": confidence_map[ctype][
+                        judgment["raw_confidence"]
+                    ],
+                }
+            )
+    return specs
+
+
+def _now_iso():
+    return (
+        datetime.datetime.now()
+        .astimezone()
+        .replace(microsecond=0)
+        .isoformat()
+    )
+
+
+def _operation_record(args):
+    return {
+        "kind": args.operation,
+        "label": _OPERATION_LABELS.get(args.operation, args.operation),
+        "session_id": args.session_id,
+    }
+
+
+def _build_conflict_record(spec, project, operation, discovered_at, definition):
+    candidate = spec["candidate"]
+    new_side = dict(candidate["new_side"])
+    old_side = dict(candidate["old_side"])
+    key = conflict_store.make_key(
+        candidate["anchor"],
+        candidate["attribute"],
+        old_side,
+        new_side,
+        definition,
+    )
+    ctype = spec["type"]
+    return {
+        "id": conflict_store.make_conflict_id(project, ctype, key, definition),
+        "key": key,
+        "status": "待处理",
+        "type": ctype,
+        "confidence": spec["confidence"],
+        "new_side": new_side,
+        "old_side": old_side,
+        "evidence": list(candidate["evidence"]),
+        "discovered_at": discovered_at,
+        "operation": dict(operation),
+        "fingerprint": conflict_store.make_fingerprint(
+            new_side, old_side, definition
+        ),
+        "resolution": None,
+    }
+
+
+def _merge_judged_records(specs, conflict_file, project, operation, definition):
+    existing_records = list(conflict_file.records)
+    working_records = list(existing_records)
+    working_by_id = {record["id"]: record for record in working_records}
+    non_conflict_records = sorted(
+        (
+            record
+            for record in existing_records
+            if record.get("status") == "已处理"
+            and isinstance(record.get("resolution"), dict)
+            and record["resolution"].get("choice") == "非冲突"
+        ),
+        key=lambda record: record["id"],
+    )
+    discovered_at = _now_iso()
+    new_ids = []
+    existing_pending = []
+    suppressed = []
+    suppressed_seen = set()
+    display = {}
+    for spec in specs:
+        candidate = spec["candidate"]
+        fingerprint = conflict_store.make_fingerprint(
+            candidate["new_side"], candidate["old_side"], definition
+        )
+        suppressed_record = None
+        for record in non_conflict_records:
+            if record["fingerprint"] == fingerprint:
+                suppressed_record = record
+                break
+        if suppressed_record is not None:
+            entry_key = (candidate["candidate_id"], suppressed_record["id"])
+            if entry_key not in suppressed_seen:
+                suppressed_seen.add(entry_key)
+                suppressed.append(
+                    {
+                        "candidate_id": candidate["candidate_id"],
+                        "conflict_id": suppressed_record["id"],
+                    }
+                )
+            continue
+        record = _build_conflict_record(
+            spec, project, operation, discovered_at, definition
+        )
+        record_id = record["id"]
+        existing = working_by_id.get(record_id)
+        if existing is not None:
+            status = existing.get("status")
+            if status == "待处理":
+                display[record_id] = existing
+            elif status == "待核实":
+                if record_id not in existing_pending:
+                    existing_pending.append(record_id)
+                display[record_id] = existing
+            # 已处理（①/②/④）不再提示
+            continue
+        working_records.append(record)
+        working_by_id[record_id] = record
+        new_ids.append(record_id)
+        display[record_id] = record
+    conflicts = [display[record_id] for record_id in sorted(display)]
+    return (
+        working_records,
+        sorted(new_ids),
+        sorted(existing_pending),
+        suppressed,
+        conflicts,
+    )
+
+
+def _render_session_block(conflicts, definition):
+    if not conflicts:
+        return ""
+    messages = definition.get("messages", {})
+    header_template = messages.get(
+        "session_block_header", "### 冲突 {index} · {type} · {confidence}"
+    )
+    field_templates = messages.get("session_block_fields", {})
+    blocks = []
+    for index, record in enumerate(conflicts, 1):
+        new_side = record["new_side"]
+        old_side = record["old_side"]
+        new_desc = "%s：%s#%s「%s」" % (
+            record["id"],
+            new_side["path"],
+            new_side["location"],
+            new_side["quote"],
+        )
+        old_desc = "%s#%s「%s」" % (
+            old_side["path"],
+            old_side["location"],
+            old_side["quote"],
+        )
+        evidence = "、".join(record.get("evidence") or []) or "无"
+        header = (
+            header_template.replace("{index}", str(index))
+            .replace("{type}", record["type"])
+            .replace("{confidence}", record["confidence"])
+        )
+        lines = [header]
+        for field_name, template in field_templates.items():
+            line = template
+            if field_name == "本次":
+                line = line.replace("{new_desc}", new_desc)
+            elif field_name == "已有":
+                line = line.replace("{old_desc}", old_desc)
+            elif field_name == "依据":
+                line = line.replace("{evidence}", evidence)
+            lines.append(line)
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _validate_judgments_document(document):
+    if (
+        not isinstance(document, dict)
+        or set(document.keys()) != {"judgments"}
+        or not isinstance(document.get("judgments"), list)
+    ):
+        raise ConflictCliError(
+            "invalid_input",
+            "判定 JSON 顶层必须恰好包含 judgments 数组",
+            exit_code=2,
+        )
+
+
+def _run_judged_check(
+    args, definition, conflict_file, items, candidates, judgments_document
+):
+    valid_judgments, warning_entries = _inspect_judgments(
+        judgments_document["judgments"], definition
+    )
+    matched_positions = _match_judgments(
+        valid_judgments, candidates, definition, warning_entries
+    )
+    specs = _judged_specs(candidates, matched_positions, definition)
+    operation = _operation_record(args)
+    (
+        working_records,
+        new_ids,
+        existing_pending,
+        suppressed,
+        conflicts,
+    ) = _merge_judged_records(
+        specs, conflict_file, conflict_file.project, operation, definition
+    )
+    need_write = (not conflict_file.exists) or bool(new_ids)
+    file_created = False
+    if need_write:
+        conflict_data = {
+            "version": conflict_file.version,
+            "project": conflict_file.project,
+            "records": working_records,
+        }
+        result = conflict_store.write_conflict_file(
+            args.root,
+            conflict_data,
+            project=conflict_file.project,
+            definition=definition,
+            dry_run=bool(args.dry_run),
+        )
+        file_created = bool(result.get("file_created")) and not args.dry_run
+    compared_count = len(items)
+    messages = definition.get("messages", {})
+    if conflicts:
+        receipt = None
+    else:
+        receipt = (
+            messages.get("no_conflict", {}).get(
+                "case", "已比对：与专案台账无冲突（比对 {count} 个对象）"
+            ).replace("{count}", str(compared_count))
+        )
+    session_block = _render_session_block(conflicts, definition)
+    data = {
+        "mode": "judged",
+        "dry_run": bool(args.dry_run),
+        "project": conflict_file.project,
+        "operation": args.operation,
+        "compared_count": compared_count,
+        "file_created": file_created,
+        "new_ids": new_ids,
+        "existing_pending": existing_pending,
+        "suppressed": suppressed,
+        "conflicts": conflicts,
+        "session_block": session_block,
+        "receipt": receipt,
+    }
+    warnings = [
+        message
+        for _, message in sorted(warning_entries, key=lambda entry: entry[0])
+    ]
+    return _emit_success(data, warnings=warnings)
+
+
+# --------------------------------------------------------------------------- #
 # 命令实现
 # --------------------------------------------------------------------------- #
 
@@ -946,6 +1410,10 @@ def _run_check_loaded(args, definition):
     )
     document = _load_input_document(args.input)
     items = _validate_items(document)
+    judgments_document = None
+    if args.judgments is not None:
+        judgments_document = _load_input_document(args.judgments)
+        _validate_judgments_document(judgments_document)
 
     matching = definition.get("matching", {})
     hard_attributes = tuple(matching.get("hard_attributes", ()))
@@ -965,6 +1433,16 @@ def _run_check_loaded(args, definition):
                     known_statuses,
                 )
             )
+
+    if args.judgments is not None:
+        return _run_judged_check(
+            args,
+            definition,
+            conflict_file,
+            items,
+            candidates,
+            judgments_document,
+        )
 
     data = {
         "mode": "candidates",
