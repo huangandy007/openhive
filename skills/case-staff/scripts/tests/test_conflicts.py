@@ -188,7 +188,7 @@ class DefinitionAndNormalizationTest(ConflictStoreTestCase):
 
 
 class KeyIdFingerprintTest(ConflictStoreTestCase):
-    def test_fr036_make_key_golden_format_normalizes_quotes(self):
+    def test_fr036_make_key_golden_format_normalizes_only_quotes(self):
         anchor = {"kind": "person", "id": "P001"}
         old_side = {
             "path": "台账\\人员台账.md",
@@ -202,8 +202,90 @@ class KeyIdFingerprintTest(ConflictStoreTestCase):
         }
         self.assertEqual(
             conflict_store.make_key(anchor, "状态", old_side, new_side),
-            "person:P001|状态|台账/人员台账.md#P001|P001 状态=嫌疑人|张三(P001) 不涉案",
+            "person:P001|状态|台账\\人员台账.md#  P001  |P001 状态=嫌疑人|张三(P001) 不涉案",
         )
+
+    def test_fr036_make_key_keeps_raw_fields_distinct(self):
+        anchor = {"kind": "person", "id": "P001"}
+        old_side = {
+            "path": "台账/人员台账.md",
+            "location": "P001",
+            "quote": "P001 状态=嫌疑人",
+        }
+        new_side = {
+            "path": NEW_PATH,
+            "location": "结论",
+            "quote": "张三(P001) 不涉案",
+        }
+        base = conflict_store.make_key(anchor, "状态", old_side, new_side)
+        # 位置空白不同 ⇒ key 不同（不 strip / 不折叠）
+        self.assertNotEqual(
+            base,
+            conflict_store.make_key(
+                anchor,
+                "状态",
+                dict(old_side, location="P001 "),
+                new_side,
+            ),
+        )
+        # 位置全角字符不同 ⇒ key 不同（不 NFKC）
+        self.assertNotEqual(
+            base,
+            conflict_store.make_key(
+                anchor,
+                "状态",
+                dict(old_side, location="P００１"),
+                new_side,
+            ),
+        )
+        # 路径空白/全角不同 ⇒ key 不同（不规范化路径）
+        self.assertNotEqual(
+            base,
+            conflict_store.make_key(
+                anchor,
+                "状态",
+                dict(old_side, path="台账/ 人员台账.md"),
+                new_side,
+            ),
+        )
+        self.assertNotEqual(
+            base,
+            conflict_store.make_key(
+                anchor,
+                "状态",
+                dict(old_side, path="台账／人员台账.md"),
+                new_side,
+            ),
+        )
+        # anchor / attribute 原样拼接
+        self.assertNotEqual(
+            base,
+            conflict_store.make_key(
+                {"kind": " person", "id": "P001"}, "状态", old_side, new_side
+            ),
+        )
+        self.assertNotEqual(
+            base,
+            conflict_store.make_key(anchor, " 状态", old_side, new_side),
+        )
+        # 仅 quote 的空白折叠与 NFKC 会让两次输入落到同一 key
+        self.assertEqual(
+            base,
+            conflict_store.make_key(
+                anchor,
+                "状态",
+                dict(old_side, quote=" P001  状态=嫌疑人 "),
+                dict(new_side, quote="  张三（P001）　不涉案  "),
+            ),
+        )
+
+    def test_fr036_make_key_rejects_non_dict_anchor(self):
+        old_side = {"path": "台账/人员台账.md", "location": "P001", "quote": "旧"}
+        new_side = {"path": NEW_PATH, "location": "结论", "quote": "新"}
+        with self.assertRaises(TypeError):
+            conflict_store.make_key("person:P001", "状态", old_side, new_side)
+        with self.assertRaises(TypeError):
+            conflict_store.make_key(["person", "P001"], "状态", old_side, new_side)
 
     def test_fr036_make_key_changes_with_anchor_attribute_or_side(self):
         anchor = {"kind": "person", "id": "P001"}
@@ -354,6 +436,24 @@ class ProjectOperatorTest(ConflictStoreTestCase):
             )
             self.assertEqual(conflict_store.resolve_operator(env={}), "unknown")
 
+    def test_fr036_resolve_project_invalid_root_and_non_string_project(self):
+        missing = os.path.join(self.root, "no-such-root")
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.resolve_project(missing)
+        self.assertEqual(ctx.exception.code, "invalid_root")
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.resolve_project(self.root, requested_project=123)
+        self.assertEqual(ctx.exception.code, "invalid_project")
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.read_conflict_file(self.root, project=123)
+        self.assertEqual(ctx.exception.code, "invalid_project")
+
+    def test_fr036_resolve_project_accepts_bytes_root(self):
+        expected = os.path.basename(os.path.realpath(self.root))
+        self.assertEqual(
+            conflict_store.resolve_project(os.fsencode(self.root)), expected
+        )
+
 
 class ReadConflictFileTest(ConflictStoreTestCase):
     def test_fr034_read_missing_file_returns_virtual_empty_without_creating(self):
@@ -376,6 +476,30 @@ class ReadConflictFileTest(ConflictStoreTestCase):
         result = conflict_store.read_conflict_file(self.root, project="case-2026-001")
         self.assertFalse(result.exists)
         self.assertEqual(result.project, "case-2026-001")
+
+    def test_fr035_read_accepts_bytes_root(self):
+        data = valid_data()
+        self.write_json(data)
+        result = conflict_store.read_conflict_file(os.fsencode(self.root))
+        self.assertTrue(result.exists)
+        self.assertEqual(result.project, PROJECT)
+        self.assertEqual(result.records, data["records"])
+        empty_root = os.path.join(self.root, "empty-sub")
+        os.mkdir(empty_root)
+        missing = conflict_store.read_conflict_file(os.fsencode(empty_root))
+        self.assertFalse(missing.exists)
+        self.assertEqual(missing.project, "empty-sub")
+
+    def test_fr035_read_accepts_empty_evidence(self):
+        record = valid_record(evidence=[])
+        self.write_json(valid_data(records=[record]))
+        result = conflict_store.read_conflict_file(self.root)
+        self.assertEqual(result.records[0]["evidence"], [])
+
+    def test_fr038_read_unreadable_file_is_corrupted(self):
+        os.mkdir(self.conflicts_path())
+        error = self.assert_corrupted()
+        self.assertEqual(error.code, "conflicts_corrupted")
 
     def test_fr035_read_valid_file_returns_conflict_file(self):
         data = valid_data()
@@ -545,6 +669,10 @@ class CorruptedDetectionTest(ConflictStoreTestCase):
             record = valid_record(id=golden_id(PROJECT, "结论矛盾", KEY).upper())
             self.write_json(valid_data(records=[record]))
             self.assert_corrupted("id")
+        with self.subTest(case="trailing-newline"):
+            record = valid_record(id=golden_id(PROJECT, "结论矛盾", KEY) + "\n")
+            self.write_json(valid_data(records=[record]))
+            self.assert_corrupted("id")
         with self.subTest(case="mismatch-key"):
             record = valid_record()
             record["id"] = golden_id(PROJECT, "结论矛盾", KEY + "other")
@@ -599,7 +727,7 @@ class CorruptedDetectionTest(ConflictStoreTestCase):
             ("leading-parent", "../x.md"),
             ("drive", "C:/x.md"),
             ("backslash", "台账\\人员台账.md"),
-            ("empty-segment", "台账//人员台账.md"),
+            ("whitespace", "  "),
             ("empty", ""),
         ):
             with self.subTest(path=label):
@@ -618,6 +746,23 @@ class CorruptedDetectionTest(ConflictStoreTestCase):
         with self.subTest(side="not-dict"):
             self.write_json(valid_data(records=[valid_record(old_side="x")]))
             self.assert_corrupted("old_side")
+
+    def test_fr035_accepts_dot_and_empty_segments_in_side_path(self):
+        valid_old = valid_record()["old_side"]
+        for path in (
+            "./台账/人员台账.md",
+            "台账//人员台账.md",
+            "台账/./人员台账.md",
+            "a/",
+        ):
+            with self.subTest(path=path):
+                record = valid_record(
+                    old_side=dict(valid_old, path=path)
+                )
+                self.write_json(valid_data(records=[record]))
+                result = conflict_store.read_conflict_file(self.root)
+                self.assertTrue(result.exists)
+                self.assertEqual(result.records[0]["old_side"]["path"], path)
 
     def test_fr035_rejects_invalid_evidence(self):
         for label, evidence in (
@@ -651,6 +796,7 @@ class CorruptedDetectionTest(ConflictStoreTestCase):
             ("bad-format", "2026/12/15"),
             ("impossible", "2026-02-30"),
             ("datetime", "2026-12-15T10:30:00+08:00"),
+            ("trailing-newline", "2026-12-15\n"),
         ):
             with self.subTest(resolution_date=label):
                 record = resolved_record(status="已处理", choice="以新为准")
@@ -736,6 +882,7 @@ class CorruptedDetectionTest(ConflictStoreTestCase):
             ("long", "sha256:" + "0" * 65),
             ("uppercase", "sha256:" + "A" * 64),
             ("non-hex", "sha256:" + "g" * 64),
+            ("trailing-newline", "sha256:" + "0" * 64 + "\n"),
             ("non-string", 123),
         ):
             with self.subTest(case=label):

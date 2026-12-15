@@ -6,8 +6,9 @@
 公开接口：
 
 - ``ConflictStoreError(code, message, path=..., details=...)``：业务错误；
-  文件损坏错误码为 ``conflicts_corrupted``，项目标识不一致为
-  ``project_mismatch``，根目录不可用为 ``invalid_root``。
+  业务拒绝码：文件损坏 ``conflicts_corrupted``、项目标识不一致
+  ``project_mismatch``。存储层用法错误 ``invalid_root`` / ``invalid_project``
+  由后续 CLI 映射为退出码 2。
 - ``ConflictFile``：读取结果（``version`` / ``project`` / ``records`` /
   ``path`` / ``exists``，``to_dict()`` 返回 ``{.conflicts.json 顶层}``）。
 - ``load_definition(path=None)``：读薄副本定义 JSON。
@@ -17,7 +18,8 @@
   统一为 ``/``。
 - ``make_key(anchor, attribute, old_side, new_side, definition=None)``：
   ``anchor_kind:anchor_id|attribute|old_path#old_location|normalize(old_quote)|normalize(new_quote)``；
-  ``anchor`` 为 ``{"kind": ..., "id": ...}`` 或 ``"kind:id"``。
+  只有双方 ``quote`` 走 ``normalize``，其余字段原样拼接；``anchor`` 必须是
+  ``{"kind": ..., "id": ...}`` 对象。
 - ``make_conflict_id(project, conflict_type, key, definition=None)``：
   ``cf-`` + ``sha256(project + "|" + type + "|" + key)`` 前 16 位小写十六进制。
 - ``make_fingerprint(new_side, old_side, definition=None)``：
@@ -53,9 +55,9 @@ CONFLICTS_FILENAME = ".conflicts.json"
 DEFINITION_FILENAME = "conflict_definition.json"
 OPERATOR_ENV = "OPENHIVE_OPERATOR"
 
-_ID_RE = re.compile(r"^cf-[0-9a-f]{16}$")
-_FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ID_RE = re.compile(r"^cf-[0-9a-f]{16}\Z")
+_FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
+_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -147,40 +149,33 @@ def _require_side(side, label):
 
 
 def _anchor_parts(anchor):
-    if isinstance(anchor, dict):
-        kind = anchor.get("kind")
-        ident = anchor.get("id")
-    elif isinstance(anchor, str):
-        if ":" not in anchor:
-            raise ValueError("anchor 字符串必须是 kind:id：%r" % (anchor,))
-        kind, ident = anchor.split(":", 1)
-    else:
-        raise TypeError("anchor 必须是对象或 kind:id 字符串")
+    if not isinstance(anchor, dict):
+        raise TypeError("anchor 必须是包含 kind/id 的对象")
+    kind = anchor.get("kind")
+    ident = anchor.get("id")
     if not isinstance(kind, str) or not kind.strip():
         raise ValueError("anchor.kind 必须是非空字符串")
     if not isinstance(ident, str) or not ident.strip():
         raise ValueError("anchor.id 必须是非空字符串")
-    return kind.strip(), ident.strip()
+    return kind, ident
 
 
 def make_key(anchor, attribute, old_side, new_side, definition=None):
-    """生成规范化稳定键（``key``），参与确定性 ``id`` 计算。"""
+    """按契约字面公式生成 key：只有双方 quote 走 ``normalize``。"""
     definition = definition or load_definition()
     kind, ident = _anchor_parts(anchor)
     if not isinstance(attribute, str) or not attribute.strip():
         raise ValueError("attribute 必须是非空字符串")
     old = _require_side(old_side, "old_side")
     new = _require_side(new_side, "new_side")
-    old_path = normalize_path(old["path"], definition)
-    old_location = normalize(old["location"], definition)
     old_quote = normalize(old["quote"], definition)
     new_quote = normalize(new["quote"], definition)
     return "%s:%s|%s|%s#%s|%s|%s" % (
         kind,
         ident,
-        attribute.strip(),
-        old_path,
-        old_location,
+        attribute,
+        old["path"],
+        old["location"],
         old_quote,
         new_quote,
     )
@@ -241,6 +236,24 @@ def _clean_requested_project(value):
     return stripped or None
 
 
+def _decode_root(root):
+    if not isinstance(root, (str, bytes, os.PathLike)):
+        raise ConflictStoreError(
+            "invalid_root", "根目录不存在或不是目录：%r" % (root,)
+        )
+    try:
+        decoded = os.fsdecode(root)
+    except TypeError as exc:
+        raise ConflictStoreError(
+            "invalid_root", "根目录路径非法：%s" % exc
+        )
+    if not decoded:
+        raise ConflictStoreError(
+            "invalid_root", "根目录不存在或不是目录：%r" % (root,)
+        )
+    return decoded
+
+
 def _project_mismatch_error(existing_project, requested, path=None):
     return ConflictStoreError(
         "project_mismatch",
@@ -256,6 +269,13 @@ def resolve_project(
     """解析项目标识（已有文件顶层 project 为唯一权威）。"""
     definition = definition or load_definition()
     requested = _clean_requested_project(requested_project)
+    root_path = _decode_root(root)
+    if not os.path.isdir(root_path):
+        raise ConflictStoreError(
+            "invalid_root",
+            "根目录不存在或不是目录：%r" % (root,),
+            path=root_path,
+        )
     if existing_project is not None:
         if (
             not isinstance(existing_project, str)
@@ -269,18 +289,8 @@ def resolve_project(
         return existing_project
     if requested is not None:
         return requested
-    if not isinstance(root, (str, bytes, os.PathLike)) or not root:
-        raise ConflictStoreError(
-            "invalid_root", "根目录不存在或不是目录：%r" % (root,)
-        )
-    if not os.path.isdir(root):
-        raise ConflictStoreError(
-            "invalid_root",
-            "根目录不存在或不是目录：%r" % (root,),
-            path=os.fspath(root),
-        )
     derived = normalize(
-        os.path.basename(os.path.realpath(root)), definition
+        os.path.basename(os.path.realpath(root_path)), definition
     )
     if not derived:
         raise ConflictStoreError(
@@ -359,10 +369,8 @@ def _validate_side(value, label, definition, fail):
     if path.startswith("/") or _DRIVE_RE.match(path):
         fail("%s.path 不得是绝对路径：%r" % (label, path))
     segments = path.split("/")
-    if any(segment in ("", ".", "..") for segment in segments):
-        fail(
-            "%s.path 不得包含 ..、. 或空段：%r" % (label, path)
-        )
+    if ".." in segments:
+        fail("%s.path 不得包含 .. 段：%r" % (label, path))
     for field in ("location", "quote"):
         field_value = value[field]
         if not isinstance(field_value, str) or not field_value.strip():
@@ -595,19 +603,20 @@ def validate_conflict_data(
 
 
 def read_conflict_file(root, project=None, definition=None):
-    """读取并完整校验 ``<root>/.conflicts.json``（只读，不创建不修改）。"""
+    """读取并完整校验 ``<root>/.conflicts.json``（只读，不创建不修改）。
+
+    ``root`` 接受 ``str`` / ``bytes`` / ``os.PathLike``（统一 ``os.fsdecode``）。
+    文件存在但不可读（目录、权限等 OSError）按契约归为 ``conflicts_corrupted``。
+    """
     definition = definition or load_definition()
-    if not isinstance(root, (str, bytes, os.PathLike)) or not root:
-        raise ConflictStoreError(
-            "invalid_root", "根目录不存在或不是目录：%r" % (root,)
-        )
-    if not os.path.isdir(root):
+    root_path = _decode_root(root)
+    if not os.path.isdir(root_path):
         raise ConflictStoreError(
             "invalid_root",
             "根目录不存在或不是目录：%r" % (root,),
-            path=os.fspath(root),
+            path=root_path,
         )
-    root_real = os.path.realpath(root)
+    root_real = os.path.realpath(root_path)
     path = os.path.join(
         root_real, definition["storage"].get("file", CONFLICTS_FILENAME)
     )
@@ -630,11 +639,7 @@ def read_conflict_file(root, project=None, definition=None):
         with open(path, "rb") as handle:
             raw = handle.read()
     except OSError as exc:
-        raise ConflictStoreError(
-            "conflicts_read_failed",
-            "读取冲突文件失败：%s：%s" % (path, exc),
-            path=path,
-        )
+        raise _corrupted(path, "读取失败：%s" % exc)
     if len(raw) == 0:
         raise _corrupted(path, "文件为空（零字节）")
     try:
