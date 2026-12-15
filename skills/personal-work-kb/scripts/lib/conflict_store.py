@@ -8,9 +8,12 @@
 
 - ``ConflictStoreError(code, message, path=..., details=...)``：业务错误；
   业务拒绝码：文件损坏 ``conflicts_corrupted``、项目标识不一致
-  ``project_mismatch``；提交/回滚失败 ``commit_failed``（CLI 退出码 4）。
+  ``project_mismatch``、页面目标非法 ``page_invalid``；提交/回滚失败及
+  journal 路径 ``OSError`` 包装为 ``commit_failed``（CLI 退出码 4）。
   存储层用法错误 ``invalid_root`` / ``invalid_project`` 由后续 CLI 映射为
-  退出码 2。
+  退出码 2。注意 ``journal.JournalError`` 继承 ``ValueError``：CLI 捕获时
+  必须先捕 ``journal.JournalError``（含原样上抛的 ``journal_unrecoverable``），
+  再捕 ``ValueError`` 映射用法错误。
 - ``ConflictFile``：读取结果（``version`` / ``project`` / ``records`` /
   ``path`` / ``exists``，``to_dict()`` 返回 ``{.conflicts.json 顶层}``）。
 - ``load_definition(path=None)``：读薄副本定义 JSON。
@@ -48,14 +51,18 @@
   文件（``existing_text=None``）按 ``# 操作日志`` 起头，保留已有历史；入参
   形状错误抛 ``ValueError``（调用方用法错误）。
 - ``recover_journal(root)``：写前恢复 ``.kb-journal.json``（``prepared`` 回滚、
-  ``applied`` 删除）；坏 journal 抛 ``journal.JournalError``。
+  ``applied`` 删除）；坏 journal 抛 ``journal.JournalError``；journal 路径
+  ``OSError`` 包装为 ``commit_failed``。
 - ``commit_conflict_update(root, data, *, project=None, definition=None, dry_run=False, op="conflict", log=None, page_updates=None)``：
   一次 ``journal.commit`` 原子提交 ``.conflicts.json``（必选）、``log.md``
   （可选，``log`` 为整份文本/字节或 ``existing_text -> new_text`` 回调）与旧
   wiki 页面更新（可选，``page_updates=[(相对路径, 变换或整份内容), ...]``）；
-  写前先 ``journal.recover``；任一条目失败由 journal 逆序回滚并抛
-  ``commit_failed``（退出码 4）；旧 ``.conflicts.json`` 损坏拒绝覆盖（零写）。
-  ``dry_run=True`` 只返回预览，不恢复 journal、不写任何文件，且
+  页面目标按真实路径规范化后拒绝保留文件 ``.conflicts.json`` / ``log.md``、
+  根自身或目录（``page_invalid``），并与保留目标统一去重；写前先
+  ``journal.recover``；recover/write_entry/commit 的 ``OSError`` 与 journal
+  的 ``commit_failed`` 均包装为 ``commit_failed``（退出码 4），
+  ``journal_unrecoverable`` 原样上抛；旧 ``.conflicts.json`` 损坏拒绝覆盖
+  （零写）。``dry_run=True`` 只返回预览，不恢复 journal、不写任何文件，且
   ``file_created`` 恒为 ``False``。
 - ``write_conflict_file(root, data, *, project=None, definition=None, dry_run=False)``：
   ``commit_conflict_update`` 的仅 ``.conflicts.json`` 薄包装。
@@ -79,6 +86,10 @@ except ImportError:  # 直接以脚本方式执行时 scripts 不是包
 
 CONFLICTS_FILENAME = constants.CONFLICTS_NAME
 LOG_FILENAME = constants.LOG_NAME
+_RESERVED_UPDATE_KEYS = frozenset(
+    os.path.normcase(name).casefold()
+    for name in (CONFLICTS_FILENAME, LOG_FILENAME)
+)
 DEFINITION_FILENAME = "conflict_definition.json"
 OPERATOR_ENV = "OPENHIVE_OPERATOR"
 DEFAULT_LOG_TEXT = "# 操作日志\n"
@@ -89,7 +100,7 @@ _FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 _DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _WHITESPACE_RE = re.compile(r"\s+")
-_LINE_BREAK_CHARS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85  ")
+_LINE_BREAK_CHARS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
 _TOP_LEVEL_FIELDS = ("version", "project", "records")
 
 
@@ -382,6 +393,23 @@ def _commit_failed(message, path=None, details=None):
         message,
         path=path,
         details=list(details or []),
+    )
+
+
+def _journal_oserror(action, exc, path=None):
+    return _commit_failed(
+        "提交失败，已回滚到原文件：%s：%s" % (action, exc),
+        path=path,
+        details=[str(exc)],
+    )
+
+
+def _page_invalid(message, path=None):
+    return ConflictStoreError(
+        "page_invalid",
+        message,
+        path=path,
+        details=[message],
     )
 
 
@@ -795,25 +823,57 @@ def _is_update_content(value):
     return callable(value) or isinstance(value, (str, bytes, bytearray))
 
 
+def _resolved_relative_path(root_real, resolved):
+    relative = os.path.relpath(resolved, root_real).replace("\\", "/")
+    if relative in ("", ".") or relative == ".." or relative.startswith("../"):
+        return ""
+    return relative
+
+
 def _relative_update_path(root_real, value):
-    """校验并返回项目相对更新路径；用法错误抛 ``ValueError``。"""
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("更新路径必须是非空字符串")
+    """校验页面目标并返回 ``(规范相对路径, 真实绝对路径, 去重键)``。
+
+    解析后按真实路径计算相对项目根的规范化相对路径，统一用 ``/``，并以
+    ``normcase`` 比对保留目标；指向根自身、目录、保留文件或根外的页面更新
+    抛业务错误 ``page_invalid``。
+    """
+    if not isinstance(value, str):
+        raise ValueError("页面更新路径必须是字符串：%r" % (value,))
+    if not value.strip():
+        raise _page_invalid("页面更新路径必须是非空字符串", value)
     if value != value.strip():
-        raise ValueError("更新路径不得含首尾空白：%r" % value)
+        raise _page_invalid("页面更新路径不得含首尾空白：%r" % value, value)
     if "\\" in value:
-        raise ValueError("更新路径必须使用 / 分隔：%r" % value)
+        raise _page_invalid("页面更新路径必须使用 / 分隔：%r" % value, value)
     if value.startswith("/") or _DRIVE_RE.match(value):
-        raise ValueError("更新路径必须是项目相对路径：%r" % value)
+        raise _page_invalid(
+            "页面更新路径必须是项目相对路径：%r" % value, value
+        )
     if ".." in value.split("/"):
-        raise ValueError("更新路径不得包含 .. 段：%r" % value)
-    if value in (CONFLICTS_FILENAME, LOG_FILENAME):
-        raise ValueError("更新路径不得指向 %s：%r" % (value, value))
+        raise _page_invalid(
+            "页面更新路径不得包含 .. 段：%r" % value, value
+        )
     try:
-        fsops.resolve_within(root_real, value)
+        resolved = fsops.resolve_within(root_real, value)
     except fsops.OutsideRoot as exc:
-        raise ValueError(str(exc))
-    return value
+        raise _page_invalid(
+            "页面更新路径越出项目根：%r" % value, value
+        ) from exc
+    relative = _resolved_relative_path(root_real, resolved)
+    if not relative:
+        raise _page_invalid(
+            "页面更新路径不得指向项目根本身：%r" % value, value
+        )
+    key = os.path.normcase(relative).casefold()
+    if key in _RESERVED_UPDATE_KEYS:
+        raise _page_invalid(
+            "页面更新路径不得指向保留文件：%r -> %r"
+            % (value, relative),
+            value,
+        )
+    if os.path.isdir(resolved):
+        raise _page_invalid("页面更新路径不得指向目录：%r" % value, value)
+    return relative, resolved, key
 
 
 def _normalize_page_updates(root_real, page_updates):
@@ -822,7 +882,7 @@ def _normalize_page_updates(root_real, page_updates):
     if not isinstance(page_updates, (list, tuple)):
         raise ValueError("page_updates 必须是列表")
     normalized = []
-    seen = set()
+    seen = set(_RESERVED_UPDATE_KEYS)
     for item in page_updates:
         if not isinstance(item, (list, tuple)) or len(item) != 2:
             raise ValueError(
@@ -830,25 +890,36 @@ def _normalize_page_updates(root_real, page_updates):
                 % (item,)
             )
         relative, transform = item
-        path = _relative_update_path(root_real, relative)
+        path, resolved, key = _relative_update_path(root_real, relative)
         if not _is_update_content(transform):
             raise ValueError(
                 "page_updates[%r] 的更新必须是 callable、str 或 bytes"
                 % (path,)
             )
-        resolved = fsops.resolve_within(root_real, path)
-        key = os.path.normcase(resolved)
         if key in seen:
-            raise ValueError("page_updates 路径重复：%r" % path)
+            raise _page_invalid(
+                "page_updates 目标重复或与保留文件冲突：%r" % relative,
+                relative,
+            )
         seen.add(key)
         normalized.append((path, resolved, transform))
     return normalized
 
 
 def recover_journal(root):
-    """写前恢复 ``.kb-journal.json``；坏 journal 的 ``JournalError`` 原样抛出。"""
+    """写前恢复 ``.kb-journal.json``；坏 journal 的 ``JournalError`` 原样抛出，
+    ``OSError`` 包装为 ``commit_failed``（零写）。"""
     root_real = _require_root_real(root)
-    journal.recover(root_real)
+    try:
+        journal.recover(root_real)
+    except journal.JournalError:
+        raise
+    except OSError as exc:
+        raise _journal_oserror(
+            "journal 恢复失败",
+            exc,
+            path=os.path.join(root_real, journal.JOURNAL_NAME),
+        ) from exc
 
 
 def commit_conflict_update(
@@ -879,7 +950,18 @@ def commit_conflict_update(
     page_plan = _normalize_page_updates(root_real, page_updates)
 
     if not dry_run:
-        journal.recover(root_real)
+        try:
+            journal.recover(root_real)
+        except journal.JournalError:
+            # JournalError 继承 ValueError 而非 OSError：原样上抛（含
+            # journal_unrecoverable），CLI 需先捕 JournalError 再捕 ValueError。
+            raise
+        except OSError as exc:
+            raise _journal_oserror(
+                "journal 恢复失败",
+                exc,
+                path=os.path.join(root_real, CONFLICTS_FILENAME),
+            ) from exc
 
     existing = read_conflict_file(
         root_real, project=requested, definition=definition
@@ -945,17 +1027,26 @@ def commit_conflict_update(
     if dry_run:
         return result
 
-    entries = [
-        journal.write_entry(
-            root_real, CONFLICTS_FILENAME, new_json_text.encode("utf-8")
-        )
-    ]
-    if log is not None:
-        entries.append(journal.write_entry(root_real, LOG_FILENAME, new_log_bytes))
-    for page in pages:
-        entries.append(
-            journal.write_entry(root_real, page["path"], page["bytes"])
-        )
+    try:
+        entries = [
+            journal.write_entry(
+                root_real, CONFLICTS_FILENAME, new_json_text.encode("utf-8")
+            )
+        ]
+        if log is not None:
+            entries.append(
+                journal.write_entry(root_real, LOG_FILENAME, new_log_bytes)
+            )
+        for page in pages:
+            entries.append(
+                journal.write_entry(root_real, page["path"], page["bytes"])
+            )
+    except journal.JournalError:
+        raise
+    except OSError as exc:
+        raise _journal_oserror(
+            "构造 journal 条目失败", exc, path=json_path
+        ) from exc
     try:
         journal.commit(root_real, op, entries)
     except journal.JournalError as exc:
@@ -966,6 +1057,10 @@ def commit_conflict_update(
                 details=[exc.message],
             ) from exc
         raise
+    except OSError as exc:
+        raise _journal_oserror(
+            "journal 提交失败", exc, path=json_path
+        ) from exc
     return result
 
 

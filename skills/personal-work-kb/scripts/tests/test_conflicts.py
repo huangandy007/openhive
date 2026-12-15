@@ -904,6 +904,9 @@ class LogHelperTest(ConflictStoreTestCase):
             ("", ["x"], "t"),
             ("2026-12-15", "x", "t"),
             ("2026-12-15", ["a\nb"], "t"),
+            ("2026-12-15", ["a\u2028b"], "t"),
+            ("2026-12-15", ["a\u2029b"], "t"),
+            ("2026-12-15\u2029", ["x"], "t"),
             ("2026-12-15", [" "], "t"),
             ("2026-12-15", [1], "t"),
             ("2026-12-15\n", ["x"], "t"),
@@ -1382,14 +1385,17 @@ class JournalTransactionTest(ConflictStoreTestCase):
             (
                 "absolute-page",
                 {"page_updates": [(self.rel_path("wiki/x.md"), "x")]},
+                "page_invalid",
             ),
             (
                 "parent-page",
                 {"page_updates": [("wiki/../secret.md", "x")]},
+                "page_invalid",
             ),
             (
                 "backslash-page",
                 {"page_updates": [("wiki\\x.md", "x")]},
+                "page_invalid",
             ),
             (
                 "duplicate-page",
@@ -1397,54 +1403,460 @@ class JournalTransactionTest(ConflictStoreTestCase):
                     "log": "一行日志",
                     "page_updates": [(LOG_NAME, "x")],
                 },
+                "page_invalid",
             ),
             (
                 "overwrite-conflicts",
                 {"page_updates": [(CONFLICTS_NAME, "x")]},
+                "page_invalid",
             ),
             (
                 "bad-page-transform",
                 {"page_updates": [(PAGE_PATH, lambda text: 123)]},
+                "usage",
             ),
             (
                 "page-updates-not-list",
                 {"page_updates": {"path": PAGE_PATH}},
+                "usage",
+            ),
+            (
+                "non-string-page",
+                {"page_updates": [(123, "x")]},
+                "usage",
             ),
             (
                 "bad-log-transform",
                 {"log": 123},
+                "usage",
             ),
             (
                 "bad-log-lines",
                 {"log_lines": "not-list"},
+                "usage",
             ),
             (
                 "bad-op",
                 {"op": "  "},
+                "usage",
             ),
         )
-        for label, kwargs in cases:
+        for label, kwargs, expected in cases:
             with self.subTest(case=label):
                 self._old_fixture_bytes()
                 data = dict(new_data)
-                with self.assertRaises((ValueError, TypeError)):
+
+                def call():
                     if label == "bad-log-lines":
-                        conflict_store.commit_conflict_with_log(
+                        return conflict_store.commit_conflict_with_log(
                             self.root,
                             data,
                             log_date="2026-12-15",
                             **kwargs
                         )
-                    else:
-                        conflict_store.commit_conflict_update(
-                            self.root, data, **kwargs
-                        )
+                    return conflict_store.commit_conflict_update(
+                        self.root, data, **kwargs
+                    )
+
+                if expected == "page_invalid":
+                    with self.assertRaises(
+                        conflict_store.ConflictStoreError
+                    ) as ctx:
+                        call()
+                    self.assertEqual(ctx.exception.code, "page_invalid")
+                else:
+                    with self.assertRaises((ValueError, TypeError)):
+                        call()
                 self.assertEqual(
                     old_json, self.read_bytes(self.conflicts_path())
                 )
                 self.assertEqual(old_log, self.read_rel(LOG_NAME))
                 self.assertEqual(old_page, self.read_rel(PAGE_PATH))
                 self.assert_no_journal()
+
+    def test_fr041_page_path_reserved_aliases_rejected_page_invalid_zero_write(self):
+        self._old_fixture_bytes()
+        alias_log = self.rel_path("wiki/alias-log.md")
+        alias_conflicts = self.rel_path("wiki/alias-conflicts.md")
+        os.symlink(self.rel_path(LOG_NAME), alias_log)
+        os.symlink(self.conflicts_path(), alias_conflicts)
+        self.addCleanup(
+            lambda: os.unlink(alias_log) if os.path.lexists(alias_log) else None
+        )
+        self.addCleanup(
+            lambda: os.unlink(alias_conflicts)
+            if os.path.lexists(alias_conflicts)
+            else None
+        )
+        cases = (
+            "./log.md",
+            "./.conflicts.json",
+            ".Conflicts.json",
+            "Log.md",
+            "wiki/alias-log.md",
+            "wiki/alias-conflicts.md",
+            "wiki/../log.md",
+        )
+        new_data = valid_data(records=[resolved_record()])
+        for bad in cases:
+            with self.subTest(path=bad):
+                _old_data, old_json, old_log, old_page = (
+                    self._old_fixture_bytes()
+                )
+                with self.assertRaises(
+                    conflict_store.ConflictStoreError
+                ) as ctx:
+                    conflict_store.commit_conflict_with_log(
+                        self.root,
+                        new_data,
+                        log_date="2026-12-15",
+                        log_lines=["一行日志"],
+                        page_updates=[(bad, "x")],
+                    )
+                self.assertEqual(ctx.exception.code, "page_invalid")
+                self.assertEqual(
+                    old_json, self.read_bytes(self.conflicts_path())
+                )
+                self.assertEqual(old_log, self.read_rel(LOG_NAME))
+                self.assertEqual(old_page, self.read_rel(PAGE_PATH))
+                self.assert_no_journal()
+                self.assertEqual([], self.temp_entries())
+
+    def test_fr041_page_path_root_empty_or_directory_rejected_zero_write(self):
+        self._old_fixture_bytes()
+        os.makedirs(self.rel_path("wiki/entities/subdir"), exist_ok=True)
+        dir_alias = self.rel_path("wiki/dir-alias")
+        os.symlink(self.rel_path("wiki/entities"), dir_alias)
+        self.addCleanup(
+            lambda: os.unlink(dir_alias)
+            if os.path.lexists(dir_alias)
+            else None
+        )
+        cases = (
+            "",
+            "   ",
+            ".",
+            "./",
+            "wiki",
+            "wiki/entities",
+            "wiki/entities/subdir",
+            "wiki/entities/",
+            "wiki/dir-alias",
+        )
+        new_data = valid_data(records=[resolved_record()])
+        for bad in cases:
+            with self.subTest(path=bad):
+                _old_data, old_json, old_log, old_page = (
+                    self._old_fixture_bytes()
+                )
+                with self.assertRaises(
+                    conflict_store.ConflictStoreError
+                ) as ctx:
+                    conflict_store.commit_conflict_with_log(
+                        self.root,
+                        new_data,
+                        log_date="2026-12-15",
+                        log_lines=["一行日志"],
+                        page_updates=[(bad, "x")],
+                    )
+                self.assertEqual(ctx.exception.code, "page_invalid")
+                self.assertEqual(
+                    old_json, self.read_bytes(self.conflicts_path())
+                )
+                self.assertEqual(old_log, self.read_rel(LOG_NAME))
+                self.assertEqual(old_page, self.read_rel(PAGE_PATH))
+                self.assert_no_journal()
+                self.assertEqual([], self.temp_entries())
+
+    def test_fr041_page_paths_normalized_from_resolved_target(self):
+        self._old_fixture_bytes()
+        alias = self.rel_path("wiki/page-alias.md")
+        os.symlink(self.rel_path(PAGE_PATH), alias)
+        self.addCleanup(
+            lambda: os.unlink(alias) if os.path.lexists(alias) else None
+        )
+        new_data = valid_data(records=[resolved_record()])
+        for input_path in ("./" + PAGE_PATH, "wiki/page-alias.md"):
+            with self.subTest(input_path=input_path):
+                _old_data, _old_json, _old_log, old_page = (
+                    self._old_fixture_bytes()
+                )
+                result = conflict_store.commit_conflict_with_log(
+                    self.root,
+                    new_data,
+                    log_date="2026-12-15",
+                    log_lines=["一行日志"],
+                    page_updates=[
+                        (
+                            input_path,
+                            lambda text: text + "\n## 不同说法\n",
+                        )
+                    ],
+                )
+                self.assertEqual(1, len(result["pages"]))
+                self.assertEqual(PAGE_PATH, result["pages"][0]["path"])
+                self.assertEqual(
+                    self.rel_path(PAGE_PATH),
+                    result["pages"][0]["path_abs"],
+                )
+                page_text = self.read_rel(PAGE_PATH).decode("utf-8")
+                self.assertTrue(
+                    page_text.startswith(old_page.decode("utf-8"))
+                )
+                self.assertIn("## 不同说法", page_text)
+                self.assert_no_journal()
+                self.assertEqual([], self.temp_entries())
+
+    def test_fr041_page_updates_duplicate_resolved_targets_rejected_zero_write(self):
+        self._old_fixture_bytes()
+        alias = self.rel_path("wiki/page-alias.md")
+        os.symlink(self.rel_path(PAGE_PATH), alias)
+        self.addCleanup(
+            lambda: os.unlink(alias) if os.path.lexists(alias) else None
+        )
+        new_data = valid_data(records=[resolved_record()])
+        cases = (
+            (PAGE_PATH, "./" + PAGE_PATH),
+            (PAGE_PATH, "wiki/page-alias.md"),
+        )
+        for first, second in cases:
+            with self.subTest(first=first, second=second):
+                _old_data, old_json, old_log, old_page = (
+                    self._old_fixture_bytes()
+                )
+                with self.assertRaises(
+                    conflict_store.ConflictStoreError
+                ) as ctx:
+                    conflict_store.commit_conflict_with_log(
+                        self.root,
+                        new_data,
+                        log_date="2026-12-15",
+                        log_lines=["一行日志"],
+                        page_updates=[(first, "a"), (second, "b")],
+                    )
+                self.assertEqual(ctx.exception.code, "page_invalid")
+                self.assertEqual(
+                    old_json, self.read_bytes(self.conflicts_path())
+                )
+                self.assertEqual(old_log, self.read_rel(LOG_NAME))
+                self.assertEqual(old_page, self.read_rel(PAGE_PATH))
+                self.assert_no_journal()
+                self.assertEqual([], self.temp_entries())
+
+    def test_fr038_recover_journal_oserror_wrapped_commit_failed_zero_write(self):
+        os.mkdir(self.journal_path())
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.recover_journal(self.root)
+        self.assertEqual(ctx.exception.code, "commit_failed")
+        self.assertIn("提交失败", ctx.exception.message)
+        self.assertTrue(os.path.isdir(self.journal_path()))
+        self.assertFalse(os.path.exists(self.conflicts_path()))
+        self.assertEqual([JOURNAL_NAME], os.listdir(self.root))
+
+    def test_fr041_commit_journal_directory_oserror_wrapped_zero_write(self):
+        _old_data, old_json, old_log, old_page = self._old_fixture_bytes()
+        os.mkdir(self.journal_path())
+        new_data = valid_data(records=[resolved_record()])
+        preview = conflict_store.commit_conflict_with_log(
+            self.root,
+            new_data,
+            log_date="2026-12-15",
+            log_lines=["预览日志"],
+            page_updates=[(PAGE_PATH, lambda text: text + "x")],
+            dry_run=True,
+        )
+        self.assertTrue(preview["dry_run"])
+        self.assertIs(preview["file_created"], False)
+        self.assertEqual(old_json, self.read_bytes(self.conflicts_path()))
+        self.assertEqual(old_log, self.read_rel(LOG_NAME))
+        self.assertEqual(old_page, self.read_rel(PAGE_PATH))
+        self.assertTrue(os.path.isdir(self.journal_path()))
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.commit_conflict_with_log(
+                self.root,
+                new_data,
+                log_date="2026-12-15",
+                log_lines=["一行日志"],
+                page_updates=[(PAGE_PATH, lambda text: text + "x")],
+            )
+        self.assertEqual(ctx.exception.code, "commit_failed")
+        self.assertIn("提交失败", ctx.exception.message)
+        self.assertEqual(old_json, self.read_bytes(self.conflicts_path()))
+        self.assertEqual(old_log, self.read_rel(LOG_NAME))
+        self.assertEqual(old_page, self.read_rel(PAGE_PATH))
+        self.assertTrue(os.path.isdir(self.journal_path()))
+        self.assertEqual([], self.temp_entries())
+
+    def test_fr041_commit_journal_oserror_wrapped_commit_failed_zero_write(self):
+        real_write_entry = journal.write_entry
+        for stage in ("recover", "write_entry", "commit"):
+            with self.subTest(stage=stage):
+                _old_data, old_json, old_log, old_page = (
+                    self._old_fixture_bytes()
+                )
+                new_data = valid_data(records=[resolved_record()])
+                if stage == "recover":
+                    patcher = mock.patch.object(
+                        journal,
+                        "recover",
+                        side_effect=OSError("injected recover OSError"),
+                    )
+                elif stage == "write_entry":
+                    calls = {"count": 0}
+
+                    def flaky_write_entry(root, relative, data):
+                        calls["count"] += 1
+                        if calls["count"] == 2:
+                            raise OSError(
+                                "injected write_entry OSError"
+                            )
+                        return real_write_entry(root, relative, data)
+
+                    patcher = mock.patch.object(
+                        journal,
+                        "write_entry",
+                        side_effect=flaky_write_entry,
+                    )
+                else:
+                    patcher = mock.patch.object(
+                        journal,
+                        "commit",
+                        side_effect=OSError("injected commit OSError"),
+                    )
+                with patcher:
+                    with self.assertRaises(
+                        conflict_store.ConflictStoreError
+                    ) as ctx:
+                        conflict_store.commit_conflict_with_log(
+                            self.root,
+                            new_data,
+                            log_date="2026-12-15",
+                            log_lines=["一行日志"],
+                            page_updates=[
+                                (PAGE_PATH, lambda text: text + "x")
+                            ],
+                        )
+                self.assertEqual(ctx.exception.code, "commit_failed")
+                self.assertIn(
+                    "injected %s OSError" % stage,
+                    ctx.exception.message,
+                )
+                self.assertEqual(
+                    old_json, self.read_bytes(self.conflicts_path())
+                )
+                self.assertEqual(old_log, self.read_rel(LOG_NAME))
+                self.assertEqual(old_page, self.read_rel(PAGE_PATH))
+                self.assert_no_journal()
+                self.assertEqual([], self.temp_entries())
+
+    def test_fr041_commit_journal_error_boundary_not_wrapped(self):
+        new_data = valid_data(records=[resolved_record()])
+        for stage in ("recover", "commit"):
+            with self.subTest(stage=stage):
+                _old_data, old_json, old_log, old_page = (
+                    self._old_fixture_bytes()
+                )
+                error = journal.JournalError(
+                    "journal_unrecoverable",
+                    "injected %s journal error" % stage,
+                )
+                with mock.patch.object(journal, stage, side_effect=error):
+                    with self.assertRaises(journal.JournalError) as ctx:
+                        conflict_store.commit_conflict_with_log(
+                            self.root,
+                            new_data,
+                            log_date="2026-12-15",
+                            log_lines=["一行日志"],
+                            page_updates=[
+                                (PAGE_PATH, lambda text: text + "x")
+                            ],
+                        )
+                self.assertEqual(
+                    ctx.exception.code, "journal_unrecoverable"
+                )
+                self.assertIn("injected %s journal error" % stage, ctx.exception.message)
+                self.assertEqual(
+                    old_json, self.read_bytes(self.conflicts_path())
+                )
+                self.assertEqual(old_log, self.read_rel(LOG_NAME))
+                self.assertEqual(old_page, self.read_rel(PAGE_PATH))
+                self.assert_no_journal()
+
+    def test_fr041_commit_preserves_bom_on_log_and_page(self):
+        self._old_fixture_bytes()
+        bom = b"\xef\xbb\xbf"
+        old_log_text = "# 操作日志\n\n## old\n- keep\n"
+        old_page_text = "# 张三\n\n## 待核实\n- old\n"
+        self.write_rel(LOG_NAME, bom + old_log_text.encode("utf-8"))
+        self.write_rel(PAGE_PATH, bom + old_page_text.encode("utf-8"))
+        new_data = valid_data(records=[resolved_record()])
+        result = conflict_store.commit_conflict_with_log(
+            self.root,
+            new_data,
+            log_date="2026-12-15",
+            log_lines=["一行日志"],
+            page_updates=[
+                (
+                    PAGE_PATH,
+                    lambda text: text + "\n## 不同说法\n- new\n",
+                )
+            ],
+        )
+        raw_log = self.read_rel(LOG_NAME)
+        raw_page = self.read_rel(PAGE_PATH)
+        self.assertEqual(bom, raw_log[:3])
+        self.assertFalse(raw_log[3:].startswith(bom))
+        log_text = raw_log[3:].decode("utf-8")
+        self.assertTrue(log_text.startswith(old_log_text))
+        self.assertIn("## 2026-12-15 conflict resolve", log_text)
+        self.assertIn("- 一行日志", log_text)
+        self.assertEqual(result["log_text"], log_text)
+        self.assertFalse(result["log_text"].startswith("\ufeff"))
+        self.assertEqual(bom, raw_page[:3])
+        self.assertFalse(raw_page[3:].startswith(bom))
+        page_text = raw_page[3:].decode("utf-8")
+        self.assertEqual(
+            old_page_text + "\n## 不同说法\n- new\n", page_text
+        )
+        self.assertEqual(result["pages"][0]["text"], page_text)
+        self.assertFalse(
+            result["pages"][0]["text"].startswith("\ufeff")
+        )
+        self.assert_no_journal()
+        self.assertEqual([], self.temp_entries())
+
+    def test_fr041_commit_failure_deletes_earlier_created_entries_in_reverse(self):
+        old_json = conflict_store.render_conflict_json(valid_data()).encode(
+            "utf-8"
+        )
+        self.write_bytes(old_json, self.conflicts_path())
+        page1 = "wiki/entities/新页.md"
+        page2 = "wiki/entities/旧页.md"
+        old_page2 = b"# old page2\n"
+        self.write_rel(page2, old_page2)
+        new_data = valid_data(records=[resolved_record()])
+        with self._flaky_apply(4):
+            with self.assertRaises(
+                conflict_store.ConflictStoreError
+            ) as ctx:
+                conflict_store.commit_conflict_with_log(
+                    self.root,
+                    new_data,
+                    log_date="2026-12-15",
+                    log_lines=["一行日志"],
+                    page_updates=[
+                        (page1, "# new page1\n"),
+                        (page2, lambda text: text + "changed\n"),
+                    ],
+                )
+        self.assertEqual(ctx.exception.code, "commit_failed")
+        self.assertIn("injected failure", ctx.exception.message)
+        self.assertEqual(old_json, self.read_bytes(self.conflicts_path()))
+        self.assertFalse(os.path.exists(self.rel_path(LOG_NAME)))
+        self.assertFalse(os.path.exists(self.rel_path(page1)))
+        self.assertEqual(old_page2, self.read_rel(page2))
+        self.assert_no_journal()
+        self.assertEqual([], self.temp_entries())
 
     def test_fr038_commit_invalid_root_raises_invalid_root(self):
         missing = os.path.join(self.root, "missing-root")
