@@ -2,12 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import type { JSX } from "solid-js"
+import { 订阅会话输入 } from "@/ai-session/send-to-session"
 import type { LoadFileContent } from "@/center/file-content"
 import type { 冲突记录 } from "@/project/conflict-file"
 import { Conflicts } from "./conflicts"
 
 /**
- * 中栏「冲突」清单页组件测试（026 T015）。
+ * 中栏「冲突」清单页组件测试（026 T015/T016）。
  * 口径：`contracts/conflict-ui.md` §4、`contracts/conflict-definition.json`。
  *
  * 纪律：节点「不存在」用布尔比较并先立 host 在文档里（`#013-12`）；
@@ -18,6 +19,7 @@ import { Conflicts } from "./conflicts"
 const 挂载清理: Array<() => void> = []
 afterEach(() => {
   while (挂载清理.length > 0) 挂载清理.pop()!()
+  订阅会话输入(undefined)
   document.body.innerHTML = ""
 })
 
@@ -90,12 +92,16 @@ const 挂清单 = (输入: {
   projectId?: () => string
   读文件?: LoadFileContent
   去会话?: (文本: string, sessionId?: string | null) => void
+  当前路径?: () => string
+  导航?: (路径: string) => void
 }) =>
   挂(() => (
     <Conflicts
       projectId={输入.projectId ? 输入.projectId() : "case-001"}
       读文件={输入.读文件}
       去会话={输入.去会话}
+      当前路径={输入.当前路径}
+      导航={输入.导航}
     />
   ))
 
@@ -392,6 +398,224 @@ describe("冲突清单 · 已处理结果回看（FR-027）", () => {
     const 按钮们 = host.querySelectorAll("[data-slot='case-conflict-go-session']")
     expect(按钮们.length).toBe(3)
     for (const 按钮 of Array.from(按钮们)) expect(按钮.textContent).toBe("去会话处理")
+  })
+})
+
+describe("冲突清单 · 去会话处理预填与跨会话槽（FR-027）", () => {
+  const 会话键 = "c2VydmVy"
+  const 会话页 = (id: string) => `/server/${会话键}/session/${id}`
+  const 操作为 = (session_id: string | null) => ({
+    kind: "person_report" as const,
+    label: "人员研判报告生成确认",
+    session_id,
+  })
+  const 提醒句 = (id: string) =>
+    `冲突 ${id}：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）`
+  const 去会话按钮 = (host: HTMLElement, id: string): HTMLButtonElement => {
+    const 按钮 = 行(host, id).querySelector<HTMLButtonElement>("[data-slot='case-conflict-go-session']")
+    if (按钮 === null) throw new Error(`找不到去会话按钮 ${id}`)
+    return 按钮
+  }
+
+  test("FR-027：待处理未选中点击 ⇒ 精确提示句，以「替换」预填，同会话不导航且不自动发送", async () => {
+    const 收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    const 导航们: string[] = []
+    const 原fetch = globalThis.fetch
+    let fetch次数 = 0
+    globalThis.fetch = (async (...参数: Parameters<typeof fetch>) => {
+      fetch次数 += 1
+      return 原fetch(...参数)
+    }) as typeof fetch
+    try {
+      const host = 挂清单({
+        读文件: 文本读(冲突文件([记录({ id: 编号(1) })])),
+        当前路径: () => 会话页("ses-当前"),
+        导航: (路径) => 导航们.push(路径),
+      })
+      await 等(() => 组内行号(host, "待处理").length === 1)
+      去会话按钮(host, 编号(1)).click()
+      expect(收到).toEqual([{ 文本: 提醒句(编号(1)), 方式: "替换" }])
+      expect(导航们).toEqual([])
+      expect(fetch次数, "预填不是自动发送，不应触发任何网络发送").toBe(0)
+    } finally {
+      globalThis.fetch = 原fetch
+    }
+  })
+
+  test("FR-027：选中后点击 ⇒ 「冲突 {id}：我选 {choice_label}」；未选中另一条仍用提示句", async () => {
+    const 收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    const 导航们: string[] = []
+    const host = 挂清单({
+      读文件: 文本读(冲突文件([记录({ id: 编号(1) }), 记录({ id: 编号(2) })])),
+      当前路径: () => 会话页("ses-当前"),
+      导航: (路径) => 导航们.push(路径),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 2)
+    选项元素(行(host, 编号(1)))[3]?.click()
+    去会话按钮(host, 编号(1)).click()
+    去会话按钮(host, 编号(2)).click()
+    expect(收到).toEqual([
+      { 文本: `冲突 ${编号(1)}：我选 ④ 非冲突（记误报）`, 方式: "替换" },
+      { 文本: 提醒句(编号(2)), 方式: "替换" },
+    ])
+    expect(导航们).toEqual([])
+  })
+
+  test("FR-027：已处理行点击 ⇒ 用原 resolution.choice 对应的 choice_label 预填", async () => {
+    const 收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    const 导航们: string[] = []
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          已处理记录(1, {
+            resolution: { choice: "非冲突", date: "2026-12-18", operator: "李警官", note: "误报" },
+          }),
+        ]),
+      ),
+      当前路径: () => 会话页("ses-当前"),
+      导航: (路径) => 导航们.push(路径),
+    })
+    await 等(() => 组内行号(host, "已处理").length === 1)
+    去会话按钮(host, 编号(1)).click()
+    expect(收到).toEqual([{ 文本: `冲突 ${编号(1)}：我选 ④ 非冲突（记误报）`, 方式: "替换" }])
+    expect(导航们).toEqual([])
+  })
+
+  test("FR-027：operation.session_id 优先 ⇒ 跨会话导航到目标会话，槽只被新收件口消费一次", async () => {
+    const 旧会话收到: string[] = []
+    订阅会话输入((文本) => 旧会话收到.push(文本))
+    const 导航们: string[] = []
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1), operation: 操作为("ses-目标") }),
+        ]),
+      ),
+      当前路径: () => 会话页("ses-当前"),
+      导航: (路径) => 导航们.push(路径),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    去会话按钮(host, 编号(1)).click()
+    expect(导航们).toEqual([会话页("ses-目标")])
+    expect(旧会话收到, "跨会话时不应写进旧会话的输入框").toEqual([])
+
+    const 新会话收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 新会话收到.push({ 文本, 方式 }))
+    expect(新会话收到).toEqual([{ 文本: 提醒句(编号(1)), 方式: "替换" }])
+    const 再登记收到: string[] = []
+    订阅会话输入((文本) => 再登记收到.push(文本))
+    expect(再登记收到).toEqual([])
+    expect(旧会话收到).toEqual([])
+  })
+
+  test("FR-027：operation.session_id 等于当前路由会话 ⇒ 直接预填当前会话，不导航", async () => {
+    const 收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    const 导航们: string[] = []
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1), operation: 操作为("ses-当前") }),
+        ]),
+      ),
+      当前路径: () => 会话页("ses-当前"),
+      导航: (路径) => 导航们.push(路径),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    去会话按钮(host, 编号(1)).click()
+    expect(导航们).toEqual([])
+    expect(收到).toEqual([{ 文本: 提醒句(编号(1)), 方式: "替换" }])
+    const 另一收件口: string[] = []
+    订阅会话输入((文本) => 另一收件口.push(文本))
+    expect(另一收件口, "同会话不应留下待预填槽").toEqual([])
+  })
+
+  test("FR-027：operation.session_id 为空串 ⇒ 视为无目标，留在当前会话直接预填", async () => {
+    const 收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    const 导航们: string[] = []
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1), operation: 操作为("") }),
+        ]),
+      ),
+      当前路径: () => 会话页("ses-当前"),
+      导航: (路径) => 导航们.push(路径),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    去会话按钮(host, 编号(1)).click()
+    expect(导航们).toEqual([])
+    expect(收到).toEqual([{ 文本: 提醒句(编号(1)), 方式: "替换" }])
+  })
+
+  test("FR-027：无 operation.session_id 且当前不在会话路由 ⇒ 不导航，直接预填当前右栏", async () => {
+    const 收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    const 导航们: string[] = []
+    const host = 挂清单({
+      读文件: 文本读(冲突文件([记录({ id: 编号(1) })])),
+      当前路径: () => "/",
+      导航: (路径) => 导航们.push(路径),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    去会话按钮(host, 编号(1)).click()
+    expect(导航们).toEqual([])
+    expect(收到).toEqual([{ 文本: 提醒句(编号(1)), 方式: "替换" }])
+  })
+
+  test("FR-027：当前不在会话路由但仍在 /server/<key> 下，跨会话用 sessionHref 拼目标地址", async () => {
+    const 导航们: string[] = []
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1), operation: 操作为("ses-目标") }),
+        ]),
+      ),
+      当前路径: () => `/server/${会话键}/case`,
+      导航: (路径) => 导航们.push(路径),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    去会话按钮(host, 编号(1)).click()
+    expect(导航们).toEqual([会话页("ses-目标")])
+  })
+
+  test("FR-027：注入 去会话 替身 ⇒ 收到含编号与选项的文本和目标会话，默认通道与导航不调用", async () => {
+    const 替身收到: Array<{ 文本: string; sessionId: string | null | undefined }> = []
+    const 默认收到: string[] = []
+    订阅会话输入((文本) => 默认收到.push(文本))
+    const 导航们: string[] = []
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1), operation: 操作为("ses-目标") }),
+        ]),
+      ),
+      去会话: (文本, sessionId) => 替身收到.push({ 文本, sessionId }),
+      当前路径: () => 会话页("ses-当前"),
+      导航: (路径) => 导航们.push(路径),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    去会话按钮(host, 编号(1)).click()
+    expect(替身收到).toEqual([{ 文本: 提醒句(编号(1)), sessionId: "ses-目标" }])
+    expect(默认收到).toEqual([])
+    expect(导航们).toEqual([])
+  })
+
+  test("FR-027：注入 去会话 替身且无 session_id/当前会话 ⇒ sessionId 传 null", async () => {
+    const 替身收到: Array<{ 文本: string; sessionId: string | null | undefined }> = []
+    const host = 挂清单({
+      读文件: 文本读(冲突文件([记录({ id: 编号(1) })])),
+      去会话: (文本, sessionId) => 替身收到.push({ 文本, sessionId }),
+      当前路径: () => "/",
+      导航: () => {},
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    去会话按钮(host, 编号(1)).click()
+    expect(替身收到).toEqual([{ 文本: 提醒句(编号(1)), sessionId: null }])
   })
 })
 

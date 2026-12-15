@@ -1,4 +1,9 @@
 import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js"
+import { useLocation, useNavigate } from "@solidjs/router"
+import { 登记待预填 } from "@/ai-session/send-to-session"
+import { routeSessionID } from "@/ai-session/route-session"
+import { 会话路径 } from "@/ai-session/session-actions"
+import { 发到会话 } from "@/center/ask-ai"
 import type { LoadFileContent } from "@/center/file-content"
 import {
   读取并解析冲突文件,
@@ -8,6 +13,7 @@ import {
   type 冲突置信度,
 } from "@/project/conflict-file"
 import { LOAD_PROJECT_FILE } from "@/project/openhive-file-loader"
+import { requireServerKey, sessionHref } from "@/utils/session-route"
 
 /**
  * 中栏「冲突」清单页（026-Knowledge-Conflict，`contracts/conflict-ui.md` §4）。
@@ -25,8 +31,12 @@ export interface ConflictsProps {
   readonly projectId: string
   /** `.conflicts.json` 读取能力（测试可注入；省略 = `LOAD_PROJECT_FILE`）。 */
   readonly 读文件?: LoadFileContent
-  /** 「去会话处理」出口（T016 接入预填；本任务只保留接口）。 */
+  /** 「去会话处理」出口（测试可注入；省略 = 默认同会话预填 / 跨会话导航＋一次性槽）。 */
   readonly 去会话?: (文本: string, sessionId?: string | null) => void
+  /** 当前路由路径（测试注入；省略 = Router location，裸挂时退回 window.location）。 */
+  readonly 当前路径?: () => string
+  /** 路由跳转（测试注入；省略 = Router navigate，裸挂时退回 history）。 */
+  readonly 导航?: (路径: string) => void
 }
 
 /** 四个固定处理选项（文案逐字来自 `conflict-definition.json` `storage.choices`）。 */
@@ -36,6 +46,28 @@ const 选项们: readonly { readonly key: 冲突选择; readonly label: string }
   { key: "暂存待核实", label: "③ 暂存待核实" },
   { key: "非冲突", label: "④ 非冲突（记误报）" },
 ]
+
+/** 未选中的固定提示句（`conflict-definition.json` `ui.go_session_prefill_prompt`）。 */
+const 未选提示句 = (id: string): string =>
+  `冲突 ${id}：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）`
+
+/** 选项 key → 固定 label（含标记；用于 `go_session_prefill_selected` 的 `{choice_label}`）。 */
+const 选项文案 = (选择: 冲突选择): string =>
+  选项们.find((项) => 项.key === 选择)?.label ?? 选择
+
+/** 从当前路径推目标会话地址：会话路由内用 `会话路径`，否则用 `/server/<key>` 走 `sessionHref`。 */
+function 目标会话地址(当前路径: string, 目标会话: string): string | undefined {
+  const 同服务器 = 会话路径(当前路径, 目标会话)
+  if (同服务器 !== undefined) return 同服务器
+  const 段 = 当前路径.split("/")
+  if (段[1] !== "server" || !段[2]) return undefined
+  try {
+    return sessionHref(requireServerKey(段[2]), 目标会话)
+  } catch (错误) {
+    if (!(错误 instanceof Error) || !错误.message.includes("Invalid server route")) throw 错误
+    return undefined
+  }
+}
 
 /** 三组展示顺序（`conflict-definition.json` `messages.ui_groups`）。 */
 const 组顺序: readonly 冲突状态[] = ["待处理", "待核实", "已处理"]
@@ -54,6 +86,20 @@ export function Conflicts(props: ConflictsProps): JSX.Element {
   const [选择们, 设选择们] = createSignal<ReadonlyMap<string, 冲突选择>>(new Map())
   /** 版本号：换项目 / 重读时递增，晚到的旧回包不得覆盖当前结果。 */
   let 版本 = 0
+  /**
+   * 路由能力。中栏组件在测试里会裸挂（无 Router，`useLocation()` 会抛），故按仓内惯例
+   * （`center-content.tsx` 文件头）由 props 注入优先；生产在 Router 内才取 hooks 兜底。
+   */
+  let 路由路径源: (() => string) | undefined
+  let 路由导航: ((路径: string) => void) | undefined
+  try {
+    const location = useLocation()
+    const navigate = useNavigate()
+    路由路径源 = () => location.pathname
+    路由导航 = (路径) => navigate(路径)
+  } catch (错误) {
+    if (!(错误 instanceof Error) || !错误.message.includes("router primitives")) throw 错误
+  }
 
   createEffect(() => {
     const projectId = props.projectId
@@ -109,6 +155,57 @@ export function Conflicts(props: ConflictsProps): JSX.Element {
   }
 
   const 有未处理 = () => 记录们().some(可处理)
+
+  const 预填文本 = (条: 冲突记录): string => {
+    const 选择 = 条.status === "已处理" ? 条.resolution?.choice : 选择们().get(条.id)
+    if (选择 === undefined) return 未选提示句(条.id)
+    return `冲突 ${条.id}：我选 ${选项文案(选择)}`
+  }
+
+  const 取当前路径 = (): string => {
+    const 注入 = props.当前路径?.()
+    if (注入 !== undefined) return 注入
+    const 路由 = 路由路径源?.()
+    if (路由 !== undefined) return 路由
+    return typeof window === "undefined" ? "" : window.location.pathname
+  }
+
+  const 执行导航 = (路径: string): void => {
+    if (props.导航) {
+      props.导航(路径)
+      return
+    }
+    if (路由导航) {
+      路由导航(路径)
+      return
+    }
+    if (typeof window !== "undefined") window.history.pushState({}, "", 路径)
+  }
+
+  const 去会话处理 = (条: 冲突记录): void => {
+    const 文本 = 预填文本(条)
+    const 当前路径 = 取当前路径()
+    const 当前会话 = routeSessionID(当前路径)
+    const 指定会话 = 条.operation.session_id?.trim() || undefined
+    const 目标会话 = 指定会话 ?? 当前会话
+
+    if (props.去会话) {
+      props.去会话(文本, 目标会话 ?? null)
+      return
+    }
+
+    if (目标会话 !== undefined && 目标会话 !== 当前会话) {
+      const 目标路径 = 目标会话地址(当前路径, 目标会话)
+      if (目标路径 !== undefined) {
+        登记待预填(文本)
+        执行导航(目标路径)
+        return
+      }
+    }
+
+    // 同会话/无目标：只替换当前输入框草稿，绝不自动发送。
+    发到会话(文本, "替换")
+  }
 
   const 分组们 = () =>
     组顺序.map((名) => ({
@@ -270,11 +367,12 @@ export function Conflicts(props: ConflictsProps): JSX.Element {
                       )}
                     </Show>
 
-                    {/* T016 在这里接入「去会话处理」的预填与跨会话一次性槽（选择状态见 选择们）。 */}
+                    {/* T016：「去会话处理」预填与跨会话一次性槽（选择状态见 选择们）。 */}
                     <button
                       type="button"
                       data-slot="case-conflict-go-session"
                       data-conflict-id={条.id}
+                      onClick={() => 去会话处理(条)}
                       class="h-7 self-start rounded-[4px] bg-v2-background-bg-layer-01 px-2 text-[13px] text-v2-text-text-base hover:bg-v2-overlay-simple-overlay-hover"
                     >
                       去会话处理
