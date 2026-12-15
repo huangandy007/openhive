@@ -5248,6 +5248,24 @@ class KbConflictDocsTemplatesQueryTest(unittest.TestCase):
         ):
             with self.subTest(file="整理.md", token=token):
                 self.assertIn(token, compile_text)
+        for name, text in (("存资料.md", store_text), ("整理.md", compile_text)):
+            for token in (
+                "零候选",
+                "仅有硬冲突",
+                '{"judgments": []}',
+                "进入判定期",
+            ):
+                with self.subTest(file=name, judged_token=token):
+                    self.assertIn(token, text)
+            with self.subTest(file=name, order="receipt_after_judged"):
+                self.assertGreater(
+                    text.index("已比对：与知识库无冲突（比对 N 个对象）"),
+                    text.index("进入判定期"),
+                )
+        compile_check_step = compile_text.split("1. 新侧取", 1)[1].split(
+            "\n2. ", 1
+        )[0]
+        self.assertNotIn("已比对：与知识库无冲突", compile_check_step)
         self.assertTrue(
             any(
                 "`topic` 必填" in line and "不同说法" in line
