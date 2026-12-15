@@ -145,7 +145,7 @@ function 校验操作(值: unknown): 冲突文件失败原因 | undefined {
   if (!是对象(值) || !字段恰好一致(值, 操作字段)) return "invalid_structure"
   if (!是枚举(值.kind, 操作类型们)) return "unknown_enum"
   if (!非空串(值.label)) return "invalid_structure"
-  if (值.session_id !== null && !非空串(值.session_id)) return "invalid_structure"
+  if (值.session_id !== null && typeof 值.session_id !== "string") return "invalid_structure"
   return undefined
 }
 
