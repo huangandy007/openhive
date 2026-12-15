@@ -4939,11 +4939,12 @@ class ConflictsNodeIntegrationTest(unittest.TestCase):
         '"evidence": ["Z-017", "M-023"]}]}'
     )
     JUDGMENT_EXAMPLE = (
-        '{"judgments": [{"类型": "结论矛盾|新旧替代|重复", '
+        '{"judgments": [{"类型": "结论矛盾", '
         '"双方引用原文": {"本次": "本次原文片段", "已有": "已有原文片段"}, '
         '"双方出处": {"本次": "path#location", "已有": "path#location"}, '
-        '"置信度": "高|中|低"}]}'
+        '"置信度": "高"}]}'
     )
+    CONFLICT_APPEND = "冲突清单追加在本次确认清单/回执末尾，可当场回复选择"
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -5015,6 +5016,12 @@ class ConflictsNodeIntegrationTest(unittest.TestCase):
         ends = [index for index in (rest.find("\n### "), rest.find("\n## ")) if index != -1]
         end = min(ends) if ends else -1
         return rest if end == -1 else rest[:end]
+
+    @staticmethod
+    def _between(text, start_marker, end_marker):
+        start = text.index(start_marker)
+        end = text.index(end_marker, start)
+        return text[start:end]
 
     def write_bytes(self, rel_path, raw):
         path = os.path.join(self.root, *rel_path.split("/"))
@@ -5244,7 +5251,7 @@ class ConflictsNodeIntegrationTest(unittest.TestCase):
         self.assertIn(commands["stage_board"], self.skill_entry_three)
 
         self.assertIn(commands["oral_entry"], self.oral)
-        self.assertIn("冲突清单追加在回执末尾", self.oral)
+        self.assertIn(self.CONFLICT_APPEND, self.oral)
         self.assertIn(commands["z_d"], self.zd)
         self.assertIn("口供 / 讯问笔录冲突一律经材料摘录 Z 进入比对", self.zd)
         self.assertIn("不新增「笔录整理」确认节点", self.zd)
@@ -5252,15 +5259,35 @@ class ConflictsNodeIntegrationTest(unittest.TestCase):
         self.assertIn("`plan` 输出清单后、人确认前", self.closeout)
         self.assertIn("不修改 `closeout.py` 行为", self.closeout)
         self.assertIn(commands["stage_board"], self.stage_sub)
+        self.assertIn("形成阶段核对建议后、交人确认前", self.stage_sub)
+        self.assertNotIn("对照前按", self.stage_sub)
         self.assertIn("只提示不改阶段状态", self.stage_sub)
         self.assertIn(commands["person_report"], self.person_flow)
         self.assertIn("`check` 无阻断后、`render` 之前", self.person_flow)
+        self.assertIn(
+            "固定顺序：先 `check`（零写入）→ 需要时 `migrate` → 再 `check` "
+            "→ 冲突比对 → 无阻断后 `render`。",
+            self.person_flow,
+        )
         self.assertLess(
             self.person_flow.index(commands["person_report"]),
             self.person_flow.index(
                 "python scripts/person_report.py render --root <项目根> --date YYYY-MM-DD"
             ),
         )
+
+        step4_start = self.skill_entry_two.index("4. 任何写入台账前")
+        step5_start = self.skill_entry_two.index("5. 材料要摘成条目")
+        step6_start = self.skill_entry_two.index("6. 分析中发现")
+        step4 = self.skill_entry_two[step4_start:step5_start]
+        step5 = self.skill_entry_two[step5_start:step6_start]
+        self.assertIn(commands["oral_entry"], step4)
+        self.assertNotIn(commands["oral_entry"], step5)
+        self.assertNotIn("--operation oral_entry", step5)
+        self.assertIn(commands["z_d"], step5)
+        self.assertNotIn("--operation z_d", step4)
+        self.assertIn(self.CONFLICT_APPEND, step4)
+        self.assertIn(self.CONFLICT_APPEND, step5)
 
         before = self.snapshot()
         for operation, (item, expected_mode, expected_old_path) in self.node_cases().items():
@@ -5284,6 +5311,27 @@ class ConflictsNodeIntegrationTest(unittest.TestCase):
     def test_fr017_fr022_conflict_list_structure_ai_structure_and_options(self):
         self.assertIn(self.INPUT_EXAMPLE, self.shared)
         self.assertIn(self.JUDGMENT_EXAMPLE, self.shared)
+        self.assertIn(
+            "枚举提示：`类型` 只能取 `结论矛盾` / `新旧替代` / `重复` 之一；"
+            "`置信度` 只能取 `高` / `中` / `低` 之一。",
+            self.shared,
+        )
+        self.assertNotIn('"结论矛盾|新旧替代|重复"', self.shared)
+        self.assertNotIn('"高|中|低"', self.shared)
+        self.assertIn(
+            '只有 `mode:"semantic"` 候选需要 AI 按固定结构判定；'
+            '`mode:"hard"` 候选由脚本直接定级，不需要也不应造 `类型="硬冲突"` 判定',
+            self.shared,
+        )
+        self.assertIn(
+            "仅有硬冲突或零候选时，仍须以 `--judgments <判断结果.json>`"
+            '（可为 `{"judgments": []}`）进入判定期，才能落盘或取得固定无冲突回执',
+            self.shared,
+        )
+        self.assertIn(
+            "`--judgments` 是独立 JSON 文件，与同一 `--input` 配合，不是写进 `items`",
+            self.shared,
+        )
         self.assertIn(
             "AI 只判断两侧原文属结论矛盾 / 新旧替代 / 重复，"
             "不决定哪边为真、不认定事实真伪、不改写结论或双方引文",
@@ -5316,6 +5364,32 @@ class ConflictsNodeIntegrationTest(unittest.TestCase):
         )
         self.assertIn("批量仅允许选①", self.shared)
         self.assertIn("全部选①（以新为准）", self.person_flow)
+
+        self.assertIn(self.CONFLICT_APPEND, self.shared)
+        closeout_plan_step = self._between(
+            self.closeout, "1. **出清单", "2. **人确认"
+        )
+        skill_closeout_plan = self._between(
+            self.skill_entry_three, "2. 收口前先做", "3. 再 `apply`"
+        )
+        skill_stage = self.skill_entry_three[
+            self.skill_entry_three.index("8. 收口完成后"):
+        ]
+        skill_person_step = self._between(
+            self.skill_entry_four, "3. `check` 无阻断后", "3. 产物固定"
+        )
+        for label, text in (
+            ("口述入账", self.oral),
+            ("Z/D", self.zd),
+            ("收口清单", closeout_plan_step),
+            ("阶段看板", self.stage_sub),
+            ("人员研判", self.person_flow),
+            ("SKILL 收口", skill_closeout_plan),
+            ("SKILL 阶段看板", skill_stage),
+            ("SKILL 人员研判", skill_person_step),
+        ):
+            with self.subTest(append_section=label):
+                self.assertIn(self.CONFLICT_APPEND, text)
 
         item = self.make_item()
         judgment = self.make_judgment(
@@ -5616,12 +5690,30 @@ class ConflictsNodeIntegrationTest(unittest.TestCase):
                 old_source=self.P_LEDGER + "#P002",
             ),
         ]
+        code, payload, raw, _ = self.check_candidates(items, "closeout_plan")
+        self.assertEqual(0, code, raw)
+        candidate_ids_by_quote = {
+            candidate["new_side"]["quote"]: candidate["candidate_id"]
+            for candidate in payload["data"]["candidates"]
+        }
+        self.assertEqual(2, len(candidate_ids_by_quote), payload["data"])
+        self.assertEqual(2, len(set(candidate_ids_by_quote.values())))
+        for candidate_id in candidate_ids_by_quote.values():
+            self.assertRegex(candidate_id, r"^cp-[0-9a-f]{16}$")
+
         before = set(self.snapshot())
         code, payload, raw, _ = self.check_judged(items, judgments, "closeout_plan")
         self.assertEqual(0, code, raw)
-        conflict_ids = sorted(record["id"] for record in payload["data"]["conflicts"])
+        conflicts = payload["data"]["conflicts"]
+        conflict_ids = sorted(record["id"] for record in conflicts)
         self.assertEqual(2, len(conflict_ids), payload["data"])
         held_id, waived_id = conflict_ids
+        waived_quote = next(
+            record["new_side"]["quote"]
+            for record in conflicts
+            if record["id"] == waived_id
+        )
+        waived_candidate_id = candidate_ids_by_quote[waived_quote]
 
         code, payload, raw, _ = self.run_cli(
             [
@@ -5671,10 +5763,11 @@ class ConflictsNodeIntegrationTest(unittest.TestCase):
         data = payload["data"]
         self.assertEqual([held_id], data["existing_pending"])
         self.assertEqual([held_id], [record["id"] for record in data["conflicts"]])
-        self.assertEqual(
-            [{"candidate_id": data["suppressed"][0]["candidate_id"], "conflict_id": waived_id}],
-            data["suppressed"],
-        )
+        self.assertEqual(1, len(data["suppressed"]), data)
+        suppressed = data["suppressed"][0]
+        self.assertEqual(waived_id, suppressed["conflict_id"])
+        self.assertRegex(suppressed["candidate_id"], r"^cp-[0-9a-f]{16}$")
+        self.assertEqual(waived_candidate_id, suppressed["candidate_id"])
         self.assertEqual([], data["new_ids"])
         self.assertIsNone(data["receipt"])
 

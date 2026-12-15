@@ -35,11 +35,13 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
    归档后用 `sync_material_path` 复核材料记录仍指向新路径，回执写明「已入库 / 未入库」。
    归档移动后平台会自动清掉 `材料/00-待归档/` 里被搬空的子目录（有文件或 `.gitkeep` 的保留）。
 4. 任何写入台账前先给出「编号 + 一句摘要 + 来源」的入账清单，人确认后再落；推断只能进线索或研判输入。
+   口述入账确认前做冲突比对，跑 `python scripts/conflicts.py check --root <项目根> --operation oral_entry --input <本次拟写.json> --json`；
+   命中冲突时按 `references/内勤工作流.md`「入口与固定顺序」的冲突协议交人四选一，冲突清单追加在本次确认清单/回执末尾，可当场回复选择；
+   无冲突固定回执「已比对：与专案台账无冲突（比对 N 个对象）」，脚本失败固定回执「本次未完成冲突比对」。
 5. 材料要摘成条目（Z），或起草/收到文书要登记（D）时，按 `references/内勤工作流.md` 的
    「材料摘录（Z）与文书登记（D）」落账；两类都不由收口脚本代写。
-   落账前做冲突比对：口述入账确认跑 `python scripts/conflicts.py check --root <项目根> --operation oral_entry --input <本次拟写.json> --json`；
-   Z/D 确认（D 表只读识别，口供/笔录走 Z）跑 `python scripts/conflicts.py check --root <项目根> --operation z_d --input <本次拟写.json> --json`。
-   命中冲突时按 `references/内勤工作流.md`「入口与固定顺序」的冲突协议交人四选一，冲突清单追加在回执末尾；
+   落账前做 z_d 冲突比对（D 表只读识别，口供/笔录走 Z），跑 `python scripts/conflicts.py check --root <项目根> --operation z_d --input <本次拟写.json> --json`；
+   命中冲突时按 `references/内勤工作流.md`「入口与固定顺序」的冲突协议交人四选一，冲突清单追加在本次确认清单/回执末尾，可当场回复选择；
    无冲突固定回执「已比对：与专案台账无冲突（比对 N 个对象）」，脚本失败固定回执「本次未完成冲突比对」。
 6. 分析中发现某份材料还没有解析、要代为发起解析（`enqueue_ingest`）时，先问人；一次要办多份时先列清单（文件 + 当前解析状态）给人确认，再逐份执行，不擅自批量发起。
 7. 收尾先跑 `scripts/digest.py` 刷新展示区索引、协同台账与看板 `01-展示区/看板.html`，再跑 `scripts/validate_case.py`。
@@ -53,7 +55,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
    然后先 `plan`：`python scripts/closeout.py plan --root <项目根> --session <00-工作区 下的会话文件夹> [--decisions decisions.json] [--date YYYY-MM-DD] --json`。
    `plan` **零写入**，只产出归档清单与 manifest；清单先给人看，人确认后才进入下一步。
    `plan` 输出清单后、人确认前跑 `python scripts/conflicts.py check --root <项目根> --operation closeout_plan --input <本次拟写.json> --json`，
-   命中冲突按 `references/内勤工作流.md`「入口与固定顺序」的冲突协议交人四选一；不修改 `closeout.py` 行为。
+   命中冲突按 `references/内勤工作流.md`「入口与固定顺序」的冲突协议交人四选一，冲突清单追加在本次确认清单/回执末尾，可当场回复选择；不修改 `closeout.py` 行为。
    没有同名 A 专题时，清单给「留草稿 / 先立 A / 删除」三选项（不直接给目录去向）；
    选「先立 A」时按 `references/内勤工作流.md` 的步骤新建 A 正本与同名文件夹，再重跑 `plan`。
 3. 再 `apply`：`python scripts/closeout.py apply --root <项目根> --manifest <manifest.json> --confirm [--confirm-delete <source> …] --date YYYY-MM-DD --json`。
@@ -64,8 +66,8 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
 7. `apply` 完成后、收尾校验前，逐个专题产物核对是否已登记：对每份专题产物调用 `register_artifact`；未登记的当场补登记，跳过项按原因逐条报给人，不只在回执里提一句。
 8. 收口完成后按 `references/内勤工作流.md` 的「阶段看板核对」对照一次 `案件信息.md` 阶段表，
    把不一致项与建议改动报给人；AI 不改阶段状态。
-   对照时跑 `python scripts/conflicts.py check --root <项目根> --operation stage_board --input <本次拟写.json> --json`，
-   冲突清单随看板核对回执交人四选一，只提示不改阶段状态。
+   形成阶段核对建议后、交人确认前跑 `python scripts/conflicts.py check --root <项目根> --operation stage_board --input <本次拟写.json> --json`，
+   冲突清单并入看板核对回执交人四选一（冲突清单追加在本次确认清单/回执末尾，可当场回复选择）；只提示不改阶段状态。
 
 ## 入口四：人员研判报告
 
@@ -77,7 +79,7 @@ description: 在 openhive 项目内初始化刑事案件侦查阶段工作区，
    1. `python scripts/person_report.py check --root <项目根> --json`——零写入；级别 1 阻断项退出 1，先补阻断；级别 2 输入错误退出 2（8 列旧台账即 `LEDGER_INVALID`，先 migrate）；`warnings` 是缺口不阻断。
    2. 台账仍是 8 列旧表头时先 `python scripts/person_report.py migrate --root <项目根> [--dry-run] --json`，再重新 `check`；已是 10 列时再跑一次 migrate 会进 `skipped`。
    3. `check` 无阻断后、`render` 之前做冲突比对：`python scripts/conflicts.py check --root <项目根> --operation person_report --input <本次拟写.json> --json`；
-      命中冲突按 `references/内勤工作流.md`「入口与固定顺序」的共享协议交人四选一（② 保留新产出并标记「与已有知识不一致，待澄清」，不落定论）。
+      命中冲突按 `references/内勤工作流.md`「入口与固定顺序」的共享协议交人四选一，冲突清单追加在本次确认清单/回执末尾，可当场回复选择（② 保留新产出并标记「与已有知识不一致，待澄清」，不落定论）。
    4. 无阻断后 `python scripts/person_report.py render --root <项目根> --date YYYY-MM-DD [--person P001] [--no-word] --json`。
 3. 产物固定为 `专案协同/07-抓捕筹备/04-对象资料/P001-姓名.md|.docx` 与 `专案协同/07-抓捕筹备/05-人员研判报告.md|.docx`。
 4. 默认同出 Word；缺辅助脚本时报 `WORD_HELPER_MISSING`（`.md` 已保留、零 `.docx`），按参考文件的三条出路处置
