@@ -33,6 +33,7 @@
 """
 
 import argparse
+import copy
 import datetime
 import hashlib
 import json
@@ -175,6 +176,18 @@ def _build_parser():
     check.add_argument("--operator")
     check.add_argument("--session-id", dest="session_id")
     check.add_argument("--json", action="store_true")
+    resolve = subparsers.add_parser("resolve")
+    resolve.add_argument("--root", required=True)
+    resolve.add_argument("--id", dest="ids", action="append")
+    resolve.add_argument("--all-pending", dest="all_pending", action="store_true")
+    resolve.add_argument("--choice", required=True)
+    resolve.add_argument("--note")
+    resolve.add_argument("--date")
+    resolve.add_argument("--page")
+    resolve.add_argument("--dry-run", action="store_true")
+    resolve.add_argument("--project")
+    resolve.add_argument("--operator")
+    resolve.add_argument("--json", action="store_true")
     return parser
 
 
@@ -1382,6 +1395,253 @@ def _run_judged_check(
 
 
 # --------------------------------------------------------------------------- #
+# resolve 子命令（四选项状态机、批量、幂等、日志同步）
+# --------------------------------------------------------------------------- #
+
+_RESOLVE_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_LOG_CELL_TRANSLATION = {
+    ord(char): " "
+    for char in (
+        chr(10),
+        chr(13),
+        chr(11),
+        chr(12),
+        chr(0x1C),
+        chr(0x1D),
+        chr(0x1E),
+        chr(0x85),
+        chr(0x2028),
+        chr(0x2029),
+    )
+}
+
+
+def _resolve_cli_request(args, definition):
+    ids = list(args.ids or [])
+    if args.all_pending and ids:
+        raise ConflictCliError(
+            "invalid_arguments",
+            "`--id` 与 `--all-pending` 互斥，必须且只能选一种",
+            exit_code=2,
+        )
+    if not args.all_pending and not ids:
+        raise ConflictCliError(
+            "invalid_arguments",
+            "必须提供至少一个 `--id` 或 `--all-pending`",
+            exit_code=2,
+        )
+    for value in ids:
+        if not isinstance(value, str) or not value.strip():
+            raise ConflictCliError(
+                "invalid_arguments",
+                "`--id` 必须是非空字符串：%r" % (value,),
+                exit_code=2,
+            )
+    choices = [
+        item["key"] for item in definition["storage"]["choices"]
+    ]
+    if not isinstance(args.choice, str) or args.choice not in choices:
+        raise ConflictCliError(
+            "invalid_choice",
+            "非法选项：%r（允许：%s）" % (args.choice, "、".join(choices)),
+            exit_code=1,
+        )
+    if args.all_pending and args.choice != "以新为准":
+        raise ConflictCliError(
+            "batch_choice_not_allowed",
+            "`--all-pending` 仅允许选择「以新为准」，得到：%r" % (args.choice,),
+            exit_code=1,
+        )
+    if args.date is None:
+        date_value = datetime.date.today().isoformat()
+    else:
+        date_value = args.date
+        if not isinstance(date_value, str) or not _RESOLVE_DATE_RE.match(
+            date_value
+        ):
+            raise ConflictCliError(
+                "invalid_arguments",
+                "`--date` 必须是 YYYY-MM-DD：%r" % (date_value,),
+                exit_code=2,
+            )
+        try:
+            datetime.date.fromisoformat(date_value)
+        except ValueError:
+            raise ConflictCliError(
+                "invalid_arguments",
+                "`--date` 不是合法日期：%r" % (date_value,),
+                exit_code=2,
+            )
+    if args.page is not None:
+        raise ConflictCliError(
+            "page_invalid",
+            "case-staff resolve 不做 wiki 页面更新，不支持 --page：%r"
+            % (args.page,),
+            exit_code=1,
+        )
+    return ids, date_value
+
+
+def _plan_resolve(records, ids, all_pending, choice, resolution):
+    by_id = {record["id"]: (index, record) for index, record in enumerate(records)}
+    targets = []
+    if all_pending:
+        targets = sorted(
+            (
+                (index, record)
+                for index, record in enumerate(records)
+                if record["status"] in ("待处理", "待核实")
+            ),
+            key=lambda pair: pair[1]["id"],
+        )
+    else:
+        seen = set()
+        for record_id in ids:
+            if record_id in seen:
+                continue
+            seen.add(record_id)
+            entry = by_id.get(record_id)
+            if entry is None:
+                raise ConflictCliError(
+                    "conflict_not_found",
+                    "冲突记录不存在：%s" % record_id,
+                    exit_code=1,
+                )
+            targets.append(entry)
+
+    updated = list(records)
+    resolved_entries = []
+    unchanged_ids = []
+    changed_records = []
+    for index, record in targets:
+        status = record["status"]
+        existing = record.get("resolution")
+        current_choice = (
+            existing.get("choice") if isinstance(existing, dict) else None
+        )
+        if status == "已处理":
+            if current_choice == choice:
+                unchanged_ids.append(record["id"])
+                continue
+            raise ConflictCliError(
+                "conflict_already_resolved",
+                "冲突 %s 已处理为「%s」，不能改选「%s」"
+                % (record["id"], current_choice, choice),
+                exit_code=1,
+            )
+        if status == "待核实" and choice == "暂存待核实":
+            unchanged_ids.append(record["id"])
+            continue
+        new_status = "待核实" if choice == "暂存待核实" else "已处理"
+        new_record = copy.deepcopy(record)
+        new_record["status"] = new_status
+        new_record["resolution"] = dict(resolution)
+        updated[index] = new_record
+        resolved_entries.append(
+            {"id": new_record["id"], "status": new_status, "changed": True}
+        )
+        changed_records.append(new_record)
+    return updated, resolved_entries, unchanged_ids, changed_records
+
+
+def _log_cell(value):
+    return (
+        str(value)
+        .translate(_LOG_CELL_TRANSLATION)
+        .replace("|", "｜")
+        .strip()
+    )
+
+
+def _resolve_changelog_row(record, resolution):
+    new_side = record["new_side"]
+    old_side = record["old_side"]
+    summary = "冲突 %s 裁决：%s（双方：本次「%s」 / 已有「%s」）" % (
+        record["id"],
+        resolution["choice"],
+        new_side["quote"],
+        old_side["quote"],
+    )
+    impact = ".conflicts.json；%s" % new_side["path"]
+    evidence = "、".join(record.get("evidence") or []) or "无"
+    remark = "依据 %s" % evidence
+    if resolution["note"]:
+        remark = "%s；备注 %s" % (remark, resolution["note"])
+    return (
+        _log_cell(resolution["date"]),
+        _log_cell(summary),
+        _log_cell(impact),
+        _log_cell(resolution["operator"]),
+        _log_cell(remark),
+    )
+
+
+def _run_resolve(args):
+    definition = conflict_store.load_definition()
+    ids, date_value = _resolve_cli_request(args, definition)
+    conflict_file = conflict_store.read_conflict_file(
+        args.root, project=args.project, definition=definition
+    )
+    if not conflict_file.exists:
+        raise ConflictCliError(
+            "conflicts_not_found",
+            "冲突文件不存在：%s；请先执行 conflicts.py check 创建"
+            % conflict_file.path,
+            exit_code=1,
+        )
+    operator = conflict_store.resolve_operator(args.operator)
+    resolution = {
+        "choice": args.choice,
+        "date": date_value,
+        "operator": operator,
+        "note": args.note if args.note is not None else "",
+    }
+    (
+        updated,
+        resolved_entries,
+        unchanged_ids,
+        changed_records,
+    ) = _plan_resolve(
+        conflict_file.records,
+        ids,
+        args.all_pending,
+        args.choice,
+        resolution,
+    )
+    changed = bool(changed_records)
+    if changed:
+        new_data = {
+            "version": conflict_file.version,
+            "project": conflict_file.project,
+            "records": updated,
+        }
+        rows = [
+            _resolve_changelog_row(record, resolution)
+            for record in changed_records
+        ]
+        conflict_store.commit_conflict_with_log_rows(
+            args.root,
+            new_data,
+            rows,
+            project=conflict_file.project,
+            definition=definition,
+            dry_run=bool(args.dry_run),
+        )
+    data = {
+        "dry_run": bool(args.dry_run),
+        "changed": changed,
+        "choice": args.choice,
+        "date": date_value,
+        "operator": operator,
+        "resolved": resolved_entries,
+        "unchanged": unchanged_ids,
+        "log_appended": changed,
+        "page_updated": None,
+    }
+    return _emit_success(data)
+
+
+# --------------------------------------------------------------------------- #
 # 命令实现
 # --------------------------------------------------------------------------- #
 
@@ -1461,6 +1721,8 @@ def main(argv=None):
         args = parser.parse_args(argv)
         if args.command == "check":
             return _run_check(args)
+        if args.command == "resolve":
+            return _run_resolve(args)
         raise ConflictCliError(
             "unknown_operation", "未知子命令：%r" % args.command, exit_code=2
         )

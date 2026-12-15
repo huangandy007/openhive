@@ -54,6 +54,8 @@
   ``.conflicts.json`` 与 ``变更日志.md`` 成对提交：两份新内容先各自写同目录
   临时文件并 fsync，再依次替换；替换任一失败按旧字节回滚两个文件并抛
   ``commit_failed``。``dry_run=True`` 只计算预览，零写盘。
+- ``commit_conflict_with_log_rows(root, data, changelog_rows, *, project=None, definition=None, dry_run=False)``：
+  同上成对提交，但在同一次原子提交中按顺序追加多行变更日志（批量裁决逐条留痕）。
 
 只依赖 Python 标准库；不联网、不调用外部命令。
 """
@@ -972,13 +974,22 @@ def write_conflict_file(
     return result
 
 
-def commit_conflict_with_log(
-    root, data, changelog_row, *, project=None, definition=None, dry_run=False
+def commit_conflict_with_log_rows(
+    root,
+    data,
+    changelog_rows,
+    *,
+    project=None,
+    definition=None,
+    dry_run=False
 ):
-    """``.conflicts.json`` 与 ``变更日志.md`` 成对提交；失败两文件回滚。"""
+    """``.conflicts.json`` 与多行 ``变更日志.md`` 一次成对提交。"""
     definition = definition or load_definition()
-    if changelog_row is None:
-        raise ValueError("changelog_row 不能为空")
+    if changelog_rows is None:
+        raise ValueError("changelog_rows 不能为空")
+    rows = list(changelog_rows)
+    if not rows:
+        raise ValueError("changelog_rows 不能为空")
     existing, json_path, new_json_text, old_json_bytes = (
         _prepare_conflict_write(root, data, project, definition)
     )
@@ -996,7 +1007,9 @@ def commit_conflict_with_log(
             raise _commit_failed(
                 "变更日志.md 不是合法 UTF-8：%s" % exc, path=log_path
             ) from exc
-    new_log_text = build_changelog_text(old_log_text, changelog_row)
+    new_log_text = old_log_text
+    for changelog_row in rows:
+        new_log_text = build_changelog_text(new_log_text, changelog_row)
     new_log_bytes = new_log_text.encode("utf-8")
     if had_bom:
         new_log_bytes = codecs.BOM_UTF8 + new_log_bytes
@@ -1017,4 +1030,20 @@ def commit_conflict_with_log(
         ]
     )
     return result
+
+
+def commit_conflict_with_log(
+    root, data, changelog_row, *, project=None, definition=None, dry_run=False
+):
+    """``.conflicts.json`` 与 ``变更日志.md`` 成对提交；失败两文件回滚。"""
+    if changelog_row is None:
+        raise ValueError("changelog_row 不能为空")
+    return commit_conflict_with_log_rows(
+        root,
+        data,
+        [changelog_row],
+        project=project,
+        definition=definition,
+        dry_run=dry_run,
+    )
 

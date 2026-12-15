@@ -12,6 +12,7 @@
 
 import contextlib
 import copy
+import datetime
 import hashlib
 import io
 import json
@@ -3583,6 +3584,1256 @@ class ConflictsCliJudgedTest(unittest.TestCase):
         self.assertEqual(mocked.call_count, 1)
         self.assert_failure(code, payload, raw, 4, "commit_failed")
         self.assertFalse(os.path.exists(self.conflicts_path()))
+
+
+class ConflictsCliResolveTest(unittest.TestCase):
+    """feat 026，T006：``conflicts.py resolve`` 四选项状态机、批量与幂等。
+
+    覆盖 FR-009 / FR-020 / FR-029 / FR-030 / FR-031 / FR-032 / FR-033 /
+    FR-035 / FR-036 / FR-037 / FR-038 / FR-039 / FR-040 / FR-041：
+    四选项状态迁移、待核实再次③幂等、已处理改选拒绝、``--all-pending``
+    仅允许①/逐条留痕/整体拒绝、同选择幂等不写日志、批量逐条日志、
+    损坏与缺失拒绝、提交失败成对回滚退出 4、dry-run 零写、无默认选中、
+    ``--note/--date/--operator/--page`` 与调用方动作/页面边界。
+    """
+
+    P_LEDGER = "专案协同/06-人员与组织/00-人员台账.md"
+    P_HEADER = (
+        "P编号",
+        "姓名",
+        "别名",
+        "身份",
+        "角色/层级",
+        "单位/组织",
+        "状态",
+        "关联L/E",
+        "对象页",
+        "备注",
+    )
+    P_ROW = "| P001 | 张三 | 三哥 | 嫌疑人 | 主犯 | 某公司 | 在逃 | E001 | 02-人员档案/P001-张三.md | 身份证号 110101199001011234（未实名核验） |"
+    CHECK_NEW_PATH = "研判/02-综合研判/05-人员研判报告.md"
+    NEW_QUOTE = "张三（P001）不涉案"
+    LOG_NAME = "变更日志.md"
+    OLD_LOG = (
+        "# 变更日志\n\n"
+        "| 日期 | 变更内容 | 影响文件 | 操作人 | 备注 |\n"
+        "|---|---|---|---|---|\n"
+        "| 2026-12-01 | 旧记录 | 旧.md | 张警官 | 旧备注 |\n"
+    )
+    ENVELOPE_KEYS = {"ok", "code", "message", "data", "warnings", "errors"}
+    DATA_KEYS = {
+        "dry_run",
+        "changed",
+        "choice",
+        "date",
+        "operator",
+        "resolved",
+        "unchanged",
+        "log_appended",
+        "page_updated",
+    }
+    FIXED_PREFIX = "本次未完成冲突比对"
+    CHOICES = ("以新为准", "以旧为准", "暂存待核实", "非冲突")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "case-2026-001")
+        os.makedirs(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # ---------- helpers ----------
+
+    def conflicts_path(self):
+        return os.path.join(self.root, ".conflicts.json")
+
+    def log_path(self):
+        return os.path.join(self.root, self.LOG_NAME)
+
+    def pending_record(self, key=KEY, **overrides):
+        return valid_record(
+            project=PROJECT,
+            key=key,
+            status="待处理",
+            resolution=None,
+            **overrides
+        )
+
+    def held_record(
+        self,
+        key=KEY,
+        date="2026-12-15",
+        operator="张警官",
+        note="",
+        **overrides
+    ):
+        return valid_record(
+            project=PROJECT,
+            key=key,
+            status="待核实",
+            resolution={
+                "choice": "暂存待核实",
+                "date": date,
+                "operator": operator,
+                "note": note,
+            },
+            **overrides
+        )
+
+    def done_record(
+        self,
+        key=KEY,
+        choice="以新为准",
+        date="2026-12-15",
+        operator="张警官",
+        note="",
+        **overrides
+    ):
+        return valid_record(
+            project=PROJECT,
+            key=key,
+            status="已处理",
+            resolution={
+                "choice": choice,
+                "date": date,
+                "operator": operator,
+                "note": note,
+            },
+            **overrides
+        )
+
+    def write_data(self, data):
+        with io.open(self.conflicts_path(), "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        return self.conflicts_path()
+
+    def write_bytes(self, rel_path, raw):
+        path = os.path.join(self.root, *rel_path.split("/"))
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(raw)
+        return path
+
+    def write_text(self, rel_path, text):
+        return self.write_bytes(rel_path, text.encode("utf-8"))
+
+    def write_json_input(self, payload, name):
+        path = os.path.join(self.tmp.name, name)
+        with io.open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        return path
+
+    def read_json(self):
+        with io.open(self.conflicts_path(), "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def read_bytes(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def log_rows(self, raw=None):
+        if raw is None:
+            raw = self.read_bytes(self.log_path())
+        text = raw.decode("utf-8-sig")
+        return tables.require_table(text, conflict_store.CHANGELOG_HEADER).rows
+
+    def snapshot(self):
+        result = {}
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames.sort()
+            for name in sorted(filenames):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, self.root).replace("\\", "/")
+                with open(full, "rb") as handle:
+                    result[rel] = hashlib.sha256(handle.read()).hexdigest()
+        return result
+
+    def run_cli(self, argv):
+        from scripts import conflicts
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = conflicts.main(argv)
+        raw = out.getvalue()
+        payload = json.loads(raw)
+        return code, payload, raw, err.getvalue()
+
+    def run_resolve(self, *args):
+        return self.run_cli(["resolve", "--root", self.root] + list(args))
+
+    def assert_envelope(self, payload):
+        self.assertEqual(set(payload.keys()), self.ENVELOPE_KEYS)
+        self.assertIsInstance(payload["ok"], bool)
+        self.assertIsInstance(payload["code"], str)
+        self.assertIsInstance(payload["message"], str)
+        self.assertIsInstance(payload["data"], dict)
+        self.assertIsInstance(payload["warnings"], list)
+        self.assertIsInstance(payload["errors"], list)
+
+    def assert_success(self, code, payload, raw):
+        self.assertEqual(code, 0, raw)
+        self.assert_envelope(payload)
+        self.assertTrue(payload["ok"], raw)
+        self.assertEqual(payload["code"], "ok")
+        self.assertEqual(payload["message"], "")
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(set(payload["data"].keys()), self.DATA_KEYS)
+        return payload["data"]
+
+    def assert_failure(self, code, payload, raw, expected_exit, expected_code):
+        self.assertEqual(code, expected_exit, raw)
+        self.assert_envelope(payload)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], expected_code)
+        self.assertTrue(
+            payload["message"].startswith(self.FIXED_PREFIX), payload["message"]
+        )
+        self.assertEqual({}, payload["data"])
+        self.assertTrue(raw.lstrip().startswith("{"))
+
+    def record_by_id(self, record_id, data=None):
+        data = data or self.read_json()
+        for record in data["records"]:
+            if record["id"] == record_id:
+                return record
+        raise AssertionError("record not found: %s" % record_id)
+
+    # ---------- FR-029 / FR-030 / FR-032 / FR-037：四选项与状态迁移 ----------
+
+    def test_fr029_fr033_choice_new_wins_transitions_and_logs(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+            "--note",
+            "以新证据为准",
+            "--json",
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertFalse(data["dry_run"])
+        self.assertTrue(data["changed"])
+        self.assertEqual(data["choice"], "以新为准")
+        self.assertEqual(data["date"], "2026-12-15")
+        self.assertEqual(data["operator"], "张警官")
+        self.assertEqual(
+            data["resolved"],
+            [{"id": record["id"], "status": "已处理", "changed": True}],
+        )
+        self.assertEqual(data["unchanged"], [])
+        self.assertTrue(data["log_appended"])
+        self.assertIsNone(data["page_updated"])
+
+        stored = self.read_json()
+        self.assertEqual(stored["version"], 1)
+        self.assertEqual(stored["project"], PROJECT)
+        self.assertEqual(len(stored["records"]), 1)
+        updated = stored["records"][0]
+        self.assertEqual(updated["status"], "已处理")
+        self.assertEqual(
+            updated["resolution"],
+            {
+                "choice": "以新为准",
+                "date": "2026-12-15",
+                "operator": "张警官",
+                "note": "以新证据为准",
+            },
+        )
+        for field in (
+            "id",
+            "key",
+            "type",
+            "confidence",
+            "new_side",
+            "old_side",
+            "evidence",
+            "discovered_at",
+            "operation",
+            "fingerprint",
+        ):
+            self.assertEqual(updated[field], record[field], field)
+
+        self.assertEqual(
+            sorted(os.listdir(self.root)),
+            sorted([".conflicts.json", self.LOG_NAME]),
+        )
+        rows = self.log_rows()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["日期"], "2026-12-15")
+        self.assertEqual(row["操作人"], "张警官")
+        self.assertIn(record["id"], row["变更内容"])
+        self.assertIn("以新为准", row["变更内容"])
+        self.assertIn(NEW_QUOTE, row["变更内容"])
+        self.assertIn(OLD_QUOTE, row["变更内容"])
+        self.assertIn(".conflicts.json", row["影响文件"])
+        self.assertIn(NEW_PATH, row["影响文件"])
+        self.assertIn("依据", row["备注"])
+        self.assertIn("Z-017", row["备注"])
+        self.assertIn("M-023", row["备注"])
+        self.assertIn("以新证据为准", row["备注"])
+
+    def test_fr030_choice_old_wins_records_only_caller_marks_artifact(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        new_marker = self.write_bytes(NEW_PATH, b"new artifact bytes\n")
+        old_marker = self.write_bytes(OLD_PATH, b"old ledger bytes\n")
+        new_before = self.read_bytes(new_marker)
+        old_before = self.read_bytes(old_marker)
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "以旧为准",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "审核人",
+            "--note",
+            "保留新产出，与已有知识不一致，待澄清",
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertEqual(
+            data["resolved"],
+            [{"id": record["id"], "status": "已处理", "changed": True}],
+        )
+        stored = self.record_by_id(record["id"])
+        self.assertEqual(
+            stored["resolution"],
+            {
+                "choice": "以旧为准",
+                "date": "2026-12-15",
+                "operator": "审核人",
+                "note": "保留新产出，与已有知识不一致，待澄清",
+            },
+        )
+        # 脚本只记裁决/日志；②的「保留新产出并标待澄清」由调用方原写入路径落盘
+        self.assertEqual(self.read_bytes(new_marker), new_before)
+        self.assertEqual(self.read_bytes(old_marker), old_before)
+        rows = self.log_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("以旧为准", rows[0]["变更内容"])
+        self.assertIn("待澄清", rows[0]["备注"])
+
+    def test_fr031_hold_sets_unverified_and_rehold_is_idempotent(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "暂存待核实",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+            "--note",
+            "先留着",
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertTrue(data["changed"])
+        self.assertTrue(data["log_appended"])
+        self.assertEqual(
+            data["resolved"],
+            [{"id": record["id"], "status": "待核实", "changed": True}],
+        )
+        stored = self.record_by_id(record["id"])
+        self.assertEqual(stored["status"], "待核实")
+        self.assertEqual(
+            stored["resolution"],
+            {
+                "choice": "暂存待核实",
+                "date": "2026-12-15",
+                "operator": "张警官",
+                "note": "先留着",
+            },
+        )
+        self.assertEqual(
+            sorted(os.listdir(self.root)),
+            sorted([".conflicts.json", self.LOG_NAME]),
+        )
+        self.assertEqual(len(self.log_rows()), 1)
+        before = self.snapshot()
+
+        # 待核实再次③：幂等，不改记录、不写日志、不造草稿
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "暂存待核实",
+            "--date",
+            "2026-12-16",
+            "--operator",
+            "别人",
+            "--note",
+            "再次暂存",
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertFalse(data["changed"])
+        self.assertEqual(data["resolved"], [])
+        self.assertEqual(data["unchanged"], [record["id"]])
+        self.assertFalse(data["log_appended"])
+        self.assertEqual(data["date"], "2026-12-16")
+        self.assertEqual(before, self.snapshot())
+        stored = self.record_by_id(record["id"])
+        self.assertEqual(stored["resolution"]["date"], "2026-12-15")
+        self.assertEqual(stored["resolution"]["note"], "先留着")
+        self.assertEqual(len(self.log_rows()), 1)
+
+    def test_fr029_fr030_fr032_verified_accepts_choices_then_locks(self):
+        for choice in ("以新为准", "以旧为准", "非冲突"):
+            with self.subTest(choice=choice):
+                if os.path.exists(self.log_path()):
+                    os.remove(self.log_path())
+                record = self.held_record(key=KEY + "|held-" + choice)
+                self.write_data(valid_data(records=[record]))
+                code, payload, raw, _ = self.run_resolve(
+                    "--id",
+                    record["id"],
+                    "--choice",
+                    choice,
+                    "--date",
+                    "2026-12-15",
+                    "--operator",
+                    "张警官",
+                )
+                data = self.assert_success(code, payload, raw)
+                self.assertEqual(
+                    data["resolved"],
+                    [{"id": record["id"], "status": "已处理", "changed": True}],
+                )
+                stored = self.record_by_id(record["id"])
+                self.assertEqual(stored["status"], "已处理")
+                self.assertEqual(stored["resolution"]["choice"], choice)
+                self.assertEqual(len(self.log_rows()), 1)
+
+                before = self.snapshot()
+                other = "以旧为准" if choice != "以旧为准" else "非冲突"
+                code, payload, raw, _ = self.run_resolve(
+                    "--id", record["id"], "--choice", other
+                )
+                self.assert_failure(
+                    code, payload, raw, 1, "conflict_already_resolved"
+                )
+                self.assertEqual(before, self.snapshot())
+                self.assertEqual(len(self.log_rows()), 1)
+
+    def test_fr037_four_choices_status_mapping_and_fingerprint_preserved(self):
+        records = [
+            self.pending_record(key=KEY + "|map-" + choice)
+            for choice in self.CHOICES
+        ]
+        self.write_data(valid_data(records=records))
+        expected_status = {
+            "以新为准": "已处理",
+            "以旧为准": "已处理",
+            "暂存待核实": "待核实",
+            "非冲突": "已处理",
+        }
+        for record in records:
+            choice = [c for c in self.CHOICES if record["key"].endswith(c)][0]
+            status = expected_status[choice]
+            code, payload, raw, _ = self.run_resolve(
+                "--id",
+                record["id"],
+                "--choice",
+                choice,
+                "--date",
+                "2026-12-15",
+                "--operator",
+                "张警官",
+            )
+            data = self.assert_success(code, payload, raw)
+            self.assertEqual(
+                data["resolved"],
+                [{"id": record["id"], "status": status, "changed": True}],
+            )
+            stored = self.record_by_id(record["id"])
+            self.assertEqual(stored["status"], status)
+            self.assertEqual(stored["resolution"]["choice"], choice)
+            # ④ 保留同一条记录与指纹，供后续抑制审计
+            self.assertEqual(stored["fingerprint"], record["fingerprint"])
+            self.assertEqual(
+                stored["fingerprint"],
+                golden_fingerprint(
+                    NEW_QUOTE, OLD_QUOTE, OLD_PATH, OLD_LOCATION
+                ),
+            )
+        rows = self.log_rows()
+        self.assertEqual(len(rows), 4)
+        for record in records:
+            matching = [row for row in rows if record["id"] in row["变更内容"]]
+            self.assertEqual(len(matching), 1, record["id"])
+
+    # ---------- FR-009 / FR-036：幂等与批量 ----------
+
+    def test_fr009_fr036_same_choice_after_done_is_idempotent_no_log(self):
+        record = self.done_record(note="首次裁决", date="2026-12-15")
+        self.write_data(valid_data(records=[record]))
+        self.write_text(self.LOG_NAME, self.OLD_LOG)
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-12-20",
+            "--operator",
+            "别人",
+            "--note",
+            "改备注",
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertFalse(data["changed"])
+        self.assertEqual(data["resolved"], [])
+        self.assertEqual(data["unchanged"], [record["id"]])
+        self.assertFalse(data["log_appended"])
+        self.assertIsNone(data["page_updated"])
+        self.assertEqual(before, self.snapshot())
+        stored = self.record_by_id(record["id"])
+        self.assertEqual(stored["resolution"]["note"], "首次裁决")
+        self.assertEqual(stored["resolution"]["date"], "2026-12-15")
+        self.assertEqual(len(self.log_rows()), 1)
+
+    def test_fr009_all_pending_rejects_non_new_choices(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        before = self.snapshot()
+        for choice in ("以旧为准", "暂存待核实", "非冲突"):
+            with self.subTest(choice=choice):
+                code, payload, raw, _ = self.run_resolve(
+                    "--all-pending", "--choice", choice
+                )
+                self.assert_failure(
+                    code, payload, raw, 1, "batch_choice_not_allowed"
+                )
+                self.assertEqual(before, self.snapshot())
+                self.assertFalse(os.path.exists(self.log_path()))
+
+    def test_fr009_all_pending_resolves_unresolved_each_logged(self):
+        pending_a = self.pending_record(key=KEY + "|batch-a")
+        held_b = self.held_record(key=KEY + "|batch-b")
+        done_c = self.done_record(key=KEY + "|batch-c", choice="以旧为准")
+        pending_d = self.pending_record(key=KEY + "|batch-d")
+        records = [pending_a, held_b, done_c, pending_d]
+        self.write_data(valid_data(records=records))
+        self.write_text(self.LOG_NAME, self.OLD_LOG)
+        targets = sorted(
+            [pending_a, held_b, pending_d], key=lambda record: record["id"]
+        )
+        code, payload, raw, _ = self.run_resolve(
+            "--all-pending",
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "批量人",
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertTrue(data["changed"])
+        self.assertTrue(data["log_appended"])
+        self.assertEqual(
+            data["resolved"],
+            [
+                {"id": record["id"], "status": "已处理", "changed": True}
+                for record in targets
+            ],
+        )
+        self.assertEqual(data["unchanged"], [])
+        stored = self.read_json()
+        for record in targets:
+            updated = self.record_by_id(record["id"], stored)
+            self.assertEqual(updated["status"], "已处理")
+            self.assertEqual(updated["resolution"]["choice"], "以新为准")
+            self.assertEqual(updated["resolution"]["operator"], "批量人")
+        untouched = self.record_by_id(done_c["id"], stored)
+        self.assertEqual(untouched["resolution"]["choice"], "以旧为准")
+        self.assertEqual(untouched["resolution"]["operator"], "张警官")
+
+        rows = self.log_rows()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["变更内容"], "旧记录")
+        for index, record in enumerate(targets, 1):
+            self.assertIn(record["id"], rows[index]["变更内容"])
+            self.assertIn("以新为准", rows[index]["变更内容"])
+            self.assertEqual(rows[index]["操作人"], "批量人")
+            self.assertEqual(rows[index]["日期"], "2026-12-15")
+        self.assertTrue(all(".conflicts.json" in row["影响文件"] for row in rows[1:]))
+
+        # 再次全部选①：已无未决记录，changed=false，不追加日志
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_resolve(
+            "--all-pending", "--choice", "以新为准", "--operator", "批量人"
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertFalse(data["changed"])
+        self.assertEqual(data["resolved"], [])
+        self.assertEqual(data["unchanged"], [])
+        self.assertFalse(data["log_appended"])
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(len(self.log_rows()), 4)
+
+    def test_fr009_batch_ids_order_deduped_single_log_row_each(self):
+        first = self.pending_record(key=KEY + "|ord-1")
+        second = self.pending_record(key=KEY + "|ord-2")
+        self.write_data(valid_data(records=[first, second]))
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            second["id"],
+            "--id",
+            first["id"],
+            "--id",
+            second["id"],
+            "--choice",
+            "以旧为准",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertEqual(
+            data["resolved"],
+            [
+                {"id": second["id"], "status": "已处理", "changed": True},
+                {"id": first["id"], "status": "已处理", "changed": True},
+            ],
+        )
+        self.assertEqual(data["unchanged"], [])
+        rows = self.log_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertIn(second["id"], rows[0]["变更内容"])
+        self.assertIn(first["id"], rows[1]["变更内容"])
+        self.assertNotIn(first["id"], rows[0]["变更内容"])
+        self.assertNotIn(second["id"], rows[1]["变更内容"])
+
+    def test_fr009_mixed_batch_changed_and_unchanged(self):
+        pending = self.pending_record(key=KEY + "|mix-p")
+        done = self.done_record(key=KEY + "|mix-d", choice="以新为准", note="原备注")
+        self.write_data(valid_data(records=[pending, done]))
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            pending["id"],
+            "--id",
+            done["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertTrue(data["changed"])
+        self.assertTrue(data["log_appended"])
+        self.assertEqual(
+            data["resolved"],
+            [{"id": pending["id"], "status": "已处理", "changed": True}],
+        )
+        self.assertEqual(data["unchanged"], [done["id"]])
+        rows = self.log_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertIn(pending["id"], rows[0]["变更内容"])
+        self.assertNotIn(done["id"], rows[0]["变更内容"])
+        unchanged = self.record_by_id(done["id"])
+        self.assertEqual(unchanged["resolution"]["note"], "原备注")
+
+    def test_fr009_batch_any_invalid_rejects_whole_batch_zero_write(self):
+        pending = self.pending_record(key=KEY + "|reject-p")
+        handled = self.done_record(key=KEY + "|reject-h", choice="以旧为准")
+        self.write_data(valid_data(records=[pending, handled]))
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            pending["id"],
+            "--id",
+            "cf-0000000000000000",
+            "--choice",
+            "以新为准",
+        )
+        self.assert_failure(code, payload, raw, 1, "conflict_not_found")
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse(os.path.exists(self.log_path()))
+
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            pending["id"],
+            "--id",
+            handled["id"],
+            "--choice",
+            "以新为准",
+        )
+        self.assert_failure(code, payload, raw, 1, "conflict_already_resolved")
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse(os.path.exists(self.log_path()))
+        self.assertEqual(self.record_by_id(pending["id"])["status"], "待处理")
+
+    # ---------- FR-038 / FR-041：损坏、提交失败、dry-run、用法 ----------
+
+    def test_fr038_missing_and_corrupted_file_rejected_zero_write(self):
+        code, payload, raw, _ = self.run_resolve(
+            "--id", "cf-0123456789abcdef", "--choice", "以新为准"
+        )
+        self.assert_failure(code, payload, raw, 1, "conflicts_not_found")
+        self.assertEqual([], os.listdir(self.root))
+        code, payload, raw, _ = self.run_resolve(
+            "--id", "cf-0123456789abcdef", "--choice", "以新为准", "--dry-run"
+        )
+        self.assert_failure(code, payload, raw, 1, "conflicts_not_found")
+        self.assertEqual([], os.listdir(self.root))
+
+        bad = b"{broken"
+        self.write_bytes(".conflicts.json", bad)
+        before = self.snapshot()
+        for extra in ([], ["--dry-run"]):
+            with self.subTest(extra=extra):
+                code, payload, raw, _ = self.run_resolve(
+                    "--id",
+                    "cf-0123456789abcdef",
+                    "--choice",
+                    "以新为准",
+                    *extra
+                )
+                self.assert_failure(code, payload, raw, 1, "conflicts_corrupted")
+                self.assertEqual(before, self.snapshot())
+                self.assertEqual(self.read_bytes(self.conflicts_path()), bad)
+                self.assertFalse(os.path.exists(self.log_path()))
+
+    def test_fr036_fr038_project_mismatch_and_invalid_root(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--project",
+            "other-case",
+        )
+        self.assert_failure(code, payload, raw, 1, "project_mismatch")
+        self.assertEqual(before, self.snapshot())
+
+        missing_root = os.path.join(self.tmp.name, "missing-root")
+        code, payload, raw, _ = self.run_cli(
+            [
+                "resolve",
+                "--root",
+                missing_root,
+                "--id",
+                record["id"],
+                "--choice",
+                "以新为准",
+            ]
+        )
+        self.assert_failure(code, payload, raw, 2, "invalid_root")
+
+        file_root = os.path.join(self.tmp.name, "file-root")
+        with open(file_root, "wb") as handle:
+            handle.write(b"not a dir")
+        code, payload, raw, _ = self.run_cli(
+            [
+                "resolve",
+                "--root",
+                file_root,
+                "--id",
+                record["id"],
+                "--choice",
+                "以新为准",
+            ]
+        )
+        self.assert_failure(code, payload, raw, 2, "invalid_root")
+
+    def test_fr038_dry_run_zero_write_and_preview(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        before_without_log = self.snapshot()
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "预演人",
+            "--note",
+            "预演",
+            "--dry-run",
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertTrue(data["dry_run"])
+        self.assertTrue(data["changed"])
+        self.assertEqual(data["date"], "2026-12-15")
+        self.assertEqual(data["operator"], "预演人")
+        self.assertEqual(
+            data["resolved"],
+            [{"id": record["id"], "status": "已处理", "changed": True}],
+        )
+        self.assertEqual(data["unchanged"], [])
+        self.assertTrue(data["log_appended"])
+        self.assertIsNone(data["page_updated"])
+        self.assertEqual(before_without_log, self.snapshot())
+        self.assertFalse(os.path.exists(self.log_path()))
+        self.assertEqual(self.record_by_id(record["id"])["status"], "待处理")
+
+        # 已有日志时 dry-run 同样零改写
+        self.write_text(self.LOG_NAME, self.OLD_LOG)
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_resolve(
+            "--id", record["id"], "--choice", "以新为准", "--dry-run"
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertTrue(data["changed"])
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(len(self.log_rows()), 1)
+
+        # 已处理同选择 dry-run：changed=false 且不写
+        actual_code, _, _, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+        )
+        self.assertEqual(actual_code, 0)
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_resolve(
+            "--id", record["id"], "--choice", "以新为准", "--dry-run"
+        )
+        data = self.assert_success(code, payload, raw)
+        self.assertTrue(data["dry_run"])
+        self.assertFalse(data["changed"])
+        self.assertEqual(data["unchanged"], [record["id"]])
+        self.assertFalse(data["log_appended"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_fr041_commit_failure_rolls_back_pair_and_exits_4(self):
+        first = self.pending_record(key=KEY + "|fail-1")
+        second = self.pending_record(key=KEY + "|fail-2")
+        self.write_data(valid_data(records=[first, second]))
+        self.write_text(self.LOG_NAME, self.OLD_LOG)
+        before = self.snapshot()
+        calls = []
+        real_replace = os.replace
+
+        def flaky_replace(source, target):
+            calls.append(target)
+            if len(calls) == 2:
+                raise OSError("注入故障：第二个文件替换失败")
+            return real_replace(source, target)
+
+        with mock.patch.object(
+            conflict_store.os, "replace", side_effect=flaky_replace
+        ):
+            code, payload, raw, _ = self.run_resolve(
+                "--all-pending",
+                "--choice",
+                "以新为准",
+                "--date",
+                "2026-12-15",
+                "--operator",
+                "张警官",
+            )
+        self.assert_failure(code, payload, raw, 4, "commit_failed")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(before, self.snapshot())
+        temp_files = [
+            name for name in os.listdir(self.root) if name.endswith(".tmp")
+        ]
+        self.assertEqual([], temp_files)
+
+    def test_fr041_malformed_changelog_is_commit_failed_exit_4(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        self.write_text(self.LOG_NAME, "# 变更日志\n\n没有表格。\n")
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+        )
+        self.assert_failure(code, payload, raw, 4, "commit_failed")
+        self.assertEqual(before, self.snapshot())
+
+    def test_fr009_usage_errors_invalid_choice_date_and_page(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        before = self.snapshot()
+
+        missing_choice = ["--id", record["id"]]
+        missing_selector = ["--choice", "以新为准"]
+        both_selectors = [
+            "--id",
+            record["id"],
+            "--all-pending",
+            "--choice",
+            "以新为准",
+        ]
+        empty_id = ["--id", "   ", "--choice", "以新为准"]
+        bad_date = [
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-13-40",
+        ]
+        bad_date_format = [
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026/12/15",
+        ]
+        unknown_option = [
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--unknown-flag",
+        ]
+        for argv in (
+            missing_choice,
+            missing_selector,
+            both_selectors,
+            empty_id,
+            bad_date,
+            bad_date_format,
+            unknown_option,
+        ):
+            with self.subTest(argv=argv):
+                code, payload, raw, _ = self.run_resolve(*argv)
+                self.assert_failure(code, payload, raw, 2, "invalid_arguments")
+                self.assertEqual(before, self.snapshot())
+
+        # 非法 choice → 业务拒绝 1（零写），绝不默认选中
+        for choice in ("①", "以新为准 ", "", "unknown"):
+            with self.subTest(choice=choice):
+                code, payload, raw, _ = self.run_resolve(
+                    "--id", record["id"], "--choice", choice
+                )
+                self.assert_failure(code, payload, raw, 1, "invalid_choice")
+                self.assertEqual(before, self.snapshot())
+
+        # case-staff 不做 wiki 页面更新：--page 一律拒绝（页面动作边界）
+        for page in ("wiki/entities/张三.md", "任意.md", ""):
+            with self.subTest(page=page):
+                code, payload, raw, _ = self.run_resolve(
+                    "--id",
+                    record["id"],
+                    "--choice",
+                    "以新为准",
+                    "--page",
+                    page,
+                )
+                self.assert_failure(code, payload, raw, 1, "page_invalid")
+                self.assertEqual(before, self.snapshot())
+
+    def test_fr036_resolve_help_is_json_envelope(self):
+        code, payload, raw, _ = self.run_cli(["resolve", "--help"])
+        self.assertEqual(code, 0, raw)
+        self.assert_envelope(payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["code"], "ok")
+        self.assertIn("help", payload["data"])
+        help_text = payload["data"]["help"]
+        for flag in ("--root", "--id", "--all-pending", "--choice", "--note", "--date", "--operator", "--page", "--dry-run"):
+            self.assertIn(flag, help_text)
+
+    # ---------- FR-035 / FR-040 / FR-033：日期、操作人、日志格式与边界 ----------
+
+    def test_fr035_fr040_default_date_and_operator_priority(self):
+        first = self.pending_record(key=KEY + "|date-1")
+        second = self.pending_record(key=KEY + "|date-2")
+        self.write_data(valid_data(records=[first, second]))
+        today = datetime.date.today().isoformat()
+        with mock.patch.dict(
+            os.environ, {"OPENHIVE_OPERATOR": "环境操作人"}, clear=False
+        ):
+            code, payload, raw, _ = self.run_resolve(
+                "--id", first["id"], "--choice", "以旧为准"
+            )
+        data = self.assert_success(code, payload, raw)
+        self.assertEqual(data["date"], today)
+        self.assertEqual(data["operator"], "环境操作人")
+        stored = self.record_by_id(first["id"])
+        self.assertEqual(stored["resolution"]["date"], today)
+        self.assertEqual(stored["resolution"]["operator"], "环境操作人")
+
+        with mock.patch.dict(
+            os.environ, {"OPENHIVE_OPERATOR": "环境操作人"}, clear=False
+        ):
+            code, payload, raw, _ = self.run_resolve(
+                "--id",
+                second["id"],
+                "--choice",
+                "以旧为准",
+                "--date",
+                "2026-12-15",
+                "--operator",
+                "显式操作人",
+            )
+        data = self.assert_success(code, payload, raw)
+        self.assertEqual(data["operator"], "显式操作人")
+        self.assertEqual(data["date"], "2026-12-15")
+        stored = self.record_by_id(second["id"])
+        self.assertEqual(stored["resolution"]["operator"], "显式操作人")
+        self.assertEqual(stored["resolution"]["date"], "2026-12-15")
+        rows = self.log_rows()
+        self.assertEqual(rows[0]["操作人"], "环境操作人")
+        self.assertEqual(rows[0]["日期"], today)
+        self.assertEqual(rows[1]["操作人"], "显式操作人")
+        self.assertEqual(rows[1]["日期"], "2026-12-15")
+
+    def test_fr040_log_preserves_existing_bom_crlf_and_history(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        old_log = (
+            b"\xef\xbb\xbf"
+            + (
+                "# 变更日志\r\n\r\n"
+                "| 日期 | 变更内容 | 影响文件 | 操作人 | 备注 |\r\n"
+                "|---|---|---|---|---|\r\n"
+                "| 2026-12-01 | 旧记录 | 旧.md | 张警官 | 旧备注 |\r\n"
+            ).encode("utf-8")
+        )
+        self.write_bytes(self.LOG_NAME, old_log)
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "非冲突",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+        )
+        self.assert_success(code, payload, raw)
+        after = self.read_bytes(self.log_path())
+        self.assertTrue(after.startswith(old_log))
+        rows = self.log_rows(after)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["变更内容"], "旧记录")
+        self.assertIn(record["id"], rows[1]["变更内容"])
+        self.assertIn("非冲突", rows[1]["变更内容"])
+
+    def test_fr033_fr040_log_cell_sanitizes_but_record_keeps_note(self):
+        record = self.pending_record(
+            key=KEY + "|pipe",
+            new_side={
+                "path": NEW_PATH,
+                "location": "结论",
+                "quote": "张三|不涉案",
+            },
+        )
+        second = self.pending_record(key=KEY + "|line")
+        self.write_data(valid_data(records=[record, second]))
+        note = "含|竖线\n换行且\u2028分隔"
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+            "--note",
+            note,
+        )
+        self.assert_success(code, payload, raw)
+        stored = self.record_by_id(record["id"])
+        self.assertEqual(stored["resolution"]["note"], note)
+        self.assertEqual(stored["new_side"]["quote"], "张三|不涉案")
+        rows = self.log_rows()
+        self.assertEqual(len(rows), 1)
+        log_text = self.read_bytes(self.log_path()).decode("utf-8-sig")
+        date_lines = [
+            line for line in log_text.splitlines() if "2026-12-15" in line
+        ]
+        self.assertEqual(len(date_lines), 1)
+        self.assertIn("含｜竖线", date_lines[0])
+        self.assertIn("换行且", date_lines[0])
+        self.assertNotIn(" ", log_text)
+        self.assertIn("张三｜不涉案", rows[0]["变更内容"])
+        self.assertIn("含｜竖线", rows[0]["备注"])
+        self.assertIn("换行且", rows[0]["备注"])
+
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            second["id"],
+            "--choice",
+            "以新为准",
+            "--date",
+            "2026-12-16",
+            "--operator",
+            "张警官",
+        )
+        self.assert_success(code, payload, raw)
+        self.assertEqual(len(self.log_rows()), 2)
+
+    def test_fr029_fr030_fr031_fr032_actions_left_to_caller_and_page_boundary(self):
+        new_marker = self.write_bytes(NEW_PATH, b"new output bytes\n")
+        old_rel = "wiki/entities/张三.md"
+        old_marker = self.write_bytes(old_rel, b"wiki page bytes\n")
+        new_before = self.read_bytes(new_marker)
+        old_before = self.read_bytes(old_marker)
+        for index, choice in enumerate(self.CHOICES):
+            with self.subTest(choice=choice):
+                if os.path.exists(self.log_path()):
+                    os.remove(self.log_path())
+                record = self.pending_record(
+                    key="person:P001|结论|%s#结论|旧|新-%d" % (old_rel, index),
+                    old_side={
+                        "path": old_rel,
+                        "location": "结论",
+                        "quote": OLD_QUOTE,
+                    },
+                )
+                self.write_data(valid_data(records=[record]))
+                before_files = set(self.snapshot().keys())
+                code, payload, raw, _ = self.run_resolve(
+                    "--id",
+                    record["id"],
+                    "--choice",
+                    choice,
+                    "--date",
+                    "2026-12-15",
+                    "--operator",
+                    "张警官",
+                )
+                data = self.assert_success(code, payload, raw)
+                self.assertIsNone(data["page_updated"])
+                after_files = set(self.snapshot().keys())
+                self.assertEqual(
+                    after_files - before_files, {self.LOG_NAME}
+                )
+                self.assertEqual(self.read_bytes(new_marker), new_before)
+                self.assertEqual(self.read_bytes(old_marker), old_before)
+
+    # ---------- FR-020 / FR-032：④ 非冲突指纹抑制闭环 ----------
+
+    def test_fr020_fr032_non_conflict_fingerprint_suppresses_rerun_check(self):
+        self.write_text(
+            self.P_LEDGER,
+            "\n".join(
+                [
+                    "| " + " | ".join(self.P_HEADER) + " |",
+                    "|" + "|".join(["---"] * len(self.P_HEADER)) + "|",
+                    self.P_ROW,
+                ]
+            )
+            + "\n",
+        )
+        item = {
+            "anchor": {"kind": "person", "id": "P001"},
+            "attribute": "结论",
+            "side": {
+                "path": self.CHECK_NEW_PATH,
+                "location": "结论",
+                "quote": self.NEW_QUOTE,
+            },
+            "facts": {},
+            "evidence": ["Z-017", "M-023"],
+        }
+        judgment = {
+            "类型": "结论矛盾",
+            "双方引用原文": {"本次": self.NEW_QUOTE, "已有": "嫌疑人"},
+            "双方出处": {
+                "本次": self.CHECK_NEW_PATH + "#结论",
+                "已有": self.P_LEDGER + "#P001",
+            },
+            "置信度": "高",
+        }
+        input_path = self.write_json_input({"items": [item]}, "resolve-item.json")
+        judgments_path = self.write_json_input(
+            {"judgments": [judgment]}, "resolve-judgment.json"
+        )
+        check_argv = [
+            "check",
+            "--root",
+            self.root,
+            "--operation",
+            "person_report",
+            "--input",
+            input_path,
+        ]
+        code, payload, raw, _ = self.run_cli(check_argv)
+        self.assertEqual(code, 0, raw)
+        candidates = payload["data"]["candidates"]
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate["mode"], "semantic")
+
+        code, payload, raw, _ = self.run_cli(
+            check_argv + ["--judgments", judgments_path]
+        )
+        self.assertEqual(code, 0, raw)
+        self.assertEqual(len(payload["data"]["conflicts"]), 1)
+        conflict = payload["data"]["conflicts"][0]
+        conflict_id = conflict["id"]
+        self.assertEqual(
+            conflict["fingerprint"],
+            golden_fingerprint(
+                self.NEW_QUOTE, conflict["old_side"]["quote"],
+                conflict["old_side"]["path"], conflict["old_side"]["location"],
+            ),
+        )
+
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            conflict_id,
+            "--choice",
+            "非冲突",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+        )
+        self.assert_success(code, payload, raw)
+        stored = self.record_by_id(conflict_id)
+        self.assertEqual(stored["status"], "已处理")
+        self.assertEqual(stored["resolution"]["choice"], "非冲突")
+        self.assertEqual(stored["fingerprint"], conflict["fingerprint"])
+
+        code, payload, raw, _ = self.run_cli(
+            check_argv + ["--judgments", judgments_path]
+        )
+        self.assertEqual(code, 0, raw)
+        data = payload["data"]
+        self.assertEqual(data["new_ids"], [])
+        self.assertEqual(data["conflicts"], [])
+        self.assertEqual(
+            data["suppressed"],
+            [{"candidate_id": candidate["candidate_id"], "conflict_id": conflict_id}],
+        )
+        self.assertEqual(
+            data["receipt"], "已比对：与专案台账无冲突（比对 1 个对象）"
+        )
 
 
 if __name__ == "__main__":
