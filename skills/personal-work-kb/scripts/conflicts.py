@@ -2193,6 +2193,15 @@ def _build_page_updates(changed_records, resolution, explicit_page, root_real):
 def _run_resolve(args):
     definition = conflict_store.load_definition()
     ids, date_value = _resolve_cli_request(args, definition)
+    if not args.dry_run:
+        try:
+            conflict_store.recover_journal(args.root)
+        except OSError as exc:
+            raise ConflictCliError(
+                "commit_failed",
+                "恢复残留 journal 失败：%s" % exc,
+                exit_code=4,
+            )
     conflict_file = conflict_store.read_conflict_file(
         args.root, project=args.project, definition=definition
     )

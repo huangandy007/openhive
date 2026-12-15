@@ -4522,10 +4522,17 @@ class KbConflictsResolveCliTest(unittest.TestCase):
         self.write_conflict_file([record])
         self.write_page("---\ntitle: 张三\n---\n## 简介\n旧\n")
         conflicts = self._module()
+        original_resolve_within = conflicts.fsops.resolve_within
+
+        def fail_on_page_root(root, path):
+            if path == self.PAGE_PATH:
+                raise ValueError("embedded null byte")
+            return original_resolve_within(root, path)
+
         with mock.patch.object(
             conflicts.fsops,
             "resolve_within",
-            side_effect=ValueError("embedded null byte"),
+            side_effect=fail_on_page_root,
         ):
             before = self.snapshot()
             code, payload, _, _ = self.run_resolve(
@@ -4537,10 +4544,16 @@ class KbConflictsResolveCliTest(unittest.TestCase):
             )
             self.assert_failure(code, payload, 1, "page_invalid")
             self.assertEqual(before, self.snapshot())
+
+        def reject_nul_path(root, path):
+            if "\x00" in path:
+                raise AssertionError("NUL 应在解析前拒绝")
+            return original_resolve_within(root, path)
+
         with mock.patch.object(
             conflicts.fsops,
             "resolve_within",
-            side_effect=AssertionError("NUL 应在解析前拒绝"),
+            side_effect=reject_nul_path,
         ):
             before = self.snapshot()
             code, payload, _, _ = self.run_resolve(
@@ -4726,6 +4739,173 @@ class KbConflictsResolveCliTest(unittest.TestCase):
                 self.assert_failure(code, payload, 4, "commit_failed")
                 self.assertEqual(before, self.snapshot())
                 self.assert_no_journal()
+
+    def test_fr034_resolve_recovers_prepared_journal_before_reading_broken_json(self):
+        record = self.make_record()
+        self.write_conflict_file([record])
+        broken = b"{broken-json"
+        entry = journal.write_entry(self.root, CONFLICTS_NAME, broken)
+        journal.prepare(self.root, "conflict resolve", [entry])
+        # 模拟崩溃前 journal 已应用到盘上的中间态：.conflicts.json 变成坏 JSON。
+        self.write_bytes(CONFLICTS_NAME, broken)
+        self.assertTrue(os.path.exists(self.rel(JOURNAL_NAME)))
+        code, payload, raw, _ = self.run_resolve(
+            [record["id"]],
+            "以新为准",
+            note="恢复后裁决",
+            date="2026-12-15",
+            operator="张警官",
+        )
+        self.assertEqual(code, 0, raw)
+        self.assert_resolved_data(
+            payload,
+            resolved=[
+                {"id": record["id"], "status": "已处理", "changed": True}
+            ],
+            page_updated=None,
+        )
+        records = self.read_conflicts()["records"]
+        self.assertEqual(records[0]["status"], "已处理")
+        self.assertEqual(records[0]["resolution"]["note"], "恢复后裁决")
+        log_text = self.read_text(LOG_NAME)
+        self.assertIn(record["id"], log_text)
+        self.assertIn("恢复后裁决", log_text)
+        self.assert_no_journal()
+
+    def test_fr034_resolve_recovers_half_applied_journal_and_completes_log_transaction(self):
+        record = self.make_record()
+        resolved_record = self.make_record(
+            status="已处理",
+            resolution=self.resolution("以新为准"),
+        )
+        self.write_conflict_file([record])
+        resolved_json = conflict_store.render_conflict_json(
+            {
+                "version": 1,
+                "project": PROJECT,
+                "records": [resolved_record],
+            }
+        ).encode("utf-8")
+        json_entry = journal.write_entry(
+            self.root, CONFLICTS_NAME, resolved_json
+        )
+        log_entry = journal.write_entry(self.root, LOG_NAME, b"# half\n")
+        journal.prepare(
+            self.root, "conflict resolve", [json_entry, log_entry]
+        )
+        # 模拟 prepared 事务已应用 json 写、尚未应用 log 写后进程中断。
+        self.write_bytes(CONFLICTS_NAME, resolved_json)
+        self.assertFalse(os.path.exists(self.rel(LOG_NAME)))
+        self.assertTrue(os.path.exists(self.rel(JOURNAL_NAME)))
+        code, payload, raw, _ = self.run_resolve(
+            [record["id"]],
+            "以新为准",
+            date="2026-12-15",
+            operator="张警官",
+        )
+        self.assertEqual(code, 0, raw)
+        self.assert_resolved_data(
+            payload,
+            resolved=[
+                {"id": record["id"], "status": "已处理", "changed": True}
+            ],
+            page_updated=None,
+        )
+        records = self.read_conflicts()["records"]
+        self.assertEqual(records[0]["status"], "已处理")
+        log_text = self.read_text(LOG_NAME)
+        self.assertEqual(
+            1, log_text.count("## 2026-12-15 conflict resolve")
+        )
+        self.assertIn(record["id"], log_text)
+        self.assertIn("以新为准", log_text)
+        self.assertNotIn("# half", log_text)
+        self.assert_no_journal()
+
+    def test_fr034_resolve_dry_run_does_not_touch_residual_journal(self):
+        record = self.make_record()
+        resolved_record = self.make_record(
+            status="已处理",
+            resolution=self.resolution("以新为准"),
+        )
+        self.write_conflict_file([record])
+        resolved_json = conflict_store.render_conflict_json(
+            {
+                "version": 1,
+                "project": PROJECT,
+                "records": [resolved_record],
+            }
+        ).encode("utf-8")
+        json_entry = journal.write_entry(
+            self.root, CONFLICTS_NAME, resolved_json
+        )
+        log_entry = journal.write_entry(self.root, LOG_NAME, b"# half\n")
+        journal.prepare(
+            self.root, "conflict resolve", [json_entry, log_entry]
+        )
+        journal_before = self.read_bytes(JOURNAL_NAME)
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_resolve(
+            [record["id"]],
+            "以新为准",
+            date="2026-12-15",
+            operator="张警官",
+            dry_run=True,
+        )
+        self.assertEqual(code, 0, raw)
+        self.assert_resolved_data(
+            payload,
+            dry_run=True,
+            resolved=[
+                {"id": record["id"], "status": "已处理", "changed": True}
+            ],
+            page_updated=None,
+        )
+        self.assertTrue(os.path.exists(self.rel(JOURNAL_NAME)))
+        self.assertEqual(journal_before, self.read_bytes(JOURNAL_NAME))
+        self.assertEqual(before, self.snapshot())
+
+    def test_fr034_resolve_recover_journal_errors_map_commit_failed_exit_4(self):
+        record = self.make_record()
+        self.write_conflict_file([record])
+        before = self.snapshot()
+        for error in (
+            journal.JournalError("journal_unrecoverable", "回滚失败"),
+            OSError("注入恢复失败"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch.object(
+                    conflict_store,
+                    "recover_journal",
+                    side_effect=error,
+                ):
+                    code, payload, _, _ = self.run_resolve(
+                        [record["id"]],
+                        "以新为准",
+                        date="2026-12-15",
+                        operator="张警官",
+                    )
+                self.assert_failure(code, payload, 4, "commit_failed")
+                self.assertEqual(before, self.snapshot())
+                self.assert_no_journal()
+
+    def test_fr034_resolve_malformed_residual_journal_before_read_maps_commit_failed_exit_4(self):
+        record = self.make_record(
+            status="已处理",
+            resolution=self.resolution("以新为准"),
+        )
+        self.write_conflict_file([record])
+        self.write_bytes(JOURNAL_NAME, b"{not-json")
+        before = self.snapshot()
+        code, payload, _, _ = self.run_resolve(
+            [record["id"]],
+            "以新为准",
+            date="2026-12-15",
+            operator="张警官",
+        )
+        self.assert_failure(code, payload, 4, "commit_failed")
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse(os.path.exists(self.rel(LOG_NAME)))
 
     def test_fr034_resolve_help_is_json_envelope(self):
         code, payload, raw, _ = self.run_cli(["resolve", "--help"])
