@@ -7,8 +7,9 @@
 - 材料原文只作为只读证据引用，不作为旧侧权威来源；
 - 权威序：结构化台账 > 已定稿结论文档 > 材料原文；
 - 硬属性（身份/状态/身份证号/金额/时间/文号）在 facts 给出结构化新值且旧侧可机械
-  比对时直接产出 ``mode="hard"`` + ``hard={type,confidence,reason}``；其余产出
-  ``mode="semantic"`` 交会话 AI 判定；
+  比对时直接产出 ``mode="hard"`` + ``hard={type,confidence,reason}``；``facts`` 中
+  每个非空硬属性都参与机械比对（不只当前 ``attribute``），按属性稳定排序产出 hard
+  候选；其余产出 ``mode="semantic"`` 交会话 AI 判定；
 - 不带 judgments 时不创建、不读取判定、不写 ``.conflicts.json``（候选期零写入）。
 
 契约见 ``docs/superpowers/specs/026-knowledge-conflict/contracts/conflict-cli.md``、
@@ -22,10 +23,12 @@
   normalize(new_quote))[:length]；
 - ``attribute=状态`` 的机械硬比对仅在「新值、旧值均为受控状态值（constants.py）」时
   生效；自由文本式结论（如「不涉案」）按契约示例落为语义候选交 AI 判定；
-- 每条 item 最多产出 1 条候选，``attribute`` 决定比对哪一项；``facts`` 中与
-  ``attribute`` 同名且非空的字段用于机械硬比对，其它字段保留但不另生候选（对齐契约
-  §1.2–§1.3 示例：一个 item → 一个候选）；
-- 输出候选顺序即输入 items 顺序。
+- 对 ``facts`` 中每个非空硬属性按属性名稳定排序做硬比对，产出 hard 候选；当前
+  ``attribute`` 未命中硬冲突时再按需产出一条 semantic 候选（``attribute`` 为硬属性
+  且 facts 已机械判定相等时不产 semantic，避免误报）；输出候选顺序为同一 item 内
+  hard 候选按属性稳定排序、其后 semantic 候选；
+- 输出候选顺序即输入 items 顺序；同一命令内复用已加载 definition，``_norm`` 不再
+  每次重读定义文件。
 
 退出码：0 成功（含 dry-run）；1 业务拒绝/校验失败（零写入）；2 用法/环境/解析错误；
 4 提交/回滚失败（T005 判定期使用）。
@@ -59,10 +62,9 @@ _ALIAS_SPLIT_RE = re.compile(r"[,，、;；/\s]+")
 _LABELED_RE = re.compile(r"^\s*status\s*:\s*(.+?)\s*$", re.IGNORECASE)
 
 _FINALIZED_STATUSES = ("已证实", "已排除")
-_PERSON_KINDS = ("person", "p", "p_id", "p编号", "人员", "人员编号", "姓名", "name")
-_ORG_KINDS = ("org", "organization", "o", "o编号", "组织", "单位")
-_STAGE_KINDS = ("stage", "阶段")
-_CASE_KINDS = ("case", "案件", "案件信息", "基本信息")
+_CJK_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
+_ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_ACTIVE_DEFINITION = None
 _RAW_ENTITY_KINDS = (
     "身份证",
     "idcard",
@@ -136,10 +138,21 @@ class ConflictCliError(Exception):
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
-    """argparse 错误转成契约失败信封，不往 stderr 打纯文本。"""
+    """argparse 错误/帮助转成 JSON 信封，不往 stdout/stderr 打纯文本。"""
 
     def error(self, message):
         raise ConflictCliError("invalid_arguments", message, exit_code=2)
+
+    def print_help(self, file=None):
+        raise _HelpRequested(self.format_help())
+
+
+class _HelpRequested(Exception):
+    """``--help`` 请求；由 ``main`` 包装成 JSON 成功信封。"""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self.text = text
 
 
 def _build_parser():
@@ -346,10 +359,11 @@ def _validate_items(document):
 # --------------------------------------------------------------------------- #
 
 
-def _norm(text):
+def _norm(text, definition=None):
     if not isinstance(text, str):
         return ""
-    return conflict_store.normalize(text)
+    active = definition if definition is not None else _ACTIVE_DEFINITION
+    return conflict_store.normalize(text, active)
 
 
 def _compare_key(text):
@@ -375,11 +389,31 @@ def _split_aliases(value):
 
 
 def _mentions(raw_text, token):
+    """边界感知的实体提及：ID 禁贴 ASCII 字母数字，中文姓名禁贴 CJK 字。"""
     raw_norm = _norm(raw_text)
     token_norm = _norm(token)
     if not raw_norm or len(token_norm) < 2:
         return False
-    return token_norm in raw_norm
+    has_ascii_alnum = bool(_ASCII_ALNUM_RE.search(token_norm))
+    has_cjk = bool(_CJK_RE.search(token_norm))
+    flags = re.IGNORECASE if has_ascii_alnum else 0
+    for match in re.finditer(re.escape(token_norm), raw_norm, flags):
+        start, end = match.span()
+        prev_char = raw_norm[start - 1] if start > 0 else ""
+        next_char = raw_norm[end] if end < len(raw_norm) else ""
+        if has_ascii_alnum:
+            if (prev_char and _ASCII_ALNUM_RE.match(prev_char)) or (
+                next_char and _ASCII_ALNUM_RE.match(next_char)
+            ):
+                continue
+        if has_cjk:
+            # 中文姓名边界：宁漏勿扰，避免「张三」命中「张三丰」等更长姓名。
+            if (prev_char and _CJK_RE.match(prev_char)) or (
+                next_char and _CJK_RE.match(next_char)
+            ):
+                continue
+        return True
+    return False
 
 
 def _pattern_value(raw_text, attribute):
@@ -578,14 +612,15 @@ class _WorkspaceIndex(object):
         return sorted(result)
 
     def _doc_is_finalized(self, rel_path, text):
-        status = _frontmatter_status(text)
-        if status is not None:
-            return _norm(status) in _FINALIZED_STATUSES
+        # plan §6.1：frontmatter status 或对应 A 索引行状态属于受控终态，二者为 OR。
+        frontmatter = _frontmatter_status(text)
+        if frontmatter is not None and _norm(frontmatter) in _FINALIZED_STATUSES:
+            return True
         match = _DOC_ID_RE.match(os.path.basename(rel_path))
         if not match:
             return False
-        status = self.a_status_by_key.get(_compare_key(match.group(1)), "")
-        return status in _FINALIZED_STATUSES
+        a_status = self.a_status_by_key.get(_compare_key(match.group(1)), "")
+        return a_status in _FINALIZED_STATUSES
 
     def _load_docs(self):
         candidates = []
@@ -599,9 +634,13 @@ class _WorkspaceIndex(object):
                 candidates.append(rel_path)
         report_rel = constants.REPORT_DIR.rstrip("/") + "/" + constants.MAIN_DOC_NAME
         if os.path.isfile(os.path.join(self.root, *report_rel.split("/"))):
-            candidates.append(report_rel)
+            report_text = self._read_text(report_rel)
+            if report_text is not None and self._doc_is_finalized(report_rel, report_text):
+                candidates.append(report_rel)
         for rel_path in self._walk_markdown(constants.OBJECT_DIR):
-            candidates.append(rel_path)
+            object_text = self._read_text(rel_path)
+            if object_text is not None and self._doc_is_finalized(rel_path, object_text):
+                candidates.append(rel_path)
         seen = set()
         for rel_path in candidates:
             if rel_path in seen:
@@ -660,23 +699,18 @@ class _WorkspaceIndex(object):
         tokens = self._tokens_for(anchor, direct)
         ordered = list(direct)
         seen = set(id(record) for record in direct)
-        token_norms = [
-            _norm(token) for token in tokens if len(_norm(token)) >= 2
-        ]
+        match_tokens = [token for token in tokens if len(_norm(token)) >= 2]
         for record in self.rows:
             if id(record) in seen:
                 continue
-            raw_norm = _norm(record["raw"])
-            if any(token in raw_norm for token in token_norms):
+            if any(_mentions(record["raw"], token) for token in match_tokens):
                 ordered.append(record)
                 seen.add(id(record))
         return ordered, tokens
 
     def find_doc(self, tokens, attribute):
-        token_norms = [
-            _norm(token) for token in tokens if len(_norm(token)) >= 2
-        ]
-        if not token_norms:
+        match_tokens = [token for token in tokens if len(_norm(token)) >= 2]
+        if not match_tokens:
             return None
         for rel_path, text in self.docs:
             first_hit = None
@@ -685,8 +719,7 @@ class _WorkspaceIndex(object):
                 stripped = line.strip()
                 if not stripped:
                     continue
-                normalized_line = _norm(stripped)
-                if not any(token in normalized_line for token in token_norms):
+                if not any(_mentions(stripped, token) for token in match_tokens):
                     continue
                 if first_hit is None:
                     first_hit = (line_no, line)
@@ -827,40 +860,61 @@ def _candidates_for_item(
     anchor = item["anchor"]
     attribute = item["attribute"]
     facts = item["facts"]
+    candidates = []
+    main_fact_resolved = False
 
-    old_record, old_value = index.select_old(anchor, attribute)
-    if old_record is None:
-        return []
-    if attribute in hard_attributes and _nonempty(facts.get(attribute)):
+    fact_attributes = sorted(
+        name
+        for name, value in facts.items()
+        if name in hard_attributes and _nonempty(value)
+    )
+    for fact_attribute in fact_attributes:
+        old_record, old_value = index.select_old(anchor, fact_attribute)
+        if old_record is None:
+            continue
         mismatch = _compare_hard(
-            attribute,
-            facts[attribute],
+            fact_attribute,
+            facts[fact_attribute],
             old_value,
             hard_attributes,
             known_statuses,
         )
-        if mismatch is False:
-            return []
+        if fact_attribute == attribute and mismatch in (True, False):
+            main_fact_resolved = True
         if mismatch is True:
             reason = "%s机械差异：新「%s」≠ 旧「%s」（%s#%s）" % (
-                attribute,
-                facts[attribute],
+                fact_attribute,
+                facts[fact_attribute],
                 old_value,
                 old_record["path"],
                 old_record["location"],
             )
-            return [
+            candidates.append(
                 _make_candidate(
-                    project, item, attribute, "hard", old_record, reason, definition
+                    project,
+                    item,
+                    fact_attribute,
+                    "hard",
+                    old_record,
+                    reason,
+                    definition,
                 )
-            ]
+            )
+
+    if main_fact_resolved:
+        return candidates
+
+    old_record, _ = index.select_old(anchor, attribute)
+    if old_record is None:
+        return candidates
     if _norm(old_record["quote"]) == _norm(item["side"]["quote"]):
-        return []
-    return [
+        return candidates
+    candidates.append(
         _make_candidate(
             project, item, attribute, "semantic", old_record, None, definition
         )
-    ]
+    )
+    return candidates
 
 
 # --------------------------------------------------------------------------- #
@@ -869,7 +923,17 @@ def _candidates_for_item(
 
 
 def _run_check(args):
+    global _ACTIVE_DEFINITION
     definition = conflict_store.load_definition()
+    previous = _ACTIVE_DEFINITION
+    _ACTIVE_DEFINITION = definition
+    try:
+        return _run_check_loaded(args, definition)
+    finally:
+        _ACTIVE_DEFINITION = previous
+
+
+def _run_check_loaded(args, definition):
     operations = definition.get("operations", {})
     case_operations = tuple(operations.get("case", ()))
     if args.operation not in case_operations:
@@ -922,6 +986,8 @@ def main(argv=None):
         raise ConflictCliError(
             "unknown_operation", "未知子命令：%r" % args.command, exit_code=2
         )
+    except _HelpRequested as exc:
+        return _emit_success({"help": exc.text})
     except ConflictCliError as exc:
         return _emit_failure(exc.code, exc.message, exc.exit_code)
     except conflict_store.ConflictStoreError as exc:
