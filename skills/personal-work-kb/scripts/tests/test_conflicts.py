@@ -25,7 +25,7 @@ import unicodedata
 import unittest
 from unittest import mock
 
-from scripts import init_kb
+from scripts import init_kb, lint_kb
 from scripts.lib import conflict_store, constants, journal
 
 PROJECT = "case-2026-001"
@@ -1875,7 +1875,7 @@ class JournalTransactionTest(ConflictStoreTestCase):
 class KbConflictsCliTest(unittest.TestCase):
     """feat 026，T010：KB ``conflicts.py check`` 候选 / 判定期。
 
-    覆盖 FR-010/011/014/015/016/018/019/034/049：两节点触发、KB 旧侧权威序
+    覆盖 FR-010/011/014/015/016/018/019/034/049：两 operation 固定夹具（register_docs/create_page 文档入口）、KB 旧侧权威序
     （raw > wiki，工作区草稿排除）、硬属性机械比对、判定校验丢弃并告警、
     候选/判定期持久化幂等/抑制/待核实闭环、无冲突精确回执、dry-run 零写、
     固定失败前缀与退出码。
@@ -2234,7 +2234,10 @@ class KbConflictsCliTest(unittest.TestCase):
 
     # ---------- 候选期：节点触发 / 权威序 / 零写 ----------
 
-    def test_fr010_register_docs_semantic_candidate_raw_beats_wiki_zero_write(self):
+    def test_fr010_register_docs_operation_fixture_semantic_candidate_raw_beats_wiki_zero_write(self):
+        """operation=register_docs 固定夹具直接调用 conflicts.py check；
+        不运行 register_docs.py（该脚本未改、不内嵌冲突调用），真实会话按文档执行属人工冒烟缺口。
+        """
         self.seed_semantic_fixture()
         before = self.snapshot()
         code, payload, raw, _ = self.run_check([self.item()])
@@ -2269,7 +2272,10 @@ class KbConflictsCliTest(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
         self.assertEqual([], payload["warnings"])
 
-    def test_fr010_create_page_semantic_candidate_matches_wiki_page_via_alias(self):
+    def test_fr010_create_page_operation_fixture_semantic_candidate_matches_wiki_page_via_alias(self):
+        """operation=create_page 固定夹具直接调用 conflicts.py check；
+        不运行 create_page.py（既有 sections 输入机制未改），真实会话按文档执行属人工冒烟缺口。
+        """
         self.write_text(
             self.WIKI_PATH,
             "---\n"
@@ -2826,7 +2832,30 @@ class KbConflictsCliTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.conflicts_path()))
         self.assertEqual(before, self.snapshot())
 
-    def test_fr038_check_recovers_residual_journal_before_reading(self):
+    def test_fr038_candidates_check_does_not_recover_residual_journal_zero_write(self):
+        old_raw = conflict_store.render_conflict_json(
+            valid_data(project=PROJECT, records=[])
+        ).encode("utf-8")
+        new_raw = conflict_store.render_conflict_json(
+            valid_data(project="case-stale", records=[])
+        ).encode("utf-8")
+        self.write_bytes(CONFLICTS_NAME, old_raw)
+        entry = journal.write_entry(self.root, CONFLICTS_NAME, new_raw)
+        journal.prepare(self.root, "conflict", [entry])
+        # 模拟「journal 已写盘到一半」的崩溃中间态：盘上 JSON 可读，但内容是新值。
+        self.write_bytes(CONFLICTS_NAME, new_raw)
+        journal_before = self.read_bytes(self.rel(JOURNAL_NAME))
+
+        code, payload, raw, _ = self.run_check([])
+
+        self.assertEqual(code, 0, raw)
+        self.assertEqual(payload["data"]["mode"], "candidates")
+        # 候选模式零写：不恢复 journal、不改 JSON、不删 journal。
+        self.assertEqual(payload["data"]["project"], "case-stale")
+        self.assertEqual(journal_before, self.read_bytes(self.rel(JOURNAL_NAME)))
+        self.assertEqual(new_raw, self.read_bytes(self.conflicts_path()))
+
+    def test_fr038_judged_check_recovers_residual_journal_before_reading(self):
         old_raw = conflict_store.render_conflict_json(
             valid_data(project=PROJECT, records=[])
         ).encode("utf-8")
@@ -2839,9 +2868,10 @@ class KbConflictsCliTest(unittest.TestCase):
         # 模拟「journal 已写盘到一半」的崩溃中间态：盘上 JSON 可读，但内容是新值。
         self.write_bytes(CONFLICTS_NAME, new_raw)
 
-        code, payload, raw, _ = self.run_check([])
+        code, payload, raw, _ = self.run_judged([], [])
 
         self.assertEqual(code, 0, raw)
+        self.assertEqual(payload["data"]["mode"], "judged")
         self.assertEqual(payload["data"]["project"], PROJECT)
         self.assertFalse(os.path.exists(self.rel(JOURNAL_NAME)))
         self.assertEqual(old_raw, self.read_bytes(self.conflicts_path()))
@@ -3452,6 +3482,51 @@ class KbConflictsCliTest(unittest.TestCase):
                 )
                 self.assertEqual(before, self.snapshot())
 
+    def test_fr012_kb_conflict_prompt_and_decision_write_json_and_log(self):
+        self.seed_semantic_fixture()
+        candidate = self.candidate_for(self.item(), operation="register_docs")
+        judgment = self.judgment(candidate)
+        code, payload, raw, _ = self.run_judged(
+            [self.item()],
+            [judgment],
+            operation="register_docs",
+            extra=["--session-id", "sess-1"],
+        )
+        self.assertEqual(code, 0, raw)
+        data = payload["data"]
+        self.assertEqual(len(data["conflicts"]), 1)
+        record = data["conflicts"][0]
+        self.assertIn(record["id"], data["session_block"])
+        self.assertIn(
+            "- 请选择：① 以新为准  ② 以旧为准  ③ 暂存待核实  ④ 非冲突（记误报）",
+            data["session_block"],
+        )
+
+        code, payload, raw, _ = self.run_cli(
+            [
+                "resolve",
+                "--root",
+                self.root,
+                "--id",
+                record["id"],
+                "--choice",
+                "以新为准",
+                "--date",
+                "2026-12-15",
+                "--operator",
+                "张警官",
+            ]
+        )
+        self.assertEqual(code, 0, raw)
+        self.assertTrue(payload["ok"])
+        updated = self.read_conflicts()["records"][0]
+        self.assertEqual(updated["status"], "已处理")
+        self.assertEqual(updated["resolution"]["choice"], "以新为准")
+        with io.open(self.rel(LOG_NAME), encoding="utf-8") as handle:
+            log_text = handle.read()
+        self.assertIn(record["id"], log_text)
+        self.assertIn("以新为准", log_text)
+
 
 class KbConflictsResolveCliTest(unittest.TestCase):
     """feat 026，T011：KB ``conflicts.py resolve`` 四选项与「不同说法」。
@@ -3471,6 +3546,7 @@ class KbConflictsResolveCliTest(unittest.TestCase):
         "resolved",
         "unchanged",
         "log_appended",
+        "would_log",
         "page_updated",
     }
     FIXED_PREFIX = "本次未完成冲突比对"
@@ -3718,7 +3794,8 @@ class KbConflictsResolveCliTest(unittest.TestCase):
         operator="张警官",
         resolved=None,
         unchanged=None,
-        log_appended=True,
+        log_appended=None,
+        would_log=None,
         page_updated=None,
     ):
         self.assert_envelope(payload)
@@ -3736,7 +3813,12 @@ class KbConflictsResolveCliTest(unittest.TestCase):
         self.assertEqual(data["operator"], operator)
         self.assertEqual(data["resolved"], resolved or [])
         self.assertEqual(data["unchanged"], unchanged or [])
-        self.assertIs(data["log_appended"], log_appended)
+        expected_would_log = changed if would_log is None else would_log
+        expected_log_appended = (
+            (changed and not dry_run) if log_appended is None else log_appended
+        )
+        self.assertIs(data["log_appended"], expected_log_appended)
+        self.assertIs(data["would_log"], expected_would_log)
         self.assertEqual(data["page_updated"], page_updated)
         return data
 
@@ -4752,7 +4834,8 @@ class KbConflictsResolveCliTest(unittest.TestCase):
             resolved=[
                 {"id": record["id"], "status": "已处理", "changed": True}
             ],
-            log_appended=True,
+            log_appended=False,
+            would_log=True,
             page_updated=self.PAGE_PATH,
         )
         self.assertEqual(before, self.snapshot())
@@ -6324,6 +6407,47 @@ class T018FaultInjectionTest(unittest.TestCase):
         for _base, _dirs, names in os.walk(self.root):
             leftovers.extend(name for name in names if name.endswith(".tmp"))
         self.assertEqual([], leftovers)
+
+
+class Fr013LintDoesNotBlockOnPendingConflictsTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="pwk-conflict-lint-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = os.path.realpath(self._tmp.name)
+
+    def _run(self, module, argv):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = module.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_fr013_lint_ignores_pending_conflicts_file_and_never_blocks(self):
+        code, _out, _err = self._run(
+            init_kb, ["--root", self.root, "--project-type", "private"]
+        )
+        self.assertEqual(code, 0)
+        project = os.path.basename(self.root)
+        conflict_store.write_conflict_file(
+            self.root, valid_data(project=project), project=project
+        )
+        conflicts_path = os.path.join(self.root, CONFLICTS_NAME)
+        with open(conflicts_path, "rb") as handle:
+            before = handle.read()
+        self.assertGreater(len(before), 0)
+
+        code, out, _err = self._run(
+            lint_kb, ["--root", self.root, "--format", "json"]
+        )
+        payload = json.loads(out)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["data"]["findings"], [])
+        with open(conflicts_path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.root, JOURNAL_NAME))
+        )
 
 
 if __name__ == "__main__":

@@ -2335,6 +2335,17 @@ class ConflictsCliCandidatesTest(unittest.TestCase):
         with io.open(self.conflicts_path(), "rb") as handle:
             self.assertEqual(handle.read(), original_conflict_bytes)
 
+    def test_fr028_candidate_prompt_is_advisory_exit_zero_does_not_block_flow(self):
+        item = self.item(attribute="状态", quote="张三（P001）状态为群众")
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        self.assert_envelope(payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["data"]["mode"], "candidates")
+        self.assertGreaterEqual(len(payload["data"]["candidates"]), 1)
+        self.assertEqual(before, self.snapshot(), "提示阶段不写盘也不阻塞原流程")
+
 
 class ConflictsCliJudgedTest(unittest.TestCase):
     """feat 026，T005：``conflicts.py check --judgments`` 判定期。
@@ -3732,6 +3743,33 @@ class ConflictsCliJudgedTest(unittest.TestCase):
         self.assert_failure(code, payload, raw, 4, "commit_failed")
         self.assertFalse(os.path.exists(self.conflicts_path()))
 
+    def test_fr023_session_conflict_prompt_contains_all_required_elements(self):
+        item = self.item(quote=self.NEW_QUOTE)
+        judgment = self.judgment(
+            ctype="结论矛盾",
+            new_quote=self.NEW_QUOTE,
+            old_quote="嫌疑人",
+            confidence="高",
+        )
+        code, payload, raw, _ = self.run_judged([item], [judgment])
+        self.assertEqual(code, 0, raw)
+        data = self.assert_judged_data(payload, 1)
+        record = data["conflicts"][0]
+        block = data["session_block"]
+        self.assertIn("### 冲突 1 · 结论矛盾 · 须处理", block)
+        self.assertIn(record["id"], block)
+        self.assertIn("- 本次：", block)
+        self.assertIn(self.NEW_PATH + "#结论", block)
+        self.assertIn(self.NEW_QUOTE, block)
+        self.assertIn("- 已有：", block)
+        self.assertIn(self.P_LEDGER + "#P001", block)
+        self.assertIn(self.P_ROW, block)
+        self.assertIn("- 依据：Z-017、M-023", block)
+        self.assertIn(
+            "- 请选择：① 以新为准  ② 以旧为准  ③ 暂存待核实  ④ 非冲突（记误报）",
+            block,
+        )
+
 
 class ConflictsCliResolveTest(unittest.TestCase):
     """feat 026，T006：``conflicts.py resolve`` 四选项状态机、批量与幂等。
@@ -3777,6 +3815,7 @@ class ConflictsCliResolveTest(unittest.TestCase):
         "resolved",
         "unchanged",
         "log_appended",
+        "would_log",
         "page_updated",
     }
     FIXED_PREFIX = "本次未完成冲突比对"
@@ -4532,7 +4571,8 @@ class ConflictsCliResolveTest(unittest.TestCase):
             [{"id": record["id"], "status": "已处理", "changed": True}],
         )
         self.assertEqual(data["unchanged"], [])
-        self.assertTrue(data["log_appended"])
+        self.assertFalse(data["log_appended"])
+        self.assertTrue(data["would_log"])
         self.assertIsNone(data["page_updated"])
         self.assertEqual(before_without_log, self.snapshot())
         self.assertFalse(os.path.exists(self.log_path()))
@@ -4570,6 +4610,7 @@ class ConflictsCliResolveTest(unittest.TestCase):
         self.assertFalse(data["changed"])
         self.assertEqual(data["unchanged"], [record["id"]])
         self.assertFalse(data["log_appended"])
+        self.assertFalse(data["would_log"])
         self.assertEqual(before, self.snapshot())
 
     def test_fr041_commit_failure_rolls_back_pair_and_exits_4(self):
@@ -4982,6 +5023,41 @@ class ConflictsCliResolveTest(unittest.TestCase):
             data["receipt"], "已比对：与专案台账无冲突（比对 1 个对象）"
         )
 
+    def test_fr021_only_judges_contradiction_never_truth_or_auto_modifies_documents(self):
+        record = self.pending_record()
+        self.write_data(valid_data(records=[record]))
+        new_path = os.path.join(self.root, *self.CHECK_NEW_PATH.split("/"))
+        old_path = os.path.join(self.root, *self.P_LEDGER.split("/"))
+        self.write_text(self.CHECK_NEW_PATH, "# 新报告\n结论：张三不涉案\n")
+        self.write_text(self.P_LEDGER, "# 人员台账\nP001 状态=嫌疑人\n")
+        new_before = self.read_bytes(new_path)
+        old_before = self.read_bytes(old_path)
+
+        # 没有用户明确选择时拒绝，不替用户判定哪边为真
+        code, payload, raw, _ = self.run_resolve("--id", record["id"])
+        self.assertEqual(code, 2, raw)
+        self.assertEqual(payload["code"], "invalid_arguments")
+        self.assertEqual(self.read_bytes(new_path), new_before)
+        self.assertEqual(self.read_bytes(old_path), old_before)
+
+        # 暂存待核实：只改冲突台账状态，不改双方结论文档
+        code, payload, raw, _ = self.run_resolve(
+            "--id",
+            record["id"],
+            "--choice",
+            "暂存待核实",
+            "--date",
+            "2026-12-15",
+            "--operator",
+            "张警官",
+        )
+        self.assert_success(code, payload, raw)
+        stored = self.record_by_id(record["id"])
+        self.assertEqual(stored["status"], "待核实")
+        self.assertIsNone(stored.get("truth"))
+        self.assertEqual(self.read_bytes(new_path), new_before)
+        self.assertEqual(self.read_bytes(old_path), old_before)
+
 
 class ConflictsNodeIntegrationTest(unittest.TestCase):
     """feat 026，T007：专案 A 线五个确认节点接入文档与固定夹具。
@@ -5363,7 +5439,13 @@ class ConflictsNodeIntegrationTest(unittest.TestCase):
 
     # ---------- FR-005 五节点触发与文档步骤 ----------
 
-    def test_fr005_five_nodes_trigger_and_document_exact_steps(self):
+    def test_fr005_five_nodes_document_steps_and_fixture_operation_check(self):
+        """FR-005 射程（修复轮诚实口径）：
+        前半段断言 SKILL/references 文档在既有小节写清五个确认节点调用步骤；
+        后半段以固定夹具按 operation 调用 ``conflicts.py check`` 验证 CLI 行为。
+        节点脚本本身不调用 conflicts.py（设计为文档驱动，会话 AI 按 SKILL 执行）；
+        真实 LLM/会话驱动五个节点的端到端冒烟未自动化，列入 quickstart 缺口表。
+        """
         commands = {
             "oral_entry": (
                 "python scripts/conflicts.py check --root <项目根> "

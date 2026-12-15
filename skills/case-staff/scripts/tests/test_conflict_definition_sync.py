@@ -7,6 +7,7 @@
 """
 
 from pathlib import Path
+import ast
 import unittest
 
 
@@ -36,6 +37,54 @@ class ConflictDefinitionSyncTest(unittest.TestCase):
                     source,
                     f"{name} 副本与源头逐字不一致：{copy}",
                 )
+
+
+    def test_fr001_conflict_scripts_only_in_two_existing_skills(self):
+        skills_root = REPO_ROOT / "skills"
+        scripts = sorted(
+            str(path.relative_to(REPO_ROOT)).replace("\\", "/")
+            for path in skills_root.rglob("conflicts.py")
+        )
+        self.assertEqual(
+            scripts,
+            [
+                "skills/case-staff/scripts/conflicts.py",
+                "skills/personal-work-kb/scripts/conflicts.py",
+            ],
+        )
+        third_skill_dirs = [
+            path.name
+            for path in skills_root.iterdir()
+            if path.is_dir() and "conflict" in path.name.lower()
+        ]
+        self.assertEqual(third_skill_dirs, [])
+        self.assertTrue((skills_root / "case-staff" / "SKILL.md").is_file())
+        self.assertTrue((skills_root / "personal-work-kb" / "SKILL.md").is_file())
+
+    def test_fr003_each_skill_parses_own_inputs_without_cross_skill_imports(self):
+        cases = (
+            ("case-staff", "personal-work-kb", ("personal_work_kb", "personal-work-kb")),
+            ("personal-work-kb", "case-staff", ("case_staff", "case-staff")),
+        )
+        for own, sibling, forbidden in cases:
+            with self.subTest(skill=own):
+                path = REPO_ROOT / "skills" / own / "scripts" / "conflicts.py"
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                imported = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        imported.extend(alias.name for alias in node.names)
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        imported.append(node.module)
+                for name in imported:
+                    self.assertNotIn(sibling, name)
+                    for token in forbidden:
+                        self.assertNotIn(token, name)
+        local_parser_modules = sorted(
+            str(path.relative_to(REPO_ROOT)).replace("\\", "/")
+            for path in (REPO_ROOT / "skills").rglob("*conflict_parser*")
+        )
+        self.assertEqual(local_parser_modules, [])
 
 
 if __name__ == "__main__":

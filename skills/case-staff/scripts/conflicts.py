@@ -1699,7 +1699,8 @@ def _run_resolve(args):
         "operator": operator,
         "resolved": resolved_entries,
         "unchanged": unchanged_ids,
-        "log_appended": changed,
+        "log_appended": changed and not bool(args.dry_run),
+        "would_log": changed,
         "page_updated": None,
     }
     return _emit_success(data)

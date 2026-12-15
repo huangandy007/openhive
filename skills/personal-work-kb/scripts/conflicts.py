@@ -1762,10 +1762,11 @@ def _run_check(args):
 
 
 def _recover_journal_before_read(args):
-    """非 dry-run 在读取现有冲突文件前恢复残留 journal（dry-run 保持零写）。
+    """非 dry-run 且将要写盘时，在读取现有冲突文件前恢复残留 journal。
 
-    `check` 会基于现有 `.conflicts.json` 的 project / records 计算候选与合并输入；
-    残留 journal 若不先回滚，可能读到崩溃中间态。`resolve` 共用同一入口。
+    `check --judgments` 与 `resolve` 会基于现有 `.conflicts.json` 的 project /
+    records 合并或裁决并写盘；残留 journal 若不先回滚，可能读到崩溃中间态。
+    候选期（`check` 无 `--judgments`）是零写路径，不得恢复 journal 或改动磁盘。
     """
     if args.dry_run:
         return
@@ -1787,7 +1788,8 @@ def _run_check_loaded(args, definition):
             "unknown_operation", "未知 operation：%r" % args.operation, exit_code=2
         )
 
-    _recover_journal_before_read(args)
+    if args.judgments is not None:
+        _recover_journal_before_read(args)
     conflict_file = conflict_store.read_conflict_file(
         args.root, project=args.project, definition=definition
     )
@@ -2338,7 +2340,8 @@ def _run_resolve(args):
         "operator": operator,
         "resolved": resolved_entries,
         "unchanged": unchanged_ids,
-        "log_appended": changed,
+        "log_appended": changed and not bool(args.dry_run),
+        "would_log": changed,
         "page_updated": page_updated,
     }
     return _emit_success(data)
