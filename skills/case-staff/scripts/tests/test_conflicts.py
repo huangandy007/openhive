@@ -4836,5 +4836,865 @@ class ConflictsCliResolveTest(unittest.TestCase):
         )
 
 
+class ConflictsNodeIntegrationTest(unittest.TestCase):
+    """feat 026，T007：专案 A 线五个确认节点接入文档与固定夹具。
+
+    覆盖 FR-005 / FR-006 / FR-007 / FR-008 / FR-009 / FR-017 / FR-018 /
+    FR-022 / FR-029 / FR-030 / FR-031 / FR-032 / FR-049：
+    五节点 operation 合法值与文档步骤、清单结构与 AI 固定结构、无冲突与失败
+    固定回执、已签发 / 已发放只读不改原件、② 待澄清不落定论、③ / ④ 动作
+    落点、批量「全部选①（以新为准）」且无默认选项。文档断言先切出对应小节，
+    按必要整句或字面量比对（``#006-22`` / ``#005-18``），不用空泛子串。
+    """
+
+    SKILL_DIR = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    P_LEDGER = "专案协同/06-人员与组织/00-人员台账.md"
+    Z_LEDGER = "摘录/00-材料摘录台账.md"
+    D_LEDGER = "文书/00-文书登记表.md"
+    A_LEDGER = "研判/00-研判索引.md"
+    CASE_INFO = "案件信息.md"
+    REPORT_NEW_PATH = "研判/02-综合研判/05-人员研判报告.md"
+    CHANGELOG = "变更日志.md"
+    ISSUED_DOC = "文书/D001-讯问笔录-张三-2026-12-01.md"
+    RELEASED_DOC = "文书/2026-12-01-询问笔录-张三-发放版.md"
+
+    P_HEADER = (
+        "P编号", "姓名", "别名", "身份", "角色/层级", "单位/组织",
+        "状态", "关联L/E", "对象页", "备注",
+    )
+    P_ROW = (
+        "| P001 | 张三 | 三哥 | 嫌疑人 | 主犯 | 某公司 | 在逃 | E001 "
+        "| 02-人员档案/P001-张三.md | 身份证号 110101199001011234（未实名核验） |"
+    )
+    P002_ROW = (
+        "| P002 | 李四 |  | 嫌疑人 | 从犯 | 某公司 | 在逃 | E002 "
+        "| 02-人员档案/P002-李四.md | 无 |"
+    )
+    Z_HEADER = (
+        "摘录号", "M编号", "材料类型", "时间", "主体",
+        "要点（事实）", "原文定位", "可作证据", "状态",
+    )
+    Z_ROW = (
+        "| Z001 | M001 | 言词 | 2026-12-01 | 张三（P001） | "
+        "张三称只负责取款 | 第2页第3行 | 待评估 | 已核对 |"
+    )
+    D_HEADER = (
+        "D编号", "文档", "路径", "来源记录", "模板", "状态",
+        "源版本（指纹）", "复核人", "复核时间",
+    )
+    D_ISSUED_ROW = (
+        "| D001 | 讯问笔录 | 文书/D001-讯问笔录-张三-2026-12-01.md | Z001 "
+        "| 讯问笔录 | 已签发 | sha256:issued | 张警官 | 2026-12-01 |"
+    )
+    D_RELEASED_ROW = (
+        "| D002 | 询问笔录 | 文书/D002-询问笔录-李四-2026-12-01.md | Z001 "
+        "| 询问笔录 | 已发放 | sha256:released | 张警官 | 2026-12-01 |"
+    )
+    A_HEADER = (
+        "A编号", "日期", "主题/问题", "输入E/F/A", "推理摘要",
+        "结论（事实说明什么）", "新线索L", "置信度", "状态",
+        "产出/下一步", "复核人",
+    )
+    A_ROW = (
+        "| A001 | 2026-12-01 | 资金流向 | E001 | 资金流向研判 "
+        "| 资金最终归集至王五控制的账户 |  | 高 | 已证实 |  | 张警官 |"
+    )
+    CASE_INFO_TEXT = (
+        "# 案件信息\n\n"
+        "## 基本信息\n\n"
+        "| 项目 | 内容 |\n"
+        "|---|---|\n"
+        "| 案件名称 | 测试案件 |\n\n"
+        "## 阶段看板\n\n"
+        "| 阶段 | 状态 | 开始日期 | 法定期限或节点 | 负责人 | 下一步 | 阻塞或风险 | 完成标志 |\n"
+        "|---|---|---|---|---|---|---|---|\n"
+        "| 分析研判 | 已完成 | 2026-12-01 |  | 张警官 |  |  |  |\n"
+        "| 调查取证 | 进行中 | 2026-12-02 |  | 张警官 |  |  |  |\n"
+        "| 沟通对接 | 未开始 |  |  | 张警官 |  |  |  |\n"
+        "| 落地侦查 | 未开始 |  |  | 张警官 |  |  |  |\n"
+        "| 收网抓捕 | 未开始 |  |  | 张警官 |  |  |  |\n"
+        "| 询问讯问 | 未开始 |  |  | 张警官 |  |  |  |\n"
+        "| 报捕起诉 | 未开始 |  |  | 张警官 |  |  |  |\n"
+    )
+
+    ENVELOPE_KEYS = {"ok", "code", "message", "data", "warnings", "errors"}
+    RECORD_KEYS = {
+        "id", "key", "status", "type", "confidence", "new_side",
+        "old_side", "evidence", "discovered_at", "operation",
+        "fingerprint", "resolution",
+    }
+    FIXED_FAILURE = "本次未完成冲突比对"
+    FIXED_NO_CONFLICT = "已比对：与专案台账无冲突（比对 N 个对象）"
+    CHOICE_LINE = (
+        "- 请选择：① 以新为准  ② 以旧为准  ③ 暂存待核实  ④ 非冲突（记误报）"
+    )
+    INPUT_EXAMPLE = (
+        '{"items": [{"anchor": {"kind": "person", "id": "P001"}, '
+        '"attribute": "状态", "side": {"path": "项目相对路径", '
+        '"location": "定位", "quote": "本次拟写原文"}, '
+        '"facts": {"身份": null, "状态": null, "身份证号": null, '
+        '"金额": null, "时间": null, "文号": null}, '
+        '"evidence": ["Z-017", "M-023"]}]}'
+    )
+    JUDGMENT_EXAMPLE = (
+        '{"judgments": [{"类型": "结论矛盾|新旧替代|重复", '
+        '"双方引用原文": {"本次": "本次原文片段", "已有": "已有原文片段"}, '
+        '"双方出处": {"本次": "path#location", "已有": "path#location"}, '
+        '"置信度": "高|中|低"}]}'
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "case-2026-001")
+        os.makedirs(self.root)
+        self.write_ledger(self.P_LEDGER, self.P_HEADER, [self.P_ROW, self.P002_ROW])
+        self.write_ledger(self.Z_LEDGER, self.Z_HEADER, [self.Z_ROW])
+        self.write_ledger(
+            self.D_LEDGER,
+            self.D_HEADER,
+            [self.D_ISSUED_ROW, self.D_RELEASED_ROW],
+        )
+        self.write_ledger(self.A_LEDGER, self.A_HEADER, [self.A_ROW])
+        self.write_text(self.CASE_INFO, self.CASE_INFO_TEXT)
+        self.write_bytes(
+            self.ISSUED_DOC,
+            b"\xef\xbb\xbf# \xe8\xae\xaf\xe9\x97\xae\xe7\xac\x94\xe5\xbd\x95\r\n\r\n"
+            b"\xe5\xbc\xa0\xe4\xb8\x89\xef\xbc\x88P001\xef\xbc\x89\xe7\xa7\xb0\xe5\x8f\xaa"
+            b"\xe8\xb4\x9f\xe8\xb4\xa3\xe5\x8f\x96\xe6\xac\xbe\xe3\x80\x82\r\n",
+        )
+        self.write_bytes(
+            self.RELEASED_DOC,
+            b"# \xe5\x8f\x91\xe6\x94\xbe\xe7\x89\x88\r\n\r\n\xe6\x97\xa0\xe6\x94\xb9\xe5\x8a\xa8\xe3\x80\x82\r\n",
+        )
+        self.write_text(
+            self.REPORT_NEW_PATH,
+            "# 人员研判报告\n\n张三（P001）不涉案\n",
+        )
+        self._input_counter = 0
+        self._judgment_counter = 0
+        self.skill = self._read_doc("SKILL.md")
+        self.workflow = self._read_doc("references/内勤工作流.md")
+        self.person_report = self._read_doc("references/人员研判报告.md")
+        self.shared = self._section(self.workflow, "入口与固定顺序")
+        self.oral = self._section(self.workflow, "口述入账")
+        self.zd = self._section(self.workflow, "材料摘录（Z）与文书登记（D）")
+        self.closeout = self._section(self.workflow, "收口：一次分析结束")
+        self.stage_sub = self._subsection(
+            self.closeout, "阶段看板核对（收口后，只提示不改）"
+        )
+        self.person_flow = self._section(self.person_report, "生成流程")
+        self.skill_entry_two = self._section(self.skill, "入口二：记录今日动态")
+        self.skill_entry_three = self._section(self.skill, "入口三：收口")
+        self.skill_entry_four = self._section(self.skill, "入口四：人员研判报告")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # ---------- helpers ----------
+
+    def _read_doc(self, relative):
+        path = os.path.join(self.SKILL_DIR, *relative.split("/"))
+        with io.open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    @staticmethod
+    def _section(text, heading):
+        marker = "## " + heading
+        start = text.index(marker)
+        rest = text[start + len(marker):]
+        end = rest.find("\n## ")
+        return rest if end == -1 else rest[:end]
+
+    @staticmethod
+    def _subsection(text, heading):
+        marker = "### " + heading
+        start = text.index(marker)
+        rest = text[start + len(marker):]
+        ends = [index for index in (rest.find("\n### "), rest.find("\n## ")) if index != -1]
+        end = min(ends) if ends else -1
+        return rest if end == -1 else rest[:end]
+
+    def write_bytes(self, rel_path, raw):
+        path = os.path.join(self.root, *rel_path.split("/"))
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(raw)
+        return path
+
+    def write_text(self, rel_path, text):
+        return self.write_bytes(rel_path, text.encode("utf-8"))
+
+    def write_ledger(self, rel_path, header, rows):
+        lines = [
+            "| " + " | ".join(header) + " |",
+            "|" + "|".join(["---"] * len(header)) + "|",
+        ]
+        lines.extend(rows)
+        return self.write_text(rel_path, "\n".join(lines) + "\n")
+
+    def read_bytes(self, rel_path):
+        with open(os.path.join(self.root, *rel_path.split("/")), "rb") as handle:
+            return handle.read()
+
+    def snapshot(self):
+        result = {}
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames.sort()
+            for name in sorted(filenames):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, self.root).replace("\\", "/")
+                with open(full, "rb") as handle:
+                    result[rel] = hashlib.sha256(handle.read()).hexdigest()
+        return result
+
+    def write_json(self, payload, name):
+        path = os.path.join(self.tmp.name, name)
+        with io.open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        return path
+
+    def run_cli(self, argv):
+        from scripts import conflicts
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = conflicts.main(argv)
+        raw = out.getvalue()
+        payload = json.loads(raw)
+        return code, payload, raw, err.getvalue()
+
+    def check_candidates(self, items, operation, extra=None):
+        self._input_counter += 1
+        input_path = self.write_json(
+            {"items": items}, "input-%d.json" % self._input_counter
+        )
+        argv = [
+            "check", "--root", self.root, "--operation", operation,
+            "--input", input_path, "--json",
+        ]
+        if extra:
+            argv.extend(extra)
+        return self.run_cli(argv)
+
+    def check_judged(self, items, judgments, operation, extra=None):
+        self._input_counter += 1
+        input_path = self.write_json(
+            {"items": items}, "input-%d.json" % self._input_counter
+        )
+        self._judgment_counter += 1
+        judgments_path = self.write_json(
+            {"judgments": judgments},
+            "judgments-%d.json" % self._judgment_counter,
+        )
+        argv = [
+            "check", "--root", self.root, "--operation", operation,
+            "--input", input_path, "--judgments", judgments_path, "--json",
+        ]
+        if extra:
+            argv.extend(extra)
+        return self.run_cli(argv)
+
+    def make_item(
+        self,
+        anchor_kind="person",
+        anchor_id="P001",
+        attribute="结论",
+        quote="张三（P001）不涉案",
+        path=None,
+        location="结论",
+        facts=None,
+        evidence=None,
+    ):
+        return {
+            "anchor": {"kind": anchor_kind, "id": anchor_id},
+            "attribute": attribute,
+            "side": {
+                "path": path or self.REPORT_NEW_PATH,
+                "location": location,
+                "quote": quote,
+            },
+            "facts": {} if facts is None else facts,
+            "evidence": ["Z-017", "M-023"] if evidence is None else evidence,
+        }
+
+    def make_judgment(
+        self,
+        ctype="结论矛盾",
+        new_quote="张三（P001）不涉案",
+        old_quote="在逃",
+        new_source=None,
+        old_source=None,
+        confidence="高",
+    ):
+        return {
+            "类型": ctype,
+            "双方引用原文": {"本次": new_quote, "已有": old_quote},
+            "双方出处": {
+                "本次": new_source
+                if new_source is not None
+                else (self.REPORT_NEW_PATH + "#结论"),
+                "已有": old_source
+                if old_source is not None
+                else (self.P_LEDGER + "#P001"),
+            },
+            "置信度": confidence,
+        }
+
+    def read_conflicts(self):
+        path = os.path.join(self.root, ".conflicts.json")
+        with io.open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def read_changelog_rows(self):
+        path = os.path.join(self.root, self.CHANGELOG)
+        with io.open(path, "r", encoding="utf-8-sig") as handle:
+            text = handle.read()
+        return tables.require_table(text, conflict_store.CHANGELOG_HEADER).rows
+
+    def record_by_id(self, conflict_id):
+        for record in self.read_conflicts()["records"]:
+            if record["id"] == conflict_id:
+                return record
+        raise AssertionError("record not found: %s" % conflict_id)
+
+    def node_cases(self):
+        oral_item = self.make_item(
+            attribute="状态",
+            quote="口述入账：张三（P001）状态待定",
+            path="专案协同/04-线索流转/00-线索台账.md",
+            location="L003",
+            facts={"状态": "待定"},
+            evidence=["Z-001"],
+        )
+        zd_item = self.make_item(
+            anchor_kind="摘要",
+            anchor_id="Z001",
+            attribute="文句",
+            quote="讯问笔录：张三称只负责取款，不参与策划",
+            path=self.Z_LEDGER,
+            location="Z002",
+            evidence=["Z-001", "M-001"],
+        )
+        person_item = self.make_item()
+        closeout_item = self.make_item(
+            anchor_kind="专题",
+            anchor_id="A001",
+            quote="收口专题：资金最终归集至王五控制的账户",
+            path="研判/01-专题研判/A001-资金流向.md",
+            location="结论",
+            evidence=["E001"],
+        )
+        stage_item = self.make_item(
+            anchor_kind="stage",
+            anchor_id="收网抓捕",
+            attribute="状态",
+            quote="阶段看板：收网抓捕进行中",
+            path=self.CASE_INFO,
+            location="阶段看板-收网抓捕",
+            facts={"状态": "进行中"},
+            evidence=["A001"],
+        )
+        return {
+            "oral_entry": (oral_item, "hard", self.P_LEDGER),
+            "z_d": (zd_item, "semantic", self.Z_LEDGER),
+            "person_report": (person_item, "semantic", self.P_LEDGER),
+            "closeout_plan": (closeout_item, "semantic", self.A_LEDGER),
+            "stage_board": (stage_item, "hard", self.CASE_INFO),
+        }
+
+    # ---------- FR-005 五节点触发与文档步骤 ----------
+
+    def test_fr005_five_nodes_trigger_and_document_exact_steps(self):
+        commands = {
+            "oral_entry": (
+                "python scripts/conflicts.py check --root <项目根> "
+                "--operation oral_entry --input <本次拟写.json> --json"
+            ),
+            "z_d": (
+                "python scripts/conflicts.py check --root <项目根> "
+                "--operation z_d --input <本次拟写.json> --json"
+            ),
+            "person_report": (
+                "python scripts/conflicts.py check --root <项目根> "
+                "--operation person_report --input <本次拟写.json> --json"
+            ),
+            "closeout_plan": (
+                "python scripts/conflicts.py check --root <项目根> "
+                "--operation closeout_plan --input <本次拟写.json> --json"
+            ),
+            "stage_board": (
+                "python scripts/conflicts.py check --root <项目根> "
+                "--operation stage_board --input <本次拟写.json> --json"
+            ),
+        }
+        for operation, command in commands.items():
+            with self.subTest(node=operation):
+                self.assertIn(command, self.skill)
+                self.assertIn("--operation %s" % operation, self.shared)
+        self.assertIn("--operation <oral_entry|z_d|person_report|closeout_plan|stage_board>", self.shared)
+        self.assertIn(commands["oral_entry"], self.skill_entry_two)
+        self.assertIn(commands["z_d"], self.skill_entry_two)
+        self.assertIn(commands["person_report"], self.skill_entry_four)
+        self.assertIn(commands["closeout_plan"], self.skill_entry_three)
+        self.assertIn(commands["stage_board"], self.skill_entry_three)
+
+        self.assertIn(commands["oral_entry"], self.oral)
+        self.assertIn("冲突清单追加在回执末尾", self.oral)
+        self.assertIn(commands["z_d"], self.zd)
+        self.assertIn("口供 / 讯问笔录冲突一律经材料摘录 Z 进入比对", self.zd)
+        self.assertIn("不新增「笔录整理」确认节点", self.zd)
+        self.assertIn(commands["closeout_plan"], self.closeout)
+        self.assertIn("`plan` 输出清单后、人确认前", self.closeout)
+        self.assertIn("不修改 `closeout.py` 行为", self.closeout)
+        self.assertIn(commands["stage_board"], self.stage_sub)
+        self.assertIn("只提示不改阶段状态", self.stage_sub)
+        self.assertIn(commands["person_report"], self.person_flow)
+        self.assertIn("`check` 无阻断后、`render` 之前", self.person_flow)
+        self.assertLess(
+            self.person_flow.index(commands["person_report"]),
+            self.person_flow.index(
+                "python scripts/person_report.py render --root <项目根> --date YYYY-MM-DD"
+            ),
+        )
+
+        before = self.snapshot()
+        for operation, (item, expected_mode, expected_old_path) in self.node_cases().items():
+            with self.subTest(fixture_operation=operation):
+                code, payload, raw, _ = self.check_candidates([item], operation)
+                self.assertEqual(0, code, raw)
+                self.assertEqual(set(payload.keys()), self.ENVELOPE_KEYS)
+                self.assertTrue(payload["ok"], raw)
+                data = payload["data"]
+                self.assertEqual("candidates", data["mode"])
+                self.assertEqual(operation, data["operation"])
+                self.assertEqual(1, data["compared_count"])
+                self.assertEqual(1, len(data["candidates"]), raw)
+                candidate = data["candidates"][0]
+                self.assertEqual(expected_mode, candidate["mode"])
+                self.assertEqual(expected_old_path, candidate["old_side"]["path"])
+        self.assertEqual(before, self.snapshot(), "候选期 check 不得写盘")
+
+    # ---------- FR-017 / FR-022 清单结构与 AI 固定结构 ----------
+
+    def test_fr017_fr022_conflict_list_structure_ai_structure_and_options(self):
+        self.assertIn(self.INPUT_EXAMPLE, self.shared)
+        self.assertIn(self.JUDGMENT_EXAMPLE, self.shared)
+        self.assertIn(
+            "AI 只判断两侧原文属结论矛盾 / 新旧替代 / 重复，"
+            "不决定哪边为真、不认定事实真伪、不改写结论或双方引文",
+            self.shared,
+        )
+        self.assertIn('`mode:"semantic"`', self.shared)
+        self.assertIn('`mode:"hard"`', self.shared)
+        self.assertIn(self.CHOICE_LINE, self.shared)
+        self.assertIn("任何选项都不设默认选中", self.shared)
+        self.assertIn("全部选①（以新为准）", self.shared)
+        self.assertIn(
+            "--all-pending --choice 以新为准",
+            self.shared,
+        )
+        self.assertIn(
+            "python scripts/conflicts.py resolve --root <项目根> --id <冲突编号> "
+            "--choice <以新为准|以旧为准|暂存待核实|非冲突> "
+            "[--note <备注>] [--date YYYY-MM-DD] --json",
+            self.shared,
+        )
+        self.assertIn(
+            "python scripts/conflicts.py resolve --root <项目根> --all-pending "
+            "--choice 以新为准 [--note <备注>] [--date YYYY-MM-DD] --json",
+            self.shared,
+        )
+        self.assertIn(
+            "① 以新为准：按原路径更新本次产出；已签发 / 已发放的旧原件字节不变，"
+            "只在 `变更日志.md` 追加留痕",
+            self.shared,
+        )
+        self.assertIn("批量仅允许选①", self.shared)
+        self.assertIn("全部选①（以新为准）", self.person_flow)
+
+        item = self.make_item()
+        judgment = self.make_judgment(
+            new_quote="张三（P001）不涉案",
+            old_quote="在逃",
+            old_source=self.P_LEDGER + "#P001",
+        )
+        code, payload, raw, _ = self.check_judged([item], [judgment], "person_report")
+        self.assertEqual(0, code, raw)
+        self.assertEqual([], payload["warnings"])
+        data = payload["data"]
+        self.assertEqual("judged", data["mode"])
+        self.assertEqual("person_report", data["operation"])
+        self.assertEqual(1, data["compared_count"])
+        self.assertIsNone(data["receipt"])
+        self.assertEqual(1, len(data["conflicts"]))
+        record = data["conflicts"][0]
+        self.assertEqual(self.RECORD_KEYS, set(record.keys()))
+        self.assertEqual("待处理", record["status"])
+        self.assertEqual("结论矛盾", record["type"])
+        self.assertEqual("须处理", record["confidence"])
+        self.assertEqual("person_report", record["operation"]["kind"])
+        self.assertEqual("人员研判报告生成确认", record["operation"]["label"])
+        self.assertEqual(item["side"]["quote"], record["new_side"]["quote"])
+        self.assertIn("在逃", record["old_side"]["quote"])
+        session = data["session_block"]
+        self.assertIn("### 冲突 1 · 结论矛盾 · 须处理", session)
+        self.assertIn(
+            "- 本次：%s：%s#%s「%s」"
+            % (
+                record["id"],
+                item["side"]["path"],
+                item["side"]["location"],
+                record["new_side"]["quote"],
+            ),
+            session,
+        )
+        self.assertIn(
+            "- 已有：%s#%s「%s」"
+            % (
+                record["old_side"]["path"],
+                record["old_side"]["location"],
+                record["old_side"]["quote"],
+            ),
+            session,
+        )
+        self.assertIn("- 依据：Z-017、M-023", session)
+        self.assertIn(self.CHOICE_LINE, session)
+
+    # ---------- FR-008 / FR-049 无冲突与失败固定回执 ----------
+
+    def test_fr008_fr049_fixed_receipts_for_no_conflict_and_script_failure(self):
+        for label, text in (
+            ("SKILL.md", self.skill),
+            ("内勤工作流.md", self.workflow),
+            ("人员研判报告.md", self.person_report),
+        ):
+            with self.subTest(doc=label):
+                self.assertIn(self.FIXED_NO_CONFLICT, text)
+                self.assertIn(self.FIXED_FAILURE, text)
+        self.assertIn("继续原流程、不阻塞，也不宣称无冲突", self.shared)
+
+        item = self.make_item(
+            anchor_kind="person",
+            anchor_id="P999",
+            quote="查无此人",
+        )
+        code, payload, raw, _ = self.check_judged([item], [], "person_report")
+        self.assertEqual(0, code, raw)
+        data = payload["data"]
+        self.assertEqual([], data["conflicts"])
+        self.assertEqual("", data["session_block"])
+        self.assertEqual([], data["new_ids"])
+        self.assertEqual("已比对：与专案台账无冲突（比对 1 个对象）", data["receipt"])
+        self.assertEqual([], self.read_conflicts()["records"])
+
+        before = self.snapshot()
+        bad_path = os.path.join(self.tmp.name, "bad-input.json")
+        with io.open(bad_path, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        code, payload, raw, _ = self.run_cli(
+            [
+                "check", "--root", self.root, "--operation", "oral_entry",
+                "--input", bad_path, "--json",
+            ]
+        )
+        self.assertEqual(2, code, raw)
+        self.assertFalse(payload["ok"])
+        self.assertEqual("invalid_json", payload["code"])
+        self.assertTrue(payload["message"].startswith(self.FIXED_FAILURE))
+        self.assertEqual({}, payload["data"])
+        self.assertEqual(before, self.snapshot(), "失败路径不得写盘")
+
+    # ---------- FR-029 / FR-038 已签发 / 已发放旧原件只读 ----------
+
+    def test_fr029_fr038_issued_distributed_read_only_bytes_unchanged(self):
+        self.assertIn("D 表只读识别", self.zd)
+        self.assertIn(
+            "`状态` 为 `已签发` / `已发放` 的行及既有 `*-发放版.md` 作为只读旧侧",
+            self.zd,
+        )
+        self.assertIn("都不改原件字节", self.zd)
+        self.assertIn(
+            "`check` / `resolve` 不修改台账、既有文档、已签发 / 已发放文书及 `*-发放版.md` 原文",
+            self.shared,
+        )
+
+        d_before = self.read_bytes(self.D_LEDGER)
+        issued_before = self.read_bytes(self.ISSUED_DOC)
+        released_before = self.read_bytes(self.RELEASED_DOC)
+        item = self.make_item(
+            anchor_kind="文书",
+            anchor_id="D001",
+            attribute="状态",
+            quote="收到回执：D001 状态已发放",
+            path=self.Z_LEDGER,
+            location="Z002",
+            facts={"状态": "已发放"},
+            evidence=["Z-001"],
+        )
+        code, payload, raw, _ = self.check_judged([item], [], "z_d")
+        self.assertEqual(0, code, raw)
+        data = payload["data"]
+        self.assertEqual(1, len(data["conflicts"]), raw)
+        conflict = data["conflicts"][0]
+        self.assertEqual("硬冲突", conflict["type"])
+        self.assertEqual("z_d", conflict["operation"]["kind"])
+        self.assertEqual(self.D_LEDGER, conflict["old_side"]["path"])
+        self.assertIn("已签发", conflict["old_side"]["quote"])
+        self.assertIsNone(data["receipt"])
+        conflict_id = conflict["id"]
+
+        code, payload, raw, _ = self.run_cli(
+            [
+                "resolve", "--root", self.root, "--id", conflict_id,
+                "--choice", "以新为准", "--note", "仅标注不覆盖原件",
+                "--date", "2026-12-15", "--operator", "张警官", "--json",
+            ]
+        )
+        self.assertEqual(0, code, raw)
+        self.assertTrue(payload["data"]["changed"])
+        self.assertTrue(payload["data"]["log_appended"])
+        self.assertIsNone(payload["data"]["page_updated"])
+        self.assertEqual(d_before, self.read_bytes(self.D_LEDGER))
+        self.assertEqual(issued_before, self.read_bytes(self.ISSUED_DOC))
+        self.assertEqual(released_before, self.read_bytes(self.RELEASED_DOC))
+        stored = self.record_by_id(conflict_id)
+        self.assertEqual("已处理", stored["status"])
+        self.assertEqual("以新为准", stored["resolution"]["choice"])
+        rows = self.read_changelog_rows()
+        self.assertEqual(1, len(rows), rows)
+        self.assertIn(conflict_id, rows[0]["变更内容"])
+        self.assertIn("以新为准", rows[0]["变更内容"])
+        self.assertIn(".conflicts.json", rows[0]["影响文件"])
+        self.assertIn(self.Z_LEDGER, rows[0]["影响文件"])
+
+    # ---------- FR-030 选项② 待澄清不落定论 ----------
+
+    def test_fr030_choice_old_wins_marks_inconsistent_not_final(self):
+        self.assertIn(
+            "② 以旧为准：保留新产出并标记「与已有知识不一致，待澄清」，"
+            "不删除新产出、新结论不落定论",
+            self.shared,
+        )
+        self.assertIn("与已有知识不一致，待澄清", self.person_flow)
+        self.assertIn("不落定论", self.person_flow)
+
+        item = self.make_item()
+        judgment = self.make_judgment(
+            new_quote="张三（P001）不涉案",
+            old_quote="在逃",
+            old_source=self.P_LEDGER + "#P001",
+        )
+        code, payload, raw, _ = self.check_judged([item], [judgment], "person_report")
+        self.assertEqual(0, code, raw)
+        conflict_id = payload["data"]["conflicts"][0]["id"]
+        report_before = self.read_bytes(self.REPORT_NEW_PATH)
+        ledger_before = self.read_bytes(self.P_LEDGER)
+        before_files = set(self.snapshot())
+
+        code, payload, raw, _ = self.run_cli(
+            [
+                "resolve", "--root", self.root, "--id", conflict_id,
+                "--choice", "以旧为准", "--note", "标记与已有知识不一致，待澄清",
+                "--date", "2026-12-15", "--operator", "张警官", "--json",
+            ]
+        )
+        self.assertEqual(0, code, raw)
+        data = payload["data"]
+        self.assertTrue(data["changed"])
+        self.assertEqual("以旧为准", data["choice"])
+        self.assertEqual(report_before, self.read_bytes(self.REPORT_NEW_PATH))
+        self.assertEqual(ledger_before, self.read_bytes(self.P_LEDGER))
+        stored = self.record_by_id(conflict_id)
+        self.assertEqual("已处理", stored["status"])
+        self.assertEqual("以旧为准", stored["resolution"]["choice"])
+        self.assertEqual("张三（P001）不涉案", stored["new_side"]["quote"])
+        after_files = set(self.snapshot())
+        self.assertEqual(
+            {self.CHANGELOG},
+            after_files - before_files,
+        )
+        rows = self.read_changelog_rows()
+        self.assertEqual(1, len(rows), rows)
+        self.assertIn(conflict_id, rows[0]["变更内容"])
+        self.assertIn("以旧为准", rows[0]["变更内容"])
+        self.assertIn("待澄清", rows[0]["备注"])
+
+    # ---------- FR-009 批量全部选① 且无默认选项 ----------
+
+    def test_fr009_batch_all_first_entry_logs_each_and_no_default(self):
+        self.assertIn("全部选①（以新为准）", self.shared)
+        self.assertIn("--all-pending --choice 以新为准", self.shared)
+        self.assertIn("批量仅允许选①", self.shared)
+        self.assertIn("任何选项都不设默认选中", self.shared)
+        self.assertIn("全部选①（以新为准）", self.person_flow)
+
+        items = [
+            self.make_item(anchor_id="P001", quote="张三（P001）不涉案"),
+            self.make_item(anchor_id="P002", quote="李四（P002）不涉案"),
+        ]
+        judgments = [
+            self.make_judgment(
+                new_quote="张三（P001）不涉案",
+                old_quote="在逃",
+                old_source=self.P_LEDGER + "#P001",
+            ),
+            self.make_judgment(
+                new_quote="李四（P002）不涉案",
+                old_quote="在逃",
+                old_source=self.P_LEDGER + "#P002",
+            ),
+        ]
+        code, payload, raw, _ = self.check_judged(items, judgments, "oral_entry")
+        self.assertEqual(0, code, raw)
+        conflict_ids = sorted(record["id"] for record in payload["data"]["conflicts"])
+        self.assertEqual(2, len(conflict_ids), payload["data"])
+
+        # 缺 --choice 时不得替用户选默认选项。
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_cli(
+            ["resolve", "--root", self.root, "--id", conflict_ids[0], "--json"]
+        )
+        self.assertEqual(2, code, raw)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["message"].startswith(self.FIXED_FAILURE))
+        self.assertEqual(before, self.snapshot())
+
+        code, payload, raw, _ = self.run_cli(
+            [
+                "resolve", "--root", self.root, "--all-pending",
+                "--choice", "以新为准", "--date", "2026-12-15",
+                "--operator", "张警官", "--note", "全部选①（以新为准）", "--json",
+            ]
+        )
+        self.assertEqual(0, code, raw)
+        data = payload["data"]
+        self.assertTrue(data["changed"])
+        self.assertEqual("以新为准", data["choice"])
+        self.assertEqual(2, len(data["resolved"]), data)
+        self.assertEqual([], data["unchanged"])
+        self.assertTrue(data["log_appended"])
+        for conflict_id in conflict_ids:
+            stored = self.record_by_id(conflict_id)
+            self.assertEqual("已处理", stored["status"])
+            self.assertEqual("以新为准", stored["resolution"]["choice"])
+        rows = self.read_changelog_rows()
+        self.assertEqual(2, len(rows), rows)
+        joined = "\n".join(row["变更内容"] for row in rows)
+        for conflict_id in conflict_ids:
+            self.assertIn(conflict_id, joined)
+        self.assertEqual(2, joined.count("以新为准"))
+
+    # ---------- FR-031 / FR-032 ③ 只待核实、④ 只留指纹 ----------
+
+    def test_fr031_fr032_hold_and_non_conflict_actions(self):
+        self.assertIn(
+            "③ 暂存待核实：只记状态=待核实，不改任何结论、不新增线索或任务草稿",
+            self.shared,
+        )
+        self.assertIn("④ 非冲突（记误报）：只留记录指纹审计", self.shared)
+        self.assertIn("不写入任何结论", self.shared)
+        self.assertIn("后续同候选按指纹抑制不再提示", self.shared)
+
+        items = [
+            self.make_item(anchor_id="P001", quote="张三（P001）不涉案"),
+            self.make_item(anchor_id="P002", quote="李四（P002）不涉案"),
+        ]
+        judgments = [
+            self.make_judgment(
+                new_quote="张三（P001）不涉案",
+                old_quote="在逃",
+                old_source=self.P_LEDGER + "#P001",
+            ),
+            self.make_judgment(
+                new_quote="李四（P002）不涉案",
+                old_quote="在逃",
+                old_source=self.P_LEDGER + "#P002",
+            ),
+        ]
+        before = set(self.snapshot())
+        code, payload, raw, _ = self.check_judged(items, judgments, "closeout_plan")
+        self.assertEqual(0, code, raw)
+        conflict_ids = sorted(record["id"] for record in payload["data"]["conflicts"])
+        self.assertEqual(2, len(conflict_ids), payload["data"])
+        held_id, waived_id = conflict_ids
+
+        code, payload, raw, _ = self.run_cli(
+            [
+                "resolve", "--root", self.root, "--id", held_id,
+                "--choice", "暂存待核实", "--date", "2026-12-15",
+                "--operator", "张警官", "--json",
+            ]
+        )
+        self.assertEqual(0, code, raw)
+        self.assertEqual("暂存待核实", payload["data"]["choice"])
+        self.assertEqual("待核实", self.record_by_id(held_id)["status"])
+
+        code, payload, raw, _ = self.run_cli(
+            [
+                "resolve", "--root", self.root, "--id", waived_id,
+                "--choice", "非冲突", "--date", "2026-12-15",
+                "--operator", "张警官", "--json",
+            ]
+        )
+        self.assertEqual(0, code, raw)
+        self.assertEqual("非冲突", payload["data"]["choice"])
+        waived = self.record_by_id(waived_id)
+        self.assertEqual("已处理", waived["status"])
+        self.assertEqual("非冲突", waived["resolution"]["choice"])
+
+        after = set(self.snapshot())
+        self.assertEqual({".conflicts.json", self.CHANGELOG}, after - before)
+        self.assertFalse(
+            os.path.exists(
+                os.path.join(
+                    self.root, "专案协同", "03-任务盯办", "00-任务台账.md"
+                )
+            ),
+            "选项③不得新增任务草稿",
+        )
+        self.assertFalse(
+            os.path.exists(
+                os.path.join(
+                    self.root, "专案协同", "04-线索流转", "00-线索台账.md"
+                )
+            ),
+            "选项③不得新增线索草稿",
+        )
+
+        code, payload, raw, _ = self.check_judged(items, judgments, "closeout_plan")
+        self.assertEqual(0, code, raw)
+        data = payload["data"]
+        self.assertEqual([held_id], data["existing_pending"])
+        self.assertEqual([held_id], [record["id"] for record in data["conflicts"]])
+        self.assertEqual(
+            [{"candidate_id": data["suppressed"][0]["candidate_id"], "conflict_id": waived_id}],
+            data["suppressed"],
+        )
+        self.assertEqual([], data["new_ids"])
+        self.assertIsNone(data["receipt"])
+
+    # ---------- FR-007 权威序与 case 不写 --page ----------
+
+    def test_fr007_authority_order_and_case_has_no_page_flag(self):
+        self.assertIn(
+            "旧侧遵循权威序「结构化台账 > 已定稿结论文档 > 材料原文"
+            "（只读，仅作依据引用，不当作待推翻的结论）」",
+            self.shared,
+        )
+        self.assertIn("`check` / `resolve` 不修改台账、既有文档", self.shared)
+        for label, text in (
+            ("SKILL.md", self.skill),
+            ("内勤工作流.md", self.workflow),
+            ("人员研判报告.md", self.person_report),
+        ):
+            with self.subTest(doc=label):
+                self.assertNotIn("--page", text, "case 侧不得写 --page")
+
+
 if __name__ == "__main__":
     unittest.main()
