@@ -788,11 +788,15 @@ class _KbIndex(object):
             marker_lines.add(block.begin_line + 1)
             marker_lines.add(block.end_line + 1)
         content = []
+        layout_lines = []
         for line_no, line in body_lines:
             stripped = line.strip()
-            if not stripped or line_no in marker_lines:
+            if line_no in marker_lines:
                 continue
             if stripped.startswith("<!--") and stripped.endswith("-->"):
+                continue
+            layout_lines.append((line_no, line))
+            if not stripped:
                 continue
             content.append((line_no, stripped))
 
@@ -830,7 +834,7 @@ class _KbIndex(object):
             "meta_tokens": meta_tokens,
             "source_paths": source_paths,
             "lines": content,
-            "layout_lines": list(body_lines),
+            "layout_lines": layout_lines,
         }
 
     def _tokens_for(self, anchor):

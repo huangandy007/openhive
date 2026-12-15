@@ -2483,11 +2483,10 @@ class KbConflictsCliTest(unittest.TestCase):
 
     def test_fr010_raw_unrelated_amount_lines_not_anchor_old_side(self):
         raw_path = "raw/documents/金额.md"
+        anchor_line = "张三（P001）曾被列为嫌疑人。"
         self.write_text(
             raw_path,
-            "李四金额：9999元\n"
-            "张三（P001）曾被列为嫌疑人。\n"
-            "王五金额：8888元\n",
+            "金额：9999元\n" + anchor_line + "\n金额：8888元\n",
         )
         self.write_ledger([{"标题": "张三", "原文路径": raw_path}])
         item = self.item(
@@ -2498,15 +2497,12 @@ class KbConflictsCliTest(unittest.TestCase):
         code, payload, raw, _ = self.run_check([item])
         self.assertEqual(code, 0, raw)
         candidates = payload["data"]["candidates"]
+        self.assertEqual(len(candidates), 1, payload)
         for candidate in candidates:
             self.assertNotEqual(candidate["mode"], "hard")
             self.assertNotIn("9999", candidate["old_side"]["quote"])
             self.assertNotIn("8888", candidate["old_side"]["quote"])
-        if candidates:
-            self.assertEqual(
-                candidates[0]["old_side"]["quote"],
-                "张三（P001）曾被列为嫌疑人。",
-            )
+        self.assertEqual(candidates[0]["old_side"]["quote"], anchor_line)
 
     def test_fr010_raw_title_only_with_unrelated_attribute_line_no_candidate(self):
         raw_path = "raw/documents/标题金额.md"
@@ -2570,7 +2566,38 @@ class KbConflictsCliTest(unittest.TestCase):
             quote="张三金额为5000元",
             facts={"金额": "5000元"},
         )
-        for body in ("# 张三\n\n李四金额：9999元\n", "# 张三\n李四金额：9999元\n"):
+        anchor_line = "张三（P001）曾被列为嫌疑人。"
+        self.write_text(
+            self.WIKI_PATH,
+            "---\n"
+            "type: entity\n"
+            "title: 张三\n"
+            "entity_type: 人\n"
+            "created: 2026-12-01\n"
+            "updated: 2026-12-01\n"
+            "tags: []\n"
+            "---\n"
+            "金额：9999元\n" + anchor_line + "\n金额：8888元\n",
+        )
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        candidates = payload["data"]["candidates"]
+        self.assertEqual(len(candidates), 1, payload)
+        for candidate in candidates:
+            self.assertNotEqual(candidate["mode"], "hard")
+            self.assertNotIn("9999", candidate["old_side"]["quote"])
+            self.assertNotIn("8888", candidate["old_side"]["quote"])
+        self.assertEqual(candidates[0]["old_side"]["quote"], anchor_line)
+
+    def test_fr010_wiki_heading_only_with_markers_or_comments_no_candidate(self):
+        bodies = (
+            "# 张三\n"
+            "<!-- AUTO:BEGIN source:张三 -->\n"
+            "<!-- 张三（P001） -->\n"
+            "<!-- AUTO:END source:张三 -->\n",
+            "# 张三\n<!-- 张三（P001） -->\n",
+        )
+        for body in bodies:
             with self.subTest(body=body):
                 self.write_text(
                     self.WIKI_PATH,
@@ -2584,9 +2611,61 @@ class KbConflictsCliTest(unittest.TestCase):
                     "---\n"
                     + body,
                 )
-                code, payload, raw, _ = self.run_check([item])
+                code, payload, raw, _ = self.run_check([self.item()])
                 self.assertEqual(code, 0, raw)
-                self.assertEqual([], payload["data"]["candidates"])
+                self.assertEqual([], payload["data"]["candidates"], payload)
+
+    def test_fr010_wiki_heading_blank_line_stops_attribute_context(self):
+        item = self.item(
+            attribute="金额",
+            quote="张三金额为5000元",
+            facts={"金额": "5000元"},
+        )
+        self.write_text(
+            self.WIKI_PATH,
+            "---\n"
+            "type: entity\n"
+            "title: 张三\n"
+            "entity_type: 人\n"
+            "created: 2026-12-01\n"
+            "updated: 2026-12-01\n"
+            "tags: []\n"
+            "---\n"
+            "# 张三\n"
+            "\n"
+            "金额：9999元\n",
+        )
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        self.assertEqual([], payload["data"]["candidates"], payload)
+
+    def test_fr010_wiki_marker_and_comment_not_old_side_quote(self):
+        self.write_text(
+            self.WIKI_PATH,
+            "---\n"
+            "type: entity\n"
+            "title: 张三\n"
+            "entity_type: 人\n"
+            "created: 2026-12-01\n"
+            "updated: 2026-12-01\n"
+            "tags: []\n"
+            "---\n"
+            "# 张三\n"
+            "<!-- AUTO:BEGIN source:张三 -->\n"
+            "<!-- 张三（P001） -->\n"
+            "张三，曾任某公司员工。\n"
+            "<!-- AUTO:END source:张三 -->\n",
+        )
+        code, payload, raw, _ = self.run_check([self.item()])
+        self.assertEqual(code, 0, raw)
+        candidates = payload["data"]["candidates"]
+        self.assertEqual(len(candidates), 1, payload)
+        old_side = candidates[0]["old_side"]
+        self.assertEqual(old_side["path"], self.WIKI_PATH)
+        self.assertEqual(old_side["location"], "第12行")
+        self.assertEqual(old_side["quote"], "张三，曾任某公司员工。")
+        self.assertNotIn("AUTO:", old_side["quote"])
+        self.assertFalse(old_side["quote"].lstrip().startswith("<!--"))
 
     def test_fr010_wiki_heading_context_associates_attribute_line(self):
         self.write_text(
