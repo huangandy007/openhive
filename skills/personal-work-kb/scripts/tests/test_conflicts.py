@@ -2035,7 +2035,7 @@ class KbConflictsCliTest(unittest.TestCase):
         self.write_ledger(
             [
                 {
-                    "标题": "关于张三的反诈宣传通知",
+                    "标题": "张三（P001）反诈宣传通知",
                     "文号": "公通〔2026〕1号",
                     "原文路径": self.RAW_PATH,
                     "摘要页": "wiki/sources/反诈通知.md",
@@ -2279,7 +2279,7 @@ class KbConflictsCliTest(unittest.TestCase):
             "---\n"
             "# 张三\n"
             "## 简介\n"
-            "张三曾任某公司员工。\n",
+            "张三，曾任某公司员工。\n",
         )
         item = self.item(
             anchor_kind="alias",
@@ -2300,27 +2300,27 @@ class KbConflictsCliTest(unittest.TestCase):
         self.assertEqual(candidate["mode"], "semantic")
         self.assertEqual(candidate["old_side"]["path"], self.WIKI_PATH)
         self.assertEqual(candidate["old_side"]["location"], "第11行")
-        self.assertEqual(candidate["old_side"]["quote"], "张三曾任某公司员工。")
+        self.assertEqual(candidate["old_side"]["quote"], "张三，曾任某公司员工。")
         self.assertFalse(os.path.exists(self.conflicts_path()))
         self.assertEqual(before, self.snapshot())
 
     def test_fr011_workspace_draft_and_deleted_rows_never_old_side(self):
-        draft_path = "raw/documents/张三草稿.md"
+        draft_path = "raw/documents/张三（P001）草稿.md"
         self.write_text(draft_path, self.RAW_OLD_QUOTE + "\n")
-        self.write_text("raw/documents/删除.md", self.RAW_OLD_QUOTE + "\n")
+        self.write_text("raw/documents/张三（P001）删除.md", self.RAW_OLD_QUOTE + "\n")
         self.write_ledger(
             [
                 {
-                    "标题": "张三草稿",
+                    "标题": "张三（P001）草稿",
                     "状态": "草稿",
                     "存放位置": "工作区",
                     "原文路径": draft_path,
                 },
                 {
-                    "标题": "张三已删除",
+                    "标题": "张三（P001）已删除",
                     "状态": "已删除",
                     "存放位置": "raw",
-                    "原文路径": "raw/documents/删除.md",
+                    "原文路径": "raw/documents/张三（P001）删除.md",
                 },
             ]
         )
@@ -2428,6 +2428,194 @@ class KbConflictsCliTest(unittest.TestCase):
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["mode"], "semantic")
         self.assertIsNone(candidates[0]["hard"])
+
+    def test_fr010_entity_mention_boundaries_reject_longer_names(self):
+        conflicts = self._module()
+        self.assertTrue(conflicts._mentions("张三（P001）曾被列为嫌疑人。", "张三"))
+        self.assertFalse(conflicts._mentions("张三丰（P001）曾被列为嫌疑人。", "张三"))
+        self.assertFalse(conflicts._mentions("张三丰", "张三"))
+        self.assertFalse(conflicts._mentions("张（P001）曾被列为嫌疑人。", "张"))
+        self.assertFalse(conflicts._mentions("张三（P001）曾被列为嫌疑人。", ""))
+
+    def test_fr010_identifier_mention_requires_ascii_boundary(self):
+        conflicts = self._module()
+        self.assertTrue(conflicts._mentions("P001 曾被列为嫌疑人。", "P001"))
+        self.assertTrue(conflicts._mentions("张三（P001）曾被列为嫌疑人。", "P001"))
+        self.assertFalse(conflicts._mentions("P0010 曾被列为嫌疑人。", "P001"))
+        self.assertFalse(conflicts._mentions("AP001 曾被列为嫌疑人。", "P001"))
+
+    def test_fr010_cli_entity_boundaries_reject_wrong_anchor_old_side(self):
+        raw_path = "raw/documents/边界.md"
+        self.write_ledger([{"标题": "张三", "原文路径": raw_path}])
+        self.write_text(raw_path, "张三丰（P001）曾被列为嫌疑人。\n")
+        item = self.item(attribute="结论", quote="张三不涉案")
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        self.assertEqual([], payload["data"]["candidates"])
+
+        self.write_ledger([{"标题": "P001档案", "原文路径": raw_path}])
+        self.write_text(raw_path, "P0010 曾被列为嫌疑人。\n")
+        item = self.item(
+            anchor_kind="person", anchor_id="P001", attribute="结论",
+            quote="P001 不涉案",
+        )
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        self.assertEqual([], payload["data"]["candidates"])
+
+        self.write_text(raw_path, "P001（张三）曾被列为嫌疑人。\n")
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        candidates = payload["data"]["candidates"]
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(
+            candidates[0]["old_side"]["quote"], "P001（张三）曾被列为嫌疑人。"
+        )
+
+        self.write_ledger([{"标题": "张三", "原文路径": raw_path}])
+        self.write_text(raw_path, "张三（P001）\n")
+        item = self.item(attribute="结论", quote="张三不涉案")
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        candidates = payload["data"]["candidates"]
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["old_side"]["quote"], "张三（P001）")
+
+    def test_fr010_raw_unrelated_amount_lines_not_anchor_old_side(self):
+        raw_path = "raw/documents/金额.md"
+        self.write_text(
+            raw_path,
+            "李四金额：9999元\n"
+            "张三（P001）曾被列为嫌疑人。\n"
+            "王五金额：8888元\n",
+        )
+        self.write_ledger([{"标题": "张三", "原文路径": raw_path}])
+        item = self.item(
+            attribute="金额",
+            quote="张三（P001）涉及金额5000元",
+            facts={"金额": "5000元"},
+        )
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        candidates = payload["data"]["candidates"]
+        for candidate in candidates:
+            self.assertNotEqual(candidate["mode"], "hard")
+            self.assertNotIn("9999", candidate["old_side"]["quote"])
+            self.assertNotIn("8888", candidate["old_side"]["quote"])
+        if candidates:
+            self.assertEqual(
+                candidates[0]["old_side"]["quote"],
+                "张三（P001）曾被列为嫌疑人。",
+            )
+
+    def test_fr010_raw_title_only_with_unrelated_attribute_line_no_candidate(self):
+        raw_path = "raw/documents/标题金额.md"
+        self.write_ledger([{"标题": "张三", "原文路径": raw_path}])
+        item = self.item(
+            attribute="金额",
+            quote="张三金额为5000元",
+            facts={"金额": "5000元"},
+        )
+        for content in (
+            "# 张三\n\n李四金额：9999元\n",
+            "张三\n\n李四金额：9999元\n",
+        ):
+            with self.subTest(content=content):
+                self.write_text(raw_path, content)
+                code, payload, raw, _ = self.run_check([item])
+                self.assertEqual(code, 0, raw)
+                self.assertEqual([], payload["data"]["candidates"])
+
+    def test_fr010_raw_heading_or_bare_anchor_associates_following_attribute(self):
+        raw_path = "raw/documents/上下文金额.md"
+        self.write_ledger([{"标题": "张三", "原文路径": raw_path}])
+        item = self.item(
+            attribute="金额",
+            quote="张三金额为6000元",
+            facts={"金额": "6000元"},
+        )
+        for content in ("# 张三\n金额：5000元\n", "张三\n金额：5000元\n"):
+            with self.subTest(content=content):
+                self.write_text(raw_path, content)
+                code, payload, raw, _ = self.run_check([item])
+                self.assertEqual(code, 0, raw)
+                candidates = payload["data"]["candidates"]
+                self.assertEqual(len(candidates), 1, payload)
+                candidate = candidates[0]
+                self.assertEqual(candidate["mode"], "hard")
+                self.assertEqual(candidate["old_side"]["path"], raw_path)
+                self.assertEqual(candidate["old_side"]["location"], "第2行")
+                self.assertEqual(candidate["old_side"]["quote"], "金额：5000元")
+
+    def test_fr010_wiki_heading_only_is_not_old_side_candidate(self):
+        self.write_text(
+            self.WIKI_PATH,
+            "---\n"
+            "type: entity\n"
+            "title: 张三\n"
+            "entity_type: 人\n"
+            "created: 2026-12-01\n"
+            "updated: 2026-12-01\n"
+            "tags: []\n"
+            "---\n"
+            "# 张三\n",
+        )
+        code, payload, raw, _ = self.run_check([self.item()])
+        self.assertEqual(code, 0, raw)
+        self.assertEqual([], payload["data"]["candidates"])
+
+    def test_fr010_wiki_unrelated_attribute_line_not_anchor_old_side(self):
+        item = self.item(
+            attribute="金额",
+            quote="张三金额为5000元",
+            facts={"金额": "5000元"},
+        )
+        for body in ("# 张三\n\n李四金额：9999元\n", "# 张三\n李四金额：9999元\n"):
+            with self.subTest(body=body):
+                self.write_text(
+                    self.WIKI_PATH,
+                    "---\n"
+                    "type: entity\n"
+                    "title: 张三\n"
+                    "entity_type: 人\n"
+                    "created: 2026-12-01\n"
+                    "updated: 2026-12-01\n"
+                    "tags: []\n"
+                    "---\n"
+                    + body,
+                )
+                code, payload, raw, _ = self.run_check([item])
+                self.assertEqual(code, 0, raw)
+                self.assertEqual([], payload["data"]["candidates"])
+
+    def test_fr010_wiki_heading_context_associates_attribute_line(self):
+        self.write_text(
+            self.WIKI_PATH,
+            "---\n"
+            "type: entity\n"
+            "title: 张三\n"
+            "entity_type: 人\n"
+            "created: 2026-12-01\n"
+            "updated: 2026-12-01\n"
+            "tags: []\n"
+            "---\n"
+            "# 张三\n"
+            "金额：5000元\n",
+        )
+        item = self.item(
+            attribute="金额",
+            quote="张三金额为6000元",
+            facts={"金额": "6000元"},
+        )
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        candidates = payload["data"]["candidates"]
+        self.assertEqual(len(candidates), 1, payload)
+        candidate = candidates[0]
+        self.assertEqual(candidate["mode"], "hard")
+        self.assertEqual(candidate["old_side"]["path"], self.WIKI_PATH)
+        self.assertEqual(candidate["old_side"]["location"], "第10行")
+        self.assertEqual(candidate["old_side"]["quote"], "金额：5000元")
 
     def test_fr015_stdin_input_and_candidate_dry_run_zero_write(self):
         self.seed_semantic_fixture()

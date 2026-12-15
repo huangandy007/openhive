@@ -59,8 +59,8 @@ _FIXED_FAILURE_PREFIX = "本次未完成冲突比对"
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _ID_LIKE_RE = re.compile(r"^[A-Za-z]+[-_]?\d+$")
 _ALIAS_SPLIT_RE = re.compile(r"[,，、;；/\s]+")
+_CJK_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
-_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ACTIVE_DEFINITION = None
 
 _OPERATION_LABELS = {
@@ -397,24 +397,31 @@ def _split_aliases(value):
 
 
 def _mentions(raw_text, token):
-    """KB 锚点提及：ASCII 标识符有边界；中文实体名允许嵌在中文句子里。"""
+    """边界感知的实体提及：ID 禁贴 ASCII 字母数字，中文姓名禁贴 CJK 字。"""
     raw_norm = _norm(raw_text)
     token_norm = _norm(token)
-    if not raw_norm or not token_norm:
+    if not raw_norm or len(token_norm) < 2:
         return False
-    if token_norm.isascii() and _ASCII_TOKEN_RE.match(token_norm):
-        flags = re.IGNORECASE
-        for match in re.finditer(re.escape(token_norm), raw_norm, flags):
-            start, end = match.span()
-            prev_char = raw_norm[start - 1] if start > 0 else ""
-            next_char = raw_norm[end] if end < len(raw_norm) else ""
-            if prev_char and _ASCII_ALNUM_RE.match(prev_char):
+    has_ascii_alnum = bool(_ASCII_ALNUM_RE.search(token_norm))
+    has_cjk = bool(_CJK_RE.search(token_norm))
+    flags = re.IGNORECASE if has_ascii_alnum else 0
+    for match in re.finditer(re.escape(token_norm), raw_norm, flags):
+        start, end = match.span()
+        prev_char = raw_norm[start - 1] if start > 0 else ""
+        next_char = raw_norm[end] if end < len(raw_norm) else ""
+        if has_ascii_alnum:
+            if (prev_char and _ASCII_ALNUM_RE.match(prev_char)) or (
+                next_char and _ASCII_ALNUM_RE.match(next_char)
+            ):
                 continue
-            if next_char and _ASCII_ALNUM_RE.match(next_char):
+        if has_cjk:
+            # 中文姓名边界：宁漏勿扰，避免「张三」命中「张三丰」等更长姓名。
+            if (prev_char and _CJK_RE.match(prev_char)) or (
+                next_char and _CJK_RE.match(next_char)
+            ):
                 continue
-            return True
-        return False
-    return token_norm in raw_norm
+        return True
+    return False
 
 
 def _pattern_value(raw_text, attribute):
@@ -477,17 +484,151 @@ def _extract_row_value(record, attribute):
 # --------------------------------------------------------------------------- #
 
 
-_ATTRIBUTE_LINE_RE = re.compile(
-    r"(?:状态|身份|身份证号?|金额|时间|日期|文号|标题)\s*[:：=]"
-    r"|\d{4}[-/.年]\d{1,2}"
-    r"|[〔\[（(]\d{4}[〕\]）)]"
-    r"|\d{17}[\dXx]"
-    r"|\d[\d,]*\s*(?:万元|元)"
+_ATTR_LABEL_START_RE = re.compile(
+    r"^\s*(?:[-*+]\s+|\d+[.、)]\s+|>\s*)?"
+    r"(?:\*\*)?(?:状态|身份|身份证号?|金额|时间|日期|文号|标题)(?:\*\*)?"
+    r"(?:\s*[:：=]\s*|\s+)"
+)
+_DATE_START_RE = re.compile(
+    r"^\s*(?:[-*+]\s+|\d+[.、)]\s+|>\s*)?"
+    r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?"
+)
+_DOC_NO_START_RE = re.compile(
+    r"^\s*(?:[-*+]\s+|\d+[.、)]\s+|>\s*)?"
+    r"[A-Za-z一-鿿0-9]{1,16}[〔\[（(]\d{4}[〕\]）)]\s*\d+\s*号"
+)
+_ID_CARD_START_RE = re.compile(
+    r"^\s*(?:[-*+]\s+|\d+[.、)]\s+|>\s*)?\d{17}[\dXx](?![0-9A-Za-z])"
+)
+_AMOUNT_START_RE = re.compile(
+    r"^\s*(?:[-*+]\s+|\d+[.、)]\s+|>\s*)?"
+    r"(?:人民币|RMB|¥|￥)?\s*\d[\d,]*(?:\.\d+)?\s*(?:万元|元)"
+)
+_PAREN_ID_RE = re.compile(r"[（(][A-Za-z0-9._-]+[）)]")
+_BARE_TRIM_RE = re.compile(
+    r"[\s`#*_>\-:：,，。.;；!?！？()（）\[\]【】、/\\|]+"
 )
 
 
-def _looks_like_attribute_line(line):
-    return bool(_ATTRIBUTE_LINE_RE.search(line))
+def _is_heading_line(text):
+    return text.lstrip().startswith("#")
+
+
+def _is_attribute_context_line(line):
+    if not isinstance(line, str):
+        return False
+    stripped = line.strip()
+    if not stripped or _is_heading_line(stripped):
+        return False
+    return bool(
+        _ATTR_LABEL_START_RE.match(stripped)
+        or _DATE_START_RE.match(stripped)
+        or _DOC_NO_START_RE.match(stripped)
+        or _ID_CARD_START_RE.match(stripped)
+        or _AMOUNT_START_RE.match(stripped)
+    )
+
+
+def _is_bare_anchor_line(text, tokens, allow_parenthetical_id=True):
+    if not isinstance(text, str) or not text.strip():
+        return False
+    remainder = re.sub(
+        r"^\s*(?:[-*+]\s+|\d+[.、)]\s+|>\s*)?", "", text
+    )
+    remainder = _norm(remainder)
+    for token in tokens:
+        token_norm = _norm(token)
+        if not token_norm:
+            continue
+        flags = (
+            re.IGNORECASE
+            if _ASCII_ALNUM_RE.search(token_norm)
+            else 0
+        )
+        remainder = re.sub(
+            re.escape(token_norm), "", remainder, flags=flags
+        )
+    if allow_parenthetical_id:
+        remainder = _PAREN_ID_RE.sub("", remainder)
+    return _BARE_TRIM_RE.sub("", remainder) == ""
+
+
+def _contextual_anchor_lines(
+    layout_lines, tokens, skip_bare_mentions=False
+):
+    """只保留锚点关联行：命中行，或标题/裸锚点行同段落的属性上下行。"""
+    entries = []
+    for line_no, raw_line in layout_lines:
+        stripped = (raw_line or "").strip()
+        mention = bool(stripped) and any(
+            _mentions(stripped, token) for token in tokens
+        )
+        entries.append(
+            {
+                "line_no": line_no,
+                "text": stripped,
+                "blank": not stripped,
+                "heading": _is_heading_line(stripped),
+                "mentions": mention,
+            }
+        )
+    selected = {}
+    for index, entry in enumerate(entries):
+        if entry["blank"] or not entry["mentions"]:
+            continue
+        bare_context = _is_bare_anchor_line(entry["text"], tokens)
+        bare_anchor = _is_bare_anchor_line(
+            entry["text"], tokens, allow_parenthetical_id=False
+        )
+        if not entry["heading"] and not (
+            bare_anchor and skip_bare_mentions
+        ):
+            selected[index] = {
+                "line_no": entry["line_no"],
+                "text": entry["text"],
+                "mentions_anchor": True,
+                "bare_anchor": bare_anchor,
+                "context_anchor": False,
+            }
+        if not entry["heading"] and not bare_context:
+            continue
+        cursor = index + 1
+        while cursor < len(entries):
+            follower = entries[cursor]
+            if follower["blank"] or follower["heading"]:
+                break
+            if follower["mentions"]:
+                follower_bare = _is_bare_anchor_line(
+                    follower["text"], tokens, allow_parenthetical_id=False
+                )
+                if not (follower_bare and skip_bare_mentions):
+                    selected.setdefault(
+                        cursor,
+                        {
+                            "line_no": follower["line_no"],
+                            "text": follower["text"],
+                            "mentions_anchor": True,
+                            "bare_anchor": follower_bare,
+                            "context_anchor": False,
+                        },
+                    )
+                cursor += 1
+                continue
+            if _is_attribute_context_line(follower["text"]):
+                selected.setdefault(
+                    cursor,
+                    {
+                        "line_no": follower["line_no"],
+                        "text": follower["text"],
+                        "mentions_anchor": False,
+                        "bare_anchor": False,
+                        "context_anchor": True,
+                    },
+                )
+                cursor += 1
+                continue
+            break
+    return [selected[key] for key in sorted(selected)]
 
 
 def _normalize_rel_path(value):
@@ -689,6 +830,7 @@ class _KbIndex(object):
             "meta_tokens": meta_tokens,
             "source_paths": source_paths,
             "lines": content,
+            "layout_lines": list(body_lines),
         }
 
     def _tokens_for(self, anchor):
@@ -727,7 +869,7 @@ class _KbIndex(object):
                 for token_value in page["meta_tokens"]
             )
             line_match = any(
-                self._text_matches(line, tokens)
+                any(_mentions(line, token) for token in tokens)
                 for _line_no, line in page["lines"]
             )
             if meta_match or line_match:
@@ -770,62 +912,52 @@ class _KbIndex(object):
         return self._text_matches(stem, tokens)
 
     def _raw_line_records(self, row, source_path, text, tokens):
-        records = []
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-        for line_no, line in enumerate(normalized.split("\n"), 1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            mentions_anchor = any(
-                _same_token(stripped, token) or _mentions(stripped, token)
-                for token in tokens
-            )
-            if not mentions_anchor and not _looks_like_attribute_line(stripped):
-                continue
+        layout_lines = [
+            (line_no, line)
+            for line_no, line in enumerate(normalized.split("\n"), 1)
+        ]
+        records = []
+        for entry in _contextual_anchor_lines(layout_lines, tokens):
             records.append(
                 {
                     "tier": "raw",
                     "kind": "raw_line",
                     "path": source_path,
-                    "location": "第%d行" % line_no,
-                    "quote": stripped,
-                    "text": stripped,
+                    "location": "第%d行" % entry["line_no"],
+                    "quote": entry["text"],
+                    "text": entry["text"],
                     "cells": {},
-                    "line_no": line_no,
-                    "is_heading": stripped.startswith("#"),
-                    "mentions_anchor": mentions_anchor,
+                    "line_no": entry["line_no"],
+                    "is_heading": False,
+                    "mentions_anchor": entry["mentions_anchor"],
+                    "bare_anchor": entry.get("bare_anchor", False),
+                    "context_anchor": entry["context_anchor"],
                 }
             )
         return records
 
     def _wiki_line_records(self, page, tokens):
         records = []
-        matching_lines = []
-        for line_no, line in page["lines"]:
-            mentions_anchor = any(
-                _same_token(line, token) or _mentions(line, token)
-                for token in tokens
-            )
-            if not mentions_anchor and not _looks_like_attribute_line(line):
-                continue
-            matching_lines.append((line_no, line, mentions_anchor))
-        chosen_lines = matching_lines
-        if not chosen_lines and page["lines"]:
-            line_no, line = page["lines"][0]
-            chosen_lines = [(line_no, line, False)]
-        for line_no, line, mentions_anchor in chosen_lines:
+        for entry in _contextual_anchor_lines(
+            page.get("layout_lines", page["lines"]),
+            tokens,
+            skip_bare_mentions=True,
+        ):
             records.append(
                 {
                     "tier": "wiki",
                     "kind": "wiki_line",
                     "path": page["path"],
-                    "location": "第%d行" % line_no,
-                    "quote": line,
-                    "text": line,
+                    "location": "第%d行" % entry["line_no"],
+                    "quote": entry["text"],
+                    "text": entry["text"],
                     "cells": {},
-                    "line_no": line_no,
-                    "is_heading": line.startswith("#"),
-                    "mentions_anchor": mentions_anchor,
+                    "line_no": entry["line_no"],
+                    "is_heading": False,
+                    "mentions_anchor": entry["mentions_anchor"],
+                    "bare_anchor": entry.get("bare_anchor", False),
+                    "context_anchor": entry["context_anchor"],
                     "metadata": page["metadata"],
                 }
             )
@@ -883,33 +1015,33 @@ class _KbIndex(object):
         ledger_records = [
             record for record in records if record.get("kind") == "ledger"
         ]
-        # 先从原文/页面行抽取属性值（即使锚点在标题、属性值另起一行），再
-        # 退到台账兜底行的结构化列。
-        for record in line_records + ledger_records:
+        if line_records:
+            for record in line_records:
+                value = _extract_row_value(record, attribute)
+                if _nonempty(value):
+                    return record, value.strip()
+            mention_lines = [
+                record
+                for record in line_records
+                if record.get("mentions_anchor")
+                and not record.get("bare_anchor")
+            ]
+            if mention_lines:
+                return mention_lines[0], None
+            context_lines = [
+                record
+                for record in line_records
+                if record.get("context_anchor")
+            ]
+            if context_lines:
+                return context_lines[0], None
+            return None, None
+        # raw 无任何锚点关联行时才回退结构化台账列；无列值则宁漏不产出。
+        for record in ledger_records:
             value = _extract_row_value(record, attribute)
             if _nonempty(value):
                 return record, value.strip()
-        # 无属性值可抽：优先锚点所在行；原文没有锚点行时用台账兜底行，
-        # 避免把无关正文行当旧侧原文。
-        mention_lines = [
-            record
-            for record in line_records
-            if record.get("mentions_anchor", True)
-        ]
-        non_heading = [
-            record for record in mention_lines if not record.get("is_heading")
-        ]
-        if non_heading:
-            record = non_heading[0]
-        elif mention_lines:
-            record = mention_lines[0]
-        elif ledger_records:
-            record = ledger_records[0]
-        elif line_records:
-            record = line_records[0]
-        else:
-            record = records[0]
-        return record, _extract_row_value(record, attribute)
+        return None, None
 
     def select_old(self, anchor, attribute):
         _tokens, raw_records, wiki_records = self._records_for_anchor(anchor)
