@@ -130,6 +130,7 @@ EXPECTED_INIT_FILE_TARGETS = (
     "工作区/_模板/方案.template.md",
     "工作区/_模板/简报.template.md",
     ".kb-text/.gitignore",
+    ".conflicts.json",
     "raw/documents/上级文件/.gitkeep",
     "raw/documents/本人文章/.gitkeep",
     "raw/documents/方案计划/.gitkeep",
@@ -439,7 +440,7 @@ class ConstantsContractTest(unittest.TestCase):
     def test_init_directories_are_the_exact_twenty(self):
         self.assertEqual(EXPECTED_INIT_DIRECTORIES, constants.INIT_DIRECTORIES)
 
-    def test_init_files_are_the_exact_twenty_five(self):
+    def test_init_files_are_the_exact_twenty_six(self):
         self.assertEqual(EXPECTED_INIT_FILE_TARGETS, constants.INIT_FILE_TARGETS)
 
     def test_schema_limits_are_the_contract_values(self):

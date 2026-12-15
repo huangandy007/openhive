@@ -5,7 +5,7 @@
 精确清单见 ``docs/superpowers/specs/019-case-staff-phase2/data-model.md`` §1：
 
 - 44 个目录、26 份初始化模板文件（``assets/`` 共 36 份 = 26 初始化 + 10 按需）、
-  28 份 ``.gitkeep``（合计 54 个文件）；
+  28 份 ``.gitkeep`` 与 1 份规范空 ``.conflicts.json``（合计 55 个文件）；
 - 只把新建身份文件（``案件信息.md``、``01-展示区/案件索引.md``）中的 ``{{案名}}`` / ``{{案号}}``
   替换成入参，其余模板原样复制；
 - 幂等：已存在文件一律保留、不覆盖，第二次运行 ``created_*`` 为空；
@@ -357,8 +357,12 @@ def precheck(root, case_name, case_no, dry_run):
     return errors, mode
 
 
-def build_plan(root):
-    """计算将创建 / 将保留的清单；返回 (created_dirs, created_files, kept_files, conflicts)。"""
+def build_plan(root, mode="fresh"):
+    """计算将创建 / 将保留的清单；返回 (created_dirs, created_files, kept_files, conflicts)。
+
+    已有工作区（``mode="workspace"``）不自动补建缺失的 ``.conflicts.json``
+    （契约 §7，由首次成功 check 创建）；已存在的仍按保留项报告。
+    """
     created_directories = []
     conflicts = []
     for relative in DIRECTORIES:
@@ -372,7 +376,11 @@ def build_plan(root):
 
     created_files = []
     kept_files = []
-    for relative in tuple(TEMPLATE_BY_TARGET) + GITKEEP_FILES:
+    conflicts_file = _conflict_store().CONFLICTS_FILENAME
+    targets = tuple(TEMPLATE_BY_TARGET) + GITKEEP_FILES
+    if mode != "workspace" or os.path.lexists(_project_path(root, conflicts_file)):
+        targets += (conflicts_file,)
+    for relative in targets:
         full = _project_path(root, relative)
         if os.path.isdir(full):
             conflicts.append("PATH_CONFLICT: 文件位置被目录占用：%s" % relative)
@@ -473,17 +481,38 @@ def _extract_section(text, heading):
     return "\n".join(lines)
 
 
+def _conflict_store():
+    """惰性导入冲突存储，避开 sync_docs/validate_case 的导入环。"""
+    try:
+        from scripts.lib import conflict_store
+    except ImportError:  # 直接以脚本方式执行时 scripts 不是包
+        from lib import conflict_store
+    return conflict_store
+
+
+def _conflicts_bytes(root):
+    store = _conflict_store()
+    project = store.resolve_project(root)
+    text = store.render_conflict_json(
+        {"version": 1, "project": project, "records": []}
+    )
+    return text.encode("utf-8")
+
+
 def apply_plan(root, created_directories, created_files, case_name, case_no):
     for relative in sorted(created_directories, key=lambda item: (item.count("/"), item)):
         os.makedirs(_project_path(root, relative), exist_ok=True)
 
     values = {"案名": case_name or "", "案号": case_no or ""}
+    conflicts_file = _conflict_store().CONFLICTS_FILENAME
     for relative in sorted(created_files):
         full = _project_path(root, relative)
         parent = os.path.dirname(full)
         if parent and not os.path.isdir(parent):
             os.makedirs(parent, exist_ok=True)
-        if relative.endswith("/.gitkeep"):
+        if relative == conflicts_file:
+            data = _conflicts_bytes(root)
+        elif relative.endswith("/.gitkeep"):
             data = b""
         else:
             template = TEMPLATE_BY_TARGET[relative]
@@ -523,7 +552,7 @@ def run(args):
     if errors:
         return 1, _payload(False, root, dry_run, [], [], [], [], errors)
 
-    created_directories, created_files, kept_files, conflicts = build_plan(root)
+    created_directories, created_files, kept_files, conflicts = build_plan(root, mode)
     if conflicts:
         return 1, _payload(False, root, dry_run, [], [], [], [], conflicts)
 

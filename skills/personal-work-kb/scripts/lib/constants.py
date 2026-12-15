@@ -11,6 +11,7 @@ SCHEMA_VERSION = 1
 # 根目录固定文件名（T003/T005 欠账归一，避免各脚本另抄字面量）。
 LEDGER_NAME = "台账.tsv"
 CACHE_NAME = ".kb-cache.json"
+CONFLICTS_NAME = ".conflicts.json"
 LOG_NAME = "log.md"
 INDEX_NAME = "index.md"
 RECYCLE_PREFIX = "raw/_回收站/"
@@ -121,7 +122,7 @@ INIT_DIRECTORIES = (
     "wiki/queries",
 )
 
-# 初始化精确写入的 25 个文件（data-model §1.2）：12 份内容文件 + 13 份 .gitkeep。
+# 初始化精确写入的 26 个文件（data-model §1.2）：13 份内容文件 + 13 份 .gitkeep。
 INIT_CONTENT_FILE_TARGETS = (
     "AGENTS.md",
     "使用说明.md",
@@ -135,6 +136,7 @@ INIT_CONTENT_FILE_TARGETS = (
     "工作区/_模板/方案.template.md",
     "工作区/_模板/简报.template.md",
     ".kb-text/.gitignore",
+    CONFLICTS_NAME,
 )
 
 INIT_GITKEEP_DIRECTORIES = (

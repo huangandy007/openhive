@@ -23,6 +23,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 SKILL_ROOT = os.path.dirname(SCRIPTS_DIR)
@@ -46,6 +47,7 @@ ASSET_COPIES = {
 }
 
 SCHEMA_JSON_BLOCK_RE = re.compile(r"```json\s*\n.*?\n```", re.DOTALL)
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 def _read_agents_marker():
@@ -181,8 +183,29 @@ def _template_bytes(relative):
         return _normalize_newlines(handle.read())
 
 
-def build_file_bytes(relative, generated_at, capabilities):
-    """返回某个初始化目标应写入的字节（不落盘）。"""
+def _normalize_project(text):
+    """与 026 契约一致的 project 规范化：NFKC → 去首尾空白 → 折叠空白。"""
+    value = unicodedata.normalize("NFKC", text).strip()
+    return _WHITESPACE_RE.sub(" ", value)
+
+
+def build_file_bytes(relative, generated_at, capabilities, root=None):
+    """返回某个初始化目标应写入的字节（不落盘）。
+
+    ``root`` 可选；仅生成 ``.conflicts.json`` 时需要（用于推导项目标识），
+    既有三参调用保持不变。
+    """
+    if relative == constants.CONFLICTS_NAME:
+        if root is None:
+            raise ValueError("生成 %s 需要 root" % constants.CONFLICTS_NAME)
+        basename = os.path.basename(os.path.realpath(os.path.abspath(root)))
+        project = _normalize_project(basename)
+        if not project:
+            raise ValueError("无法从根目录推导项目标识：%r" % (root,))
+        payload = {"version": 1, "project": project, "records": []}
+        return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode(
+            "utf-8"
+        )
     if relative == "index.md":
         return index.render_index([], generated_at=generated_at).encode("utf-8")
     if relative == ".kb-schema.md":
@@ -305,7 +328,10 @@ def create(root, generated_at, capabilities):
             kept.append(relative)
             continue
         try:
-            fsops.atomic_write(target, build_file_bytes(relative, generated_at, capabilities))
+            fsops.atomic_write(
+                target,
+                build_file_bytes(relative, generated_at, capabilities, root=root),
+            )
         except (OSError, ValueError) as error:
             missing.append(relative)
             errors.append(

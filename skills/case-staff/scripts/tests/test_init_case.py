@@ -1,7 +1,8 @@
 """``init_case.py`` 的行为测试（T004 / TR-002、TR-003）。
 
 断言对象是「行为与集合」而不是文案措辞（TR-011）：
-- 精确集合：44 目录 / 26 模板文件 / 28 ``.gitkeep``（019 data-model §1 + 020-T004 + 022-T002）；
+- 精确集合：44 目录 / 26 模板文件 / 28 ``.gitkeep`` / 1 份规范空 ``.conflicts.json``
+  （019 data-model §1 + 020-T004 + 022-T002 + 026 FR-034）；
 - 摘录台账 Z：由模板逐字节生成、表头与 ``constants.Z_HEADER`` 逐字一致；
 - 升级：旧项目补 ``摘录/`` 时只补 Z，既有文件 sha256 不变；
 - 幂等：第二次 ``created_*`` 为空、既有文件内容哈希不变；
@@ -33,7 +34,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from scripts import init_case, sync_docs
-from scripts.lib import constants, tables
+from scripts.lib import conflict_store, constants, tables
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS_DIR = os.path.dirname(HERE)
@@ -151,7 +152,10 @@ EXPECTED_GITKEEP_DIRECTORIES = {
 }
 
 EXPECTED_GITKEEP_FILES = {path + "/.gitkeep" for path in EXPECTED_GITKEEP_DIRECTORIES}
-EXPECTED_FILES = EXPECTED_TEMPLATE_FILES | EXPECTED_GITKEEP_FILES
+EXPECTED_CONFLICTS_FILE = ".conflicts.json"
+EXPECTED_FILES = (
+    EXPECTED_TEMPLATE_FILES | EXPECTED_GITKEEP_FILES | {EXPECTED_CONFLICTS_FILE}
+)
 
 # 022-T004 / contract §2.3：仅当「本次新建了 使用说明.md」时，成功回执追加这一句。
 USAGE_GUIDE = "使用说明.md"
@@ -581,23 +585,23 @@ class CreationSetTest(InitCaseTestBase):
         self.assertEqual(EXPECTED_GITKEEP_FILES, created & EXPECTED_GITKEEP_FILES)
         self.assertEqual(28, len(created & EXPECTED_GITKEEP_FILES))
 
-    def test_created_files_total_is_54_and_sorted(self):
+    def test_created_files_total_is_55_and_sorted(self):
         payload = self.init_ok()
         self.assertEqual(EXPECTED_FILES, set(payload["created_files"]))
-        self.assertEqual(54, len(payload["created_files"]))
+        self.assertEqual(55, len(payload["created_files"]))
         self.assertEqual(sorted(payload["created_files"]), payload["created_files"])
         self.assertEqual(
             sorted(payload["created_directories"]), payload["created_directories"]
         )
         self.assertEqual([], payload["kept_files"])
 
-    def test_root_snapshot_keys_are_exactly_44_dirs_and_54_files(self):
+    def test_root_snapshot_keys_are_exactly_44_dirs_and_55_files(self):
         self.init_ok()
         keys = set(snapshot(self.root))
         expected = {directory + "/" for directory in EXPECTED_DIRECTORIES}
         expected |= EXPECTED_FILES
         self.assertEqual(expected, keys)
-        self.assertEqual(98, len(keys))
+        self.assertEqual(99, len(keys))
 
     def test_person_archive_dir_whitelisted(self):
         # 020-T004：人员档案与单位分册是初始化即建的固定目录，各带一个 .gitkeep。
@@ -632,6 +636,76 @@ class CreationSetTest(InitCaseTestBase):
         for rel in EXPECTED_GITKEEP_FILES:
             full = os.path.join(self.root, *rel.split("/"))
             self.assertEqual(b"", read_bytes(full), msg=rel)
+
+
+class ConflictsFileInitializationTest(InitCaseTestBase):
+    """026 FR-034：初始化生成规范空 ``.conflicts.json``，已有文件不覆盖。"""
+
+    def conflicts_path(self, root=None):
+        return os.path.join(root or self.root, EXPECTED_CONFLICTS_FILE)
+
+    def test_fr_034_fresh_init_creates_canonical_empty_conflicts_file(self):
+        payload = self.init_ok(case_name="张三案", case_no="A2026-001")
+        self.assertIn(EXPECTED_CONFLICTS_FILE, payload["created_files"])
+        self.assertNotIn(EXPECTED_CONFLICTS_FILE, payload["kept_files"])
+        raw = read_bytes(self.conflicts_path())
+        self.assertTrue(raw.strip(), ".conflicts.json 不得为零字节")
+        self.assertEqual(False, raw.startswith(b"\xef\xbb\xbf"))
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(
+            {"version": 1, "project": "case", "records": []},
+            data,
+        )
+        self.assertEqual(["version", "project", "records"], list(data))
+        self.assertEqual(
+            conflict_store.resolve_project(self.root), data["project"]
+        )
+
+    def test_fr_034_project_is_normalized_basename_of_realpath(self):
+        root = self.new_root("Case  　ＡＢ　１２")
+        self.init_ok(root=root)
+        data = json.loads(read_text(self.conflicts_path(root)))
+        self.assertEqual("Case AB 12", data["project"])
+
+    def test_fr_034_project_uses_realpath_not_link_name(self):
+        real = self.new_root("real-case-root")
+        alias = os.path.join(self._tmp.name, "alias-link")
+        if not make_dir_link(real, alias):
+            self.skipTest("本机无法创建目录链接")
+        self.init_ok(root=alias)
+        data = json.loads(read_text(self.conflicts_path(alias)))
+        self.assertEqual("real-case-root", data["project"])
+
+    def test_fr_034_existing_conflicts_file_is_preserved_on_fresh_init(self):
+        existing = b'{"version": 1, "project": "hand-made", "records": []}\n'
+        path = self.conflicts_path()
+        with open(path, "wb") as handle:
+            handle.write(existing)
+        payload = self.init_ok()
+        self.assertNotIn(EXPECTED_CONFLICTS_FILE, payload["created_files"])
+        self.assertIn(EXPECTED_CONFLICTS_FILE, payload["kept_files"])
+        self.assertEqual(existing, read_bytes(path))
+
+    def test_fr_034_corrupted_existing_conflicts_file_is_not_overwritten(self):
+        self.init_ok()
+        corrupted = b"not json at all \x00\xff"
+        path = self.conflicts_path()
+        with open(path, "wb") as handle:
+            handle.write(corrupted)
+        before = snapshot(self.root)
+        payload = self.init_ok()
+        self.assertIn(EXPECTED_CONFLICTS_FILE, payload["kept_files"])
+        self.assertEqual([], payload["created_files"])
+        self.assertEqual(before, snapshot(self.root))
+        self.assertEqual(corrupted, read_bytes(path))
+
+    def test_fr_034_existing_workspace_missing_conflicts_is_not_backfilled(self):
+        # 契约 §7：已有工作区不自动补建，由首次成功 check 创建。
+        self.init_ok(case_name="旧案", case_no="A001")
+        os.remove(self.conflicts_path())
+        payload = self.init_ok(case_name="旧案", case_no="A001")
+        self.assertEqual([], payload["created_files"])
+        self.assertEqual(False, os.path.exists(self.conflicts_path()))
 
 
 class PlaceholderTest(InitCaseTestBase):
@@ -765,7 +839,7 @@ class UsageGuideBackfillTest(InitCaseTestBase):
         self.assertEqual(
             sorted(EXPECTED_FILES - {USAGE_GUIDE}), payload["kept_files"]
         )
-        self.assertEqual(53, len(payload["kept_files"]))
+        self.assertEqual(54, len(payload["kept_files"]))
         after = snapshot(self.root)
         self.assertEqual(set(before), set(after))
         for rel, digest in before.items():
@@ -789,7 +863,7 @@ class UsageGuideIdempotencyTest(InitCaseTestBase):
         self.assertEqual([], payload["created_directories"])
         self.assertEqual([], payload["created_files"])
         self.assertEqual(sorted(EXPECTED_FILES), payload["kept_files"])
-        self.assertEqual(54, len(payload["kept_files"]))
+        self.assertEqual(55, len(payload["kept_files"]))
         self.assertEqual(before, read_bytes(usage))
 
     def test_user_edited_usage_guide_is_not_overwritten(self):
@@ -945,7 +1019,7 @@ class DryRunTest(InitCaseTestBase):
         payload = self.init_ok(dry_run=True)
         self.assertEqual([], payload["created_directories"])
         self.assertEqual(["证据/证据索引.md"], payload["created_files"])
-        self.assertEqual(53, len(payload["kept_files"]))
+        self.assertEqual(54, len(payload["kept_files"]))
         self.assertEqual(before, snapshot(self.root))
 
     def test_human_output_lists_every_planned_item(self):

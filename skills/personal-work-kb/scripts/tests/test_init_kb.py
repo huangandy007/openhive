@@ -82,7 +82,7 @@ class PrivateProjectOnlyTest(unittest.TestCase):
 
 
 class CreateSkeletonTest(unittest.TestCase):
-    def test_fr_004_creates_exactly_twenty_directories_and_twenty_five_files(self):
+    def test_fr_004_creates_exactly_twenty_directories_and_twenty_six_files(self):
         """FR-004: 三个空间、模板目录、台账、索引、配置、缓存、说明文件齐全。"""
         with tempfile.TemporaryDirectory(prefix="pwk-init-") as root:
             code, envelope, _ = _init(root)
@@ -99,7 +99,7 @@ class CreateSkeletonTest(unittest.TestCase):
             self.assertEqual(set(constants.INIT_DIRECTORIES), directories)
             self.assertEqual(set(constants.INIT_FILE_TARGETS), files)
             self.assertEqual(20, len(directories))
-            self.assertEqual(25, len(files))
+            self.assertEqual(26, len(files))
 
     def test_fr_004_generated_files_have_contract_contents(self):
         """FR-004/FR-041: 生成文件内容与原子写（无临时残留）。"""
@@ -336,6 +336,116 @@ class CreateSkeletonTest(unittest.TestCase):
             code, envelope, stderr = _init(root)
             self.assertEqual(0, code, envelope)
             self.assertEqual("", stderr)
+
+
+class ConflictsFileInitializationTest(unittest.TestCase):
+    """026 FR-034：初始化生成规范空 ``.conflicts.json``，已有文件不覆盖。"""
+
+    def test_fr_034_fresh_init_creates_canonical_empty_conflicts_file(self):
+        with tempfile.TemporaryDirectory(prefix="pwk-init-") as root:
+            code, envelope, _ = _init(root)
+            self.assertEqual(0, code, envelope)
+            self.assertIn(".conflicts.json", envelope["data"]["created"])
+            path = os.path.join(root, ".conflicts.json")
+            with open(path, "rb") as handle:
+                raw = handle.read()
+            self.assertNotEqual(b"", raw)
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            payload = json.loads(raw.decode("utf-8"))
+            self.assertEqual({"version", "project", "records"}, set(payload.keys()))
+            self.assertEqual(1, payload["version"])
+            self.assertEqual([], payload["records"])
+            self.assertEqual(os.path.basename(os.path.realpath(root)), payload["project"])
+
+    def test_fr_034_project_is_normalized_basename_of_realpath(self):
+        with tempfile.TemporaryDirectory(prefix="pwk-init-") as base:
+            root = os.path.join(base, "Case  　ＡＢ　１２")
+            os.makedirs(root)
+            code, envelope, _ = _init(root)
+            self.assertEqual(0, code, envelope)
+            with open(os.path.join(root, ".conflicts.json"), "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            self.assertEqual("Case AB 12", payload["project"])
+
+    def test_fr_034_project_uses_realpath_not_link_name(self):
+        with tempfile.TemporaryDirectory(prefix="pwk-init-") as base:
+            real = os.path.join(base, "real-kb-root")
+            os.makedirs(real)
+            alias = os.path.join(base, "alias-link")
+            try:
+                os.symlink(real, alias, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                if os.name != "nt":
+                    self.skipTest("本机无法创建目录链接")
+                import subprocess
+
+                made = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", alias, real],
+                    capture_output=True,
+                    text=True,
+                )
+                if made.returncode != 0:
+                    self.skipTest("本机无法创建目录链接")
+            code, envelope, _ = _init(alias)
+            self.assertEqual(0, code, envelope)
+            with open(
+                os.path.join(alias, ".conflicts.json"), "r", encoding="utf-8"
+            ) as handle:
+                payload = json.load(handle)
+            self.assertEqual("real-kb-root", payload["project"])
+            direct = init_kb.build_file_bytes(
+                constants.CONFLICTS_NAME,
+                "2026-12-15T00:00:00+08:00",
+                {"docx": True, "xlsx": True, "html": True, "pdf_metadata": True},
+                root=alias,
+            )
+            self.assertEqual(
+                "real-kb-root", json.loads(direct.decode("utf-8"))["project"]
+            )
+
+    def test_fr_034_existing_conflicts_file_is_preserved(self):
+        with tempfile.TemporaryDirectory(prefix="pwk-init-") as root:
+            existing = b'{"version": 1, "project": "hand-made", "records": []}\n'
+            path = os.path.join(root, ".conflicts.json")
+            with open(path, "wb") as handle:
+                handle.write(existing)
+
+            code, envelope, _ = _init(root)
+            self.assertEqual(0, code, envelope)
+            with open(path, "rb") as handle:
+                self.assertEqual(existing, handle.read())
+            self.assertIn(".conflicts.json", envelope["data"]["kept"])
+            self.assertNotIn(".conflicts.json", envelope["data"]["created"])
+
+    def test_fr_034_corrupted_existing_conflicts_file_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory(prefix="pwk-init-") as root:
+            corrupt = b"not json at all \x00\xff"
+            path = os.path.join(root, ".conflicts.json")
+            with open(path, "wb") as handle:
+                handle.write(corrupt)
+
+            code, envelope, _ = _init(root)
+            self.assertEqual(0, code, envelope)
+            with open(path, "rb") as handle:
+                self.assertEqual(corrupt, handle.read())
+            self.assertIn(".conflicts.json", envelope["data"]["kept"])
+            self.assertNotIn(".conflicts.json", envelope["data"]["created"])
+
+    def test_fr_034_build_file_bytes_three_arg_call_remains_compatible(self):
+        capabilities = {
+            "docx": True,
+            "xlsx": True,
+            "html": True,
+            "pdf_metadata": True,
+        }
+        data = init_kb.build_file_bytes(
+            "purpose.md", "2026-12-15T00:00:00+08:00", capabilities
+        )
+        self.assertIsInstance(data, bytes)
+        with self.assertRaises(ValueError):
+            init_kb.build_file_bytes(
+                ".conflicts.json", "2026-12-15T00:00:00+08:00", capabilities
+            )
 
 
 class CrlfAssetTest(unittest.TestCase):

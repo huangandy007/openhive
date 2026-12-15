@@ -463,7 +463,7 @@ class Phase2DocGuardTest(unittest.TestCase):
         )
 
     def test_init_reference_counts_and_excerpt_rows(self):
-        # 目录 44 / 模板 26 / assets 36 / 落盘 54；表里必须有摘录行与使用说明行。
+        # 目录 44 / 模板 26 / assets 36 / 落盘 55；表里必须有摘录行与使用说明行。
         self.assertIn("初始化精确创建 **44 个目录**", self.init_reference)
         self.assertIn(
             "| 顶层（10） | `00-工作区/` `01-展示区/` `材料/` `证据/` `研判/`"
@@ -487,7 +487,7 @@ class Phase2DocGuardTest(unittest.TestCase):
         self.assertIn("44 个目录与「目录清单」精确一致", self.init_reference)
         self.assertIn("26 个模板文件与「文件清单」精确一致", self.init_reference)
         self.assertIn(
-            "`created_files` 合计 54 个（26 份模板 + 28 份 `.gitkeep`）",
+            "`created_files` 合计 55 个（26 份模板 + 28 份 `.gitkeep` + 1 份规范空 `.conflicts.json`）",
             self.init_reference,
         )
         # FR-018 / spec Edge「无解释器」：无脚本第 5 步必须明确包含复制《使用说明》模板。
