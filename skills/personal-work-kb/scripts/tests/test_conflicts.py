@@ -13,6 +13,7 @@ FR-041：薄副本定义读取、规范化（NFKC、去首尾空白、折叠空�
 """
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -4918,6 +4919,644 @@ class KbConflictsResolveCliTest(unittest.TestCase):
         for option in ("--all-pending", "--choice", "--page", "--dry-run"):
             self.assertIn(option, payload["data"]["help"])
         self.assertTrue(raw.lstrip().startswith("{"))
+
+
+class KbConflictDocsTemplatesQueryTest(unittest.TestCase):
+    """feat 026，T012：KB 文档步骤、模板「不同说法」与查询验证夹具。
+
+    覆盖 FR-010～FR-013、FR-029～FR-033、FR-042～FR-044、FR-049：节点文档
+    只在既有标题内补步骤、source/topic 模板补「不同说法」且 create_page 既有
+    sections 输入可写入、查询与写作补回答纪律；真实运行 catalog_query 命中
+    摘要/主题页并读出旧说法/原因/依据，②/③不写成定论。
+    """
+
+    PROJECT = "case-2026-001"
+    SKILL_DIR = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    REFERENCES_DIR = os.path.join(SKILL_DIR, "references")
+    SOURCE_TITLE = "人员研判摘要"
+    RAW_PATH = "raw/documents/研判/人员研判.md"
+    SOURCE_PAGE = "wiki/sources/2026-12-15-人员研判摘要.md"
+    TOPIC_PAGE = "wiki/topics/张三.md"
+    OLD_QUOTE = "P001 张三曾被列为嫌疑人（2026-12-01 研判）"
+    NEW_QUOTE = "张三（P001）不涉案"
+    REASON = "经复核不在场证明成立，排除嫌疑"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="pwk-conflict-t012-")
+        self.addCleanup(self.tmp.cleanup)
+        self._root_counter = 0
+
+    # ---------- helpers ----------
+
+    def _skill_text(self, relative):
+        with io.open(
+            os.path.join(self.SKILL_DIR, *relative.split("/")),
+            "r",
+            encoding="utf-8",
+        ) as handle:
+            return handle.read()
+
+    def _prose_headings(self, text):
+        headings = []
+        in_fence = False
+        for line in text.splitlines():
+            if line.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if not in_fence and re.match(r"^#{1,6} .+$", line):
+                headings.append(line)
+        return headings
+
+    def _h2(self, text):
+        return re.findall(r"^## (.+)$", text, re.MULTILINE)
+
+    def _new_root(self):
+        self._root_counter += 1
+        root = os.path.join(
+            os.path.realpath(self.tmp.name),
+            "root-%d" % self._root_counter,
+            self.PROJECT,
+        )
+        os.makedirs(root)
+        self._write(
+            root,
+            ".kb-schema.md",
+            "# 知识库配置\n\n```json\n"
+            '{"kb_schema_version": 1, "limits": {}}\n'
+            "```\n\n## 别名表\n\n| 别名 | 规范名 |\n|---|---|\n",
+        )
+        self._write(root, self.RAW_PATH, "研判原文：张三曾被列为嫌疑人。\n")
+        return root
+
+    def _write(self, root, relative, text):
+        path = os.path.join(root, *relative.split("/"))
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with io.open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return path
+
+    def _write_raw(self, root):
+        content = "研判原文：张三曾被列为嫌疑人。\n".encode("utf-8")
+        path = os.path.join(root, *self.RAW_PATH.split("/"))
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(content)
+        return hashlib.sha256(content).hexdigest()
+
+    def _write_ledger(self, root, rows):
+        defaults = {
+            "标题": self.SOURCE_TITLE,
+            "类型": "方案",
+            "来源": "上级下发",
+            "日期": "2026-12-15",
+            "文号": "",
+            "发文机关": "",
+            "业务条线/警种": "",
+            "密级": "未标注",
+            "状态": "归档",
+            "存放位置": "raw",
+            "原文路径": self.RAW_PATH,
+            "正文路径": "",
+            "摘要页": "",
+            "消化状态": "已登记",
+            "登记时间": "2026-12-15T09:00:00+08:00",
+            "更新时间": "2026-12-15T09:00:00+08:00",
+        }
+        lines = ["\t".join(constants.LEDGER_COLUMNS)]
+        for row in rows:
+            merged = dict(defaults)
+            merged.update(row)
+            lines.append(
+                "\t".join(str(merged[column]) for column in constants.LEDGER_COLUMNS)
+            )
+        self._write(root, "台账.tsv", "\n".join(lines) + "\n")
+
+    def _run_module(self, module_name, argv):
+        import importlib
+
+        module = importlib.import_module(module_name)
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(argv)
+        raw = out.getvalue()
+        return code, (json.loads(raw) if raw.strip() else None), raw
+
+    def _source_sections(self, different="（尚无不同说法）"):
+        return {
+            "基本信息": "日期：2026-12-15",
+            "核心观点": "- " + self.OLD_QUOTE,
+            "关键概念": "- 张三",
+            "关联": "无",
+            "原文摘录": "> " + self.OLD_QUOTE,
+            "不同说法": different,
+            "待核实": "无",
+        }
+
+    def _create_source_page(self, root, different="（尚无不同说法）"):
+        sha = self._write_raw(root)
+        self._write_ledger(root, [{}])
+        payload = {
+            "title": self.SOURCE_TITLE,
+            "source_path": self.RAW_PATH,
+            "source_sha256": sha,
+            "confidence": "EXTRACTED",
+            "sections": self._source_sections(different),
+        }
+        input_path = os.path.join(root, "source-page.json")
+        with io.open(input_path, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        code, envelope, raw = self._run_module(
+            "scripts.create_page",
+            ["--root", root, "--kind", "source", "--input", input_path],
+        )
+        self.assertEqual(0, code, raw)
+        self.assertTrue(envelope["ok"], envelope)
+        return envelope["data"]["path"]
+
+    def _make_record(self, page_path, *, operation_kind="create_page", old_quote=None):
+        old_side = {
+            "path": page_path,
+            "location": "核心观点",
+            "quote": self.OLD_QUOTE if old_quote is None else old_quote,
+        }
+        new_side = {
+            "path": "研判/结论.md",
+            "location": "结论",
+            "quote": self.NEW_QUOTE,
+        }
+        anchor = {"kind": "person", "id": "P001"}
+        key = conflict_store.make_key(anchor, "结论", old_side, new_side)
+        return {
+            "id": conflict_store.make_conflict_id(self.PROJECT, "结论矛盾", key),
+            "key": key,
+            "status": "待处理",
+            "type": "结论矛盾",
+            "confidence": "须处理",
+            "new_side": new_side,
+            "old_side": old_side,
+            "evidence": ["Z-017", "M-023"],
+            "discovered_at": "2026-12-15T10:30:00+08:00",
+            "operation": {
+                "kind": operation_kind,
+                "label": "编译确认",
+                "session_id": None,
+            },
+            "fingerprint": conflict_store.make_fingerprint(new_side, old_side),
+            "resolution": None,
+        }
+
+    def _write_conflict_file(self, root, records):
+        data = {"version": 1, "project": self.PROJECT, "records": records}
+        conflict_store.write_conflict_file(root, data, project=self.PROJECT)
+
+    def _query(self, root, keyword):
+        return self._run_module(
+            "scripts.catalog_query",
+            ["--root", root, "--keyword", keyword],
+        )
+
+    def _read(self, root, relative):
+        with io.open(
+            os.path.join(root, *relative.split("/")), "r", encoding="utf-8"
+        ) as handle:
+            return handle.read()
+
+    def _section_body(self, text, heading):
+        heading_line = "## " + heading
+        self.assertIn(heading_line, text)
+        body = []
+        for line in text.split(heading_line, 1)[1].splitlines()[1:]:
+            if line.startswith("## "):
+                break
+            body.append(line)
+        return "\n".join(body)
+
+    # ---------- 文档 / 模板约束 ----------
+
+    def test_fr010_kb_docs_add_conflict_steps_without_new_headings_or_references(self):
+        self.assertEqual(
+            {
+                "体检.md",
+                "发布与回滚.md",
+                "存资料.md",
+                "安全与边界.md",
+                "建库.md",
+                "归档与删除.md",
+                "整理.md",
+                "查询与写作.md",
+                "汇编与结晶.md",
+                "目录与台账.md",
+            },
+            set(os.listdir(self.REFERENCES_DIR)),
+        )
+
+        skill_text = self._skill_text("SKILL.md")
+        self.assertEqual(
+            [
+                "# 个人业务知识库",
+                "## 何时使用",
+                "## 技能目录与脚本调用",
+                "## 按需加载的规则文件",
+                "## 硬边界",
+            ],
+            self._prose_headings(skill_text),
+        )
+        use_section = skill_text.split("## 何时使用", 1)[1].split("## ", 1)[0]
+        self.assertTrue(
+            any(
+                "存资料" in line
+                and "conflicts.py" in line
+                and "register_docs" in line
+                for line in use_section.splitlines()
+            ),
+            use_section,
+        )
+        self.assertTrue(
+            any(
+                "整理" in line
+                and "conflicts.py" in line
+                and "create_page" in line
+                for line in use_section.splitlines()
+            ),
+            use_section,
+        )
+
+        store_text = self._skill_text("references/存资料.md")
+        self.assertEqual(
+            [
+                "# 存资料",
+                "## 批量登记",
+                "## 去重规则（FR-013）",
+                "## 元数据（不编造）",
+                "## 缓存",
+                "## 抽正文的 `--max-chars` 注意事项",
+            ],
+            self._prose_headings(store_text),
+        )
+        for token in (
+            "scripts/conflicts.py check",
+            "--operation register_docs",
+            "--judgments",
+            "resolve",
+            "以新为准",
+            "以旧为准",
+            "暂存待核实",
+            "非冲突",
+            "已比对：与知识库无冲突（比对 N 个对象）",
+            "本次未完成冲突比对",
+        ):
+            with self.subTest(file="存资料.md", token=token):
+                self.assertIn(token, store_text)
+
+        compile_text = self._skill_text("references/整理.md")
+        self.assertEqual(
+            [
+                "# 整理",
+                "## 1. 前置",
+                "### 分析结果 JSON（`validate_step1.py` 的输入，不是 `source-page.json`）",
+                "## 2. 建摘要页",
+                "## 3. 命名",
+                "## 4. 主题页 / 实体页的合并",
+                "## 5. 常见退出码",
+                "## 6. 自检",
+            ],
+            self._prose_headings(compile_text),
+        )
+        for token in (
+            "scripts/conflicts.py check",
+            "--operation create_page",
+            "--judgments",
+            "resolve",
+            "不同说法",
+            "sections",
+            "以新为准",
+            "以旧为准",
+            "暂存待核实",
+            "待核实",
+            "待解问题",
+            "不写入定论性",
+            "已比对：与知识库无冲突（比对 N 个对象）",
+            "本次未完成冲突比对",
+            "基本信息 / 核心观点 / 关键概念 / 关联 / 原文摘录 / 不同说法 / 待核实",
+        ):
+            with self.subTest(file="整理.md", token=token):
+                self.assertIn(token, compile_text)
+        self.assertTrue(
+            any(
+                "`topic` 必填" in line and "不同说法" in line
+                for line in compile_text.splitlines()
+            ),
+            compile_text,
+        )
+
+        query_text = self._skill_text("references/查询与写作.md")
+        self.assertEqual(
+            [
+                "# 查询与写作",
+                "## 1. 一次查询",
+                "## 2. 过滤条件",
+                "## 3. 别名",
+                "## 4. 排序、截断与确定性",
+                "## 5. 四种模式",
+                "## 6. 回答纪律（FR-022～FR-026）",
+            ],
+            self._prose_headings(query_text),
+        )
+        discipline = query_text.split("## 6. 回答纪律", 1)[1]
+        for token in (
+            "不同说法",
+            "之前的说法",
+            "为什么改了",
+            "依据编号",
+            "已被取代",
+            "待核实",
+            "不得写成定论",
+        ):
+            with self.subTest(file="查询与写作.md", token=token):
+                self.assertIn(token, discipline)
+
+    def test_fr042_source_and_topic_templates_add_different_statements_section(self):
+        source_text = self._skill_text("assets/source-page.template.md")
+        topic_text = self._skill_text("assets/topic-page.template.md")
+        self.assertEqual(
+            [
+                "基本信息",
+                "核心观点",
+                "关键概念",
+                "关联",
+                "原文摘录",
+                "不同说法",
+                "待核实",
+            ],
+            self._h2(source_text),
+        )
+        self.assertEqual(
+            ["核心观点", "来源", "关键概念", "不同说法", "待解问题"],
+            self._h2(topic_text),
+        )
+        for name, text in (
+            ("source-page.template.md", source_text),
+            ("topic-page.template.md", topic_text),
+        ):
+            with self.subTest(template=name):
+                self.assertIn("## 不同说法", text)
+                section = text.split("## 不同说法", 1)[1]
+                for token in ("之前的说法", "为什么改了", "依据", "已被取代"):
+                    self.assertIn(token, section)
+
+    def test_fr042_create_page_sections_can_write_different_statements(self):
+        root = self._new_root()
+        different = (
+            "- 之前的说法：「张三曾被列为嫌疑人」\n"
+            "- 为什么改了：经复核不在场证明成立\n"
+            "- 依据：M-023\n"
+            "- 已被取代（冲突 cf-demo，2026-12-15）"
+        )
+        source_path = self._create_source_page(root, different)
+        self.assertEqual(self.SOURCE_PAGE, source_path)
+        source_page = self._read(root, source_path)
+        self.assertIn("## 不同说法", source_page)
+        self.assertIn("为什么改了：经复核不在场证明成立", source_page)
+        self.assertIn("依据：M-023", source_page)
+        self.assertEqual(
+            [
+                "基本信息",
+                "核心观点",
+                "关键概念",
+                "关联",
+                "原文摘录",
+                "不同说法",
+                "待核实",
+            ],
+            self._h2(source_page),
+        )
+
+        topic_payload = {
+            "title": "张三",
+            "confidence": "EXTRACTED",
+            "sources": [],
+            "sections": {
+                "核心观点": "多份材料对张三是否涉案存在前后变化。",
+                "来源": "",
+                "关键概念": "- 张三",
+                "不同说法": different,
+                "待解问题": "无",
+            },
+        }
+        topic_input = os.path.join(root, "topic.json")
+        with io.open(topic_input, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(topic_payload, handle, ensure_ascii=False)
+        code, envelope, raw = self._run_module(
+            "scripts.create_page",
+            ["--root", root, "--kind", "topic", "--input", topic_input],
+        )
+        self.assertEqual(0, code, raw)
+        self.assertTrue(envelope["ok"], envelope)
+        self.assertEqual(self.TOPIC_PAGE, envelope["data"]["path"])
+        topic_page = self._read(root, self.TOPIC_PAGE)
+        self.assertIn("## 不同说法", topic_page)
+        self.assertIn("为什么改了：经复核不在场证明成立", topic_page)
+        self.assertEqual(
+            ["核心观点", "来源", "关键概念", "不同说法", "待解问题"],
+            self._h2(topic_page),
+        )
+
+    # ---------- 查询夹具 ----------
+
+    def test_fr044_catalog_query_hits_summary_page_evolution_after_resolve_new(self):
+        root = self._new_root()
+        page_path = self._create_source_page(root)
+        record = self._make_record(page_path)
+        self._write_conflict_file(root, [record])
+
+        code, resolved, raw = self._run_module(
+            "scripts.conflicts",
+            [
+                "resolve",
+                "--root",
+                root,
+                "--id",
+                record["id"],
+                "--choice",
+                "以新为准",
+                "--note",
+                self.REASON,
+                "--date",
+                "2026-12-15",
+                "--operator",
+                "张警官",
+            ],
+        )
+        self.assertEqual(0, code, raw)
+        self.assertTrue(resolved["ok"], resolved)
+        self.assertEqual(page_path, resolved["data"]["page_updated"])
+
+        code, queried, raw = self._query(root, "张三")
+        self.assertEqual(0, code, raw)
+        self.assertTrue(queried["ok"], queried)
+        self.assertEqual(1, queried["data"]["total"], queried)
+        match = queried["data"]["matches"][0]
+        self.assertEqual(page_path, match["digest_page"])
+        self.assertIn("摘要页", match["matched_in"])
+        self.assertIn("嫌疑人", match["excerpt"])
+
+        page_text = self._read(root, page_path)
+        different = self._section_body(page_text, "不同说法")
+        for token in (
+            "之前的说法",
+            self.OLD_QUOTE,
+            "为什么改了",
+            self.REASON,
+            "依据",
+            "Z-017",
+            "M-023",
+            record["id"],
+            "已被取代",
+        ):
+            with self.subTest(page="summary", token=token):
+                self.assertIn(token, different)
+
+    def test_fr044_catalog_query_hits_topic_page_different_statements(self):
+        root = self._new_root()
+        different = (
+            "- 之前的说法：「张三曾被列为嫌疑人」\n"
+            "- 为什么改了：经复核不在场证明成立，排除嫌疑\n"
+            "- 依据：M-023\n"
+            "- 已被取代（冲突 cf-demo，2026-12-15）"
+        )
+        topic_payload = {
+            "title": "张三",
+            "confidence": "EXTRACTED",
+            "sources": [],
+            "sections": {
+                "核心观点": "多份材料对张三是否涉案存在前后变化。",
+                "来源": "",
+                "关键概念": "- 张三",
+                "不同说法": different,
+                "待解问题": "无",
+            },
+        }
+        topic_input = os.path.join(root, "topic.json")
+        with io.open(topic_input, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(topic_payload, handle, ensure_ascii=False)
+        self._write_ledger(root, [])
+        code, envelope, raw = self._run_module(
+            "scripts.create_page",
+            ["--root", root, "--kind", "topic", "--input", topic_input],
+        )
+        self.assertEqual(0, code, raw)
+        self.assertTrue(envelope["ok"], envelope)
+        topic_path = envelope["data"]["path"]
+        self.assertEqual(self.TOPIC_PAGE, topic_path)
+        self._write_ledger(
+            root,
+            [{"标题": "专题汇编", "摘要页": topic_path, "日期": "2026-12-15"}],
+        )
+
+        code, queried, raw = self._query(root, "张三")
+        self.assertEqual(0, code, raw)
+        self.assertTrue(queried["ok"], queried)
+        self.assertEqual(1, queried["data"]["total"], queried)
+        match = queried["data"]["matches"][0]
+        self.assertEqual(topic_path, match["digest_page"])
+        self.assertIn("摘要页", match["matched_in"])
+        self.assertIn("张三", match["excerpt"])
+
+        topic_text = self._read(root, topic_path)
+        different = self._section_body(topic_text, "不同说法")
+        for token in (
+            "之前的说法",
+            "张三曾被列为嫌疑人",
+            "为什么改了",
+            "经复核不在场证明成立，排除嫌疑",
+            "依据",
+            "M-023",
+            "已被取代",
+        ):
+            with self.subTest(page="topic", token=token):
+                self.assertIn(token, different)
+
+    def test_fr043_old_and_hold_choices_do_not_write_conclusions_or_query_match(self):
+        for choice, expected_status in (
+            ("以旧为准", "已处理"),
+            ("暂存待核实", "待核实"),
+        ):
+            with self.subTest(choice=choice):
+                root = self._new_root()
+                page_path = "wiki/sources/2026-12-15-人员研判摘要.md"
+                page = (
+                    "---\n"
+                    "type: source\n"
+                    'title: "人员研判摘要"\n'
+                    "created: 2026-12-15\n"
+                    "updated: 2026-12-15\n"
+                    "confidence: EXTRACTED\n"
+                    "sources: []\n"
+                    "---\n"
+                    "# 人员研判摘要\n\n"
+                    "## 核心观点\n"
+                    "- " + self.OLD_QUOTE + "\n\n"
+                    "## 待核实\n"
+                    "无\n"
+                )
+                self._write(root, page_path, page)
+                self._write_ledger(root, [{"摘要页": page_path, "日期": "2026-12-15"}])
+                record = self._make_record(page_path)
+                self._write_conflict_file(root, [record])
+                before = page.encode("utf-8")
+
+                code, resolved, raw = self._run_module(
+                    "scripts.conflicts",
+                    [
+                        "resolve",
+                        "--root",
+                        root,
+                        "--id",
+                        record["id"],
+                        "--choice",
+                        choice,
+                        "--note",
+                        "待澄清",
+                        "--date",
+                        "2026-12-15",
+                        "--operator",
+                        "张警官",
+                    ],
+                )
+                self.assertEqual(0, code, raw)
+                self.assertTrue(resolved["ok"], resolved)
+                self.assertIsNone(resolved["data"]["page_updated"])
+                with open(os.path.join(root, *page_path.split("/")), "rb") as handle:
+                    self.assertEqual(before, handle.read())
+                with io.open(
+                    os.path.join(root, ".conflicts.json"), "r", encoding="utf-8"
+                ) as handle:
+                    stored = json.load(handle)["records"][0]
+                self.assertEqual(expected_status, stored["status"])
+                self.assertEqual(choice, stored["resolution"]["choice"])
+
+                page_text = self._read(root, page_path)
+                self.assertNotIn("不同说法", page_text)
+                self.assertNotIn(self.NEW_QUOTE, page_text)
+                self.assertNotIn("已被取代", page_text)
+
+                code, queried_old, raw = self._query(root, "张三")
+                self.assertEqual(0, code, raw)
+                self.assertEqual(1, queried_old["data"]["total"], queried_old)
+                old_match = queried_old["data"]["matches"][0]
+                self.assertEqual(page_path, old_match["digest_page"])
+                self.assertIn("嫌疑人", old_match["excerpt"])
+
+                code, queried_new, raw = self._query(root, "不涉案")
+                self.assertEqual(0, code, raw)
+                self.assertEqual(0, queried_new["data"]["total"], queried_new)
 
 
 if __name__ == "__main__":
