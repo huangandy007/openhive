@@ -411,16 +411,17 @@ class NoExternalCommandTest(unittest.TestCase):
 
 
 class ScriptInventoryTest(unittest.TestCase):
-    def test_scripts_top_level_has_eleven_python_entry_points(self):
-        """包清单：``scripts/`` 顶层精确 11 个 .py（含 lint_kb）。"""
+    def test_scripts_top_level_has_twelve_python_entry_points(self):
+        """包清单：``scripts/`` 顶层精确 12 个 .py（含 lint_kb、conflicts）。"""
         scripts_dir = os.path.join(SKILL_DIR, "scripts")
         names = sorted(
             name
             for name in os.listdir(scripts_dir)
             if name.endswith(".py") and os.path.isfile(os.path.join(scripts_dir, name))
         )
-        self.assertEqual(11, len(names), names)
+        self.assertEqual(12, len(names), names)
         self.assertIn("lint_kb.py", names)
+        self.assertIn("conflicts.py", names)
 
 
 class ConstantsContractTest(unittest.TestCase):

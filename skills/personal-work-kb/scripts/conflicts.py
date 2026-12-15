@@ -1,0 +1,1622 @@
+"""个人业务知识库知识冲突 CLI（feat 026，T010 ``check`` 候选期 + 判定期）。
+
+本文件实现 ``conflicts.py check``：
+- 无 ``--judgments``：只从 KB 的 ``台账.tsv`` live 行、``wiki/`` 页与必要时
+  ``raw/`` 原文抽取旧侧，产出硬冲突 / 语义候选，**零写**；
+- 带 ``--judgments``：校验 AI 固定结构判定（非法逐条丢弃并写 ``warnings``），
+  合并硬冲突与合法语义记录，按存储契约处理指纹抑制 / 待核实闭环 / 幂等，
+  经 T009 的 ``write_conflict_file`` 单次 journal 事务持久化 ``.conflicts.json``，
+  输出 ``session_block`` / 无冲突回执 / 固定失败短语。
+
+权威序：``raw/ > wiki/ > 工作区/``；``工作区/`` 草稿与台账已删除行不作既定
+结论。口径全部读本 skill 的 ``lib/conflict_definition.json`` 薄副本；零 LLM、
+零网络、只用 Python 标准库与 KB ``lib``。``resolve`` 由 T011 实现，本文件不
+提前注册该子命令。
+
+契约见 ``docs/superpowers/specs/026-knowledge-conflict/contracts/conflict-cli.md``
+与 ``contracts/conflict-json.md``、``data-model.md``。
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+
+# ``python -I`` 或直接执行脚本时把 scripts 目录放进 sys.path，便于导入 ``lib/``。
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+try:
+    from scripts.lib import (
+        blocks,
+        conflict_store,
+        constants,
+        frontmatter,
+        fsops,
+        index,
+        journal,
+        schema,
+        tsv,
+    )
+except ImportError:  # 直接以脚本方式执行时 scripts 不是包
+    from lib import (
+        blocks,
+        conflict_store,
+        constants,
+        frontmatter,
+        fsops,
+        index,
+        journal,
+        schema,
+        tsv,
+    )
+
+
+_FIXED_FAILURE_PREFIX = "本次未完成冲突比对"
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_ID_LIKE_RE = re.compile(r"^[A-Za-z]+[-_]?\d+$")
+_ALIAS_SPLIT_RE = re.compile(r"[,，、;；/\s]+")
+_ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ACTIVE_DEFINITION = None
+
+_OPERATION_LABELS = {
+    "register_docs": "登记文档确认",
+    "create_page": "页面整理确认",
+}
+_RAW_PREFIX = "raw/"
+_WORKSPACE_PREFIX = "工作区/"
+_WORKSPACE_LOCATION = "工作区"
+_DRAFT_STATUS = "草稿"
+
+# 旧侧匹配只读这些台账关键列，避免把密级/来源等通用词当锚点。
+_MATCH_COLUMNS = ("标题", "文号", "摘要页", "原文路径", "正文路径")
+_RAW_MATCH_COLUMNS = ("标题", "文号", "摘要页", "原文路径", "正文路径", "发文机关")
+_WIKI_DIRECTORIES = ("wiki/sources", "wiki/topics", "wiki/entities")
+_WIKI_SOURCE_FIELDS = ("source_path", "sources", "source")
+
+_COLUMN_ALIASES = {
+    "时间": ("日期",),
+    "文号": ("文号",),
+    "状态": ("状态",),
+    "标题": ("标题",),
+}
+
+# 候选与判定按 definition 的固定字段；这些是契约结构的本地校验用名。
+_CANDIDATE_KEYS = (
+    "candidate_id",
+    "anchor",
+    "attribute",
+    "mode",
+    "new_side",
+    "old_side",
+    "evidence",
+    "hard",
+)
+
+
+class ConflictCliError(Exception):
+    """CLI 可控错误：``code`` / 面向人的 ``message`` / ``exit_code``。"""
+
+    def __init__(self, code, message, exit_code=1):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.exit_code = exit_code
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """argparse 错误/帮助转成 JSON 信封，不往 stdout/stderr 打纯文本。"""
+
+    def error(self, message):
+        raise ConflictCliError("invalid_arguments", message, exit_code=2)
+
+    def print_help(self, file=None):
+        raise _HelpRequested(self.format_help())
+
+
+class _HelpRequested(Exception):
+    """``--help`` 请求；由 ``main`` 包装成 JSON 成功信封。"""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self.text = text
+
+
+def _build_parser():
+    parser = _JsonArgumentParser(prog="conflicts.py")
+    subparsers = parser.add_subparsers(dest="command")
+    subparsers.required = True
+    check = subparsers.add_parser("check")
+    check.add_argument("--root", required=True)
+    check.add_argument("--operation", required=True)
+    check.add_argument("--input", required=True)
+    check.add_argument("--judgments")
+    check.add_argument("--dry-run", action="store_true")
+    check.add_argument("--project")
+    check.add_argument("--operator")
+    check.add_argument("--session-id", dest="session_id")
+    check.add_argument("--json", action="store_true")
+    return parser
+
+
+# --------------------------------------------------------------------------- #
+# 输出信封
+# --------------------------------------------------------------------------- #
+
+
+def _write_stdout(payload):
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    stream = sys.stdout
+    buffer = getattr(stream, "buffer", None)
+    if buffer is not None:
+        buffer.write(text.encode("utf-8"))
+        buffer.flush()
+    else:
+        stream.write(text)
+        stream.flush()
+
+
+def _emit_success(data, warnings=None):
+    _write_stdout(
+        {
+            "ok": True,
+            "code": "ok",
+            "message": "",
+            "data": data,
+            "warnings": list(warnings or []),
+            "errors": [],
+        }
+    )
+    return 0
+
+
+def _failure_message(detail):
+    if isinstance(detail, str) and detail.startswith(_FIXED_FAILURE_PREFIX):
+        return detail
+    return "%s：%s" % (_FIXED_FAILURE_PREFIX, detail)
+
+
+def _emit_failure(code, message, exit_code):
+    _write_stdout(
+        {
+            "ok": False,
+            "code": code,
+            "message": _failure_message(message),
+            "data": {},
+            "warnings": [],
+            "errors": [],
+        }
+    )
+    return exit_code
+
+
+def _store_error_exit(code):
+    if code in ("invalid_root", "invalid_project"):
+        return 2
+    if code == "commit_failed":
+        return 4
+    return 1
+
+
+def _journal_error_mapping(code):
+    """把 T009 原样上抛的 ``journal.JournalError`` 映射进契约错误码。"""
+    if code in ("commit_failed", "journal_unrecoverable", "journal_too_large"):
+        return "commit_failed", 4
+    return "invalid_input", 2
+
+
+# --------------------------------------------------------------------------- #
+# 输入解析与校验
+# --------------------------------------------------------------------------- #
+
+
+def _nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _load_input_document(input_arg):
+    if input_arg == "-":
+        try:
+            raw = sys.stdin.read()
+        except Exception as exc:  # 读取 stdin 失败按解析/环境错误处理
+            raise ConflictCliError(
+                "invalid_json", "读取标准输入失败：%s" % exc, exit_code=2
+            )
+        if isinstance(raw, bytes):
+            try:
+                raw = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ConflictCliError(
+                    "invalid_json", "标准输入不是合法 UTF-8：%s" % exc, exit_code=2
+                )
+    else:
+        try:
+            with open(input_arg, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            raise ConflictCliError(
+                "invalid_json",
+                "无法读取输入文件 %r：%s" % (input_arg, exc),
+                exit_code=2,
+            )
+        try:
+            raw = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ConflictCliError(
+                "invalid_json", "输入文件不是合法 UTF-8：%s" % exc, exit_code=2
+            )
+    try:
+        return json.loads(raw)
+    except ValueError as exc:
+        raise ConflictCliError(
+            "invalid_json", "输入 JSON 无法解析：%s" % exc, exit_code=2
+        )
+
+
+def _validate_relative_path(path, label):
+    if not isinstance(path, str) or not path.strip():
+        raise ConflictCliError("invalid_input", "%s 必须是非空字符串" % label, 1)
+    if "\\" in path:
+        raise ConflictCliError(
+            "invalid_input", "%s 必须使用 / 分隔：%r" % (label, path), 1
+        )
+    if path.startswith("/") or _DRIVE_RE.match(path):
+        raise ConflictCliError(
+            "invalid_input", "%s 不得是绝对路径：%r" % (label, path), 1
+        )
+    if ".." in path.split("/"):
+        raise ConflictCliError(
+            "invalid_input", "%s 不得包含 .. 段：%r" % (label, path), 1
+        )
+
+
+def _validate_items(document):
+    if not isinstance(document, dict):
+        raise ConflictCliError("invalid_input", "输入 JSON 顶层必须是对象", 1)
+    if "items" not in document or not isinstance(document["items"], list):
+        raise ConflictCliError("invalid_input", "输入缺少 items 数组", 1)
+    items = []
+    for index, raw_item in enumerate(document["items"]):
+        label = "items[%d]" % index
+        if not isinstance(raw_item, dict):
+            raise ConflictCliError("invalid_input", "%s 必须是对象" % label, 1)
+        anchor = raw_item.get("anchor")
+        if not isinstance(anchor, dict):
+            raise ConflictCliError(
+                "invalid_input", "%s.anchor 必须是对象" % label, 1
+            )
+        if not _nonempty(anchor.get("kind")):
+            raise ConflictCliError(
+                "invalid_input", "%s.anchor.kind 必须是非空字符串" % label, 1
+            )
+        if not _nonempty(anchor.get("id")):
+            raise ConflictCliError(
+                "invalid_input", "%s.anchor.id 必须是非空字符串" % label, 1
+            )
+        attribute = raw_item.get("attribute")
+        if not _nonempty(attribute):
+            raise ConflictCliError(
+                "invalid_input", "%s.attribute 必须是非空字符串" % label, 1
+            )
+        side = raw_item.get("side")
+        if not isinstance(side, dict):
+            raise ConflictCliError(
+                "invalid_input", "%s.side 必须是对象" % label, 1
+            )
+        _validate_relative_path(side.get("path"), "%s.side.path" % label)
+        if not _nonempty(side.get("location")):
+            raise ConflictCliError(
+                "invalid_input", "%s.side.location 必须是非空字符串" % label, 1
+            )
+        if not _nonempty(side.get("quote")):
+            raise ConflictCliError(
+                "invalid_input", "%s.side.quote 必须是非空字符串" % label, 1
+            )
+        evidence = raw_item.get("evidence")
+        if not isinstance(evidence, list):
+            raise ConflictCliError(
+                "invalid_input", "%s.evidence 必须是字符串数组" % label, 1
+            )
+        for ev_index, evidence_item in enumerate(evidence):
+            if not _nonempty(evidence_item):
+                raise ConflictCliError(
+                    "invalid_input",
+                    "%s.evidence[%d] 必须是非空字符串" % (label, ev_index),
+                    1,
+                )
+        facts_in = raw_item.get("facts", {})
+        if facts_in is None:
+            facts_in = {}
+        if not isinstance(facts_in, dict):
+            raise ConflictCliError(
+                "invalid_input", "%s.facts 必须是对象" % label, 1
+            )
+        facts = {}
+        for key, value in facts_in.items():
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ConflictCliError(
+                    "invalid_input",
+                    "%s.facts.%s 必须是字符串或 null" % (label, key),
+                    1,
+                )
+            facts[key] = value
+        items.append(
+            {
+                "anchor": {"kind": anchor["kind"], "id": anchor["id"]},
+                "attribute": attribute,
+                "side": {
+                    "path": side["path"],
+                    "location": side["location"],
+                    "quote": side["quote"],
+                },
+                "facts": facts,
+                "evidence": list(evidence),
+            }
+        )
+    return items
+
+
+# --------------------------------------------------------------------------- #
+# 归一化与字段抽取
+# --------------------------------------------------------------------------- #
+
+
+def _norm(text, definition=None):
+    if not isinstance(text, str):
+        return ""
+    active = definition if definition is not None else _ACTIVE_DEFINITION
+    return conflict_store.normalize(text, active)
+
+
+def _compare_key(text):
+    value = _norm(text)
+    if _ID_LIKE_RE.match(value):
+        return value.upper().replace("-", "").replace("_", "")
+    return value
+
+
+def _same_token(left, right):
+    if not _nonempty(left) or not _nonempty(right):
+        return False
+    return _compare_key(left) == _compare_key(right)
+
+
+def _split_aliases(value):
+    if not isinstance(value, str) or not value.strip():
+        return []
+    parts = [part for part in _ALIAS_SPLIT_RE.split(value.strip()) if part.strip()]
+    if value.strip() not in parts:
+        parts.insert(0, value.strip())
+    return parts
+
+
+def _mentions(raw_text, token):
+    """KB 锚点提及：ASCII 标识符有边界；中文实体名允许嵌在中文句子里。"""
+    raw_norm = _norm(raw_text)
+    token_norm = _norm(token)
+    if not raw_norm or not token_norm:
+        return False
+    if token_norm.isascii() and _ASCII_TOKEN_RE.match(token_norm):
+        flags = re.IGNORECASE
+        for match in re.finditer(re.escape(token_norm), raw_norm, flags):
+            start, end = match.span()
+            prev_char = raw_norm[start - 1] if start > 0 else ""
+            next_char = raw_norm[end] if end < len(raw_norm) else ""
+            if prev_char and _ASCII_ALNUM_RE.match(prev_char):
+                continue
+            if next_char and _ASCII_ALNUM_RE.match(next_char):
+                continue
+            return True
+        return False
+    return token_norm in raw_norm
+
+
+def _pattern_value(raw_text, attribute):
+    if attribute == "身份证号":
+        match = re.search(
+            r"(?<![0-9A-Za-z])(\d{17}[\dXx])(?![0-9A-Za-z])", raw_text
+        )
+        return match.group(1) if match else None
+    if attribute == "金额":
+        match = re.search(
+            r"((?:人民币|RMB|¥|￥)?\s*\d[\d,]*(?:\.\d+)?\s*(?:万元|元))",
+            raw_text,
+        )
+        return match.group(1).strip() if match else None
+    if attribute == "时间":
+        match = re.search(
+            r"(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?"
+            r"(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)",
+            raw_text,
+        )
+        return match.group(1) if match else None
+    if attribute == "文号":
+        match = re.search(
+            r"([A-Za-z一-鿿0-9]{1,16}[〔\[（(]\d{4}[〕\]）)]\s*\d+\s*号"
+            r"|第\s*\d+\s*号)",
+            raw_text,
+        )
+        return match.group(1) if match else None
+    if attribute == "状态":
+        match = re.search(r"状态\s*[:：=]\s*([^\s|｜,，;；。]+)", raw_text)
+        return match.group(1) if match else None
+    if attribute == "标题":
+        match = re.match(r"^#{1,6}\s*(.+)$", raw_text)
+        return match.group(1).strip() if match else None
+    return None
+
+
+def _extract_row_value(record, attribute):
+    cells = record.get("cells") or {}
+    raw_text = record.get("text") or record.get("quote") or ""
+    if attribute in cells:
+        value = cells[attribute]
+        if _nonempty(value):
+            return value.strip()
+    for column in _COLUMN_ALIASES.get(attribute, ()):
+        if column in cells:
+            value = cells[column]
+            if _nonempty(value):
+                return value.strip()
+    match = re.search(
+        re.escape(attribute) + r"\s*[:：=]\s*([^|｜,，;；。\s]+)", raw_text
+    )
+    if match:
+        return match.group(1).strip()
+    return _pattern_value(raw_text, attribute)
+
+
+# --------------------------------------------------------------------------- #
+# KB 旧侧索引（台账 live 行 > raw 原文 / wiki 页；工作区草稿排除）
+# --------------------------------------------------------------------------- #
+
+
+_ATTRIBUTE_LINE_RE = re.compile(
+    r"(?:状态|身份|身份证号?|金额|时间|日期|文号|标题)\s*[:：=]"
+    r"|\d{4}[-/.年]\d{1,2}"
+    r"|[〔\[（(]\d{4}[〕\]）)]"
+    r"|\d{17}[\dXx]"
+    r"|\d[\d,]*\s*(?:万元|元)"
+)
+
+
+def _looks_like_attribute_line(line):
+    return bool(_ATTRIBUTE_LINE_RE.search(line))
+
+
+def _normalize_rel_path(value):
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    normalized = conflict_store.normalize_path(value).strip()
+    if not normalized:
+        return ""
+    try:
+        _validate_relative_path(normalized, "path")
+    except ConflictCliError:
+        return ""
+    return normalized
+
+
+class _KbIndex(object):
+    """KB 只读旧侧索引：台账 live 行、wiki 页与按需读取的 raw 原文。"""
+
+    def __init__(self, root, definition):
+        self.root = os.path.realpath(root)
+        self.definition = definition
+        self.aliases = self._load_aliases()
+        self.rows = self._load_ledger_rows()
+        self.wiki_pages = self._load_wiki_pages()
+        self._raw_text_cache = {}
+        self._anchor_cache = {}
+
+    def _load_aliases(self):
+        schema_path = fsops.resolve_within(self.root, ".kb-schema.md")
+        if not os.path.isfile(schema_path):
+            return {}
+        try:
+            aliases, _warnings = schema.load_aliases(self.root)
+        except schema.SchemaError as exc:
+            raise ConflictCliError(
+                "invalid_input", "无法读取 .kb-schema.md：%s" % exc.message, 1
+            )
+        return aliases
+
+    def _is_workspace_row(self, row):
+        path = _normalize_rel_path(row.get("原文路径", ""))
+        location = (row.get("存放位置") or "").strip()
+        status = (row.get("状态") or "").strip()
+        return (
+            path.startswith(_WORKSPACE_PREFIX)
+            or location == _WORKSPACE_LOCATION
+            or status == _DRAFT_STATUS
+        )
+
+    def _load_ledger_rows(self):
+        ledger_path = os.path.join(self.root, constants.LEDGER_NAME)
+        if not os.path.isfile(ledger_path):
+            return []
+        try:
+            ledger = tsv.read_ledger(self.root)
+        except tsv.LedgerError as exc:
+            raise ConflictCliError(
+                "invalid_input", "无法读取台账 %s：%s" % (constants.LEDGER_NAME, exc), 1
+            )
+        records = []
+        for order, (line_no, row) in enumerate(
+            enumerate(tsv.live_rows(ledger["rows"]), 2)
+        ):
+            if self._is_workspace_row(row):
+                continue
+            raw_path = _normalize_rel_path(row.get("原文路径", ""))
+            if not raw_path.startswith(_RAW_PREFIX):
+                continue
+            quote = "\t".join(
+                row.get(column, "") for column in constants.LEDGER_COLUMNS
+            )
+            location = raw_path or ("第%d行" % line_no)
+            records.append(
+                {
+                    "tier": "raw",
+                    "kind": "ledger",
+                    "path": constants.LEDGER_NAME,
+                    "location": location,
+                    "quote": quote,
+                    "text": quote,
+                    "cells": dict(row),
+                    "raw_path": raw_path,
+                    "summary_path": _normalize_rel_path(row.get("摘要页", "")),
+                    "text_path": _normalize_rel_path(row.get("正文路径", "")),
+                    "line_no": line_no,
+                    "order": order,
+                    "is_heading": False,
+                }
+            )
+        return records
+
+    def _walk_wiki(self):
+        found = []
+        for relative_dir in _WIKI_DIRECTORIES:
+            base = os.path.join(self.root, *relative_dir.split("/"))
+            if not os.path.isdir(base):
+                continue
+            for dirpath, dirnames, filenames in os.walk(base):
+                dirnames.sort()
+                for name in sorted(filenames):
+                    if not name.lower().endswith(".md"):
+                        continue
+                    full = os.path.join(dirpath, name)
+                    relative = os.path.relpath(full, self.root).replace(
+                        "\\", "/"
+                    )
+                    found.append(relative)
+        return sorted(set(found))
+
+    def _load_wiki_pages(self):
+        pages = []
+        for relative in self._walk_wiki():
+            try:
+                with open(
+                    fsops.resolve_within(self.root, relative), "rb"
+                ) as handle:
+                    raw = handle.read()
+                text = raw.decode("utf-8-sig")
+            except (fsops.OutsideRoot, OSError, UnicodeDecodeError):
+                continue
+            pages.append(self._parse_wiki_page(relative, text))
+        return pages
+
+    def _parse_wiki_page(self, relative, text):
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        full_lines = normalized.split("\n")
+        metadata = {}
+        body_lines = []
+        if full_lines and full_lines[0].lstrip("﻿").strip() == "---":
+            try:
+                metadata, _body = frontmatter.parse(text)
+            except frontmatter.FrontmatterError:
+                metadata = {}
+            closing = None
+            for index in range(1, len(full_lines)):
+                if full_lines[index] == "---":
+                    closing = index
+                    break
+            if closing is not None:
+                body_lines = [
+                    (index + 1, full_lines[index])
+                    for index in range(closing + 1, len(full_lines))
+                ]
+        if not body_lines:
+            body_lines = [
+                (index + 1, line)
+                for index, line in enumerate(full_lines)
+            ]
+
+        # 复用 blocks.py：解析并识别托管块哨兵行，正文行仍按原文件行号参与比对。
+        marker_lines = set()
+        try:
+            parsed_blocks = blocks.parse_blocks(normalized)
+        except blocks.BlockError:
+            parsed_blocks = []
+        for block in parsed_blocks:
+            marker_lines.add(block.begin_line + 1)
+            marker_lines.add(block.end_line + 1)
+        content = []
+        for line_no, line in body_lines:
+            stripped = line.strip()
+            if not stripped or line_no in marker_lines:
+                continue
+            if stripped.startswith("<!--") and stripped.endswith("-->"):
+                continue
+            content.append((line_no, stripped))
+
+        meta_tokens = []
+        for field in ("title", "topic", "aliases", "alias"):
+            value = metadata.get(field)
+            if isinstance(value, list):
+                for part in value:
+                    if isinstance(part, str) and part.strip():
+                        meta_tokens.append(part.strip())
+            elif isinstance(value, str) and value.strip():
+                parts = (
+                    _split_aliases(value)
+                    if field in ("aliases", "alias")
+                    else [value.strip()]
+                )
+                meta_tokens.extend(parts)
+        stem = os.path.splitext(os.path.basename(relative))[0]
+        if stem:
+            meta_tokens.append(stem)
+
+        source_paths = set()
+        for field in _WIKI_SOURCE_FIELDS:
+            value = metadata.get(field)
+            values = value if isinstance(value, list) else [value]
+            for entry in values:
+                if not isinstance(entry, str):
+                    continue
+                normalized_path = _normalize_rel_path(entry)
+                if normalized_path.startswith(_RAW_PREFIX):
+                    source_paths.add(normalized_path)
+        return {
+            "path": relative,
+            "metadata": metadata,
+            "meta_tokens": meta_tokens,
+            "source_paths": source_paths,
+            "lines": content,
+        }
+
+    def _tokens_for(self, anchor):
+        tokens = []
+
+        def add(token):
+            if not _nonempty(token):
+                return
+            key = _compare_key(token)
+            if all(_compare_key(existing) != key for existing in tokens):
+                tokens.append(token.strip())
+
+        add(anchor["id"])
+        id_key = _compare_key(anchor["id"])
+        for alias, canonical in self.aliases.items():
+            if _compare_key(alias) == id_key:
+                add(canonical)
+            if _compare_key(canonical) == id_key:
+                add(alias)
+        return tokens
+
+    @staticmethod
+    def _text_matches(text, tokens):
+        if not _nonempty(text):
+            return False
+        for token in tokens:
+            if _same_token(text, token) or _mentions(text, token):
+                return True
+        return False
+
+    def _matched_wiki_pages(self, tokens):
+        matched = []
+        for page in self.wiki_pages:
+            meta_match = any(
+                self._text_matches(token_value, tokens)
+                for token_value in page["meta_tokens"]
+            )
+            line_match = any(
+                self._text_matches(line, tokens)
+                for _line_no, line in page["lines"]
+            )
+            if meta_match or line_match:
+                matched.append(page)
+        return matched
+
+    def _raw_text_for_row(self, row):
+        candidates = [row["raw_path"]]
+        if row["text_path"]:
+            candidates.append(row["text_path"])
+        for relative in candidates:
+            if relative in self._raw_text_cache:
+                cached = self._raw_text_cache[relative]
+                if cached is not None:
+                    return relative, cached
+                continue
+            text = None
+            try:
+                full = fsops.resolve_within(self.root, relative)
+                if os.path.isfile(full):
+                    with open(full, "rb") as handle:
+                        raw = handle.read()
+                    try:
+                        text = raw.decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        text = None
+            except (fsops.OutsideRoot, OSError):
+                text = None
+            self._raw_text_cache[relative] = text
+            if text is not None:
+                return relative, text
+        return None, None
+
+    def _row_matches_tokens(self, row, tokens):
+        for column in _RAW_MATCH_COLUMNS:
+            value = row["cells"].get(column, "")
+            if self._text_matches(value, tokens):
+                return True
+        stem = os.path.splitext(os.path.basename(row["raw_path"]))[0]
+        return self._text_matches(stem, tokens)
+
+    def _raw_line_records(self, row, source_path, text, tokens):
+        records = []
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        for line_no, line in enumerate(normalized.split("\n"), 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            mentions_anchor = any(
+                _same_token(stripped, token) or _mentions(stripped, token)
+                for token in tokens
+            )
+            if not mentions_anchor and not _looks_like_attribute_line(stripped):
+                continue
+            records.append(
+                {
+                    "tier": "raw",
+                    "kind": "raw_line",
+                    "path": source_path,
+                    "location": "第%d行" % line_no,
+                    "quote": stripped,
+                    "text": stripped,
+                    "cells": {},
+                    "line_no": line_no,
+                    "is_heading": stripped.startswith("#"),
+                    "mentions_anchor": mentions_anchor,
+                }
+            )
+        return records
+
+    def _wiki_line_records(self, page, tokens):
+        records = []
+        matching_lines = []
+        for line_no, line in page["lines"]:
+            mentions_anchor = any(
+                _same_token(line, token) or _mentions(line, token)
+                for token in tokens
+            )
+            if not mentions_anchor and not _looks_like_attribute_line(line):
+                continue
+            matching_lines.append((line_no, line, mentions_anchor))
+        chosen_lines = matching_lines
+        if not chosen_lines and page["lines"]:
+            line_no, line = page["lines"][0]
+            chosen_lines = [(line_no, line, False)]
+        for line_no, line, mentions_anchor in chosen_lines:
+            records.append(
+                {
+                    "tier": "wiki",
+                    "kind": "wiki_line",
+                    "path": page["path"],
+                    "location": "第%d行" % line_no,
+                    "quote": line,
+                    "text": line,
+                    "cells": {},
+                    "line_no": line_no,
+                    "is_heading": line.startswith("#"),
+                    "mentions_anchor": mentions_anchor,
+                    "metadata": page["metadata"],
+                }
+            )
+        return records
+
+    def _records_for_anchor(self, anchor):
+        cache_key = (anchor["kind"], anchor["id"])
+        if cache_key in self._anchor_cache:
+            return self._anchor_cache[cache_key]
+        tokens = self._tokens_for(anchor)
+        matched_pages = self._matched_wiki_pages(tokens)
+        matched_wiki_paths = {page["path"] for page in matched_pages}
+        linked_raw_paths = set()
+        for page in matched_pages:
+            linked_raw_paths.update(page["source_paths"])
+
+        raw_records = []
+        for row in self.rows:
+            metadata_match = self._row_matches_tokens(row, tokens)
+            linked = (
+                row["raw_path"] in linked_raw_paths
+                or (
+                    row["summary_path"]
+                    and row["summary_path"] in matched_wiki_paths
+                )
+            )
+            if not metadata_match and not linked:
+                continue
+            source_path, text = self._raw_text_for_row(row)
+            line_records = []
+            if text is not None:
+                line_records = self._raw_line_records(
+                    row, source_path, text, tokens
+                )
+            if not metadata_match and not line_records:
+                continue
+            raw_records.extend(line_records)
+            raw_records.append(row)
+
+        wiki_records = []
+        for page in matched_pages:
+            wiki_records.extend(self._wiki_line_records(page, tokens))
+
+        result = (tokens, raw_records, wiki_records)
+        self._anchor_cache[cache_key] = result
+        return result
+
+    @staticmethod
+    def _pick(records, attribute):
+        if not records:
+            return None, None
+        line_records = [
+            record for record in records if record.get("kind") != "ledger"
+        ]
+        ledger_records = [
+            record for record in records if record.get("kind") == "ledger"
+        ]
+        # 先从原文/页面行抽取属性值（即使锚点在标题、属性值另起一行），再
+        # 退到台账兜底行的结构化列。
+        for record in line_records + ledger_records:
+            value = _extract_row_value(record, attribute)
+            if _nonempty(value):
+                return record, value.strip()
+        # 无属性值可抽：优先锚点所在行；原文没有锚点行时用台账兜底行，
+        # 避免把无关正文行当旧侧原文。
+        mention_lines = [
+            record
+            for record in line_records
+            if record.get("mentions_anchor", True)
+        ]
+        non_heading = [
+            record for record in mention_lines if not record.get("is_heading")
+        ]
+        if non_heading:
+            record = non_heading[0]
+        elif mention_lines:
+            record = mention_lines[0]
+        elif ledger_records:
+            record = ledger_records[0]
+        elif line_records:
+            record = line_records[0]
+        else:
+            record = records[0]
+        return record, _extract_row_value(record, attribute)
+
+    def select_old(self, anchor, attribute):
+        _tokens, raw_records, wiki_records = self._records_for_anchor(anchor)
+        record, value = self._pick(raw_records, attribute)
+        if record is not None:
+            return record, value
+        return self._pick(wiki_records, attribute)
+
+
+# --------------------------------------------------------------------------- #
+# 硬冲突、候选构造
+# --------------------------------------------------------------------------- #
+
+
+def _known_status_values():
+    return {_norm(value) for value in constants.DOC_STATUSES}
+
+
+def _compare_hard(attribute, new_value, old_value, hard_attributes, known_statuses):
+    """返回 True=机械不等 / False=相等 / None=不可机械比对（转语义候选）。"""
+    if attribute not in hard_attributes:
+        return None
+    if not _nonempty(new_value) or not _nonempty(old_value):
+        return None
+    new_norm = _norm(new_value)
+    old_norm = _norm(old_value)
+    if attribute == "状态":
+        if new_norm not in known_statuses or old_norm not in known_statuses:
+            return None
+    return new_norm != old_norm
+
+
+def _candidate_id(project, candidate, definition):
+    id_spec = definition["id"]
+    parts = [
+        _norm(project),
+        _norm(candidate["anchor"]["kind"]),
+        _norm(candidate["anchor"]["id"]),
+        _norm(candidate["attribute"]),
+        candidate["mode"],
+        conflict_store.normalize_path(candidate["old_side"]["path"], definition)
+        + "#"
+        + _norm(candidate["old_side"]["location"]),
+        conflict_store.normalize_path(candidate["new_side"]["path"], definition)
+        + "#"
+        + _norm(candidate["new_side"]["location"]),
+        _norm(candidate["old_side"]["quote"]),
+        _norm(candidate["new_side"]["quote"]),
+    ]
+    payload = "|".join(parts)
+    length = int(id_spec.get("length", 16))
+    prefix = id_spec.get("candidate_prefix", "cp-")
+    return prefix + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:length]
+
+
+def _make_candidate(
+    project, item, attribute, mode, old_record, hard_reason, definition
+):
+    new_side = {
+        "path": item["side"]["path"],
+        "location": item["side"]["location"],
+        "quote": item["side"]["quote"],
+    }
+    old_side = {
+        "path": old_record["path"],
+        "location": old_record["location"],
+        "quote": old_record["quote"],
+    }
+    hard = None
+    if mode == "hard":
+        matching = definition.get("matching", {})
+        hard = {
+            "type": matching.get("hard_type", "硬冲突"),
+            "confidence": matching.get("hard_confidence", "须处理"),
+            "reason": hard_reason,
+        }
+    candidate = {
+        "candidate_id": "",
+        "anchor": {"kind": item["anchor"]["kind"], "id": item["anchor"]["id"]},
+        "attribute": attribute,
+        "mode": mode,
+        "new_side": new_side,
+        "old_side": old_side,
+        "evidence": list(item["evidence"]),
+        "hard": hard,
+    }
+    candidate["candidate_id"] = _candidate_id(project, candidate, definition)
+    return candidate
+
+
+def _candidates_for_item(
+    index, item, project, definition, hard_attributes, known_statuses
+):
+    anchor = item["anchor"]
+    attribute = item["attribute"]
+    facts = item["facts"]
+    candidates = []
+    main_fact_resolved = False
+
+    fact_attributes = sorted(
+        name
+        for name, value in facts.items()
+        if name in hard_attributes and _nonempty(value)
+    )
+    for fact_attribute in fact_attributes:
+        old_record, old_value = index.select_old(anchor, fact_attribute)
+        if old_record is None:
+            continue
+        mismatch = _compare_hard(
+            fact_attribute,
+            facts[fact_attribute],
+            old_value,
+            hard_attributes,
+            known_statuses,
+        )
+        if fact_attribute == attribute and mismatch in (True, False):
+            main_fact_resolved = True
+        if mismatch is True:
+            reason = "%s机械差异：新「%s」≠ 旧「%s」（%s#%s）" % (
+                fact_attribute,
+                facts[fact_attribute],
+                old_value,
+                old_record["path"],
+                old_record["location"],
+            )
+            candidates.append(
+                _make_candidate(
+                    project,
+                    item,
+                    fact_attribute,
+                    "hard",
+                    old_record,
+                    reason,
+                    definition,
+                )
+            )
+
+    if main_fact_resolved:
+        return candidates
+
+    old_record, _ = index.select_old(anchor, attribute)
+    if old_record is None:
+        return candidates
+    if _norm(old_record["quote"]) == _norm(item["side"]["quote"]):
+        return candidates
+    candidates.append(
+        _make_candidate(
+            project, item, attribute, "semantic", old_record, None, definition
+        )
+    )
+    return candidates
+
+
+# --------------------------------------------------------------------------- #
+# 判定期（--judgments）
+# --------------------------------------------------------------------------- #
+
+
+def _judgment_warning(index, rule, detail):
+    return (
+        index,
+        "judgments[%d] 已丢弃（%s）：%s" % (index, rule, detail),
+    )
+
+
+def _inspect_side_value(value, label, side_keys, side_keys_set):
+    if not isinstance(value, dict) or set(value.keys()) != side_keys_set:
+        return None, "%s 必须恰好包含 %s 的非空字符串" % (
+            label,
+            "、".join(side_keys),
+        )
+    for side in side_keys:
+        if not _nonempty(value.get(side)):
+            return None, "%s.%s 必须是非空字符串" % (label, side)
+    return {side: value[side] for side in side_keys}, None
+
+
+def _inspect_judgments(raw_judgments, definition):
+    spec = definition.get("judgment", {})
+    keys = list(spec.get("keys", ()))
+    keys_set = set(keys)
+    side_keys = list(spec.get("side_keys", ()))
+    side_keys_set = set(side_keys)
+    semantic_types = set(spec.get("semantic_types", ()))
+    raw_confidences = set(spec.get("raw_confidence_values", ()))
+    valid = []
+    warning_entries = []
+    for index, raw in enumerate(raw_judgments):
+        if not isinstance(raw, dict):
+            warning_entries.append(
+                _judgment_warning(index, "missing_any_key", "判定必须是对象")
+            )
+            continue
+        if set(raw.keys()) != keys_set:
+            missing = [key for key in keys if key not in raw]
+            extra = sorted(key for key in raw if key not in keys_set)
+            detail = "判定必须恰好包含 %s" % "、".join(keys)
+            if missing:
+                detail += "；缺少 %s" % "、".join(missing)
+            if extra:
+                detail += "；多余 %s" % "、".join(extra)
+            warning_entries.append(
+                _judgment_warning(index, "missing_any_key", detail)
+            )
+            continue
+        quotes, quote_error = _inspect_side_value(
+            raw["双方引用原文"], "双方引用原文", side_keys, side_keys_set
+        )
+        if quote_error is not None:
+            warning_entries.append(
+                _judgment_warning(index, "missing_any_side_quote", quote_error)
+            )
+            continue
+        sources, source_error = _inspect_side_value(
+            raw["双方出处"], "双方出处", side_keys, side_keys_set
+        )
+        if source_error is not None:
+            warning_entries.append(
+                _judgment_warning(index, "missing_any_side_source", source_error)
+            )
+            continue
+        ctype = raw["类型"]
+        if not isinstance(ctype, str) or ctype not in semantic_types:
+            warning_entries.append(
+                _judgment_warning(
+                    index,
+                    "unknown_type",
+                    "类型必须属于 %s：%r"
+                    % ("、".join(spec.get("semantic_types", ())), ctype),
+                )
+            )
+            continue
+        confidence = raw["置信度"]
+        if not isinstance(confidence, str) or confidence not in raw_confidences:
+            warning_entries.append(
+                _judgment_warning(
+                    index,
+                    "unknown_confidence",
+                    "置信度必须属于 %s：%r"
+                    % (
+                        "、".join(spec.get("raw_confidence_values", ())),
+                        confidence,
+                    ),
+                )
+            )
+            continue
+        valid.append(
+            {
+                "index": index,
+                "type": ctype,
+                "raw_confidence": confidence,
+                "quotes": quotes,
+                "sources": sources,
+            }
+        )
+    return valid, warning_entries
+
+
+def _source_ref(side):
+    return "%s#%s" % (side["path"], side["location"])
+
+
+def _quote_in_candidate_side(judged_quote, candidate_quote, definition):
+    normalized = _norm(judged_quote, definition)
+    if not normalized:
+        return False
+    return normalized in _norm(candidate_quote, definition)
+
+
+def _judgment_quotes_match(judgment, candidate, definition):
+    return _quote_in_candidate_side(
+        judgment["quotes"]["本次"], candidate["new_side"]["quote"], definition
+    ) and _quote_in_candidate_side(
+        judgment["quotes"]["已有"], candidate["old_side"]["quote"], definition
+    )
+
+
+def _judgment_matches_candidate(judgment, candidate, definition):
+    return (
+        _judgment_quotes_match(judgment, candidate, definition)
+        and judgment["sources"]["本次"] == _source_ref(candidate["new_side"])
+        and judgment["sources"]["已有"] == _source_ref(candidate["old_side"])
+    )
+
+
+def _match_judgments(valid_judgments, candidates, definition, warning_entries):
+    semantic_positions = [
+        pos
+        for pos, candidate in enumerate(candidates)
+        if candidate.get("mode") == "semantic"
+    ]
+    consumed = set()
+    matched_positions = {}
+    for pos in semantic_positions:
+        candidate = candidates[pos]
+        for judgment in valid_judgments:
+            if judgment["index"] in consumed:
+                continue
+            if _judgment_matches_candidate(judgment, candidate, definition):
+                consumed.add(judgment["index"])
+                matched_positions[pos] = judgment
+                break
+    for judgment in valid_judgments:
+        if judgment["index"] in consumed:
+            continue
+        if any(
+            _judgment_matches_candidate(judgment, candidates[pos], definition)
+            for pos in semantic_positions
+        ):
+            continue
+        quotes_match_any = any(
+            _judgment_quotes_match(judgment, candidates[pos], definition)
+            for pos in semantic_positions
+        )
+        if quotes_match_any:
+            warning_entries.append(
+                _judgment_warning(
+                    judgment["index"],
+                    "source_mismatch_with_candidate",
+                    "出处必须等于同一候选对应侧的 path#location",
+                )
+            )
+        else:
+            warning_entries.append(
+                _judgment_warning(
+                    judgment["index"],
+                    "quote_not_substring_of_candidate",
+                    "双方引文必须是同一候选对应侧 quote 的子串",
+                )
+            )
+    return matched_positions
+
+
+def _judged_specs(candidates, matched_positions, definition):
+    matching = definition.get("matching", {})
+    confidence_map = definition.get("judgment", {}).get(
+        "semantic_type_confidence", {}
+    )
+    specs = []
+    for pos, candidate in enumerate(candidates):
+        if candidate.get("mode") == "hard":
+            hard = candidate.get("hard") or {}
+            specs.append(
+                {
+                    "candidate": candidate,
+                    "type": hard.get(
+                        "type", matching.get("hard_type", "硬冲突")
+                    ),
+                    "confidence": hard.get(
+                        "confidence", matching.get("hard_confidence", "须处理")
+                    ),
+                }
+            )
+        elif pos in matched_positions:
+            judgment = matched_positions[pos]
+            ctype = judgment["type"]
+            specs.append(
+                {
+                    "candidate": candidate,
+                    "type": ctype,
+                    "confidence": confidence_map[ctype][
+                        judgment["raw_confidence"]
+                    ],
+                }
+            )
+    return specs
+
+
+def _now_iso():
+    return index.now_timestamp()
+
+
+def _operation_record(args):
+    return {
+        "kind": args.operation,
+        "label": _OPERATION_LABELS.get(args.operation, args.operation),
+        "session_id": args.session_id,
+    }
+
+
+def _build_conflict_record(spec, project, operation, discovered_at, definition):
+    candidate = spec["candidate"]
+    new_side = dict(candidate["new_side"])
+    old_side = dict(candidate["old_side"])
+    key = conflict_store.make_key(
+        candidate["anchor"],
+        candidate["attribute"],
+        old_side,
+        new_side,
+        definition,
+    )
+    ctype = spec["type"]
+    return {
+        "id": conflict_store.make_conflict_id(project, ctype, key, definition),
+        "key": key,
+        "status": "待处理",
+        "type": ctype,
+        "confidence": spec["confidence"],
+        "new_side": new_side,
+        "old_side": old_side,
+        "evidence": list(candidate["evidence"]),
+        "discovered_at": discovered_at,
+        "operation": dict(operation),
+        "fingerprint": conflict_store.make_fingerprint(
+            new_side, old_side, definition
+        ),
+        "resolution": None,
+    }
+
+
+def _merge_judged_records(specs, conflict_file, project, operation, definition):
+    existing_records = list(conflict_file.records)
+    working_records = list(existing_records)
+    working_by_id = {record["id"]: record for record in working_records}
+    non_conflict_records = sorted(
+        (
+            record
+            for record in existing_records
+            if record.get("status") == "已处理"
+            and isinstance(record.get("resolution"), dict)
+            and record["resolution"].get("choice") == "非冲突"
+        ),
+        key=lambda record: record["id"],
+    )
+    discovered_at = _now_iso()
+    new_ids = []
+    existing_pending = []
+    suppressed = []
+    suppressed_seen = set()
+    display = {}
+    for spec in specs:
+        candidate = spec["candidate"]
+        fingerprint = conflict_store.make_fingerprint(
+            candidate["new_side"], candidate["old_side"], definition
+        )
+        suppressed_record = None
+        for record in non_conflict_records:
+            if record["fingerprint"] == fingerprint:
+                suppressed_record = record
+                break
+        if suppressed_record is not None:
+            entry_key = (candidate["candidate_id"], suppressed_record["id"])
+            if entry_key not in suppressed_seen:
+                suppressed_seen.add(entry_key)
+                suppressed.append(
+                    {
+                        "candidate_id": candidate["candidate_id"],
+                        "conflict_id": suppressed_record["id"],
+                    }
+                )
+            continue
+        record = _build_conflict_record(
+            spec, project, operation, discovered_at, definition
+        )
+        record_id = record["id"]
+        existing = working_by_id.get(record_id)
+        if existing is not None:
+            status = existing.get("status")
+            if status == "待处理":
+                display[record_id] = existing
+            elif status == "待核实":
+                if record_id not in existing_pending:
+                    existing_pending.append(record_id)
+                display[record_id] = existing
+            continue
+        working_records.append(record)
+        working_by_id[record_id] = record
+        new_ids.append(record_id)
+        display[record_id] = record
+    conflicts = [display[record_id] for record_id in sorted(display)]
+    return (
+        working_records,
+        sorted(new_ids),
+        sorted(existing_pending),
+        suppressed,
+        conflicts,
+    )
+
+
+def _render_session_block(conflicts, definition):
+    if not conflicts:
+        return ""
+    messages = definition.get("messages", {})
+    header_template = messages.get(
+        "session_block_header", "### 冲突 {index} · {type} · {confidence}"
+    )
+    field_templates = messages.get("session_block_fields", {})
+    blocks_text = []
+    for index, record in enumerate(conflicts, 1):
+        new_side = record["new_side"]
+        old_side = record["old_side"]
+        new_desc = "%s：%s#%s「%s」" % (
+            record["id"],
+            new_side["path"],
+            new_side["location"],
+            new_side["quote"],
+        )
+        old_desc = "%s#%s「%s」" % (
+            old_side["path"],
+            old_side["location"],
+            old_side["quote"],
+        )
+        evidence = "、".join(record.get("evidence") or []) or "无"
+        header = (
+            header_template.replace("{index}", str(index))
+            .replace("{type}", record["type"])
+            .replace("{confidence}", record["confidence"])
+        )
+        lines = [header]
+        for field_name, template in field_templates.items():
+            line = template
+            if field_name == "本次":
+                line = line.replace("{new_desc}", new_desc)
+            elif field_name == "已有":
+                line = line.replace("{old_desc}", old_desc)
+            elif field_name == "依据":
+                line = line.replace("{evidence}", evidence)
+            lines.append(line)
+        blocks_text.append("\n".join(lines))
+    return "\n\n".join(blocks_text)
+
+
+def _validate_judgments_document(document):
+    if (
+        not isinstance(document, dict)
+        or set(document.keys()) != {"judgments"}
+        or not isinstance(document.get("judgments"), list)
+    ):
+        raise ConflictCliError(
+            "invalid_input",
+            "判定 JSON 顶层必须恰好包含 judgments 数组",
+            exit_code=2,
+        )
+
+
+def _run_judged_check(
+    args, definition, conflict_file, items, candidates, judgments_document
+):
+    valid_judgments, warning_entries = _inspect_judgments(
+        judgments_document["judgments"], definition
+    )
+    matched_positions = _match_judgments(
+        valid_judgments, candidates, definition, warning_entries
+    )
+    specs = _judged_specs(candidates, matched_positions, definition)
+    operation = _operation_record(args)
+    (
+        working_records,
+        new_ids,
+        existing_pending,
+        suppressed,
+        conflicts,
+    ) = _merge_judged_records(
+        specs, conflict_file, conflict_file.project, operation, definition
+    )
+    need_write = (not conflict_file.exists) or bool(new_ids)
+    file_created = False
+    if need_write:
+        conflict_data = {
+            "version": conflict_file.version,
+            "project": conflict_file.project,
+            "records": working_records,
+        }
+        result = conflict_store.write_conflict_file(
+            args.root,
+            conflict_data,
+            project=conflict_file.project,
+            definition=definition,
+            dry_run=bool(args.dry_run),
+        )
+        file_created = bool(result.get("file_created")) and not args.dry_run
+    compared_count = len(items)
+    messages = definition.get("messages", {})
+    if conflicts:
+        receipt = None
+    else:
+        receipt = (
+            messages.get("no_conflict", {}).get(
+                "kb", "已比对：与知识库无冲突（比对 {count} 个对象）"
+            ).replace("{count}", str(compared_count))
+        )
+    session_block = _render_session_block(conflicts, definition)
+    data = {
+        "mode": "judged",
+        "dry_run": bool(args.dry_run),
+        "project": conflict_file.project,
+        "operation": args.operation,
+        "compared_count": compared_count,
+        "file_created": file_created,
+        "new_ids": new_ids,
+        "existing_pending": existing_pending,
+        "suppressed": suppressed,
+        "conflicts": conflicts,
+        "session_block": session_block,
+        "receipt": receipt,
+    }
+    warnings = [
+        message
+        for _, message in sorted(warning_entries, key=lambda entry: entry[0])
+    ]
+    return _emit_success(data, warnings=warnings)
+
+
+# --------------------------------------------------------------------------- #
+# check 入口
+# --------------------------------------------------------------------------- #
+
+
+def _run_check(args):
+    global _ACTIVE_DEFINITION
+    definition = conflict_store.load_definition()
+    previous = _ACTIVE_DEFINITION
+    _ACTIVE_DEFINITION = definition
+    try:
+        return _run_check_loaded(args, definition)
+    finally:
+        _ACTIVE_DEFINITION = previous
+
+
+def _run_check_loaded(args, definition):
+    operations = definition.get("operations", {})
+    kb_operations = tuple(operations.get("kb", ()))
+    if args.operation not in kb_operations:
+        raise ConflictCliError(
+            "unknown_operation", "未知 operation：%r" % args.operation, exit_code=2
+        )
+
+    conflict_file = conflict_store.read_conflict_file(
+        args.root, project=args.project, definition=definition
+    )
+    document = _load_input_document(args.input)
+    items = _validate_items(document)
+    judgments_document = None
+    if args.judgments is not None:
+        judgments_document = _load_input_document(args.judgments)
+        _validate_judgments_document(judgments_document)
+
+    matching = definition.get("matching", {})
+    hard_attributes = tuple(matching.get("hard_attributes", ()))
+    known_statuses = _known_status_values()
+
+    candidates = []
+    if items:
+        index = _KbIndex(os.path.realpath(args.root), definition)
+        for item in items:
+            candidates.extend(
+                _candidates_for_item(
+                    index,
+                    item,
+                    conflict_file.project,
+                    definition,
+                    hard_attributes,
+                    known_statuses,
+                )
+            )
+
+    if args.judgments is not None:
+        return _run_judged_check(
+            args,
+            definition,
+            conflict_file,
+            items,
+            candidates,
+            judgments_document,
+        )
+
+    data = {
+        "mode": "candidates",
+        "dry_run": bool(args.dry_run),
+        "project": conflict_file.project,
+        "operation": args.operation,
+        "compared_count": len(items),
+        "candidates": candidates,
+    }
+    return _emit_success(data)
+
+
+def main(argv=None):
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+        if args.command == "check":
+            return _run_check(args)
+        raise ConflictCliError(
+            "unknown_operation", "未知子命令：%r" % args.command, exit_code=2
+        )
+    except _HelpRequested as exc:
+        return _emit_success({"help": exc.text})
+    except ConflictCliError as exc:
+        return _emit_failure(exc.code, exc.message, exc.exit_code)
+    except conflict_store.ConflictStoreError as exc:
+        return _emit_failure(exc.code, exc.message, _store_error_exit(exc.code))
+    except journal.JournalError as exc:
+        code, exit_code = _journal_error_mapping(exc.code)
+        return _emit_failure(code, exc.message, exit_code)
+    except (ValueError, TypeError) as exc:
+        return _emit_failure("invalid_input", str(exc), 2)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+        if code == 0:
+            return 0
+        return _emit_failure("invalid_arguments", "参数解析失败", code or 2)
+    except Exception as exc:  # 未预期异常：不泄漏栈或数据内容
+        return _emit_failure(
+            "internal_error", "内部错误（%s）" % type(exc).__name__, 2
+        )
+
+
+if __name__ == "__main__":
+    sys.exit(main())
