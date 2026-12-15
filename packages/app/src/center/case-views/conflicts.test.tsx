@@ -1,0 +1,484 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { createSignal } from "solid-js"
+import { render } from "solid-js/web"
+import type { JSX } from "solid-js"
+import type { LoadFileContent } from "@/center/file-content"
+import type { 冲突记录 } from "@/project/conflict-file"
+import { Conflicts } from "./conflicts"
+
+/**
+ * 中栏「冲突」清单页组件测试（026 T015）。
+ * 口径：`contracts/conflict-ui.md` §4、`contracts/conflict-definition.json`。
+ *
+ * 纪律：节点「不存在」用布尔比较并先立 host 在文档里（`#013-12`）；
+ * mount 记账并在 `afterEach` 卸载（`#005-03`）；零结果先等回包落地再断言（`#005-47`）；
+ * className 切集合再判（`#006-22`）；断言只钉固定文案 / 结构化字段 / 状态与调用（`#005-18`）。
+ */
+
+const 挂载清理: Array<() => void> = []
+afterEach(() => {
+  while (挂载清理.length > 0) 挂载清理.pop()!()
+  document.body.innerHTML = ""
+})
+
+function 挂(element: () => JSX.Element): HTMLElement {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const dispose = render(element, host)
+  挂载清理.push(() => {
+    dispose()
+    host.remove()
+  })
+  return host
+}
+
+async function 等(条件: () => boolean, 说明 = "条件始终没成立") {
+  for (let i = 0; i < 100; i += 1) {
+    if (条件()) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error(`等超时：${说明}`)
+}
+
+const 类集 = (元素: Element | null | undefined): string[] => {
+  const 类串 = 元素?.getAttribute("class") ?? ""
+  return 类串.split(/\s+/).filter(Boolean)
+}
+
+const 编号 = (n: number): string => `cf-${n.toString(16).padStart(16, "0")}`
+
+const 记录 = (覆盖: Partial<冲突记录> = {}): 冲突记录 =>
+  ({
+    id: 编号(1),
+    key: "person:P001|状态|台账/人员台账.md#P001|P001 状态=嫌疑人|张三（P001）不涉案",
+    status: "待处理",
+    type: "结论矛盾",
+    confidence: "须处理",
+    new_side: { path: "研判/人员研判报告.md", location: "结论", quote: "张三（P001）不涉案" },
+    old_side: { path: "台账/人员台账.md", location: "P001", quote: "P001 状态=嫌疑人" },
+    evidence: ["Z-017", "M-023"],
+    discovered_at: "2026-12-15T10:30:00+08:00",
+    operation: { kind: "person_report", label: "人员研判报告生成确认", session_id: null },
+    fingerprint: `sha256:${"a".repeat(64)}`,
+    resolution: null,
+    ...覆盖,
+  }) as 冲突记录
+
+const 待核实记录 = (n: number, 覆盖: Partial<冲突记录> = {}): 冲突记录 =>
+  记录({
+    id: 编号(n),
+    status: "待核实",
+    resolution: { choice: "暂存待核实", date: "2026-12-15", operator: "甲民警", note: "" },
+    ...覆盖,
+  })
+
+const 已处理记录 = (n: number, 覆盖: Partial<冲突记录> = {}): 冲突记录 =>
+  记录({
+    id: 编号(n),
+    status: "已处理",
+    resolution: { choice: "以旧为准", date: "2026-12-16", operator: "张警官", note: "按台账保留" },
+    ...覆盖,
+  })
+
+const 冲突文件 = (records: unknown[]): string =>
+  JSON.stringify({ version: 1, project: "case-001", records })
+
+const 文本读 = (内容: string | undefined): LoadFileContent => async () =>
+  内容 === undefined ? undefined : { type: "text", content: 内容 }
+
+const 挂清单 = (输入: {
+  projectId?: () => string
+  读文件?: LoadFileContent
+  去会话?: (文本: string, sessionId?: string | null) => void
+}) =>
+  挂(() => (
+    <Conflicts
+      projectId={输入.projectId ? 输入.projectId() : "case-001"}
+      读文件={输入.读文件}
+      去会话={输入.去会话}
+    />
+  ))
+
+const 组内行号 = (host: HTMLElement, 组名: string): string[] =>
+  Array.from(host.querySelectorAll(`[data-slot='case-conflicts-group'][data-group='${组名}'] [data-slot='case-conflict-item']`)).map(
+    (元素) => 元素.getAttribute("data-conflict-id") ?? "",
+  )
+
+const 行 = (host: HTMLElement, id: string): HTMLElement => {
+  const 元素 = host.querySelector<HTMLElement>(`[data-slot='case-conflict-item'][data-conflict-id='${id}']`)
+  if (元素 === null) throw new Error(`找不到冲突行 ${id}`)
+  return 元素
+}
+
+const 选项元素 = (行元素: HTMLElement): HTMLButtonElement[] =>
+  Array.from(行元素.querySelectorAll<HTMLButtonElement>("[data-slot='case-conflict-option']"))
+
+describe("冲突清单 · 三组与排序（FR-027）", () => {
+  test("FR-027：按 待处理 / 待核实 / 已处理 三组展示，各回各组", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1) }),
+          待核实记录(2),
+          已处理记录(3),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1 && 组内行号(host, "待核实").length === 1 && 组内行号(host, "已处理").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    expect(组内行号(host, "待处理")).toEqual([编号(1)])
+    expect(组内行号(host, "待核实")).toEqual([编号(2)])
+    expect(组内行号(host, "已处理")).toEqual([编号(3)])
+    expect(host.querySelectorAll("[data-slot='case-conflicts-group']").length).toBe(3)
+  })
+
+  test("FR-027：待处理组内按 须处理 → 建议复核 → 重复，同档按 id 升序；其余按 id 升序", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(10), confidence: "重复", type: "重复" }),
+          记录({ id: 编号(3), confidence: "建议复核" }),
+          记录({ id: 编号(9), confidence: "须处理" }),
+          记录({ id: 编号(2), confidence: "须处理" }),
+          记录({ id: 编号(7), confidence: "重复", type: "重复" }),
+          待核实记录(12),
+          待核实记录(5),
+          已处理记录(11),
+          已处理记录(4),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 5)
+    expect(document.body.contains(host)).toBe(true)
+    expect(组内行号(host, "待处理")).toEqual([编号(2), 编号(9), 编号(3), 编号(7), 编号(10)])
+    expect(组内行号(host, "待核实")).toEqual([编号(5), 编号(12)])
+    expect(组内行号(host, "已处理")).toEqual([编号(4), 编号(11)])
+  })
+})
+
+describe("冲突清单 · 四要素与选项（FR-027）", () => {
+  test("FR-027：每条显示本次写的 / 之前记的 / 依据 / 处理选项 四要素与值", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({
+            id: 编号(1),
+            new_side: { path: "研判/05-人员研判报告.md", location: "结论", quote: "张三（P001）不涉案" },
+            old_side: { path: "台账/人员台账.md", location: "P001", quote: "P001 状态=嫌疑人" },
+            evidence: ["Z-017", "M-023"],
+          }),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    const 条 = 行(host, 编号(1))
+    expect(条.textContent).toContain("本次写的")
+    expect(条.textContent).toContain("之前记的")
+    expect(条.textContent).toContain("依据")
+    expect(条.textContent).toContain("处理选项")
+    expect(条.querySelector("[data-slot='case-conflict-new-ref']")!.textContent).toBe("研判/05-人员研判报告.md#结论")
+    expect(条.querySelector("[data-slot='case-conflict-new-quote']")!.textContent).toBe("张三（P001）不涉案")
+    expect(条.querySelector("[data-slot='case-conflict-old-ref']")!.textContent).toBe("台账/人员台账.md#P001")
+    expect(条.querySelector("[data-slot='case-conflict-old-quote']")!.textContent).toBe("P001 状态=嫌疑人")
+    expect(条.querySelector("[data-slot='case-conflict-evidence']")!.textContent).toBe("Z-017、M-023")
+  })
+
+  test("FR-027：显示冲突编号、类型、置信分级", async () => {
+    const host = 挂清单({
+      读文件: 文本读(冲突文件([记录({ id: 编号(1), type: "硬冲突", confidence: "须处理" })])),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    const 条 = 行(host, 编号(1))
+    expect(条.textContent).toContain(编号(1))
+    expect(条.textContent).toContain("硬冲突")
+    expect(条.textContent).toContain("须处理")
+    expect(条.getAttribute("data-type")).toBe("硬冲突")
+    expect(条.getAttribute("data-confidence")).toBe("须处理")
+  })
+
+  test("FR-027：依据为空数组时显示无依据占位，不编造依据", async () => {
+    const host = 挂清单({
+      读文件: 文本读(冲突文件([记录({ id: 编号(1), evidence: [] })])),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    const 依据 = 行(host, 编号(1)).querySelector("[data-slot='case-conflict-evidence']")!
+    expect(依据.textContent).toBe("无依据")
+  })
+
+  test("FR-027：处理选项为四个固定文案（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突（记误报））", async () => {
+    const host = 挂清单({ 读文件: 文本读(冲突文件([记录({ id: 编号(1) })])) })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    const 文案 = 选项元素(行(host, 编号(1))).map((按钮) => 按钮.textContent)
+    expect(文案).toEqual(["① 以新为准", "② 以旧为准", "③ 暂存待核实", "④ 非冲突（记误报）"])
+  })
+})
+
+describe("冲突清单 · 标记与分组归属（FR-025）", () => {
+  test("FR-025：建议复核归「待处理」组并标固定标签「建议复核」", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1), confidence: "建议复核" }),
+          待核实记录(2),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    expect(组内行号(host, "待处理")).toEqual([编号(1)])
+    const 标记 = 行(host, 编号(1)).querySelector("[data-slot='case-conflict-flag-review']")
+    expect(标记 !== null).toBe(true)
+    expect(标记!.textContent).toBe("建议复核")
+  })
+
+  test("FR-025：重复记录标「低优先」提示", async () => {
+    const host = 挂清单({
+      读文件: 文本读(冲突文件([记录({ id: 编号(1), type: "重复", confidence: "重复" })])),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    const 标记 = 行(host, 编号(1)).querySelector("[data-slot='case-conflict-flag-low-priority']")
+    expect(标记 !== null).toBe(true)
+    expect(标记!.textContent).toBe("低优先")
+  })
+
+  test("FR-025：待核实单列一组，不混入待处理组", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1) }),
+          待核实记录(2),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "待核实").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    expect(组内行号(host, "待处理")).toEqual([编号(1)])
+    expect(组内行号(host, "待核实")).toEqual([编号(2)])
+    expect(行(host, 编号(2)).querySelector("[data-slot='case-conflict-flag-review']") === null).toBe(true)
+  })
+})
+
+describe("冲突清单 · 选择状态与批量入口（FR-027 → FR-049 入口口径）", () => {
+  test("FR-027：待处理 / 待核实行四选项无默认选中", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1) }),
+          待核实记录(2),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1 && 组内行号(host, "待核实").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    for (const id of [编号(1), 编号(2)]) {
+      const 按钮们 = 选项元素(行(host, id))
+      expect(按钮们.length).toBe(4)
+      for (const 按钮 of 按钮们) expect(按钮.getAttribute("data-selected")).toBe("false")
+    }
+  })
+
+  test("FR-027：点击某条选项只选中该条该选项，其余保持未选", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1) }),
+          记录({ id: 编号(2) }),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 2)
+    const 按钮们 = 选项元素(行(host, 编号(1)))
+    按钮们[1]?.click()
+    expect(按钮们.map((按钮) => 按钮.getAttribute("data-selected"))).toEqual(["false", "true", "false", "false"])
+    expect(选项元素(行(host, 编号(2))).every((按钮) => 按钮.getAttribute("data-selected") === "false")).toBe(true)
+  })
+
+  test("FR-027：提供批量入口「全部选①（以新为准）」，点击后所有未处理行选中①且不设默认", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1) }),
+          待核实记录(2),
+          已处理记录(3),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "已处理").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    const 批量 = host.querySelector<HTMLButtonElement>("[data-slot='case-conflicts-select-all-first']")
+    expect(批量 !== null).toBe(true)
+    expect(批量!.textContent).toBe("全部选①（以新为准）")
+    // 批量前无默认选中
+    for (const 按钮 of 选项元素(行(host, 编号(1)))) expect(按钮.getAttribute("data-selected")).toBe("false")
+    for (const 按钮 of 选项元素(行(host, 编号(2)))) expect(按钮.getAttribute("data-selected")).toBe("false")
+
+    批量!.click()
+    for (const id of [编号(1), 编号(2)]) {
+      expect(选项元素(行(host, id)).map((按钮) => 按钮.getAttribute("data-selected"))).toEqual([
+        "true",
+        "false",
+        "false",
+        "false",
+      ])
+    }
+    // 已处理行保留原选择（②），不被批量改写
+    expect(选项元素(行(host, 编号(3))).map((按钮) => 按钮.getAttribute("data-selected"))).toEqual([
+      "false",
+      "true",
+      "false",
+      "false",
+    ])
+  })
+})
+
+describe("冲突清单 · 已处理结果回看（FR-027）", () => {
+  test("FR-027：已处理行显示 resolution 的 choice/date/operator/note 并回看四选项与四要素", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          已处理记录(1, {
+            resolution: { choice: "非冲突", date: "2026-12-18", operator: "李警官", note: "误报，指纹留存" },
+          }),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "已处理").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    const 条 = 行(host, 编号(1))
+    const 结果 = 条.querySelector("[data-slot='case-conflict-resolution']")
+    expect(结果 !== null).toBe(true)
+    expect(结果!.textContent).toContain("非冲突")
+    expect(结果!.textContent).toContain("2026-12-18")
+    expect(结果!.textContent).toContain("李警官")
+    expect(结果!.textContent).toContain("误报，指纹留存")
+    expect(条.textContent).toContain("本次写的")
+    expect(选项元素(条).map((按钮) => 按钮.textContent)).toEqual([
+      "① 以新为准",
+      "② 以旧为准",
+      "③ 暂存待核实",
+      "④ 非冲突（记误报）",
+    ])
+    expect(选项元素(条).map((按钮) => 按钮.getAttribute("data-selected"))).toEqual([
+      "false",
+      "false",
+      "false",
+      "true",
+    ])
+  })
+
+  test("FR-027：每条记录都提供「去会话处理」按钮", async () => {
+    const host = 挂清单({
+      读文件: 文本读(
+        冲突文件([
+          记录({ id: 编号(1) }),
+          待核实记录(2),
+          已处理记录(3),
+        ]),
+      ),
+    })
+    await 等(() => 组内行号(host, "已处理").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    const 按钮们 = host.querySelectorAll("[data-slot='case-conflict-go-session']")
+    expect(按钮们.length).toBe(3)
+    for (const 按钮 of Array.from(按钮们)) expect(按钮.textContent).toBe("去会话处理")
+  })
+})
+
+describe("冲突清单 · 空态 / 读取失败 / 加载态（FR-046）", () => {
+  test("FR-046：合法空文件（records: []）显示空状态，不显示「读取失败」", async () => {
+    const host = 挂清单({ 读文件: 文本读(冲突文件([])) })
+    await 等(() => host.querySelector("[data-slot='case-conflicts-empty']") !== null)
+    expect(document.body.contains(host)).toBe(true)
+    expect(host.querySelector("[data-slot='case-conflicts-error']") === null).toBe(true)
+    expect(host.textContent?.includes("读取失败")).toBe(false)
+    expect(host.querySelectorAll("[data-slot='case-conflict-item']").length).toBe(0)
+  })
+
+  test("FR-046：加载中不显示「读取失败」也不显示空状态", async () => {
+    let 回包: ((内容: string) => void) | undefined
+    const 读文件: LoadFileContent = () =>
+      new Promise((resolve) => {
+        回包 = (内容) => resolve({ type: "text", content: 内容 })
+      })
+    const host = 挂清单({ 读文件 })
+    await 等(() => 回包 !== undefined)
+    expect(document.body.contains(host)).toBe(true)
+    expect(host.querySelector("[data-slot='case-conflicts-error']") === null).toBe(true)
+    expect(host.querySelector("[data-slot='case-conflicts-empty']") === null).toBe(true)
+    回包!(冲突文件([]))
+    await 等(() => host.querySelector("[data-slot='case-conflicts-empty']") !== null)
+  })
+
+  test("FR-046：文件缺失（undefined）⇒ 读取失败，不显示空清单", async () => {
+    const host = 挂清单({ 读文件: 文本读(undefined) })
+    await 等(() => host.querySelector("[data-slot='case-conflicts-error']") !== null)
+    expect(document.body.contains(host)).toBe(true)
+    const 错误 = host.querySelector("[data-slot='case-conflicts-error']")!
+    expect(错误.textContent).toBe("读取失败")
+    expect(类集(错误)).toContain("text-v2-state-fg-danger")
+    expect(host.querySelector("[data-slot='case-conflicts-empty']") === null).toBe(true)
+    expect(host.querySelectorAll("[data-slot='case-conflict-item']").length).toBe(0)
+  })
+
+  test("FR-046：非法 JSON ⇒ 读取失败", async () => {
+    const host = 挂清单({ 读文件: 文本读("{not json") })
+    await 等(() => host.querySelector("[data-slot='case-conflicts-error']") !== null)
+    expect(document.body.contains(host)).toBe(true)
+    expect(host.querySelector("[data-slot='case-conflicts-error']")!.textContent).toBe("读取失败")
+    expect(host.querySelector("[data-slot='case-conflicts-empty']") === null).toBe(true)
+  })
+
+  test("FR-046：结构/版本损坏 ⇒ 读取失败，不展示部分记录", async () => {
+    const host = 挂清单({
+      读文件: 文本读(JSON.stringify({ version: 2, project: "case-001", records: [记录({ id: 编号(1) })] })),
+    })
+    await 等(() => host.querySelector("[data-slot='case-conflicts-error']") !== null)
+    expect(document.body.contains(host)).toBe(true)
+    expect(host.querySelector("[data-slot='case-conflicts-error']")!.textContent).toBe("读取失败")
+    expect(host.querySelectorAll("[data-slot='case-conflict-item']").length).toBe(0)
+  })
+})
+
+describe("冲突清单 · 竞态、项目切换与提醒独立（FR-045、FR-048）", () => {
+  test("FR-045：切换项目时旧项目迟到回包不覆盖新项目，且读取的是 .conflicts.json", async () => {
+    const [项目, set项目] = createSignal("项目-旧")
+    const 收到路径: string[] = []
+    const 待回: Array<(内容: string) => void> = []
+    const 读文件: LoadFileContent = (path) => {
+      收到路径.push(path)
+      return new Promise((resolve) => {
+        待回.push((内容) => resolve({ type: "text", content: 内容 }))
+      })
+    }
+    const host = 挂(() => (
+      <Conflicts projectId={项目()} 读文件={读文件} />
+    ))
+    await 等(() => 待回.length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    expect(收到路径).toEqual([".conflicts.json"])
+
+    set项目("项目-新")
+    await 等(() => 待回.length === 2)
+
+    待回[1]?.(冲突文件([记录({ id: 编号(2) })]))
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    expect(组内行号(host, "待处理")).toEqual([编号(2)])
+
+    待回[0]?.(冲突文件([记录({ id: 编号(1) })]))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(组内行号(host, "待处理")).toEqual([编号(2)])
+  })
+
+  test("FR-048：冲突清单不混入提醒记录/空态，不依赖提醒 API", async () => {
+    const host = 挂清单({
+      读文件: 文本读(冲突文件([记录({ id: 编号(1) })])),
+    })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    expect(host.querySelector("[data-slot='alert-row']") === null).toBe(true)
+    expect(host.querySelector("[data-slot='alerts-empty']") === null).toBe(true)
+    expect(host.textContent?.includes("没有提醒")).toBe(false)
+    expect(host.querySelector("[data-component='alerts']") === null).toBe(true)
+  })
+})

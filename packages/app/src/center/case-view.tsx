@@ -1,10 +1,12 @@
 import { Show, type JSX } from "solid-js"
 import { createCaseAlertsApi, type CaseAlertsApi } from "../project/case-alerts-api"
 import { createCaseTemplateApi, type CaseTemplateApi } from "../project/case-template-api"
+import type { LoadFileContent } from "./file-content"
 import type { CaseDetailApi, 图节点 } from "./case-detail-api"
 import { 案件伪路径, 解析案件路径, type 案件视图, type 案件路径 } from "./case-route"
 import { Alerts } from "./case-views/alerts"
 import { CardTemplates } from "./case-views/card-templates"
+import { Conflicts } from "./case-views/conflicts"
 import { EntityProfile } from "./case-views/entity-profile"
 import { Graph } from "./case-views/graph"
 import { MaterialFacts } from "./case-views/material-facts"
@@ -31,6 +33,10 @@ export interface CaseViewProps {
   readonly 提醒api?: CaseAlertsApi
   /** 模板页的取数客户端：与 `提醒api` 同理，按需建，不把写能力塞进只读视图的 api。 */
   readonly 模板api?: CaseTemplateApi
+  /** 冲突清单页读取 `.conflicts.json`（测试可注入；生产默认 `LOAD_PROJECT_FILE`）。 */
+  readonly 读文件?: LoadFileContent
+  /** 「去会话处理」出口（T016 接线；测试可注入）。 */
+  readonly 去会话?: (文本: string, sessionId?: string | null) => void
 }
 
 /**
@@ -56,22 +62,32 @@ export function CaseView(props: CaseViewProps): JSX.Element {
       >
         {(路径) => (
           <Show
-            when={props.api}
+            when={路径().view === "conflicts"}
             fallback={
-              <p data-slot="case-view-not-wired" class="p-3 text-[13px] text-v2-text-text-muted">
-                案件视图未接入
-              </p>
+              <Show
+                when={props.api}
+                fallback={
+                  <p data-slot="case-view-not-wired" class="p-3 text-[13px] text-v2-text-text-muted">
+                    案件视图未接入
+                  </p>
+                }
+              >
+                {(api) =>
+                  视图(
+                    路径(),
+                    api(),
+                    props.open,
+                    () => props.提醒api ?? (默认提醒api ??= createCaseAlertsApi()),
+                    () => props.模板api ?? (默认模板api ??= createCaseTemplateApi()),
+                    props.读文件,
+                    props.去会话,
+                  )
+                }
+              </Show>
             }
           >
-            {(api) =>
-              视图(
-                路径(),
-                api(),
-                props.open,
-                () => props.提醒api ?? (默认提醒api ??= createCaseAlertsApi()),
-                () => props.模板api ?? (默认模板api ??= createCaseTemplateApi()),
-              )
-            }
+            {/* 冲突清单直读 `.conflicts.json`，不要求、也不依赖 `CaseDetailApi`（FR-045）。 */}
+            <Conflicts projectId={路径().projectId} 读文件={props.读文件} 去会话={props.去会话} />
           </Show>
         )}
       </Show>
@@ -85,6 +101,8 @@ function 视图(
   open: CaseViewProps["open"],
   提醒api: () => CaseAlertsApi,
   模板api: () => CaseTemplateApi,
+  读文件: CaseViewProps["读文件"],
+  去会话: CaseViewProps["去会话"],
 ): JSX.Element {
   /** 同一实体换视图：arg 一律是实体 id；标题由点按钮的那一层给。 */
   const 跳到 = (view: 案件视图, title: string) =>
@@ -129,6 +147,9 @@ function 视图(
     case "alerts":
       // `arg` 这一支固定是 `"all"`（本版只有「按项目」一个范围），不校验内容。
       return <Alerts projectId={路径.projectId} api={api} 提醒api={提醒api()} />
+    case "conflicts":
+      // 实际由外层在 `Show when={props.api}` 之前处理；这里保留穷尽分支，不依赖 api。
+      return <Conflicts projectId={路径.projectId} 读文件={读文件} 去会话={去会话} />
     case "templates":
       // `arg` 这一支固定是 `"all"`（本版只有「本项目全部模板」一个范围），不校验内容。
       return <CardTemplates projectId={路径.projectId} api={模板api()} />

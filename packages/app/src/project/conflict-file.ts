@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js"
 import type { LoadFileContent } from "@/center/file-content"
-import { 案件伪路径, type 案件视图 } from "@/center/case-route"
+import { 案件伪路径 } from "@/center/case-route"
 
 /**
  * `.conflicts.json` 的前端读取 / 校验 / 计数 / 路径 / 变更信号（026-Knowledge-Conflict）。
@@ -263,9 +263,7 @@ export function 冲突计数(records: readonly 冲突记录[]): number {
 
 /** 中栏「冲突」清单页伪路径；唯一构造器是 `案件伪路径`，不手拼 `case://`。 */
 export function 冲突路径(projectId: string): string {
-  // T015 会把 "conflicts" 加入 `case-route.ts` 的视图表；在那之前此断言只用于通过类型检查，
-  // 运行时 `案件伪路径` 原样拼接。
-  return 案件伪路径({ projectId, view: "conflicts" as unknown as 案件视图, arg: "all" })
+  return 案件伪路径({ projectId, view: "conflicts", arg: "all" })
 }
 
 /**

@@ -221,4 +221,104 @@ describe("案件视图外壳", () => {
     await 等(() => host.querySelectorAll("[data-slot='card-templates-title']").length === 1)
     expect(host.querySelector("[data-slot='card-templates-title']")!.textContent).toContain("卡片模板")
   })
+
+  test("冲突路径 ⇒ 不提供 CaseDetailApi 也能渲染冲突清单（FR-045/FR-027）", async () => {
+    const 文件 = JSON.stringify({
+      version: 1,
+      project: "case-001",
+      records: [
+        {
+          id: "cf-0000000000000001",
+          key: "person:P001|状态|台账/人员台账.md#P001|P001 状态=嫌疑人|张三不涉案",
+          status: "待处理",
+          type: "结论矛盾",
+          confidence: "须处理",
+          new_side: { path: "研判/人员研判报告.md", location: "结论", quote: "张三不涉案" },
+          old_side: { path: "台账/人员台账.md", location: "P001", quote: "P001 状态=嫌疑人" },
+          evidence: ["Z-017"],
+          discovered_at: "2026-12-15T10:30:00+08:00",
+          operation: { kind: "person_report", label: "人员研判报告生成确认", session_id: null },
+          fingerprint: `sha256:${"a".repeat(64)}`,
+          resolution: null,
+        },
+      ],
+    })
+    const host = mount(() => (
+      <CaseView path="case://p-1/conflicts/all" 读文件={async () => ({ type: "text", content: 文件 })} />
+    ))
+    await 等(() => host.querySelectorAll("[data-slot='case-conflict-item']").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+    expect(host.querySelector("[data-slot='case-view-not-wired']") === null).toBe(true)
+    expect(host.querySelector("[data-component='conflicts']") !== null).toBe(true)
+    expect(host.textContent).toContain("本次写的")
+    expect(host.querySelector("[data-slot='case-conflict-item']")!.getAttribute("data-conflict-id")).toBe(
+      "cf-0000000000000001",
+    )
+  })
+
+  test("冲突路径 ⇒ 不调用 CaseDetailApi，也不调用提醒 API（与提醒页独立；FR-045/FR-048）", async () => {
+    let 详情调用 = 0
+    let 提醒调用 = 0
+    const 计次详情api: CaseDetailApi = {
+      profile: async () => {
+        详情调用 += 1
+        return { kind: "error", message: "不该调用" }
+      },
+      materialFacts: async () => {
+        详情调用 += 1
+        return { kind: "error", message: "不该调用" }
+      },
+      timeline: async () => {
+        详情调用 += 1
+        return { kind: "error", message: "不该调用" }
+      },
+      money: async () => {
+        详情调用 += 1
+        return { kind: "error", message: "不该调用" }
+      },
+      graph: async () => {
+        详情调用 += 1
+        return { kind: "error", message: "不该调用" }
+      },
+      review: async () => {
+        详情调用 += 1
+        return { kind: "error", message: "不该调用" }
+      },
+      trust: async () => {
+        详情调用 += 1
+        return { kind: "error", message: "不该调用" }
+      },
+      confirmFieldAlias: async () => {
+        详情调用 += 1
+        return { kind: "error", message: "不该调用" }
+      },
+    }
+    const 提醒api: CaseAlertsApi = {
+      list: async () => {
+        提醒调用 += 1
+        return { kind: "ok", value: [] }
+      },
+      refresh: async () => {
+        提醒调用 += 1
+        return { kind: "ok", value: { 新建: 0, 提醒: [] } }
+      },
+      markRead: async () => {
+        提醒调用 += 1
+        return { kind: "ok", value: { 已读: 0 } }
+      },
+    }
+    const host = mount(() => (
+      <CaseView
+        path="case://p-1/conflicts/all"
+        api={计次详情api}
+        提醒api={提醒api}
+        读文件={async () => ({ type: "text", content: JSON.stringify({ version: 1, project: "case-001", records: [] }) })}
+      />
+    ))
+    await 等(() => host.querySelector("[data-slot='case-conflicts-empty']") !== null)
+    expect(document.body.contains(host)).toBe(true)
+    expect(详情调用).toBe(0)
+    expect(提醒调用).toBe(0)
+    expect(host.querySelectorAll("[data-slot='alert-row']").length).toBe(0)
+  })
 })

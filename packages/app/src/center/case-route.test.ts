@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { 实体路径 } from "../project/entity-api"
+import { 冲突路径 } from "../project/conflict-file"
 import { 案件伪路径, 是案件路径, 解析案件路径 } from "./case-route"
 
 describe("案件伪路径", () => {
@@ -54,6 +55,11 @@ describe("案件伪路径", () => {
       view: "templates",
       arg: "all",
     })
+  })
+
+  test("冲突清单路径往返：解析案件路径(冲突路径(projectId))", () => {
+    expect(冲突路径("p 1")).toBe("case://p%201/conflicts/all")
+    expect(解析案件路径(冲突路径("p 1"))).toEqual({ projectId: "p 1", view: "conflicts", arg: "all" })
   })
 
   test("非 case:// 一律 undefined", () => {

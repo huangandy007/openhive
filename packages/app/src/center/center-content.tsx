@@ -258,6 +258,7 @@ export function CenterContent(props: ParentProps<CenterContentProps>) {
               <CaseView
                 path={current.path}
                 api={props.caseApi}
+                读文件={props.load}
                 open={(输入, 选项) => {
                   const 本栏 = props.pane ?? 0
                   const 目标栏 =
