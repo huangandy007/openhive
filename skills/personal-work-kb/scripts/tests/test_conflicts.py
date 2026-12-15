@@ -15,6 +15,7 @@ FR-041：薄副本定义读取、规范化（NFKC、去首尾空白、折叠空�
 import builtins
 import contextlib
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -5578,36 +5579,75 @@ class KbConflictDocsTemplatesQueryTest(unittest.TestCase):
                 self.assertEqual(0, queried_new["data"]["total"], queried_new)
 
 
-_T018_RUNTIME_BANNED_ROOTS = frozenset(
+_T018_BANNED_IMPORT_ROOTS = frozenset(
     {
+        # 网络
         "socket",
         "urllib",
+        "urllib2",
+        "urllib3",
         "http",
         "httpx",
         "requests",
         "aiohttp",
         "ftplib",
         "smtplib",
-        "subprocess",
+        "telnetlib",
+        "websocket",
+        "websockets",
+        "paramiko",
+        "client",
+        # 模型 / LLM
         "openai",
         "anthropic",
         "transformers",
+        "torch",
+        "tensorflow",
+        "litellm",
+        "langchain",
+        "ollama",
+        "cohere",
+        "mistralai",
+        "vertexai",
+        "huggingface_hub",
+        "sentence_transformers",
+        "vllm",
+        "llama_cpp",
+        "groq",
+        # 外部命令
+        "subprocess",
+        "pty",
     }
 )
+_T018_RUNTIME_BANNED_ROOTS = _T018_BANNED_IMPORT_ROOTS
 
 
 @contextlib.contextmanager
 def _t018_offline_import_guard():
     real_import = builtins.__import__
+    real_import_module = importlib.import_module
+
+    def blocked(name):
+        root = name.split(".")[0] if isinstance(name, str) else ""
+        return root in _T018_RUNTIME_BANNED_ROOTS
 
     def guarded(name, *args, **kwargs):
-        root = name.split(".")[0] if isinstance(name, str) else ""
-        if root in _T018_RUNTIME_BANNED_ROOTS:
+        if blocked(name):
             raise AssertionError("offline guard blocked import: %s" % name)
         return real_import(name, *args, **kwargs)
 
+    def guarded_import_module(name, package=None):
+        if blocked(name):
+            raise AssertionError(
+                "offline guard blocked importlib.import_module: %s" % name
+            )
+        return real_import_module(name, package)
+
     with mock.patch.object(builtins, "__import__", side_effect=guarded):
-        yield
+        with mock.patch.object(
+            importlib, "import_module", side_effect=guarded_import_module
+        ):
+            yield
 
 
 class T018OfflineDeterminismTest(unittest.TestCase):
@@ -5761,13 +5801,22 @@ class T018OfflineDeterminismTest(unittest.TestCase):
         raw = out.getvalue()
         return code, json.loads(raw), raw
 
-    def test_t018_offline_guard_blocks_import(self):
+    def test_fr050_t018_offline_guard_blocks_import(self):
+        self.assertEqual(_T018_BANNED_IMPORT_ROOTS, _T018_RUNTIME_BANNED_ROOTS)
         with _t018_offline_import_guard():
+            self.assertIsNotNone(importlib.import_module("json"))
             with self.assertRaises(AssertionError) as ctx:
                 builtins.__import__("socket")
-        self.assertIn("socket", str(ctx.exception))
+            self.assertIn("socket", str(ctx.exception))
+            with self.assertRaises(AssertionError) as ctx:
+                importlib.import_module("openai")
+            self.assertIn("openai", str(ctx.exception))
+            with self.assertRaises(AssertionError) as ctx:
+                importlib.import_module("urllib3")
+            self.assertIn("urllib3", str(ctx.exception))
+        self.assertIsNotNone(importlib.import_module("json"))
 
-    def test_t018_candidates_offline_deterministic_two_runs_zero_write(self):
+    def test_fr015_fr050_t018_candidates_offline_deterministic_two_runs_zero_write(self):
         root = self._root("cand")
         self._write_fixture(root)
         input_path = self._write_json(
@@ -5840,7 +5889,7 @@ class T018OfflineDeterminismTest(unittest.TestCase):
             os.path.exists(os.path.join(root, CONFLICTS_NAME))
         )
 
-    def test_t018_hard_conflict_judged_offline_deterministic_two_roots(self):
+    def test_fr016_fr036_fr050_t018_hard_conflict_judged_offline_deterministic_two_roots(self):
         root_a = self._root("a")
         root_b = self._root("b")
         self._write_fixture(root_a)
@@ -5987,7 +6036,7 @@ class T018FaultInjectionTest(unittest.TestCase):
         self.assertEqual([], payload["errors"])
         self.assertNotIn("Traceback", payload["message"])
 
-    def test_t018_corrupt_json_structure_and_version_exit_1_zero_write(self):
+    def test_fr038_t018_corrupt_json_structure_and_version_exit_1_zero_write(self):
         corrupt_cases = {
             "invalid_json": b"{broken",
             "wrong_structure": json.dumps(
@@ -6044,7 +6093,7 @@ class T018FaultInjectionTest(unittest.TestCase):
                 with open(self._conflicts_path(), "rb") as handle:
                     self.assertEqual(raw_bytes, handle.read())
 
-    def test_t018_script_exception_during_check_and_resolve_exit_2(self):
+    def test_fr049_t018_script_exception_during_check_and_resolve_exit_2(self):
         input_path = self._input_path()
         before = self._snapshot()
         with mock.patch(
@@ -6093,7 +6142,7 @@ class T018FaultInjectionTest(unittest.TestCase):
         self.assertIn("RuntimeError", payload["message"])
         self.assertEqual(before, self._snapshot())
 
-    def test_t018_commit_failure_rolls_back_journal_and_exits_4(self):
+    def test_fr041_t018_commit_failure_rolls_back_journal_and_exits_4(self):
         conflict_store.write_conflict_file(
             self.root, valid_data(), project=PROJECT
         )

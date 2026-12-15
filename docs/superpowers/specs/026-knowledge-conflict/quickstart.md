@@ -119,13 +119,13 @@ timeout 300 python -m unittest discover -s scripts/tests -v
 cd packages/app
 timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts \
   src/project/conflict-entry.test.tsx \
+  src/project/conflict-file.test.ts \
   src/center/case-views/conflicts.test.tsx \
   src/center/case-view.test.tsx \
   src/pages/layout-new.test.tsx \
   src/ai-session/session-panel.test.tsx \
   src/ai-session/send-to-session.test.ts
 ```
-
 
 预期：
 
@@ -158,57 +158,64 @@ cd ../personal-work-kb && timeout 300 python -m unittest discover -s scripts/tes
 - 所有命令按实得输出记录；未跑/环境跑不了的写入缺口表；
 - 变异验证按 spec TDD-004 的 11 项逐项做并记录「拆哪一处 → 红哪几条」；真实模型语义判定冒烟单列缺口，不用确定性桩测试冒充。
 
-## 6. T018 实测证据与缺口表（2026-12-15，本机 Windows）
+## 6. T018 实测证据与缺口表（2026-12-15，本机 Windows；含修复轮 1）
 
 以下均为本次实际执行命令与实得输出摘要（工作区 `026-knowledge-conflict`，baseline `1306a40e62`；命令均带 `timeout 300`，未跑 `bun install`）。
 
-### 6.1 两 skill 全量 unittest
+### 6.1 两 skill 全量 unittest（含修复轮 1 重跑）
 
 ```bash
 cd skills/case-staff
 PYTHONIOENCODING=utf-8 timeout 300 python -m unittest discover -s scripts/tests -v
-# 实得：Ran 1018 tests in 64.408s — OK（退出 0）
+# 实得：Ran 1022 tests in 75.249s — OK（退出 0）
 
-cd skills/personal-work-kb
+cd ../personal-work-kb
 PYTHONIOENCODING=utf-8 timeout 300 python -m unittest discover -s scripts/tests -v
-# 实得：Ran 671 tests in 33.640s — OK（退出 0）
+# 实得：Ran 675 tests in 35.321s — OK（退出 0）
 ```
 
-T018 新增用例（均已包含在全量中）：
-- 静态零 LLM / 零网络 / 无外部命令 AST 扫描：专案侧 `scripts/conflicts.py` + `scripts/lib/conflict_store.py` 及本地 import 闭包（含 `validate_case.py`、`lib/tables.py`、`sync_docs.py` 等），KB 侧在 `test_package.py` 扫描 `conflicts.py` + `lib/conflict_store.py` 闭包（含 `journal.py`、`index.py`、`fsops.py` 等）；扫描器自带正/反样本自检（注释/字符串中的禁用词不误报，真实 import 必报）。
-- 断网确定性：运行期 `builtins.__import__` 拦截 socket/urllib/http/httpx/requests/aiohttp/ftplib/smtplib/subprocess/openai/anthropic/transformers；候选期两次运行 stdout 逐字节一致且零写；判定期硬冲突固定 `_now_iso` 后两份独立 root 的 stdout 与 `.conflicts.json` 逐字节一致（金标准独立计算 key/id）。
+T018 新增用例（均已包含在全量中，用例名含 FR-XXX）：
+- 静态零 LLM / 零网络 / 无外部命令 AST 扫描：种子文件先逐一校验存在且为文件（缺失/目录直接失败）；本地 import 闭包解析覆盖绝对 `import a.b` / `from a.b import x`、相对 `from . import x` / `from .mod import x`、包目录与 `__init__.py`（正确定位模块文件、包 `__init__.py`、namespace 目录与包导出名）；任何本地/相对 import 无法解析会收集并显式失败，不静默忽略。断言完整闭包精确集合：专案侧 10 个文件（`scripts/conflicts.py`、`init_case.py`、`sync_docs.py`、`validate_case.py`、`lib/__init__.py`、`lib/conflict_store.py`、`lib/constants.py`、`lib/tables.py`、`lib/blocks.py`、`lib/fingerprint.py`），KB 侧 11 个文件（`scripts/conflicts.py`、`lib/__init__.py`、`lib/blocks.py`、`lib/conflict_store.py`、`lib/constants.py`、`lib/frontmatter.py`、`lib/fsops.py`、`lib/index.py`、`lib/journal.py`、`lib/schema.py`、`lib/tsv.py`）。扫描器合成自检覆盖：种子缺失/非文件报错、相对与包 `__init__.py` 正样本、missing 本地/相对 import 反样本、植入禁用 import、动态导入调用（`importlib.import_module` / `__import__` / `builtins.__import__`）、外部执行（`os.startfile` / `os.posix_spawn` / `os.spawn*`）；注释、字符串、docstring 不误报。
+- 断网确定性与运行期守卫：**本修复轮所谓「断网验证」= Python 运行期 import 守卫（拦截 `builtins.__import__` 与 `importlib.import_module`，禁用根与静态扫描集合同步，含 urllib3/websockets/pty/模型库等，并自检拦截 `socket`/`openai`/`urllib3`、放行 `json`）+ AST 静态扫描闭包；不是操作系统级真断网或抓包。** 候选期两次运行 stdout 逐字节一致且零写；判定期硬冲突固定 `_now_iso` 后两份独立 root 的 stdout 与 `.conflicts.json` 逐字节一致（金标准独立计算 key/id）。
 - 故障注入：损坏 JSON（非法 JSON / 结构错误 / 版本错误）⇒ 退出 1 `conflicts_corrupted`、固定前缀、零写；`check`/`resolve` 注入运行时异常 ⇒ 退出 2 `internal_error`、固定前缀、无 Traceback、零写；提交阶段注入第二文件/第二条目失败 ⇒ 退出 4 `commit_failed`、原文件字节不变、无 `.tmp` 残留、KB 无残留 `.kb-journal.json`。
-- 变异验证（临时改生产源、跑完按字节还原并核对 `restored byte-identical: True`）：
-  1. `skills/case-staff/scripts/conflicts.py` 末尾加 `import socket` ⇒ 静态用例红：`{'scripts\\conflicts.py': ['socket']}`；
-  2. `skills/personal-work-kb/scripts/lib/journal.py`（闭包 helper）末尾加 `import subprocess` ⇒ KB 静态用例红：`{'scripts\\lib\\journal.py': ['subprocess']}`；
-  3. 专案 `_failure_message` 去掉固定前缀 ⇒ 故障注入用例红：`False is not true : 内部错误（RuntimeError）`。
+- 变异 / 对照验证（临时改源、跑完按字节还原并核对 `RESTORED_BYTE_IDENTICAL=True`；`#003-03` 三类结论均为**类①：精确命中目标用例，无连带/空转**）：
+  1. 植入 import（专案）：`skills/case-staff/scripts/conflicts.py` 末尾加 `import urllib3` ⇒ 静态用例红：`{} != {'scripts/conflicts.py': ['urllib3']}`；
+  2. 植入 import（KB）：`skills/personal-work-kb/scripts/lib/journal.py` 末尾加 `import subprocess` ⇒ KB 静态用例红：`{} != {'scripts/lib/journal.py': ['subprocess']}`；
+  3. fail-open 对照 A（未解析本地 import）：KB `scripts/lib/index.py` 末尾加 `from . import t018_missing_mutation_helper` ⇒ KB 静态用例红：`[] != ['scripts/lib/index.py: from . import t018_missing_mutation_helper (alias t018_missing_mutation_helper)']`；
+  4. fail-open 对照 B（预期闭包集合断言）：临时从专案 `_T018_EXPECTED_CLOSURE` 删去 `"scripts/sync_docs.py"` ⇒ 静态用例红：`缺少 []，多出 ['scripts/sync_docs.py']`；
+  5. fail-open 对照 C（删未解析报错）：临时把专案解析器返回值改为 `return found, []` ⇒ 合成 missing 用例红：`5 != 0 : unresolved=[]`。
+  - 首轮已验证据保留：专案末尾植入 `import socket`、KB `journal.py` 植入 `import subprocess`、专案去掉固定前缀（本轮未重复固定前缀探针）。
 
-### 6.2 前端回归（受影响 package）
+### 6.2 前端回归（受影响 package，含修复轮 1 重跑 7 文件）
 
 ```bash
 cd packages/app
 timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts \
-  src/ai-session/session-panel.test.tsx src/ai-session/send-to-session.test.ts \
-  src/center/case-views/conflicts.test.tsx src/project/conflict-entry.test.tsx \
-  src/pages/layout-new.test.tsx src/center/case-view.test.tsx
-# 实得：281 pass / 0 fail / 784 expect() calls / Ran 281 tests across 6 files. [6.79s]
+  src/project/conflict-entry.test.tsx \
+  src/project/conflict-file.test.ts \
+  src/center/case-views/conflicts.test.tsx \
+  src/center/case-view.test.tsx \
+  src/pages/layout-new.test.tsx \
+  src/ai-session/session-panel.test.tsx \
+  src/ai-session/send-to-session.test.ts
+# 实得：339 pass / 0 fail / 870 expect() calls / Ran 339 tests across 7 files. [6.83s]
 ```
 
-### 6.3 仓库根门禁与改动面
+### 6.3 仓库根门禁与改动面（修复轮 1 重跑）
 
 ```bash
 # 仓库根
 timeout 300 bun run typecheck
-# 实得：Tasks: 32 successful, 32 total（Time: 1.704s），退出 0
+# 实得：Tasks: 32 successful, 32 total；Cached: 32 cached, 32 total；Time: 1.452s >>> FULL TURBO，退出 0
 
 timeout 300 bun run lint
-# 实得：Found 7833 warnings and 1 error. Finished in 32.6s on 4493 files；退出 1
-# 唯一 error：packages/session-ui/src/v2/components/prompt-input/index.tsx:173:19
+# 实得：Found 7833 warnings and 1 error. Finished in 33.1s on 4493 files；退出 1
+# 唯一 error（已单独 grep 复核）：packages/session-ui/src/v2/components/prompt-input/index.tsx:173:19
 #   x '0'-prefixed octal literals and octal escape sequences are deprecated
 #   （class 字符串里的 `content-['\200B']`，属既有无关错误，本 feature 未改未修）
 
 timeout 300 bun run lint:openhive
-# 实得：Found 1269 warnings and 0 errors. Finished in 2.4s on 560 files；退出 0
+# 实得：Found 1269 warnings and 0 errors. Finished in 2.5s on 560 files；退出 0
 
 git diff --name-only 1306a40e62..HEAD
 # 实得：67 个文件；无 packages/opencode/**，无 packages/app/src/ai-session/session-panel.tsx，
@@ -221,6 +228,7 @@ git diff --stat bun.lock
 
 | 项 | 状态 | 说明 |
 |---|---|---|
+| 操作系统级真断网 / 抓包断言（US7 Independent Test：断网/抓包确认全过程无外部网络请求） | 未执行（证据缺口） | 本轮断网证据仅 = Python 运行期 import 守卫 + AST 静态扫描闭包，**不是 OS 防火墙/网络命名空间断网，也不是抓包工具实测**；US7 Independent Test 的 OS 级断网/抓包证据仍缺失 |
 | 真栈 + Playwright E2E：冲突横带/清单页、文件变更事件重读、去会话处理与一次性待预填槽 | 未跑 | T016/T017 既有验收缺口；本任务仅跑 `packages/app` 组件/集成用例，不用组件绿冒充真栈绿 |
 | 真实 LLM 语义判定期（`--judgments` 含语义判定） | 未跑 | T018 静态/断网范围只验证零网络候选与硬冲突；真实模型语义判定需模型/网关，单列缺口，不用确定性桩冒充 |
 | 真实 PostgreSQL / 多租户账号 / DB 授权 | 不涉及 | 026 数据落项目根 `.conflicts.json` / `log.md` / 变更日志，无 DB/账号/后端路由改动 |
@@ -228,4 +236,4 @@ git diff --stat bun.lock
 | 官方/仓库 CI | 未跑 | 本机未触发 CI；仅本地门禁 |
 | 根 `bun run lint` 既有 1 error | 未修 | 位于 `packages/session-ui/.../prompt-input/index.tsx:173`，与本 feature 无关且超出 T018 允许改动面；`lint:openhive` 为 0 errors |
 | 真栈手工验收 §4（放 `.conflicts.json`、焦点/会话裁决重读） | 未跑 | 需启动真栈与浏览器；本任务未启动真栈 |
-| 全 feature 11 项 TDD 变异矩阵 | 未重跑 | 本任务仅执行上述 3 项生产脚本变异探针；其余为既有任务证据，不在此重复声称 |
+| 全 feature 11 项 TDD 变异矩阵 | 未重跑 | 本修复轮执行 5 项（2 植入 import + 3 fail-open 对照），首轮另 3 项保留证据；其余为既有任务证据，不在此重复声称 |

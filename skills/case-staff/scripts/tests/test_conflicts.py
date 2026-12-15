@@ -16,6 +16,7 @@ import contextlib
 import copy
 import datetime
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -5801,6 +5802,7 @@ _T018_BANNED_IMPORT_ROOTS = frozenset(
         "socket",
         "urllib",
         "urllib2",
+        "urllib3",
         "http",
         "httpx",
         "requests",
@@ -5824,6 +5826,11 @@ _T018_BANNED_IMPORT_ROOTS = frozenset(
         "cohere",
         "mistralai",
         "vertexai",
+        "huggingface_hub",
+        "sentence_transformers",
+        "vllm",
+        "llama_cpp",
+        "groq",
         # 外部命令
         "subprocess",
         "pty",
@@ -5833,6 +5840,9 @@ _T018_BANNED_OS_ATTRS = frozenset(
     {
         "system",
         "popen",
+        "startfile",
+        "posix_spawn",
+        "posix_spawnp",
         "spawnl",
         "spawnle",
         "spawnlp",
@@ -5851,20 +5861,19 @@ _T018_BANNED_OS_ATTRS = frozenset(
         "execvpe",
     }
 )
-_T018_RUNTIME_BANNED_ROOTS = frozenset(
+_T018_RUNTIME_BANNED_ROOTS = _T018_BANNED_IMPORT_ROOTS
+_T018_EXPECTED_CLOSURE = frozenset(
     {
-        "socket",
-        "urllib",
-        "http",
-        "httpx",
-        "requests",
-        "aiohttp",
-        "ftplib",
-        "smtplib",
-        "subprocess",
-        "openai",
-        "anthropic",
-        "transformers",
+        "scripts/conflicts.py",
+        "scripts/init_case.py",
+        "scripts/lib/__init__.py",
+        "scripts/lib/blocks.py",
+        "scripts/lib/conflict_store.py",
+        "scripts/lib/constants.py",
+        "scripts/lib/fingerprint.py",
+        "scripts/lib/tables.py",
+        "scripts/sync_docs.py",
+        "scripts/validate_case.py",
     }
 )
 
@@ -5911,64 +5920,306 @@ def _t018_external_command_hits(source, filename="<synthetic>"):
     return sorted(hits)
 
 
-def _t018_resolve_local_imports(source, scripts_dir, filename="<synthetic>"):
+def _t018_dynamic_import_hits(source, filename="<synthetic>"):
     tree = ast.parse(source, filename=filename)
-    found = set()
-
-    def add(parts, suffix=None):
-        rel = list(parts)
-        if suffix is not None:
-            rel.append(suffix)
-        if rel and rel[0] == "scripts":
-            rel = rel[1:]
-        if not rel:
-            return
-        candidate = os.path.normpath(os.path.join(scripts_dir, *rel) + ".py")
-        if os.path.isfile(candidate):
-            found.add(candidate)
-
-    def add_bare(parts, suffix=None):
-        rel = list(parts)
-        if suffix is not None:
-            rel.append(suffix)
-        if not rel:
-            return
-        for base in (scripts_dir, os.path.join(scripts_dir, "lib")):
-            candidate = os.path.normpath(os.path.join(base, *rel) + ".py")
-            if os.path.isfile(candidate):
-                found.add(candidate)
-
+    importlib_names = {"importlib"}
+    builtins_names = {"builtins"}
+    import_module_names = set()
+    builtin_import_names = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                parts = alias.name.split(".")
-                if parts[0] in ("scripts", "lib"):
-                    add(parts)
-                else:
-                    add_bare(parts)
+                if alias.name == "importlib" or alias.name.startswith("importlib."):
+                    importlib_names.add(alias.asname or "importlib")
+                elif alias.name == "builtins":
+                    builtins_names.add(alias.asname or "builtins")
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module in ("importlib", "builtins")
+        ):
+            for alias in node.names:
+                if node.module == "importlib" and alias.name == "import_module":
+                    import_module_names.add(alias.asname or "import_module")
+                elif node.module == "builtins" and alias.name == "__import__":
+                    builtin_import_names.add(alias.asname or "__import__")
+    hits = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            if func.id == "__import__":
+                hits.add("__import__")
+            elif func.id in import_module_names:
+                hits.add("importlib.import_module")
+            elif func.id in builtin_import_names:
+                hits.add("builtins.__import__")
+        elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            if (
+                func.attr == "import_module"
+                and func.value.id in importlib_names
+            ):
+                hits.add("importlib.import_module")
+            elif (
+                func.attr == "__import__"
+                and func.value.id in builtins_names
+            ):
+                hits.add("builtins.__import__")
+    return sorted(hits)
+
+
+def _t018_norm_path(path):
+    return os.path.normpath(os.path.abspath(path))
+
+
+def _t018_within(root, path):
+    root_norm = os.path.normcase(_t018_norm_path(root))
+    path_norm = os.path.normcase(_t018_norm_path(path))
+    try:
+        return os.path.commonpath([root_norm, path_norm]) == root_norm
+    except ValueError:
+        return False
+
+
+def _t018_defined_exports(init_path):
+    if not os.path.isfile(init_path):
+        return set()
+    try:
+        with open(init_path, "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read(), filename=init_path)
+    except (OSError, SyntaxError):
+        return set()
+    names = set()
+
+    def add_target(target):
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                add_target(elt)
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                add_target(target)
+        elif isinstance(node, ast.AnnAssign):
+            add_target(node.target)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
         elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _t018_resolve_in_base(scripts_dir, base_dir, parts):
+    base_dir = _t018_norm_path(base_dir)
+    if not os.path.isdir(base_dir) or not _t018_within(scripts_dir, base_dir):
+        return False, None, set()
+    paths = set()
+    base_init = os.path.join(base_dir, "__init__.py")
+    if os.path.isfile(base_init):
+        paths.add(base_init)
+    if not parts:
+        return True, base_dir, paths
+    current = base_dir
+    for index, part in enumerate(parts):
+        if not isinstance(part, str) or not part or part in (".", ".."):
+            return False, None, set()
+        target = os.path.normpath(os.path.join(current, part))
+        last = index == len(parts) - 1
+        if not last:
+            if not os.path.isdir(target):
+                return False, None, set()
+            target_init = os.path.join(target, "__init__.py")
+            if os.path.isfile(target_init):
+                paths.add(target_init)
+            current = target
+            continue
+        module_file = target + ".py"
+        package_init = os.path.join(target, "__init__.py")
+        if os.path.isfile(module_file):
+            paths.add(module_file)
+            return True, None, paths
+        if os.path.isfile(package_init):
+            paths.add(package_init)
+            return True, target, paths
+        if os.path.isdir(target):
+            return True, target, paths
+        return False, None, set()
+    return False, None, set()
+
+
+def _t018_resolve_absolute(scripts_dir, parts):
+    if not parts:
+        return False, None, set(), True
+    if parts[0] == "scripts":
+        if len(parts) == 1:
+            paths = set()
+            init = os.path.join(scripts_dir, "__init__.py")
+            if os.path.isfile(init):
+                paths.add(init)
+            if os.path.isdir(scripts_dir):
+                return True, scripts_dir, paths, True
+            return False, None, set(), True
+        resolved, module_dir, paths = _t018_resolve_in_base(
+            scripts_dir, scripts_dir, parts[1:]
+        )
+        return resolved, module_dir, paths, True
+    if parts[0] == "lib":
+        base = os.path.join(scripts_dir, "lib")
+        rest = [] if len(parts) == 1 else parts[1:]
+        resolved, module_dir, paths = _t018_resolve_in_base(
+            scripts_dir, base, rest
+        )
+        return resolved, module_dir, paths, True
+    bases = (scripts_dir, os.path.join(scripts_dir, "lib"))
+    for base in bases:
+        resolved, module_dir, paths = _t018_resolve_in_base(
+            scripts_dir, base, parts
+        )
+        if resolved:
+            return True, module_dir, paths, True
+    root = parts[0]
+    local_looking = any(
+        os.path.exists(os.path.join(base, root))
+        or os.path.isfile(os.path.join(base, root) + ".py")
+        or os.path.isdir(os.path.join(base, root))
+        for base in bases
+    )
+    return False, None, set(), local_looking
+
+
+def _t018_resolve_relative(scripts_dir, current_file, level, module):
+    base = os.path.dirname(_t018_norm_path(current_file))
+    for _ in range(level - 1):
+        base = os.path.dirname(base)
+    if not os.path.isdir(base) or not _t018_within(scripts_dir, base):
+        return False, None, set()
+    parts = module.split(".") if module else []
+    return _t018_resolve_in_base(scripts_dir, base, parts)
+
+
+def _t018_import_label(node):
+    if isinstance(node, ast.Import):
+        return "import " + ", ".join(alias.name for alias in node.names)
+    dots = "." * node.level
+    module = node.module or ""
+    names = ", ".join(
+        alias.name + (" as " + alias.asname if alias.asname else "")
+        for alias in node.names
+    )
+    return "from %s%s import %s" % (dots, module, names)
+
+
+def _t018_resolve_source_imports(
+    scripts_dir, source, filename, display_path=None
+):
+    scripts_dir = _t018_norm_path(scripts_dir)
+    tree = ast.parse(source, filename=filename)
+    display = display_path or filename
+    found = set()
+    unresolved = []
+
+    def add_paths(paths):
+        for path in paths:
+            if os.path.isfile(path) and _t018_within(scripts_dir, path):
+                found.add(_t018_norm_path(path))
+
+    def check_alias(alias, module_dir, label):
+        if alias.name == "*" or module_dir is None:
+            return
+        resolved, _, paths = _t018_resolve_in_base(
+            scripts_dir, module_dir, [alias.name]
+        )
+        if resolved:
+            add_paths(paths)
+            return
+        exports = _t018_defined_exports(os.path.join(module_dir, "__init__.py"))
+        if alias.name in exports:
+            return
+        unresolved.append(
+            "%s: %s (alias %s)" % (display, label, alias.name)
+        )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            label = _t018_import_label(node)
+            for alias in node.names:
+                parts = alias.name.split(".")
+                resolved, _, paths, local_looking = _t018_resolve_absolute(
+                    scripts_dir, parts
+                )
+                if resolved:
+                    add_paths(paths)
+                elif local_looking:
+                    unresolved.append("%s: %s" % (display, label))
+        elif isinstance(node, ast.ImportFrom):
+            label = _t018_import_label(node)
             if node.level > 0:
-                base = ["lib"]
-                if node.module:
-                    base.extend(node.module.split("."))
-                add(base)
+                resolved, module_dir, paths = _t018_resolve_relative(
+                    scripts_dir, filename, node.level, node.module
+                )
+                if not resolved:
+                    unresolved.append("%s: %s" % (display, label))
+                    continue
+                add_paths(paths)
                 for alias in node.names:
-                    if alias.name != "*":
-                        add(base, alias.name)
+                    check_alias(alias, module_dir, label)
                 continue
             parts = node.module.split(".") if node.module else []
-            if parts and parts[0] in ("scripts", "lib"):
-                add(parts)
-                for alias in node.names:
-                    if alias.name != "*":
-                        add(parts, alias.name)
-            else:
-                if parts:
-                    add_bare(parts)
-                for alias in node.names:
-                    if alias.name != "*":
-                        add_bare(parts, alias.name)
-    return found
+            if not parts:
+                unresolved.append("%s: %s" % (display, label))
+                continue
+            resolved, module_dir, paths, local_looking = _t018_resolve_absolute(
+                scripts_dir, parts
+            )
+            if not resolved:
+                if local_looking or parts[0] in ("scripts", "lib"):
+                    unresolved.append("%s: %s" % (display, label))
+                continue
+            add_paths(paths)
+            for alias in node.names:
+                check_alias(alias, module_dir, label)
+    return found, sorted(unresolved)
+
+
+def _t018_scan_conflict_closure(scripts_dir, seeds):
+    scripts_dir = _t018_norm_path(scripts_dir)
+    validated = []
+    for seed in seeds:
+        seed_path = _t018_norm_path(seed)
+        if not os.path.isfile(seed_path):
+            raise AssertionError("冲突扫描种子不存在或不是文件：%s" % seed_path)
+        if not _t018_within(scripts_dir, seed_path):
+            raise AssertionError("冲突扫描种子不在脚本目录内：%s" % seed_path)
+        validated.append(seed_path)
+    seen = set()
+    stack = list(validated)
+    unresolved = []
+    while stack:
+        path = _t018_norm_path(stack.pop())
+        if path in seen:
+            continue
+        seen.add(path)
+        with open(path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+        display = os.path.relpath(
+            path, os.path.dirname(scripts_dir)
+        ).replace(os.sep, "/")
+        found, entries = _t018_resolve_source_imports(
+            scripts_dir, source, path, display_path=display
+        )
+        unresolved.extend(entries)
+        for target in found:
+            if target not in seen:
+                stack.append(target)
+    return sorted(seen), sorted(unresolved)
 
 
 def _t018_conflict_module_sources():
@@ -5976,86 +6227,188 @@ def _t018_conflict_module_sources():
         os.path.join(_T018_SCRIPTS_DIR, "conflicts.py"),
         os.path.join(_T018_SCRIPTS_DIR, "lib", "conflict_store.py"),
     ]
-    seen = set()
-    stack = list(seeds)
-    while stack:
-        path = os.path.normpath(stack.pop())
-        if path in seen or not os.path.isfile(path):
-            continue
-        seen.add(path)
-        with open(path, "r", encoding="utf-8") as handle:
-            source = handle.read()
-        for target in _t018_resolve_local_imports(
-            source, _T018_SCRIPTS_DIR, filename=path
-        ):
-            if target not in seen:
-                stack.append(target)
-    return sorted(seen)
+    return _t018_scan_conflict_closure(_T018_SCRIPTS_DIR, seeds)
 
 
 @contextlib.contextmanager
 def _t018_offline_import_guard():
     real_import = builtins.__import__
+    real_import_module = importlib.import_module
+
+    def blocked(name):
+        root = name.split(".")[0] if isinstance(name, str) else ""
+        return root in _T018_RUNTIME_BANNED_ROOTS
 
     def guarded(name, *args, **kwargs):
-        root = name.split(".")[0] if isinstance(name, str) else ""
-        if root in _T018_RUNTIME_BANNED_ROOTS:
+        if blocked(name):
             raise AssertionError("offline guard blocked import: %s" % name)
         return real_import(name, *args, **kwargs)
 
+    def guarded_import_module(name, package=None):
+        if blocked(name):
+            raise AssertionError(
+                "offline guard blocked importlib.import_module: %s" % name
+            )
+        return real_import_module(name, package)
+
     with mock.patch.object(builtins, "__import__", side_effect=guarded):
-        yield
+        with mock.patch.object(
+            importlib, "import_module", side_effect=guarded_import_module
+        ):
+            yield
 
 
 class T018ZeroLlmStaticGuardTest(unittest.TestCase):
     """feat 026，T018：冲突脚本零 LLM / 零网络 / 无外部命令静态扫描。"""
 
-    def test_t018_conflict_modules_have_no_banned_imports_or_external_calls(self):
-        sources = _t018_conflict_module_sources()
-        seeds = {
-            os.path.normpath(
-                os.path.join(_T018_SCRIPTS_DIR, "conflicts.py")
-            ),
-            os.path.normpath(
-                os.path.join(_T018_SCRIPTS_DIR, "lib", "conflict_store.py")
-            ),
-        }
-        self.assertTrue(
-            seeds.issubset(set(sources)),
-            "冲突脚本入口未进入扫描集合：%r" % sorted(seeds - set(sources)),
+    def test_fr050_t018_conflict_modules_have_no_banned_imports_or_external_calls(self):
+        sources, unresolved = _t018_conflict_module_sources()
+        self.assertEqual(
+            [], unresolved, "存在无法解析的本地/相对导入：%r" % unresolved
         )
         self.assertGreaterEqual(len(sources), 2, "扫描分母不足，门禁会空转")
+        relative_paths = {
+            os.path.relpath(path, _T018_SKILL_DIR).replace(os.sep, "/")
+            for path in sources
+        }
+        self.assertEqual(
+            set(_T018_EXPECTED_CLOSURE),
+            relative_paths,
+            "冲突闭包文件集合变化：缺少 %r，多出 %r"
+            % (
+                sorted(set(_T018_EXPECTED_CLOSURE) - relative_paths),
+                sorted(relative_paths - set(_T018_EXPECTED_CLOSURE)),
+            ),
+        )
         import_offenders = {}
         call_offenders = {}
+        dynamic_offenders = {}
         scanned = 0
         for path in sources:
             with open(path, "r", encoding="utf-8") as handle:
                 source = handle.read()
             self.assertTrue(source.strip(), "扫描到空源文件：%s" % path)
             scanned += 1
-            relative = os.path.relpath(path, _T018_SKILL_DIR)
+            relative = os.path.relpath(path, _T018_SKILL_DIR).replace(os.sep, "/")
             hits = _t018_banned_import_hits(source, filename=path)
             if hits:
                 import_offenders[relative] = hits
             command_hits = _t018_external_command_hits(source, filename=path)
             if command_hits:
                 call_offenders[relative] = command_hits
+            dynamic_hits = _t018_dynamic_import_hits(source, filename=path)
+            if dynamic_hits:
+                dynamic_offenders[relative] = dynamic_hits
         self.assertEqual(len(sources), scanned)
         self.assertEqual({}, import_offenders)
         self.assertEqual({}, call_offenders)
-        # 闭包确实沿本地 import 走到 helper（不是只扫两个入口文件）。
-        expected_helpers = {
-            os.path.normpath(os.path.join(_T018_SCRIPTS_DIR, "validate_case.py")),
-            os.path.normpath(os.path.join(_T018_SCRIPTS_DIR, "lib", "tables.py")),
-            os.path.normpath(os.path.join(_T018_SCRIPTS_DIR, "sync_docs.py")),
-        }
-        self.assertTrue(
-            expected_helpers.issubset(set(sources)),
-            "冲突 helper 未进入扫描：%r"
-            % sorted(expected_helpers - set(sources)),
-        )
+        self.assertEqual({}, dynamic_offenders)
 
-    def test_t018_scanner_catches_planted_banned_imports_and_ignores_text(self):
+    def test_fr050_t018_closure_requires_existing_seed_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts_dir = os.path.join(tmp, "scripts")
+            os.makedirs(scripts_dir)
+            with self.assertRaises(AssertionError) as ctx:
+                _t018_scan_conflict_closure(
+                    scripts_dir, [os.path.join(scripts_dir, "conflicts.py")]
+                )
+            self.assertIn("种子", str(ctx.exception))
+            with self.assertRaises(AssertionError) as ctx:
+                _t018_scan_conflict_closure(scripts_dir, [scripts_dir])
+            self.assertIn("种子", str(ctx.exception))
+
+    def test_fr050_t018_closure_resolves_relative_packages_and_init_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts_dir = os.path.join(tmp, "scripts")
+            lib_dir = os.path.join(scripts_dir, "lib")
+            pkg_dir = os.path.join(lib_dir, "pkg")
+            os.makedirs(pkg_dir)
+
+            def write(path, text):
+                with io.open(path, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+
+            write(os.path.join(lib_dir, "__init__.py"), '"""lib"""\n')
+            write(os.path.join(lib_dir, "sibling.py"), "import json\n")
+            write(
+                os.path.join(pkg_dir, "__init__.py"),
+                '"""pkg"""\nthing = 1\nfrom . import sibling\n',
+            )
+            write(os.path.join(pkg_dir, "sub.py"), "import os\n")
+            consumer = os.path.join(lib_dir, "consumer.py")
+            write(
+                consumer,
+                (
+                    '"""from . import missing_docstring"""\n'
+                    "# from . import missing_comment\n"
+                    "import scripts.lib.pkg.sub\n"
+                    "from scripts.lib import sibling\n"
+                    "from lib import sibling as sibling_alias\n"
+                    "from . import sibling\n"
+                    "from .pkg import thing\n"
+                    "from .pkg import sub\n"
+                ),
+            )
+            sources, unresolved = _t018_scan_conflict_closure(
+                scripts_dir, [consumer]
+            )
+            relative_paths = {
+                os.path.relpath(path, os.path.dirname(scripts_dir)).replace(
+                    os.sep, "/"
+                )
+                for path in sources
+            }
+            self.assertEqual(
+                {
+                    "scripts/lib/__init__.py",
+                    "scripts/lib/consumer.py",
+                    "scripts/lib/pkg/__init__.py",
+                    "scripts/lib/pkg/sub.py",
+                    "scripts/lib/sibling.py",
+                },
+                relative_paths,
+            )
+            self.assertEqual([], unresolved)
+
+    def test_fr050_t018_closure_fails_closed_on_missing_local_and_relative_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts_dir = os.path.join(tmp, "scripts")
+            lib_dir = os.path.join(scripts_dir, "lib")
+            os.makedirs(lib_dir)
+            with io.open(
+                os.path.join(lib_dir, "__init__.py"), "w", encoding="utf-8"
+            ) as handle:
+                handle.write('"""lib"""\n')
+            consumer = os.path.join(lib_dir, "consumer.py")
+            with io.open(consumer, "w", encoding="utf-8") as handle:
+                handle.write(
+                    (
+                        "# from . import ghost_comment\n"
+                        'DOC = "from . import ghost_string"\n'
+                        "from . import missing_sibling\n"
+                        "from .missing_rel import thing\n"
+                        "from scripts.lib import missing_abs\n"
+                        "import scripts.lib.missing_deep\n"
+                        "from lib import missing_bare\n"
+                    )
+                )
+            _, unresolved = _t018_scan_conflict_closure(scripts_dir, [consumer])
+            self.assertEqual(
+                5, len(unresolved), "unresolved=%r" % unresolved
+            )
+            joined = "\n".join(unresolved)
+            for expected in (
+                "from . import missing_sibling",
+                "from .missing_rel import thing",
+                "from scripts.lib import missing_abs",
+                "import scripts.lib.missing_deep",
+                "from lib import missing_bare",
+            ):
+                self.assertIn(expected, joined)
+            self.assertNotIn("ghost_comment", joined)
+            self.assertNotIn("ghost_string", joined)
+
+    def test_fr050_t018_scanner_catches_planted_banned_imports_and_ignores_text(self):
         clean = (
             "# import socket\n"
             'NOTE = "import openai; urllib.request; subprocess.run"\n'
@@ -6071,12 +6424,16 @@ class T018ZeroLlmStaticGuardTest(unittest.TestCase):
             "import ast\n"
             "import socket\n"
             "import urllib.request\n"
+            "import urllib3\n"
             "from http import client\n"
             "from httpx import Client\n"
+            "from websockets import connect\n"
+            "import pty\n"
             "import subprocess\n"
             "import openai\n"
             "from anthropic import Anthropic\n"
             "import transformers\n"
+            "import huggingface_hub\n"
             "import os\n"
             "from os import popen\n"
             'os.system("echo planted")\n'
@@ -6086,11 +6443,15 @@ class T018ZeroLlmStaticGuardTest(unittest.TestCase):
                 "anthropic",
                 "http",
                 "httpx",
+                "huggingface_hub",
                 "openai",
+                "pty",
                 "socket",
                 "subprocess",
                 "transformers",
                 "urllib",
+                "urllib3",
+                "websockets",
             ],
             _t018_banned_import_hits(banned),
         )
@@ -6099,11 +6460,64 @@ class T018ZeroLlmStaticGuardTest(unittest.TestCase):
             _t018_external_command_hits(banned),
         )
 
-    def test_t018_offline_guard_blocks_banned_import(self):
+    def test_fr050_t018_scanner_catches_dynamic_import_calls_and_os_exec(self):
+        clean = (
+            "# importlib.import_module('socket')\n"
+            'DOC = "__import__(\'openai\'); os.startfile(\'x\')"\n'
+            "import importlib\n"
+            "import builtins\n"
+            "import os\n"
+        )
+        self.assertEqual([], _t018_dynamic_import_hits(clean))
+        self.assertEqual([], _t018_external_command_hits(clean))
+
+        banned = (
+            "import importlib\n"
+            "import importlib as il\n"
+            "import builtins\n"
+            "from importlib import import_module as load_module\n"
+            "from builtins import __import__ as builtin_import\n"
+            "import os\n"
+            "from os import startfile\n"
+            'importlib.import_module("json")\n'
+            'il.import_module("openai")\n'
+            'load_module("socket")\n'
+            '__import__("requests")\n'
+            'builtins.__import__("urllib3")\n'
+            'builtin_import("http")\n'
+            'os.startfile("x")\n'
+            'os.posix_spawn("x", [], {})\n'
+            'os.spawnv(0, "x", [])\n'
+            '"""importlib.import_module("socket")"""\n'
+            "# os.startfile('x')\n"
+        )
+        self.assertEqual(
+            [
+                "__import__",
+                "builtins.__import__",
+                "importlib.import_module",
+            ],
+            _t018_dynamic_import_hits(banned),
+        )
+        self.assertEqual(
+            ["os.posix_spawn", "os.spawnv", "os.startfile"],
+            _t018_external_command_hits(banned),
+        )
+
+    def test_fr050_t018_offline_guard_blocks_banned_import(self):
+        self.assertEqual(_T018_BANNED_IMPORT_ROOTS, _T018_RUNTIME_BANNED_ROOTS)
         with _t018_offline_import_guard():
+            self.assertIsNotNone(importlib.import_module("json"))
             with self.assertRaises(AssertionError) as ctx:
                 builtins.__import__("socket")
-        self.assertIn("socket", str(ctx.exception))
+            self.assertIn("socket", str(ctx.exception))
+            with self.assertRaises(AssertionError) as ctx:
+                importlib.import_module("openai")
+            self.assertIn("openai", str(ctx.exception))
+            with self.assertRaises(AssertionError) as ctx:
+                importlib.import_module("urllib3")
+            self.assertIn("urllib3", str(ctx.exception))
+        self.assertIsNotNone(importlib.import_module("json"))
 
 
 class T018OfflineDeterminismTest(unittest.TestCase):
@@ -6193,7 +6607,7 @@ class T018OfflineDeterminismTest(unittest.TestCase):
         raw = out.getvalue()
         return code, json.loads(raw), raw
 
-    def test_t018_candidates_offline_deterministic_two_runs_zero_write(self):
+    def test_fr015_fr050_t018_candidates_offline_deterministic_two_runs_zero_write(self):
         self._write_fixture(self.root)
         input_path = self._write_json(
             os.path.join(self.tmp.name, "cand-input.json"),
@@ -6245,7 +6659,7 @@ class T018OfflineDeterminismTest(unittest.TestCase):
         self.assertEqual(before, self._snapshot(self.root))
         self.assertFalse(os.path.exists(os.path.join(self.root, ".conflicts.json")))
 
-    def test_t018_hard_conflict_judged_offline_deterministic_two_roots(self):
+    def test_fr016_fr036_fr050_t018_hard_conflict_judged_offline_deterministic_two_roots(self):
         root_a = os.path.join(self.tmp.name, "a", "case-2026-001")
         root_b = os.path.join(self.tmp.name, "b", "case-2026-001")
         self._write_fixture(root_a)
@@ -6397,7 +6811,7 @@ class T018FaultInjectionTest(unittest.TestCase):
         self.assertEqual([], payload["errors"])
         self.assertNotIn("Traceback", payload["message"])
 
-    def test_t018_corrupt_json_structure_and_version_exit_1_zero_write(self):
+    def test_fr038_t018_corrupt_json_structure_and_version_exit_1_zero_write(self):
         corrupt_cases = {
             "invalid_json": b"{broken",
             "wrong_structure": json.dumps(
@@ -6454,7 +6868,7 @@ class T018FaultInjectionTest(unittest.TestCase):
                 with open(self._conflicts_path(), "rb") as handle:
                     self.assertEqual(raw_bytes, handle.read())
 
-    def test_t018_script_exception_during_check_and_resolve_exit_2(self):
+    def test_fr049_t018_script_exception_during_check_and_resolve_exit_2(self):
         input_path = self._input_path()
         before = self._snapshot()
         with mock.patch.object(
@@ -6503,7 +6917,7 @@ class T018FaultInjectionTest(unittest.TestCase):
         self.assertIn("RuntimeError", payload["message"])
         self.assertEqual(before, self._snapshot())
 
-    def test_t018_commit_failure_rolls_back_pair_and_exits_4(self):
+    def test_fr041_t018_commit_failure_rolls_back_pair_and_exits_4(self):
         record = valid_record()
         self._write_data(valid_data(records=[record]))
         self._write_bytes(
