@@ -410,6 +410,264 @@ class NoExternalCommandTest(unittest.TestCase):
             self.assertEqual([], _external_command_hits(clean))
 
 
+CONFLICT_BANNED_IMPORT_ROOTS = NETWORK_MODULE_ROOTS | {
+    "urllib2",
+    "httpx",
+    "aiohttp",
+    "websocket",
+    "websockets",
+    "paramiko",
+    "client",
+    "telnetlib",
+    "subprocess",
+    "pty",
+    "openai",
+    "anthropic",
+    "transformers",
+    "torch",
+    "tensorflow",
+    "litellm",
+    "langchain",
+    "ollama",
+    "cohere",
+    "mistralai",
+    "vertexai",
+}
+CONFLICT_BANNED_OS_ATTRS = {
+    "system",
+    "popen",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+}
+
+
+def _import_roots_from_source(source, filename="<synthetic>"):
+    tree = ast.parse(source, filename=filename)
+    roots = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                roots.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                roots.add(node.module.split(".")[0])
+    return roots
+
+
+def _conflict_import_hits(source, filename="<synthetic>"):
+    return sorted(
+        _import_roots_from_source(source, filename)
+        & CONFLICT_BANNED_IMPORT_ROOTS
+    )
+
+
+def _conflict_external_command_hits(source, filename="<synthetic>"):
+    tree = ast.parse(source, filename=filename)
+    hits = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "os"
+            and node.attr in CONFLICT_BANNED_OS_ATTRS
+        ):
+            hits.add("os." + node.attr)
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == "os"
+        ):
+            for alias in node.names:
+                if alias.name in CONFLICT_BANNED_OS_ATTRS:
+                    hits.add("os." + alias.name)
+    return sorted(hits)
+
+
+def _conflict_local_imports(source, scripts_dir, filename="<synthetic>"):
+    tree = ast.parse(source, filename=filename)
+    found = set()
+
+    def add(parts, suffix=None):
+        rel = list(parts)
+        if suffix is not None:
+            rel.append(suffix)
+        if rel and rel[0] == "scripts":
+            rel = rel[1:]
+        if not rel:
+            return
+        candidate = os.path.normpath(os.path.join(scripts_dir, *rel) + ".py")
+        if os.path.isfile(candidate):
+            found.add(candidate)
+
+    def add_bare(parts, suffix=None):
+        rel = list(parts)
+        if suffix is not None:
+            rel.append(suffix)
+        if not rel:
+            return
+        for base in (scripts_dir, os.path.join(scripts_dir, "lib")):
+            candidate = os.path.normpath(os.path.join(base, *rel) + ".py")
+            if os.path.isfile(candidate):
+                found.add(candidate)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] in ("scripts", "lib"):
+                    add(parts)
+                else:
+                    add_bare(parts)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                base = ["lib"]
+                if node.module:
+                    base.extend(node.module.split("."))
+                add(base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        add(base, alias.name)
+                continue
+            parts = node.module.split(".") if node.module else []
+            if parts and parts[0] in ("scripts", "lib"):
+                add(parts)
+                for alias in node.names:
+                    if alias.name != "*":
+                        add(parts, alias.name)
+            else:
+                if parts:
+                    add_bare(parts)
+                for alias in node.names:
+                    if alias.name != "*":
+                        add_bare(parts, alias.name)
+    return found
+
+
+def _conflict_module_sources():
+    scripts_dir = os.path.join(SKILL_DIR, "scripts")
+    seeds = [
+        os.path.join(scripts_dir, "conflicts.py"),
+        os.path.join(scripts_dir, "lib", "conflict_store.py"),
+    ]
+    seen = set()
+    stack = list(seeds)
+    while stack:
+        path = os.path.normpath(stack.pop())
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        with open(path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+        for target in _conflict_local_imports(
+            source, scripts_dir, filename=path
+        ):
+            if target not in seen:
+                stack.append(target)
+    return sorted(seen)
+
+
+class ConflictScriptsZeroLlmStaticGuardTest(unittest.TestCase):
+    """feat 026，T018：KB 冲突脚本零 LLM / 零网络 / 无外部命令静态扫描。"""
+
+    def test_t018_conflict_modules_have_no_banned_imports_or_external_calls(self):
+        scripts_dir = os.path.join(SKILL_DIR, "scripts")
+        sources = _conflict_module_sources()
+        expected_helpers = {
+            os.path.normpath(os.path.join(scripts_dir, "lib", "journal.py")),
+            os.path.normpath(os.path.join(scripts_dir, "lib", "index.py")),
+            os.path.normpath(os.path.join(scripts_dir, "lib", "fsops.py")),
+            os.path.normpath(
+                os.path.join(scripts_dir, "lib", "frontmatter.py")
+            ),
+            os.path.normpath(os.path.join(scripts_dir, "lib", "schema.py")),
+            os.path.normpath(os.path.join(scripts_dir, "lib", "tsv.py")),
+        }
+        self.assertGreaterEqual(len(sources), 2, "扫描分母不足，门禁会空转")
+        self.assertTrue(
+            expected_helpers.issubset(set(sources)),
+            "冲突 helper 未进入扫描：%r"
+            % sorted(expected_helpers - set(sources)),
+        )
+        import_offenders = {}
+        call_offenders = {}
+        scanned = 0
+        for path in sources:
+            with open(path, "r", encoding="utf-8") as handle:
+                source = handle.read()
+            self.assertTrue(source.strip(), "扫描到空源文件：%s" % path)
+            scanned += 1
+            relative = os.path.relpath(path, SKILL_DIR)
+            hits = _conflict_import_hits(source, filename=path)
+            if hits:
+                import_offenders[relative] = hits
+            command_hits = _conflict_external_command_hits(
+                source, filename=path
+            )
+            if command_hits:
+                call_offenders[relative] = command_hits
+        self.assertEqual(len(sources), scanned)
+        self.assertEqual({}, import_offenders)
+        self.assertEqual({}, call_offenders)
+
+    def test_t018_scanner_catches_planted_imports_and_ignores_text(self):
+        clean = (
+            "# import socket\n"
+            'NOTE = "import openai; urllib.request; subprocess.run"\n'
+            '"""from http import client"""\n'
+            "import json\n"
+        )
+        self.assertEqual([], _conflict_import_hits(clean))
+        self.assertEqual([], _conflict_external_command_hits(clean))
+
+        banned = (
+            '"""import socket 只是文档字符串"""\n'
+            "# import anthropic 只是注释\n"
+            "import ast\n"
+            "import socket\n"
+            "import urllib.request\n"
+            "from http import client\n"
+            "from httpx import Client\n"
+            "import subprocess\n"
+            "import openai\n"
+            "from anthropic import Anthropic\n"
+            "import transformers\n"
+            "import os\n"
+            "from os import popen\n"
+            'os.system("echo planted")\n'
+        )
+        self.assertEqual(
+            [
+                "anthropic",
+                "http",
+                "httpx",
+                "openai",
+                "socket",
+                "subprocess",
+                "transformers",
+                "urllib",
+            ],
+            _conflict_import_hits(banned),
+        )
+        self.assertEqual(
+            ["os.popen", "os.system"],
+            _conflict_external_command_hits(banned),
+        )
+
+
 class ScriptInventoryTest(unittest.TestCase):
     def test_scripts_top_level_has_twelve_python_entry_points(self):
         """包清单：``scripts/`` 顶层精确 12 个 .py（含 lint_kb、conflicts）。"""
