@@ -1,14 +1,15 @@
-"""专案冲突存储记录模型与纯规则（feat 026，case-staff）。
+"""专案冲突存储记录模型、纯规则、原子写与日志成对提交（feat 026，case-staff）。
 
-本模块只做**读取 + 校验 + 纯计算**，不写盘（原子写与日志成对提交由后续任务
-在同一模块追加）。口径全部读本 skill 的薄副本 ``conflict_definition.json``。
+口径全部读本 skill 的薄副本 ``conflict_definition.json``。只依赖 Python 标准库
+与本 skill 的 ``lib``/``sync_docs``；不联网、不调用外部命令。
 
 公开接口：
 
 - ``ConflictStoreError(code, message, path=..., details=...)``：业务错误；
   业务拒绝码：文件损坏 ``conflicts_corrupted``、项目标识不一致
-  ``project_mismatch``。存储层用法错误 ``invalid_root`` / ``invalid_project``
-  由后续 CLI 映射为退出码 2。
+  ``project_mismatch``；提交/回滚失败 ``commit_failed``（CLI 退出码 4）。
+  存储层用法错误 ``invalid_root`` / ``invalid_project`` 由后续 CLI 映射为
+  退出码 2。
 - ``ConflictFile``：读取结果（``version`` / ``project`` / ``records`` /
   ``path`` / ``exists``，``to_dict()`` 返回 ``{.conflicts.json 顶层}``）。
 - ``load_definition(path=None)``：读薄副本定义 JSON。
@@ -39,21 +40,51 @@
   读 ``<root>/.conflicts.json``；不存在返回 ``exists=False`` 的虚拟空文件；
   存在但损坏抛 ``conflicts_corrupted``；已有文件 ``project`` 与传入不一致抛
   ``project_mismatch``。只读，不创建/不修改任何文件。
+- ``render_conflict_json(data, definition=None)``：校验并渲染规范
+  ``.conflicts.json`` 文本（UTF-8 无 BOM、``ensure_ascii=False``、末尾换行）。
+- ``build_changelog_text(existing_text, row, template_text=None)``：把一行
+  （5 列字符串或 5 元组）追加到 ``变更日志.md`` 表尾；``existing_text=None``
+  时按技能模板创建表头。行形状错误抛 ``ValueError``（调用方用法错误）。
+- ``write_conflict_file(root, data, *, project=None, definition=None, dry_run=False)``：
+  单文件原子写（临时文件 + fsync + ``os.replace``）；写前完整校验旧文件与
+  新内容，旧文件损坏拒绝覆盖（``conflicts_corrupted``，零写）；失败抛
+  ``commit_failed``（退出码 4）。返回结果字典（含 ``file_created`` /
+  ``written`` / ``conflicts_text`` 等）。
+- ``commit_conflict_with_log(root, data, changelog_row, *, project=None, definition=None, dry_run=False)``：
+  ``.conflicts.json`` 与 ``变更日志.md`` 成对提交：两份新内容先各自写同目录
+  临时文件并 fsync，再依次替换；替换任一失败按旧字节回滚两个文件并抛
+  ``commit_failed``。``dry_run=True`` 只计算预览，零写盘。
 
 只依赖 Python 标准库；不联网、不调用外部命令。
 """
 
+import codecs
 import datetime
 import getpass
 import hashlib
 import json
 import os
 import re
+import tempfile
 import unicodedata
 
+try:
+    from scripts import sync_docs
+    from scripts.lib import tables
+except ImportError:  # 直接以脚本方式执行时 scripts 不是包
+    import sync_docs
+    from lib import tables
+
 CONFLICTS_FILENAME = ".conflicts.json"
+CHANGELOG_FILENAME = "变更日志.md"
+CHANGELOG_HEADER = tuple(sync_docs.CHANGELOG_HEADER)
 DEFINITION_FILENAME = "conflict_definition.json"
 OPERATOR_ENV = "OPENHIVE_OPERATOR"
+_CHANGELOG_TEMPLATE_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "assets",
+    "变更日志.template.md",
+)
 
 _ID_RE = re.compile(r"^cf-[0-9a-f]{16}\Z")
 _FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
@@ -656,3 +687,323 @@ def read_conflict_file(root, project=None, definition=None):
         definition=definition,
         requested_project=requested,
     )
+
+
+# --------------------------------------------------------------------------- #
+# 原子写与日志成对提交（T003）
+# --------------------------------------------------------------------------- #
+
+
+def _render_conflict_file(conflict_file):
+    body = {
+        "version": conflict_file.version,
+        "project": conflict_file.project,
+        "records": conflict_file.records,
+    }
+    return json.dumps(body, ensure_ascii=False, indent=2) + "\n"
+
+
+def render_conflict_json(data, definition=None):
+    """校验 ``data`` 并渲染规范 ``.conflicts.json`` 文本（UTF-8 无 BOM）。"""
+    definition = definition or load_definition()
+    validated = validate_conflict_data(data, definition=definition)
+    return _render_conflict_file(validated)
+
+
+def _commit_failed(message, path=None, details=None):
+    return ConflictStoreError(
+        "commit_failed",
+        message,
+        path=path,
+        details=list(details or []),
+    )
+
+
+def _row_cells(row):
+    """把待追加日志行规范成 5 个单元格；形状不对抛 ``ValueError``。"""
+    if isinstance(row, str):
+        stripped = row.strip()
+        if not stripped or "\n" in stripped or "\r" in stripped:
+            raise ValueError("变更日志行必须是单行：%r" % (row,))
+        cells = tables.split_cells(stripped)
+        if cells is None or len(cells) != len(CHANGELOG_HEADER):
+            raise ValueError(
+                "变更日志行必须是 %d 列表格行：%r"
+                % (len(CHANGELOG_HEADER), row)
+            )
+        return tuple(cell.strip() for cell in cells)
+    if isinstance(row, (list, tuple)):
+        cells = tuple(row)
+        if len(cells) != len(CHANGELOG_HEADER):
+            raise ValueError(
+                "变更日志行必须有 %d 列，得到 %d 列：%r"
+                % (len(CHANGELOG_HEADER), len(cells), row)
+            )
+        for cell in cells:
+            if not isinstance(cell, str):
+                raise ValueError("变更日志单元格必须是字符串：%r" % (cell,))
+            if "\n" in cell or "\r" in cell or "|" in cell:
+                raise ValueError(
+                    "变更日志单元格不得含换行或竖线：%r" % (cell,)
+                )
+        return tuple(cell.strip() for cell in cells)
+    raise ValueError("变更日志行必须是字符串或 5 元组：%r" % (row,))
+
+
+def _load_changelog_template():
+    try:
+        with open(
+            _CHANGELOG_TEMPLATE_PATH, "r", encoding="utf-8-sig", newline=""
+        ) as handle:
+            return handle.read()
+    except OSError as exc:
+        raise _commit_failed(
+            "读取变更日志模板失败：%s（%s）" % (_CHANGELOG_TEMPLATE_PATH, exc),
+            path=_CHANGELOG_TEMPLATE_PATH,
+        )
+
+
+def build_changelog_text(existing_text, row, template_text=None):
+    """把 ``row`` 追加到 ``变更日志.md`` 表尾，返回整份文本。
+
+    ``existing_text=None`` 表示文件缺失：用 ``template_text``（缺省读技能
+    模板）建表头后追加。已有正文 / 表头 / 历史行逐字不改。
+    """
+    cells = _row_cells(row)
+    if existing_text is None:
+        base = (
+            _load_changelog_template()
+            if template_text is None
+            else template_text
+        )
+    else:
+        if not isinstance(existing_text, str):
+            raise TypeError("existing_text 必须是 str 或 None")
+        base = existing_text
+    try:
+        return tables.append_row(base, CHANGELOG_HEADER, cells)
+    except tables.TableError as exc:
+        raise _commit_failed(
+            "追加变更日志失败：%s" % exc, path=CHANGELOG_FILENAME
+        )
+
+
+def _existing_bytes(path):
+    """读文件原始字节；不存在返回 ``None``；其它读失败抛 ``commit_failed``。"""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _commit_failed(
+            "读取 %s 失败：%s" % (path, exc), path=path
+        )
+
+
+def _stage_temp(path, data_bytes):
+    """在目标同目录写临时文件并 fsync；返回临时文件路径。"""
+    directory = os.path.dirname(path)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix="." + os.path.basename(path) + ".",
+        suffix=".tmp",
+        dir=directory,
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return temporary
+
+
+def _write_bytes_direct(path, data_bytes):
+    """回滚用：直接覆写旧字节并 fsync（不依赖 ``os.replace``）。"""
+    with open(path, "wb") as handle:
+        handle.write(data_bytes)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _restore_file(path, old_bytes):
+    if old_bytes is None:
+        if os.path.lexists(path):
+            os.unlink(path)
+        return
+    try:
+        with open(path, "rb") as handle:
+            current = handle.read()
+    except OSError:
+        current = None
+    if current == old_bytes:
+        return
+    _write_bytes_direct(path, old_bytes)
+
+
+def _commit_files(entries):
+    """成对/单文件提交：先备齐全部临时文件，再逐个替换；失败回滚旧字节。
+
+    ``entries`` 为 ``[(path, old_bytes_or_None, new_bytes), ...]``。
+    """
+    staged = []
+    current_path = None
+    try:
+        for path, old_bytes, new_bytes in entries:
+            current_path = path
+            temporary = _stage_temp(path, new_bytes)
+            staged.append([path, old_bytes, temporary])
+    except BaseException as exc:
+        for entry in staged:
+            if entry[2] is not None:
+                try:
+                    os.unlink(entry[2])
+                except OSError:
+                    pass
+        if isinstance(exc, ConflictStoreError):
+            raise
+        raise _commit_failed(
+            "提交失败：准备临时文件出错（%s）" % exc,
+            path=current_path,
+            details=[str(exc)],
+        ) from exc
+
+    try:
+        for entry in staged:
+            current_path = entry[0]
+            os.replace(entry[2], entry[0])
+            entry[2] = None
+    except BaseException as exc:
+        for entry in staged:
+            if entry[2] is not None:
+                try:
+                    os.unlink(entry[2])
+                except OSError:
+                    pass
+        rollback_errors = []
+        for path, old_bytes, _ in reversed(staged):
+            try:
+                _restore_file(path, old_bytes)
+            except OSError as rollback_exc:
+                rollback_errors.append("%s: %s" % (path, rollback_exc))
+        if rollback_errors:
+            message = "提交失败且回滚未完成：%s；%s" % (
+                exc,
+                "；".join(rollback_errors),
+            )
+        else:
+            message = "提交失败，已回滚到原文件：%s" % exc
+        raise _commit_failed(
+            message,
+            path=current_path,
+            details=[str(exc)] + rollback_errors,
+        ) from exc
+
+
+def _result(dry_run, json_path, log_path, file_created, json_text, log_text):
+    return {
+        "dry_run": bool(dry_run),
+        "written": not dry_run,
+        "file_created": file_created,
+        "conflicts_path": json_path,
+        "changelog_path": log_path,
+        "conflicts_text": json_text,
+        "changelog_text": log_text,
+    }
+
+
+def _prepare_conflict_write(root, data, project, definition):
+    requested = _clean_requested_project(project)
+    existing = read_conflict_file(
+        root, project=requested, definition=definition
+    )
+    json_path = existing.path
+    new_file = validate_conflict_data(
+        data,
+        path=json_path,
+        definition=definition,
+        requested_project=requested,
+    )
+    if existing.exists and new_file.project != existing.project:
+        raise _project_mismatch_error(
+            existing.project, new_file.project, path=json_path
+        )
+    new_text = _render_conflict_file(new_file)
+    old_json_bytes = (
+        _existing_bytes(json_path) if existing.exists else None
+    )
+    if existing.exists and old_json_bytes is None:
+        raise _commit_failed(
+            "提交前 .conflicts.json 消失：%s" % json_path, path=json_path
+        )
+    return existing, json_path, new_text, old_json_bytes
+
+
+def write_conflict_file(
+    root, data, *, project=None, definition=None, dry_run=False
+):
+    """单文件原子写 ``.conflicts.json``；损坏旧文件拒绝覆盖且零写入。"""
+    definition = definition or load_definition()
+    existing, json_path, new_text, old_json_bytes = _prepare_conflict_write(
+        root, data, project, definition
+    )
+    result = _result(
+        dry_run, json_path, None, not existing.exists, new_text, None
+    )
+    if dry_run:
+        return result
+    _commit_files([(json_path, old_json_bytes, new_text.encode("utf-8"))])
+    return result
+
+
+def commit_conflict_with_log(
+    root, data, changelog_row, *, project=None, definition=None, dry_run=False
+):
+    """``.conflicts.json`` 与 ``变更日志.md`` 成对提交；失败两文件回滚。"""
+    definition = definition or load_definition()
+    if changelog_row is None:
+        raise ValueError("changelog_row 不能为空")
+    existing, json_path, new_json_text, old_json_bytes = (
+        _prepare_conflict_write(root, data, project, definition)
+    )
+    root_real = os.path.realpath(_decode_root(root))
+    log_path = os.path.join(root_real, CHANGELOG_FILENAME)
+    old_log_bytes = _existing_bytes(log_path)
+    if old_log_bytes is None:
+        old_log_text = None
+        had_bom = False
+    else:
+        had_bom = old_log_bytes.startswith(codecs.BOM_UTF8)
+        try:
+            old_log_text = old_log_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise _commit_failed(
+                "变更日志.md 不是合法 UTF-8：%s" % exc, path=log_path
+            ) from exc
+    new_log_text = build_changelog_text(old_log_text, changelog_row)
+    new_log_bytes = new_log_text.encode("utf-8")
+    if had_bom:
+        new_log_bytes = codecs.BOM_UTF8 + new_log_bytes
+    result = _result(
+        dry_run,
+        json_path,
+        log_path,
+        not existing.exists,
+        new_json_text,
+        new_log_text,
+    )
+    if dry_run:
+        return result
+    _commit_files(
+        [
+            (json_path, old_json_bytes, new_json_text.encode("utf-8")),
+            (log_path, old_log_bytes, new_log_bytes),
+        ]
+    )
+    return result
+

@@ -20,7 +20,7 @@ import unicodedata
 import unittest
 from unittest import mock
 
-from scripts.lib import conflict_store
+from scripts.lib import conflict_store, tables
 
 
 PROJECT = "case-2026-001"
@@ -890,6 +890,473 @@ class CorruptedDetectionTest(ConflictStoreTestCase):
                     valid_data(records=[valid_record(fingerprint=value)])
                 )
                 self.assert_corrupted("fingerprint")
+
+
+CHANGELOG = "变更日志.md"
+LOG_ROW = "| 2026-12-15 | 冲突 cf-0123456789abcdef 裁决：以新为准（双方：本次「张三（P001）不涉案」 / 已有「P001 状态=嫌疑人」） | .conflicts.json；研判/02-综合研判/05-人员研判报告.md | 张警官 | 依据 Z-017；备注 |"
+OLD_LOG_TEXT = (
+    "# 变更日志\r\n\r\n"
+    "| 日期 | 变更内容 | 影响文件 | 操作人 | 备注 |\r\n"
+    "|---|---|---|---|---|\r\n"
+    "| 2026-12-01 | 旧记录 | 旧.md | 张警官 | 旧备注 |\r\n"
+)
+
+
+class AtomicWriteCommitTest(ConflictStoreTestCase):
+    """T003：原子写、日志成对提交/回滚、dry-run 零写、损坏拒绝覆盖。"""
+
+    def changelog_path(self, root=None):
+        return os.path.join(os.path.realpath(root or self.root), CHANGELOG)
+
+    def read_bytes(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def temp_entries(self):
+        return [
+            name
+            for name in os.listdir(os.path.realpath(self.root))
+            if name.endswith(".tmp")
+        ]
+
+    def log_rows(self, text):
+        return tables.require_table(text, conflict_store.CHANGELOG_HEADER).rows
+
+    def test_fr038_render_conflict_json_canonical_utf8_no_bom(self):
+        data = valid_data()
+        text = conflict_store.render_conflict_json(data)
+        self.assertIsInstance(text, str)
+        self.assertFalse(text.startswith("﻿"))
+        self.assertTrue(text.endswith("\n"))
+        self.assertEqual(json.loads(text), data)
+        self.assertIn("结论矛盾", text)
+        self.assertNotIn("\\u7ed3", text)
+        # 非法新内容不渲染
+        broken = valid_data(records=[valid_record(status="未知状态")])
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.render_conflict_json(broken)
+        self.assertEqual(ctx.exception.code, "conflicts_corrupted")
+
+    def test_fr038_write_conflict_file_creates_then_replaces_atomically(self):
+        data = valid_data()
+        path = self.conflicts_path()
+        result = conflict_store.write_conflict_file(self.root, data)
+        self.assertEqual(
+            result["conflicts_path"], path
+        )
+        self.assertTrue(result["file_created"])
+        self.assertTrue(result["written"])
+        self.assertFalse(result["dry_run"])
+        self.assertIsNone(result["changelog_path"])
+        raw = self.read_bytes(path)
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(raw.decode("utf-8"), result["conflicts_text"])
+        self.assertEqual(
+            conflict_store.read_conflict_file(self.root).records, data["records"]
+        )
+        self.assertEqual([], self.temp_entries())
+
+        updated = valid_data(records=[resolved_record(status="已处理", choice="以新为准")])
+        second = conflict_store.write_conflict_file(self.root, updated)
+        self.assertFalse(second["file_created"])
+        self.assertEqual(
+            conflict_store.read_conflict_file(self.root).records,
+            updated["records"],
+        )
+        self.assertEqual([], self.temp_entries())
+
+    def test_fr038_write_conflict_file_dry_run_zero_write(self):
+        data = valid_data()
+        path = self.conflicts_path()
+        result = conflict_store.write_conflict_file(self.root, data, dry_run=True)
+        self.assertTrue(result["dry_run"])
+        self.assertTrue(result["file_created"])
+        self.assertFalse(result["written"])
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual([], os.listdir(os.path.realpath(self.root)))
+        self.assertIn("结论矛盾", result["conflicts_text"])
+
+        old_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        self.write_bytes(old_bytes)
+        changed = valid_data(records=[resolved_record(status="已处理", choice="以新为准")])
+        result = conflict_store.write_conflict_file(self.root, changed, dry_run=True)
+        self.assertTrue(os.path.exists(self.conflicts_path()))
+        self.assertEqual(self.read_bytes(path), old_bytes)
+        self.assertEqual([], self.temp_entries())
+        self.assertFalse(result["file_created"])
+
+    def test_fr038_write_conflict_file_rejects_corrupted_existing_zero_write(self):
+        path = self.conflicts_path()
+        for label, raw in (
+            ("zero", b""),
+            ("bad-json", b"{not json"),
+            ("bad-enum", json.dumps(
+                valid_data(records=[valid_record(status="未知状态")]),
+                ensure_ascii=False,
+            ).encode("utf-8")),
+        ):
+            with self.subTest(case=label):
+                self.write_bytes(raw, path)
+                for dry_run in (False, True):
+                    with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+                        conflict_store.write_conflict_file(
+                            self.root, valid_data(), dry_run=dry_run
+                        )
+                    error = ctx.exception
+                    self.assertEqual(error.code, "conflicts_corrupted")
+                    self.assertIn(".conflicts.json", error.message)
+                    self.assertIn("修复", error.message)
+                    self.assertEqual(self.read_bytes(path), raw)
+                self.assertEqual([], self.temp_entries())
+
+    def test_fr038_write_conflict_file_rejects_invalid_data_and_project_mismatch(self):
+        path = self.conflicts_path()
+        with self.subTest(case="invalid-new-data"):
+            with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+                conflict_store.write_conflict_file(
+                    self.root,
+                    valid_data(records=[valid_record(status="未知状态")]),
+                )
+            self.assertEqual(ctx.exception.code, "conflicts_corrupted")
+            self.assertFalse(os.path.exists(path))
+        with self.subTest(case="project-mismatch"):
+            old = valid_data()
+            self.write_json(old)
+            before = self.read_bytes(path)
+            with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+                conflict_store.write_conflict_file(
+                    self.root, valid_data(project="other-case")
+                )
+            self.assertEqual(ctx.exception.code, "project_mismatch")
+            self.assertEqual(self.read_bytes(path), before)
+            self.assertEqual([], self.temp_entries())
+
+    def test_fr038_write_conflict_file_replace_failure_keeps_old_bytes(self):
+        old = valid_data()
+        path = self.write_bytes(
+            json.dumps(old, ensure_ascii=False, indent=2).encode("utf-8")
+        )
+        before = self.read_bytes(path)
+
+        def fail_replace(source, target):
+            raise OSError("注入故障：替换失败")
+
+        with mock.patch.object(
+            conflict_store.os, "replace", side_effect=fail_replace
+        ):
+            with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+                conflict_store.write_conflict_file(
+                    self.root,
+                    valid_data(records=[resolved_record(status="已处理", choice="以新为准")]),
+                )
+        self.assertEqual(ctx.exception.code, "commit_failed")
+        self.assertEqual(self.read_bytes(path), before)
+        self.assertEqual([], self.temp_entries())
+
+    def test_fr038_write_conflict_file_replace_failure_does_not_create_file(self):
+        path = self.conflicts_path()
+
+        def fail_replace(source, target):
+            raise OSError("注入故障：替换失败")
+
+        with mock.patch.object(
+            conflict_store.os, "replace", side_effect=fail_replace
+        ):
+            with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+                conflict_store.write_conflict_file(self.root, valid_data())
+        self.assertEqual(ctx.exception.code, "commit_failed")
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual([], os.listdir(os.path.realpath(self.root)))
+
+    def test_fr040_build_changelog_text_creates_and_appends(self):
+        self.assertEqual(
+            conflict_store.CHANGELOG_HEADER,
+            ("日期", "变更内容", "影响文件", "操作人", "备注"),
+        )
+        # 缺失日志：按模板创建表头后追加
+        created = conflict_store.build_changelog_text(None, LOG_ROW)
+        self.assertIn("| 日期 | 变更内容 | 影响文件 | 操作人 | 备注 |", created)
+        rows = self.log_rows(created)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["日期"], "2026-12-15")
+        self.assertIn("cf-0123456789abcdef", rows[0]["变更内容"])
+        self.assertIn("以新为准", rows[0]["变更内容"])
+        self.assertIn(".conflicts.json", rows[0]["影响文件"])
+        self.assertEqual(rows[0]["操作人"], "张警官")
+        self.assertEqual(rows[0]["备注"], "依据 Z-017；备注")
+
+        # 已有日志：追加在表尾，历史行逐字不变
+        appended = conflict_store.build_changelog_text(
+            OLD_LOG_TEXT,
+            ("2026-12-15", "冲突新增", ".conflicts.json", "张警官", "备注2"),
+        )
+        self.assertTrue(appended.startswith(OLD_LOG_TEXT))
+        rows = self.log_rows(appended)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["变更内容"], "旧记录")
+        self.assertEqual(rows[1]["变更内容"], "冲突新增")
+
+        # 行形状非法是调用方用法错误（ValueError），不是契约错误码
+        for bad in ("| 2026-12-15 | 少列 |", "| a | b |\n| c | d |", ("只有", "四", "列", "了")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    conflict_store.build_changelog_text(OLD_LOG_TEXT, bad)
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.build_changelog_text(
+                None,
+                ("a", "b", "c", "d", "e"),
+                template_text="# 无表格\n",
+            )
+        self.assertEqual(ctx.exception.code, "commit_failed")
+
+    def test_fr040_commit_conflict_with_log_writes_both_files_atomically(self):
+        old_data = valid_data()
+        self.write_json(old_data)
+        old_log_bytes = OLD_LOG_TEXT.encode("utf-8")
+        log_path = self.write_bytes(old_log_bytes, self.changelog_path())
+        new_data = valid_data(
+            records=[resolved_record(status="已处理", choice="以新为准")]
+        )
+
+        result = conflict_store.commit_conflict_with_log(
+            self.root, new_data, LOG_ROW
+        )
+
+        self.assertTrue(result["written"])
+        self.assertFalse(result["dry_run"])
+        self.assertFalse(result["file_created"])
+        self.assertEqual(result["changelog_path"], log_path)
+        self.assertEqual(self.read_bytes(self.conflicts_path()), result["conflicts_text"].encode("utf-8"))
+        new_log_bytes = self.read_bytes(log_path)
+        self.assertTrue(new_log_bytes.startswith(old_log_bytes))
+        self.assertEqual(new_log_bytes, result["changelog_text"].encode("utf-8"))
+        rows = self.log_rows(new_log_bytes.decode("utf-8"))
+        self.assertEqual([row["变更内容"] for row in rows[:1]], ["旧记录"])
+        self.assertEqual(len(rows), 2)
+        self.assertIn("cf-0123456789abcdef", rows[1]["变更内容"])
+        self.assertEqual(
+            conflict_store.read_conflict_file(self.root).records,
+            new_data["records"],
+        )
+        self.assertEqual([], self.temp_entries())
+        self.assertEqual(
+            sorted(os.listdir(os.path.realpath(self.root))),
+            sorted([".conflicts.json", CHANGELOG]),
+        )
+
+    def test_fr040_commit_conflict_with_log_creates_missing_log_and_preserves_bom(self):
+        new_data = valid_data(records=[resolved_record(status="已处理", choice="以新为准")])
+        log_path = self.changelog_path()
+        self.assertFalse(os.path.exists(log_path))
+        conflict_store.commit_conflict_with_log(self.root, new_data, LOG_ROW)
+        raw = self.read_bytes(log_path)
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        rows = self.log_rows(raw.decode("utf-8"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["操作人"], "张警官")
+
+        # 已有 BOM + CRLF 的日志：旧字节前缀与原 BOM 保留，只追加一行
+        self.write_json(new_data)
+        bom_log = b"\xef\xbb\xbf" + OLD_LOG_TEXT.encode("utf-8")
+        self.write_bytes(bom_log, log_path)
+        second = valid_data(
+            records=[
+                resolved_record(status="已处理", choice="以新为准"),
+                resolved_record(key=KEY + "|2", status="已处理", choice="以旧为准"),
+            ]
+        )
+        row2 = "| 2026-12-15 | 冲突第二条 | .conflicts.json；研判/x.md | 张警官 | 备注 |"
+        conflict_store.commit_conflict_with_log(self.root, second, row2)
+        after = self.read_bytes(log_path)
+        self.assertTrue(after.startswith(bom_log))
+        self.assertTrue(after.startswith(b"\xef\xbb\xbf"))
+        self.assertFalse(after[3:].startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(len(self.log_rows(after.decode("utf-8-sig"))), 2)
+        self.assertEqual([], self.temp_entries())
+
+    def test_fr041_commit_conflict_with_log_dry_run_zero_change(self):
+        PATH_JSON = self.conflicts_path()
+        data = valid_data()
+        new_data = valid_data(
+            records=[resolved_record(status="已处理", choice="以新为准")]
+        )
+        # 两个文件都不存在
+        result = conflict_store.commit_conflict_with_log(
+            self.root, new_data, LOG_ROW, dry_run=True
+        )
+        self.assertTrue(result["dry_run"])
+        self.assertFalse(result["written"])
+        self.assertTrue(result["file_created"])
+        self.assertFalse(os.path.exists(PATH_JSON))
+        self.assertFalse(os.path.exists(self.changelog_path()))
+        self.assertEqual([], os.listdir(os.path.realpath(self.root)))
+        self.assertIn("cf-0123456789abcdef", result["changelog_text"])
+        self.assertIn("变更内容", result["changelog_text"])
+
+        # 两个文件都存在
+        old_json_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        self.write_bytes(old_json_bytes, PATH_JSON)
+        old_log_bytes = OLD_LOG_TEXT.encode("utf-8")
+        self.write_bytes(old_log_bytes, self.changelog_path())
+        result = conflict_store.commit_conflict_with_log(
+            self.root, new_data, LOG_ROW, dry_run=True
+        )
+        self.assertFalse(result["file_created"])
+        self.assertEqual(self.read_bytes(PATH_JSON), old_json_bytes)
+        self.assertEqual(self.read_bytes(self.changelog_path()), old_log_bytes)
+        self.assertEqual([], self.temp_entries())
+        self.assertIn("冲突 cf-0123456789abcdef", result["changelog_text"])
+
+    def test_fr041_commit_conflict_with_log_corrupted_json_rejected_zero_write(self):
+        bad = b"{broken"
+        self.write_bytes(bad)
+        old_log = OLD_LOG_TEXT.encode("utf-8")
+        log_path = self.changelog_path()
+        # 日志缺失时也不得创建
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.commit_conflict_with_log(
+                self.root, valid_data(), LOG_ROW
+            )
+        self.assertEqual(ctx.exception.code, "conflicts_corrupted")
+        self.assertEqual(self.read_bytes(self.conflicts_path()), bad)
+        self.assertFalse(os.path.exists(log_path))
+        self.assertEqual([], self.temp_entries())
+        # 已有日志时零改动
+        self.write_bytes(old_log, log_path)
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.commit_conflict_with_log(
+                self.root, valid_data(), LOG_ROW, dry_run=True
+            )
+        self.assertEqual(ctx.exception.code, "conflicts_corrupted")
+        self.assertEqual(self.read_bytes(self.conflicts_path()), bad)
+        self.assertEqual(self.read_bytes(log_path), old_log)
+
+    def test_fr041_commit_conflict_with_log_second_replace_failure_rolls_back_both(self):
+        old_data = valid_data()
+        old_json_bytes = json.dumps(old_data, ensure_ascii=False, indent=2).encode("utf-8")
+        json_path = self.write_bytes(old_json_bytes)
+        old_log_bytes = OLD_LOG_TEXT.encode("utf-8")
+        log_path = self.write_bytes(old_log_bytes, self.changelog_path())
+        new_data = valid_data(
+            records=[resolved_record(status="已处理", choice="以新为准")]
+        )
+        real_replace = os.replace
+        calls = []
+
+        def flaky_replace(source, target):
+            calls.append(target)
+            if len(calls) == 2:
+                raise OSError("注入故障：第二个文件替换失败")
+            return real_replace(source, target)
+
+        with mock.patch.object(
+            conflict_store.os, "replace", side_effect=flaky_replace
+        ):
+            with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+                conflict_store.commit_conflict_with_log(
+                    self.root, new_data, LOG_ROW
+                )
+        error = ctx.exception
+        self.assertEqual(error.code, "commit_failed")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.read_bytes(json_path), old_json_bytes)
+        self.assertEqual(self.read_bytes(log_path), old_log_bytes)
+        self.assertEqual([], self.temp_entries())
+
+    def test_fr041_commit_conflict_with_log_failure_removes_created_files(self):
+        json_path = self.conflicts_path()
+        log_path = self.changelog_path()
+        new_data = valid_data()
+        real_replace = os.replace
+        calls = []
+
+        def flaky_replace(source, target):
+            calls.append(target)
+            if len(calls) == 2:
+                raise OSError("注入故障：第二个文件替换失败")
+            return real_replace(source, target)
+
+        with mock.patch.object(
+            conflict_store.os, "replace", side_effect=flaky_replace
+        ):
+            with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+                conflict_store.commit_conflict_with_log(
+                    self.root, new_data, LOG_ROW
+                )
+        self.assertEqual(ctx.exception.code, "commit_failed")
+        self.assertFalse(os.path.exists(json_path))
+        self.assertFalse(os.path.exists(log_path))
+        self.assertEqual([], os.listdir(os.path.realpath(self.root)))
+
+    def test_fr041_commit_conflict_with_log_staging_failure_changes_nothing(self):
+        old_data = valid_data()
+        old_json_bytes = json.dumps(old_data, ensure_ascii=False, indent=2).encode("utf-8")
+        json_path = self.write_bytes(old_json_bytes)
+        old_log_bytes = OLD_LOG_TEXT.encode("utf-8")
+        log_path = self.write_bytes(old_log_bytes, self.changelog_path())
+        new_data = valid_data(
+            records=[resolved_record(status="已处理", choice="以新为准")]
+        )
+        real_mkstemp = tempfile.mkstemp
+        calls = []
+
+        def flaky_mkstemp(*args, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 2:
+                raise OSError("注入故障：第二个临时文件创建失败")
+            return real_mkstemp(*args, **kwargs)
+
+        with mock.patch.object(
+            conflict_store.tempfile, "mkstemp", side_effect=flaky_mkstemp
+        ):
+            with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+                conflict_store.commit_conflict_with_log(
+                    self.root, new_data, LOG_ROW
+                )
+        self.assertEqual(ctx.exception.code, "commit_failed")
+        self.assertEqual(self.read_bytes(json_path), old_json_bytes)
+        self.assertEqual(self.read_bytes(log_path), old_log_bytes)
+        self.assertEqual([], self.temp_entries())
+        # 临时文件按目标名命名（沿用 fsops 模式）
+        prefixes = [entry.get("prefix") for entry in calls]
+        self.assertEqual(len(prefixes), 2)
+        self.assertTrue(all(prefix.startswith(".") for prefix in prefixes))
+        self.assertTrue(all(prefix.endswith(".") for prefix in prefixes))
+        self.assertEqual({entry.get("suffix") for entry in calls}, {".tmp"})
+        self.assertEqual({entry.get("dir") for entry in calls}, {os.path.realpath(self.root)})
+
+    def test_fr040_commit_conflict_with_log_malformed_changelog_is_commit_failed(self):
+        old_data = valid_data()
+        old_json_bytes = json.dumps(old_data, ensure_ascii=False, indent=2).encode("utf-8")
+        json_path = self.write_bytes(old_json_bytes)
+        bad_log = "# 变更日志\n\n没有表格。\n".encode("utf-8")
+        log_path = self.write_bytes(bad_log, self.changelog_path())
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.commit_conflict_with_log(
+                self.root,
+                valid_data(records=[resolved_record(status="已处理", choice="以新为准")]),
+                LOG_ROW,
+            )
+        self.assertEqual(ctx.exception.code, "commit_failed")
+        self.assertEqual(self.read_bytes(json_path), old_json_bytes)
+        self.assertEqual(self.read_bytes(log_path), bad_log)
+        self.assertEqual([], self.temp_entries())
+
+    def test_fr041_commit_conflict_with_log_rejects_bad_row_without_write(self):
+        old_data = valid_data()
+        old_json_bytes = json.dumps(old_data, ensure_ascii=False, indent=2).encode("utf-8")
+        json_path = self.write_bytes(old_json_bytes)
+        old_log_bytes = OLD_LOG_TEXT.encode("utf-8")
+        log_path = self.write_bytes(old_log_bytes, self.changelog_path())
+        with self.assertRaises(ValueError):
+            conflict_store.commit_conflict_with_log(
+                self.root,
+                valid_data(records=[resolved_record(status="已处理", choice="以新为准")]),
+                "| 列不够 |",
+            )
+        self.assertEqual(self.read_bytes(json_path), old_json_bytes)
+        self.assertEqual(self.read_bytes(log_path), old_log_bytes)
+        self.assertEqual([], self.temp_entries())
 
 
 if __name__ == "__main__":
