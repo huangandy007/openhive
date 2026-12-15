@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "feature": "026-knowledge-conflict",
+  "storage": {
+    "file": ".conflicts.json",
+    "version": 1,
+    "statuses": ["待处理", "待核实", "已处理"],
+    "types": ["硬冲突", "结论矛盾", "新旧替代", "重复"],
+    "confidences": ["须处理", "建议复核", "重复"],
+    "choices": [
+      { "key": "以新为准", "mark": "①", "label": "① 以新为准" },
+      { "key": "以旧为准", "mark": "②", "label": "② 以旧为准" },
+      { "key": "暂存待核实", "mark": "③", "label": "③ 暂存待核实" },
+      { "key": "非冲突", "mark": "④", "label": "④ 非冲突（记误报）" }
+    ],
+    "record_fields": [
+      "id",
+      "key",
+      "status",
+      "type",
+      "confidence",
+      "new_side",
+      "old_side",
+      "evidence",
+      "discovered_at",
+      "operation",
+      "fingerprint",
+      "resolution"
+    ],
+    "side_fields": ["path", "location", "quote"],
+    "operation_fields": ["kind", "label", "session_id"],
+    "resolution_fields": ["choice", "date", "operator", "note"],
+    "status_choices": {
+      "待处理": [],
+      "待核实": ["暂存待核实"],
+      "已处理": ["以新为准", "以旧为准", "非冲突"]
+    }
+  },
+  "operations": {
+    "case": ["oral_entry", "z_d", "person_report", "closeout_plan", "stage_board"],
+    "kb": ["register_docs", "create_page"]
+  },
+  "matching": {
+    "entity_kinds": ["姓名", "P编号", "身份证", "日期", "金额", "文号", "状态"],
+    "hard_attributes": ["身份", "状态", "身份证号", "金额", "时间", "文号"],
+    "semantic_attributes": ["结论", "文句"],
+    "hard_type": "硬冲突",
+    "hard_confidence": "须处理",
+    "authority_order": {
+      "case": ["结构化台账", "已定稿结论文档", "材料原文"],
+      "kb": ["raw/", "wiki/", "工作区/"]
+    }
+  },
+  "judgment": {
+    "keys": ["类型", "双方引用原文", "双方出处", "置信度"],
+    "side_keys": ["本次", "已有"],
+    "semantic_types": ["结论矛盾", "新旧替代", "重复"],
+    "semantic_type_confidence": {
+      "结论矛盾": { "高": "须处理", "中": "建议复核", "低": "建议复核" },
+      "新旧替代": { "高": "须处理", "中": "建议复核", "低": "建议复核" },
+      "重复": { "高": "重复", "中": "重复", "低": "重复" }
+    },
+    "raw_confidence_values": ["高", "中", "低"],
+    "reject_rules": [
+      "missing_any_key",
+      "missing_any_side_quote",
+      "missing_any_side_source",
+      "quote_not_substring_of_candidate",
+      "source_mismatch_with_candidate",
+      "unknown_type",
+      "unknown_confidence"
+    ],
+    "require_both_sides": true,
+    "truth_judgement": "forbidden",
+    "auto_rewrite_conclusion": "forbidden"
+  },
+  "id": {
+    "prefix": "cf-",
+    "candidate_prefix": "cp-",
+    "hash": "sha256",
+    "length": 16,
+    "formula": "sha256(project + '|' + type + '|' + key)",
+    "key_parts": [
+      "anchor_kind:anchor_id",
+      "attribute",
+      "old_path#old_location",
+      "normalize(old_quote)",
+      "normalize(new_quote)"
+    ]
+  },
+  "fingerprint": {
+    "prefix": "sha256:",
+    "hash": "sha256",
+    "length": 64,
+    "formula": "sha256(normalize(new_quote) + '\\n' + normalize(old_quote) + '\\n' + normalize(old_path) + '#' + normalize(old_location))"
+  },
+  "normalization": {
+    "unicode": "NFKC",
+    "trim": true,
+    "collapse_whitespace": true,
+    "path_separator": "/"
+  },
+  "messages": {
+    "session_block_header": "### 冲突 {index} · {type} · {confidence}",
+    "session_block_fields": {
+      "本次": "- 本次：{new_desc}",
+      "已有": "- 已有：{old_desc}",
+      "依据": "- 依据：{evidence}",
+      "请选择": "- 请选择：① 以新为准  ② 以旧为准  ③ 暂存待核实  ④ 非冲突（记误报）"
+    },
+    "no_conflict": {
+      "case": "已比对：与专案台账无冲突（比对 {count} 个对象）",
+      "kb": "已比对：与知识库无冲突（比对 {count} 个对象）"
+    },
+    "script_failed": "本次未完成冲突比对",
+    "batch_all_first": "全部选①（以新为准）",
+    "badge": "冲突提示 {count}",
+    "read_failed": "读取失败",
+    "ui_groups": ["待处理", "待核实", "已处理"],
+    "ui_group_labels": {
+      "待处理": "待处理",
+      "待核实": "待核实",
+      "已处理": "已处理"
+    },
+    "ui_flags": {
+      "建议复核": "建议复核",
+      "重复": "低优先"
+    }
+  },
+  "ui": {
+    "badge_count_filter": { "status": "待处理", "confidence": "须处理" },
+    "hide_zero_badge": true,
+    "read_failed_when_missing_or_invalid": true,
+    "enabled_skill_names": ["专案内勤", "个人业务知识库"],
+    "conflict_view": "conflicts",
+    "conflict_view_arg": "all",
+    "four_elements": ["本次写的", "之前记的", "依据", "处理选项"],
+    "go_session_action": "去会话处理",
+    "go_session_prefill_selected": "冲突 {id}：我选 {choice_label}",
+    "go_session_prefill_prompt": "冲突 {id}：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）",
+    "go_session_auto_send": false
+  }
+}
