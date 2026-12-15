@@ -199,7 +199,7 @@ python scripts/conflicts.py resolve \
   4. 生成日志追加内容与（仅 kb + `以新为准`）旧 wiki 页「不同说法」更新；以**一次原子提交**写 `.conflicts.json` + 日志（+ 页面）：
      - case：`.conflicts.json` + `变更日志.md` 成对提交/回滚；
      - kb：`.conflicts.json` + `log.md`（+ 页面）一次 `journal.commit`；
-     - `--dry-run`：计算 done、`changed` 与 `would_log`，零写。
+     - `--dry-run`：计算 `changed` 与 `would_log`（是否会追加日志），零写；`log_appended` 恒为 `false`（未实际写日志）。非 dry-run 时 `log_appended` 与 `would_log` 均为 `changed`。
   5. 原技能的权威源更新**不在本脚本执行**：① 以新为准由调用方按原技能确认清单/manifest/知识库脚本/`create_page.py` 更新（台账、已签发/发放只标注与写变更日志、知识库旧页由本脚本更新「不同说法」并标已被取代）；② 以旧为准新产物保留并标「与已有知识不一致，待澄清」不进定论；③ 暂存待核实不改任何结论、不新增线索/任务草稿；④ 非冲突只留审计与指纹。调用方在 `resolve` 成功后按原流程继续。
 - 知识库 `不同说法` 页面更新规则（仅 kb、`--choice 以新为准`）：
   - 目标页：`--page` 给定（必须为根内 `wiki/` 下存在的 `.md` 相对路径；否则退出 1 `page_invalid`）或默认 `old_side.path` 当它位于 `wiki/` 下；`old_side` 为 `raw/` 或不存在 wiki 页时不做页面更新（`page_updated:null`，不写 raw、不报错）；
@@ -219,6 +219,7 @@ python scripts/conflicts.py resolve \
   ],
   "unchanged": [],
   "log_appended": true,
+  "would_log": true,
   "page_updated": "wiki/entities/张三.md"
 }
 ```

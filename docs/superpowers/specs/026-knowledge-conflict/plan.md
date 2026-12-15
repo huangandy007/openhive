@@ -37,7 +37,7 @@
 | IV 权限下沉执行层 | 文件读取沿用 `readProjectFile` 的项目身份/权限校验；写入全部由 skill 脚本在 `--root` realpath 内执行（复用 `fsops.realpath_within` / `resolve_within`） | PASS |
 | V 侵入是「加」不是「改」 | 共用口径一份源头 + 两份逐字副本；skill 文档只在既有入口/小节内补说明，不新增 references 文件或 SKILL 二级标题；UI 复用现有横带/路由/读文件/会话预填；必要的最小适配（`CaseAlertEntry` 可选并列样式、`CaseView` 冲突分支）保持既有默认行为不变 | PASS |
 | 质量门禁 | 受影响 package 的 typecheck + 测试 + oxlint；skill 测试套件（含包结构精确断言）；根目录不跑 `bun test`；`bun install` 后核对 `bun.lock` | PASS |
-| TDD | 按 spec TDD-001..010 先红后绿、变异验证、缺口表如实记录；每条用例名含 FR 编号 | PASS |
+| TDD | 按 spec TDD-001..010 先红后绿、变异验证、缺口表如实记录；每条用例名含 FR 编号（Python `test_frNNN_`、TypeScript `FR-NNN`），覆盖由 traceability 机器校验 | PASS |
 | 不新增平台表/账号、不改右栏 AI 交互 | 明确列入非目标与改动面核对测试 | PASS |
 
 **Post-Design Re-check**: 设计只引入 `.conflicts.json` 与既有本地文件/日志变更，无宪法违规；无需 Complexity Tracking 例外。
@@ -228,7 +228,7 @@ packages/app/src/
 ### 6. 五项 plan 级裁定（显式结论）
 
 1. **已定稿 / 已签发 / 已发放文档的机械识别**
-   - 专案「已签发 / 已发放」：解析 `文书/00-文书登记表.md`（D 表）行，按规范化的项目相对文书路径匹配，`状态 ∈ {已签发, 已发放}` 即为已签发/发放；另按现有命名规则 `^\d{4}-\d{2}-\d{2}-.+-发放版\.md$` 的文件一律视为只读发放版。D 表不可解析时该节点返回 `conflicts_invalid`/拒写并回执「本次未完成冲突比对」，不猜状态。
+   - 专案「已签发 / 已发放」：解析 `文书/00-文书登记表.md`（D 表）行，按规范化的项目相对文书路径匹配，`状态 ∈ {已签发, 已发放}` 即为已签发/发放；另按现有命名规则 `^\d{4}-\d{2}-\d{2}-.+-发放版\.md$` 的文件一律视为只读发放版。D 表不可解析时该节点返回 `invalid_input`（退出 1）/拒写并回执「本次未完成冲突比对」，不猜状态。
    - 专案「已定稿结论文档」：`研判/01-专题研判`、`研判/02-综合研判` 下文档，其 frontmatter `status` 或对应《研判索引》A 行 `状态` 属于现有受控终态 `{已证实, 已排除}`（见 `constants.A_STATUSES`）；其余为草稿/在研，不作定稿结论。
    - 知识库：`台账.tsv` live 行由既有 `tsv.live_rows` 判定；`raw/` 原文是否存在的路径来自台账行字段与既有 `fsops.resolve_within`；`工作区/` 草稿不当作既定结论；`状态=已删除` 行不参与旧侧。旧侧选择严格按权威序（case 结构化台账 > 已定稿结论 > 材料原文；KB `raw/` > `wiki/` > `工作区/`）。
 2. **操作人身份与确定性编号的「项目」标识**
@@ -264,14 +264,14 @@ packages/app/src/
 
 ## 测试计划（TDD 先行）
 
-所有用例名含 `FR-XXX`，先在实现前观察到「功能缺失」型失败并记录命令与输出；绿灯后按 spec TDD-004 逐项变异验证；本机无法运行的（真实模型语义判定冒烟、真栈 UI 端到端人工环节）写入缺口表，不冒充已覆盖。
+所有用例名含 FR 编号（Python `test_frNNN_<slug>`、TypeScript 标题 `FR-NNN`），覆盖由 `skills/case-staff/scripts/tests/test_conflict_traceability.py` 机器校验 FR-001..FR-051 在 026 自有测试定义名中有直接覆盖；先在实现前观察到「功能缺失」型失败并记录命令与输出；绿灯后按 spec TDD-004 逐项变异验证；本机无法运行的（真实模型语义判定冒烟、真栈 UI 端到端人工环节）写入缺口表，不冒充已覆盖。
 
 | 层 | 测试入口/文件 | 覆盖重点（对应 FR/TDD） |
 |---|---|---|
 | 同步/契约 | case `test_conflict_definition_sync.py` | 源头 vs 两份副本逐字节；变异任一份即红（FR-002，TDD-004） |
 | 单元/脚本 | case `test_conflicts.py`、KB `test_conflicts.py` | 实体抽取与候选对（双方原文+出处、零 LLM）；硬冲突直接定级；固定结构校验与缺原文/出处丢弃；置信三档映射；确定性编号幂等；`--dry-run` 零写；原子写/失败回滚；损坏 JSON 拒绝覆盖；非冲突指纹抑制；待核实复现闭环；四选项迁移与状态；日志同步（`.conflicts.json` + 日志同事务/成对提交）；判定不生成真伪/结论改写（FR-014–021、FR-029–041） |
-| 节点夹具（case） | `test_conflicts.py` 固定专案夹具 | 五个确认节点（oral_entry/z_d/person_report/closeout_plan/stage_board）逐一触发；会话确认清单的冲突结构由 `data.session_block` 确定性字段断言（编号/类型/置信/本次/已有/依据/四选项），无冲突精确回执、脚本失败精确回执且原流程继续；口供经 Z 节点；已签发/发放只读识别；选项①原路径更新/已签发只标注、选项②新产出带「与已有知识不一致，待澄清」且不落定论、选项③只待核实不造草稿、选项④不写结论；批量「全部选①」逐条留痕且无默认选中（FR-005–009、FR-022–023、FR-029–033、FR-049，TDD-006） |
-| 节点夹具（KB） | KB `test_conflicts.py` | 候选来源 `台账.tsv` live 行 / `wiki/` 摘要主题实体页 / `raw/`；权威序；`register_docs`/`create_page` 节点触发；无冲突与脚本失败回执固定短语；`不同说法` 写入与「以旧为准/待核实」不定论；既有 `catalog_query.py --keyword 张三` 命中摘要/主题页，页面「不同说法」可追曾被列为嫌疑人、因何排除、依据材料（FR-010–013、FR-029–033、FR-042–044、FR-049，TDD-006） |
+| 节点夹具（case） | `test_conflicts.py` 固定专案夹具 | 五个确认节点（oral_entry/z_d/person_report/closeout_plan/stage_board）逐一以固定夹具按 operation 调 `conflicts.py check` 验证（节点脚本不改、文档步骤另断言；真实 LLM / 会话执行属缺口）；会话确认清单的冲突结构由 `data.session_block` 确定性字段断言（编号/类型/置信/本次/已有/依据/四选项），无冲突精确回执、脚本失败精确回执且原流程继续；口供经 Z 节点；已签发/发放只读识别；选项①原路径更新/已签发只标注、选项②新产出带「与已有知识不一致，待澄清」且不落定论、选项③只待核实不造草稿、选项④不写结论；批量「全部选①」逐条留痕且无默认选中（FR-005–009、FR-022–023、FR-029–033、FR-049，TDD-006） |
+| 节点夹具（KB） | KB `test_conflicts.py` | 候选来源 `台账.tsv` live 行 / `wiki/` 摘要主题实体页 / `raw/`；权威序；`register_docs`/`create_page` 两 operation 固定夹具调 `conflicts.py check`（`register_docs.py`/`create_page.py` 不改；真实会话执行属缺口）；无冲突与脚本失败回执固定短语；`不同说法` 写入与「以旧为准/待核实」不定论；既有 `catalog_query.py --keyword 张三` 命中摘要/主题页，页面「不同说法」可追曾被列为嫌疑人、因何排除、依据材料（FR-010–013、FR-029–033、FR-042–044、FR-049，TDD-006） |
 | 组件 | `packages/app/src/project/conflict-file.test.ts`、`conflict-entry.test.tsx` | 解析/计数只数待处理且须处理；建议复核/重复/待核实不混入；0 不渲染；缺失/损坏/读取失败显示「读取失败」；普通项目不渲染；启用门控来自 `enablement.skills()`；与提醒独立；点击路径为 `case://.../conflicts/all`；竞态作废（FR-024–026、FR-045–048，TDD-006 组件；注意 `#013-12` 不用 `toBeNull()`） |
 | 组件 | `center/case-views/conflicts.test.tsx`、`case-view.test.tsx` 增补 | 三组、四要素、选项文案、建议复核归待处理并标记、重复低优先、读取失败、空态、待处理/待核实行任何选项无默认选中、批量「全部选①」入口文案、去会话处理预填不自动发送（含记录 session 与会话导航/待预填一次性消费）、与提醒页独立（FR-025–027、FR-045–048，TDD-006） |
 | 真栈 | 现有 real-stack e2e 新增/人工验收 | 启用 skill 项目经 `/file/content` 读取 `.conflicts.json`；横带数字、点击打开中栏冲突页；裁决后重读更新；文件不存在/损坏显示「读取失败」；普通项目不渲染；无新增 DB 表、右栏 AI 既有用例零回归（TDD-006 真栈；能自动化的跑，真栈模型语义人工冒烟单列缺口） |

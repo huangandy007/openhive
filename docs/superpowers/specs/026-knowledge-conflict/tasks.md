@@ -26,7 +26,7 @@
 
 **Purpose**: 建立两个 skill 自包含的口径薄副本与逐字同步闸门。
 
-- [ ] T001 [P] 建立两份口径薄副本与逐字同步测试，文件：`skills/case-staff/scripts/lib/conflict_definition.json`、`skills/personal-work-kb/scripts/lib/conflict_definition.json`、`skills/case-staff/scripts/tests/test_conflict_definition_sync.py`
+- [x] T001 [P] 建立两份口径薄副本与逐字同步测试，文件：`skills/case-staff/scripts/lib/conflict_definition.json`、`skills/personal-work-kb/scripts/lib/conflict_definition.json`、`skills/case-staff/scripts/tests/test_conflict_definition_sync.py`
   - 入参：源头 `docs/superpowers/specs/026-knowledge-conflict/contracts/conflict-definition.json`
   - 出参：两份逐字节相同副本；同步测试断言源头与两份副本一致，任一副本改动即红
   - 验证：`cd skills/case-staff && timeout 120 python -m unittest scripts.tests.test_conflict_definition_sync -v`（先红后绿；临时改副本验证变红后还原）
@@ -39,12 +39,12 @@
 
 **CRITICAL**: 本阶段完成前不开始专案脚本与节点任务。
 
-- [ ] T002 实现专案 `conflict_store.py` 记录模型与纯规则（读取/校验/损坏判定/规范化/编号/key/指纹/project/operator），文件：`skills/case-staff/scripts/lib/conflict_store.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
+- [x] T002 实现专案 `conflict_store.py` 记录模型与纯规则（读取/校验/损坏判定/规范化/编号/key/指纹/project/operator），文件：`skills/case-staff/scripts/lib/conflict_store.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
   - 入参：`root`、definition JSON、记录/候选数据、`--project`/`--operator`/环境变量或默认值
   - 出参：`ConflictFile` 读取结果或 `conflicts_corrupted` 错误、规范化函数、`cf-` 确定性 id、key、`sha256:` 指纹、project/operator 解析值
   - 验证：在 `skills/case-staff` 运行 `timeout 300 python -m unittest scripts.tests.test_conflicts -v`（覆盖同输入重复 id 一致、未知/缺失字段/非法枚举/重复 id/状态不一致判损坏、project_mismatch 拒绝）
 
-- [ ] T003 实现专案冲突原子写、日志成对提交与损坏拒绝覆盖，文件：`skills/case-staff/scripts/lib/conflict_store.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
+- [x] T003 实现专案冲突原子写、日志成对提交与损坏拒绝覆盖，文件：`skills/case-staff/scripts/lib/conflict_store.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
   - 入参：`root`、新的 `.conflicts.json` 内容、待追加的 `变更日志.md` 行
   - 出参：成功提交或 `commit_failed`（退出 4），失败时两文件回滚到旧字节；损坏 JSON 直接拒绝且零写入
   - 验证：`cd skills/case-staff && timeout 300 python -m unittest scripts.tests.test_conflicts -v`（覆盖临时故障注入成对回滚、`--dry-run` 零变更、损坏文件不被覆盖）
@@ -59,12 +59,12 @@
 
 **Independent Test**: 固定专案夹具运行 `conflicts.py check`：候选每条带双方原文与出处；硬冲突脚本直接定级；缺任一侧原文/出处的判定被丢弃；置信映射正确；非冲突指纹抑制；输出不新增真伪结论或改写。
 
-- [ ] T004 [US2] 实现专案 `conflicts.py check` 候选抽取、硬冲突定级与 `--dry-run`，文件：`skills/case-staff/scripts/conflicts.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
+- [x] T004 [US2] 实现专案 `conflicts.py check` 候选抽取、硬冲突定级与 `--dry-run`，文件：`skills/case-staff/scripts/conflicts.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
   - 入参：`--root`、`--operation <oral_entry|z_d|person_report|closeout_plan|stage_board>`、`--input <json|->`、`--dry-run`、可选 `--project/--operator`
   - 出参：JSON 信封 `{ok,code,message,data,warnings,errors}`；`data.mode="candidates"`、`candidates[]`（含 `new_side/old_side/evidence`）、`compared_count`；无 judgments 时零写、零 LLM
   - 验证：`cd skills/case-staff && timeout 300 python -m unittest scripts.tests.test_conflicts -v`（覆盖实体抽取、硬冲突直接定级、空输入/坏输入错误信封、重跑确定性一致、`--dry-run` 哈希不变）
 
-- [ ] T005 [US2] 实现 `conflicts.py check --judgments` 固定结构校验、置信映射、会话确认清单与无冲突/失败回执，文件：`skills/case-staff/scripts/conflicts.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
+- [x] T005 [US2] 实现 `conflicts.py check --judgments` 固定结构校验、置信映射、会话确认清单与无冲突/失败回执，文件：`skills/case-staff/scripts/conflicts.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
   - 入参：T004 的候选结果、`--judgments <json|->`（`{类型, 双方引用原文, 双方出处, 置信度}`）
   - 出参：`data.mode="judged"`、合并后的 `records`/`conflicts`、`session_block`、无冲突 `receipt`（精确「已比对：与专案台账无冲突（比对 N 个对象）」）、`warnings`、`suppressed`、`existing_pending`、`new_ids`；失败信封 `message` 以「本次未完成冲突比对」开头
   - 验证：`cd skills/case-staff && timeout 300 python -m unittest scripts.tests.test_conflicts -v`（覆盖缺引用/出处丢弃、引用非候选子串丢弃、置信三档映射、重复/建议复核/须处理、非冲突指纹抑制、待核实复现闭环、幂等与不生成真伪结论）
@@ -79,15 +79,15 @@
 
 **Independent Test**: 固定专案夹具在五个节点逐一触发：冲突清单结构/四选项、无冲突回执、脚本失败回执且原流程继续、选项①②③④动作、批量「全部选①」无默认选中。
 
-- [ ] T006 [US1] 实现专案 `conflicts.py resolve` 四选项状态机、批量 `--all-pending`、幂等与日志同步，文件：`skills/case-staff/scripts/conflicts.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
+- [x] T006 [US1] 实现专案 `conflicts.py resolve` 四选项状态机、批量 `--all-pending`、幂等与日志同步，文件：`skills/case-staff/scripts/conflicts.py`、`skills/case-staff/scripts/tests/test_conflicts.py`
   - 入参：`--root`、`--id <cf-id>`（可多个）或 `--all-pending`、`--choice <以新为准|以旧为准|暂存待核实|非冲突>`、`--note/--date/--operator/--page/--dry-run`
   - 出参：成功信封（含 `changed`、更新后记录/dry-run 预览）；同选择幂等 `changed=false` 不重复日志；已处理改选拒绝 `conflict_already_resolved`；`--all-pending` 仅允许「以新为准」且逐条留痕；经 T003 同一步写 `.conflicts.json` 与 `变更日志.md`
   - 验证：`cd skills/case-staff && timeout 300 python -m unittest scripts.tests.test_conflicts -v`（覆盖四选项状态、②待澄清动作落点由夹具/调用方测试、③不造草稿、④只留指纹审计、批量与无默认选中、损坏 JSON 拒绝、提交失败回滚退出 4）
 
-- [ ] T007 [US1] 接入专案 A 线五个确认节点文档与固定夹具测试，文件：`skills/case-staff/SKILL.md`、`skills/case-staff/references/内勤工作流.md`、`skills/case-staff/references/人员研判报告.md`、`skills/case-staff/scripts/tests/test_conflicts.py`
+- [x] T007 [US1] 接入专案 A 线五个确认节点文档与固定夹具测试，文件：`skills/case-staff/SKILL.md`、`skills/case-staff/references/内勤工作流.md`、`skills/case-staff/references/人员研判报告.md`、`skills/case-staff/scripts/tests/test_conflicts.py`
   - 入参：T004–T006 的 CLI 与回执契约；现有专案台账/案件信息/研判索引夹具
   - 出参：仅在既有小节内补充 `oral_entry`、`z_d`（口供/笔录走 Z，D 表只读识别）、`person_report`（check 后 render 前）、`closeout_plan`、`stage_board` 调用步骤与回执处理；不新增标题/确认节点/references 文件
-  - 验证：`cd skills/case-staff && timeout 300 python -m unittest discover -s scripts/tests -v`（覆盖五节点触发、清单结构、无冲突/失败固定回执、已签发/发放只读、选项②带「与已有知识不一致，待澄清」不落定论、批量全部选①；`test_package.py` 既有标题/references 精确断言仍绿）
+  - 验证：`cd skills/case-staff && timeout 300 python -m unittest discover -s scripts/tests -v`（覆盖五节点文档步骤与固定夹具 operation check、清单结构、无冲突/失败固定回执、已签发/发放只读、选项②带「与已有知识不一致，待澄清」不落定论、批量全部选①；`test_package.py` 既有标题/references 精确断言仍绿）
 
 **Checkpoint**: US1 + US2 构成专案侧可独立验收闭环；US3 的留痕能力由 T002/T003/T006 测试保证。
 
@@ -99,7 +99,7 @@
 
 **Independent Test**: 临时工作区初始化后两处均有合法空文件（非零字节、`version=1`、非空 `project`、`records=[]`）；重复初始化不覆盖；相关精确计数测试更新并全绿。
 
-- [ ] T008 [US3] 适配双 skill 初始化生成规范空 `.conflicts.json` 与精确测试，文件：`skills/case-staff/scripts/init_case.py`、`skills/case-staff/scripts/tests/test_init_case.py`、`skills/case-staff/scripts/tests/test_package.py`、`skills/personal-work-kb/scripts/init_kb.py`、`skills/personal-work-kb/scripts/lib/constants.py`、`skills/personal-work-kb/scripts/tests/test_init_kb.py`、`skills/personal-work-kb/scripts/tests/test_package.py`
+- [x] T008 [US3] 适配双 skill 初始化生成规范空 `.conflicts.json` 与精确测试，文件：`skills/case-staff/scripts/init_case.py`、`skills/case-staff/scripts/tests/test_init_case.py`、`skills/case-staff/scripts/tests/test_package.py`、`skills/personal-work-kb/scripts/init_kb.py`、`skills/personal-work-kb/scripts/lib/constants.py`、`skills/personal-work-kb/scripts/tests/test_init_kb.py`、`skills/personal-work-kb/scripts/tests/test_package.py`
   - 入参：`init_case.py --root/--case-name`、`init_kb.py --root/--project-type`；KB `build_file_bytes` 增加可选 `root` 参数并由 `create()` 传入
   - 出参：`<root>/.conflicts.json` 规范空文件（`project=basename(realpath(root))`，已有文件不覆盖）；既有三参调用与测试兼容；KB 初始化文件计数 25→26，case 相关精确计数/快照同步
   - 验证：`cd skills/case-staff && timeout 300 python -m unittest discover -s scripts/tests -v`；`cd skills/personal-work-kb && timeout 300 python -m unittest scripts.tests.test_init_kb scripts.tests.test_package -v`
@@ -114,22 +114,22 @@
 
 **Independent Test**: KB 夹具覆盖 `台账.tsv` live 行、`wiki/` 摘要/主题/实体页、`raw/` 原文与权威序；`resolve --choice 以新为准` 三处同事务更新；②/③不写成定论；`catalog_query.py --keyword 张三` 可追旧说法/原因/依据。
 
-- [ ] T009 [P] [US4] 实现 KB `conflict_store.py` 校验与 `journal` 原子提交基础，文件：`skills/personal-work-kb/scripts/lib/conflict_store.py`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`
+- [x] T009 [P] [US4] 实现 KB `conflict_store.py` 校验与 `journal` 原子提交基础，文件：`skills/personal-work-kb/scripts/lib/conflict_store.py`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`
   - 入参：知识库 `root`、定义 JSON、记录更新与待写条目（json/log/页面）
   - 出参：与专案同构的读取/校验/编号/指纹函数；写盘前 `journal.recover`，写盘走一次 `journal.commit`，失败逆序回滚并返回 `commit_failed`（退出 4）
   - 验证：`cd skills/personal-work-kb && timeout 300 python -m unittest scripts.tests.test_conflicts -v`（先红后绿；覆盖损坏拒绝、单事务失败回滚、指纹/编号与专案口径一致）
 
-- [ ] T010 [US4] 实现 KB `conflicts.py check` 候选生成、判定校验与回执，文件：`skills/personal-work-kb/scripts/conflicts.py`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`、`skills/personal-work-kb/scripts/tests/test_package.py`
+- [x] T010 [US4] 实现 KB `conflicts.py check` 候选生成、判定校验与回执，文件：`skills/personal-work-kb/scripts/conflicts.py`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`、`skills/personal-work-kb/scripts/tests/test_package.py`
   - 入参：`--root`、`--operation <register_docs|create_page>`、`--input <json|->`、可选 `--judgments`/`--dry-run`
   - 出参：复用 `tsv.py`/`schema.py`/`blocks.py`/`index.py` 读取 live 行与 wiki 页；权威序 `raw/ > wiki/ > 工作区/`（草稿排除）；`session_block`、无冲突精确回执「已比对：与知识库无冲突（比对 N 个对象）」、失败固定短语；包结构断言更新顶层脚本 11→12
-  - 验证：`cd skills/personal-work-kb && timeout 300 python -m unittest discover -s scripts/tests -v`（覆盖两节点触发、权威序、缺引用/出处丢弃、零写候选模式、`test_package.py` 禁网/包文件数<80 等全绿）
+  - 验证：`cd skills/personal-work-kb && timeout 300 python -m unittest discover -s scripts/tests -v`（覆盖 register_docs/create_page 两 operation 固定夹具、权威序、缺引用/出处丢弃、零写候选模式、`test_package.py` 禁网/包文件数<80 等全绿）
 
-- [ ] T011 [US4] 实现 KB `conflicts.py resolve` 四选项与「不同说法」同事务更新，文件：`skills/personal-work-kb/scripts/conflicts.py`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`
+- [x] T011 [US4] 实现 KB `conflicts.py resolve` 四选项与「不同说法」同事务更新，文件：`skills/personal-work-kb/scripts/conflicts.py`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`
   - 入参：`--root`、`--id/--all-pending`、`--choice`、`--note/--date/--operator/--page/--dry-run`
   - 出参：`resolve` 结果信封；选项①在同一 `journal.commit` 更新 `.conflicts.json`、`log.md` 与旧 wiki 页 `## 不同说法`（含之前说法/原因/依据/已被取代）；②/③不写定论仅在既有待核/待解问题或记录留标记；④指纹审计
   - 验证：`cd skills/personal-work-kb && timeout 300 python -m unittest scripts.tests.test_conflicts -v`（覆盖同事务三处一致、回滚原状、②/③不定论、幂等与批量限制）
 
-- [ ] T012 [US4] 补齐 KB 文档、模板「不同说法」与查询验证夹具，文件：`skills/personal-work-kb/SKILL.md`、`skills/personal-work-kb/references/存资料.md`、`skills/personal-work-kb/references/整理.md`、`skills/personal-work-kb/references/查询与写作.md`、`skills/personal-work-kb/assets/source-page.template.md`、`skills/personal-work-kb/assets/topic-page.template.md`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`
+- [x] T012 [US4] 补齐 KB 文档、模板「不同说法」与查询验证夹具，文件：`skills/personal-work-kb/SKILL.md`、`skills/personal-work-kb/references/存资料.md`、`skills/personal-work-kb/references/整理.md`、`skills/personal-work-kb/references/查询与写作.md`、`skills/personal-work-kb/assets/source-page.template.md`、`skills/personal-work-kb/assets/topic-page.template.md`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`
   - 入参：T010/T011 的 CLI 与既有 `create_page.py` sections 机制；既有 `catalog_query.py`
   - 出参：两个节点既有小节补调用步骤；source/topic 模板补 `## 不同说法` 节（entity 已有）；查询与写作既有回答纪律补一条；不新增标题/references 文件；测试断言 `catalog_query.py --keyword 张三` 命中摘要/主题页并可读出旧说法/原因/依据，②/③不写成定论
   - 验证：`cd skills/personal-work-kb && timeout 300 python -m unittest discover -s scripts/tests -v`（既有模板/文档/包结构断言与新增夹具全绿）
@@ -144,12 +144,12 @@
 
 **Independent Test**: 组件测试与真栈：合法 3 条待处理+须处理显示「冲突提示 3」；建议复核/重复/待核实不计入；0 不显示；缺失/损坏显示「读取失败」；普通项目不渲染；既有「新提醒 N 条」零回归。
 
-- [ ] T013 [P] [US5] 实现 `conflict-file.ts` 解析、计数、路径构造与变更信号，文件：`packages/app/src/project/conflict-file.ts`、`packages/app/src/project/conflict-file.test.ts`
+- [x] T013 [P] [US5] 实现 `conflict-file.ts` 解析、计数、路径构造与变更信号，文件：`packages/app/src/project/conflict-file.ts`、`packages/app/src/project/conflict-file.test.ts`
   - 入参：从项目根读取的 `.conflicts.json` 原始内容/加载结果（`undefined` 表示缺失/失败）
   - 出参：解析后的记录/状态/计数（仅 `status=待处理 && confidence=须处理`）；`冲突路径(projectId)`；缺失/非法/版本不支持/未知枚举的失败态；模块级变化信号与版本号
   - 验证：`cd packages/app && timeout 300 bun test src/project/conflict-file.test.ts`（覆盖合法空、3 条计数、建议复核/重复/待核实排除、损坏/缺失、信号递增；断言不使用 `toBeNull`）
 
-- [ ] T014 [US5] 适配横带并实现冲突入口组件与启用门控，文件：`packages/app/src/project/conflict-entry.tsx`、`packages/app/src/project/conflict-entry.test.tsx`、`packages/app/src/project/case-alert-entry.tsx`、`packages/app/src/project/case-alert-entry-connected.tsx`、`packages/app/src/project/case-alert-entry.test.tsx`、`packages/app/src/ai-session/ai-session-slot.tsx`
+- [x] T014 [US5] 适配横带并实现冲突入口组件与启用门控，文件：`packages/app/src/project/conflict-entry.tsx`、`packages/app/src/project/conflict-entry.test.tsx`、`packages/app/src/project/case-alert-entry.tsx`、`packages/app/src/project/case-alert-entry-connected.tsx`、`packages/app/src/project/case-alert-entry.test.tsx`、`packages/app/src/ai-session/ai-session-slot.tsx`
   - 入参：`ProjectEnablement`（`skills()`，未加载/未含 `专案内勤` 或 `个人业务知识库` fail-closed）、`LoadFileContent`/项目文件读取能力、现有 `CaseAlertEntry` props
   - 出参：同横带左右并排的「新提醒 N 条」 + 「冲突提示 N」；`CaseAlertEntry` 新增可选 `并列` prop 默认输出不变；读取失败/缺失/损坏显示「读取失败」，0 不渲染；点击跳 `case://<projectId>/conflicts/all`；`session-panel.tsx` 不改
   - 验证：`cd packages/app && timeout 300 bun test src/project/conflict-entry.test.tsx src/project/case-alert-entry.test.tsx`（覆盖并列布局、门控、四态、独立点击/计数、既有提醒零回归）
@@ -164,17 +164,17 @@
 
 **Independent Test**: 组件测试与真栈：三类记录分组正确；每条四要素与四选项；预填选择且不自动发送；处理完成后横带与清单重读更新；读取失败 ≠ 空清单；提醒页独立。
 
-- [ ] T015 [US6] 实现中栏冲突清单路由、无 `CaseDetailApi` 渲染与三组清单页，文件：`packages/app/src/center/case-route.ts`、`packages/app/src/center/case-route.test.ts`、`packages/app/src/center/case-view.tsx`、`packages/app/src/center/case-view.test.tsx`、`packages/app/src/center/case-views/conflicts.tsx`、`packages/app/src/center/case-views/conflicts.test.tsx`、`packages/app/src/center/center-content.tsx`
+- [x] T015 [US6] 实现中栏冲突清单路由、无 `CaseDetailApi` 渲染与三组清单页，文件：`packages/app/src/center/case-route.ts`、`packages/app/src/center/case-route.test.ts`、`packages/app/src/center/case-view.tsx`、`packages/app/src/center/case-view.test.tsx`、`packages/app/src/center/case-views/conflicts.tsx`、`packages/app/src/center/case-views/conflicts.test.tsx`、`packages/app/src/center/center-content.tsx`
   - 入参：`CaseView` props（可选 `loadFile`、`goSession` 注入）、路径 `view="conflicts"`、`.conflicts.json` 读取结果
   - 出参：`视图表` 增加 `"conflicts"`；`CaseView` 在 `Show when={props.api}` 前处理 conflicts 分支；三组（待处理/待核实/已处理）、建议复核标记、重复低优先、四要素与四选项文案、空态/读取失败区分；不依赖 `CaseDetailApi`；与提醒页独立
   - 验证：`cd packages/app && timeout 300 bun test src/center/case-route.test.ts src/center/case-view.test.tsx src/center/case-views/conflicts.test.tsx`（覆盖分组/四要素/空错态/无默认选中/批量「全部选①」入口/提醒独立）
 
-- [ ] T016 [US6] 实现「去会话处理」预填与跨会话一次性待预填槽，文件：`packages/app/src/ai-session/send-to-session.ts`、`packages/app/src/ai-session/send-to-session.test.ts`、`packages/app/src/center/case-views/conflicts.tsx`、`packages/app/src/center/case-views/conflicts.test.tsx`
+- [x] T016 [US6] 实现「去会话处理」预填与跨会话一次性待预填槽，文件：`packages/app/src/ai-session/send-to-session.ts`、`packages/app/src/ai-session/send-to-session.test.ts`、`packages/app/src/center/case-views/conflicts.tsx`、`packages/app/src/center/case-views/conflicts.test.tsx`
   - 入参：选中记录的 `id`、选中项（无默认；已处理用原 `choice`）、`operation.session_id`、当前会话/会话路由
   - 出参：预填文本（选中「冲突 {id}：我选 {choice_label}」或未选中提示句）；复用 `发到会话(..., "替换")` 与 `sessionHref`/`会话路径` 导航；跨会话通过可选一次性槽在右栏下一次登记输入收件口消费；绝不自动发送；既有发送默认行为不变
   - 验证：`cd packages/app && timeout 300 bun test src/ai-session/send-to-session.test.ts src/center/case-views/conflicts.test.tsx`（覆盖选中/未选中/已处理预填、跨会话槽一次性消费、不调用发送、同会话不导航）
 
-- [ ] T017 [US6] 接入 `.conflicts.json` 变化重读、窗口焦点/可见性兜底与竞态作废，文件：`packages/app/src/pages/layout-new.tsx`、`packages/app/src/pages/layout-new.test.tsx`、`packages/app/src/project/conflict-entry.test.tsx`、`packages/app/src/center/case-views/conflicts.test.tsx`
+- [x] T017 [US6] 接入 `.conflicts.json` 变化重读、窗口焦点/可见性兜底与竞态作废，文件：`packages/app/src/pages/layout-new.tsx`、`packages/app/src/pages/layout-new.test.tsx`、`packages/app/src/project/conflict-entry.test.tsx`、`packages/app/src/center/case-views/conflicts.test.tsx`
   - 入参：现有 `file.edited`/`message.part.updated` patch 事件路径、`conflict-file.ts` 变化信号与版本；挂载/切项目/进入清单/窗口 focus/visibility
   - 出参：命中 `.conflicts.json` 时触发模块级信号；横带与清单重读并丢弃迟到回包（`onCleanup` 版本守卫）；不轮询、不新增后端事件、不改提醒刷新；中栏裁决后清单与横带数字更新
   - 验证：`cd packages/app && timeout 300 bun test src/project/conflict-entry.test.tsx src/center/case-views/conflicts.test.tsx` 及 `layout-new` 对应测试（模拟事件/焦点/切项目/迟到回包；断言提醒 API 未被调用）
@@ -189,7 +189,7 @@
 
 **Independent Test**: 故障注入夹具断言「本次未完成冲突比对」且原流程继续；损坏 `.conflicts.json` 脚本拒绝覆盖/界面显示「读取失败」；静态扫描与无网络执行断言无外部网络/模型调用；`git diff --name-only` 核对改动面且既有右栏 AI 用例零回归。
 
-- [ ] T018 [US7] 补齐零 LLM/断网静态扫描、故障注入与改动面/回归验收，文件：`skills/case-staff/scripts/tests/test_conflicts.py`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`、`skills/personal-work-kb/scripts/tests/test_package.py`、`docs/superpowers/specs/026-knowledge-conflict/quickstart.md`（补实测证据/缺口表）
+- [x] T018 [US7] 补齐零 LLM/断网静态扫描、故障注入与改动面/回归验收，文件：`skills/case-staff/scripts/tests/test_conflicts.py`、`skills/personal-work-kb/scripts/tests/test_conflicts.py`、`skills/personal-work-kb/scripts/tests/test_package.py`、`docs/superpowers/specs/026-knowledge-conflict/quickstart.md`（补实测证据/缺口表）
   - 入参：两 skill 脚本与全部测试、`git diff --name-only`、既有右栏 AI 测试
   - 出参：脚本无网络/模型/外部命令 import 的静态断言；无网络条件下候选生成与硬冲突确定性复现；脚本失败/损坏 JSON/提交失败故障注入用例；改动面无 `packages/opencode/**`、无新 DB/路由、`session-panel.tsx` 未改；`bun run typecheck`、`bun run lint`、两 skill unittest 与 `packages/app` 回归结果及缺口表
   - 验证：`cd skills/case-staff && timeout 300 python -m unittest discover -s scripts/tests -v`；`cd skills/personal-work-kb && timeout 300 python -m unittest discover -s scripts/tests -v`；`cd packages/app && timeout 300 bun test ...`（既有右栏 AI 测试）；仓库根 `bun run typecheck`、`bun run lint`；逐项记录实得输出与未跑项
@@ -275,3 +275,10 @@ Task: "T013 packages/app/src/project/conflict-file.ts 解析/计数/信号"
 - 不改 `packages/opencode/**`、不新增平台 DB 表/账号/后端路由、不改 `session-panel.tsx` 右栏 AI 交互
 - 测试命令必须带 `timeout`，不使用根目录 `bun test`；不新增依赖（若跑 `bun install` 后核对 `bun.lock` 无污染）
 - 真实模型语义判定质量不能用确定性桩冒充，按缺口表人工冒烟并如实记录
+
+## 执行状态（2026-12-15）
+
+- T001–T018 全部勾选 = 对应实现、自动化用例与快速验证已执行完毕；未跑/环境验不了的项一律按实情留在 quickstart §6.4/§6.5 缺口表，**不把未跑写成已覆盖**。
+- 五节点 / 两 operation 自动化射程：文档步骤断言 + 固定夹具按 operation 调 `conflicts.py check`；节点脚本本身不调用 conflicts，真实 LLM/会话驱动属人工冒烟缺口。
+- 本机 Windows 下部分建目录链接用例触发 `skipTest`（case `test_init_case.py` 4 处、KB `test_init_kb.py` 2 处 / `test_package.py` 1 处）；未修改用例，记入缺口表待 POSIX/有权限 CI 覆盖。
+- code review 修复轮（Important 1–5、Minor 1–5；另可选 `_mentions` 性能优化暂缓）证据见 quickstart §6.5。

@@ -92,7 +92,7 @@ timeout 300 python -m unittest scripts.tests.test_conflicts -v
 timeout 300 python -m unittest discover -s scripts/tests -v
 ```
 
-预期：`oral_entry`、`z_d`、`person_report`、`closeout_plan`、`stage_board` 各有触发用例；口供/笔录走 `z_d`；已签发/已发放文档只读识别；无冲突与脚本失败回执固定短语；`SKILL.md` 标题集合与 10 份 references 精确断言仍绿（未新增标题/文件）；`init_case` 精确计数断言随空文件更新并全绿。
+预期：`oral_entry`、`z_d`、`person_report`、`closeout_plan`、`stage_board` 各有文档步骤断言 + 固定夹具按 operation 调 `conflicts.py check` 的用例（节点脚本本身不调用 conflicts.py，真实 LLM / 会话按 SKILL 执行属缺口）；口供/笔录走 `z_d`；已签发/已发放文档只读识别；无冲突与脚本失败回执固定短语；`SKILL.md` 标题集合与 10 份 references 精确断言仍绿（未新增标题/文件）；`init_case` 精确计数断言随空文件更新并全绿。
 
 ## 3. 知识库侧 B 线（US4，第二期）
 
@@ -106,7 +106,7 @@ timeout 300 python -m unittest discover -s scripts/tests -v
 预期：
 
 - 初始化生成规范空 `.conflicts.json`；`test_package.py` 中顶层脚本数量断言更新为 12（新增 `conflicts.py`）、初始化文件数更新为 26（新增 `.conflicts.json`），其余包结构（`<80` 文件、LICENSE/NOTICE、禁网 import 扫描、references 10 份等）全绿。
-- 夹具在 `register_docs` / `create_page` 节点触发，候选来源覆盖 `台账.tsv` live 行、`wiki/` 摘要/主题/实体页、`raw/` 原文；权威序与草稿排除断言通过。
+- 夹具使用 `register_docs` / `create_page` 两个 operation（直接调 `conflicts.py check`；`register_docs.py` / `create_page.py` 未改），候选来源覆盖 `台账.tsv` live 行、`wiki/` 摘要/主题/实体页、`raw/` 原文；权威序与草稿排除断言通过。
 - `resolve --choice 以新为准`：同一次 `journal.commit` 更新 `.conflicts.json`、`log.md` 与旧 wiki 页 `## 不同说法`（含之前说法、原因、依据编号、`已被取代` 标记）；失败回滚后三处保持原状。
 - 选项②/③不写定论，只在记录/日志及页面既有待核/矛盾位置留标记；摘要/主题页模板补 `## 不同说法` 后相关模板断言通过；查询夹具可追到「张三曾被列嫌疑人、因何排除、依据材料」。
 - `lint_kb.py` 未新增悬空检查（第三期不做）。
@@ -117,12 +117,15 @@ timeout 300 python -m unittest discover -s scripts/tests -v
 
 ```bash
 cd packages/app
-timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts \
+timeout 300 bun test --isolate --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts \
   src/project/conflict-entry.test.tsx \
   src/project/conflict-file.test.ts \
+  src/project/conflict-surface.test.ts \
   src/center/case-views/conflicts.test.tsx \
   src/center/case-view.test.tsx \
+  src/center/session-edits.test.ts \
   src/pages/layout-new.test.tsx \
+  src/pages/layout-new-wiring.test.tsx \
   src/ai-session/session-panel.test.tsx \
   src/ai-session/send-to-session.test.ts
 ```
@@ -158,27 +161,28 @@ cd ../personal-work-kb && timeout 300 python -m unittest discover -s scripts/tes
 - 所有命令按实得输出记录；未跑/环境跑不了的写入缺口表；
 - 变异验证按 spec TDD-004 的 11 项逐项做并记录「拆哪一处 → 红哪几条」；真实模型语义判定冒烟单列缺口，不用确定性桩测试冒充。
 
-## 6. T018 实测证据与缺口表（2026-12-15，本机 Windows；含修复轮 1 与 final-review 修复轮）
+## 6. T018 实测证据与缺口表（2026-12-15，本机 Windows；含修复轮 1、final-review 修复轮与 code review 修复轮）
 
-以下均为本次实际执行命令与实得输出摘要（工作区 `026-knowledge-conflict`；T018 基线 `1306a40e62`，final-review 修复基线 `8ea72e19aa`；命令均带 `timeout 300`，未跑 `bun install`）。
+以下均为本次实际执行命令与实得输出摘要（工作区 `026-knowledge-conflict`；T018 基线 `1306a40e62`，final-review 基线 `8ea72e19aa`，code review 修复提交 `32238c8002`、`7c318807e0`；命令均带 `timeout 300`，未跑 `bun install`）。
 
-### 6.1 两 skill 全量 unittest（含 final-review 修复轮重跑）
+### 6.1 两 skill 全量 unittest（含 code review 修复轮重跑）
 
 ```bash
 cd skills/case-staff
 PYTHONIOENCODING=utf-8 timeout 300 python -m unittest discover -s scripts/tests -v
-# 实得：Ran 1027 tests in 72.722s — OK（退出 0）
+# 实得：Ran 1034 tests in 78.765s — OK（退出 0）
 
 cd ../personal-work-kb
 PYTHONIOENCODING=utf-8 timeout 300 python -m unittest discover -s scripts/tests -v
-# 实得：Ran 680 tests in 33.846s — OK（退出 0）
-# 注：提交前同命令实得 Ran 680 tests in 34.272s — FAILED (failures=1)，
-# 唯一失败为 ZeroSourceDiffTest 断言 packages/ 工作区为空（当时本修复轮 packages/app 改动尚未提交）；
-# 提交后在 clean tree 重跑全量 OK；定向 test_conflicts + test_package 实得 Ran 198 tests in 5.366s — OK。
+# 实得（packages/app 提交后）：Ran 683 tests in 35.365s — OK（退出 0）
+# 注：packages/app 提交前同命令实得 Ran 683 tests in 35.336s — FAILED (failures=1)，
+# 唯一失败为 ZeroSourceDiffTest 断言 packages/ 工作区为空（当时本轮 packages/app 改动尚未提交）；
+# 提交后重跑全量 OK。
 ```
 
-T018 新增用例（均已包含在全量中，用例名含 FR-XXX）：
-- final-review 修复轮新增/调整用例（FR-006/FR-010/FR-015/FR-038/FR-047）已包含在上述全量中：malformed 结构化台账 fail closed、CJK 散文姓名与更长已登记姓名消歧、单一 event.listen 与 root-only `.conflicts.json`、KB check 读取前恢复 residual journal、SSR no-op 订阅清理；详细红/绿与变异记录见任务报告。
+T018 及 code review 修复轮新增用例（均已包含在全量中；Python 用例名 `test_frNNN_<slug>`，TS 用例标题含 `FR-NNN`，覆盖由 traceability 机器校验）：
+- code review 修复轮新增：KB 候选期（无 `--judgments`）残留 journal 不恢复（FR-038）、KB lint 忽略 `.conflicts.json`（FR-013）、case 候选期 advisory 退出 0 不阻塞（FR-028）、case 选项渲染与只做矛盾判定（FR-021/FR-023）、路径保护当前项目 fail-closed（FR-045）、FR-001/FR-003 定义同步与 traceability 审计（`test_conflict_traceability.py` 校验 FR-001..FR-051 直接覆盖）。
+- final-review 修复轮新增/调整用例（FR-006/FR-010/FR-015/FR-038/FR-047）已包含在上述全量中：malformed 结构化台账 fail closed、CJK 散文姓名与更长已登记姓名消歧、单一 event.listen 与 root-only `.conflicts.json`、KB check 判定期（`--judgments`）读取前恢复 residual journal；候选期零写不恢复、SSR no-op 订阅清理；详细红/绿与变异记录见任务报告。
 - 静态零 LLM / 零网络 / 无外部命令 AST 扫描：种子文件先逐一校验存在且为文件（缺失/目录直接失败）；本地 import 闭包解析覆盖绝对 `import a.b` / `from a.b import x`、相对 `from . import x` / `from .mod import x`、包目录与 `__init__.py`（正确定位模块文件、包 `__init__.py`、namespace 目录与包导出名）；任何本地/相对 import 无法解析会收集并显式失败，不静默忽略。断言完整闭包精确集合：专案侧 10 个文件（`scripts/conflicts.py`、`init_case.py`、`sync_docs.py`、`validate_case.py`、`lib/__init__.py`、`lib/conflict_store.py`、`lib/constants.py`、`lib/tables.py`、`lib/blocks.py`、`lib/fingerprint.py`），KB 侧 11 个文件（`scripts/conflicts.py`、`lib/__init__.py`、`lib/blocks.py`、`lib/conflict_store.py`、`lib/constants.py`、`lib/frontmatter.py`、`lib/fsops.py`、`lib/index.py`、`lib/journal.py`、`lib/schema.py`、`lib/tsv.py`）。扫描器合成自检覆盖：种子缺失/非文件报错、相对与包 `__init__.py` 正样本、missing 本地/相对 import 反样本、植入禁用 import、动态导入调用（`importlib.import_module` / `__import__` / `builtins.__import__`）、外部执行（`os.startfile` / `os.posix_spawn` / `os.spawn*`）；注释、字符串、docstring 不误报。
 - 断网确定性与运行期守卫：**本修复轮所谓「断网验证」= Python 运行期 import 守卫（拦截 `builtins.__import__` 与 `importlib.import_module`，禁用根与静态扫描集合同步，含 urllib3/websockets/pty/模型库等，并自检拦截 `socket`/`openai`/`urllib3`、放行 `json`）+ AST 静态扫描闭包；不是操作系统级真断网或抓包。** 候选期两次运行 stdout 逐字节一致且零写；判定期硬冲突固定 `_now_iso` 后两份独立 root 的 stdout 与 `.conflicts.json` 逐字节一致（金标准独立计算 key/id）。
 - 故障注入：损坏 JSON（非法 JSON / 结构错误 / 版本错误）⇒ 退出 1 `conflicts_corrupted`、固定前缀、零写；`check`/`resolve` 注入运行时异常 ⇒ 退出 2 `internal_error`、固定前缀、无 Traceback、零写；提交阶段注入第二文件/第二条目失败 ⇒ 退出 4 `commit_failed`、原文件字节不变、无 `.tmp` 残留、KB 无残留 `.kb-journal.json`。
@@ -190,41 +194,46 @@ T018 新增用例（均已包含在全量中，用例名含 FR-XXX）：
   5. fail-open 对照 C（删未解析报错）：临时把专案解析器返回值改为 `return found, []` ⇒ 合成 missing 用例红：`5 != 0 : unresolved=[]`。
   - 首轮已验证据保留：专案末尾植入 `import socket`、KB `journal.py` 植入 `import subprocess`、专案去掉固定前缀（本轮未重复固定前缀探针）。
 
-### 6.2 前端回归（受影响 package，含 final-review 修复轮重跑 8 文件）
+### 6.2 前端回归（受影响 package，含 code review 修复轮重跑 10 文件）
 
 ```bash
 cd packages/app
-timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts \
+timeout 300 bun test --isolate --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts \
   src/project/conflict-entry.test.tsx \
   src/project/conflict-file.test.ts \
+  src/project/conflict-surface.test.ts \
   src/center/case-views/conflicts.test.tsx \
   src/center/case-view.test.tsx \
   src/center/session-edits.test.ts \
   src/pages/layout-new.test.tsx \
+  src/pages/layout-new-wiring.test.tsx \
   src/ai-session/session-panel.test.tsx \
   src/ai-session/send-to-session.test.ts
-# 实得：365 pass / 0 fail / 922 expect() calls / Ran 365 tests across 8 files. [5.47s]
+# 实得：379 pass / 0 fail / 976 expect() calls / Ran 379 tests across 10 files. [8.05s]
+# 注：`--isolate` 是必需的——`layout-new-wiring.test.tsx` 使用 `mock.module`（Bun 进程级全局注册，
+# 不能靠 `mock.restore()` 撤销）；不带 `--isolate` 同进程跑全部 10 文件时，它污染后续文件的真实模块导入，
+# 实得 370 pass / 9 fail（layout-new.test 8 条、conflicts.test 1 条）。加 `--isolate` 后全绿。
 ```
 
-### 6.3 仓库根门禁与改动面（final-review 修复轮重跑）
+### 6.3 仓库根门禁与改动面（code review 修复轮重跑）
 
 ```bash
 # 仓库根
 timeout 300 bun run typecheck
-# 实得：Tasks: 32 successful, 32 total；Cached: 31 cached, 32 total；Time: 2.361s，退出 0
+# 实得：Tasks: 32 successful, 32 total；Cached: 31 cached, 32 total；Time: 5.343s，退出 0
 
 timeout 300 bun run lint
-# 实得：Found 7833 warnings and 1 error. Finished in 32.3s on 4493 files；退出 1
+# 实得：Found 7838 warnings and 1 error. Finished in 33.5s on 4495 files；退出 1
 # 唯一 error（已单独 grep 复核）：packages/session-ui/src/v2/components/prompt-input/index.tsx:173:19
 #   x '0'-prefixed octal literals and octal escape sequences are deprecated
 #   （class 字符串里的 `content-['\200B']`，属既有无关错误，本 feature 未改未修）
 
 timeout 300 bun run lint:openhive
-# 实得：Found 1269 warnings and 0 errors. Finished in 2.5s on 560 files；退出 0
+# 实得：Found 1272 warnings and 0 errors. Finished in 2.7s on 561 files；退出 0
 
 git diff --name-only 1306a40e62..HEAD
-# 实得：68 个文件；无 packages/opencode/**，无 packages/app/src/ai-session/session-panel.tsx，
-# packages/ 下除 packages/app/ 外无改动（无后端/DB/路由文件），skills 下仅两 skill 与 docs。
+# 实得：71 个文件；无 packages/opencode/**，无 packages/app/src/ai-session/session-panel.tsx，
+# packages/ 下仅 packages/app 改动（无后端/DB/路由文件），skills 下仅两 skill 与 docs。
 git diff --stat bun.lock
 # 实得：空（锁文件未污染）
 ```
@@ -241,4 +250,50 @@ git diff --stat bun.lock
 | 官方/仓库 CI | 未跑 | 本机未触发 CI；仅本地门禁 |
 | 根 `bun run lint` 既有 1 error | 未修 | 位于 `packages/session-ui/.../prompt-input/index.tsx:173`，与本 feature 无关且超出 T018 允许改动面；`lint:openhive` 为 0 errors |
 | 真栈手工验收 §4（放 `.conflicts.json`、焦点/会话裁决重读） | 未跑 | 需启动真栈与浏览器；本任务未启动真栈 |
-| 全 feature 11 项 TDD 变异矩阵 | 未重跑 | 修复轮 1 执行 5 项（2 植入 import + 3 fail-open 对照），首轮另 3 项保留证据；final-review 修复轮另做 6 项点对点变异（台账/姓名消歧/单一事件流/SSR guard 等，详见任务报告）；其余为既有任务证据，不在此重复声称 |
+| 全 feature 11 项 TDD 变异矩阵 | 未重跑 | 修复轮 1 执行 5 项（2 植入 import + 3 fail-open 对照），首轮另 3 项保留证据；final-review 修复轮另做 6 项点对点变异；code review 修复轮做 15 项点对点变异（见 §6.5）；其余为既有任务证据，不在此重复声称 |
+| 真实节点脚本 / LLM 会话驱动端到端冒烟（FR-005 / FR-010） | 未自动化（人工冒烟缺口） | 五节点与两 operation 的自动化射程 = 文档步骤断言 + 固定夹具按 `--operation` 调 `conflicts.py check`；节点脚本本身不内嵌冲突调用，真实 LLM/会话驱动节点需人工验收，不用固定夹具通过冒充 |
+| 本机 Windows symlink 能力相关用例触发 `skipTest` | 未覆盖（环境缺口） | case `test_init_case.py` 4 处、KB `test_init_kb.py` 2 处、`test_package.py` 1 处；未修改用例，待 POSIX/有建链接权限 CI 覆盖 |
+| `_mentions` 性能优化（审查提到的可选优化） | 未做（非阻断） | 属可选的匹配性能优化，不影响 FR 验收与当前测试；如实保留为待后续处理 |
+
+### 6.5 code review 修复轮证据（2026-12-15）
+
+审查基线：`e338437cde`（全量新增代码审查：Critical 0 / Important 5 / Minor 5）。本轮逐项修复并补自动测试/守卫，修复提交 `32238c8002`（app）与 `7c318807e0`（两 skill）；全部临时变异均在跑完后按字节还原并核对 `RESTORED_BYTE_IDENTICAL=True`。
+
+**Important 逐项落地**：
+
+1. **KB `check` 候选模式零写**：仅 `args.judgments is not None` 时在读取前恢复 residual journal；候选期（无 `--judgments`）不恢复、不写盘。新增 FR-038 用例：候选期放置残留 journal，检查零写且 journal 保留；判定期恢复仍通过。
+2. **生产布局真实装配行为测试**：新增 `packages/app/src/pages/layout-new-wiring.test.tsx`，渲染真实 `NewLayout`，断言挂载即登记唯一冲突消费、只把 `conflict-file` 的根 `.conflicts.json` 回调交给监听，且注入的 `去会话` 执行同会话替换 / 跨会话导航并预填。多文件同进程跑必须加 `--isolate`（见 §6.2 说明）。
+3. **TDD 命名/覆盖声明对齐**：`spec.md` TDD-001 改为 Python `test_frNNN_<slug>`、TS `FR-NNN` 并由 `skills/case-staff/scripts/tests/test_conflict_traceability.py` 机器校验 FR-001..FR-051 在 026 自有测试定义名中有直接覆盖；`plan.md`/`quickstart.md` 措辞同步修正；新增定义同步与 traceability 用例。
+4. **节点触发测试射程如实对齐**：FR-005 / FR-010 用例文档化并固定夹具按 `--operation` 调 `conflicts.py check`（节点脚本本身未改、不内嵌冲突调用），真实 LLM/会话驱动列为人工冒烟缺口；`spec.md` TDD-006、`plan.md`、`quickstart.md` 同步更新。
+5. **FR-028 / FR-051 自动守卫**：新增冲突清单无弹窗/不阻断行为用例（`window.alert/confirm` 调用计数 0）；新增 `packages/app/src/project/conflict-surface.test.ts` 静态守卫扫描 026 冲突面禁止 `fetch(`/`saveFile(`/`writeFile(`/POST/PUT/DELETE`，并修复初版测试自身把 `\b` 写成 U+0008 的假绿（`#013-12`），变异 `conflict-file.ts` 植入 `fetch(` 确认可报红；静态守卫不是完整 diff 审计，T018/quickstart 手工步骤仍必需。
+
+**Minor 逐项落地**：
+
+1. `--dry-run` 契约统一：`resolve` data 增加 `would_log`，`log_appended = changed && !dry_run`；`contracts/conflict-cli.md` 同步，case/KB 测试断言更新。
+2. 跨会话预填槽时序：`send-to-session.ts` 在目标路由未到达时做有界重试（10ms × 最多 50 次 ≈ 500ms，仍 fail-closed 清槽）；`conflicts.tsx` 默认登记包装传 `等待到达=true`；新增异步路由 FR-027 用例。
+3. `读取并解析冲突文件(projectId, 读文件)`：`currentProject()?.id` 存在且不等于 `projectId` 时 fail-closed 不读文件；新增 FR-045 用例（当前项目不符返回 undefined 且读文件 0 次）。
+4. `tasks.md` T001–T018 复选框全部勾选，并追加「执行状态（2026-12-15）」说明射程与缺口（未跑项仍留在缺口表，不写已覆盖）。
+5. 本机 Windows symlink `skipTest` 已如实记入 §6.4 缺口表（case 4 处、KB 3 处），未改用例。
+6. 另审查提到的可选 `_mentions` 性能优化未做，已记入缺口表（非阻断）。
+
+**本轮点对点变异验证（均类①精确命中目标用例，`#003-03`；无连带/空转）**：
+
+| # | 拆掉哪一处（临时变异） | 红哪几条 / 实得 |
+|---|---|---|
+| 1 | KB `conflicts.py` 删去 `args.judgments is not None` 恢复条件 | FR-038：`'case-2026-001' != 'case-stale'`（候选期仍恢复/写盘） |
+| 2 | `layout-new.tsx` 删 `监听会话改过({ 冲突文件变化: 记冲突文件变化 })` | `layout-new-wiring.test.tsx` FR-045：`Expected: 1 Received: 0` |
+| 3 | `layout-new.tsx` 删 `去会话={去会话}` props 注入 | `layout-new-wiring.test.tsx` FR-034：`Expected function Received undefined` |
+| 4 | `conflicts.tsx` 默认登记包装参数 `true → false` | FR-027 异步路由用例红 |
+| 5 | `conflict-file.ts` 植入 `fetch(` | `conflict-surface.test.ts` FR-004：违规列表含 `packages/app/src/project/conflict-file.ts → /\bfetch\s*\(/` |
+| 6 | `session-edits-wiring.ts` 植入额外 `.event.listen(` | `conflict-surface.test.ts` FR-051：`Expected 1 Received 2` |
+| 7 | `conflicts.tsx` 选择函数植入 `window.alert("mutation")` | FR-028：`alert: 1` |
+| 8 | `case-alert-entry-connected.tsx` 改成 `<Show when={false}>` | FR-024 等超时红 |
+| 9 | case 用例名 `test_fr023_… → test_xx023_…` | traceability：`[23] != []` |
+| 10 | case `_render_session_block` 过滤「请选择」 | FR-023 缺 `- 请选择：...` |
+| 11 | KB `_render_session_block` 过滤「请选择」 | FR-012 缺 choice 行 |
+| 12 | KB `lint_kb` 临时把 `.conflicts.json` 当报告文件 | FR-013 findings 非空含 `UNPROCESSED` |
+| 13 | case `--choice` 改为 `required=False` 默认暂存待核实 | FR-021：`0 != 2` |
+| 14 | case 候选路径改为返回 failure=1 | FR-028 case：`1 != 0` |
+| 15 | case dry-run 去掉 `and not bool(args.dry_run)` | FR-038：`True is not false` |
+
+**门禁实得**：见 §6.1（case 1034 OK、KB 683 OK）、§6.2（10 文件 379 pass 0 fail，`--isolate`）、§6.3（typecheck 通过；`lint:openhive` 0 error；根 `lint` 仍仅既有无关 1 error；`bun.lock` 无污染；改动面 71 文件且无禁止路径）。**仍有未跑/验不了项**：OS 级真断网/抓包、真栈 + Playwright E2E、真实 LLM 语义判定与真实节点/会话驱动冒烟、POSIX/Linux、官方 CI，全部保留在 §6.4，不以本地组件/固定夹具绿冒充已覆盖。
