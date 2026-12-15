@@ -6,6 +6,11 @@ export interface CaseAlertEntryProps {
   readonly projectId: () => string | undefined
   readonly api?: CaseAlertsApi
   readonly onOpen: () => void
+  /**
+   * 与「冲突提示」同处一条横带时置为 `true`：去掉自身边框与内边距，由共用横带容器统一画
+   * `border-b`，两段 `min-w-0 flex-1` 并排截断。默认 `false` 时输出保持原样（026 FR-024）。
+   */
+  readonly 并列?: boolean
 }
 
 /**
@@ -91,7 +96,14 @@ export function CaseAlertEntry(props: CaseAlertEntryProps): JSX.Element {
     <Show
       when={props.projectId() !== undefined}
       fallback={
-        <span data-slot="case-alert-entry" class="px-3 py-1 text-[12px] text-v2-text-text-muted">
+        <span
+          data-slot="case-alert-entry"
+          class={
+            props.并列
+              ? "min-w-0 flex-1 overflow-hidden whitespace-nowrap text-[12px] text-v2-text-text-muted"
+              : "px-3 py-1 text-[12px] text-v2-text-text-muted"
+          }
+        >
           未选择项目
         </span>
       }
@@ -100,7 +112,11 @@ export function CaseAlertEntry(props: CaseAlertEntryProps): JSX.Element {
         type="button"
         data-slot="case-alert-entry"
         data-unread={未读数()}
-        class="flex w-full shrink-0 cursor-pointer items-center gap-1 border-b border-v2-border-border-muted px-3 py-1 text-start text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+        class={
+          props.并列
+            ? "flex min-w-0 flex-1 cursor-pointer items-center gap-1 overflow-hidden whitespace-nowrap text-start text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+            : "flex w-full shrink-0 cursor-pointer items-center gap-1 border-b border-v2-border-border-muted px-3 py-1 text-start text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+        }
         onClick={() => props.onOpen()}
       >
         {/* 错误态与「没有新提醒」互斥：取数失败时清空的列表不代表「确实没有」。 */}

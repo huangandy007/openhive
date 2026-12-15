@@ -421,7 +421,7 @@ function 右栏主体(props: { 源: 右栏源; enablement?: ProjectEnablement })
               <右栏上下文用量 模型={() => local.model.current()} />
             </>
           }
-          提醒入口={<CaseAlertEntryConnected />}
+          提醒入口={<CaseAlertEntryConnected enablement={props.enablement} />}
           // 案件快捷动作（2026-11-30 用户裁定：坐在输入框上方、替代「更多 skill」）。
           // 判据复用 `是案件项目`（唯一判据），清单走模块级信号——`undefined`（还没回来）⇒ 不给，
           // 右栏保持「▸ 更多 skill」。清单什么时候拨由 `WorkspaceEntry` 的 `会话可见` 闸负责。
