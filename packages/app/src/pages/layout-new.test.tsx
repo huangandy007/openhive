@@ -1,19 +1,24 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { batch, createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import type { LoadFileContent } from "@/center/file-content"
 import { Conflicts } from "@/center/case-views/conflicts"
 import { ConflictEntry } from "@/project/conflict-entry"
-import { 冲突文件版本, type 冲突记录 } from "@/project/conflict-file"
+import { 冲突文件版本, 记冲突文件变化, type 冲突记录 } from "@/project/conflict-file"
 import { setCurrentProject } from "@/project/current-project"
 import type { ProjectEntry } from "@/project/project-panel"
 import { setProjectList } from "@/project/project-list"
-import { 监听冲突文件变化, type 冲突事件条目, type 冲突事件源 } from "./layout-new"
+import {
+  监听会话改过,
+  type 会话事件条目 as 冲突事件条目,
+  type 会话事件源 as 冲突事件源,
+} from "@/center/session-edits-wiring"
 
 /**
  * 页面接线层事件 → 冲突变化信号 → 横带/清单重读（026 T017 · FR-045/FR-047/FR-048）。
  *
- * 这里的 `生产接线` 调用的就是 `NewLayout` 里那一条 `监听冲突文件变化`，事件源只替换
+ * 这里的 `生产接线` 走的就是 `NewLayout` 调用的同一条 `监听会话改过`（带冲突回调），事件源只替换
  * `serverSDK().event.listen` 的接缝；目录判定、`事件改动` 归一、根文件匹配、信号与组件重读
  * 全走生产实现。不 mock 组件与 `conflict-file`。
  */
@@ -140,7 +145,7 @@ function 生产接线(props: {
   项目: () => string | undefined
   读文件: LoadFileContent
 }): JSX.Element {
-  if (props.源) 监听冲突文件变化(props.源)
+  if (props.源) 监听会话改过({ 事件源: props.源, 冲突文件变化: 记冲突文件变化 })
   return (
     <div>
       <ConflictEntry projectId={props.项目} enabled={() => true} 读文件={props.读文件} onOpen={() => {}} />
@@ -173,7 +178,7 @@ function 挂监听(源: () => 冲突事件源) {
   const host = document.createElement("div")
   document.body.appendChild(host)
   const dispose = render(() => {
-    监听冲突文件变化(源)
+    监听会话改过({ 事件源: 源, 冲突文件变化: 记冲突文件变化 })
     return <div data-slot="listener-probe" />
   }, host)
   let 已卸 = false
@@ -291,6 +296,37 @@ describe("页面接线 · .conflicts.json 变更事件（FR-045、FR-047）", ()
     expect(状态.次数).toBe(2)
     expect(横带计数(host)).toBe("1")
     expect(组内行号(host, "待处理")).toEqual([编号(1)])
+  })
+})
+
+describe("页面接线 · 单一事件监听器（FR-045、FR-047）", () => {
+  test("FR-047：生产路径只保留一条 event.listen，冲突消费挂在既有的监听会话改过上", () => {
+    const 布局 = readFileSync(new URL("./layout-new.tsx", import.meta.url), "utf8")
+    const 接线 = readFileSync(new URL("../center/session-edits-wiring.ts", import.meta.url), "utf8")
+    const 监听次数 = (源码: string) => (源码.match(/\.event\.listen\s*\(/g) ?? []).length
+
+    expect(监听次数(布局)).toBe(0)
+    expect(监听次数(接线)).toBe(1)
+    expect(布局.match(/监听会话改过\s*\(\s*\{/g)?.length ?? 0).toBe(1)
+    expect(布局.includes("监听冲突文件变化")).toBe(false)
+    expect(布局.includes("冲突文件变化: 记冲突文件变化")).toBe(true)
+    expect(接线.includes("冲突文件变化")).toBe(true)
+    expect(接线.includes("冲突文件名")).toBe(true)
+  })
+
+  test("FR-047：带冲突消费的生产监听只订阅一次，且只认项目根 .conflicts.json", () => {
+    const 源 = 建源()
+    const { dispose } = 挂监听(() => 源.源)
+    expect(源.计数()).toEqual({ 订阅次数: 1, 退订次数: 0, 活跃: 1 })
+
+    const 起始版本 = 冲突文件版本()
+    源.发(文件改(甲目录, `${甲目录}/.conflicts.json`))
+    expect(冲突文件版本()).toBe(起始版本 + 1)
+    源.发(文件改(甲目录, `${甲目录}/卷宗/.conflicts.json`))
+    expect(冲突文件版本()).toBe(起始版本 + 1)
+
+    dispose()
+    expect(源.计数()).toEqual({ 订阅次数: 1, 退订次数: 1, 活跃: 0 })
   })
 })
 

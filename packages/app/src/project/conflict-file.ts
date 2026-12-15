@@ -303,6 +303,8 @@ export function 订阅冲突变更(回调: (版本号: number) => void): () => v
  * 返回的退订函数必须挂 `onCleanup`（`createEffect` 不执行返回值，`#005-03`）。
  */
 export function 订阅冲突重读(回调: () => void): () => void {
+  // SSR / 非浏览器环境没有窗口事件：不订阅信号也不挂监听，调用方仍可照常 onCleanup。
+  if (typeof window === "undefined" || typeof document === "undefined") return () => {}
   const 退信号 = 订阅冲突变更(() => 回调())
   const 聚焦 = () => 回调()
   const 可见 = () => {

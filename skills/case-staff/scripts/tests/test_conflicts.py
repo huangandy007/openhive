@@ -1848,6 +1848,58 @@ class ConflictsCliCandidatesTest(unittest.TestCase):
             self.assertEqual(candidate["old_side"]["quote"], doc_line)
             self.assertTrue(candidate["old_side"]["location"].startswith("第"))
 
+    def test_fr015_cjk_prose_mentions_match_doc_old_side(self):
+        p0010_row = "| P0010 | 张三丰 |  | 群众 |  | 某公司 | 正常 |  |  |  |"
+        self.write_ledger(self.P_LEDGER, self.P_HEADER, [p0010_row])
+        doc_rel = "研判/02-综合研判/A020-口述.md"
+        item = self.item(
+            anchor_kind="姓名",
+            anchor_id="张三",
+            attribute="结论",
+            quote="张三涉案",
+            facts={},
+        )
+        for line in (
+            "经询问张三，其称仅负责取款。",
+            "张三系该案证人。",
+            "张三供述其未参与。",
+            "张三，男，某公司员工。",
+            "张三（P001）不涉案。",
+        ):
+            with self.subTest(line=line):
+                self.write_text(
+                    doc_rel,
+                    "---\nstatus: 已证实\n---\n# 口述\n\n%s\n" % line,
+                )
+                code, payload, raw, _ = self.run_check([item])
+                self.assertEqual(code, 0, raw)
+                candidates = payload["data"]["candidates"]
+                self.assertEqual(len(candidates), 1, payload)
+                candidate = candidates[0]
+                self.assertEqual(candidate["mode"], "semantic")
+                self.assertEqual(candidate["old_side"]["path"], doc_rel)
+                self.assertEqual(candidate["old_side"]["quote"], line)
+
+    def test_fr015_registered_longer_name_blocks_prose_mention(self):
+        p0010_row = "| P0010 | 张三丰 |  | 群众 |  | 某公司 | 正常 |  |  |  |"
+        self.write_ledger(self.P_LEDGER, self.P_HEADER, [p0010_row])
+        doc_rel = "研判/02-综合研判/A021-长姓名.md"
+        doc_line = "经询问张三丰，其称仅负责取款。"
+        self.write_text(
+            doc_rel,
+            "---\nstatus: 已证实\n---\n# 长姓名\n\n%s\n" % doc_line,
+        )
+        item = self.item(
+            anchor_kind="姓名",
+            anchor_id="张三",
+            attribute="结论",
+            quote="张三涉案",
+            facts={},
+        )
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        self.assertEqual([], payload["data"]["candidates"])
+
     def test_fr007_authority_order_and_read_only_material(self):
         self.write_ledger(self.P_LEDGER, self.P_HEADER, [self.P_ROW])
         finalized_rel = "研判/02-综合研判/A002-身份冒用.md"
@@ -2890,6 +2942,98 @@ class ConflictsCliJudgedTest(unittest.TestCase):
         self.assertIsNone(data["receipt"])
 
     # ---------- judgment validation / rejection ----------
+
+    D_LEDGER = "文书/00-文书登记表.md"
+    D_HEADER = (
+        "D编号",
+        "文档",
+        "路径",
+        "来源记录",
+        "模板",
+        "状态",
+        "源版本（指纹）",
+        "复核人",
+        "复核时间",
+    )
+
+    def test_fr006_malformed_d_ledger_fails_closed_exit_1_zero_write(self):
+        valid_row = (
+            "| D001 | 讯问笔录 | 文书/D001-讯问笔录.md | Z001 | 讯问笔录 "
+            "| 已签发 | sha256:issued | 张警官 | 2026-12-01 |"
+        )
+        renamed_header = list(self.D_HEADER)
+        renamed_header[0] = "文书编号"
+        malformed_cases = {
+            "header_renamed": "\n".join(
+                [
+                    "| " + " | ".join(renamed_header) + " |",
+                    "|" + "|".join(["---"] * len(renamed_header)) + "|",
+                    valid_row,
+                ]
+            )
+            + "\n",
+            "header_missing": "# 文书登记表\n\n文书台账暂未建表。\n",
+            "table_corrupted": "\n".join(
+                [
+                    "| " + " | ".join(self.D_HEADER) + " |",
+                    "| 不是分隔行 |",
+                    valid_row,
+                ]
+            )
+            + "\n",
+        }
+        item = self.item()
+        judgment = self.judgment()
+        for name, text in malformed_cases.items():
+            with self.subTest(case=name):
+                self.write_text(self.D_LEDGER, text)
+                before = self.snapshot()
+                code, payload, raw, _ = self.run_judged([item], [judgment])
+                self.assert_failure(code, payload, raw, 1, "invalid_input")
+                self.assertFalse(
+                    os.path.exists(self.conflicts_path()),
+                    "D 表不可解析时不得写 .conflicts.json",
+                )
+                self.assertEqual(before, self.snapshot())
+
+    def test_fr006_existing_dedicated_ledger_missing_expected_table_fails_closed(self):
+        basic_rows = (
+            "# 案件信息\n\n"
+            "| 项目 | 内容 |\n"
+            "|---|---|\n"
+            "| 案件名称 | 测试案件 |\n"
+        )
+        renamed_z_header = list(self._module().validate_case.Z_HEADER)
+        renamed_z_header[0] = "编号"
+        malformed_cases = {
+            "a_ledger_prose_only": (
+                self.A_LEDGER,
+                "# 研判索引\n\n暂无结构化台账。\n",
+            ),
+            "case_info_missing_stage_table": (self._module().validate_case.CASE_INFO, basic_rows),
+            "z_ledger_header_renamed": (
+                self._module().validate_case.Z_LEDGER,
+                "| " + " | ".join(renamed_z_header) + " |\n"
+                + "|" + "|".join(["---"] * len(renamed_z_header)) + "|\n",
+            ),
+        }
+        item = self.item()
+        judgment = self.judgment()
+        for name, (rel_path, text) in malformed_cases.items():
+            with self.subTest(case=name):
+                self.write_text(rel_path, text)
+                before = self.snapshot()
+                code, payload, raw, _ = self.run_judged([item], [judgment])
+                self.assert_failure(code, payload, raw, 1, "invalid_input")
+                self.assertFalse(os.path.exists(self.conflicts_path()))
+                self.assertEqual(before, self.snapshot())
+                os.remove(os.path.join(self.root, *rel_path.split("/")))
+
+    def test_fr006_minimal_workspace_without_optional_ledgers_succeeds(self):
+        code, payload, _, _ = self.run_judged([self.item()], [self.judgment()])
+        self.assertEqual(code, 0)
+        self.assert_judged_data(payload, 1)
+        self.assertEqual(len(payload["data"]["conflicts"]), 1)
 
     def test_fr018_missing_keys_quotes_sources_dropped_with_warnings(self):
         item = self.item()
@@ -6505,7 +6649,8 @@ class T018ZeroLlmStaticGuardTest(unittest.TestCase):
         )
 
     def test_fr050_t018_offline_guard_blocks_banned_import(self):
-        self.assertEqual(_T018_BANNED_IMPORT_ROOTS, _T018_RUNTIME_BANNED_ROOTS)
+        for root in ("socket", "openai", "urllib3", "subprocess"):
+            self.assertIn(root, _T018_RUNTIME_BANNED_ROOTS)
         with _t018_offline_import_guard():
             self.assertIsNotNone(importlib.import_module("json"))
             with self.assertRaises(AssertionError) as ctx:

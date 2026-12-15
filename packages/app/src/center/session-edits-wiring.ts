@@ -1,6 +1,7 @@
 import { createEffect, createMemo, onCleanup } from "solid-js"
 import { 当前项目目录 } from "@/ai-session/session-actions"
 import { useServerSDK } from "@/context/server-sdk"
+import { 冲突文件名 } from "@/project/conflict-file"
 import { currentProject } from "@/project/current-project"
 import { projectList } from "@/project/project-list"
 import { 事件改动, 清空会话改过, 记会话改过 } from "./session-edits"
@@ -39,8 +40,30 @@ import { 清空表格缓存 } from "./views/sheet/sheet-state-cache"
  * ⚠️ 这个模块**只在这一层 import**（`layout-new.tsx`）——它把 SDK 拖进来，别让中栏的组件测试
  * （`tab-bar` / `center-content`）经 `session-edits.ts` 间接吃到它（那些测试是裸挂的）。
  */
-export function 监听会话改过() {
-  const serverSDK = useServerSDK()
+export interface 会话事件条目 {
+  readonly name: string
+  readonly details?: { readonly type: string; readonly properties: unknown }
+}
+
+/** 内核事件源的最窄接缝：测试注入假源，生产直接给 `useServerSDK()` 的返回值。 */
+export interface 会话事件源 {
+  readonly event: {
+    readonly listen: (监听: (事件: 会话事件条目) => void) => () => void
+  }
+}
+
+export interface 监听会话改过选项 {
+  /** 测试接缝：省略时用生产 `useServerSDK()`。 */
+  readonly 事件源?: () => 会话事件源
+  /**
+   * 可选第二消费者（026 T017 · FR-047）：同一条事件流里规范化后的项目根 `.conflicts.json`
+   * 变化时回调。省略时行为与原先完全一致。
+   */
+  readonly 冲突文件变化?: (相对: string) => void
+}
+
+export function 监听会话改过(选项: 监听会话改过选项 = {}) {
+  const serverSDK: () => 会话事件源 = 选项.事件源 ?? useServerSDK()
   /** 当前项目的目录——与左栏会话列表用的是**同一个**函数（`当前项目目录`），不另写一份判据。 */
   const 本目录 = createMemo(() => 当前项目目录(currentProject()?.id, projectList()))
 
@@ -76,7 +99,11 @@ export function 监听会话改过() {
       //
       // 两种信号源（详见 `事件改动`）：`file.edited` 只覆盖三个文本工具；`patch` 分片
       // 覆盖一整轮里盘上的**所有**变化（脚本改 xlsx / docx / pdf 也算）。
-      for (const 相对 of 事件改动(e.name, 本目录(), e.details)) 记会话改过(相对)
+      for (const 相对 of 事件改动(e.name, 本目录(), e.details)) {
+        记会话改过(相对)
+        // 026 T017：冲突文件变化复用这一条唯一的 `event.listen`；只认项目根（`事件改动` 已归一）。
+        if (选项.冲突文件变化 && 相对 === 冲突文件名) 选项.冲突文件变化(相对)
+      }
     })
     onCleanup(stop)
   })

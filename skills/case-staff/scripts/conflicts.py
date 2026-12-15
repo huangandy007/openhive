@@ -408,14 +408,38 @@ def _split_aliases(value):
     return parts
 
 
-def _mentions(raw_text, token):
-    """边界感知的实体提及：ID 禁贴 ASCII 字母数字，中文姓名禁贴 CJK 字。"""
+def _normalize_vocabulary(values):
+    """归一化已知姓名/别名词表，去重并按字典序稳定返回。"""
+    seen = set()
+    for value in values or ():
+        if not isinstance(value, str):
+            continue
+        normalized = _norm(value)
+        if normalized and len(normalized) >= 2:
+            seen.add(normalized)
+    return tuple(sorted(seen))
+
+
+def _mentions(raw_text, token, known_tokens=()):
+    """边界感知的实体提及：ID 禁贴 ASCII 字母数字；中文按已知更长词表消歧。
+
+    ``known_tokens`` 为已归一化的工作区已知姓名/别名词表。中文散文允许相邻
+    CJK 字（「经询问张三」「张三系……」），只有当匹配位置被更长的已知词
+    （如已登记的「张三丰」）完整覆盖时才拒绝，避免短名命中长名。
+    """
     raw_norm = _norm(raw_text)
     token_norm = _norm(token)
     if not raw_norm or len(token_norm) < 2:
         return False
     has_ascii_alnum = bool(_ASCII_ALNUM_RE.search(token_norm))
     has_cjk = bool(_CJK_RE.search(token_norm))
+    longer_known = ()
+    if has_cjk:
+        longer_known = tuple(
+            known
+            for known in (known_tokens or ())
+            if len(known) > len(token_norm) and token_norm in known
+        )
     flags = re.IGNORECASE if has_ascii_alnum else 0
     for match in re.finditer(re.escape(token_norm), raw_norm, flags):
         start, end = match.span()
@@ -426,11 +450,24 @@ def _mentions(raw_text, token):
                 next_char and _ASCII_ALNUM_RE.match(next_char)
             ):
                 continue
-        if has_cjk:
-            # 中文姓名边界：宁漏勿扰，避免「张三」命中「张三丰」等更长姓名。
-            if (prev_char and _CJK_RE.match(prev_char)) or (
-                next_char and _CJK_RE.match(next_char)
-            ):
+        if longer_known:
+            covered = False
+            for known in longer_known:
+                search_from = 0
+                while True:
+                    known_start = raw_norm.find(known, search_from)
+                    if known_start < 0:
+                        break
+                    if (
+                        known_start <= start
+                        and known_start + len(known) >= end
+                    ):
+                        covered = True
+                        break
+                    search_from = known_start + 1
+                if covered:
+                    break
+            if covered:
                 continue
         return True
     return False
@@ -559,6 +596,7 @@ class _WorkspaceIndex(object):
         self.rows_by_prefix = {}
         self.docs = []
         self._load_rows()
+        self.known_tokens = self._build_known_tokens()
         self.a_status_by_key = {}
         for record in self.rows_by_prefix.get("A", []):
             aid = record["cells"].get("A编号", "")
@@ -597,7 +635,12 @@ class _WorkspaceIndex(object):
                 continue
             table_rows = _read_table_rows(text, header, rel_path)
             if table_rows is None:
-                continue
+                # plan §6.1：文件存在但缺少预期表格即不可解析，必须拒写而不是当空表继续。
+                raise ConflictCliError(
+                    "invalid_input",
+                    "台账缺少预期表格：%s（表头 %s）" % (rel_path, "/".join(header)),
+                    1,
+                )
             bucket = self.rows_by_prefix.setdefault(prefix, [])
             for line_no, raw_line, row in table_rows:
                 location = (row.get(id_col, "") or "").strip()
@@ -615,6 +658,17 @@ class _WorkspaceIndex(object):
                 }
                 self.rows.append(record)
                 bucket.append(record)
+
+    def _build_known_tokens(self):
+        values = []
+        for record in self.rows:
+            cells = record["cells"]
+            if record["prefix"] == "P":
+                values.append(cells.get("姓名", ""))
+                values.extend(_split_aliases(cells.get("别名", "")))
+            elif record["prefix"] == "O":
+                values.append(cells.get("名称", ""))
+        return _normalize_vocabulary(values)
 
     def _walk_markdown(self, rel_dir):
         base = os.path.join(self.root, *rel_dir.split("/"))
@@ -681,12 +735,16 @@ class _WorkspaceIndex(object):
                 for part in _split_aliases(value):
                     if _same_token(part, aid):
                         return True
-            if len(_norm(aid)) >= 6 and _mentions(record["raw"], aid):
+            if len(_norm(aid)) >= 6 and _mentions(
+                record["raw"], aid, self.known_tokens
+            ):
                 return True
         if record["prefix"] == "O":
             if _same_token(record["cells"].get("名称", ""), aid):
                 return True
-        if kind_key in _RAW_ENTITY_KINDS and _mentions(record["raw"], aid):
+        if kind_key in _RAW_ENTITY_KINDS and _mentions(
+            record["raw"], aid, self.known_tokens
+        ):
             return True
         return False
 
@@ -723,7 +781,10 @@ class _WorkspaceIndex(object):
         for record in self.rows:
             if id(record) in seen:
                 continue
-            if any(_mentions(record["raw"], token) for token in match_tokens):
+            if any(
+                _mentions(record["raw"], token, self.known_tokens)
+                for token in match_tokens
+            ):
                 ordered.append(record)
                 seen.add(id(record))
         return ordered, tokens
@@ -739,7 +800,10 @@ class _WorkspaceIndex(object):
                 stripped = line.strip()
                 if not stripped:
                     continue
-                if not any(_mentions(stripped, token) for token in match_tokens):
+                if not any(
+                    _mentions(stripped, token, self.known_tokens)
+                    for token in match_tokens
+                ):
                     continue
                 if first_hit is None:
                     first_hit = (line_no, line)

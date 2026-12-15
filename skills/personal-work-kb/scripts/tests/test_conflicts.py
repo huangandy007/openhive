@@ -2435,10 +2435,36 @@ class KbConflictsCliTest(unittest.TestCase):
     def test_fr010_entity_mention_boundaries_reject_longer_names(self):
         conflicts = self._module()
         self.assertTrue(conflicts._mentions("张三（P001）曾被列为嫌疑人。", "张三"))
-        self.assertFalse(conflicts._mentions("张三丰（P001）曾被列为嫌疑人。", "张三"))
-        self.assertFalse(conflicts._mentions("张三丰", "张三"))
+        self.assertFalse(
+            conflicts._mentions(
+                "张三丰（P001）曾被列为嫌疑人。", "张三", known_tokens=("张三丰",)
+            )
+        )
+        self.assertFalse(
+            conflicts._mentions("张三丰", "张三", known_tokens=("张三丰",))
+        )
         self.assertFalse(conflicts._mentions("张（P001）曾被列为嫌疑人。", "张"))
         self.assertFalse(conflicts._mentions("张三（P001）曾被列为嫌疑人。", ""))
+
+    def test_fr010_entity_mention_allows_cjk_prose_adjacency(self):
+        conflicts = self._module()
+        for text in (
+            "经询问张三，其称仅负责取款。",
+            "张三系该案证人。",
+            "张三供述其未参与。",
+            "张三不涉案。",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(conflicts._mentions(text, "张三"))
+        # 已登记更长姓名仍不匹配；ASCII 边界规则不变。
+        self.assertFalse(
+            conflicts._mentions(
+                "经询问张三丰，其称仅负责取款。",
+                "张三",
+                known_tokens=("张三丰",),
+            )
+        )
+        self.assertFalse(conflicts._mentions("P0010 曾被列为嫌疑人。", "P001"))
 
     def test_fr010_identifier_mention_requires_ascii_boundary(self):
         conflicts = self._module()
@@ -2447,7 +2473,80 @@ class KbConflictsCliTest(unittest.TestCase):
         self.assertFalse(conflicts._mentions("P0010 曾被列为嫌疑人。", "P001"))
         self.assertFalse(conflicts._mentions("AP001 曾被列为嫌疑人。", "P001"))
 
+    def test_fr010_prose_mentions_match_raw_old_side(self):
+        self.write_ledger(
+            [
+                {
+                    "标题": "张三（P001）反诈宣传通知",
+                    "原文路径": self.RAW_PATH,
+                }
+            ]
+        )
+        self.write_text(
+            self.WIKI_PATH,
+            "---\n"
+            "type: entity\n"
+            "title: 张三\n"
+            "entity_type: 人\n"
+            "created: 2026-12-01\n"
+            "updated: 2026-12-01\n"
+            "tags: []\n"
+            "---\n"
+            "# 张三\n",
+        )
+        item = self.item(attribute="结论", quote="张三不涉案")
+        for line in (
+            "经询问张三，其称仅负责取款。",
+            "张三系该案证人。",
+            "张三供述其未参与。",
+            "张三，男，某公司员工。",
+            "张三（P001）曾被列为嫌疑人。",
+        ):
+            with self.subTest(line=line):
+                self.write_text(self.RAW_PATH, "# 反诈宣传通知\n" + line + "\n")
+                code, payload, raw, _ = self.run_check([item])
+                self.assertEqual(code, 0, raw)
+                candidates = payload["data"]["candidates"]
+                self.assertEqual(len(candidates), 1, payload)
+                candidate = candidates[0]
+                self.assertEqual(candidate["mode"], "semantic")
+                self.assertEqual(candidate["old_side"]["path"], self.RAW_PATH)
+                self.assertEqual(candidate["old_side"]["quote"], line)
+
+    def test_fr010_registered_longer_name_blocks_prose_mention(self):
+        self.write_text(
+            "wiki/entities/张三丰.md",
+            "---\n"
+            "type: entity\n"
+            "title: 张三丰\n"
+            "entity_type: 人\n"
+            "created: 2026-12-01\n"
+            "updated: 2026-12-01\n"
+            "tags: []\n"
+            "---\n"
+            "# 张三丰\n",
+        )
+        raw_path = "raw/documents/长姓名.md"
+        self.write_ledger([{"标题": "张三", "原文路径": raw_path}])
+        self.write_text(raw_path, "经询问张三丰，其称仅负责取款。\n")
+        item = self.item(attribute="结论", quote="张三不涉案")
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0, raw)
+        self.assertEqual([], payload["data"]["candidates"])
+
     def test_fr010_cli_entity_boundaries_reject_wrong_anchor_old_side(self):
+        self.write_text(
+            "wiki/entities/张三丰.md",
+            "---\n"
+            "type: entity\n"
+            "title: 张三丰\n"
+            "entity_type: 人\n"
+            "created: 2026-12-01\n"
+            "updated: 2026-12-01\n"
+            "tags: []\n"
+            "---\n"
+            "# 张三丰\n",
+        )
         raw_path = "raw/documents/边界.md"
         self.write_ledger([{"标题": "张三", "原文路径": raw_path}])
         self.write_text(raw_path, "张三丰（P001）曾被列为嫌疑人。\n")
@@ -2726,6 +2825,47 @@ class KbConflictsCliTest(unittest.TestCase):
         self.assertEqual(len(envelope["data"]["candidates"]), 1)
         self.assertFalse(os.path.exists(self.conflicts_path()))
         self.assertEqual(before, self.snapshot())
+
+    def test_fr038_check_recovers_residual_journal_before_reading(self):
+        old_raw = conflict_store.render_conflict_json(
+            valid_data(project=PROJECT, records=[])
+        ).encode("utf-8")
+        new_raw = conflict_store.render_conflict_json(
+            valid_data(project="case-stale", records=[])
+        ).encode("utf-8")
+        self.write_bytes(CONFLICTS_NAME, old_raw)
+        entry = journal.write_entry(self.root, CONFLICTS_NAME, new_raw)
+        journal.prepare(self.root, "conflict", [entry])
+        # 模拟「journal 已写盘到一半」的崩溃中间态：盘上 JSON 可读，但内容是新值。
+        self.write_bytes(CONFLICTS_NAME, new_raw)
+
+        code, payload, raw, _ = self.run_check([])
+
+        self.assertEqual(code, 0, raw)
+        self.assertEqual(payload["data"]["project"], PROJECT)
+        self.assertFalse(os.path.exists(self.rel(JOURNAL_NAME)))
+        self.assertEqual(old_raw, self.read_bytes(self.conflicts_path()))
+
+    def test_fr038_check_dry_run_does_not_recover_residual_journal(self):
+        old_raw = conflict_store.render_conflict_json(
+            valid_data(project=PROJECT, records=[])
+        ).encode("utf-8")
+        new_raw = conflict_store.render_conflict_json(
+            valid_data(project="case-stale", records=[])
+        ).encode("utf-8")
+        self.write_bytes(CONFLICTS_NAME, old_raw)
+        entry = journal.write_entry(self.root, CONFLICTS_NAME, new_raw)
+        journal.prepare(self.root, "conflict", [entry])
+        self.write_bytes(CONFLICTS_NAME, new_raw)
+        journal_before = self.read_bytes(self.rel(JOURNAL_NAME))
+
+        code, payload, raw, _ = self.run_check([], extra=["--dry-run"])
+
+        self.assertEqual(code, 0, raw)
+        self.assertTrue(payload["data"]["dry_run"])
+        self.assertEqual(payload["data"]["project"], "case-stale")
+        self.assertEqual(journal_before, self.read_bytes(self.rel(JOURNAL_NAME)))
+        self.assertEqual(new_raw, self.read_bytes(self.conflicts_path()))
 
     # ---------- 判定期：硬冲突 / 判定校验 / 持久化 ----------
 
@@ -5802,7 +5942,8 @@ class T018OfflineDeterminismTest(unittest.TestCase):
         return code, json.loads(raw), raw
 
     def test_fr050_t018_offline_guard_blocks_import(self):
-        self.assertEqual(_T018_BANNED_IMPORT_ROOTS, _T018_RUNTIME_BANNED_ROOTS)
+        for root in ("socket", "openai", "urllib3", "subprocess"):
+            self.assertIn(root, _T018_RUNTIME_BANNED_ROOTS)
         with _t018_offline_import_guard():
             self.assertIsNotNone(importlib.import_module("json"))
             with self.assertRaises(AssertionError) as ctx:

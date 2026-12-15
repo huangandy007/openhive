@@ -6,6 +6,7 @@ import {
   解析冲突文件,
   记冲突文件变化,
   订阅冲突变更,
+  订阅冲突重读,
   读取并解析冲突文件,
   type 冲突记录,
   type 冲突文件失败原因,
@@ -387,5 +388,39 @@ describe("模块级变更信号与版本（FR-047）", () => {
     expect(冲突文件版本()).toBe(起始 + 3)
     expect(收到甲).toEqual([起始 + 1])
     expect(收到乙).toEqual([起始 + 1, 起始 + 2])
+  })
+
+  test("FR-047：SSR 无 window/document 时 订阅冲突重读 不订阅信号且返回 no-op cleanup", () => {
+    const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window")
+    const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, "document")
+    let 次数 = 0
+    const 退订们: Array<() => void> = []
+    try {
+      Object.defineProperty(globalThis, "window", { value: undefined, configurable: true, writable: true })
+      Object.defineProperty(globalThis, "document", { value: undefined, configurable: true, writable: true })
+      expect(typeof (globalThis as { window?: unknown }).window).toBe("undefined")
+      expect(typeof (globalThis as { document?: unknown }).document).toBe("undefined")
+      退订们.push(订阅冲突重读(() => {
+        次数 += 1
+      }))
+
+      // 只缺 document 也要挡：否则会先往真实 window 挂上监听再在 document 处抛错/泄漏。
+      if (windowDescriptor) Object.defineProperty(globalThis, "window", windowDescriptor)
+      expect(typeof (globalThis as { window?: unknown }).window).toBe("object")
+      expect(typeof (globalThis as { document?: unknown }).document).toBe("undefined")
+      退订们.push(订阅冲突重读(() => {
+        次数 += 1
+      }))
+    } finally {
+      if (windowDescriptor) Object.defineProperty(globalThis, "window", windowDescriptor)
+      if (documentDescriptor) Object.defineProperty(globalThis, "document", documentDescriptor)
+    }
+
+    for (const 退订 of 退订们) expect(typeof 退订).toBe("function")
+    记冲突文件变化("ssr-no-window")
+    expect(次数).toBe(0)
+    for (const 退订 of 退订们) 退订()
+    记冲突文件变化("ssr-no-window-again")
+    expect(次数).toBe(0)
   })
 })

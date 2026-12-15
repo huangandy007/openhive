@@ -435,14 +435,38 @@ def _split_aliases(value):
     return parts
 
 
-def _mentions(raw_text, token):
-    """边界感知的实体提及：ID 禁贴 ASCII 字母数字，中文姓名禁贴 CJK 字。"""
+def _normalize_vocabulary(values):
+    """归一化已知姓名/别名词表，去重并按字典序稳定返回。"""
+    seen = set()
+    for value in values or ():
+        if not isinstance(value, str):
+            continue
+        normalized = _norm(value)
+        if normalized and len(normalized) >= 2:
+            seen.add(normalized)
+    return tuple(sorted(seen))
+
+
+def _mentions(raw_text, token, known_tokens=()):
+    """边界感知的实体提及：ID 禁贴 ASCII 字母数字；中文按已知更长词表消歧。
+
+    ``known_tokens`` 为已归一化的工作区已知姓名/别名词表。中文散文允许相邻
+    CJK 字（「经询问张三」「张三系……」），只有当匹配位置被更长的已知词
+    （如已登记的「张三丰」）完整覆盖时才拒绝，避免短名命中长名。
+    """
     raw_norm = _norm(raw_text)
     token_norm = _norm(token)
     if not raw_norm or len(token_norm) < 2:
         return False
     has_ascii_alnum = bool(_ASCII_ALNUM_RE.search(token_norm))
     has_cjk = bool(_CJK_RE.search(token_norm))
+    longer_known = ()
+    if has_cjk:
+        longer_known = tuple(
+            known
+            for known in (known_tokens or ())
+            if len(known) > len(token_norm) and token_norm in known
+        )
     flags = re.IGNORECASE if has_ascii_alnum else 0
     for match in re.finditer(re.escape(token_norm), raw_norm, flags):
         start, end = match.span()
@@ -453,11 +477,24 @@ def _mentions(raw_text, token):
                 next_char and _ASCII_ALNUM_RE.match(next_char)
             ):
                 continue
-        if has_cjk:
-            # 中文姓名边界：宁漏勿扰，避免「张三」命中「张三丰」等更长姓名。
-            if (prev_char and _CJK_RE.match(prev_char)) or (
-                next_char and _CJK_RE.match(next_char)
-            ):
+        if longer_known:
+            covered = False
+            for known in longer_known:
+                search_from = 0
+                while True:
+                    known_start = raw_norm.find(known, search_from)
+                    if known_start < 0:
+                        break
+                    if (
+                        known_start <= start
+                        and known_start + len(known) >= end
+                    ):
+                        covered = True
+                        break
+                    search_from = known_start + 1
+                if covered:
+                    break
+            if covered:
                 continue
         return True
     return False
@@ -593,14 +630,14 @@ def _is_bare_anchor_line(text, tokens, allow_parenthetical_id=True):
 
 
 def _contextual_anchor_lines(
-    layout_lines, tokens, skip_bare_mentions=False
+    layout_lines, tokens, skip_bare_mentions=False, known_tokens=()
 ):
     """只保留锚点关联行：命中行，或标题/裸锚点行同段落的属性上下行。"""
     entries = []
     for line_no, raw_line in layout_lines:
         stripped = (raw_line or "").strip()
         mention = bool(stripped) and any(
-            _mentions(stripped, token) for token in tokens
+            _mentions(stripped, token, known_tokens) for token in tokens
         )
         entries.append(
             {
@@ -692,8 +729,18 @@ class _KbIndex(object):
         self.aliases = self._load_aliases()
         self.rows = self._load_ledger_rows()
         self.wiki_pages = self._load_wiki_pages()
+        self.known_tokens = self._build_known_tokens()
         self._raw_text_cache = {}
         self._anchor_cache = {}
+
+    def _build_known_tokens(self):
+        values = []
+        for alias, canonical in self.aliases.items():
+            values.append(alias)
+            values.append(canonical)
+        for page in self.wiki_pages:
+            values.extend(page.get("meta_tokens", ()))
+        return _normalize_vocabulary(values)
 
     def _load_aliases(self):
         schema_path = fsops.resolve_within(self.root, ".kb-schema.md")
@@ -896,11 +943,13 @@ class _KbIndex(object):
         return tokens
 
     @staticmethod
-    def _text_matches(text, tokens):
+    def _text_matches(text, tokens, known_tokens=()):
         if not _nonempty(text):
             return False
         for token in tokens:
-            if _same_token(text, token) or _mentions(text, token):
+            if _same_token(text, token) or _mentions(
+                text, token, known_tokens
+            ):
                 return True
         return False
 
@@ -908,11 +957,16 @@ class _KbIndex(object):
         matched = []
         for page in self.wiki_pages:
             meta_match = any(
-                self._text_matches(token_value, tokens)
+                self._text_matches(
+                    token_value, tokens, self.known_tokens
+                )
                 for token_value in page["meta_tokens"]
             )
             line_match = any(
-                any(_mentions(line, token) for token in tokens)
+                any(
+                    _mentions(line, token, self.known_tokens)
+                    for token in tokens
+                )
                 for _line_no, line in page["lines"]
             )
             if meta_match or line_match:
@@ -949,10 +1003,10 @@ class _KbIndex(object):
     def _row_matches_tokens(self, row, tokens):
         for column in _RAW_MATCH_COLUMNS:
             value = row["cells"].get(column, "")
-            if self._text_matches(value, tokens):
+            if self._text_matches(value, tokens, self.known_tokens):
                 return True
         stem = os.path.splitext(os.path.basename(row["raw_path"]))[0]
-        return self._text_matches(stem, tokens)
+        return self._text_matches(stem, tokens, self.known_tokens)
 
     def _raw_line_records(self, row, source_path, text, tokens):
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -961,7 +1015,9 @@ class _KbIndex(object):
             for line_no, line in enumerate(normalized.split("\n"), 1)
         ]
         records = []
-        for entry in _contextual_anchor_lines(layout_lines, tokens):
+        for entry in _contextual_anchor_lines(
+            layout_lines, tokens, known_tokens=self.known_tokens
+        ):
             records.append(
                 {
                     "tier": "raw",
@@ -986,6 +1042,7 @@ class _KbIndex(object):
             page.get("layout_lines", page["lines"]),
             tokens,
             skip_bare_mentions=True,
+            known_tokens=self.known_tokens,
         ):
             records.append(
                 {
@@ -1704,6 +1761,24 @@ def _run_check(args):
         _ACTIVE_DEFINITION = previous
 
 
+def _recover_journal_before_read(args):
+    """非 dry-run 在读取现有冲突文件前恢复残留 journal（dry-run 保持零写）。
+
+    `check` 会基于现有 `.conflicts.json` 的 project / records 计算候选与合并输入；
+    残留 journal 若不先回滚，可能读到崩溃中间态。`resolve` 共用同一入口。
+    """
+    if args.dry_run:
+        return
+    try:
+        conflict_store.recover_journal(args.root)
+    except OSError as exc:
+        raise ConflictCliError(
+            "commit_failed",
+            "恢复残留 journal 失败：%s" % exc,
+            exit_code=4,
+        )
+
+
 def _run_check_loaded(args, definition):
     operations = definition.get("operations", {})
     kb_operations = tuple(operations.get("kb", ()))
@@ -1712,6 +1787,7 @@ def _run_check_loaded(args, definition):
             "unknown_operation", "未知 operation：%r" % args.operation, exit_code=2
         )
 
+    _recover_journal_before_read(args)
     conflict_file = conflict_store.read_conflict_file(
         args.root, project=args.project, definition=definition
     )
@@ -2193,15 +2269,7 @@ def _build_page_updates(changed_records, resolution, explicit_page, root_real):
 def _run_resolve(args):
     definition = conflict_store.load_definition()
     ids, date_value = _resolve_cli_request(args, definition)
-    if not args.dry_run:
-        try:
-            conflict_store.recover_journal(args.root)
-        except OSError as exc:
-            raise ConflictCliError(
-                "commit_failed",
-                "恢复残留 journal 失败：%s" % exc,
-                exit_code=4,
-            )
+    _recover_journal_before_read(args)
     conflict_file = conflict_store.read_conflict_file(
         args.root, project=args.project, definition=definition
     )
