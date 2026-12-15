@@ -57,7 +57,7 @@ describe("案件伪路径", () => {
     })
   })
 
-  test("冲突清单路径往返：解析案件路径(冲突路径(projectId))", () => {
+  test("FR-026/FR-045：冲突清单路径往返：解析案件路径(冲突路径(projectId))", () => {
     expect(冲突路径("p 1")).toBe("case://p%201/conflicts/all")
     expect(解析案件路径(冲突路径("p 1"))).toEqual({ projectId: "p 1", view: "conflicts", arg: "all" })
   })

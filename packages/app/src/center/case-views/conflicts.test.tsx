@@ -259,8 +259,8 @@ describe("冲突清单 · 标记与分组归属（FR-025）", () => {
   })
 })
 
-describe("冲突清单 · 选择状态与批量入口（FR-027 → FR-049 入口口径）", () => {
-  test("FR-027：待处理 / 待核实行四选项无默认选中", async () => {
+describe("冲突清单 · 选择状态与批量入口（FR-009/FR-027）", () => {
+  test("FR-009/FR-027：待处理 / 待核实行四选项无默认选中", async () => {
     const host = 挂清单({
       读文件: 文本读(
         冲突文件([
@@ -294,7 +294,7 @@ describe("冲突清单 · 选择状态与批量入口（FR-027 → FR-049 入口
     expect(选项元素(行(host, 编号(2))).every((按钮) => 按钮.getAttribute("data-selected") === "false")).toBe(true)
   })
 
-  test("FR-027：提供批量入口「全部选①（以新为准）」，点击后所有未处理行选中①且不设默认", async () => {
+  test("FR-009/FR-027：提供批量入口「全部选①（以新为准）」，点击后所有未处理行选中①且不设默认", async () => {
     const host = 挂清单({
       读文件: 文本读(
         冲突文件([
@@ -359,7 +359,17 @@ describe("冲突清单 · 已处理结果回看（FR-027）", () => {
       "③ 暂存待核实",
       "④ 非冲突（记误报）",
     ])
-    expect(选项元素(条).map((按钮) => 按钮.getAttribute("data-selected"))).toEqual([
+    const 按钮们 = 选项元素(条)
+    expect(按钮们.map((按钮) => 按钮.getAttribute("data-selected"))).toEqual([
+      "false",
+      "false",
+      "false",
+      "true",
+    ])
+    // 已处理行四选项只读：全部 disabled，点击其它选项也不改变原裁决。
+    expect(按钮们.every((按钮) => 按钮.disabled)).toBe(true)
+    按钮们[0]?.click()
+    expect(按钮们.map((按钮) => 按钮.getAttribute("data-selected"))).toEqual([
       "false",
       "false",
       "false",

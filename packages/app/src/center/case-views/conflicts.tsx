@@ -189,7 +189,7 @@ export function Conflicts(props: ConflictsProps): JSX.Element {
                       <Show when={条.confidence === "建议复核"}>
                         <span
                           data-slot="case-conflict-flag-review"
-                          class="rounded-[4px] bg-v2-background-bg-layer-01 px-1 text-[12px] text-[var(--v2-state-fg-warning)]"
+                          class="rounded-[4px] bg-v2-background-bg-layer-01 px-1 text-[12px] text-v2-state-fg-warning"
                         >
                           建议复核
                         </span>
