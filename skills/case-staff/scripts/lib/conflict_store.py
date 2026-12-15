@@ -719,11 +719,20 @@ def _commit_failed(message, path=None, details=None):
     )
 
 
+_LINE_BREAK_CHARS = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _has_line_break(text):
+    return any(char in _LINE_BREAK_CHARS for char in text)
+
+
 def _row_cells(row):
     """把待追加日志行规范成 5 个单元格；形状不对抛 ``ValueError``。"""
     if isinstance(row, str):
+        if _has_line_break(row):
+            raise ValueError("变更日志行必须是单行：%r" % (row,))
         stripped = row.strip()
-        if not stripped or "\n" in stripped or "\r" in stripped:
+        if not stripped:
             raise ValueError("变更日志行必须是单行：%r" % (row,))
         cells = tables.split_cells(stripped)
         if cells is None or len(cells) != len(CHANGELOG_HEADER):
@@ -742,7 +751,7 @@ def _row_cells(row):
         for cell in cells:
             if not isinstance(cell, str):
                 raise ValueError("变更日志单元格必须是字符串：%r" % (cell,))
-            if "\n" in cell or "\r" in cell or "|" in cell:
+            if _has_line_break(cell) or "|" in cell:
                 raise ValueError(
                     "变更日志单元格不得含换行或竖线：%r" % (cell,)
                 )
@@ -804,8 +813,10 @@ def _existing_bytes(path):
 def _stage_temp(path, data_bytes):
     """在目标同目录写临时文件并 fsync；返回临时文件路径。"""
     directory = os.path.dirname(path)
+    basename = os.path.basename(path)
+    prefix = (basename + ".") if basename.startswith(".") else ("." + basename + ".")
     descriptor, temporary = tempfile.mkstemp(
-        prefix="." + os.path.basename(path) + ".",
+        prefix=prefix,
         suffix=".tmp",
         dir=directory,
     )
@@ -909,7 +920,7 @@ def _result(dry_run, json_path, log_path, file_created, json_text, log_text):
     return {
         "dry_run": bool(dry_run),
         "written": not dry_run,
-        "file_created": file_created,
+        "file_created": bool(file_created) and not dry_run,
         "conflicts_path": json_path,
         "changelog_path": log_path,
         "conflicts_text": json_text,
@@ -929,7 +940,7 @@ def _prepare_conflict_write(root, data, project, definition):
         definition=definition,
         requested_project=requested,
     )
-    if existing.exists and new_file.project != existing.project:
+    if new_file.project != existing.project:
         raise _project_mismatch_error(
             existing.project, new_file.project, path=json_path
         )

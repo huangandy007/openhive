@@ -940,7 +940,9 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
     def test_fr038_write_conflict_file_creates_then_replaces_atomically(self):
         data = valid_data()
         path = self.conflicts_path()
-        result = conflict_store.write_conflict_file(self.root, data)
+        result = conflict_store.write_conflict_file(
+            self.root, data, project=PROJECT
+        )
         self.assertEqual(
             result["conflicts_path"], path
         )
@@ -968,9 +970,11 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
     def test_fr038_write_conflict_file_dry_run_zero_write(self):
         data = valid_data()
         path = self.conflicts_path()
-        result = conflict_store.write_conflict_file(self.root, data, dry_run=True)
+        result = conflict_store.write_conflict_file(
+            self.root, data, project=PROJECT, dry_run=True
+        )
         self.assertTrue(result["dry_run"])
-        self.assertTrue(result["file_created"])
+        self.assertIs(result["file_created"], False)
         self.assertFalse(result["written"])
         self.assertFalse(os.path.exists(path))
         self.assertEqual([], os.listdir(os.path.realpath(self.root)))
@@ -1031,6 +1035,23 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
             self.assertEqual(self.read_bytes(path), before)
             self.assertEqual([], self.temp_entries())
 
+    def test_fr038_write_conflict_file_first_create_project_must_match_root(self):
+        root_basename = os.path.basename(os.path.realpath(self.root))
+        path = self.conflicts_path()
+        mismatched = valid_data(project=root_basename + "-other")
+        with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
+            conflict_store.write_conflict_file(self.root, mismatched)
+        self.assertEqual(ctx.exception.code, "project_mismatch")
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual([], os.listdir(os.path.realpath(self.root)))
+
+        matched = valid_data(project=root_basename)
+        result = conflict_store.write_conflict_file(self.root, matched)
+        self.assertTrue(result["file_created"])
+        self.assertEqual(
+            conflict_store.read_conflict_file(self.root).project, root_basename
+        )
+
     def test_fr038_write_conflict_file_replace_failure_keeps_old_bytes(self):
         old = valid_data()
         path = self.write_bytes(
@@ -1063,7 +1084,9 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
             conflict_store.os, "replace", side_effect=fail_replace
         ):
             with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
-                conflict_store.write_conflict_file(self.root, valid_data())
+                conflict_store.write_conflict_file(
+                    self.root, valid_data(), project=PROJECT
+                )
         self.assertEqual(ctx.exception.code, "commit_failed")
         self.assertFalse(os.path.exists(path))
         self.assertEqual([], os.listdir(os.path.realpath(self.root)))
@@ -1109,6 +1132,27 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
             )
         self.assertEqual(ctx.exception.code, "commit_failed")
 
+    def test_fr041_build_changelog_text_rejects_all_line_separators(self):
+        separators = (
+            "\n", "\r", "\r\n", "\v", "\f",
+            "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029",
+        )
+        for sep in separators:
+            with self.subTest(sep=repr(sep), form="string-row"):
+                row = "| 2026-12-15 | 冲突%s新增 | .conflicts.json | 张警官 | 备注 |" % sep
+                with self.assertRaises(ValueError):
+                    conflict_store.build_changelog_text(OLD_LOG_TEXT, row)
+            with self.subTest(sep=repr(sep), form="tuple-cell"):
+                row = (
+                    "2026-12-15",
+                    "冲突%s新增" % sep,
+                    ".conflicts.json",
+                    "张警官",
+                    "备注",
+                )
+                with self.assertRaises(ValueError):
+                    conflict_store.build_changelog_text(OLD_LOG_TEXT, row)
+
     def test_fr040_commit_conflict_with_log_writes_both_files_atomically(self):
         old_data = valid_data()
         self.write_json(old_data)
@@ -1148,7 +1192,9 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
         new_data = valid_data(records=[resolved_record(status="已处理", choice="以新为准")])
         log_path = self.changelog_path()
         self.assertFalse(os.path.exists(log_path))
-        conflict_store.commit_conflict_with_log(self.root, new_data, LOG_ROW)
+        conflict_store.commit_conflict_with_log(
+            self.root, new_data, LOG_ROW, project=PROJECT
+        )
         raw = self.read_bytes(log_path)
         self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
         rows = self.log_rows(raw.decode("utf-8"))
@@ -1182,11 +1228,11 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
         )
         # 两个文件都不存在
         result = conflict_store.commit_conflict_with_log(
-            self.root, new_data, LOG_ROW, dry_run=True
+            self.root, new_data, LOG_ROW, project=PROJECT, dry_run=True
         )
         self.assertTrue(result["dry_run"])
         self.assertFalse(result["written"])
-        self.assertTrue(result["file_created"])
+        self.assertIs(result["file_created"], False)
         self.assertFalse(os.path.exists(PATH_JSON))
         self.assertFalse(os.path.exists(self.changelog_path()))
         self.assertEqual([], os.listdir(os.path.realpath(self.root)))
@@ -1281,7 +1327,7 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
         ):
             with self.assertRaises(conflict_store.ConflictStoreError) as ctx:
                 conflict_store.commit_conflict_with_log(
-                    self.root, new_data, LOG_ROW
+                    self.root, new_data, LOG_ROW, project=PROJECT
                 )
         self.assertEqual(ctx.exception.code, "commit_failed")
         self.assertFalse(os.path.exists(json_path))
@@ -1319,9 +1365,9 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
         self.assertEqual([], self.temp_entries())
         # 临时文件按目标名命名（沿用 fsops 模式）
         prefixes = [entry.get("prefix") for entry in calls]
-        self.assertEqual(len(prefixes), 2)
-        self.assertTrue(all(prefix.startswith(".") for prefix in prefixes))
-        self.assertTrue(all(prefix.endswith(".") for prefix in prefixes))
+        self.assertEqual(
+            prefixes, [".conflicts.json.", ".变更日志.md."]
+        )
         self.assertEqual({entry.get("suffix") for entry in calls}, {".tmp"})
         self.assertEqual({entry.get("dir") for entry in calls}, {os.path.realpath(self.root)})
 
@@ -1348,15 +1394,22 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
         json_path = self.write_bytes(old_json_bytes)
         old_log_bytes = OLD_LOG_TEXT.encode("utf-8")
         log_path = self.write_bytes(old_log_bytes, self.changelog_path())
-        with self.assertRaises(ValueError):
-            conflict_store.commit_conflict_with_log(
-                self.root,
-                valid_data(records=[resolved_record(status="已处理", choice="以新为准")]),
-                "| 列不够 |",
-            )
-        self.assertEqual(self.read_bytes(json_path), old_json_bytes)
-        self.assertEqual(self.read_bytes(log_path), old_log_bytes)
-        self.assertEqual([], self.temp_entries())
+        bad_rows = (
+            "| 列不够 |",
+            "| 2026-12-15 | 冲突\u2028新增 | .conflicts.json | 张警官 | 备注 |",
+            ("2026-12-15", "冲突\u2029新增", ".conflicts.json", "张警官", "备注"),
+        )
+        for bad_row in bad_rows:
+            with self.subTest(bad_row=bad_row):
+                with self.assertRaises(ValueError):
+                    conflict_store.commit_conflict_with_log(
+                        self.root,
+                        valid_data(records=[resolved_record(status="已处理", choice="以新为准")]),
+                        bad_row,
+                    )
+                self.assertEqual(self.read_bytes(json_path), old_json_bytes)
+                self.assertEqual(self.read_bytes(log_path), old_log_bytes)
+                self.assertEqual([], self.temp_entries())
 
 
 if __name__ == "__main__":
