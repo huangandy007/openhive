@@ -12,7 +12,8 @@ import { 案件伪路径 } from "@/center/case-route"
  *
  * 编号 / 指纹的重算由 Python 脚本负责；界面只校验格式与唯一性，不重算哈希。
  *
- * 纯模块：不碰 DOM（只依赖 solid 的模块级 `createSignal`，与 `center/session-edits.ts` 同模式）。
+ * 解析 / 计数 / 路径是纯逻辑；模块级变更信号与 `订阅冲突重读` 的窗口兜底
+ * （focus / visibilitychange）与 `center/session-edits.ts` 同模式。
  */
 
 export const 冲突文件名 = ".conflicts.json"
@@ -290,5 +291,28 @@ export function 订阅冲突变更(回调: (版本号: number) => void): () => v
   订阅者们.add(回调)
   return () => {
     订阅者们.delete(回调)
+  }
+}
+
+/**
+ * 横带与清单共用的「重读一拍」触发（`#002-06` 单一前提，避免两处各写一份）：
+ * - `.conflicts.json` 变化信号；
+ * - 窗口重新获得焦点；
+ * - 页面由隐藏变为可见（`visibilityState === "visible"` 才触发）。
+ *
+ * 返回的退订函数必须挂 `onCleanup`（`createEffect` 不执行返回值，`#005-03`）。
+ */
+export function 订阅冲突重读(回调: () => void): () => void {
+  const 退信号 = 订阅冲突变更(() => 回调())
+  const 聚焦 = () => 回调()
+  const 可见 = () => {
+    if (document.visibilityState === "visible") 回调()
+  }
+  window.addEventListener("focus", 聚焦)
+  document.addEventListener("visibilitychange", 可见)
+  return () => {
+    退信号()
+    window.removeEventListener("focus", 聚焦)
+    document.removeEventListener("visibilitychange", 可见)
   }
 }

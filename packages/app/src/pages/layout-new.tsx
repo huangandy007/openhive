@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@solidjs/router"
-import { createEffect, createSignal, Suspense, type ParentProps } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, Suspense, type ParentProps } from "solid-js"
 import { createStore } from "solid-js/store"
 // ⚠️ openhive 定制（006 修复）：这是要保留的定制 —— 合并上游时两侧都留着。
 // 中栏在会话路由上让位给右栏，判据（`routeSessionID`）在下面 `routePageVisible` 那处用。
@@ -25,6 +25,12 @@ import { usePlatform } from "@/context/platform"
 // 「AI 会话改了中栏打开着的文件」⇒ 那张 tab 上打标记、点一下才换新。挂在**这一层**的
 // 理由（要 `useServerSDK()`，而 `WorkspaceEntry` 被测试裸挂、挂不了 provider）见那个模块的文件头。
 import { 监听会话改过 } from "@/center/session-edits-wiring"
+// 【保留的定制 · 同步上游时不要丢】（026 T017）：`.conflicts.json` 变化 → 横带 / 清单重读。
+// 复用同一条内核事件流与 `事件改动` 归一，只认当前项目根的冲突文件。
+import { 事件改动 } from "@/center/session-edits"
+import { 当前项目目录 } from "@/ai-session/session-actions"
+import { useServerSDK } from "@/context/server-sdk"
+import { 冲突文件名, 记冲突文件变化 } from "@/project/conflict-file"
 // 【保留的定制 · 同步上游时不要丢】（026 T016 修复轮 1）：「去会话处理」跨会话出口。
 // 本层是 Router owner（useLocation / useNavigate 都在这里），只把算好的能力注入叶组件，
 // 叶层 Conflicts 不读 Router。
@@ -71,6 +77,42 @@ const CASE_DETAIL_API = createCaseDetailApi()
 // ⚠️ openhive 定制（计划 7）：这是要保留的定制 —— 合并上游时两侧都留着。
 // 存盘后再登记产物引用（`[[fact:…]]`）；不带标记的文件一行请求都不发。
 const SAVE_PROJECT_FILE_带引用 = createCaseArtifactSave(SAVE_PROJECT_FILE)
+
+export interface 冲突事件条目 {
+  readonly name: string
+  readonly details?: { readonly type: string; readonly properties: unknown }
+}
+
+/** 内核事件源的最窄接缝：测试注入假源，生产直接给 `useServerSDK()` 的返回值。 */
+export interface 冲突事件源 {
+  readonly event: {
+    readonly listen: (监听: (事件: 冲突事件条目) => void) => () => void
+  }
+}
+
+/**
+ * `.conflicts.json` 变化接线（026 T017 · FR-047）。
+ *
+ * 与 `监听会话改过()` 用同一条事件流 / 同一个 `事件改动` 归一 / 同一个 `当前项目目录` 来源；
+ * 只有规范化为当前项目**根**的 `.conflicts.json` 才通知模块信号（子目录同名文件不算）。
+ * 换服务器重订、卸载退订都靠 `createEffect` + `onCleanup(stop)`（`#005-03`）。
+ */
+export function 监听冲突文件变化(serverSDK: () => 冲突事件源): void {
+  const 本目录 = createMemo(() => 当前项目目录(currentProject()?.id, projectList()))
+
+  createEffect(() => {
+    const stop = serverSDK().event.listen((事件) => {
+      if (!事件.details) return
+      for (const 相对 of 事件改动(事件.name, 本目录(), 事件.details)) {
+        if (相对 === 冲突文件名) {
+          记冲突文件变化(相对)
+          return
+        }
+      }
+    })
+    onCleanup(stop)
+  })
+}
 
 export default function NewLayout(props: ParentProps) {
   const platform = usePlatform()
@@ -150,6 +192,10 @@ export default function NewLayout(props: ParentProps) {
   // 一条调用：订上内核的 `file.edited`（AI 改文件）⇒ 登记「这份被改过」（`@/center/session-edits`）。
   // 只需落在 `ServerSDKProvider` 之内——`NewAppLayout` 已经保证了（见 `app.tsx` 的 `SelectedServerProviders`）。
   监听会话改过()
+
+  // 【保留的定制 · 同步上游时不要丢】（026 T017）：`.conflicts.json` 变化 ⇒ 横带 / 清单重读。
+  // 与 `监听会话改过()` 同一层（要 `useServerSDK()`）；`监听冲突文件变化` 是测试也走的那份实现。
+  监听冲突文件变化(useServerSDK())
 
   const update: TitlebarUpdate = {
     version: () => {

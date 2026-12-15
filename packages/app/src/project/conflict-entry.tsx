@@ -1,7 +1,7 @@
 import { createEffect, createSignal, onCleanup, Show, type JSX } from "solid-js"
 import type { ProjectEnablement } from "@/ai-assets/enable-state"
 import type { LoadFileContent } from "@/center/file-content"
-import { 冲突计数, 读取并解析冲突文件 } from "./conflict-file"
+import { 冲突计数, 读取并解析冲突文件, 订阅冲突重读 } from "./conflict-file"
 import { LOAD_PROJECT_FILE } from "./openhive-file-loader"
 
 /**
@@ -36,23 +36,30 @@ type 冲突段态 =
 
 export function ConflictEntry(props: ConflictEntryProps): JSX.Element {
   const [态, 设态] = createSignal<冲突段态>({ kind: "loading" })
+  const [重读代, 设重读代] = createSignal(0)
+  let 版本 = 0
+  // 变化信号 / 窗口 focus / 可见性兜底触发重读；退订必须挂 `onCleanup`（`#005-03`）。
+  const 退订重读 = 订阅冲突重读(() => 设重读代((代) => 代 + 1))
+  onCleanup(退订重读)
 
   createEffect(() => {
     const 项目 = props.projectId()
     const 已启用 = props.enabled()
     const 读文件 = props.读文件 ?? LOAD_PROJECT_FILE
+    void 重读代()
     设态({ kind: "loading" })
     if (!已启用 || 项目 === undefined) return
 
     let 作废 = false
+    const 本次 = ++版本
     // 清理必须挂 `onCleanup`：`createEffect` 不执行返回值（`LEARNINGS #005-03`）。
-    // 换项目 / 门控变化 / 卸载后，迟到回包不得覆盖当前状态（`#010-05`）。
+    // 换项目 / 门控变化 / 重读 / 卸载后，迟到的旧回包不得覆盖当前状态（`#010-05`）。
     onCleanup(() => {
       作废 = true
     })
 
     void 读取并解析冲突文件(项目, 读文件).then((结果) => {
-      if (作废) return
+      if (作废 || 本次 !== 版本) return
       if (!结果.ok) {
         设态({ kind: "error" })
         return

@@ -5,7 +5,7 @@ import { render } from "solid-js/web"
 import type { JSX } from "solid-js"
 import { 发送失败提示, 订阅会话输入 } from "@/ai-session/send-to-session"
 import type { LoadFileContent } from "@/center/file-content"
-import type { 冲突记录 } from "@/project/conflict-file"
+import { 记冲突文件变化, type 冲突记录 } from "@/project/conflict-file"
 import { ToastRegion } from "@/utils/toast"
 import { Conflicts, 创建去会话 } from "./conflicts"
 
@@ -23,6 +23,7 @@ afterEach(() => {
   while (挂载清理.length > 0) 挂载清理.pop()!()
   订阅会话输入(undefined)
   toaster.clear()
+  Reflect.deleteProperty(document, "visibilityState")
   document.body.innerHTML = ""
 })
 
@@ -35,6 +36,70 @@ function 挂(element: () => JSX.Element): HTMLElement {
     host.remove()
   })
   return host
+}
+
+function 挂可卸(element: () => JSX.Element): { host: HTMLElement; dispose: () => void } {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const dispose = render(element, host)
+  let 已卸 = false
+  const 卸 = () => {
+    if (已卸) return
+    已卸 = true
+    dispose()
+    host.remove()
+  }
+  挂载清理.push(卸)
+  return { host, dispose: 卸 }
+}
+
+function 设可见性(值: "visible" | "hidden") {
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => 值 })
+}
+
+function 监听窗口记账() {
+  const 焦点 = new Set<EventListenerOrEventListenerObject>()
+  const 可见 = new Set<EventListenerOrEventListenerObject>()
+  const 原win加 = window.addEventListener.bind(window)
+  const 原win减 = window.removeEventListener.bind(window)
+  const 原doc加 = document.addEventListener.bind(document)
+  const 原doc减 = document.removeEventListener.bind(document)
+  window.addEventListener = ((类型: string, 监听: EventListenerOrEventListenerObject | null, 选项?: boolean | AddEventListenerOptions) => {
+    if (类型 === "focus" && 监听 !== null) 焦点.add(监听)
+    return Reflect.apply(原win加, window, [类型, 监听, 选项])
+  }) as typeof window.addEventListener
+  window.removeEventListener = ((类型: string, 监听: EventListenerOrEventListenerObject | null, 选项?: boolean | EventListenerOptions) => {
+    if (类型 === "focus" && 监听 !== null) 焦点.delete(监听)
+    return Reflect.apply(原win减, window, [类型, 监听, 选项])
+  }) as typeof window.removeEventListener
+  const 可见加 = (类型: string, 监听: EventListenerOrEventListenerObject | null, 选项?: boolean | AddEventListenerOptions) => {
+    if (类型 === "visibilitychange" && 监听 !== null) 可见.add(监听)
+    return Reflect.apply(原doc加, document, [类型, 监听, 选项])
+  }
+  const 可见减 = (类型: string, 监听: EventListenerOrEventListenerObject | null, 选项?: boolean | EventListenerOptions) => {
+    if (类型 === "visibilitychange" && 监听 !== null) 可见.delete(监听)
+    return Reflect.apply(原doc减, document, [类型, 监听, 选项])
+  }
+  Object.defineProperty(document, "addEventListener", { configurable: true, value: 可见加 })
+  Object.defineProperty(document, "removeEventListener", { configurable: true, value: 可见减 })
+  return {
+    活跃: () => ({ 焦点: 焦点.size, 可见: 可见.size }),
+    还原: () => {
+      window.addEventListener = 原win加
+      window.removeEventListener = 原win减
+      Reflect.deleteProperty(document, "addEventListener")
+      Reflect.deleteProperty(document, "removeEventListener")
+    },
+  }
+}
+
+function 可控读文件(初始: string) {
+  const 状态 = { 当前: 初始, 次数: 0 }
+  const 读文件: LoadFileContent = async () => {
+    状态.次数 += 1
+    return { type: "text", content: 状态.当前 }
+  }
+  return { 状态, 读文件 }
 }
 
 async function 等(条件: () => boolean, 说明 = "条件始终没成立") {
@@ -801,5 +866,123 @@ describe("冲突清单 · 竞态、项目切换与提醒独立（FR-045、FR-048
     expect(host.querySelector("[data-slot='alerts-empty']") === null).toBe(true)
     expect(host.textContent?.includes("没有提醒")).toBe(false)
     expect(host.querySelector("[data-component='alerts']") === null).toBe(true)
+  })
+})
+
+describe("冲突清单 · 变化重读、焦点兜底与竞态作废（FR-045、FR-047、FR-048）", () => {
+  test("FR-047：模块级冲突变更信号触发重读，模拟裁决写盘后记录移到已处理组", async () => {
+    const { 状态, 读文件 } = 可控读文件(冲突文件([记录({ id: 编号(1) }), 记录({ id: 编号(2) })]))
+    const host = 挂清单({ 读文件 })
+    await 等(() => 组内行号(host, "待处理").length === 2)
+    expect(document.body.contains(host)).toBe(true)
+
+    状态.当前 = 冲突文件([已处理记录(1, { resolution: { choice: "以新为准", date: "2026-12-16", operator: "张警官", note: "" } }), 记录({ id: 编号(2) })])
+    记冲突文件变化(".conflicts.json")
+    await 等(() => 组内行号(host, "待处理").length === 1 && 组内行号(host, "已处理").length === 1)
+    expect(状态.次数).toBe(2)
+    expect(组内行号(host, "待处理")).toEqual([编号(2)])
+    expect(组内行号(host, "已处理")).toEqual([编号(1)])
+    expect(行(host, 编号(1)).querySelector("[data-slot='case-conflict-resolution-choice']")!.textContent).toBe("以新为准")
+  })
+
+  test("FR-047：窗口 focus 触发重读，清单记录更新", async () => {
+    const { 状态, 读文件 } = 可控读文件(冲突文件([记录({ id: 编号(1) })]))
+    const host = 挂清单({ 读文件 })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+
+    状态.当前 = 冲突文件([记录({ id: 编号(1) }), 记录({ id: 编号(2) })])
+    window.dispatchEvent(new Event("focus"))
+    await 等(() => 组内行号(host, "待处理").length === 2)
+    expect(状态.次数).toBe(2)
+    expect(组内行号(host, "待处理")).toEqual([编号(1), 编号(2)])
+  })
+
+  test("FR-047：visibilitychange 变为可见时重读；保持隐藏不重读", async () => {
+    const { 状态, 读文件 } = 可控读文件(冲突文件([记录({ id: 编号(1) })]))
+    const host = 挂清单({ 读文件 })
+    await 等(() => 组内行号(host, "待处理").length === 1)
+    expect(document.body.contains(host)).toBe(true)
+
+    状态.当前 = 冲突文件([记录({ id: 编号(1) }), 记录({ id: 编号(2) })])
+    设可见性("hidden")
+    document.dispatchEvent(new Event("visibilitychange"))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(状态.次数).toBe(1)
+    expect(组内行号(host, "待处理")).toEqual([编号(1)])
+
+    设可见性("visible")
+    document.dispatchEvent(new Event("visibilitychange"))
+    await 等(() => 组内行号(host, "待处理").length === 2)
+    expect(状态.次数).toBe(2)
+  })
+
+  test("FR-045：重读时旧回包晚到不覆盖新回包", async () => {
+    const 待回: Array<(内容: string) => void> = []
+    const 读文件: LoadFileContent = () =>
+      new Promise((resolve) => {
+        待回.push((内容) => resolve({ type: "text", content: 内容 }))
+      })
+    const host = 挂清单({ 读文件 })
+    await 等(() => 待回.length === 1)
+    expect(document.body.contains(host)).toBe(true)
+
+    记冲突文件变化(".conflicts.json")
+    await 等(() => 待回.length === 2)
+    待回[1](冲突文件([记录({ id: 编号(2) })]))
+    await 等(() => 组内行号(host, "待处理").length === 1)
+
+    待回[0](冲突文件([记录({ id: 编号(1) }), 记录({ id: 编号(3) })]))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(组内行号(host, "待处理")).toEqual([编号(2)])
+  })
+
+  test("FR-045/FR-047：卸载后移除信号与窗口/可见性监听，不再重读", async () => {
+    const 账 = 监听窗口记账()
+    try {
+      const { 读文件, 状态 } = 可控读文件(冲突文件([记录({ id: 编号(1) })]))
+      const { host, dispose } = 挂可卸(() => <Conflicts projectId="case-001" 读文件={读文件} />)
+      await 等(() => 状态.次数 === 1)
+      expect(document.body.contains(host)).toBe(true)
+      expect(账.活跃()).toEqual({ 焦点: 1, 可见: 1 })
+
+      dispose()
+      await 等(() => 账.活跃().焦点 === 0 && 账.活跃().可见 === 0)
+      window.dispatchEvent(new Event("focus"))
+      设可见性("visible")
+      document.dispatchEvent(new Event("visibilitychange"))
+      记冲突文件变化(".conflicts.json")
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(状态.次数).toBe(1)
+    } finally {
+      账.还原()
+    }
+  })
+
+  test("FR-048：信号/焦点/可见性重读不调用提醒 API", async () => {
+    const 原fetch = globalThis.fetch
+    const 请求们: string[] = []
+    globalThis.fetch = (async (...参数: Parameters<typeof fetch>) => {
+      const [输入] = 参数
+      请求们.push(typeof 输入 === "string" ? 输入 : 输入 instanceof URL ? 输入.toString() : 输入.url)
+      return 原fetch(...参数)
+    }) as typeof fetch
+    try {
+      const { 状态, 读文件 } = 可控读文件(冲突文件([记录({ id: 编号(1) })]))
+      const host = 挂清单({ 读文件 })
+      await 等(() => 组内行号(host, "待处理").length === 1)
+      expect(document.body.contains(host)).toBe(true)
+
+      状态.当前 = 冲突文件([记录({ id: 编号(1) }), 记录({ id: 编号(2) })])
+      记冲突文件变化(".conflicts.json")
+      window.dispatchEvent(new Event("focus"))
+      设可见性("visible")
+      document.dispatchEvent(new Event("visibilitychange"))
+      await 等(() => 组内行号(host, "待处理").length === 2)
+      expect(请求们.filter((地址) => 地址.includes("/alerts"))).toEqual([])
+      expect(请求们).toEqual([])
+    } finally {
+      globalThis.fetch = 原fetch
+    }
   })
 })

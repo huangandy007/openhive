@@ -12,6 +12,7 @@ import { 发到会话 } from "@/center/ask-ai"
 import type { LoadFileContent } from "@/center/file-content"
 import {
   读取并解析冲突文件,
+  订阅冲突重读,
   type 冲突选择,
   type 冲突记录,
   type 冲突状态,
@@ -140,12 +141,17 @@ export function Conflicts(props: ConflictsProps): JSX.Element {
   const [态, 设态] = createSignal<清单态>({ kind: "loading" })
   /** 每条记录当前选中的处理选项；没有任何默认选中（`data-selected` 初始全 false）。 */
   const [选择们, 设选择们] = createSignal<ReadonlyMap<string, 冲突选择>>(new Map())
+  const [重读代, 设重读代] = createSignal(0)
   /** 版本号：换项目 / 重读时递增，晚到的旧回包不得覆盖当前结果。 */
   let 版本 = 0
+  // 变化信号 / 窗口 focus / 可见性兜底触发重读；退订必须挂 `onCleanup`（`#005-03`）。
+  const 退订重读 = 订阅冲突重读(() => 设重读代((代) => 代 + 1))
+  onCleanup(退订重读)
 
   createEffect(() => {
     const projectId = props.projectId
     const 读文件 = props.读文件 ?? LOAD_PROJECT_FILE
+    void 重读代()
     设态({ kind: "loading" })
     设选择们(new Map())
     let 作废 = false
