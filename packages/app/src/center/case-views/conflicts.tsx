@@ -67,7 +67,10 @@ const 跳转失败提示 = "打开目标会话失败，请重试"
  */
 export function 创建去会话(依赖: 去会话依赖): (文本: string, sessionId?: string | null) => void {
   const 发送 = 依赖.发送 ?? 发送到会话
-  const 登记 = 依赖.登记 ?? 登记待预填
+  const 登记 =
+    依赖.登记 ??
+    ((文本: string, 目标会话: string, 取当前路径: () => string) =>
+      登记待预填(文本, 目标会话, 取当前路径, true))
   const 提示 = 依赖.提示 ?? showToast
 
   return (文本, sessionId) => {

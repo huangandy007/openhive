@@ -306,6 +306,24 @@ describe("解析冲突文件 · 失败态（fail-closed，不展示部分记录�
 })
 
 describe("读取并解析冲突文件（FR-045、FR-046）", () => {
+  test("FR-045：当前项目已切到别的项目 ⇒ fail-closed，不读取文件", async () => {
+    const { setCurrentProject } = await import("@/project/current-project")
+    setCurrentProject({ id: "p2", name: "项目二" })
+    let 读次数 = 0
+    try {
+      const 结果 = await 读取并解析冲突文件("p1", async () => {
+        读次数 += 1
+        return { type: "text", content: 文件([合法记录()]) }
+      })
+      expect(读次数).toBe(0)
+      expect(结果.ok).toBe(false)
+      if (结果.ok) throw new Error("期望失败")
+      expect(结果.reason).toBe("missing_or_unreadable")
+    } finally {
+      setCurrentProject(undefined)
+    }
+  })
+
   test("FR-045：读取 .conflicts.json 文本 ⇒ 解析成功", async () => {
     const 读过的路径: string[] = []
     const 结果 = await 读取并解析冲突文件("case-2026-001", async (路径) => {

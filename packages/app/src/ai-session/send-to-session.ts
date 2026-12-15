@@ -81,12 +81,28 @@ type 预填槽 = {
   readonly 文本: string
   readonly 目标会话: string
   readonly 取当前路径: () => string
+  readonly 等待到达: boolean
 }
 
 let 待预填槽: 预填槽 | undefined
 let 预填微任务已排 = false
+let 等待定时器: ReturnType<typeof setTimeout> | undefined
+let 已等待次数 = 0
+
+/** 等待到达的重试间隔与上限（约 500ms；路由 transition 是有限时长的，超时即 fail-closed）。 */
+const 等待间隔毫秒 = 10
+const 最大等待次数 = 50
 
 const 默认取当前路径 = (): string => (typeof window === "undefined" ? "" : window.location.pathname)
+
+function 清槽(): void {
+  待预填槽 = undefined
+  已等待次数 = 0
+  if (等待定时器 !== undefined) {
+    clearTimeout(等待定时器)
+    等待定时器 = undefined
+  }
+}
 
 /** 排一个去重的微任务，把槽按当前路由与收件口状态排空。 */
 function 排空待预填(): void {
@@ -97,15 +113,40 @@ function 排空待预填(): void {
     const 槽 = 待预填槽
     if (槽 === undefined) return
     if (routeSessionID(槽.取当前路径()) !== 槽.目标会话) {
-      待预填槽 = undefined
+      if (!槽.等待到达) {
+        清槽()
+        return
+      }
+      if (等待定时器 === undefined) {
+        if (已等待次数 >= 最大等待次数) {
+          清槽()
+          return
+        }
+        等待定时器 = setTimeout(() => {
+          等待定时器 = undefined
+          已等待次数 += 1
+          排空待预填()
+        }, 等待间隔毫秒)
+      }
       return
     }
     const 结果 = 发送到会话(槽.文本, "替换")
     if (结果.ok || 结果.原因 === "行数超限") {
-      待预填槽 = undefined
+      清槽()
       return
     }
     // 「没有会话」：保留槽，等下一次订阅 / 排空（右栏尚未挂上或正处于切换中）。
+    if (槽.等待到达 && 等待定时器 === undefined) {
+      if (已等待次数 >= 最大等待次数) {
+        清槽()
+        return
+      }
+      等待定时器 = setTimeout(() => {
+        等待定时器 = undefined
+        已等待次数 += 1
+        排空待预填()
+      }, 等待间隔毫秒)
+    }
   })
 }
 
@@ -113,13 +154,17 @@ function 排空待预填(): void {
  * 登记一段待右栏下一次排空时消费的预填文本。
  *
  * 槽只保留一条：后登记覆盖旧值；同时绑定目标会话与当前路径解析器，避免串会话。
+ * `等待到达` 默认为 false（路由不匹配立即清槽，fail-closed）；跨会话跳转由
+ * `创建去会话` 传 true，允许有界等待 Router 的异步 transition 把路径切到目标会话。
  */
 export function 登记待预填(
   文本: string,
   目标会话: string,
   取当前路径: () => string = 默认取当前路径,
+  等待到达 = false,
 ): void {
-  待预填槽 = { 文本, 目标会话, 取当前路径 }
+  清槽()
+  待预填槽 = { 文本, 目标会话, 取当前路径, 等待到达 }
   排空待预填()
 }
 
@@ -148,7 +193,7 @@ export function 数行(文本: string): number {
 export function 订阅会话输入(收: 收件口 | undefined, 活着: 活着 = () => true): () => void {
   if (收 === undefined) {
     收件口们.length = 0
-    待预填槽 = undefined
+    清槽()
     return () => {}
   }
   const 登记项: 登记 = { 写: 收, 活着 }

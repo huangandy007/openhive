@@ -1,0 +1,155 @@
+/**
+ * 生产总装配层 `NewLayout` 的行为接线测试（026 T016 修复轮 2）。
+ *
+ * 为什么单独一个文件：`mock.module` 是文件级模块替身，这里要把重壳依赖（Router、各 Provider、
+ * 子组件）换成最小替身，只渲染真实的 `NewLayout`，捕获它交给 `WorkspaceEntry` 的 props，
+ * 再实际调用 `去会话` 验证「同会话替换 / 跨会话导航＋预填」走的是生产工厂。
+ * 这比读源码正则更能钉住「`去会话={去会话}` 被删掉」或「监听没挂」这类装配事故。
+ * 注意：`mock.module` 是进程级全局注册（不能用 `mock.restore()` 撤销），多文件同进程跑时
+ * 必须给 `bun test` 加 `--isolate`，否则本文件的模块替身会污染后续文件的真实模块导入。
+ */
+import { afterEach, beforeAll, describe, expect, mock, test } from "bun:test"
+import type { Component, ParentProps } from "solid-js"
+import { render } from "solid-js/web"
+import type { WorkspaceEntryProps } from "@/workspace/workspace-entry"
+import { 订阅会话输入 } from "@/ai-session/send-to-session"
+import { 冲突文件版本, 记冲突文件变化 } from "@/project/conflict-file"
+
+let 当前路径 = "/server/s1/session/sess-a"
+const 导航记录: string[] = []
+let 导航实现: (路径: string) => void = (路径) => {
+  导航记录.push(路径)
+  当前路径 = 路径
+}
+const 监听调用: Array<Record<string, unknown>> = []
+let 捕获: ParentProps<WorkspaceEntryProps> | undefined
+let NewLayout: Component<ParentProps>
+
+beforeAll(async () => {
+  mock.module("@solidjs/router", () => ({
+    useLocation: () => ({
+      get pathname() {
+        return 当前路径
+      },
+    }),
+    useNavigate: () => (路径: string) => 导航实现(路径),
+  }))
+  mock.module("@/ai-assets/asset-catalog", () => ({
+    createAssetCatalog: () => ({ reload: () => {}, setPageSize: () => {} }),
+  }))
+  mock.module("@/ai-assets/categories", () => ({
+    createAssetCategories: () => ({ reload: () => {} }),
+  }))
+  mock.module("@/ai-assets/enable-state", () => ({
+    createProjectEnablement: () => ({ bind: () => {}, reload: () => {} }),
+  }))
+  mock.module("@/ai-assets/mcp-capability", () => ({
+    createMcpCapability: () => ({}),
+  }))
+  mock.module("@/ai-assets/preferences-api", () => ({
+    PAGE_SIZE_KEY: "pageSize",
+    createPreferencesApi: () => ({ read: async () => ({}), write: () => {} }),
+  }))
+  mock.module("@/ai-session/ai-session-slot", () => ({ AiSessionSlot: () => null }))
+  mock.module("@/ai-session/sidebar-sessions", () => ({ SidebarSessions: () => null }))
+  mock.module("@/components/debug-bar", () => ({ DebugBar: () => null }))
+  mock.module("@/components/help-button", () => ({ TabsInfoPopup: () => null }))
+  mock.module("@/components/titlebar", () => ({ Titlebar: () => null }))
+  mock.module("@/context/command", () => ({ useCommand: () => ({ trigger: () => {} }) }))
+  mock.module("@/context/layout", () => ({ useLayout: () => ({ route: () => ({ type: "home" }) }) }))
+  mock.module("@/context/platform", () => ({ usePlatform: () => ({}) }))
+  mock.module("@/governance/console-connected", () => ({
+    GovernanceConsoleConnected: (props: ParentProps) => props.children,
+  }))
+  mock.module("@/center/session-edits-wiring", () => ({
+    监听会话改过: (选项: Record<string, unknown>) => {
+      监听调用.push(选项)
+    },
+  }))
+  mock.module("@/components/settings-dialog", () => ({ useSettingsDialog: () => () => {} }))
+  mock.module("@/project/openhive-file-loader", () => ({ LOAD_PROJECT_FILE: async () => undefined }))
+  mock.module("@/project/openhive-file-saver", () => ({ SAVE_PROJECT_FILE: async () => ({ ok: true }) }))
+  mock.module("@/project/case-artifact-save", () => ({
+    createCaseArtifactSave: () => async () => ({ ok: true }),
+  }))
+  mock.module("@/project/case-materials-state", () => ({
+    createCaseMaterials: () => ({ bind: () => {} }),
+  }))
+  mock.module("@/center/case-detail-api", () => ({ createCaseDetailApi: () => ({}) }))
+  mock.module("@/project/project-data", () => ({ PROJECT_DATA: { list: () => [] } }))
+  mock.module("@/topbar/topbar-connected", () => ({ TopbarConnected: () => null }))
+  mock.module("@/topbar/titlebar-host", () => ({ useTitlebarHostMount: () => () => null }))
+  mock.module("@/utils/toast", () => ({
+    setV2Toast: () => {},
+    ToastRegion: () => null,
+    showToast: () => {},
+  }))
+  mock.module("@/workspace/workspace-entry", () => ({
+    WorkspaceEntry: (props: ParentProps<WorkspaceEntryProps>) => {
+      捕获 = props
+      return null
+    },
+  }))
+  const mod = (await import("./layout-new")) as { readonly default: Component<ParentProps> }
+  NewLayout = mod.default
+})
+
+let 卸载: (() => void) | undefined
+
+afterEach(() => {
+  卸载?.()
+  卸载 = undefined
+  document.body.innerHTML = ""
+  订阅会话输入(undefined)
+  当前路径 = "/server/s1/session/sess-a"
+  导航记录.length = 0
+  导航实现 = (路径) => {
+    导航记录.push(路径)
+    当前路径 = 路径
+  }
+  捕获 = undefined
+  监听调用.length = 0
+})
+
+function 挂布局() {
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  卸载 = render(() => <NewLayout />, host)
+  return host
+}
+
+describe("NewLayout 生产装配 · 冲突接线（FR-034、FR-045、FR-047）", () => {
+  test("FR-045：挂载即登记唯一的冲突事件消费，并只把根 .conflicts.json 回调交给监听", () => {
+    挂布局()
+    expect(监听调用.length).toBe(1)
+    expect(监听调用[0]?.冲突文件变化).toBe(记冲突文件变化)
+    const 起始 = 冲突文件版本()
+    ;(监听调用[0]?.冲突文件变化 as (路径: string) => void)(".conflicts.json")
+    expect(冲突文件版本()).toBe(起始 + 1)
+  })
+
+  test("FR-034：生产 NewLayout 注入的去会话在会话内替换、跨会话导航并预填目标会话", async () => {
+    const 写入: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 写入.push({ 文本, 方式 }))
+
+    挂布局()
+    expect(捕获 !== undefined).toBe(true)
+    const 去会话 = 捕获!.去会话
+    expect(typeof 去会话).toBe("function")
+
+    // 同会话：走「替换」写当前输入框，不导航。
+    去会话!("冲突 cf-1：我选 ① 以新为准", "sess-a")
+    expect(写入).toEqual([{ 文本: "冲突 cf-1：我选 ① 以新为准", 方式: "替换" }])
+    expect(导航记录).toEqual([])
+
+    // 跨会话：导航到目标会话地址，导航后右栏排空预填槽。
+    去会话!("冲突 cf-2：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）", "sess-b")
+    expect(导航记录).toEqual(["/server/s1/session/sess-b"])
+    await Promise.resolve()
+    expect(写入.length).toBe(2)
+    expect(写入[1]).toEqual({
+      文本: "冲突 cf-2：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）",
+      方式: "替换",
+    })
+  })
+})

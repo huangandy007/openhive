@@ -1,6 +1,7 @@
 import { createSignal } from "solid-js"
 import type { LoadFileContent } from "@/center/file-content"
 import { 案件伪路径 } from "@/center/case-route"
+import { currentProject } from "@/project/current-project"
 
 /**
  * `.conflicts.json` 的前端读取 / 校验 / 计数 / 路径 / 变更信号（026-Knowledge-Conflict）。
@@ -245,7 +246,10 @@ export async function 读取并解析冲突文件(
   projectId: string,
   读文件: LoadFileContent,
 ): Promise<冲突文件解析结果> {
-  void projectId
+  const 当前 = currentProject()?.id
+  if (当前 !== undefined && 当前 !== projectId) {
+    return { ok: false, reason: "missing_or_unreadable" }
+  }
   try {
     const 文件 = await 读文件(冲突文件名)
     if (文件 === undefined || 文件.type !== "text") {

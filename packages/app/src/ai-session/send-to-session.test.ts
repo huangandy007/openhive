@@ -276,6 +276,30 @@ describe("一次性待预填槽（FR-027：去会话处理跨会话预填）", (
     expect(收到).toEqual([])
   })
 
+  test("FR-027：异步路由切换（等待到达）⇒ 路径稍后到目标再以「替换」消费", async () => {
+    let 当前 = 会话页("ses-其他")
+    const 收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    登记待预填(文本, "ses-目标", () => 当前, true)
+    await 歇()
+    expect(收到, "目标路由尚未到达 ⇒ 一个字都不写").toEqual([])
+    当前 = 会话页("ses-目标")
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(收到).toEqual([{ 文本, 方式: "替换" }])
+  })
+
+  test("FR-027：等待到达有界 ⇒ 超时后清槽，不再向后续会话补发", async () => {
+    const 收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    登记待预填(文本, "ses-目标", () => 会话页("ses-其他"), true)
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    expect(收到).toEqual([])
+
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    await 歇()
+    expect(收到, "超时清槽后新订阅也不该补发").toEqual([])
+  })
+
   test("FR-027：没有登记槽时，订阅不主动写入且默认发送仍是「追加」", async () => {
     const 收到: Array<{ 文本: string; 方式: string }> = []
     订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))

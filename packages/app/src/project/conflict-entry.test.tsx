@@ -5,6 +5,11 @@ import type { JSX } from "solid-js"
 import type { 内核技能 } from "@/ai-assets/enable-api"
 import type { LoadFileContent } from "@/center/file-content"
 import { ConflictEntry, 冲突段已启用 } from "./conflict-entry"
+import { CaseAlertEntryConnected } from "./case-alert-entry-connected"
+import type { CaseAlertsApi, 提醒行 } from "./case-alerts-api"
+import { CenterTabsProvider } from "@/center/tab-context"
+import type { ProjectEnablement } from "@/ai-assets/enable-state"
+import { setCurrentProject } from "./current-project"
 import { 记冲突文件变化, type 冲突记录 } from "./conflict-file"
 
 /**
@@ -19,6 +24,7 @@ import { 记冲突文件变化, type 冲突记录 } from "./conflict-file"
 const 挂载清理: Array<() => void> = []
 afterEach(() => {
   while (挂载清理.length > 0) 挂载清理.pop()!()
+  setCurrentProject(undefined)
   Reflect.deleteProperty(document, "visibilityState")
   document.body.innerHTML = ""
 })
@@ -552,5 +558,59 @@ describe("ConflictEntry · 变化重读、焦点兜底与竞态作废（FR-045�
     } finally {
       账.还原()
     }
+  })
+})
+
+describe("横带冲突提示段（FR-024）", () => {
+  test("FR-024：复用现有提醒横带同位置并列显示「新提醒 N 条」与「冲突提示 N」", async () => {
+    const 未读: 提醒行 = {
+      id: "al-1",
+      rule_id: "资金对称",
+      标题: "张三 短期资金进出高度对称",
+      内容: "出 2 笔、入 2 笔",
+      事实: null,
+      created_at: 1,
+      read_at: null,
+      handled_at: null,
+    }
+    const api: CaseAlertsApi = {
+      list: async () => ({ kind: "ok", value: [未读] }),
+      refresh: async () => ({ kind: "ok", value: { 新建: 1, 提醒: [未读] } }),
+      markRead: async () => ({ kind: "ok", value: { 已读: 1 } }),
+    }
+    const enablement: Pick<ProjectEnablement, "skills"> = {
+      skills: () => [{ name: "专案内勤", location: "skills/专案内勤/SKILL.md" }],
+    }
+    setCurrentProject({ id: "case-001", name: "横带项目" })
+    const host = 挂(() => (
+      <CenterTabsProvider initialModule="project">
+        <CaseAlertEntryConnected
+          api={api}
+          enablement={enablement}
+          读文件={文本读(冲突文件([记录({ id: 编号(1) }), 记录({ id: 编号(2) })]))}
+        />
+      </CenterTabsProvider>
+    ))
+    await 等(
+      () =>
+        host.querySelector("[data-slot='case-alert-count']") !== null &&
+        host.querySelector("[data-slot='case-conflict-entry']") !== null,
+    )
+    expect(document.body.contains(host)).toBe(true)
+    const 提醒 = host.querySelector<HTMLElement>("[data-slot='case-alert-entry']")!
+    const 冲突 = host.querySelector<HTMLElement>("[data-slot='case-conflict-entry']")!
+    expect(提醒.tagName).toBe("BUTTON")
+    expect(冲突.tagName).toBe("BUTTON")
+    expect(提醒.textContent).toBe("新提醒 1 条")
+    expect(冲突.textContent).toBe("冲突提示 2")
+    expect(提醒.parentElement !== null).toBe(true)
+    expect(提醒.parentElement === 冲突.parentElement).toBe(true)
+    const 容器 = 提醒.parentElement!
+    expect(类集(容器).includes("flex")).toBe(true)
+    expect(类集(容器).includes("border-b")).toBe(true)
+    expect(类集(容器).includes("px-3")).toBe(true)
+    expect(类集(容器).includes("py-1")).toBe(true)
+    expect(类集(提醒).includes("border-b")).toBe(false)
+    expect(类集(冲突).includes("border-b")).toBe(false)
   })
 })

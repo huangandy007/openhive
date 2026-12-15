@@ -762,6 +762,28 @@ describe("冲突清单 · 创建去会话 工厂（FR-027 修复轮 1）", () =>
     expect(收到).toEqual([{ 文本: 提醒句(编号(1)), 方式: "替换" }])
   })
 
+  test("FR-027：默认依赖跨会话 ⇒ 异步路由切换后仍以「替换」送达", async () => {
+    let 当前 = 会话页("ses-当前")
+    const 收到: Array<{ 文本: string; 方式: string }> = []
+    订阅会话输入((文本, 方式) => 收到.push({ 文本, 方式 }))
+    const 去会话 = 创建去会话({
+      取当前路径: () => 当前,
+      导航: (路径) => {
+        setTimeout(() => {
+          当前 = 路径
+        }, 20)
+      },
+      提示: (信息) => {
+        throw new Error(`不该提示：${信息}`)
+      },
+    })
+    去会话(提醒句(编号(1)), "ses-目标")
+    await 歇()
+    expect(收到, "路由尚未切换 ⇒ 不写").toEqual([])
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(收到).toEqual([{ 文本: 提醒句(编号(1)), 方式: "替换" }])
+  })
+
   test("FR-027：默认提示 ⇒ 无会话发送失败时走真 toast", async () => {
     挂(() => <ToastRegion v2={false} />)
     const 去会话 = 创建去会话({ 取当前路径: () => "/", 导航: () => {} })
@@ -983,6 +1005,44 @@ describe("冲突清单 · 变化重读、焦点兜底与竞态作废（FR-045、
       expect(请求们).toEqual([])
     } finally {
       globalThis.fetch = 原fetch
+    }
+  })
+})
+
+describe("冲突清单 · 不妨碍当前流程（FR-028）", () => {
+  test("FR-028：展示与选择冲突项不调用 alert/confirm/prompt 弹窗打断", async () => {
+    const 计数 = { alert: 0, confirm: 0, prompt: 0 }
+    const 原告警 = window.alert
+    const 原确认 = window.confirm
+    const 原输入 = window.prompt
+    window.alert = ((..._参数: Parameters<typeof window.alert>) => {
+      计数.alert += 1
+    }) as typeof window.alert
+    window.confirm = ((..._参数: Parameters<typeof window.confirm>) => {
+      计数.confirm += 1
+      return true
+    }) as typeof window.confirm
+    window.prompt = ((..._参数: Parameters<typeof window.prompt>) => {
+      计数.prompt += 1
+      return null
+    }) as typeof window.prompt
+    try {
+      const host = 挂清单({ 读文件: 文本读(冲突文件([记录({ id: 编号(1) })])) })
+      await 等(() => 组内行号(host, "待处理").length === 1)
+      expect(document.body.contains(host)).toBe(true)
+      选项元素(行(host, 编号(1)))[0]?.click()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(计数).toEqual({ alert: 0, confirm: 0, prompt: 0 })
+      expect(选项元素(行(host, 编号(1))).map((按钮) => 按钮.getAttribute("data-selected"))).toEqual([
+        "true",
+        "false",
+        "false",
+        "false",
+      ])
+    } finally {
+      window.alert = 原告警
+      window.confirm = 原确认
+      window.prompt = 原输入
     }
   })
 })
