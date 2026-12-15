@@ -1,4 +1,4 @@
-"""个人业务知识库知识冲突 CLI（feat 026，T010 ``check`` 候选期 + 判定期）。
+"""个人业务知识库知识冲突 CLI（feat 026，T010 ``check`` + T011 ``resolve``）。
 
 本文件实现 ``conflicts.py check``：
 - 无 ``--judgments``：只从 KB 的 ``台账.tsv`` live 行、``wiki/`` 页与必要时
@@ -8,16 +8,24 @@
   经 T009 的 ``write_conflict_file`` 单次 journal 事务持久化 ``.conflicts.json``，
   输出 ``session_block`` / 无冲突回执 / 固定失败短语。
 
+本文件同时实现 ``conflicts.py resolve``：
+- 四选项裁决（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突），支持
+  ``--id`` 批量与 ``--all-pending``（仅 ①），状态迁移与幂等按数据模型；
+- 经 T009 的 ``commit_conflict_with_log`` 在**一次 journal 事务**内更新
+  ``.conflicts.json``、``log.md`` 与（仅 KB + ①）旧 wiki 页 ``## 不同说法``；
+- ②/③ 不把结论写入页面；④ 仅留审计与指纹；失败整批零写，提交失败退出 4。
+
 权威序：``raw/ > wiki/ > 工作区/``；``工作区/`` 草稿与台账已删除行不作既定
 结论。口径全部读本 skill 的 ``lib/conflict_definition.json`` 薄副本；零 LLM、
-零网络、只用 Python 标准库与 KB ``lib``。``resolve`` 由 T011 实现，本文件不
-提前注册该子命令。
+零网络、只用 Python 标准库与 KB ``lib``。
 
 契约见 ``docs/superpowers/specs/026-knowledge-conflict/contracts/conflict-cli.md``
 与 ``contracts/conflict-json.md``、``data-model.md``。
 """
 
 import argparse
+import copy
+import datetime
 import hashlib
 import json
 import os
@@ -62,6 +70,25 @@ _ALIAS_SPLIT_RE = re.compile(r"[,，、;；/\s]+")
 _CJK_RE = re.compile(r"[㐀-䶿一-鿿豈-﫿]")
 _ASCII_ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _ACTIVE_DEFINITION = None
+_RESOLVE_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_RESOLVE_LOG_TRANSLATION = {
+    ord(char): " "
+    for char in (
+        chr(10),
+        chr(13),
+        chr(11),
+        chr(12),
+        chr(0x1C),
+        chr(0x1D),
+        chr(0x1E),
+        chr(0x85),
+        chr(0x2028),
+        chr(0x2029),
+    )
+}
+_PAGE_SECTION_TITLE = "不同说法"
+_PAGE_ANCHOR_TITLES = ("待核实", "待解问题")
+_HEADING_RE = re.compile(r"^##[ \t]+(.+?)[ \t]*$")
 
 _OPERATION_LABELS = {
     "register_docs": "登记文档确认",
@@ -140,6 +167,18 @@ def _build_parser():
     check.add_argument("--operator")
     check.add_argument("--session-id", dest="session_id")
     check.add_argument("--json", action="store_true")
+    resolve = subparsers.add_parser("resolve")
+    resolve.add_argument("--root", required=True)
+    resolve.add_argument("--id", dest="ids", action="append")
+    resolve.add_argument("--all-pending", dest="all_pending", action="store_true")
+    resolve.add_argument("--choice", required=True)
+    resolve.add_argument("--note")
+    resolve.add_argument("--date")
+    resolve.add_argument("--page")
+    resolve.add_argument("--dry-run", action="store_true")
+    resolve.add_argument("--project")
+    resolve.add_argument("--operator")
+    resolve.add_argument("--json", action="store_true")
     return parser
 
 
@@ -1723,12 +1762,519 @@ def _run_check_loaded(args, definition):
     return _emit_success(data)
 
 
+# --------------------------------------------------------------------------- #
+# resolve 入口（T011）
+# --------------------------------------------------------------------------- #
+
+
+def _resolve_cli_request(args, definition):
+    ids = list(args.ids or [])
+    if args.all_pending and ids:
+        raise ConflictCliError(
+            "invalid_arguments",
+            "`--id` 与 `--all-pending` 互斥，必须且只能选一种",
+            exit_code=2,
+        )
+    if not args.all_pending and not ids:
+        raise ConflictCliError(
+            "invalid_arguments",
+            "必须提供至少一个 `--id` 或 `--all-pending`",
+            exit_code=2,
+        )
+    for value in ids:
+        if not isinstance(value, str) or not value.strip():
+            raise ConflictCliError(
+                "invalid_arguments",
+                "`--id` 必须是非空字符串：%r" % (value,),
+                exit_code=2,
+            )
+    choices = [
+        item["key"] for item in definition["storage"]["choices"]
+    ]
+    if not isinstance(args.choice, str) or args.choice not in choices:
+        raise ConflictCliError(
+            "invalid_choice",
+            "非法选项：%r（允许：%s）" % (args.choice, "、".join(choices)),
+            exit_code=1,
+        )
+    if args.all_pending and args.choice != "以新为准":
+        raise ConflictCliError(
+            "batch_choice_not_allowed",
+            "`--all-pending` 仅允许选择「以新为准」，得到：%r"
+            % (args.choice,),
+            exit_code=1,
+        )
+    if args.date is None:
+        date_value = datetime.date.today().isoformat()
+    else:
+        date_value = args.date
+        if not isinstance(date_value, str) or not _RESOLVE_DATE_RE.match(
+            date_value
+        ):
+            raise ConflictCliError(
+                "invalid_arguments",
+                "`--date` 必须是 YYYY-MM-DD：%r" % (date_value,),
+                exit_code=2,
+            )
+        try:
+            datetime.date.fromisoformat(date_value)
+        except ValueError:
+            raise ConflictCliError(
+                "invalid_arguments",
+                "`--date` 不是合法日期：%r" % (date_value,),
+                exit_code=2,
+            )
+    return ids, date_value
+
+
+def _plan_resolve(records, ids, all_pending, choice, resolution):
+    by_id = {record["id"]: (index, record) for index, record in enumerate(records)}
+    targets = []
+    if all_pending:
+        targets = sorted(
+            (
+                (index, record)
+                for index, record in enumerate(records)
+                if record["status"] in ("待处理", "待核实")
+            ),
+            key=lambda pair: pair[1]["id"],
+        )
+    else:
+        seen = set()
+        for record_id in ids:
+            if record_id in seen:
+                continue
+            seen.add(record_id)
+            entry = by_id.get(record_id)
+            if entry is None:
+                raise ConflictCliError(
+                    "conflict_not_found",
+                    "冲突记录不存在：%s" % record_id,
+                    exit_code=1,
+                )
+            targets.append(entry)
+
+    updated = list(records)
+    resolved_entries = []
+    unchanged_ids = []
+    changed_records = []
+    for index, record in targets:
+        status = record["status"]
+        existing = record.get("resolution")
+        current_choice = (
+            existing.get("choice") if isinstance(existing, dict) else None
+        )
+        if status == "已处理":
+            if current_choice == choice:
+                unchanged_ids.append(record["id"])
+                continue
+            raise ConflictCliError(
+                "conflict_already_resolved",
+                "冲突 %s 已处理为「%s」，不能改选「%s」"
+                % (record["id"], current_choice, choice),
+                exit_code=1,
+            )
+        if status == "待核实" and choice == "暂存待核实":
+            unchanged_ids.append(record["id"])
+            continue
+        new_status = "待核实" if choice == "暂存待核实" else "已处理"
+        new_record = copy.deepcopy(record)
+        new_record["status"] = new_status
+        new_record["resolution"] = dict(resolution)
+        updated[index] = new_record
+        resolved_entries.append(
+            {"id": new_record["id"], "status": new_status, "changed": True}
+        )
+        changed_records.append(new_record)
+    return updated, resolved_entries, unchanged_ids, changed_records
+
+
+def _resolve_log_line(record, resolution):
+    new_side = record["new_side"]
+    old_side = record["old_side"]
+    evidence = "、".join(record.get("evidence") or []) or "无"
+    note = resolution.get("note") or ""
+    if not note.strip():
+        note = "无"
+    line = (
+        "冲突 %s 裁决：%s（双方：本次「%s」 / 已有「%s」）；"
+        "日期：%s；依据：%s；操作人：%s；备注：%s"
+    ) % (
+        record["id"],
+        resolution["choice"],
+        new_side["quote"],
+        old_side["quote"],
+        resolution["date"],
+        evidence,
+        resolution["operator"],
+        note,
+    )
+    return line.translate(_RESOLVE_LOG_TRANSLATION).strip()
+
+
+def _page_invalid_error(message):
+    return ConflictCliError("page_invalid", message, exit_code=1)
+
+
+def _validate_explicit_page(value, root_real):
+    if not isinstance(value, str):
+        raise _page_invalid_error("页面路径必须是字符串：%r" % (value,))
+    if "\x00" in value:
+        raise _page_invalid_error("页面路径不得包含 NUL 字符")
+    if not value.strip() or value != value.strip():
+        raise _page_invalid_error("页面路径必须是非空且无首尾空白的字符串")
+    if "\\" in value:
+        raise _page_invalid_error("页面路径必须使用 / 分隔：%r" % (value,))
+    if value.startswith("/") or _DRIVE_RE.match(value):
+        raise _page_invalid_error("页面路径必须是项目内相对路径：%r" % (value,))
+    if ".." in value.split("/"):
+        raise _page_invalid_error("页面路径不得包含 .. 段：%r" % (value,))
+    if not value.endswith(".md"):
+        raise _page_invalid_error("页面路径必须是 .md 文件：%r" % (value,))
+    try:
+        resolved = fsops.resolve_within(root_real, value)
+    except (fsops.OutsideRoot, ValueError, OSError, TypeError) as exc:
+        raise _page_invalid_error(
+            "页面路径非法或越出项目根：%r（%s）" % (value, exc)
+        )
+    try:
+        relative = os.path.relpath(resolved, root_real).replace("\\", "/")
+    except ValueError as exc:
+        raise _page_invalid_error("页面路径无法解析：%r（%s）" % (value, exc))
+    if (
+        not relative
+        or relative in (".", "..")
+        or relative.startswith("../")
+        or not relative.startswith("wiki/")
+        or not relative.endswith(".md")
+    ):
+        raise _page_invalid_error(
+            "页面路径必须是根内 wiki/ 下存在的 .md：%r" % (value,)
+        )
+    if not os.path.isfile(resolved):
+        raise _page_invalid_error("页面不存在或不是普通文件：%r" % (value,))
+    return relative
+
+
+def _default_page_path(record, root_real):
+    old_path = record["old_side"]["path"]
+    if not isinstance(old_path, str) or "\x00" in old_path:
+        return None
+    if "\\" in old_path or old_path.startswith("/") or _DRIVE_RE.match(old_path):
+        return None
+    if ".." in old_path.split("/"):
+        return None
+    normalized = os.path.normpath(old_path).replace("\\", "/")
+    if not normalized.startswith("wiki/") or not normalized.endswith(".md"):
+        return None
+    try:
+        resolved = fsops.resolve_within(root_real, old_path)
+    except (fsops.OutsideRoot, ValueError, OSError, TypeError):
+        return None
+    try:
+        relative = os.path.relpath(resolved, root_real).replace("\\", "/")
+    except ValueError:
+        return None
+    if not relative.startswith("wiki/") or not relative.endswith(".md"):
+        return None
+    if not os.path.isfile(resolved):
+        return None
+    return relative
+
+
+def _read_page_text_for_resolve(relative, root_real):
+    path = os.path.join(root_real, *relative.split("/"))
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError as exc:
+        raise ConflictCliError(
+            "commit_failed",
+            "读取页面 %s 失败：%s" % (relative, exc),
+            exit_code=4,
+        )
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ConflictCliError(
+            "commit_failed",
+            "页面 %s 不是合法 UTF-8：%s" % (relative, exc),
+            exit_code=4,
+        )
+
+
+def _heading_title(line):
+    match = _HEADING_RE.match(line)
+    if match is None:
+        return None
+    return match.group(1).strip()
+
+
+def _blocked_line_indices(text):
+    try:
+        parsed = blocks.parse_blocks(text)
+    except blocks.BlockError as exc:
+        raise _page_invalid_error("页面托管块语法错误：%s" % exc)
+    blocked = set()
+    for block in parsed:
+        for index in range(block.begin_line, block.end_line + 1):
+            blocked.add(index)
+    return blocked
+
+
+def _detect_newline(text):
+    if "\r\n" in text:
+        return "\r\n"
+    if "\r" in text and "\n" not in text:
+        return "\r"
+    return "\n"
+
+
+def _prepend_separator(prefix, newline):
+    if not prefix:
+        return ""
+    if not (prefix.endswith("\n") or prefix.endswith("\r")):
+        return newline + newline
+    if (
+        prefix.endswith(newline + newline)
+        or prefix.endswith("\n\n")
+        or prefix.endswith("\r\n\r\n")
+        or prefix.endswith("\r\r")
+    ):
+        return ""
+    return newline
+
+
+def _sanitize_page_field(value):
+    return str(value).translate(_RESOLVE_LOG_TRANSLATION).strip()
+
+
+def _resolve_wiki_entry(record, resolution):
+    old_side = record["old_side"]
+    evidence = "、".join(record.get("evidence") or []) or "无"
+    note = _sanitize_page_field(resolution.get("note") or "")
+    reason = note if note else "以新为准"
+    lines = [
+        "- 之前的说法：「%s」（出处：%s#%s）"
+        % (
+            _sanitize_page_field(old_side["quote"]),
+            _sanitize_page_field(old_side["path"]),
+            _sanitize_page_field(old_side["location"]),
+        ),
+        "  - 为什么改了：%s" % reason,
+        "  - 依据：%s；冲突编号：%s"
+        % (_sanitize_page_field(evidence), record["id"]),
+        "  - 已被取代（冲突 %s，%s）" % (record["id"], resolution["date"]),
+    ]
+    return "\n".join(lines)
+
+
+def _render_entry_block(entries, newline):
+    rendered = []
+    for entry in entries:
+        normalized = (
+            entry.replace("\r\n", "\n").replace("\r", "\n")
+        )
+        rendered.append(normalized.replace("\n", newline))
+    return (newline + newline).join(rendered)
+
+
+def _update_wiki_text(existing_text, entries):
+    """在 ``## 不同说法`` 节内追加条目；返回 ``(new_text, changed)``。
+
+    ``entries`` 为 ``[(conflict_id, entry_text), ...]``。沿用 ``blocks.py``
+    托管块行范围：不把托管块内的 ``##`` 当节标题，也不在托管块内插入。
+    """
+    ignored = set(_blocked_line_indices(existing_text))
+    plain_lines = existing_text.splitlines()
+    raw_lines = existing_text.splitlines(keepends=True)
+    newline = _detect_newline(existing_text)
+    if plain_lines and plain_lines[0].lstrip("﻿").strip() == "---":
+        for index in range(1, len(plain_lines)):
+            if plain_lines[index] == "---":
+                ignored.update(range(index + 1))
+                break
+    heading_index = None
+    for index, line in enumerate(plain_lines):
+        if index in ignored:
+            continue
+        if _heading_title(line) == _PAGE_SECTION_TITLE:
+            heading_index = index
+            break
+
+    if heading_index is not None:
+        section_end = len(plain_lines)
+        for index in range(heading_index + 1, len(plain_lines)):
+            if index in ignored:
+                continue
+            if _heading_title(plain_lines[index]) is not None:
+                section_end = index
+                break
+        section_text = "\n".join(plain_lines[heading_index + 1:section_end])
+        pending = []
+        seen = set()
+        for conflict_id, entry in entries:
+            if conflict_id in seen or conflict_id in section_text:
+                continue
+            seen.add(conflict_id)
+            pending.append(entry)
+        if not pending:
+            return existing_text, False
+        insertion = section_end
+        prefix = "".join(raw_lines[:insertion])
+        suffix = "".join(raw_lines[insertion:])
+        chunk = _prepend_separator(prefix, newline)
+        chunk += _render_entry_block(pending, newline) + newline
+        if suffix:
+            chunk += newline
+        return prefix + chunk + suffix, True
+
+    anchor_index = None
+    for index, line in enumerate(plain_lines):
+        if index in ignored:
+            continue
+        if _heading_title(line) in _PAGE_ANCHOR_TITLES:
+            anchor_index = index
+            break
+    insertion = anchor_index if anchor_index is not None else len(plain_lines)
+    prefix = "".join(raw_lines[:insertion])
+    suffix = "".join(raw_lines[insertion:])
+    pending = []
+    seen = set()
+    for conflict_id, entry in entries:
+        if conflict_id in seen:
+            continue
+        seen.add(conflict_id)
+        pending.append(entry)
+    if not pending:
+        return existing_text, False
+    chunk = _prepend_separator(prefix, newline)
+    chunk += "## %s" % _PAGE_SECTION_TITLE + newline + newline
+    chunk += _render_entry_block(pending, newline) + newline
+    if suffix:
+        chunk += newline
+    return prefix + chunk + suffix, True
+
+
+def _build_page_updates(changed_records, resolution, explicit_page, root_real):
+    if resolution["choice"] != "以新为准":
+        return [], None
+    groups = {}
+    order = []
+    for record in changed_records:
+        target = (
+            explicit_page
+            if explicit_page is not None
+            else _default_page_path(record, root_real)
+        )
+        if not target:
+            continue
+        if target not in groups:
+            groups[target] = []
+            order.append(target)
+        groups[target].append(record)
+    page_updates = []
+    page_updated = None
+    for relative in order:
+        existing = _read_page_text_for_resolve(relative, root_real)
+        entries = [
+            (record["id"], _resolve_wiki_entry(record, resolution))
+            for record in groups[relative]
+        ]
+        new_text, did_change = _update_wiki_text(existing, entries)
+        if not did_change:
+            continue
+        page_updates.append((relative, new_text))
+        if page_updated is None:
+            page_updated = relative
+    return page_updates, page_updated
+
+
+def _run_resolve(args):
+    definition = conflict_store.load_definition()
+    ids, date_value = _resolve_cli_request(args, definition)
+    conflict_file = conflict_store.read_conflict_file(
+        args.root, project=args.project, definition=definition
+    )
+    if not conflict_file.exists:
+        raise ConflictCliError(
+            "conflicts_not_found",
+            "冲突文件不存在：%s；请先执行 conflicts.py check 创建"
+            % conflict_file.path,
+            exit_code=1,
+        )
+    root_real = os.path.realpath(args.root)
+    explicit_page = (
+        _validate_explicit_page(args.page, root_real)
+        if args.page is not None
+        else None
+    )
+    operator = conflict_store.resolve_operator(args.operator)
+    resolution = {
+        "choice": args.choice,
+        "date": date_value,
+        "operator": operator,
+        "note": args.note if args.note is not None else "",
+    }
+    (
+        updated,
+        resolved_entries,
+        unchanged_ids,
+        changed_records,
+    ) = _plan_resolve(
+        conflict_file.records,
+        ids,
+        args.all_pending,
+        args.choice,
+        resolution,
+    )
+    changed = bool(changed_records)
+    page_updated = None
+    if changed:
+        page_updates, page_updated = _build_page_updates(
+            changed_records, resolution, explicit_page, root_real
+        )
+        new_data = {
+            "version": conflict_file.version,
+            "project": conflict_file.project,
+            "records": updated,
+        }
+        log_lines = [
+            _resolve_log_line(record, resolution)
+            for record in changed_records
+        ]
+        conflict_store.commit_conflict_with_log(
+            args.root,
+            new_data,
+            log_date=date_value,
+            log_lines=log_lines,
+            page_updates=page_updates,
+            project=conflict_file.project,
+            definition=definition,
+            dry_run=bool(args.dry_run),
+        )
+    data = {
+        "dry_run": bool(args.dry_run),
+        "changed": changed,
+        "choice": args.choice,
+        "date": date_value,
+        "operator": operator,
+        "resolved": resolved_entries,
+        "unchanged": unchanged_ids,
+        "log_appended": changed,
+        "page_updated": page_updated,
+    }
+    return _emit_success(data)
+
+
 def main(argv=None):
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
         if args.command == "check":
             return _run_check(args)
+        if args.command == "resolve":
+            return _run_resolve(args)
         raise ConflictCliError(
             "unknown_operation", "未知子命令：%r" % args.command, exit_code=2
         )
