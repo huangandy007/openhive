@@ -10,8 +10,10 @@
 ``contracts/conflict-json.md``。只依赖 Python 标准库。
 """
 
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 import re
@@ -1410,6 +1412,542 @@ class AtomicWriteCommitTest(ConflictStoreTestCase):
                 self.assertEqual(self.read_bytes(json_path), old_json_bytes)
                 self.assertEqual(self.read_bytes(log_path), old_log_bytes)
                 self.assertEqual([], self.temp_entries())
+
+
+class ConflictsCliCandidatesTest(unittest.TestCase):
+    """feat 026，T004：``conflicts.py check`` 无 judgments 的候选抽取模式。
+
+    覆盖：零 LLM/纯规则实体锚点匹配、权威序（结构化台账 > 已定稿结论文档 >
+    材料原文只读）、硬属性机械差异直接定级、语义候选、空/坏输入错误信封与
+    退出码、重跑确定性、``--dry-run``/候选期零写入。
+    """
+
+    P_LEDGER = "专案协同/06-人员与组织/00-人员台账.md"
+    A_LEDGER = "研判/00-研判索引.md"
+    Z_LEDGER = "摘录/00-材料摘录台账.md"
+    P_HEADER = ("P编号", "姓名", "别名", "身份", "角色/层级", "单位/组织", "状态", "关联L/E", "对象页", "备注")
+    A_HEADER = ("A编号", "日期", "主题/问题", "输入E/F/A", "推理摘要", "结论（事实说明什么）", "新线索L", "置信度", "状态", "产出/下一步", "复核人")
+    Z_HEADER = ("摘录号", "M编号", "材料类型", "时间", "主体", "要点（事实）", "原文定位", "可作证据", "状态")
+    P_ROW = "| P001 | 张三 | 三哥 | 嫌疑人 | 主犯 | 某公司 | 在逃 | E001 | 02-人员档案/P001-张三.md | 身份证号 110101199001011234（未实名核验） |"
+    NEW_PATH = "专案协同/07-抓捕筹备/05-人员研判报告.md"
+    ENVELOPE_KEYS = {"ok", "code", "message", "data", "warnings", "errors"}
+    DATA_KEYS = {"mode", "dry_run", "project", "operation", "compared_count", "candidates"}
+    CANDIDATE_KEYS = {"candidate_id", "anchor", "attribute", "mode", "new_side", "old_side", "evidence", "hard"}
+    FIXED_PREFIX = "本次未完成冲突比对"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self.tmp.name, "case-2026-001")
+        os.makedirs(self.root)
+        self.write_ledger(self.P_LEDGER, self.P_HEADER, [self.P_ROW])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # ---------- helpers ----------
+
+    def _module(self):
+        from scripts import conflicts
+
+        return conflicts
+
+    def write_text(self, rel_path, text):
+        path = os.path.join(self.root, rel_path)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with io.open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return path
+
+    def write_ledger(self, rel_path, header, rows):
+        lines = ["| " + " | ".join(header) + " |", "|" + "|".join(["---"] * len(header)) + "|"]
+        lines.extend(rows)
+        return self.write_text(rel_path, "\n".join(lines) + "\n")
+
+    def write_json_input(self, payload, name="input.json"):
+        path = os.path.join(self.tmp.name, name)
+        with io.open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        return path
+
+    def item(
+        self,
+        anchor_kind="person",
+        anchor_id="P001",
+        attribute="身份",
+        quote="张三（P001）身份为群众",
+        path=None,
+        location="结论",
+        facts=None,
+        evidence=None,
+    ):
+        return {
+            "anchor": {"kind": anchor_kind, "id": anchor_id},
+            "attribute": attribute,
+            "side": {"path": path or self.NEW_PATH, "location": location, "quote": quote},
+            "facts": {} if facts is None else facts,
+            "evidence": ["Z-017", "M-023"] if evidence is None else evidence,
+        }
+
+    def run_cli(self, argv):
+        conflicts = self._module()
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = conflicts.main(argv)
+        raw = out.getvalue()
+        payload = json.loads(raw)
+        return code, payload, raw, err.getvalue()
+
+    def run_check(self, items, operation="person_report", extra=None, input_path=None):
+        payload = {"items": items}
+        path = input_path or self.write_json_input(payload)
+        argv = ["check", "--root", self.root, "--operation", operation, "--input", path]
+        if extra:
+            argv.extend(extra)
+        return self.run_cli(argv)
+
+    def snapshot(self):
+        result = {}
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames.sort()
+            for name in sorted(filenames):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, self.root).replace("\\", "/")
+                with io.open(full, "rb") as handle:
+                    result[rel] = hashlib.sha256(handle.read()).hexdigest()
+        return result
+
+    def conflicts_path(self):
+        return os.path.join(self.root, ".conflicts.json")
+
+    def assert_envelope(self, payload):
+        self.assertEqual(set(payload.keys()), self.ENVELOPE_KEYS)
+        self.assertIsInstance(payload["ok"], bool)
+        self.assertIsInstance(payload["code"], str)
+        self.assertIsInstance(payload["message"], str)
+        self.assertIsInstance(payload["data"], dict)
+        self.assertIsInstance(payload["warnings"], list)
+        self.assertIsInstance(payload["errors"], list)
+
+    def assert_failure(self, code, payload, raw, expected_exit, expected_code):
+        self.assertEqual(code, expected_exit)
+        self.assert_envelope(payload)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], expected_code)
+        self.assertTrue(payload["message"].startswith(self.FIXED_PREFIX), payload["message"])
+        self.assertEqual({}, payload["data"])
+        self.assertTrue(raw.lstrip().startswith("{"))
+
+    # ---------- candidates / extraction / grading ----------
+
+    def test_t004_empty_items_returns_candidates_and_zero_write(self):
+        before = self.snapshot()
+        code, payload, raw, _ = self.run_check([])
+        self.assertEqual(code, 0)
+        self.assert_envelope(payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["code"], "ok")
+        self.assertEqual(payload["message"], "")
+        self.assertEqual(set(payload["data"].keys()), self.DATA_KEYS)
+        self.assertEqual(
+            payload["data"],
+            {
+                "mode": "candidates",
+                "dry_run": False,
+                "project": "case-2026-001",
+                "operation": "person_report",
+                "compared_count": 0,
+                "candidates": [],
+            },
+        )
+        self.assertEqual([], payload["warnings"])
+        self.assertEqual([], payload["errors"])
+        self.assertFalse(os.path.exists(self.conflicts_path()))
+        self.assertEqual(before, self.snapshot())
+        self.assertIn('"mode": "candidates"', raw)
+        self.assertNotIn("file_created", payload["data"])
+
+    def test_t004_person_hard_conflict_direct_grading_and_utf8_output(self):
+        item = self.item(
+            anchor_kind="person",
+            anchor_id="P001",
+            attribute="身份",
+            quote="张三（P001）身份为群众",
+            facts={"身份": "群众"},
+        )
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0)
+        self.assert_envelope(payload)
+        self.assertTrue(payload["ok"])
+        data = payload["data"]
+        self.assertEqual(data["mode"], "candidates")
+        self.assertEqual(data["compared_count"], 1)
+        self.assertEqual(len(data["candidates"]), 1)
+        candidate = data["candidates"][0]
+        self.assertEqual(set(candidate.keys()), self.CANDIDATE_KEYS)
+        self.assertRegex(candidate["candidate_id"], r"^cp-[0-9a-f]{16}$")
+        self.assertEqual(candidate["anchor"], {"kind": "person", "id": "P001"})
+        self.assertEqual(candidate["attribute"], "身份")
+        self.assertEqual(candidate["mode"], "hard")
+        self.assertEqual(candidate["new_side"], item["side"])
+        self.assertEqual(
+            candidate["old_side"],
+            {
+                "path": self.P_LEDGER,
+                "location": "P001",
+                "quote": self.P_ROW,
+            },
+        )
+        self.assertEqual(candidate["evidence"], ["Z-017", "M-023"])
+        self.assertEqual(set(candidate["hard"].keys()), {"type", "confidence", "reason"})
+        self.assertEqual(candidate["hard"]["type"], "硬冲突")
+        self.assertEqual(candidate["hard"]["confidence"], "须处理")
+        self.assertIn("身份", candidate["hard"]["reason"])
+        self.assertIn("群众", candidate["hard"]["reason"])
+        self.assertIn("嫌疑人", candidate["hard"]["reason"])
+        self.assertIn("硬冲突", raw)
+        self.assertNotIn("\\u786c", raw)
+        self.assertFalse(os.path.exists(self.conflicts_path()))
+
+    def test_t004_status_mechanical_mismatch_is_hard(self):
+        item = self.item(attribute="状态", quote="张三已到案", facts={"状态": "已到案"})
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0)
+        candidate = payload["data"]["candidates"][0]
+        self.assertEqual(candidate["attribute"], "状态")
+        self.assertEqual(candidate["mode"], "hard")
+        self.assertEqual(candidate["hard"]["type"], "硬冲突")
+        self.assertIn("在逃", candidate["hard"]["reason"])
+        self.assertIn("已到案", candidate["hard"]["reason"])
+
+    def test_t004_conclusion_like_status_is_semantic_candidate(self):
+        # 契约示例：attribute=状态、facts.状态=不涉案 表达的是结论，不是受控结构化状态值。
+        item = self.item(
+            attribute="状态",
+            quote="张三（P001）不涉案",
+            facts={"状态": "不涉案"},
+        )
+        code, payload, raw, _ = self.run_check([item])
+        self.assertEqual(code, 0)
+        candidates = payload["data"]["candidates"]
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate["attribute"], "状态")
+        self.assertEqual(candidate["mode"], "semantic")
+        self.assertIsNone(candidate["hard"])
+        self.assertEqual(candidate["old_side"]["path"], self.P_LEDGER)
+        self.assertEqual(candidate["old_side"]["location"], "P001")
+        self.assertIsNone(candidate["hard"])
+
+    def test_t004_same_anchor_multiple_attributes_and_semantic(self):
+        items = [
+            self.item(attribute="结论", quote="张三（P001）不涉案", facts={}),
+            self.item(attribute="文句", quote="张三称案发时不在现场", facts={}),
+        ]
+        code, payload, _, _ = self.run_check(items)
+        self.assertEqual(code, 0)
+        data = payload["data"]
+        self.assertEqual(data["compared_count"], 2)
+        self.assertEqual(len(data["candidates"]), 2)
+        self.assertEqual([c["attribute"] for c in data["candidates"]], ["结论", "文句"])
+        for candidate in data["candidates"]:
+            self.assertEqual(candidate["mode"], "semantic")
+            self.assertIsNone(candidate["hard"])
+            self.assertEqual(candidate["old_side"]["path"], self.P_LEDGER)
+            self.assertEqual(candidate["old_side"]["quote"], self.P_ROW)
+            self.assertTrue(candidate["new_side"]["quote"])
+            self.assertTrue(candidate["new_side"]["path"])
+            self.assertTrue(candidate["new_side"]["location"])
+        self.assertNotEqual(
+            data["candidates"][0]["candidate_id"], data["candidates"][1]["candidate_id"]
+        )
+
+    def test_t004_one_candidate_per_item_other_fact_fields_not_graded(self):
+        # 对齐契约 §1.2–§1.3 示例：facts 身份=群众 但 attribute=状态 且状态=不涉案，
+        # 只产出 1 条 attribute=状态 的语义候选，不额外把身份差异扩成硬冲突候选。
+        item = self.item(
+            attribute="状态",
+            quote="张三（P001）不涉案",
+            facts={
+                "身份": "群众",
+                "状态": "不涉案",
+                "身份证号": None,
+                "金额": None,
+                "时间": None,
+                "文号": None,
+            },
+        )
+        code, payload, _, _ = self.run_check([item])
+        self.assertEqual(code, 0)
+        candidates = payload["data"]["candidates"]
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["attribute"], "状态")
+        self.assertEqual(candidates[0]["mode"], "semantic")
+        self.assertIsNone(candidates[0]["hard"])
+        self.assertEqual(candidates[0]["old_side"]["path"], self.P_LEDGER)
+        self.assertEqual(candidates[0]["old_side"]["quote"], self.P_ROW)
+
+    def test_t004_matches_name_and_idcard_entity_tokens_and_ignores_unmatched(self):
+        items = [
+            self.item(anchor_kind="姓名", anchor_id="张三", attribute="身份", facts={"身份": "群众"}),
+            self.item(
+                anchor_kind="身份证",
+                anchor_id="110101199001011234",
+                attribute="身份",
+                facts={"身份": "群众"},
+            ),
+            self.item(anchor_kind="person", anchor_id="P999", attribute="身份", facts={"身份": "群众"}),
+        ]
+        code, payload, _, _ = self.run_check(items)
+        self.assertEqual(code, 0)
+        data = payload["data"]
+        self.assertEqual(data["compared_count"], 3)
+        self.assertEqual(len(data["candidates"]), 2)
+        for candidate in data["candidates"]:
+            self.assertEqual(candidate["mode"], "hard")
+            self.assertEqual(candidate["old_side"]["location"], "P001")
+            self.assertEqual(candidate["old_side"]["quote"], self.P_ROW)
+
+    def test_t004_authority_order_and_read_only_material(self):
+        self.write_ledger(self.P_LEDGER, self.P_HEADER, [self.P_ROW])
+        finalized_rel = "研判/02-综合研判/A002-身份冒用.md"
+        finalized_line = "李四（P002）不涉案，系错误身份认定。"
+        self.write_text(
+            finalized_rel,
+            "---\nstatus: 已证实\n---\n# 身份冒用研判\n\n%s\n" % finalized_line,
+        )
+        draft_rel = "研判/02-综合研判/A003-草稿.md"
+        self.write_text(
+            draft_rel,
+            "---\nstatus: 草稿\n---\n# 草稿\n\n赵六（P004）不涉案。\n",
+        )
+        self.write_text("材料/99-其他/笔录.txt", "王五（P003）不涉案。\n")
+        items = [
+            self.item(anchor_id="P001", attribute="身份", facts={"身份": "群众"}),
+            self.item(anchor_id="P002", attribute="结论", quote="李四（P002）涉案", facts={}),
+            self.item(anchor_id="P003", attribute="结论", quote="王五（P003）涉案", facts={}),
+            self.item(anchor_id="P004", attribute="结论", quote="赵六（P004）涉案", facts={}),
+        ]
+        code, payload, _, _ = self.run_check(items)
+        self.assertEqual(code, 0)
+        data = payload["data"]
+        self.assertEqual(data["compared_count"], 4)
+        self.assertEqual(len(data["candidates"]), 2)
+        first, second = data["candidates"]
+        self.assertEqual(first["anchor"]["id"], "P001")
+        self.assertEqual(first["old_side"]["path"], self.P_LEDGER)
+        self.assertEqual(first["old_side"]["quote"], self.P_ROW)
+        self.assertEqual(second["anchor"]["id"], "P002")
+        self.assertEqual(second["old_side"]["path"], finalized_rel)
+        self.assertTrue(second["old_side"]["location"].startswith("第"))
+        self.assertEqual(second["old_side"]["quote"], finalized_line)
+        self.assertEqual(second["mode"], "semantic")
+
+    def test_t004_structured_ledger_beats_finalized_doc_without_attribute_column(self):
+        self.write_text(
+            "研判/02-综合研判/A005-人员结论.md",
+            "---\nstatus: 已证实\n---\n# 人员结论\n\n张三（P001）不涉案。\n",
+        )
+        item = self.item(anchor_id="P001", attribute="结论", quote="张三（P001）涉案", facts={})
+        code, payload, _, _ = self.run_check([item])
+        self.assertEqual(code, 0)
+        candidate = payload["data"]["candidates"][0]
+        self.assertEqual(candidate["mode"], "semantic")
+        self.assertEqual(candidate["old_side"]["path"], self.P_LEDGER)
+        self.assertEqual(candidate["old_side"]["location"], "P001")
+        self.assertEqual(candidate["old_side"]["quote"], self.P_ROW)
+
+    def test_t004_structured_research_ledger_beats_finalized_document(self):
+        a_row = "| A001 | 2026-12-01 | 张三身份核查 | E001 | 核对户籍 | 张三（P001）系犯罪嫌疑人 |  | 高 | 已证实 | 继续侦查 | 李警官 |"
+        self.write_ledger(self.A_LEDGER, self.A_HEADER, [a_row])
+        self.write_text(
+            "研判/02-综合研判/A001-身份核查.md",
+            "---\nstatus: 已证实\n---\n# 身份核查\n\n张三（P001）不涉案。\n",
+        )
+        item = self.item(anchor_id="P001", attribute="结论", quote="张三（P001）不涉案", facts={})
+        code, payload, _, _ = self.run_check([item])
+        self.assertEqual(code, 0)
+        candidate = payload["data"]["candidates"][0]
+        self.assertEqual(candidate["mode"], "semantic")
+        self.assertEqual(candidate["old_side"]["path"], self.A_LEDGER)
+        self.assertEqual(candidate["old_side"]["location"], "A001")
+        self.assertEqual(candidate["old_side"]["quote"], a_row)
+
+    # ---------- usage / validation / error envelope ----------
+
+    def test_t004_all_case_operations_accepted_and_unknown_operation_rejected(self):
+        for operation in ("oral_entry", "z_d", "person_report", "closeout_plan", "stage_board"):
+            with self.subTest(operation=operation):
+                code, payload, _, _ = self.run_check([], operation=operation)
+                self.assertEqual(code, 0)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["data"]["operation"], operation)
+        code, payload, raw, _ = self.run_check([], operation="register_docs")
+        self.assert_failure(code, payload, raw, 2, "unknown_operation")
+        self.assertFalse(os.path.exists(self.conflicts_path()))
+
+    def test_t004_bad_json_and_missing_input_exit_2_envelope(self):
+        bad_path = os.path.join(self.tmp.name, "bad.json")
+        with io.open(bad_path, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        code, payload, raw, _ = self.run_cli(
+            ["check", "--root", self.root, "--operation", "person_report", "--input", bad_path]
+        )
+        self.assert_failure(code, payload, raw, 2, "invalid_json")
+        missing = os.path.join(self.tmp.name, "missing.json")
+        code, payload, raw, _ = self.run_cli(
+            ["check", "--root", self.root, "--operation", "person_report", "--input", missing]
+        )
+        self.assert_failure(code, payload, raw, 2, "invalid_json")
+        self.assertIn(self.FIXED_PREFIX, raw)
+        self.assertFalse(os.path.exists(self.conflicts_path()))
+
+    def test_t004_invalid_input_shape_exit_1_zero_write(self):
+        base = self.item()
+        cases = [
+            [],
+            {},
+            {"items": "not-list"},
+            {"items": [dict(base, anchor=None)]},
+            {"items": [dict(base, anchor={"kind": "person", "id": ""})]},
+            {"items": [dict(base, anchor={"kind": "", "id": "P001"})]},
+            {"items": [dict(base, attribute="")]},
+            {"items": [dict(base, side={"path": self.NEW_PATH, "location": "x", "quote": ""})]},
+            {"items": [dict(base, side={"path": "../escape.md", "location": "x", "quote": "q"})]},
+            {"items": [dict(base, side={"path": "/abs.md", "location": "x", "quote": "q"})]},
+            {"items": [dict(base, side={"path": "a\\b.md", "location": "x", "quote": "q"})]},
+            {"items": [dict(base, evidence="Z-017")]},
+            {"items": [dict(base, evidence=[""])]},
+            {"items": [dict(base, facts=[])]},
+            {"items": [dict(base, facts={"状态": 1})]},
+        ]
+        before = self.snapshot()
+        for index, payload_in in enumerate(cases):
+            with self.subTest(payload_in=payload_in):
+                path = self.write_json_input(payload_in, name="invalid-%d.json" % index)
+                code, payload, raw, _ = self.run_cli(
+                    [
+                        "check",
+                        "--root",
+                        self.root,
+                        "--operation",
+                        "person_report",
+                        "--input",
+                        path,
+                    ]
+                )
+                self.assert_failure(code, payload, raw, 1, "invalid_input")
+                self.assertFalse(os.path.exists(self.conflicts_path()))
+                self.assertEqual(before, self.snapshot())
+
+    def test_t004_root_invalid_corrupted_file_and_project_rules(self):
+        missing_root = os.path.join(self.tmp.name, "missing-root")
+        input_path = self.write_json_input({"items": []})
+        code, payload, raw, _ = self.run_cli(
+            ["check", "--root", missing_root, "--operation", "person_report", "--input", input_path]
+        )
+        self.assert_failure(code, payload, raw, 2, "invalid_root")
+
+        file_root = os.path.join(self.tmp.name, "root-file")
+        with io.open(file_root, "w", encoding="utf-8") as handle:
+            handle.write("x")
+        code, payload, raw, _ = self.run_cli(
+            ["check", "--root", file_root, "--operation", "person_report", "--input", input_path]
+        )
+        self.assert_failure(code, payload, raw, 2, "invalid_root")
+
+        with io.open(self.conflicts_path(), "w", encoding="utf-8") as handle:
+            handle.write("{")
+        corrupt_before = self.snapshot()
+        code, payload, raw, _ = self.run_check([])
+        self.assert_failure(code, payload, raw, 1, "conflicts_corrupted")
+        self.assertEqual(corrupt_before, self.snapshot())
+
+        os.remove(self.conflicts_path())
+        data = {
+            "version": 1,
+            "project": "existing-case",
+            "records": [],
+        }
+        with io.open(self.conflicts_path(), "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False)
+        existing_before = self.snapshot()
+        code, payload, _, _ = self.run_check([])
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["data"]["project"], "existing-case")
+        code, payload, raw, _ = self.run_check(
+            [],
+            extra=["--project", "case-2026-001"],
+        )
+        self.assert_failure(code, payload, raw, 1, "project_mismatch")
+        self.assertEqual(existing_before, self.snapshot())
+
+        os.remove(self.conflicts_path())
+        code, payload, _, _ = self.run_check([], extra=["--project", "custom-project"])
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["data"]["project"], "custom-project")
+        self.assertFalse(os.path.exists(self.conflicts_path()))
+
+    def test_t004_stdin_input_supported(self):
+        payload_in = {"items": [self.item(attribute="身份", facts={"身份": "群众"})]}
+        conflicts = self._module()
+        out = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload_in, ensure_ascii=False))):
+            with contextlib.redirect_stdout(out):
+                code = conflicts.main(
+                    ["check", "--root", self.root, "--operation", "person_report", "--input", "-"]
+                )
+        payload = json.loads(out.getvalue())
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["data"]["compared_count"], 1)
+        self.assertEqual(payload["data"]["candidates"][0]["mode"], "hard")
+
+    # ---------- determinism / dry-run ----------
+
+    def test_t004_rerun_determinism_and_dry_run_zero_write(self):
+        a_row = "| A001 | 2026-12-01 | 张三身份核查 | E001 | 核对户籍 | 张三（P001）系犯罪嫌疑人 |  | 高 | 已证实 | 继续侦查 | 李警官 |"
+        self.write_ledger(self.A_LEDGER, self.A_HEADER, [a_row])
+        self.write_text(
+            "研判/02-综合研判/A001-身份核查.md",
+            "---\nstatus: 已证实\n---\n# 身份核查\n\n张三（P001）不涉案。\n",
+        )
+        existing = {
+            "version": 1,
+            "project": "case-2026-001",
+            "records": [],
+        }
+        with io.open(self.conflicts_path(), "w", encoding="utf-8") as handle:
+            json.dump(existing, handle, ensure_ascii=False, indent=2)
+        with io.open(self.conflicts_path(), "rb") as handle:
+            original_conflict_bytes = handle.read()
+        items = [
+            self.item(attribute="身份", quote="张三（P001）身份为群众", facts={"身份": "群众"}),
+            self.item(attribute="结论", quote="张三（P001）不涉案", facts={}),
+        ]
+        before = self.snapshot()
+        code1, payload1, raw1, _ = self.run_check(items, extra=["--dry-run", "--json"])
+        code2, payload2, raw2, _ = self.run_check(items, extra=["--dry-run", "--json"])
+        code3, payload3, raw3, _ = self.run_check(items)
+        self.assertEqual((code1, code2, code3), (0, 0, 0))
+        self.assertTrue(payload1["data"]["dry_run"])
+        self.assertTrue(payload2["data"]["dry_run"])
+        self.assertFalse(payload3["data"]["dry_run"])
+        self.assertEqual(raw1, raw2)
+        self.assertNotEqual(raw1, raw3)
+        strip = lambda data: {k: v for k, v in data.items() if k != "dry_run"}
+        self.assertEqual(strip(payload1["data"]), strip(payload2["data"]))
+        self.assertEqual(strip(payload1["data"]), strip(payload3["data"]))
+        self.assertEqual(payload1["data"]["compared_count"], 2)
+        self.assertEqual(len(payload1["data"]["candidates"]), 2)
+        self.assertRegex(payload1["data"]["candidates"][0]["candidate_id"], r"^cp-[0-9a-f]{16}$")
+        self.assertNotIn("file_created", payload1["data"])
+        self.assertEqual(before, self.snapshot())
+        self.assertTrue(os.path.exists(self.conflicts_path()))
+        with io.open(self.conflicts_path(), "rb") as handle:
+            self.assertEqual(handle.read(), original_conflict_bytes)
 
 
 if __name__ == "__main__":
