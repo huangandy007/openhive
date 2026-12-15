@@ -46,6 +46,12 @@ export type PromptInputV2Props = {
   attachShortcut?: string
   /** 工具栏首位的前置动作（025 T007：右栏在这里挂语音钮）。不传则 DOM 不变。 */
   leadingActions?: JSX.Element
+  /**
+   * 工具栏**提交钮左侧**的尾部动作（2026-12-14 用户要求：麦克风从首位移到发送钮旁）。
+   * 传了会多一层尾部槽（`mr-[18px]` = 与提交钮留 18px，防误触；shell 模式下随其他动作淡出）；
+   * 不传则 DOM 不变。
+   */
+  trailingActions?: JSX.Element
   /** 编辑器挂上时交一次，供外部接语音等能力；不传则 DOM 不变。 */
   onEditor?: (element: HTMLElement) => void
 }
@@ -265,6 +271,16 @@ export function PromptInputV2(props: PromptInputV2Props) {
               )}
             </Show>
           </div>
+          <Show when={props.trailingActions}>
+            <div
+              class="mr-[18px] flex shrink-0 items-center gap-1"
+              aria-hidden={state.mode === "shell"}
+              inert={state.mode === "shell" ? true : undefined}
+              style={buttons()}
+            >
+              {props.trailingActions}
+            </div>
+          </Show>
           <PromptInputV2SubmitButton
             mode={state.mode}
             stopping={view.submit.stopping()}

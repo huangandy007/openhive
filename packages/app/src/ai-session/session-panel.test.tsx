@@ -3203,7 +3203,8 @@ describe("拖技能卡片到右栏会话框（2026-10-29 用户提出）", () =>
 // ── 025 T007：右栏的语音槽位 ─────────────────────────────────────────────────
 //
 // 这一组只钉**接线**：`语音可用` 不传时工具栏结构原样不动；传了之后 T006 的麦克风钮
-// 坐在工具栏动作区**首位**，并且 `onVoiceToggleReady` 把切换函数交上来。
+// 坐在**发送钮左侧**（尾部槽，留 18px 防误触；2026-12-14 用户要求从动作区首位挪过来），
+// 并且 `onVoiceToggleReady` 把切换函数交上来。
 // 状态机行为与「final 插入到编辑器」的观测在下面 T008 / T009 组。
 
 /** `LanguageProvider` 的 `init` 会取 platform（经 `persisted`）；公共夹具只要一个 web 壳。 */
@@ -3285,7 +3286,7 @@ describe("025 T007：右栏语音槽位（只接线，不含状态机）", () =>
     expect(宿主.querySelector('button[aria-label="Voice input"]') === null).toBe(true)
   })
 
-  test("传 `语音可用` ⇒ 麦克风钮坐在动作区首位（在附件钮之前），并交上切换函数", () => {
+  test("传 `语音可用` ⇒ 麦克风钮坐在发送钮左侧（动作区之外、留间距），并交上切换函数", () => {
     const 收到: Array<() => void> = []
     // T008 评审 Minor #5：注入假件，别让「入口能调」这条落到真 navigator / WebSocket / AudioContext。
     const 设施 = 造语音设施()
@@ -3297,10 +3298,16 @@ describe("025 T007：右栏语音槽位（只接线，不含状态机）", () =>
 
     const 钮 = 宿主.querySelector<HTMLElement>('button[aria-label="Voice input"]')
     expect(钮 !== null).toBe(true)
-    expect(语音动作区(宿主).firstElementChild === 钮).toBe(true)
-    const 附件 = 宿主.querySelector<HTMLElement>('[data-action="prompt-attach"]')
-    expect(附件 !== null).toBe(true)
-    expect((钮!.compareDocumentPosition(附件!) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
+    // ① 不再坐在左侧动作区：鼠标从文字区滑到发送钮的路径上不再先撞麦克风。
+    expect(语音动作区(宿主).contains(钮)).toBe(false)
+    // ② 就在发送钮左侧：文档顺序上，发送钮的前一个兄弟（尾部槽）包含它。
+    const 提交 = 宿主.querySelector<HTMLElement>('[data-action="prompt-submit"]')
+    expect(提交 !== null).toBe(true)
+    const 尾部槽 = 提交?.previousElementSibling
+    expect(尾部槽 !== null).toBe(true)
+    expect(尾部槽?.contains(钮)).toBe(true)
+    // ③ 间距是尾部槽的视觉契约（18px，防误触；几何在真栈量）。
+    expect(尾部槽?.classList.contains("mr-[18px]")).toBe(true)
 
     // 交上来的是调用本地可变函数的**稳定入口**（T008 建 controller 后仍走这条转调）；调用它
     // 会驱动真 controller，但三件浏览器能力都换成了假件（T008 评审 Minor #5），不得抛。

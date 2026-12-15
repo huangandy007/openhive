@@ -1448,10 +1448,11 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
           <PromptInputV2
             controller={controller}
             modelControl={props.模型控件}
-            // 025 T007：语音钮坐在工具栏动作区**首位**；不通语音时传 `undefined`，
-            // 原生件不插任何节点（DOM 与加这根线之前逐字相同）。
+            // 025 T007 起语音钮是工具栏的一根线；2026-12-14 用户要求从动作区**首位**挪到
+            // **发送钮左侧**（`trailingActions`，尾部槽自带 18px 间距防误触）。
+            // 不通语音时传 `undefined`，原生件不插任何节点（DOM 与加这根线之前逐字相同）。
             // 025 T008：状态换成真状态机的本地镜像（录音中 `aria-pressed` / 停止文案才有牙）。
-            leadingActions={
+            trailingActions={
               props.语音可用 ? (
                 <VoiceButton state={语音状态()} available onToggle={() => 语音切换()} />
               ) : undefined

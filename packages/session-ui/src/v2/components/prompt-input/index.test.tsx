@@ -12,6 +12,7 @@ import type { PromptInputV2PersistedState } from "./types"
  * `machine.test.ts` / `interaction.test.ts` / `insert.test.ts` 各有一份）：
  *
  * - `leadingActions` 渲染在工具栏 `flex h-11` 那一行的**首位**；
+ * - `trailingActions` 渲染在工具栏**提交钮左侧**，与提交钮之间留 18px（`mr-[18px]`，防误触）；
  * - `onEditor` 在编辑器挂上时**恰好交一次**（卸载不重复交）；
  * - **不传时 DOM 不变**：行的直接子元素个数、动作顺序、元素总数都与加 prop 之前一致
  *   ——用结构签名钉住（几何 / 视觉判据在组件测试里量不出来，`LEARNINGS #005-07`）。
@@ -42,6 +43,7 @@ afterAll(() => teardownGlobalDOM())
 
 type 接缝 = {
   leadingActions?: JSX.Element
+  trailingActions?: JSX.Element
   onEditor?: (el: HTMLElement) => void
 }
 
@@ -151,6 +153,41 @@ describe("`leadingActions`：渲染在工具栏首位", () => {
     const 带探针 = 挂({ leadingActions: 探针() })
 
     expect(元素总数(带探针.宿主)).toBe(元素总数(基线.宿主) + 1)
+  })
+})
+
+describe("`trailingActions`：渲染在提交钮左侧（工具栏尾部）", () => {
+  const 探针 = () => <button data-probe="trailing">语音</button>
+
+  test("探针紧挨在提交钮之前（工具栏的倒数第二个直接子元素），不在左侧动作区里", () => {
+    const { 宿主 } = 挂({ trailingActions: 探针() })
+
+    const 元素 = 宿主.querySelector<HTMLElement>('[data-probe="trailing"]')
+    // ⚠️ 布尔比较，不拿 DOM 节点当实得值（`LEARNINGS #013-12`：happy-dom 下 `toBeNull` 有假绿）。
+    expect(元素 !== null).toBe(true)
+    const 行 = 工具行(宿主)
+    const 提交钮 = 宿主.querySelector<HTMLElement>('[data-action="prompt-submit"]')
+    expect(提交钮 !== null).toBe(true)
+    // 工具栏直接子元素变成 [动作区, 尾部槽, 提交钮]：语音钮在提交钮**左侧**，且自成一组。
+    expect(行.children.length).toBe(3)
+    expect(行.lastElementChild === 提交钮).toBe(true)
+    const 尾部槽 = 行.children[1]
+    expect(尾部槽.contains(元素)).toBe(true)
+    expect(动作区(宿主).contains(元素)).toBe(false)
+  })
+
+  test("尾部槽与提交钮之间留出间距（`mr-[18px]`，防误触；几何归真栈）", () => {
+    const { 宿主 } = 挂({ trailingActions: 探针() })
+
+    const 尾部槽 = 工具行(宿主).children[1]
+    expect(尾部槽.classList.contains("mr-[18px]")).toBe(true)
+  })
+
+  test("传与不传只差尾部槽那个容器（＋槽里的探针，元素总数 = 基线 ＋ 2）", () => {
+    const 基线 = 挂()
+    const 带探针 = 挂({ trailingActions: 探针() })
+
+    expect(元素总数(带探针.宿主)).toBe(元素总数(基线.宿主) + 2)
   })
 })
 
