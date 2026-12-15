@@ -505,9 +505,10 @@ SOURCE_HEADINGS = (
     "关键概念",
     "关联",
     "原文摘录",
+    "不同说法",
     "待核实",
 )
-TOPIC_HEADINGS = ("核心观点", "来源", "关键概念", "待解问题")
+TOPIC_HEADINGS = ("核心观点", "来源", "关键概念", "不同说法", "待解问题")
 ENTITY_HEADINGS = ("简介", "关键信息", "详情", "不同说法")
 
 SCHEMA_TEXT_T011 = (
@@ -656,8 +657,8 @@ class CompilePageTestBase(unittest.TestCase):
 
 
 class SourcePageTest(CompilePageTestBase):
-    def test_fr018_source_page_has_six_sections_and_source_sha256(self):
-        """FR-018：摘要页含六个必需小节与来源路径/哈希/置信度。"""
+    def test_fr018_source_page_has_seven_sections_and_source_sha256(self):
+        """FR-018：摘要页含七个必需小节与来源路径/哈希/置信度。"""
         code, envelope, _ = self.run_source()
         self.assertEqual(0, code, envelope)
         self.assertTrue(envelope["ok"])
@@ -678,6 +679,7 @@ class SourcePageTest(CompilePageTestBase):
         self.assertEqual([], front["tags"])
         self.assertEqual(list(SOURCE_HEADINGS), _h2(body))
         self.assertIn("基本信息-内容", body)
+        self.assertIn("不同说法-内容", body)
         self.assertIn("待核实-内容", body)
         self.assertNotIn("（登记后由脚本填入", text)
 

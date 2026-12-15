@@ -798,6 +798,7 @@ class ArchiveIntegrationTest(LintTestBase):
                     "关键概念": "关键概念。",
                     "关联": "暂无关联。",
                     "原文摘录": "原文摘录。",
+                    "不同说法": "无。",
                     "待核实": "无。",
                 },
             }

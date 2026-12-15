@@ -162,12 +162,12 @@ PAGE_SPECS = {
     "source": {
         "file": "source-page.template.md",
         "keys": {"source_path", "source_sha256"},
-        "headings": ["## 基本信息", "## 核心观点", "## 关键概念", "## 关联", "## 原文摘录", "## 待核实"],
+        "headings": ["## 基本信息", "## 核心观点", "## 关键概念", "## 关联", "## 原文摘录", "## 不同说法", "## 待核实"],
     },
     "topic": {
         "file": "topic-page.template.md",
         "keys": {"topic"},
-        "headings": ["## 核心观点", "## 来源", "## 关键概念", "## 待解问题"],
+        "headings": ["## 核心观点", "## 来源", "## 关键概念", "## 不同说法", "## 待解问题"],
     },
     "entity": {
         "file": "entity-page.template.md",
