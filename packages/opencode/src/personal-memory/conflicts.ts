@@ -60,7 +60,6 @@ import {
 } from "./storage"
 import {
   entryPathsForId,
-  errorMessageOf,
   FileJournal,
   generateId,
   withProposalMutationLock,
@@ -236,7 +235,9 @@ async function readOldUsageCount(
   } catch (error) {
     const code = errorCodeOf(error)
     if (code !== "ENOENT") {
-      log(`[personal-memory] 读取索引统计失败，引用次数按 0 处理：${errorMessageOf(error)}`)
+      log("[personal-memory] 读取索引统计失败，引用次数按 0 处理", {
+        error_code: errorCodeOf(error) ?? "unknown",
+      })
     }
     return 0
   }
@@ -355,7 +356,7 @@ async function rebuildIndexForResolution(
   const rebuilt = await rebuildIndex(root, userId, storeOptionsFrom(options))
   if (!rebuilt.ok) {
     const log = options.log ?? resolveStorageDeps(options.deps).log
-    log(`[personal-memory] 索引重建失败，条目已写入：${rebuilt.message}`)
+    log("[personal-memory] 索引重建失败，条目已写入", { error_code: rebuilt.code })
     return { index_stale: true, warning: rebuilt.message }
   }
   return {
@@ -682,7 +683,9 @@ async function resolveReplacement(
     try {
       await d.removeFile(entryPath(root, userId, old.kind, old.id))
     } catch (error) {
-      log(`[personal-memory] 冲突新替旧删除旧条目失败，回滚 (conflict_rollback)：${errorMessageOf(error)}`)
+      log("[personal-memory] 冲突新替旧删除旧条目失败，回滚 (conflict_rollback)", {
+        error_code: errorCodeOf(error) ?? "unknown",
+      })
       await journal.journal.rollback()
       return domainFailure("write_failed", "写入文件失败，请稍后再试")
     }

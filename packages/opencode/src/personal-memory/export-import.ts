@@ -1010,7 +1010,7 @@ async function pruneExpiredTokens(storeDir: string, nowIso: string, deps: Resolv
     children = await deps.readDir(storeDir)
   } catch (error) {
     if (errorCodeOf(error) === "ENOENT") return
-    deps.log(`[personal-memory] 清理过期导入暂存失败：${error instanceof Error ? error.message : "unknown"}`)
+    logFixed(deps, "清理过期导入暂存失败", { error_code: errorCodeOf(error) ?? "unknown" })
     return
   }
   for (const child of children) {
@@ -1020,14 +1020,14 @@ async function pruneExpiredTokens(storeDir: string, nowIso: string, deps: Resolv
     try {
       text = await deps.readText(metaPath)
     } catch (error) {
-      deps.log(`[personal-memory] 读取导入暂存元数据失败：${error instanceof Error ? error.message : "unknown"}`)
+      logFixed(deps, "读取导入暂存元数据失败", { error_code: errorCodeOf(error) ?? "unknown" })
       continue
     }
     let parsed: unknown
     try {
       parsed = JSON.parse(text)
-    } catch (error) {
-      deps.log(`[personal-memory] 导入暂存元数据损坏：${error instanceof Error ? error.message : "unknown"}`)
+    } catch {
+      logFixed(deps, "导入暂存元数据损坏", { reason: "parse_failed" })
       continue
     }
     if (!isRecord(parsed) || typeof parsed.expiresAt !== "string") continue
@@ -1037,7 +1037,7 @@ async function pruneExpiredTokens(storeDir: string, nowIso: string, deps: Resolv
       await deps.remove(metaPath)
       await deps.remove(join(storeDir, `${base}.zip`))
     } catch (error) {
-      deps.log(`[personal-memory] 删除过期导入暂存失败：${error instanceof Error ? error.message : "unknown"}`)
+      logFixed(deps, "删除过期导入暂存失败", { error_code: errorCodeOf(error) ?? "unknown" })
     }
   }
 }
@@ -1364,14 +1364,14 @@ export async function validateImport(input: ValidateImportInput): Promise<Valida
     await deps.writeBytes(zipPath, input.bytes)
     await deps.writeBytes(metaPath, new Uint8Array(Buffer.from(`${JSON.stringify(meta, null, 2)}\n`, "utf8")))
   } catch (error) {
-    deps.log(`[personal-memory] 暂存导入包失败：${error instanceof Error ? error.message : "unknown"}`)
+    logFixed(deps, "暂存导入包失败", { error_code: errorCodeOf(error) ?? "unknown" })
     try {
       await deps.remove(zipPath)
       await deps.remove(metaPath)
     } catch (cleanupError) {
-      deps.log(
-        `[personal-memory] 清理失败的导入暂存文件失败：${cleanupError instanceof Error ? cleanupError.message : "unknown"}`,
-      )
+      logFixed(deps, "清理失败的导入暂存文件失败", {
+        error_code: errorCodeOf(cleanupError) ?? "unknown",
+      })
     }
     return { ok: false, code: "write_failed", message: "暂存导入包失败" }
   }
@@ -1681,6 +1681,8 @@ async function commitImportLocked(
       try {
         await deps.remove(liveDir)
       } catch (cleanupError) {
+        // 新目录未移除成功：不能声称「已恢复」，交回人工恢复并由调用方保留回滚点/备份。
+        restored = false
         logFixed(deps, "移除未完成的新目录失败", { error_code: errorCodeOf(cleanupError) ?? "unknown" })
       }
     }

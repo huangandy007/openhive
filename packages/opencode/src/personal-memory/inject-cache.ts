@@ -216,9 +216,22 @@ export function injectionCacheKey(userId: string, scopeKey: string): string {
   return `${userId}\u0000${scopeKey}`
 }
 
+/** 会话 entryIds 旁路缓存上限：防止长进程里会话只增不减导致内存无界增长。 */
+export const MAX_SESSION_ENTRY_CACHE_SIZE = 256
+
 export function createInjectionCache(): InjectionCache {
   const entries = new Map<string, CachedInjection>()
   const sessionEntries = new Map<string, readonly string[]>()
+  const touchSessionEntry = (sessionID: string, entryIds: readonly string[]): void => {
+    // Map 保持插入顺序：先删后插 = LRU 最热置尾；超限时逐出最旧 key。
+    sessionEntries.delete(sessionID)
+    sessionEntries.set(sessionID, [...entryIds])
+    while (sessionEntries.size > MAX_SESSION_ENTRY_CACHE_SIZE) {
+      const oldest = sessionEntries.keys().next()
+      if (oldest.done === true) break
+      sessionEntries.delete(oldest.value)
+    }
+  }
   return {
     get(userId, scopeKey) {
       return entries.get(injectionCacheKey(userId, scopeKey))
@@ -237,10 +250,13 @@ export function createInjectionCache(): InjectionCache {
       return entries.size
     },
     recordSessionEntryIds(sessionID, entryIds) {
-      sessionEntries.set(sessionID, [...entryIds])
+      touchSessionEntry(sessionID, entryIds)
     },
     getSessionEntryIds(sessionID) {
-      return sessionEntries.get(sessionID) ?? []
+      const found = sessionEntries.get(sessionID)
+      if (found === undefined) return []
+      touchSessionEntry(sessionID, found)
+      return found
     },
     deleteSessionEntryIds(sessionID) {
       sessionEntries.delete(sessionID)

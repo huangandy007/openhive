@@ -1440,6 +1440,149 @@ describe("微步骤 3 · 提交导入（commit）", () => {
     expect(capture.events.length).toBe(0)
   })
 
+  test("故障注入：换入后 remove(liveDir) 失败 → restored=false，不谎称已恢复，保留备份与回滚点", async () => {
+    const c = await prepareCommitCase()
+    const capture = captureAudit()
+    const logs: string[] = []
+    let backupPath: string | undefined
+    let removeLiveAttempts = 0
+    const result = await commitImport({
+      root: c.root,
+      userId: USER_ID,
+      importId: c.importId,
+      confirm: true,
+      now: COMMIT_NOW,
+      deps: {
+        log: (line) => logs.push(line),
+        rename: async (from, to) => {
+          if (from === c.seeded.dir) {
+            if (backupPath !== undefined) {
+              throw Object.assign(new Error("mock retry move SECRET_RENAME"), { code: "EIO" })
+            }
+            await fsRename(from, to)
+            backupPath = to
+            return
+          }
+          if (backupPath !== undefined && from === backupPath && to === c.seeded.dir) {
+            throw Object.assign(new Error("mock restore SECRET_RESTORE"), { code: "EACCES" })
+          }
+          await fsRename(from, to)
+        },
+        remove: async (path) => {
+          if (path === c.seeded.dir) {
+            removeLiveAttempts += 1
+            throw Object.assign(new Error("mock remove live SECRET_REMOVE"), { code: "EBUSY" })
+          }
+          if (backupPath !== undefined && path === backupPath) {
+            throw Object.assign(new Error("mock backup cleanup SECRET_BACKUP"), { code: "EIO" })
+          }
+          await rm(path, { recursive: true, force: true })
+        },
+      },
+      audit: capture.audit,
+    })
+    expect(removeLiveAttempts > 0).toBe(true)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe("write_failed")
+      if (result.code === "write_failed") {
+        expect(result.message.includes("已恢复原个人记忆目录")).toBe(false)
+        expect(result.message.includes("人工恢复")).toBe(true)
+      }
+    }
+    expect(await exists(c.seeded.dir)).toBe(true)
+    expect(backupPath !== undefined && (await exists(backupPath))).toBe(true)
+    if (backupPath !== undefined) {
+      expect(await snapshotTree(backupPath)).toEqual(c.beforeLive)
+    }
+    const rollbackPoint = join(c.rollbackRoot, "20261221-103000")
+    expect((await stat(rollbackPoint)).isDirectory()).toBe(true)
+    expect(
+      logs.some((line) => line.includes("移除未完成的新目录失败") && line.includes("error_code=EBUSY")),
+    ).toBe(true)
+    expect(
+      logs.every(
+        (line) =>
+          !line.includes("SECRET_") &&
+          !line.includes("NEW_BODY_SENTINEL") &&
+          !line.includes("NEW_MEMORY_BODY_SENTINEL"),
+      ),
+    ).toBe(true)
+    expect(capture.events.length).toBe(0)
+  })
+
+  test("日志固定字段：清理过期暂存 readDir 失败只记 error_code，不回显异常原文", async () => {
+    const root = await tempDir()
+    const logs: string[] = []
+    const zip = buildImportZip(newMemoryFiles())
+    const result = await validateImport({
+      root,
+      userId: USER_ID,
+      bytes: zip,
+      now: COMMIT_NOW,
+      deps: {
+        log: (line) => logs.push(line),
+        readDir: async (path) => {
+          if (path.replace(/\\/g, "/").endsWith("/personal-memory-import")) {
+            throw Object.assign(new Error("SECRET_PRUNE_DETAIL /敏感/路径"), { code: "EACCES" })
+          }
+          return await readdir(path, { withFileTypes: true })
+        },
+      },
+    })
+    expect(result.ok).toBe(true)
+    expect(logs).toContain("[personal-memory] 清理过期导入暂存失败 (error_code=EACCES)")
+    expect(logs.every((line) => !line.includes("SECRET_PRUNE_DETAIL") && !line.includes("敏感/路径"))).toBe(true)
+  })
+
+  test("日志固定字段：导入暂存元数据损坏只记 reason=parse_failed，不回显内容", async () => {
+    const root = await tempDir()
+    const storeDir = join(root, USER_ID, ".openhive", "personal-memory-import")
+    await mkdir(storeDir, { recursive: true })
+    await writeFile(join(storeDir, "im_expired000001.meta.json"), "{SECRET_META_CONTENT not-json")
+    const logs: string[] = []
+    const zip = buildImportZip(newMemoryFiles())
+    const result = await validateImport({
+      root,
+      userId: USER_ID,
+      bytes: zip,
+      now: COMMIT_NOW,
+      deps: { log: (line) => logs.push(line) },
+    })
+    expect(result.ok).toBe(true)
+    expect(logs).toContain("[personal-memory] 导入暂存元数据损坏 (reason=parse_failed)")
+    expect(logs.every((line) => !line.includes("SECRET_META_CONTENT"))).toBe(true)
+  })
+
+  test("日志固定字段：暂存导入包失败与清理失败只记 error_code，不回显异常原文", async () => {
+    const root = await tempDir()
+    const logs: string[] = []
+    const zip = buildImportZip(newMemoryFiles())
+    const result = await validateImport({
+      root,
+      userId: USER_ID,
+      bytes: zip,
+      now: COMMIT_NOW,
+      deps: {
+        log: (line) => logs.push(line),
+        writeBytes: async () => {
+          throw Object.assign(new Error("SECRET_WRITE_DETAIL"), { code: "ENOSPC" })
+        },
+        remove: async (path) => {
+          if (path.includes("personal-memory-import")) {
+            throw Object.assign(new Error("SECRET_REMOVE_DETAIL"), { code: "EACCES" })
+          }
+          await rm(path, { recursive: true, force: true })
+        },
+      },
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe("write_failed")
+    expect(logs).toContain("[personal-memory] 暂存导入包失败 (error_code=ENOSPC)")
+    expect(logs).toContain("[personal-memory] 清理失败的导入暂存文件失败 (error_code=EACCES)")
+    expect(logs.every((line) => !line.includes("SECRET_"))).toBe(true)
+  })
+
   test("故障注入：本次新建回滚根目录且恢复成功后，不留空回滚根目录", async () => {
     const root = await tempDir()
     const userId = "u_t015_rollback_root"

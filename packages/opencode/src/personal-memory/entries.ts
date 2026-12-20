@@ -1188,7 +1188,7 @@ export async function correctEntry(
       status: "active",
       title: input.title,
       body: input.body,
-      source: input.source ?? { type: "manual", ref: userId },
+      source: input.source ?? existing.entry.source,
       confidence: "CONFIRMED",
       confirmed_by: input.confirmed_by !== undefined ? input.confirmed_by : userId,
       confirmed_at: input.confirmed_at !== undefined ? input.confirmed_at : nowTs,
