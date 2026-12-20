@@ -143,4 +143,21 @@ describe("需求 6 · 账号偏好出口", () => {
       expect((yield* put(ME, PREFS, { value: "50" })).status).toBe(400)
     }),
   )
+
+  it.live("个人记忆偏好键只接受 on / off，非法值提示对应本键", () =>
+    Effect.gen(function* () {
+      for (const key of ["personalMemory.applyHint", "personalMemory.workFootprint"]) {
+        for (const value of ["on", "off"]) {
+          const 响应 = yield* put(ME, PREFS, { key, value })
+          expect(响应.status).toBe(200)
+          expect((yield* json(偏好, 响应)).preferences[key]).toBe(value)
+        }
+        const 非法 = yield* put(ME, PREFS, { key, value: "yes" })
+        expect(非法.status).toBe(400)
+        const 文案 = (yield* json(错误, 非法)).error as string
+        expect(文案).toContain("on / off")
+        expect(文案.includes("每页条数")).toBe(false)
+      }
+    }),
+  )
 })

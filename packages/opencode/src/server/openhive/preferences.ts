@@ -89,9 +89,20 @@ function 值合法(key: PreferenceKey, value: string): boolean {
   switch (key) {
     case "asset.pageSize":
       return /^[0-9]+$/.test(value) && (PAGE_SIZES as readonly number[]).includes(Number(value))
+    // 【保留的定制 · 同步上游时不要丢】027 个人记忆账号开关：仅 "on" | "off"
     case "personalMemory.applyHint":
     case "personalMemory.workFootprint":
       return value === "on" || value === "off"
+  }
+}
+
+function 非法值文案(key: PreferenceKey): string {
+  switch (key) {
+    case "asset.pageSize":
+      return `非法每页条数：只允许 ${PAGE_SIZES.join(" / ")}`
+    case "personalMemory.applyHint":
+    case "personalMemory.workFootprint":
+      return "非法偏好值：只允许 on / off"
   }
 }
 
@@ -127,7 +138,7 @@ function handlePut(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
     // 个拼错的键」不是服务端故障。闭集只有一份，这里只做收窄，不另立一套。
     if (!(PREFERENCE_KEYS as readonly string[]).includes(key)) return fail(BAD_REQUEST, `未知偏好键：${key}`)
     if (!值合法(key as PreferenceKey, value)) {
-      return fail(BAD_REQUEST, `非法每页条数：只允许 ${PAGE_SIZES.join(" / ")}`)
+      return fail(BAD_REQUEST, 非法值文案(key as PreferenceKey))
     }
 
     yield* Effect.promise(() =>
