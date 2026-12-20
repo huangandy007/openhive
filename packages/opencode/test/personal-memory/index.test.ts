@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { charLength, serializeEntry } from "../../src/personal-memory/frontmatter"
@@ -61,6 +61,14 @@ function options(now = "2026-12-20T11:00:00Z", env: Record<string, string | unde
 function parseIndex(text: string): IndexFile {
   // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试读取自己写入的索引 JSON
   return JSON.parse(text) as IndexFile
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("测试夹具应为对象")
+  }
+  // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试内已校验为普通对象
+  return value as Record<string, unknown>
 }
 
 function errno(code: string, message = code): Error & { code: string } {
@@ -338,6 +346,85 @@ describe("FR-003 / FR-009 索引重建、版本号与统计合并", () => {
     })
   })
 
+  test("FR-003 并发 mergeIndexStats 串行化，不互相覆盖统计", async () => {
+    const root = await tempDir()
+    expect((await initPersonalMemoryDirectory(root, USER_ID, options())).ok).toBe(true)
+    const items = [
+      entry(),
+      entry({ id: RULE_ID, kind: "iron_rule", title: "规矩", body: "正文" }),
+      entry({ id: KNOWLEDGE_ID, kind: "knowledge", title: "知识", body: "内容" }),
+      entry({ id: "pm_ffffffffffff", kind: "method", title: "方法", body: "步骤" }),
+    ]
+    for (const item of items) {
+      expect((await writeEntry(root, USER_ID, item, { expectedUpdatedAt: null })).ok).toBe(true)
+    }
+    const rebuilt = await rebuildIndex(root, USER_ID, options("2026-12-20T11:30:00Z"))
+    expect(rebuilt.ok).toBe(true)
+
+    const results = await Promise.all(
+      items.map((item, index) =>
+        mergeIndexStats(
+          root,
+          USER_ID,
+          { [item.id]: { search_hits: index + 1 } },
+          options("2026-12-20T12:00:00Z"),
+        ),
+      ),
+    )
+    for (const result of results) expect(result.ok).toBe(true)
+
+    const paths = personalMemoryPaths(root, USER_ID)
+    const final = parseIndex(await readFile(paths.index, "utf8"))
+    for (const [index, item] of items.entries()) {
+      expect(final.stats[item.id].search_hits).toBe(index + 1)
+    }
+  })
+
+  test("FR-003 merge 与 rebuild 并发交错：version 不回退、新条目与统计不丢", async () => {
+    const root = await tempDir()
+    expect((await initPersonalMemoryDirectory(root, USER_ID, options())).ok).toBe(true)
+    const pref = entry()
+    expect((await writeEntry(root, USER_ID, pref, { expectedUpdatedAt: null })).ok).toBe(true)
+    const initialRebuild = await rebuildIndex(root, USER_ID, options("2026-12-20T11:30:00Z"))
+    expect(initialRebuild.ok).toBe(true)
+
+    const rule = entry({ id: RULE_ID, kind: "iron_rule", title: "新规矩", body: "新正文" })
+    expect((await writeEntry(root, USER_ID, rule, { expectedUpdatedAt: null })).ok).toBe(true)
+
+    const paths = personalMemoryPaths(root, USER_ID)
+    let indexRenames = 0
+    const deps: StorageDeps = {
+      renameFile: async (from, to) => {
+        if (to === paths.index) {
+          indexRenames += 1
+          if (indexRenames === 1) await new Promise((resolve) => setTimeout(resolve, 100))
+        }
+        await rename(from, to)
+      },
+    }
+
+    const mergePromise = mergeIndexStats(
+      root,
+      USER_ID,
+      { [PREF_ID]: { search_hits: 7 } },
+      { ...options("2026-12-20T12:00:00Z"), deps },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const rebuildPromise = rebuildIndex(root, USER_ID, {
+      ...options("2026-12-20T12:01:00Z"),
+      deps,
+    })
+    const [merged, rebuilt] = await Promise.all([mergePromise, rebuildPromise])
+    expect(merged.ok).toBe(true)
+    expect(rebuilt.ok).toBe(true)
+
+    const final = parseIndex(await readFile(paths.index, "utf8"))
+    expect(final.version).toBeGreaterThanOrEqual(3)
+    expect(final.entries[PREF_ID].id).toBe(PREF_ID)
+    expect(final.entries[RULE_ID].id).toBe(RULE_ID)
+    expect(final.stats[PREF_ID].search_hits).toBe(7)
+  })
+
   test("FR-003 stats 旁路合并：保留已有键、不 bump version、重建后仍保留", async () => {
     const root = await tempDir()
     expect((await initPersonalMemoryDirectory(root, USER_ID, options())).ok).toBe(true)
@@ -460,6 +547,134 @@ describe("FR-003 / FR-009 损坏索引重建与条目真相不受影响", () => 
     expect(missing.index.version).toBe(1)
     expect(parseIndex(await readFile(paths.index, "utf8")).entries[PREF_ID].id).toBe(PREF_ID)
     expect(await readFile(prefPath, "utf8")).toBe(entryBytes)
+  })
+
+  test("FR-003 索引缓存条目结构损坏 / 路径非法 / 键不一致时读取触发重建", async () => {
+    const root = await tempDir()
+    expect((await initPersonalMemoryDirectory(root, USER_ID, options())).ok).toBe(true)
+    const pref = entry()
+    expect((await writeEntry(root, USER_ID, pref, { expectedUpdatedAt: null })).ok).toBe(true)
+    const rebuilt = await rebuildIndex(root, USER_ID, options("2026-12-20T11:30:00Z"))
+    expect(rebuilt.ok).toBe(true)
+    if (!rebuilt.ok) return
+    const baseline = JSON.stringify(rebuilt.index)
+    const paths = personalMemoryPaths(root, USER_ID)
+
+    const corruptions: ReadonlyArray<readonly [string, (doc: Record<string, unknown>) => void]> = [
+      [
+        "缺 title",
+        (doc) => {
+          delete asRecord(asRecord(doc.entries)[PREF_ID]).title
+        },
+      ],
+      [
+        "entries 键与 id 不一致",
+        (doc) => {
+          const entries = asRecord(doc.entries)
+          entries["pm_ffffffffffff"] = entries[PREF_ID]
+          delete entries[PREF_ID]
+        },
+      ],
+      [
+        "条目 id 不合法",
+        (doc) => {
+          const entries = asRecord(doc.entries)
+          const item = asRecord(entries[PREF_ID])
+          item.id = "not-an-entry-id"
+          delete entries[PREF_ID]
+          entries["not-an-entry-id"] = item
+        },
+      ],
+      [
+        "path 越界",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).path = "../../etc/passwd"
+        },
+      ],
+      [
+        "path 与类别/编号不一致",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).path = `memory/knowledge/${PREF_ID}.md`
+        },
+      ],
+      [
+        "kind 非法",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).kind = "secret"
+        },
+      ],
+      [
+        "status 非法",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).status = "pending"
+        },
+      ],
+      [
+        "scope 非法",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).scope = "team:abc"
+        },
+      ],
+      [
+        "updated_at 非法",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).updated_at = "2026-12-20 11:00:00"
+        },
+      ],
+      [
+        "review_at 非法",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).review_at = "not-a-time"
+        },
+      ],
+      [
+        "supersedes 非法",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).supersedes = "pm_bad"
+        },
+      ],
+      [
+        "source_type 非法",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).source_type = "other"
+        },
+      ],
+      [
+        "title_len 非数字",
+        (doc) => {
+          asRecord(asRecord(doc.entries)[PREF_ID]).title_len = "4"
+        },
+      ],
+      [
+        "stats 数值非法",
+        (doc) => {
+          asRecord(asRecord(doc.stats)[PREF_ID]).search_hits = "3"
+        },
+      ],
+      [
+        "stats 时间非法",
+        (doc) => {
+          asRecord(asRecord(doc.stats)[PREF_ID]).last_hit_at = "not-a-time"
+        },
+      ],
+      [
+        "generated_at 非法",
+        (doc) => {
+          doc.generated_at = "2026-12-20 11:30:00"
+        },
+      ],
+    ]
+
+    for (const [name, mutate] of corruptions) {
+      const doc = asRecord(JSON.parse(baseline))
+      mutate(doc)
+      await writeFile(paths.index, JSON.stringify(doc), "utf8")
+      const read = await readIndex(root, USER_ID, options("2026-12-20T12:00:00Z"))
+      if (!read.ok) throw new Error(`用例「${name}」应成功读取`)
+      if (!read.rebuilt) throw new Error(`用例「${name}」应触发重建`)
+      expect(read.index.entries[PREF_ID].title).toBe(pref.title)
+      expect(read.index.generated_at).toBe("2026-12-20T12:00:00Z")
+    }
   })
 
   test("FR-003 损坏条目跳过并记日志，不影响其它条目与索引；不删除/不改写原文件", async () => {

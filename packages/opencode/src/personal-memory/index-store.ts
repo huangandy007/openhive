@@ -10,22 +10,37 @@
  *   `_conflicts.json` / `_promotions.json` 占位与首版 `_index.json`；重复初始化不覆盖已有文件。
  */
 
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import {
+  ARCHIVE_DIRECTORIES,
   DIRECTORY_NAMES,
   FILE_NAMES,
+  KIND_DIRECTORIES,
+  isPersonalMemoryKind,
   isRuleKind,
   personalMemoryConfig,
   type PersonalMemoryConfig,
 } from "./constants"
-import { charLength, formatUtcTimestamp } from "./frontmatter"
-import { personalMemoryPaths } from "./paths"
+import {
+  charLength,
+  formatUtcTimestamp,
+  isEntrySourceType,
+  isEntryStatus,
+  isUtcTimestamp,
+  isValidScope,
+} from "./frontmatter"
+import {
+  isAllowedPersonalMemoryRelativePath,
+  isEntryId,
+  personalMemoryPaths,
+} from "./paths"
 import {
   atomicWriteFile,
   errorCodeOf,
   probePersonalMemoryRoot,
   resolveStorageDeps,
   scanEntries,
+  withPathLock,
   type LogFn,
   type ScannedEntry,
   type SkippedEntry,
@@ -83,19 +98,69 @@ const USAGE_NUMBER_FIELDS = [
   "rules_truncated_count",
 ] as const
 
+function isNonNegativeNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+}
+
+function isNullableUtcTimestamp(value: unknown): value is string | null {
+  return value === null || (typeof value === "string" && isUtcTimestamp(value))
+}
+
+function isNullableEntryId(value: unknown): value is string | null {
+  return value === null || (typeof value === "string" && isEntryId(value))
+}
+
+function isEntryStatsShape(value: unknown): value is EntryStats {
+  if (!isRecord(value)) return false
+  if (
+    !isNonNegativeNumber(value.search_hits) ||
+    !isNonNegativeNumber(value.get_hits) ||
+    !isNonNegativeNumber(value.injected_count)
+  ) {
+    return false
+  }
+  if (!isNullableUtcTimestamp(value.last_injected_at)) return false
+  if (!isNullableUtcTimestamp(value.last_hit_at)) return false
+  return true
+}
+
+function isIndexEntryShape(key: string, value: unknown): value is IndexEntry {
+  if (!isEntryId(key)) return false
+  if (!isRecord(value)) return false
+  if (value.id !== key) return false
+  if (typeof value.kind !== "string" || !isPersonalMemoryKind(value.kind)) return false
+  if (typeof value.scope !== "string" || !isValidScope(value.scope)) return false
+  if (typeof value.status !== "string" || !isEntryStatus(value.status)) return false
+  if (typeof value.title !== "string" || value.title.trim().length === 0) return false
+  if (typeof value.path !== "string" || !isAllowedPersonalMemoryRelativePath(value.path)) {
+    return false
+  }
+  const activePath = `${KIND_DIRECTORIES[value.kind]}/${key}.md`
+  const archivePath = `${DIRECTORY_NAMES.archive}/${ARCHIVE_DIRECTORIES[value.kind]}/${key}.md`
+  if (value.path !== activePath && value.path !== archivePath) return false
+  if (!isNonNegativeNumber(value.title_len) || !isNonNegativeNumber(value.body_len)) return false
+  if (typeof value.updated_at !== "string" || !isUtcTimestamp(value.updated_at)) return false
+  if (!isNullableUtcTimestamp(value.review_at)) return false
+  if (!isNullableEntryId(value.supersedes) || !isNullableEntryId(value.superseded_by)) return false
+  if (typeof value.source_type !== "string" || !isEntrySourceType(value.source_type)) return false
+  return true
+}
+
 function isIndexFileShape(value: unknown): value is IndexFile {
   if (!isRecord(value)) return false
   if (typeof value.version !== "number" || !Number.isSafeInteger(value.version) || value.version < 1) {
     return false
   }
-  if (typeof value.generated_at !== "string") return false
+  if (typeof value.generated_at !== "string" || !isUtcTimestamp(value.generated_at)) return false
   if (!isRecord(value.entries) || !isRecord(value.stats) || !isRecord(value.usage)) return false
   for (const field of USAGE_NUMBER_FIELDS) {
-    if (typeof value.usage[field] !== "number") return false
+    if (!isNonNegativeNumber(value.usage[field])) return false
   }
-  for (const item of Object.values(value.entries)) {
-    if (!isRecord(item)) return false
-    if (typeof item.id !== "string" || typeof item.path !== "string") return false
+  for (const [key, item] of Object.entries(value.entries)) {
+    if (!isIndexEntryShape(key, item)) return false
+  }
+  for (const item of Object.values(value.stats)) {
+    if (!isEntryStatsShape(item)) return false
   }
   return true
 }
@@ -216,12 +281,11 @@ export type RebuildIndexResult =
   | RebuildIndexSuccess
   | { readonly ok: false; readonly code: "read_failed"; readonly message: string }
 
-/**
- * 全量重建索引并原子写入 `_index.json`（不修改任何条目文件）。
- * 损坏的条目文件跳过并记日志；旧索引损坏尽量沿用其 version 数字以保持单调；
- * 索引写入失败不影响条目真相，返回 `index_stale: true`。
- */
-export async function rebuildIndex(
+function indexLockKey(root: string, userId: string): string {
+  return resolve(personalMemoryPaths(root, userId).index)
+}
+
+async function rebuildIndexUnlocked(
   root: string,
   userId: string,
   options: IndexStoreOptions = {},
@@ -287,6 +351,21 @@ export async function rebuildIndex(
   return { ok: true, index, index_stale: false, skipped }
 }
 
+/**
+ * 全量重建索引并原子写入 `_index.json`（不修改任何条目文件）。
+ * 损坏的条目文件跳过并记日志；旧索引损坏尽量沿用其 version 数字以保持单调；
+ * 索引写入失败不影响条目真相，返回 `index_stale: true`。
+ */
+export async function rebuildIndex(
+  root: string,
+  userId: string,
+  options: IndexStoreOptions = {},
+): Promise<RebuildIndexResult> {
+  return withPathLock(indexLockKey(root, userId), () =>
+    rebuildIndexUnlocked(root, userId, options),
+  )
+}
+
 export type ReadIndexResult =
   | {
       readonly ok: true
@@ -298,11 +377,7 @@ export type ReadIndexResult =
     }
   | { readonly ok: false; readonly code: "read_failed"; readonly message: string }
 
-/**
- * 读取索引：目录缺失返回空索引（不创建目录）；索引缺失/损坏则重建并落盘。
- * 正常读取不主动扫描条目文件（条目真相仍以文件为准，异常由重建与写入路径修复）。
- */
-export async function readIndex(
+async function readIndexUnlocked(
   root: string,
   userId: string,
   options: IndexStoreOptions = {},
@@ -343,7 +418,7 @@ export async function readIndex(
     // 索引缺失/不可读都按缓存失效处理：从条目文件重建（重建内部会记日志）。
   }
 
-  const rebuilt = await rebuildIndex(root, userId, options)
+  const rebuilt = await rebuildIndexUnlocked(root, userId, options)
   if (!rebuilt.ok) return rebuilt
   return {
     ok: true,
@@ -353,6 +428,18 @@ export async function readIndex(
     directoryMissing: false,
     skipped: rebuilt.skipped,
   }
+}
+
+/**
+ * 读取索引：目录缺失返回空索引（不创建目录）；索引缺失/损坏则重建并落盘。
+ * 正常读取不主动扫描条目文件（条目真相仍以文件为准，异常由重建与写入路径修复）。
+ */
+export async function readIndex(
+  root: string,
+  userId: string,
+  options: IndexStoreOptions = {},
+): Promise<ReadIndexResult> {
+  return withPathLock(indexLockKey(root, userId), () => readIndexUnlocked(root, userId, options))
 }
 
 export type MergeIndexStatsResult =
@@ -365,11 +452,7 @@ export type MergeIndexStatsResult =
     }
   | { readonly ok: false; readonly code: "read_failed"; readonly message: string }
 
-/**
- * 旁路合并使用统计到 `_index.json`（不改条目文件、不 bump version、不改变 generated_at）。
- * 只更新索引里仍存在的条目 id；目录缺失时不创建目录。
- */
-export async function mergeIndexStats(
+async function mergeIndexStatsUnlocked(
   root: string,
   userId: string,
   updates: Readonly<Record<string, Partial<EntryStats>>>,
@@ -377,7 +460,7 @@ export async function mergeIndexStats(
 ): Promise<MergeIndexStatsResult> {
   const d = resolveStorageDeps(options.deps)
   const log = options.log ?? d.log
-  const read = await readIndex(root, userId, options)
+  const read = await readIndexUnlocked(root, userId, options)
   if (!read.ok) return read
   if (read.directoryMissing) {
     return {
@@ -432,6 +515,21 @@ export async function mergeIndexStats(
     directoryMissing: false,
     updated,
   }
+}
+
+/**
+ * 旁路合并使用统计到 `_index.json`（不改条目文件、不 bump version、不改变 generated_at）。
+ * 只更新索引里仍存在的条目 id；目录缺失时不创建目录；与重建/其他合并按索引路径串行化。
+ */
+export async function mergeIndexStats(
+  root: string,
+  userId: string,
+  updates: Readonly<Record<string, Partial<EntryStats>>>,
+  options: IndexStoreOptions = {},
+): Promise<MergeIndexStatsResult> {
+  return withPathLock(indexLockKey(root, userId), () =>
+    mergeIndexStatsUnlocked(root, userId, updates, options),
+  )
 }
 
 const README_CONTENT = [

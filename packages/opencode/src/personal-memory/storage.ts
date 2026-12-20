@@ -452,7 +452,8 @@ export async function scanEntries(
 
 const PATH_LOCKS = new Map<string, Promise<unknown>>()
 
-async function withPathLock<T>(key: string, task: () => Promise<T>): Promise<T> {
+/** 同路径操作串行化（进程内锁）；供写条目与索引读改写等跨模块复用。 */
+export async function withPathLock<T>(key: string, task: () => Promise<T>): Promise<T> {
   const previous = PATH_LOCKS.get(key) ?? Promise.resolve()
   const run = previous.catch(() => undefined).then(task)
   PATH_LOCKS.set(key, run)
