@@ -8407,6 +8407,201 @@ describe("个人记忆辅助视图接线（027 T017）", () => {
     }
   })
 
+  test("待确认分段下点左栏「＋」：回到中栏并打开新增表单", async () => {
+    const { api } = 造接口()
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-pending']")!.click()
+    await 等到(() => text(host, "memory-pending-empty") === "没有待确认的提议")
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-add']")!.click()
+    await 等到(() => text(host, "memory-form-title-heading") === "新增记忆")
+    expect(text(host, "memory-form-title-heading")).toBe("新增记忆")
+    expect(不存在(host, "[data-slot='memory-pending']")).toBe(true)
+    expect(!不存在(host, "[data-slot='memory-center']")).toBe(true)
+  })
+
+  test("足迹分段下点左栏「＋」：退出足迹并打开新增表单", async () => {
+    const { api } = 造接口()
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    const 足迹段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "footprint")
+    expect(足迹段 !== undefined).toBe(true)
+    足迹段!.click()
+    await 等到(() => text(host, "memory-footprint-summary") !== undefined)
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-add']")!.click()
+    await 等到(() => text(host, "memory-form-title-heading") === "新增记忆")
+    expect(text(host, "memory-form-title-heading")).toBe("新增记忆")
+    expect(不存在(host, "[data-slot='memory-footprint']")).toBe(true)
+    expect(!不存在(host, "[data-slot='memory-center']")).toBe(true)
+    const 规矩段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "rules")
+    expect(规矩段?.getAttribute("aria-pressed")).toBe("true")
+  })
+
+  test("导入提交后已挂载的待确认区重新读取并显示新提议", async () => {
+    const 摘要 = { entries: 12, rules: 5, memories: 7, pending: 3, archived: 2, conflicts: 1 }
+    let 待确认次数 = 0
+    const { api, records } = 造接口((记录) => {
+      if (记录.url === "/openhive/personal-memory/pending") {
+        待确认次数 += 1
+        if (待确认次数 === 1) {
+          return json({ ok: true, pending: [], pending_count: 0, tidy_hint: false })
+        }
+        return json({
+          ok: true,
+          pending: [
+            {
+              id: "pr_after_import_001",
+              action: "create",
+              kind: "preference",
+              kind_label: "我的偏好",
+              kind_reason: "导入后产生的新提议",
+              scope: "global",
+              title: "导入后出现的新提议",
+              body: "导入后的正文",
+              body_excerpt: "导入后的正文",
+              body_truncated: false,
+              source_label: "本人手动新增",
+              applicable_when: "写报告时",
+              not_applicable_when: "闲聊时",
+              confidence: "CONFIRMED",
+              target_entry_id: null,
+              created_at: "2026-12-21T10:00:00.000Z",
+              state: "pending",
+              message_id: null,
+              session_id: null,
+              card_available: true,
+            },
+          ],
+          pending_count: 1,
+          tidy_hint: false,
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/import/validate") {
+        return json({
+          ok: true,
+          importId: "imp_reload_001",
+          summary: 摘要,
+          warnings: [],
+          expiresAt: "2026-12-21T12:00:00.000Z",
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/import/commit") {
+        return json({
+          ok: true,
+          importId: "imp_reload_001",
+          rollbackId: "rb_reload_001",
+          summary: 摘要,
+        })
+      }
+      return undefined
+    })
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-pending']")!.click()
+    await 等到(() => text(host, "memory-pending-empty") === "没有待确认的提议")
+    expect(待确认次数).toBe(1)
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-import']")!.click()
+    await 等到(() => 页面槽("memory-import-dialog") !== null)
+    const 输入 = document.body.querySelector<HTMLInputElement>("[data-slot='memory-import-file']")
+    expect(输入 !== null).toBe(true)
+    Object.defineProperty(输入!, "files", {
+      configurable: true,
+      value: [new File(["PK-导出包"], "记忆导出.zip", { type: "application/zip" })],
+    })
+    输入!.dispatchEvent(new Event("change", { bubbles: true }))
+    await 等到(() => 页面槽("memory-import-summary") !== null)
+    页面槽("memory-import-confirm")!.click()
+    await 等到(() => 页面槽("memory-import-done") !== null)
+
+    await 等到(() => text(host, "memory-confirm-title") === "导入后出现的新提议")
+    expect(text(host, "memory-confirm-title")).toBe("导入后出现的新提议")
+    expect(待确认次数 >= 2).toBe(true)
+    expect(
+      records.filter((r) => r.url === "/openhive/personal-memory/pending").length >= 2,
+    ).toBe(true)
+    expect(!不存在(host, "[data-slot='memory-pending']")).toBe(true)
+  })
+
+  test("导入提交后已挂载的工作足迹重新读取", async () => {
+    const 摘要 = { entries: 12, rules: 5, memories: 7, pending: 3, archived: 2, conflicts: 1 }
+    let 足迹次数 = 0
+    const { api } = 造接口((记录) => {
+      if (记录.url === "/openhive/personal-memory/footprint") {
+        足迹次数 += 1
+        return json({
+          ok: true,
+          enabled: true,
+          summary_line:
+            足迹次数 === 1
+              ? "4 个项目 · 37 次会话 · 12 份成果"
+              : "5 个项目 · 41 次会话 · 15 份成果",
+          months: [],
+          yearly_rollup: [],
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/import/validate") {
+        return json({
+          ok: true,
+          importId: "imp_footprint_001",
+          summary: 摘要,
+          warnings: [],
+          expiresAt: "2026-12-21T12:00:00.000Z",
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/import/commit") {
+        return json({
+          ok: true,
+          importId: "imp_footprint_001",
+          rollbackId: "rb_footprint_001",
+          summary: 摘要,
+        })
+      }
+      return undefined
+    })
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    const 足迹段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "footprint")
+    expect(足迹段 !== undefined).toBe(true)
+    足迹段!.click()
+    await 等到(
+      () => text(host, "memory-footprint-summary")?.includes("4 个项目 · 37 次会话 · 12 份成果") === true,
+    )
+    expect(足迹次数).toBe(1)
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-import']")!.click()
+    await 等到(() => 页面槽("memory-import-dialog") !== null)
+    const 输入 = document.body.querySelector<HTMLInputElement>("[data-slot='memory-import-file']")
+    expect(输入 !== null).toBe(true)
+    Object.defineProperty(输入!, "files", {
+      configurable: true,
+      value: [new File(["PK-导出包"], "记忆导出.zip", { type: "application/zip" })],
+    })
+    输入!.dispatchEvent(new Event("change", { bubbles: true }))
+    await 等到(() => 页面槽("memory-import-summary") !== null)
+    页面槽("memory-import-confirm")!.click()
+    await 等到(() => 页面槽("memory-import-done") !== null)
+
+    await 等到(
+      () => text(host, "memory-footprint-summary")?.includes("5 个项目 · 41 次会话 · 15 份成果") === true,
+    )
+    expect(text(host, "memory-footprint-summary")?.includes("5 个项目 · 41 次会话 · 15 份成果")).toBe(true)
+    expect(足迹次数 >= 2).toBe(true)
+    expect(!不存在(host, "[data-slot='memory-footprint']")).toBe(true)
+  })
+
   test("显式 memoryActions 覆盖内部挂载；未注入 memoryApi 时点击入口不发请求", async () => {
     const 调用: string[] = []
     const host = mount(() => (

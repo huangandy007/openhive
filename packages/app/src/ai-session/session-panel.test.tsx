@@ -4053,6 +4053,7 @@ const 造记忆接口 = (部分: Partial<MemoryApi> = {}): MemoryApi => ({
   deferPending: 记忆未实现,
   listConflicts: async () => ({ kind: "ok", value: { conflicts: [] } }),
   resolveConflict: 记忆未实现,
+  // 【保留的定制 · 同步上游时不要丢】（027 T017）辅助视图 / 导入导出接口替身。
   footprint: 记忆未实现,
   tidySuggest: 记忆未实现,
   checkup: 记忆未实现,

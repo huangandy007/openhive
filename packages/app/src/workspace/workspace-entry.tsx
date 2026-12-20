@@ -575,10 +575,15 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
    * 与待确认区 / 足迹分段互斥——点左栏分段或类别时收起辅助视图；点体检 / 整理时清掉待确认高亮。
    */
   const [记忆辅助, set记忆辅助] = createSignal<"checkup" | "tidy" | null>(null)
+  /** 027 T017 修复轮 1：辅助视图下点「＋」时先置真，PersonalMemoryCenter 重新挂载后消费并复位。 */
+  const [记忆新增待开, set记忆新增待开] = createSignal(false)
+  /** 027 T017 修复轮 1：导入提交后递增，让已挂载的待确认区 / 足迹视图重新挂载并重新读取。 */
+  const [记忆刷新代次, set记忆刷新代次] = createSignal(1)
 
   createEffect(() => {
     if (视图() !== "personal-memory") {
       set记忆辅助(null)
+      set记忆新增待开(false)
       return
     }
     if (!记忆已接入()) return
@@ -610,6 +615,7 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
       <MemoryImportDialog
         api={api}
         onImported={() => {
+          set记忆刷新代次((n) => n + 1)
           void 记忆.refresh()
           refreshMemoryAlerts()
         }}
@@ -656,6 +662,24 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
     记忆已接入() &&
     记忆.activeSection() !== "pending" &&
     记忆.segment() === "footprint"
+  const 记忆中栏在 = () =>
+    辅助在() === null && !显示待确认() && !显示足迹()
+  /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T017 修复轮 1）左栏「＋」唤起新增表单：
+   * 中栏正在显示默认页时沿用 `requestAdd` 计数；若被待确认 / 足迹 / 体检 / 整理占着，
+   * 先置挂载后打开标记并切回默认分段，等 PersonalMemoryCenter 重新挂载时直接打开表单
+   * （不能只递增计数——那时没有已挂载的订阅者，请求会被吞掉）。
+   */
+  const 点记忆新增 = () => {
+    if (记忆中栏在()) {
+      set记忆辅助(null)
+      记忆.requestAdd()
+      return
+    }
+    set记忆新增待开(true)
+    set记忆辅助(null)
+    记忆.setSegment("rules")
+  }
 
   let 记忆入口已处理 = false
   createEffect(() => {
@@ -2173,14 +2197,7 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                   记忆已接入() ? 记忆.mergeSuggestionCount() : undefined
                 }
                 readFailed={记忆已接入() && 记忆.readFailed()}
-                onAdd={
-                  记忆已接入()
-                    ? () => {
-                        set记忆辅助(null)
-                        记忆.requestAdd()
-                      }
-                    : undefined
-                }
+                onAdd={记忆已接入() ? 点记忆新增 : undefined}
                 onExport={记忆导出入口}
                 onImport={记忆导入入口}
                 onCheckup={记忆体检入口}
@@ -2899,19 +2916,23 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                     onClose={() => set记忆辅助(null)}
                   />
                 </Show>
-                <Show when={显示待确认()}>
-                  <MemoryPending
-                    api={props.memoryApi}
-                    onChanged={() => void 记忆.refresh()}
-                    scopeOptions={记忆.scopeOptions()}
-                  />
+                <Show keyed when={显示待确认() ? 记忆刷新代次() : 0}>
+                  {(_key) => (
+                    <MemoryPending
+                      api={props.memoryApi}
+                      onChanged={() => void 记忆.refresh()}
+                      scopeOptions={记忆.scopeOptions()}
+                    />
+                  )}
                 </Show>
-                <Show when={显示足迹()}>
-                  <MemoryFootprint
-                    api={props.memoryApi}
-                    preferences={props.memoryPreferences}
-                    onChanged={() => void 记忆.refresh()}
-                  />
+                <Show keyed when={显示足迹() ? 记忆刷新代次() : 0}>
+                  {(_key) => (
+                    <MemoryFootprint
+                      api={props.memoryApi}
+                      preferences={props.memoryPreferences}
+                      onChanged={() => void 记忆.refresh()}
+                    />
+                  )}
                 </Show>
                 <Show keyed when={辅助在() === null && !显示待确认() && !显示足迹() ? 记忆.centerKey() : 0}>
                   {(_key) => (
@@ -2922,6 +2943,8 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                       highlightedEntryId={记忆.highlightedEntryId()}
                       scopeOptions={记忆.scopeOptions()}
                       addRequest={记忆.addRequest()}
+                      openAddOnMount={记忆新增待开()}
+                      onAddOpened={() => set记忆新增待开(false)}
                       onAdd={记忆.clearSaveError}
                       onExport={记忆导出入口}
                       onEdit={

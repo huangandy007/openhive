@@ -230,14 +230,14 @@ describe("NewLayout 生产装配 · 冲突接线（FR-034、FR-045、FR-047）",
     expect(typeof 捕获?.memoryApi?.listEntries).toBe("function")
     expect(typeof 捕获?.memoryApi?.createEntry).toBe("function")
     expect(typeof 捕获?.memoryApi?.updateEntry).toBe("function")
-    // 027 T017：辅助视图与导出入口走同一份注入实例。
+    // 【保留的定制 · 同步上游时不要丢】（027 T017）辅助视图与导出入口走同一份注入实例；
+    // 工作足迹关闭开关的偏好客户端也由生产装配层注入（C-UI-7）。
     expect(typeof 捕获?.memoryApi?.footprint).toBe("function")
     expect(typeof 捕获?.memoryApi?.tidySuggest).toBe("function")
     expect(typeof 捕获?.memoryApi?.checkup).toBe("function")
     expect(typeof 捕获?.memoryApi?.validateImport).toBe("function")
     expect(typeof 捕获?.memoryApi?.commitImport).toBe("function")
     expect(typeof 捕获?.memoryApi?.exportArchive).toBe("function")
-    // 工作足迹关闭开关的偏好客户端也由生产装配层注入（C-UI-7）。
     expect(捕获?.memoryPreferences !== undefined).toBe(true)
     expect(typeof 捕获?.memoryPreferences?.read).toBe("function")
     expect(typeof 捕获?.memoryPreferences?.write).toBe("function")

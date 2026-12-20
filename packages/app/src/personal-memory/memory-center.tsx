@@ -7,7 +7,7 @@
  * - 读取失败只渲染「读取失败」，不渲染空状态 / 0 条 / 用量 / 统计（与 0 条记忆明确区分）。
  */
 
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js"
 import type { MemoryEntryCard, MemoryKind, MemoryOverview } from "./memory-api"
 import { isResidentKind } from "./memory-api"
 import {
@@ -71,6 +71,13 @@ export interface PersonalMemoryCenterProps {
    * 初值不触发；仅变化时打开。
    */
   readonly addRequest?: number
+  /**
+   * 027 T017 修复轮 1：挂载时直接打开新增表单。用于左栏「＋」在辅助视图（待确认 / 足迹 /
+   * 体检 / 整理）下发出请求、中栏稍后才重新挂载的场景；由父级在挂载前置真，挂载后经
+   * `onAddOpened` 复位，避免后续重新挂载再次打开。
+   */
+  readonly openAddOnMount?: boolean
+  readonly onAddOpened?: () => void
 }
 
 interface 表单状态 {
@@ -86,7 +93,14 @@ export function PersonalMemoryCenter(props: PersonalMemoryCenterProps) {
   const 状态 = () => props.loadState ?? "ok"
   const [本地搜索, set本地搜索] = createSignal("")
   const [跳过示例, set跳过示例] = createSignal<ReadonlySet<string>>(new Set())
-  const [表单, set表单] = createSignal<表单状态 | null>(null)
+  const [表单, set表单] = createSignal<表单状态 | null>(
+    props.openAddOnMount === true
+      ? { mode: "add", entryId: null, exampleKey: null, initial: {} }
+      : null,
+  )
+  onMount(() => {
+    if (props.openAddOnMount === true) props.onAddOpened?.()
+  })
 
   const 搜索词 = () => (props.search ?? 本地搜索()).trim()
 

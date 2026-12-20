@@ -7,7 +7,13 @@
 
 import { afterEach, describe, expect, test } from "bun:test"
 import { render } from "solid-js/web"
-import type { MemoryApi, MemoryOutcome, MemoryProposal, PendingList } from "./memory-api"
+import type {
+  ConfirmResult,
+  MemoryApi,
+  MemoryOutcome,
+  MemoryProposal,
+  PendingList,
+} from "./memory-api"
 import { MemoryPending, type MemoryPendingProps } from "./memory-pending"
 
 const 挂过的: Array<() => void> = []
@@ -79,8 +85,8 @@ const 读失败 = (): MemoryOutcome<PendingList> => ({
 
 interface 替身选项 {
   readonly pending?: () => Promise<MemoryOutcome<PendingList>>
-  readonly confirm?: (id: string, edits?: unknown) => Promise<MemoryOutcome<{ state: "confirmed"; entryId: string }>>
-  readonly keep?: (id: string) => Promise<MemoryOutcome<{ state: "confirmed"; entryId: string }>>
+  readonly confirm?: (id: string, edits?: unknown) => Promise<MemoryOutcome<ConfirmResult>>
+  readonly keep?: (id: string) => Promise<MemoryOutcome<ConfirmResult>>
   readonly reject?: (id: string) => Promise<MemoryOutcome<{ state: "rejected" }>>
 }
 
@@ -338,5 +344,47 @@ describe("MemoryPending 四动作与状态文案（C-UI-4 / FR-016）", () => {
     expect(文(取(host, "memory-form-error"))).toBe("标题过长：最多 30 字")
     expect(取(host, "memory-pending-edit") !== null).toBe(true)
     expect(取(host, "memory-pending-status") === null).toBe(true)
+  })
+
+  test("确认返回 pending（服务端转入冲突）：通知 onChanged，但卡片保留且不冒充已保存", async () => {
+    const { api, 调用 } = 造替身({
+      confirm: async () => ({
+        kind: "ok",
+        value: { state: "pending", conflictId: "cf_created_001" },
+      }),
+    })
+    let 刷新次数 = 0
+    const host = 挂({ api, onChanged: () => { 刷新次数 += 1 } })
+    await 等(() => 取(host, "memory-confirm-card") !== null)
+
+    取<HTMLButtonElement>(host, "memory-confirm-confirm")!.click()
+    await 等(() => 刷新次数 === 1)
+
+    expect(调用).toEqual(["listPending", "confirmPending:pr_pending001"])
+    expect(取(host, "memory-confirm-card") !== null).toBe(true)
+    expect(取(host, "memory-confirm-status") === null).toBe(true)
+    expect(取(host, "memory-confirm-error") === null).toBe(true)
+    expect(取<HTMLButtonElement>(host, "memory-confirm-confirm")!.disabled).toBe(false)
+  })
+
+  test("只留本项目返回 pending（服务端转入冲突）：通知 onChanged，但卡片保留且不冒充已保存", async () => {
+    const { api, 调用 } = 造替身({
+      keep: async () => ({
+        kind: "ok",
+        value: { state: "pending", conflictId: "cf_created_002" },
+      }),
+    })
+    let 刷新次数 = 0
+    const host = 挂({ api, onChanged: () => { 刷新次数 += 1 } })
+    await 等(() => 取(host, "memory-confirm-card") !== null)
+
+    取<HTMLButtonElement>(host, "memory-confirm-keep-in-project")!.click()
+    await 等(() => 刷新次数 === 1)
+
+    expect(调用).toEqual(["listPending", "keepInProject:pr_pending001"])
+    expect(取(host, "memory-confirm-card") !== null).toBe(true)
+    expect(取(host, "memory-confirm-status") === null).toBe(true)
+    expect(取(host, "memory-confirm-error") === null).toBe(true)
+    expect(取<HTMLButtonElement>(host, "memory-confirm-keep-in-project")!.disabled).toBe(false)
   })
 })

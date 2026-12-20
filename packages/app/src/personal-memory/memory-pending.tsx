@@ -97,13 +97,14 @@ export function MemoryPending(props: MemoryPendingProps): JSX.Element {
 
   const 点确认 = async (proposal: MemoryProposal): Promise<MemoryConfirmOutcome> => {
     const outcome = await api().confirmPending(proposal.id)
-    if (outcome.kind === "ok" && outcome.value.state !== "pending") 已动作()
+    // 服务端转入冲突（state: "pending"）也要让父级刷新；卡片本身既不隐藏，也不冒充保存成功。
+    if (outcome.kind === "ok") 已动作()
     return 转确认结果(outcome)
   }
 
   const 点只留本项目 = async (proposal: MemoryProposal): Promise<MemoryConfirmOutcome> => {
     const outcome = await api().keepInProject(proposal.id)
-    if (outcome.kind === "ok" && outcome.value.state !== "pending") 已动作()
+    if (outcome.kind === "ok") 已动作()
     return 转确认结果(outcome)
   }
 
