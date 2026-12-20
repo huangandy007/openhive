@@ -95,25 +95,33 @@ export function computeResidentUsage(entries: readonly Entry[], config: Resident
   }
 }
 
-/** 当前会话上下文：项目 id 与场景标签（C-INJ-1）。省略 projectId 时只匹配 global。 */
+/** 当前会话上下文：项目 id、场景标签与项目归档状态（C-INJ-1）。省略 projectId 时只匹配 global。 */
 export interface ResidentContext {
   readonly projectId?: string | null
   readonly scenarioTags?: readonly string[]
+  /** 当前项目已归档：不加载其 `project:` 条目（FR-025）。 */
+  readonly projectArchived?: boolean | null
 }
 
-/** 单条作用域是否属于当前上下文（global 恒匹配；scenario:/project: 精确匹配）。 */
+function hasProjectContext(context: ResidentContext): boolean {
+  return typeof context.projectId === "string" && context.projectId.length > 0
+}
+
+/** 单条作用域是否属于当前上下文：global 恒匹配；scenario 需在当前项目内且标签命中；project 需匹配当前项目且未归档。 */
 export function residentEntryMatchesContext(
   entry: Pick<Entry, "scope">,
   context: ResidentContext = {},
 ): boolean {
   if (entry.scope === "global") return true
   if (entry.scope.startsWith("scenario:")) {
+    if (!hasProjectContext(context)) return false
     const tag = entry.scope.slice("scenario:".length)
     return (context.scenarioTags ?? []).includes(tag)
   }
   if (entry.scope.startsWith("project:")) {
+    if (!hasProjectContext(context) || context.projectArchived === true) return false
     const projectId = entry.scope.slice("project:".length)
-    return context.projectId !== undefined && context.projectId !== null && context.projectId === projectId
+    return context.projectId === projectId
   }
   return false
 }

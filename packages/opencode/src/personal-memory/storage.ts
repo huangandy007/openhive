@@ -46,6 +46,9 @@ export interface DirEntryLike {
 export interface StatLike {
   isDirectory(): boolean
   isFile(): boolean
+  /** 真实 fs.stat 提供；注入桩可省略（指纹摘要按 0 处理）。 */
+  readonly mtimeMs?: number
+  readonly size?: number
 }
 
 /** 可注入的文件系统原语；未提供项使用默认实现。 */
