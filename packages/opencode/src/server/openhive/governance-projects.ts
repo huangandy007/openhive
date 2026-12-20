@@ -53,6 +53,9 @@ import { sql } from "drizzle-orm"
 import { Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { AnchorWorkspace } from "../routes/instance/httpapi/middleware/anchor-workspace"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：治理兜底归档同样非阻塞投递归档前检查点。
+import { resolveTaskModelFactory } from "@/personal-memory/model"
+import { createPreArchiveCheckpoint, type PreArchiveCheckpoint } from "@/personal-memory/triggers"
 import { archiveProject, MinioConfig, type MinioSettings } from "./archive"
 import { OpenhiveAudit } from "./audit"
 import { GovernanceAuthz } from "./governance-authz"
@@ -86,6 +89,7 @@ interface Deps {
   readonly pg: OpenhivePg.Interface["pg"]
   /** `Option`：没配 MinIO 的应用照常起得来，只是归档回 503（同 `archive.ts` 文件头）。 */
   readonly minio: Option.Option<MinioSettings>
+  readonly preArchiveCheckpoint?: PreArchiveCheckpoint
 }
 
 export const routes = HttpRouter.use((router) =>
@@ -93,9 +97,20 @@ export const routes = HttpRouter.use((router) =>
     const config = yield* AnchorWorkspace.Config
     const openhivePg = yield* OpenhivePg.Service
     const minio = yield* MinioConfig
+    const personalMemoryModelFactory = yield* resolveTaskModelFactory()
+    const preArchiveCheckpoint = createPreArchiveCheckpoint(
+      personalMemoryModelFactory !== undefined
+        ? { modelFactory: personalMemoryModelFactory }
+        : {},
+    )
     // 全在层构造期取、请求期用闭包——理由见 `project.ts` 的 `routes` 注释（请求 fiber 的
     // context 里没有 app 层服务）。身份是唯一例外，请求期 `Effect.serviceOption`。
-    const deps: Deps = { root: config.root, pg: openhivePg.pg, minio: minio.connection }
+    const deps: Deps = {
+      root: config.root,
+      pg: openhivePg.pg,
+      minio: minio.connection,
+      preArchiveCheckpoint,
+    }
 
     yield* router.add("GET", PATH.list, () => handleList(deps))
     yield* router.add("GET", PATH.members, () => handleMembers(deps))
@@ -308,7 +323,19 @@ function handleArchive(request: HttpServerRequest.HttpServerRequest, deps: Deps)
     }
     const settings = deps.minio.value
 
-    yield* Effect.promise(() => archiveProject({ root: deps.root, minio: settings, pg }, projectId))
+    yield* Effect.promise(() =>
+      archiveProject(
+        {
+          root: deps.root,
+          minio: settings,
+          pg,
+          ...(deps.preArchiveCheckpoint !== undefined
+            ? { preArchiveCheckpoint: deps.preArchiveCheckpoint }
+            : {}),
+        },
+        projectId,
+      ),
+    )
     yield* 记账.记(deps, userId, { ...base, result: "ok", detail: { memberCount: members.length } })
     return ok({ projectId, archived: true })
   })

@@ -54,6 +54,34 @@ export function projectIdOfDirectory(directory: string, root: string, userId: st
   return projectId
 }
 
+export interface OwnerIdentity {
+  readonly userId: string
+  readonly projectId: string | null
+}
+
+/**
+ * 从实例目录解析「该目录属于哪个用户 / 项目」（仅目录路径推导，不读元数据）。
+ * 只认 `{root}/{userId}`（userId 目录）或 `{root}/{userId}/{projectId}`（项目目录）两种形态；
+ * 越界、更深或路径段不安全 ⇒ `null`。供无 User 服务的后台 Idle 检查点使用。
+ */
+export function resolveOwnerFromDirectory(
+  directory: string | null | undefined,
+  root: string,
+): OwnerIdentity | null {
+  if (typeof directory !== "string" || directory.length === 0) return null
+  const rel = relative(resolve(root), resolve(directory))
+  if (!rel || isAbsolute(rel)) return null
+  const segments = rel.split(/[\\/]+/).filter(Boolean)
+  if (segments[0] === "..") return null
+  if (segments.length > 2) return null
+  const owner = segments[0]
+  if (!owner || !isSafePathSegment(owner)) return null
+  if (segments.length === 1) return { userId: owner, projectId: null }
+  const projectId = segments[1]
+  if (!projectId || !isSafePathSegment(projectId)) return null
+  return { userId: owner, projectId }
+}
+
 /**
  * 解析个人记忆身份：无 User / 非法 userId ⇒ `null`（不编造用户）；
  * 有用户但目录无法安全解析出项目 ⇒ `{ userId, projectId: null }`。

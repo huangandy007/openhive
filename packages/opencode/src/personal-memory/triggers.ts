@@ -8,20 +8,27 @@
  * 无变化时零消息、零文件；后台检查点不置真 `rememberActive`。日志只记固定字段，绝不含正文/标题/来源。
  */
 
-import { Cause, Duration, Effect, Stream } from "effect"
+import { Cause, Duration, Effect, Exit, Option, Stream } from "effect"
 import type { BackgroundJob } from "@/background/job"
+import { InstanceRef } from "@/effect/instance-ref"
+import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
+import { workspaceRoot } from "@opencode-ai/auth/workspace"
+import { createCheckpointWorker } from "./checkpoint-worker"
 import {
   DEFAULT_LIMITS,
   REMEMBER_PHRASE_PATTERNS,
   personalMemoryConfig,
   type PersonalMemoryConfig,
 } from "./constants"
+import { resolveOwnerFromDirectory } from "./identity"
+import { resolveTaskModelFactory, type PersonalMemoryModelFactory } from "./model"
 import {
   readPersonalMemorySessionState,
   updatePersonalMemorySessionState,
   type PersonalMemorySessionState,
   type SessionStateOptions,
+  type SessionStateStore,
 } from "./session-state"
 import { errorCodeOf, type LogFn } from "./storage"
 
@@ -170,8 +177,8 @@ export interface CheckpointWorkerInput {
 export type CheckpointWorker = (input: CheckpointWorkerInput) => Effect.Effect<string, unknown>
 
 /**
- * 默认 noop 占位，T014 替换为真实 worker（读会话 → 判定 → memory_propose）。
- * 当前只返回固定字符串 `"noop"`，无变化 ⇒ 零消息零文件。
+ * 无副作用 noop 桩（保留给测试与对照；T014b 起默认 worker 已换成真实
+ * `createCheckpointWorker`，无模型/无候选时同样安全返回 `"noop"`）。
  */
 export const noopCheckpointWorker: CheckpointWorker = () => Effect.succeed("noop")
 
@@ -236,14 +243,25 @@ export interface IdleCheckpointJobOptions {
   readonly worker?: CheckpointWorker
   readonly timeout?: Duration.Input
   readonly log?: LogFn
+  /** 默认真实 worker 的沙箱根/环境（测试可显式注入；缺省读 env 与 workspaceRoot）。 */
+  readonly env?: Record<string, string | undefined>
+  readonly root?: string
   /** 同一会话的 job id（默认按 session 固定，重复 Idle 并发时由 BackgroundJob 去重）。 */
   readonly jobID?: (sessionID: string) => string
+}
+
+function resolveOptionalSessions(): Effect.Effect<SessionStateStore | undefined> {
+  return Effect.serviceOption(Session.Service).pipe(
+    Effect.map((option) => (Option.isSome(option) ? option.value : undefined)),
+  )
 }
 
 /**
  * 为一次 Idle 事件投递单次有界 `BackgroundJob`：
  * - 超时默认 120s、失败/超时只记日志、不重试、不轮询；
  * - 投递本身失败也只记日志（不向调用方抛出）；
+ * - 默认真实 worker：从当前 Effect 上下文解析 `task` 模型工厂（缺模型/服务 ⇒ 安全 noop），
+ *   从 `Session.directory`（回落 `InstanceRef.directory`）解析目录归属身份；
  * - 无变化时 worker 返回 `"noop"` ⇒ 零消息零文件。
  */
 export const startIdleCheckpointJob = (
@@ -251,9 +269,48 @@ export const startIdleCheckpointJob = (
   options: IdleCheckpointJobOptions,
 ): Effect.Effect<BackgroundJob.Info | undefined> =>
   Effect.gen(function* () {
-    const worker = options.worker ?? noopCheckpointWorker
     const log = options.log ?? defaultLog
-    const input: CheckpointWorkerInput = { sessionID, reason: "idle" }
+    let worker = options.worker
+    let input: CheckpointWorkerInput
+    if (worker === undefined) {
+      const env = options.env ?? process.env
+      const root = options.root ?? workspaceRoot(env)
+      const modelFactory = yield* resolveTaskModelFactory()
+      const sessions = yield* resolveOptionalSessions()
+      const instance = yield* InstanceRef
+      let directory: string | null = instance?.directory ?? null
+      const sessionOption = yield* Effect.serviceOption(Session.Service)
+      if (Option.isSome(sessionOption)) {
+        const sessionExit = yield* sessionOption.value.get(sessionID as any).pipe(Effect.exit)
+        if (Exit.isSuccess(sessionExit)) {
+          const sessionDirectory = (sessionExit.value as { readonly directory?: unknown }).directory
+          if (typeof sessionDirectory === "string" && sessionDirectory.length > 0) {
+            directory = sessionDirectory
+          }
+        }
+      }
+      const owner = resolveOwnerFromDirectory(directory, root)
+      input = {
+        sessionID,
+        root,
+        reason: "idle",
+        ...(owner !== null
+          ? {
+              userId: owner.userId,
+              ...(owner.projectId !== null ? { projectId: owner.projectId } : {}),
+            }
+          : {}),
+      }
+      worker = createCheckpointWorker({
+        env,
+        root,
+        log,
+        ...(sessions !== undefined ? { sessions } : {}),
+        ...(modelFactory !== undefined ? { modelFactory } : {}),
+      })
+    } else {
+      input = { sessionID, reason: "idle" }
+    }
     const run = runBoundedCheckpoint({
       worker,
       input,
@@ -329,35 +386,85 @@ export interface ArchiveCheckpointOptions {
   readonly worker?: CheckpointWorker
   readonly timeout?: Duration.Input
   readonly log?: LogFn
+  /** 默认真实 worker 的环境 / 预捕获模型工厂 / 会话状态存储（测试可注入）。 */
+  readonly env?: Record<string, string | undefined>
+  readonly modelFactory?: PersonalMemoryModelFactory
+  readonly sessions?: SessionStateStore
 }
 
-export type ArchiveCheckpointInput = Omit<ArchiveCheckpointOptions, "worker" | "timeout" | "log">
+export type ArchiveCheckpointInput = Omit<
+  ArchiveCheckpointOptions,
+  "worker" | "timeout" | "log" | "env" | "modelFactory" | "sessions"
+>
 
 /** 归档前单次有界检查点（默认 worker 无变化零消息零文件；失败/超时只记日志，不抛出）。 */
 export const runArchiveCheckpoint = (
   options: ArchiveCheckpointOptions,
-): Effect.Effect<BoundedCheckpointResult, never> =>
-  runBoundedCheckpoint({
-    worker: options.worker ?? noopCheckpointWorker,
-    input: {
-      projectId: options.projectId,
-      members: options.members,
+): Effect.Effect<BoundedCheckpointResult, never> => {
+  if (options.worker !== undefined) {
+    return runBoundedCheckpoint({
+      worker: options.worker,
+      input: {
+        projectId: options.projectId,
+        members: options.members,
+        root: options.root,
+        reason: "archive",
+      },
+      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+      ...(options.log !== undefined ? { log: options.log } : {}),
+    })
+  }
+  return Effect.gen(function* () {
+    const env = options.env ?? process.env
+    const log = options.log ?? defaultLog
+    let modelFactory = options.modelFactory
+    if (modelFactory === undefined) modelFactory = yield* resolveTaskModelFactory()
+    const sessions = options.sessions ?? (yield* resolveOptionalSessions())
+    const worker = createCheckpointWorker({
+      env,
       root: options.root,
-      reason: "archive",
-    },
-    ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
+      log,
+      ...(sessions !== undefined ? { sessions } : {}),
+      ...(modelFactory !== undefined ? { modelFactory } : {}),
+    })
+    return yield* runBoundedCheckpoint({
+      worker,
+      input: {
+        projectId: options.projectId,
+        members: options.members,
+        root: options.root,
+        reason: "archive",
+      },
+      ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+      log,
+    })
   })
+}
+
+/**
+ * 构造归档前检查点接缝：路由层在层构造期捕获模型工厂后传入（请求期拿不到 app 服务，
+ * `#010-07` 同类问题）；未捕获到模型 ⇒ worker 内部安全 noop。
+ */
+export function createPreArchiveCheckpoint(
+  options: {
+    readonly env?: Record<string, string | undefined>
+    readonly modelFactory?: PersonalMemoryModelFactory
+    readonly log?: LogFn
+  } = {},
+): PreArchiveCheckpoint {
+  return (input) =>
+    Effect.runPromise(
+      runArchiveCheckpoint({
+        ...input,
+        ...(options.env !== undefined ? { env: options.env } : {}),
+        ...(options.modelFactory !== undefined ? { modelFactory: options.modelFactory } : {}),
+        log: options.log ?? defaultLog,
+      }),
+    ).then(() => undefined)
+}
 
 /** 归档前检查点入口（archive.ts 默认接缝）：不抛错，失败/超时通过默认固定字段日志记录，只返回有界结果。 */
-export const defaultPreArchiveCheckpoint = (input: ArchiveCheckpointInput): Promise<void> =>
-  Effect.runPromise(
-    runArchiveCheckpoint({
-      ...input,
-      worker: noopCheckpointWorker,
-      log: defaultLog,
-    }),
-  ).then(() => undefined)
+export const defaultPreArchiveCheckpoint: PreArchiveCheckpoint = createPreArchiveCheckpoint()
 
 /** 归档前有界任务可注入 runner（测试 / 调用方替换 worker）。 */
 export type PreArchiveCheckpoint = (input: ArchiveCheckpointInput) => Promise<void> | void

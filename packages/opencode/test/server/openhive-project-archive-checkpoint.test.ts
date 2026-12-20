@@ -110,4 +110,74 @@ describe("T012 归档前有界检查点", () => {
     expect(serialized.includes("secret-checkpoint-failure")).toBe(false)
     expect(serialized.includes(PROJECT_ID)).toBe(true)
   })
+
+  test("检查点挂起不阻塞归档：归档在检查点未完成时即完成", async () => {
+    const root = await tempDir()
+    const order: string[] = []
+    const pg = fakePg(order, [{ user_id: MEMBER_ID, role: "owner" }])
+    let release: (() => void) | undefined
+    const pending = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    try {
+      const archived = archiveProject(
+        {
+          root,
+          minio: MINIO,
+          pg: pg as unknown as ArchiveProjectDeps["pg"],
+          preArchiveCheckpoint: async () => {
+            order.push("checkpoint")
+            await pending
+          },
+        },
+        PROJECT_ID,
+      ).then(() => "archived" as const)
+      const outcome = await Promise.race([
+        archived,
+        new Promise<"timeout">((resolve) => {
+          setTimeout(() => resolve("timeout"), 150)
+        }),
+      ])
+      expect(outcome).toBe("archived")
+      expect(order).toEqual(["members", "checkpoint", "markArchived"])
+      expect(pg.calls).toBe(2)
+    } finally {
+      release?.()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+  })
+
+  test("检查点异步拒绝不阻断归档，日志只记固定字段", async () => {
+    const root = await tempDir()
+    const order: string[] = []
+    const pg = fakePg(order, [{ user_id: MEMBER_ID, role: "owner" }])
+    const 记录: unknown[][] = []
+    const 原warn = console.warn
+    console.warn = (...args: unknown[]) => {
+      记录.push(args)
+    }
+    try {
+      await archiveProject(
+        {
+          root,
+          minio: MINIO,
+          pg: pg as unknown as ArchiveProjectDeps["pg"],
+          preArchiveCheckpoint: async () => {
+            throw new Error("secret-async-checkpoint-failure")
+          },
+        },
+        PROJECT_ID,
+      )
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    } finally {
+      console.warn = 原warn
+    }
+
+    expect(order).toEqual(["members", "markArchived"])
+    expect(pg.calls).toBe(2)
+    const serialized = JSON.stringify(记录)
+    expect(serialized.includes("secret-async-checkpoint-failure")).toBe(false)
+    expect(serialized.includes(PROJECT_ID)).toBe(true)
+    expect(serialized.includes("error_code")).toBe(true)
+  })
 })

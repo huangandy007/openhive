@@ -16,12 +16,8 @@ import type { Audit } from "@opencode-ai/auth/audit"
 import { archiveStatesOf, projectMetaOf } from "@opencode-ai/auth/project-member"
 import { workspaceRoot } from "@opencode-ai/auth/workspace"
 import { User } from "@opencode-ai/core/user"
-import type { LanguageModel } from "ai"
-import { Config } from "@/config/config"
 import { InstanceRef } from "@/effect/instance-ref"
-import { Provider } from "@/provider/provider"
 import { Session } from "@/session/session"
-import { resolveModel } from "@/server/openhive/model-resolve"
 import { OpenhivePg } from "@/server/openhive/pg"
 import type {
   AuditRecordFn,
@@ -49,32 +45,17 @@ import {
   type WorkFootprintSummaryReader,
 } from "../personal-memory/footprint"
 import { charLength } from "../personal-memory/frontmatter"
-import { evaluateNonFactGate, validateProposalGateFields } from "../personal-memory/gates"
 import { getMemory, type MemoryGetResult } from "../personal-memory/get"
 import { resolveIdentity, type PersonalMemoryIdentity } from "../personal-memory/identity"
 import { createAiJudgeFromModel } from "../personal-memory/judge-ai"
-import { isEntryId } from "../personal-memory/paths"
-import {
-  computeProposalFingerprint,
-  DEDUPE_MESSAGE,
-  isProposalAction,
-  listProposalRecords,
-  NON_FACT_BLOCKED_MESSAGE,
-  validateProposalContent,
-  validateProposalSource,
-} from "../personal-memory/proposal-store"
-import { locateActiveEntry } from "../personal-memory/proposal-support"
-import { createProposal } from "../personal-memory/proposals"
-import { decideProposeCard } from "../personal-memory/propose-policy"
+import { resolveTaskModelFactory } from "../personal-memory/model"
+import { NON_FACT_BLOCKED_MESSAGE } from "../personal-memory/proposal-store"
+import { runProposeFlow } from "../personal-memory/propose-flow"
 import { scenarioPg, type ScenarioOptions } from "../personal-memory/scenario"
 import { searchMemory, type MemorySearchResult, type SearchInput } from "../personal-memory/search"
-import {
-  readPersonalMemorySessionState,
-  updatePersonalMemorySessionState,
-  type SessionStateStore,
-} from "../personal-memory/session-state"
+import type { SessionStateStore } from "../personal-memory/session-state"
 import { errorCodeOf, type LogFn, type StorageDeps } from "../personal-memory/storage"
-import type { CheckResult, Confidence, Judge, ProposalSource } from "../personal-memory/types"
+import type { Judge } from "../personal-memory/types"
 import * as Tool from "./tool"
 import * as Truncate from "./truncate"
 
@@ -92,7 +73,6 @@ const WORK_FOOTPRINT_COMPLETED_LOG_MESSAGE = "[personal-memory] 工作足迹查�
 const WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE = "[personal-memory] 工作足迹聚合读取失败"
 const SESSION_LIMIT_REACHED_CODE = "session_limit_reached" as const
 const SESSION_LIMIT_REACHED_MESSAGE = "本次会话的提议次数已达上限，不再记录这条提议。"
-const SOURCE_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
 
 export const MEMORY_SEARCH_DESCRIPTION =
   "按需检索本人的个人记忆资料（经验、做事流程、知识、方法），返回匹配摘要。仅在用户提到个人习惯/常用口径、或需要的资料不在项目上下文里时按需调用；不要每轮调用、不要一次列举全部。"
@@ -363,11 +343,6 @@ function fitFootprintOutput(summary: string, maxChars: number): string | null {
   return best
 }
 
-function isStrictProposalSource(value: unknown): value is ProposalSource {
-  if (!validateProposalSource(value)) return false
-  return SOURCE_REF_PATTERN.test(value.ref)
-}
-
 function resolveToolSessions(options: PersonalMemoryToolOptions): Effect.Effect<SessionStateStore | undefined> {
   if (options.sessions !== undefined) return Effect.succeed(options.sessions)
   return Effect.serviceOption(Session.Service).pipe(
@@ -379,6 +354,7 @@ function collectKnownNames(
   options: PersonalMemoryToolOptions,
   execution: PersonalMemoryToolExecution,
   sessionID: string,
+  sessions: SessionStateStore | undefined,
 ): Effect.Effect<readonly string[]> {
   return Effect.gen(function* () {
     const names = new Set<string>()
@@ -389,7 +365,6 @@ function collectKnownNames(
     }
     for (const name of options.knownNames ?? []) add(name)
 
-    const sessions = yield* resolveToolSessions(options)
     if (sessions !== undefined) {
       const sessionExit = yield* sessions.get(sessionID as any).pipe(Effect.exit)
       if (Exit.isSuccess(sessionExit)) {
@@ -422,71 +397,49 @@ function collectKnownNames(
   })
 }
 
-function resolveAuditOptions(
+/**
+ * 在工具 Effect 内先捕获 `OpenhivePg.Service`；通过全部闸后由共享流程延迟调用本函数，
+ * 避免校验前副作用（#004-09）以及异步闭包里丢服务上下文（#010-07）。
+ */
+function buildAuditOptions(
   options: PersonalMemoryToolOptions,
   execution: PersonalMemoryToolExecution,
-): Effect.Effect<PersonalMemoryAuditOptions | undefined> {
-  return Effect.gen(function* () {
-    const configured = options.audit
-    let target: Audit.AuditTarget | undefined = configured?.target
-    if (target === undefined) {
-      if (configured?.record !== undefined) {
-        target = { execute: async () => [] }
-      } else {
-        const pgOption = yield* Effect.serviceOption(OpenhivePg.Service)
-        if (Option.isSome(pgOption)) {
-          const pgService = pgOption.value
-          target = { execute: (query) => Promise.resolve().then(() => pgService.pg().execute(query)) }
-        } else {
-          const pg = scenarioPg(execution.env)
-          if (pg !== undefined) {
-            target = { execute: (query) => Promise.resolve().then(() => pg.execute(query)) }
-          }
-        }
+  pgService: OpenhivePg.Interface | undefined,
+): PersonalMemoryAuditOptions | undefined {
+  const configured = options.audit
+  let target: Audit.AuditTarget | undefined = configured?.target
+  if (target === undefined) {
+    if (configured?.record !== undefined) {
+      target = { execute: async () => [] }
+    } else if (pgService !== undefined) {
+      target = { execute: (query) => Promise.resolve().then(() => pgService.pg().execute(query)) }
+    } else {
+      const pg = scenarioPg(execution.env)
+      if (pg !== undefined) {
+        target = { execute: (query) => Promise.resolve().then(() => pg.execute(query)) }
       }
     }
-    if (target === undefined) return undefined
-    const actor = {
-      actorId: execution.user.id,
-      actorName: execution.user.name ?? "",
-      actorPoliceNo: execution.user.policeNo ?? "",
-    }
-    return {
-      target,
-      actor,
-      ...(configured?.occurredAt !== undefined ? { occurredAt: configured.occurredAt } : {}),
-      ...(configured?.warn !== undefined ? { warn: configured.warn } : {}),
-      ...(configured?.record !== undefined ? { record: configured.record } : {}),
-    }
-  })
+  }
+  if (target === undefined) return undefined
+  const actor = {
+    actorId: execution.user.id,
+    actorName: execution.user.name ?? "",
+    actorPoliceNo: execution.user.policeNo ?? "",
+  }
+  return {
+    target,
+    actor,
+    ...(configured?.occurredAt !== undefined ? { occurredAt: configured.occurredAt } : {}),
+    ...(configured?.warn !== undefined ? { warn: configured.warn } : {}),
+    ...(configured?.record !== undefined ? { record: configured.record } : {}),
+  }
 }
 
 function resolveJudge(options: PersonalMemoryToolOptions): Effect.Effect<Judge> {
   if (options.judge !== undefined) return Effect.succeed(options.judge)
-  return Effect.gen(function* () {
-    const configOption = yield* Effect.serviceOption(Config.Service)
-    const providerOption = yield* Effect.serviceOption(Provider.Service)
-    if (Option.isNone(configOption) || Option.isNone(providerOption)) {
-      return createAiJudgeFromModel(() => undefined)
-    }
-    const configService = configOption.value
-    const providerService = providerOption.value
-    return createAiJudgeFromModel(async () => {
-      const exit = await Effect.runPromiseExit(
-        Effect.gen(function* () {
-          const resolved = yield* resolveModel("task")
-          const provider = yield* Provider.Service
-          const model = yield* provider.getModel(resolved.providerID, resolved.modelID)
-          return yield* provider.getLanguage(model)
-        }).pipe(
-          Effect.provideService(Config.Service, configService),
-          Effect.provideService(Provider.Service, providerService),
-        ),
-      )
-      if (Exit.isFailure(exit)) return undefined
-      return exit.value as unknown as LanguageModel
-    })
-  })
+  return Effect.map(resolveTaskModelFactory(), (factory) =>
+    createAiJudgeFromModel(factory ?? (() => undefined)),
+  )
 }
 
 export function createPersonalMemoryTools(options: PersonalMemoryToolOptions = {}) {
@@ -639,246 +592,72 @@ export function createPersonalMemoryTools(options: PersonalMemoryToolOptions = {
           return yield* Effect.gen(function* () {
             const userId = execution.identity.userId
             const config = options.config ?? personalMemoryConfig(execution.env)
-            const sessionOptions = {
-              ...(options.sessions !== undefined ? { sessions: options.sessions } : {}),
-              ...(options.log !== undefined ? { log: options.log } : {}),
-            }
             const fail = (code: string, message: string) =>
               toolResult("提交个人记忆提议失败", toolFailure(code, message))
 
-            // ① 会话调用上限：达到上限不接收、不写文件、不写元数据、不计次。
-            const current = yield* readPersonalMemorySessionState(sessionID, sessionOptions)
-            if (current.proposeCalls >= config.proposeCallLimit) {
+            const sessions = yield* resolveToolSessions(options)
+            const pgOption = yield* Effect.serviceOption(OpenhivePg.Service)
+            const pgService = Option.isSome(pgOption) ? pgOption.value : undefined
+            const judge = yield* resolveJudge(options)
+
+            // 共享提议流程（`propose-flow.ts`，与后台检查点 worker 单一出处 `#002-06`）：
+            // 上限计次 → fingerprint 去重 → 字段校验 → 非事实闸 → 落盘+审计 → 弹卡公式。
+            const result = yield* Effect.promise(() =>
+              runProposeFlow({
+                root: execution.root,
+                userId,
+                sessionID,
+                messageID,
+                projectId: execution.identity.projectId,
+                input: args,
+                env: execution.env,
+                config,
+                ...(options.deps !== undefined ? { deps: options.deps } : {}),
+                ...(options.now !== undefined ? { now: options.now } : {}),
+                ...(options.log !== undefined ? { log: options.log } : {}),
+                ...(sessions !== undefined ? { sessions } : {}),
+                loadGateContext: async () => {
+                  const knownNames = await Effect.runPromise(
+                    collectKnownNames(options, execution, sessionID, sessions),
+                  )
+                  return { knownNames, judge }
+                },
+                loadAudit: async () => buildAuditOptions(options, execution, pgService),
+              }),
+            )
+
+            if (result.kind === "limit_reached") {
               return fail(SESSION_LIMIT_REACHED_CODE, SESSION_LIMIT_REACHED_MESSAGE)
             }
-            // 通过上限检查后立即计次，后续任何失败/去重/拦截都保留本次计数。
-            const stateAfter = yield* updatePersonalMemorySessionState(
-              sessionID,
-              (state) => ({ ...state, proposeCalls: state.proposeCalls + 1 }),
-              sessionOptions,
-            )
-
-            const record = isRecord(args) ? args : null
-
-            // ② fingerprint 去重：已 rejected/confirmed 的同 fingerprint 提议直接返回，
-            //    不调模型、不写新文件/审计、不弹卡（本次调用次数已计入）。
-            if (
-              record !== null &&
-              typeof record.kind === "string" &&
-              typeof record.scope === "string" &&
-              typeof record.title === "string" &&
-              typeof record.body === "string"
-            ) {
-              const fingerprint = computeProposalFingerprint({
-                kind: record.kind,
-                scope: record.scope,
-                title: record.title,
-                body: record.body,
-              })
-              const listed = yield* Effect.promise(() =>
-                listProposalRecords(execution.root, userId, {
-                  ...(options.deps !== undefined ? { deps: options.deps } : {}),
-                  ...(options.log !== undefined ? { log: options.log } : {}),
-                }),
-              )
-              if (!listed.ok) return fail("read_failed", TOOL_READ_FAILED_MESSAGE)
-              const duplicate = listed.proposals.find(
-                (item) =>
-                  item.fingerprint === fingerprint &&
-                  (item.state === "rejected" || item.state === "confirmed"),
-              )
-              if (duplicate !== undefined) {
-                return toolResult(
-                  "个人记忆提议已存在",
-                  JSON.stringify({
-                    ok: true,
-                    deduped: true,
-                    state: duplicate.state,
-                    message: DEDUPE_MESSAGE,
-                  }),
-                )
-              }
-            }
-
-            if (record === null) return fail("bad_request", "缺少提议动作")
-            const rawAction = record.action
-            if (typeof rawAction !== "string") return fail("bad_request", "缺少提议动作")
-            const action = rawAction.trim().toLowerCase()
-            if (!isProposalAction(action)) return fail("bad_request", "提议动作不合法")
-
-            const gateFields = validateProposalGateFields({
-              kind_reason: record.kind_reason,
-              applicable_when: record.applicable_when,
-              not_applicable_when: record.not_applicable_when,
-            })
-            if (!gateFields.ok) return fail(gateFields.code, gateFields.message)
-
-            const sourceValue = record.source
-            if (!isStrictProposalSource(sourceValue)) {
-              return fail("invalid_source", "来源字段不合法")
-            }
-
-            const rawConfidence = record.confidence
-            if (rawConfidence === undefined || rawConfidence === null) {
-              return fail("bad_request", "缺少确认状态")
-            }
-            if (rawConfidence !== "CONFIRMED" && rawConfidence !== "INFERRED") {
-              return fail("invalid_confidence", "确认状态不合法")
-            }
-            const confidence: Confidence = rawConfidence
-
-            const content = validateProposalContent({
-              kind: record.kind,
-              scope: record.scope,
-              title: record.title,
-              body: record.body,
-              source: sourceValue,
-              confidence,
-            })
-            if (!content.ok) return fail(content.code, content.message)
-            const source: ProposalSource = { type: sourceValue.type, ref: sourceValue.ref }
-
-            const rawTarget = record.target_entry_id
-            let targetId: string | null = null
-            if (rawTarget !== undefined && rawTarget !== null) {
-              if (typeof rawTarget !== "string" || !isEntryId(rawTarget)) {
-                return fail("bad_request", "目标条目编号不合法")
-              }
-              targetId = rawTarget
-            }
-            if (action !== "create" && targetId === null) {
-              return fail("bad_request", "缺少目标条目")
-            }
-            if (targetId !== null) {
-              const located = yield* Effect.promise(() =>
-                locateActiveEntry(
-                  execution.root,
-                  userId,
-                  targetId,
-                  options.deps !== undefined ? { deps: options.deps } : {},
-                  {
-                    unknownId: "bad_request",
-                    unknownIdMessage: "目标条目编号不合法",
-                    inactiveMessage: "未找到相关内容",
-                    notFoundMessage: "未找到相关内容",
-                  },
-                ),
-              )
-              if (!located.ok) {
-                if (located.code === "invalid_state" || located.code === "not_found") {
-                  return fail("not_found", "未找到相关内容")
-                }
-                if (located.code === "read_failed") {
-                  return fail("read_failed", TOOL_READ_FAILED_MESSAGE)
-                }
-                return fail(located.code, located.message)
-              }
-            }
-
-            // ③ 非事实前置闸：确定性扫描（含本地专名）+ 模型判定（测试注入桩）；拦截不落盘。
-            const knownNames = yield* collectKnownNames(options, execution, sessionID)
-            const judge = yield* resolveJudge(options)
-            const checkResult: CheckResult = yield* Effect.promise(() =>
-              evaluateNonFactGate(
-                {
-                  title: content.title,
-                  body: content.body,
-                  kind: content.kind,
-                  kind_reason: gateFields.kind_reason,
-                  applicable_when: gateFields.applicable_when,
-                  not_applicable_when: gateFields.not_applicable_when,
-                  knownNames,
-                },
-                judge,
-              ),
-            )
-            if (checkResult.nonFact === "blocked") {
-              return fail("non_fact_blocked", NON_FACT_BLOCKED_MESSAGE)
-            }
-
-            // ④ 入库与审计：project_id / pre_approved / message_id / session_id / check_result
-            //    一律由平台补齐，忽略模型传入的同名字段。
-            const audit = yield* resolveAuditOptions(options, execution)
-            const created = yield* Effect.promise(() =>
-              createProposal(
-                execution.root,
-                userId,
-                {
-                  action,
-                  kind: content.kind,
-                  kind_reason: gateFields.kind_reason,
-                  scope: content.scope,
-                  title: content.title,
-                  body: content.body,
-                  source,
-                  confidence,
-                  applicable_when: gateFields.applicable_when,
-                  not_applicable_when: gateFields.not_applicable_when,
-                  target_entry_id: targetId,
-                  check_result: checkResult,
-                  project_id: execution.identity.projectId,
-                  pre_approved: stateAfter.rememberActive === true,
-                  message_id: messageID,
-                  session_id: sessionID,
-                },
-                {
-                  env: execution.env,
-                  config,
-                  ...(options.now !== undefined ? { now: options.now } : {}),
-                  ...(options.deps !== undefined ? { deps: options.deps } : {}),
-                  ...(options.log !== undefined ? { log: options.log } : {}),
-                  ...(audit !== undefined ? { audit } : {}),
-                },
-              ),
-            )
-            if (!created.ok) {
-              if (created.code === "non_fact_blocked") {
-                return fail("non_fact_blocked", NON_FACT_BLOCKED_MESSAGE)
-              }
-              if (created.code === "not_found") return fail("not_found", "未找到相关内容")
-              if (created.code === "read_failed") {
-                return fail("read_failed", TOOL_READ_FAILED_MESSAGE)
-              }
-              return fail(created.code, created.message)
-            }
-            if (created.deduped) {
+            if (result.kind === "deduped") {
               return toolResult(
                 "个人记忆提议已存在",
                 JSON.stringify({
                   ok: true,
                   deduped: true,
-                  state: created.state,
-                  message: DEDUPE_MESSAGE,
+                  state: result.state,
+                  message: result.message,
                 }),
               )
             }
-
-            // ⑤ 是否弹卡：领域库单一公式（工具与 HTTP 确认路径共用，`#002-06`）。
-            const preApproved = stateAfter.rememberActive === true
-            const decision = decideProposeCard({
-              proposeCallsAfter: stateAfter.proposeCalls,
-              preApproved,
-              cardsShown: stateAfter.cardsShown,
-              rejectStreak: stateAfter.rejectStreak,
-              cardsPerSession: config.cardsPerSession,
-            })
-            const card = decision.card
-            if (decision.cardsShownAfter > stateAfter.cardsShown) {
-              yield* updatePersonalMemorySessionState(
-                sessionID,
-                (state) => ({ ...state, cardsShown: state.cardsShown + 1 }),
-                sessionOptions,
-              )
+            if (result.kind === "rejected") {
+              if (result.code === "non_fact_blocked") {
+                return fail("non_fact_blocked", NON_FACT_BLOCKED_MESSAGE)
+              }
+              if (result.code === "read_failed") {
+                return fail("read_failed", TOOL_READ_FAILED_MESSAGE)
+              }
+              return fail(result.code, result.message)
             }
 
-            // ⑥ 只返回 proposal_id / state / card，绝不回显标题、正文、来源 ref。
+            // 只返回 proposal_id / state / card，绝不回显标题、正文、来源 ref。
             return toolResult(
               "提交个人记忆提议完成",
               JSON.stringify({
                 ok: true,
-                proposal_id: created.proposal_id,
-                state: "pending",
-                card,
+                proposal_id: result.proposalID,
+                state: result.state,
+                card: result.card,
               }),
             )
           }).pipe(
