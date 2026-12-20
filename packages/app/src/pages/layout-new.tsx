@@ -339,6 +339,8 @@ export default function NewLayout(props: ParentProps) {
             onMemoryEntryOpened={() => 设我的记忆条目(null)}
             // 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆 API 注入缝。
             memoryApi={记忆API}
+            // 【保留的定制 · 同步上游时不要丢】（027 T017 / C-UI-7）工作足迹关闭开关的账号偏好。
+            memoryPreferences={偏好}
           >
             <Suspense>{props.children}</Suspense>
           </WorkspaceEntry>

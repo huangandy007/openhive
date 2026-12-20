@@ -230,6 +230,17 @@ describe("NewLayout 生产装配 · 冲突接线（FR-034、FR-045、FR-047）",
     expect(typeof 捕获?.memoryApi?.listEntries).toBe("function")
     expect(typeof 捕获?.memoryApi?.createEntry).toBe("function")
     expect(typeof 捕获?.memoryApi?.updateEntry).toBe("function")
+    // 027 T017：辅助视图与导出入口走同一份注入实例。
+    expect(typeof 捕获?.memoryApi?.footprint).toBe("function")
+    expect(typeof 捕获?.memoryApi?.tidySuggest).toBe("function")
+    expect(typeof 捕获?.memoryApi?.checkup).toBe("function")
+    expect(typeof 捕获?.memoryApi?.validateImport).toBe("function")
+    expect(typeof 捕获?.memoryApi?.commitImport).toBe("function")
+    expect(typeof 捕获?.memoryApi?.exportArchive).toBe("function")
+    // 工作足迹关闭开关的偏好客户端也由生产装配层注入（C-UI-7）。
+    expect(捕获?.memoryPreferences !== undefined).toBe(true)
+    expect(typeof 捕获?.memoryPreferences?.read).toBe("function")
+    expect(typeof 捕获?.memoryPreferences?.write).toBe("function")
   })
 
   test("「我的记忆」装配（027 T010 修复轮 1）：作用域选项随当前项目变化，偏好接口真实注入", () => {

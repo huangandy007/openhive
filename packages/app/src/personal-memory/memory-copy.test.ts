@@ -13,14 +13,21 @@ import {
   API_COPY,
   CARD_COPY,
   CENTER_COPY,
+  CHECKUP_COPY,
   CONFIRM_COPY,
   CONFLICT_COPY,
   EMPTY_COPY,
   EMPTY_EXAMPLES,
+  EXPORT_COPY,
+  FOOTPRINT_COPY,
   FORM_COPY,
+  IMPORT_COPY,
   KIND_COPY,
   NAV_COPY,
+  PENDING_COPY,
   POSITIONING_LINE,
+  TIDY_COPY,
+  WORK_FOOTPRINT_PREF_KEY,
   scopeLabel,
 } from "./memory-copy"
 
@@ -252,6 +259,95 @@ describe("memory-copy 提醒/确认/冲突/客户端错误文案（C-UI-3 / C-UI
   })
 })
 
+describe("memory-copy 辅助视图文案（T017 / C-UI-4 / C-UI-7 / C-UI-8 / C-UI-9）", () => {
+  test("待确认区文案逐字", () => {
+    expect(PENDING_COPY.title).toBe("待确认的提议")
+    expect(PENDING_COPY.note).toBe("逐条确认后才保存；不设默认动作，想起来再处理")
+    expect(PENDING_COPY.loading).toBe("正在读取…")
+    expect(PENDING_COPY.readFailed).toBe("读取失败")
+    expect(PENDING_COPY.empty).toBe("没有待确认的提议")
+    expect(PENDING_COPY.tidyHint).toBe("待确认较多，可在左下方点『整理一下』批量处理")
+    expect(PENDING_COPY.editTitle).toBe("修改后保存")
+    expect(PENDING_COPY.savedStatus).toBe("已保存到我的记忆")
+    expect(PENDING_COPY.savedStatus.length <= 20).toBe(true)
+  })
+
+  test("工作足迹文案逐字（C-UI-7）", () => {
+    expect(FOOTPRINT_COPY.bar("4 个项目 · 37 次会话 · 12 份成果")).toBe(
+      "工作足迹（近 12 个月）· 4 个项目 · 37 次会话 · 12 份成果 · 自动汇总，不占字数",
+    )
+    expect(FOOTPRINT_COPY.expand).toBe("展开 ▾")
+    expect(FOOTPRINT_COPY.collapse).toBe("收起 ▴")
+    expect(FOOTPRINT_COPY.readFailed).toBe("读取失败")
+    expect(FOOTPRINT_COPY.close).toBe("关闭工作足迹")
+    expect(FOOTPRINT_COPY.reopen).toBe("开启工作足迹")
+    expect(FOOTPRINT_COPY.closeNote).toBe("关闭后不再汇总，可随时重开")
+    expect(FOOTPRINT_COPY.privacyNote).toBe("只记项目类型、时间范围和产出类型，不记案件名、人名、金额")
+    expect(FOOTPRINT_COPY.disabled).toBe("工作足迹已关闭")
+    expect(FOOTPRINT_COPY.yearlyLine(2025, 2, 9, 4)).toBe("2025 年 · 2 个项目 · 9 次会话 · 4 份成果")
+    expect(FOOTPRINT_COPY.projectType.private).toBe("私有项目")
+    expect(FOOTPRINT_COPY.projectType.shared).toBe("共享项目")
+    expect(FOOTPRINT_COPY.monthLabel("2026-12")).toBe("2026 年 12 月")
+    expect(FOOTPRINT_COPY.docLine("分析报告", 3)).toBe("分析报告 3 份")
+    expect(WORK_FOOTPRINT_PREF_KEY).toBe("personalMemory.workFootprint")
+  })
+
+  test("整理建议与体检报告文案逐字（C-UI-8）", () => {
+    expect(TIDY_COPY.title).toBe("整理建议")
+    expect(TIDY_COPY.note).toBe("只给建议，不会自动修改；逐条确认后才生效")
+    expect(TIDY_COPY.readFailed).toBe("读取失败")
+    expect(TIDY_COPY.empty).toBe("没有需要整理的建议")
+    expect(TIDY_COPY.confirm).toBe("确认")
+    expect(TIDY_COPY.reject).toBe("不要")
+    expect(TIDY_COPY.rejectAll).toBe("一键拒绝")
+    expect(TIDY_COPY.statusDone).toBe("已按建议处理")
+    expect(TIDY_COPY.statusDone.length <= 20).toBe(true)
+    expect(TIDY_COPY.typeLabels.merge_similar).toBe("合并近似")
+    expect(TIDY_COPY.typeLabels.downgrade_scope).toBe("降级作用域")
+    expect(TIDY_COPY.typeLabels.archive_disable).toBe("停用归档")
+    expect(TIDY_COPY.typeLabels.fix_contradiction).toBe("修正矛盾")
+
+    expect(CHECKUP_COPY.title).toBe("检查记忆")
+    expect(CHECKUP_COPY.note).toBe("只报告问题，不会自动修改；请按提示逐条处理")
+    expect(CHECKUP_COPY.readFailed).toBe("读取失败")
+    expect(CHECKUP_COPY.clear).toBe("没有发现问题")
+    expect(CHECKUP_COPY.checked(42)).toBe("已检查 42 条记忆")
+    expect(CHECKUP_COPY.typeLabels.broken_supersedes).toBe("新旧版本链接断了")
+    expect(CHECKUP_COPY.typeLabels.invalid_scenario_tag).toBe("场景标签无效")
+    expect(CHECKUP_COPY.typeLabels.archived_project_ref).toBe("指向已归档项目")
+    expect(CHECKUP_COPY.typeLabels.missing_source).toBe("缺少来源")
+    expect(CHECKUP_COPY.typeLabels.over_budget_rules).toBe("常驻规则超出预算")
+    expect(CHECKUP_COPY.typeLabels.duplicate_title).toBe("标题重复")
+  })
+
+  test("导入与导出文案逐字（C-UI-8）", () => {
+    expect(IMPORT_COPY.title).toBe("导入记忆")
+    expect(IMPORT_COPY.chooseLabel).toBe("选择导出包")
+    expect(IMPORT_COPY.chosenFile("导出包.zip")).toBe("已选择：导出包.zip")
+    expect(IMPORT_COPY.validating).toBe("正在校验导出包…")
+    expect(IMPORT_COPY.summaryTitle).toBe("校验结果")
+    expect(IMPORT_COPY.summaryLine(12, 3, 2)).toBe("条目 12 · 待确认 3 · 归档 2")
+    expect(IMPORT_COPY.summaryDetail(5, 7, 1)).toBe("规矩 5 · 资料 7 · 冲突 1")
+    expect(IMPORT_COPY.warningsTitle).toBe("警告")
+    expect(IMPORT_COPY.confirmNote.includes("回滚点")).toBe(true)
+    expect(IMPORT_COPY.cancel).toBe("取消")
+    expect(IMPORT_COPY.confirm).toBe("确认导入")
+    expect(IMPORT_COPY.committing).toBe("正在导入…")
+    expect(IMPORT_COPY.doneTitle).toBe("导入完成")
+    expect(IMPORT_COPY.rollback("rb_1")).toBe("回滚点：rb_1")
+    expect(IMPORT_COPY.invalidTitle).toBe("导出包校验失败")
+    expect(IMPORT_COPY.errorTitle).toBe("导入失败")
+
+    expect(EXPORT_COPY.title).toBe("导出我的记忆")
+    expect(EXPORT_COPY.zipLabel).toBe("导出（压缩包）")
+    expect(EXPORT_COPY.zipNote).toBe("完整导出包，可再次导入恢复")
+    expect(EXPORT_COPY.markdownLabel).toBe("导出（阅读版 Markdown）")
+    expect(EXPORT_COPY.markdownNote).toBe("仅用于阅读，不能重新导入")
+    expect(EXPORT_COPY.close).toBe("关闭")
+    expect(EXPORT_COPY.error).toBe("导出失败，请稍后重试")
+  })
+})
+
 describe("memory-copy 无内部术语、仅中文（FR-044 / controller ruling）", () => {
   const 跳过键 = new Set(["key", "kind"])
   const 收集 = (value: unknown, out: string[]) => {
@@ -285,6 +381,12 @@ describe("memory-copy 无内部术语、仅中文（FR-044 / controller ruling�
       ALERT_COPY,
       CONFIRM_COPY,
       CONFLICT_COPY,
+      PENDING_COPY,
+      FOOTPRINT_COPY,
+      TIDY_COPY,
+      CHECKUP_COPY,
+      IMPORT_COPY,
+      EXPORT_COPY,
       APPLY_HINT_COPY,
       API_COPY,
     ]) {
@@ -318,6 +420,16 @@ describe("memory-copy 无内部术语、仅中文（FR-044 / controller ruling�
       CONFLICT_COPY.confirmedLabel("2026-12-18"),
       CONFLICT_COPY.usageCount(5),
       CONFLICT_COPY.proposedAtLabel("2026-12-21"),
+      FOOTPRINT_COPY.bar("4 个项目 · 37 次会话 · 12 份成果"),
+      FOOTPRINT_COPY.yearlyLine(2025, 2, 9, 4),
+      FOOTPRINT_COPY.monthLabel("2026-12"),
+      FOOTPRINT_COPY.docLine("分析报告", 3),
+      TIDY_COPY.involved(2),
+      CHECKUP_COPY.checked(42),
+      CHECKUP_COPY.involved(2),
+      IMPORT_COPY.summaryLine(12, 3, 2),
+      IMPORT_COPY.summaryDetail(5, 7, 1),
+      IMPORT_COPY.rollback("回滚点甲"),
       APPLY_HINT_COPY.line("preference", "结论先行"),
       APPLY_HINT_COPY.line("iron_rule", "数字必须标注来源"),
       APPLY_HINT_COPY.line("conduct", "先说明风险"),
@@ -350,10 +462,10 @@ describe("memory-copy 无内部术语、仅中文（FR-044 / controller ruling�
       for (const re of 禁止) {
         expect(re.test(str), `出现内部术语 ${re}：${str}`).toBe(false)
       }
-      // 仅允许中文专有名词 AI 这一个拉丁词；其余必须是中文/数字/标点
+      // 仅允许中文专有名词 AI 与契约固定文案里的 Markdown；其余必须是中文/数字/标点
       const 拉丁 = str.match(/[A-Za-z_]+/g) ?? []
       for (const 词 of 拉丁) {
-        expect(词, `非中文内容 ${词}：${str}`).toBe("AI")
+        expect(["AI", "Markdown"].includes(词), `非中文内容 ${词}：${str}`).toBe(true)
       }
     }
   })

@@ -244,6 +244,130 @@ export interface ConflictResolveResult {
   readonly warning: string | null
 }
 
+export const FOOTPRINT_PROJECT_TYPES = ["private", "shared", "未知"] as const
+export type FootprintProjectType = (typeof FOOTPRINT_PROJECT_TYPES)[number]
+
+export interface FootprintMonthDoc {
+  readonly type: string
+  readonly count: number
+}
+
+export interface FootprintMonth {
+  readonly month: string
+  readonly projectType: FootprintProjectType
+  readonly range: string
+  readonly docs: readonly FootprintMonthDoc[]
+}
+
+export interface FootprintYearlyRollup {
+  readonly year: number
+  readonly projectCount: number
+  readonly sessionCount: number
+  readonly artifactCount: number
+}
+
+export type FootprintView =
+  | {
+      readonly enabled: true
+      readonly summaryLine: string
+      readonly months: readonly FootprintMonth[]
+      readonly yearlyRollup: readonly FootprintYearlyRollup[]
+    }
+  | {
+      readonly enabled: false
+      readonly months: readonly []
+      readonly yearlyRollup: readonly []
+    }
+
+export const TIDY_SUGGESTION_TYPES = [
+  "merge_similar",
+  "downgrade_scope",
+  "archive_disable",
+  "fix_contradiction",
+] as const
+export type TidySuggestionType = (typeof TIDY_SUGGESTION_TYPES)[number]
+
+export type TidyProposedAction = "edit" | "disable" | "correct"
+
+export interface TidyProposedChanges {
+  readonly action: TidyProposedAction
+  readonly targetEntryId: string
+  readonly title?: string
+  readonly body?: string
+  readonly scope?: string
+}
+
+export interface TidySuggestion {
+  readonly id: string
+  readonly type: TidySuggestionType
+  readonly entryIds: readonly string[]
+  readonly reason: string
+  readonly proposedChanges: TidyProposedChanges
+}
+
+export interface TidySuggestionList {
+  readonly suggestions: readonly TidySuggestion[]
+}
+
+export const CHECKUP_ISSUE_TYPES = [
+  "broken_supersedes",
+  "invalid_scenario_tag",
+  "archived_project_ref",
+  "missing_source",
+  "over_budget_rules",
+  "duplicate_title",
+] as const
+export type CheckupIssueType = (typeof CHECKUP_ISSUE_TYPES)[number]
+
+export interface CheckupIssue {
+  readonly type: CheckupIssueType
+  readonly entryIds: readonly string[]
+  readonly message: string
+}
+
+export interface CheckupReport {
+  readonly checkedCount: number
+  readonly issues: readonly CheckupIssue[]
+  readonly message?: string
+}
+
+export interface ImportValidationError {
+  readonly path: string
+  readonly code: string
+  readonly message: string
+}
+
+export interface ImportSummary {
+  readonly entries: number
+  readonly rules: number
+  readonly memories: number
+  readonly pending: number
+  readonly archived: number
+  readonly conflicts: number
+}
+
+export interface ImportValidation {
+  readonly importId: string
+  readonly summary: ImportSummary
+  readonly warnings: readonly string[]
+  readonly expiresAt: string
+}
+
+export interface ImportCommitResult {
+  readonly importId: string
+  readonly rollbackId: string
+  readonly summary: ImportSummary
+}
+
+export type MemoryExportFormat = "zip" | "markdown"
+
+export interface MemoryExportFile {
+  readonly format: MemoryExportFormat
+  readonly filename: string
+  readonly contentType: string
+  readonly bytes: Uint8Array
+}
+
 export type MemoryOutcome<T> =
   | { readonly kind: "ok"; readonly value: T }
   | {
@@ -251,6 +375,7 @@ export type MemoryOutcome<T> =
       readonly code: string
       readonly error: string
       readonly usage?: MemoryBudgetUsage
+      readonly errors?: readonly ImportValidationError[]
     }
   | { readonly kind: "failed"; readonly message: string; readonly code?: string }
 
@@ -279,6 +404,12 @@ export interface MemoryApi {
   deferPending(id: string): Promise<MemoryOutcome<{ readonly state: "deferred" }>>
   listConflicts(): Promise<MemoryOutcome<ConflictList>>
   resolveConflict(id: string, input: ConflictResolveInput): Promise<MemoryOutcome<ConflictResolveResult>>
+  footprint(): Promise<MemoryOutcome<FootprintView>>
+  tidySuggest(input?: { readonly focus?: string }): Promise<MemoryOutcome<TidySuggestionList>>
+  checkup(): Promise<MemoryOutcome<CheckupReport>>
+  validateImport(file: File): Promise<MemoryOutcome<ImportValidation>>
+  commitImport(importId: string): Promise<MemoryOutcome<ImportCommitResult>>
+  exportArchive(format?: MemoryExportFormat): Promise<MemoryOutcome<MemoryExportFile>>
 }
 
 export interface PendingEdits {
@@ -512,6 +643,156 @@ const parseConfirmResult = (data: Record<string, unknown>): ConfirmResult => {
   throw new ShapeError("confirm state 非法")
 }
 
+const parseFootprintMonth = (value: unknown): FootprintMonth => {
+  const r = record(value, "footprint.month")
+  if (!Array.isArray(r.docs)) throw new ShapeError("footprint.month.docs 不是数组")
+  return {
+    month: nonEmptyStr(r.month, "footprint.month.month"),
+    projectType: oneOf(r.project_type, FOOTPRINT_PROJECT_TYPES, "footprint.month.project_type"),
+    range: str(r.range, "footprint.month.range"),
+    docs: r.docs.map((item) => {
+      const d = record(item, "footprint.month.doc")
+      return {
+        type: nonEmptyStr(d.type, "footprint.month.doc.type"),
+        count: num(d.count, "footprint.month.doc.count"),
+      }
+    }),
+  }
+}
+
+const parseFootprintYearly = (value: unknown): FootprintYearlyRollup => {
+  const r = record(value, "footprint.yearly")
+  return {
+    year: num(r.year, "footprint.yearly.year"),
+    projectCount: num(r.project_count, "footprint.yearly.project_count"),
+    sessionCount: num(r.session_count, "footprint.yearly.session_count"),
+    artifactCount: num(r.artifact_count, "footprint.yearly.artifact_count"),
+  }
+}
+
+const parseFootprint = (data: Record<string, unknown>): FootprintView => {
+  const enabled = bool(data.enabled, "enabled")
+  if (!Array.isArray(data.months)) throw new ShapeError("months 不是数组")
+  if (!Array.isArray(data.yearly_rollup)) throw new ShapeError("yearly_rollup 不是数组")
+  if (!enabled) {
+    if (data.months.length > 0 || data.yearly_rollup.length > 0) {
+      throw new ShapeError("已关闭的工作足迹不应返回明细")
+    }
+    return { enabled: false, months: [], yearlyRollup: [] }
+  }
+  return {
+    enabled: true,
+    summaryLine: str(data.summary_line, "summary_line"),
+    months: data.months.map(parseFootprintMonth),
+    yearlyRollup: data.yearly_rollup.map(parseFootprintYearly),
+  }
+}
+
+const parseStringArray = (value: unknown, what: string): readonly string[] => {
+  if (!Array.isArray(value)) throw new ShapeError(`${what} 不是数组`)
+  return value.map((item, index) => str(item, `${what}[${index}]`))
+}
+
+const parseImportSummary = (value: unknown): ImportSummary => {
+  const r = record(value, "summary")
+  return {
+    entries: num(r.entries, "summary.entries"),
+    rules: num(r.rules, "summary.rules"),
+    memories: num(r.memories, "summary.memories"),
+    pending: num(r.pending, "summary.pending"),
+    archived: num(r.archived, "summary.archived"),
+    conflicts: num(r.conflicts, "summary.conflicts"),
+  }
+}
+
+const parseImportErrors = (value: unknown): readonly ImportValidationError[] => {
+  if (!Array.isArray(value)) throw new ShapeError("errors 不是数组")
+  return value.map((item) => {
+    const r = record(item, "error")
+    return {
+      path: str(r.path, "error.path"),
+      code: nonEmptyStr(r.code, "error.code"),
+      message: str(r.message, "error.message"),
+    }
+  })
+}
+
+const parseTidyProposedChanges = (value: unknown): TidyProposedChanges => {
+  const r = record(value, "proposed_changes")
+  const action = oneOf(r.action, ["edit", "disable", "correct"] as const, "proposed_changes.action")
+  const base: {
+    action: TidyProposedAction
+    targetEntryId: string
+    title?: string
+    body?: string
+    scope?: string
+  } = {
+    action,
+    targetEntryId: nonEmptyStr(r.target_entry_id, "proposed_changes.target_entry_id"),
+  }
+  if (r.title !== undefined) base.title = str(r.title, "proposed_changes.title")
+  if (r.body !== undefined) base.body = str(r.body, "proposed_changes.body")
+  if (r.scope !== undefined) base.scope = scopeOf(r.scope, "proposed_changes.scope")
+  return base
+}
+
+const parseTidySuggestion = (value: unknown): TidySuggestion => {
+  const r = record(value, "suggestion")
+  return {
+    id: nonEmptyStr(r.id, "suggestion.id"),
+    type: oneOf(r.type, TIDY_SUGGESTION_TYPES, "suggestion.type"),
+    entryIds: parseStringArray(r.entry_ids, "suggestion.entry_ids").map((id, index) =>
+      nonEmptyStr(id, `suggestion.entry_ids[${index}]`),
+    ),
+    reason: str(r.reason, "suggestion.reason"),
+    proposedChanges: parseTidyProposedChanges(r.proposed_changes),
+  }
+}
+
+const parseTidyList = (data: Record<string, unknown>): TidySuggestionList => {
+  if (!Array.isArray(data.suggestions)) throw new ShapeError("suggestions 不是数组")
+  return { suggestions: data.suggestions.map(parseTidySuggestion) }
+}
+
+const parseCheckupIssue = (value: unknown): CheckupIssue => {
+  const r = record(value, "issue")
+  return {
+    type: oneOf(r.type, CHECKUP_ISSUE_TYPES, "issue.type"),
+    entryIds: parseStringArray(r.entry_ids, "issue.entry_ids"),
+    message: str(r.message, "issue.message"),
+  }
+}
+
+const parseCheckup = (data: Record<string, unknown>): CheckupReport => {
+  if (!Array.isArray(data.issues)) throw new ShapeError("issues 不是数组")
+  const report: {
+    checkedCount: number
+    issues: readonly CheckupIssue[]
+    message?: string
+  } = {
+    checkedCount: num(data.checked_count, "checked_count"),
+    issues: data.issues.map(parseCheckupIssue),
+  }
+  if (data.message !== undefined) report.message = str(data.message, "message")
+  return report
+}
+
+const parseImportValidation = (data: Record<string, unknown>): ImportValidation => {
+  if (!Array.isArray(data.warnings)) throw new ShapeError("warnings 不是数组")
+  return {
+    importId: nonEmptyStr(data.importId, "importId"),
+    summary: parseImportSummary(data.summary),
+    warnings: data.warnings.map((item, index) => str(item, `warnings[${index}]`)),
+    expiresAt: str(data.expiresAt, "expiresAt"),
+  }
+}
+
+const parseImportCommit = (data: Record<string, unknown>): ImportCommitResult => ({
+  importId: nonEmptyStr(data.importId, "importId"),
+  rollbackId: nonEmptyStr(data.rollbackId, "rollbackId"),
+  summary: parseImportSummary(data.summary),
+})
+
 const parseConflictSide = (value: unknown, what: string): MemoryConflictSide => {
   const r = record(value, what)
   return {
@@ -560,6 +841,46 @@ function fallbackErrorFor(code: string): string {
   return API_COPY.requestFailed
 }
 
+function failureOutcome(
+  raw: Record<string, unknown>,
+  resOk: boolean,
+  status: number,
+): MemoryOutcome<never> | undefined {
+  if (raw.ok !== false) return undefined
+  const code = typeof raw.code === "string" && raw.code.length > 0 ? raw.code : "request_failed"
+  const error =
+    typeof raw.error === "string" && raw.error.length > 0 ? raw.error : fallbackErrorFor(code)
+  let usage: MemoryBudgetUsage | undefined
+  if (raw.usage !== undefined) {
+    try {
+      usage = parseBudgetUsage(raw.usage)
+    } catch {
+      return { kind: "failed", message: API_COPY.badResponse }
+    }
+  }
+  let errors: readonly ImportValidationError[] | undefined
+  if (raw.errors !== undefined) {
+    try {
+      errors = parseImportErrors(raw.errors)
+    } catch {
+      return { kind: "failed", message: API_COPY.badResponse }
+    }
+  }
+  if (!resOk && status >= 500) {
+    return { kind: "failed", message: error, code }
+  }
+  const rejected: {
+    kind: "rejected"
+    code: string
+    error: string
+    usage?: MemoryBudgetUsage
+    errors?: readonly ImportValidationError[]
+  } = { kind: "rejected", code, error }
+  if (usage !== undefined) rejected.usage = usage
+  if (errors !== undefined) rejected.errors = errors
+  return rejected
+}
+
 async function request<T>(
   send: MemoryFetch,
   input: string,
@@ -589,23 +910,7 @@ async function request<T>(
   }
 
   if (raw.ok === false) {
-    const code = typeof raw.code === "string" && raw.code.length > 0 ? raw.code : "request_failed"
-    const error =
-      typeof raw.error === "string" && raw.error.length > 0 ? raw.error : fallbackErrorFor(code)
-    let usage: MemoryBudgetUsage | undefined
-    if (raw.usage !== undefined) {
-      try {
-        usage = parseBudgetUsage(raw.usage)
-      } catch {
-        return { kind: "failed", message: API_COPY.badResponse }
-      }
-    }
-    if (!res.ok && res.status >= 500) {
-      return { kind: "failed", message: error, code }
-    }
-    return usage === undefined
-      ? { kind: "rejected", code, error }
-      : { kind: "rejected", code, error, usage }
+    return failureOutcome(raw, res.ok, res.status) ?? { kind: "failed", message: API_COPY.requestFailed }
   }
 
   if (!res.ok) {
@@ -620,6 +925,61 @@ async function request<T>(
   } catch {
     return { kind: "failed", message: API_COPY.badResponse }
   }
+}
+
+function filenameFromDisposition(header: string | null): string | undefined {
+  if (header === null) return undefined
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(header)
+  if (star?.[1] !== undefined) {
+    try {
+      return decodeURIComponent(star[1].trim())
+    } catch {
+      return undefined
+    }
+  }
+  const plain = /filename="([^"]+)"/i.exec(header)
+  return plain?.[1]
+}
+
+async function downloadExport(
+  send: MemoryFetch,
+  format: MemoryExportFormat,
+): Promise<MemoryOutcome<MemoryExportFile>> {
+  const input = `${PREFIX}/export?format=${encodeURIComponent(format)}`
+  let res: Response
+  try {
+    res = await send(input)
+  } catch {
+    return { kind: "failed", message: API_COPY.networkFailed }
+  }
+  if (res.status === 401) {
+    return { kind: "rejected", code: "unauthenticated", error: API_COPY.unauthorized }
+  }
+  if (!res.ok) {
+    let raw: unknown
+    try {
+      raw = await res.json()
+    } catch {
+      return { kind: "failed", message: API_COPY.requestFailed }
+    }
+    if (isRecord(raw)) {
+      const failure = failureOutcome(raw, false, res.status)
+      if (failure !== undefined) return failure
+    }
+    return { kind: "failed", message: API_COPY.requestFailed }
+  }
+  const filename = filenameFromDisposition(res.headers.get("content-disposition"))
+  const contentType = res.headers.get("content-type")
+  if (filename === undefined || contentType === null || contentType.length === 0) {
+    return { kind: "failed", message: API_COPY.badResponse }
+  }
+  let bytes: Uint8Array
+  try {
+    bytes = new Uint8Array(await res.arrayBuffer())
+  } catch {
+    return { kind: "failed", message: API_COPY.badResponse }
+  }
+  return { kind: "ok", value: { format, filename, contentType, bytes } }
 }
 
 const jsonInit = (method: string, body: unknown): RequestInit => ({
@@ -799,6 +1159,39 @@ export function createMemoryApi(send: MemoryFetch = defaultSend): MemoryApi {
         jsonInit("POST", body),
         parseResolveResult,
       )
+    },
+
+    footprint() {
+      return request(send, `${PREFIX}/footprint`, undefined, parseFootprint)
+    },
+
+    tidySuggest(input) {
+      const body: Record<string, unknown> = {}
+      if (input?.focus !== undefined) body.focus = input.focus
+      return request(send, `${PREFIX}/tidy/suggest`, jsonInit("POST", body), parseTidyList)
+    },
+
+    checkup() {
+      return request(send, `${PREFIX}/checkup`, undefined, parseCheckup)
+    },
+
+    validateImport(file) {
+      const form = new FormData()
+      form.append("file", file)
+      return request(send, `${PREFIX}/import/validate`, { method: "POST", body: form }, parseImportValidation)
+    },
+
+    commitImport(importId) {
+      return request(
+        send,
+        `${PREFIX}/import/commit`,
+        jsonInit("POST", { importId, confirm: true }),
+        parseImportCommit,
+      )
+    },
+
+    exportArchive(format = "zip") {
+      return downloadExport(send, format)
     },
   }
 }

@@ -727,3 +727,288 @@ describe("memory-api 待确认与冲突（C-API-3）", () => {
     expect((await createMemoryApi(send).listConflicts()).kind).toBe("failed")
   })
 })
+
+describe("memory-api 辅助视图与导入导出（T015/T016/T017）", () => {
+  test("footprint：路径、字段解析与关闭态空明细", async () => {
+    const { send, calls } = 替身(() =>
+      json({
+        ok: true,
+        enabled: true,
+        summary_line: "4 个项目 · 37 次会话 · 12 份成果",
+        months: [
+          {
+            month: "2026-12",
+            project_type: "private",
+            range: "12-01 至 12-20",
+            docs: [{ type: "分析报告", count: 3 }],
+          },
+        ],
+        yearly_rollup: [{ year: 2025, project_count: 2, session_count: 9, artifact_count: 4 }],
+      }),
+    )
+    const api = createMemoryApi(send)
+    const out = await api.footprint()
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/footprint")
+    expect(calls[0]?.init?.method ?? "GET").toBe("GET")
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok") {
+      expect(out.value.enabled).toBe(true)
+      if (out.value.enabled) {
+        expect(out.value.summaryLine).toBe("4 个项目 · 37 次会话 · 12 份成果")
+        expect(out.value.months[0]?.projectType).toBe("private")
+        expect(out.value.months[0]?.docs[0]?.count).toBe(3)
+        expect(out.value.yearlyRollup[0]?.sessionCount).toBe(9)
+      }
+    }
+
+    const closed = 替身(() => json({ ok: true, enabled: false, months: [], yearly_rollup: [] }))
+    const 关闭 = await createMemoryApi(closed.send).footprint()
+    expect(关闭.kind).toBe("ok")
+    if (关闭.kind === "ok") {
+      expect(关闭.value.enabled).toBe(false)
+      expect(关闭.value.months).toEqual([])
+    }
+  })
+
+  test("footprint 形状漂移 ⇒ failed（关闭态仍带明细 / 非法项目类型）", async () => {
+    const 带明细 = 替身(() =>
+      json({
+        ok: true,
+        enabled: false,
+        months: [{ month: "2026-12", project_type: "private", range: "", docs: [] }],
+        yearly_rollup: [],
+      }),
+    )
+    expect((await createMemoryApi(带明细.send).footprint()).kind).toBe("failed")
+    const 非法类型 = 替身(() =>
+      json({
+        ok: true,
+        enabled: true,
+        summary_line: "x",
+        months: [{ month: "2026-12", project_type: "secret", range: "", docs: [] }],
+        yearly_rollup: [],
+      }),
+    )
+    expect((await createMemoryApi(非法类型.send).footprint()).kind).toBe("failed")
+  })
+
+  test("tidySuggest：POST 空对象 / focus、解析四类建议与 proposed_changes", async () => {
+    const { send, calls } = 替身(() =>
+      json({
+        ok: true,
+        suggestions: [
+          {
+            id: "ts_1",
+            type: "merge_similar",
+            entry_ids: ["pm_a", "pm_b"],
+            reason: "两条标题相近",
+            proposed_changes: {
+              action: "edit",
+              target_entry_id: "pm_a",
+              title: "合并后的标题",
+              body: "合并后的正文",
+              scope: "global",
+            },
+          },
+        ],
+      }),
+    )
+    const api = createMemoryApi(send)
+    const out = await api.tidySuggest()
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/tidy/suggest")
+    expect(calls[0]?.init?.method).toBe("POST")
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({})
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok") {
+      expect(out.value.suggestions[0]?.type).toBe("merge_similar")
+      expect(out.value.suggestions[0]?.entryIds).toEqual(["pm_a", "pm_b"])
+      expect(out.value.suggestions[0]?.proposedChanges.action).toBe("edit")
+      expect(out.value.suggestions[0]?.proposedChanges.targetEntryId).toBe("pm_a")
+    }
+
+    await api.tidySuggest({ focus: "合并" })
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({ focus: "合并" })
+  })
+
+  test("tidySuggest 形状漂移 ⇒ failed", async () => {
+    const { send } = 替身(() =>
+      json({
+        ok: true,
+        suggestions: [
+          {
+            id: "ts_1",
+            type: "mystery",
+            entry_ids: ["pm_a"],
+            reason: "x",
+            proposed_changes: { action: "edit", target_entry_id: "pm_a" },
+          },
+        ],
+      }),
+    )
+    expect((await createMemoryApi(send).tidySuggest()).kind).toBe("failed")
+  })
+
+  test("checkup：解析 checked_count / issues / message", async () => {
+    const { send, calls } = 替身(() =>
+      json({
+        ok: true,
+        checked_count: 42,
+        issues: [{ type: "duplicate_title", entry_ids: ["pm_1", "pm_2"], message: "标题重复" }],
+        message: "检查完成",
+      }),
+    )
+    const out = await createMemoryApi(send).checkup()
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/checkup")
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok") {
+      expect(out.value.checkedCount).toBe(42)
+      expect(out.value.issues[0]?.type).toBe("duplicate_title")
+      expect(out.value.message).toBe("检查完成")
+    }
+  })
+
+  test("checkup 形状漂移 ⇒ failed", async () => {
+    const { send } = 替身(() =>
+      json({ ok: true, checked_count: 42, issues: [{ type: "whatever", entry_ids: [], message: "x" }] }),
+    )
+    expect((await createMemoryApi(send).checkup()).kind).toBe("failed")
+  })
+
+  test("validateImport：FormData 上传 file、不手工设 content-type，解析摘要与警告", async () => {
+    const { send, calls } = 替身(() =>
+      json({
+        ok: true,
+        importId: "imp_batch_001",
+        summary: { entries: 12, rules: 5, memories: 7, pending: 3, archived: 2, conflicts: 1 },
+        warnings: ["有 1 条旧版本记录会被归档"],
+        expiresAt: "2026-12-21T12:00:00.000Z",
+      }),
+    )
+    const file = new File(["PK-导出包"], "记忆导出.zip", { type: "application/zip" })
+    const out = await createMemoryApi(send).validateImport(file)
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/import/validate")
+    expect(calls[0]?.init?.method).toBe("POST")
+    expect(calls[0]?.init?.body instanceof FormData).toBe(true)
+    expect((calls[0]?.init?.body as FormData).get("file")).toBe(file)
+    const headers = calls[0]?.init?.headers as Record<string, string> | undefined
+    expect(headers?.["content-type"] === undefined).toBe(true)
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok") {
+      expect(out.value.importId).toBe("imp_batch_001")
+      expect(out.value.summary.entries).toBe(12)
+      expect(out.value.warnings).toEqual(["有 1 条旧版本记录会被归档"])
+    }
+  })
+
+  test("invalid_export：rejected 带可定位 errors 列表", async () => {
+    const { send } = 替身(() =>
+      json(
+        {
+          ok: false,
+          code: "invalid_export",
+          error: "导出包校验失败",
+          errors: [{ path: "rules/iron_rule.md", code: "bad_frontmatter", message: "开头信息缺失" }],
+        },
+        400,
+      ),
+    )
+    const out = await createMemoryApi(send).validateImport(new File(["x"], "坏包.zip"))
+    expect(out.kind).toBe("rejected")
+    if (out.kind === "rejected") {
+      expect(out.code).toBe("invalid_export")
+      expect(out.error).toBe("导出包校验失败")
+      expect(out.errors).toEqual([
+        { path: "rules/iron_rule.md", code: "bad_frontmatter", message: "开头信息缺失" },
+      ])
+    }
+  })
+
+  test("invalid_export 的 errors 形状漂移 ⇒ failed badResponse", async () => {
+    const { send } = 替身(() =>
+      json({ ok: false, code: "invalid_export", error: "导出包校验失败", errors: "oops" }, 400),
+    )
+    const out = await createMemoryApi(send).validateImport(new File(["x"], "坏包.zip"))
+    expect(out.kind).toBe("failed")
+  })
+
+  test("commitImport：POST {importId, confirm:true}，解析回滚点与摘要", async () => {
+    const { send, calls } = 替身(() =>
+      json({
+        ok: true,
+        importId: "imp_batch_001",
+        rollbackId: "rb_20261220_0001",
+        summary: { entries: 12, rules: 5, memories: 7, pending: 3, archived: 2, conflicts: 1 },
+      }),
+    )
+    const out = await createMemoryApi(send).commitImport("imp_batch_001")
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/import/commit")
+    expect(calls[0]?.init?.method).toBe("POST")
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ importId: "imp_batch_001", confirm: true })
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok") {
+      expect(out.value.rollbackId).toBe("rb_20261220_0001")
+      expect(out.value.summary.memories).toBe(7)
+    }
+  })
+
+  test("exportArchive：zip / markdown 路径、二进制与文件名解析", async () => {
+    const { send, calls } = 替身(({ input }) => {
+      if (input.includes("format=markdown")) {
+        return new Response(new TextEncoder().encode("# 我的记忆"), {
+          status: 200,
+          headers: {
+            "content-type": "text/markdown; charset=utf-8",
+            "content-disposition":
+              "attachment; filename=\"personal-memory-u1-20261221.md\"; filename*=UTF-8''%E5%AF%BC%E5%87%BA.md",
+          },
+        })
+      }
+      return new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
+        status: 200,
+        headers: {
+          "content-type": "application/zip",
+          "content-disposition": "attachment; filename=\"personal-memory-u1-20261221.zip\"",
+        },
+      })
+    })
+    const api = createMemoryApi(send)
+    const zip = await api.exportArchive()
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/export?format=zip")
+    expect(zip.kind).toBe("ok")
+    if (zip.kind === "ok") {
+      expect(zip.value.format).toBe("zip")
+      expect(zip.value.filename).toBe("personal-memory-u1-20261221.zip")
+      expect(zip.value.contentType).toBe("application/zip")
+      expect([...zip.value.bytes]).toEqual([0x50, 0x4b, 0x03, 0x04])
+    }
+
+    const md = await api.exportArchive("markdown")
+    expect(calls[1]?.input).toBe("/openhive/personal-memory/export?format=markdown")
+    expect(md.kind).toBe("ok")
+    if (md.kind === "ok") {
+      expect(md.value.format).toBe("markdown")
+      expect(md.value.filename).toBe("导出.md")
+      expect(md.value.contentType).toContain("text/markdown")
+      expect(new TextDecoder().decode(md.value.bytes)).toBe("# 我的记忆")
+    }
+  })
+
+  test("exportArchive 失败：缺响应头、401、业务拒绝、网络错误均不返回 ok", async () => {
+    const 缺头 = 替身(() => new Response(new Uint8Array([1]), { status: 200 }))
+    const 缺头出 = await createMemoryApi(缺头.send).exportArchive("zip")
+    expect(缺头出.kind).toBe("failed")
+
+    const 未登录 = 替身(() => json({ ok: false, code: "unauthenticated", error: "未登录" }, 401))
+    const 未登录出 = await createMemoryApi(未登录.send).exportArchive("zip")
+    expect(未登录出.kind).toBe("rejected")
+
+    const 失败 = 替身(() => json({ ok: false, code: "read_failed", error: "读取失败" }, 500))
+    const 失败出 = await createMemoryApi(失败.send).exportArchive("zip")
+    expect(失败出.kind).toBe("failed")
+
+    const 断网 = 替身(() => {
+      throw new Error("offline")
+    })
+    expect((await createMemoryApi(断网.send).exportArchive("zip")).kind).toBe("failed")
+  })
+})

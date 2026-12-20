@@ -4053,6 +4053,12 @@ const 造记忆接口 = (部分: Partial<MemoryApi> = {}): MemoryApi => ({
   deferPending: 记忆未实现,
   listConflicts: async () => ({ kind: "ok", value: { conflicts: [] } }),
   resolveConflict: 记忆未实现,
+  footprint: 记忆未实现,
+  tidySuggest: 记忆未实现,
+  checkup: 记忆未实现,
+  validateImport: 记忆未实现,
+  commitImport: 记忆未实现,
+  exportArchive: 记忆未实现,
   ...部分,
 })
 

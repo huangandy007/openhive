@@ -6,10 +6,19 @@ import type { McpCapability } from "@/ai-assets/mcp-capability"
 import type { AssetCategories } from "@/ai-assets/categories"
 import { AssetNav } from "@/ai-assets/asset-nav"
 import { createAssetFilter } from "@/ai-assets/filter"
-// 【保留的定制 · 同步上游时不要丢】（027 T009 / T009b / C-UI-2）个人记忆视图：左栏导航、中栏页面、控制器与独立编辑表单。
+// 【保留的定制 · 同步上游时不要丢】（027 T009 / T009b / T017 / C-UI-2/7/8/9）个人记忆视图：
+// 左栏导航、中栏页面、控制器、独立编辑表单与辅助视图（待确认 / 工作足迹 / 整理 / 体检 / 导入导出）。
 import { MemoryNav } from "@/personal-memory/memory-nav"
 import { PersonalMemoryCenter } from "@/personal-memory/memory-center"
 import { MemoryForm } from "@/personal-memory/memory-form"
+import { MemoryPending } from "@/personal-memory/memory-pending"
+import { MemoryFootprint } from "@/personal-memory/memory-footprint"
+import { MemoryTidyPanel } from "@/personal-memory/memory-tidy-panel"
+import { MemoryCheckup } from "@/personal-memory/memory-checkup"
+import { MemoryImportDialog } from "@/personal-memory/memory-import-dialog"
+import { refreshMemoryAlerts } from "@/personal-memory/memory-alert-entry-connected"
+import { EXPORT_COPY } from "@/personal-memory/memory-copy"
+import type { PreferencesApi } from "@/ai-assets/preferences-api"
 import { createMemoryController } from "@/personal-memory/memory-controller"
 import type { MemoryApi } from "@/personal-memory/memory-api"
 import { ProjectionModuleProvider } from "@/ai-session/projection-module"
@@ -92,8 +101,8 @@ import { 解析图 } from "@/center/case-views/hgraph/file"
 import { 导出PNG, 默认导出选项 } from "@/center/case-views/hgraph/export"
 
 /**
- * 【保留的定制 · 同步上游时不要丢】（027 T009b）个人记忆左栏的辅助视图入口（导出/导入/体检/整理）。
- * T017 接手这些辅助视图；在接入前保持省略 ⇒ 按钮照常渲染但不动作。
+ * 【保留的定制 · 同步上游时不要丢】（027 T009b / T017 / C-UI-8）个人记忆左栏的辅助视图入口（导出/导入/体检/整理）。
+ * 省略时由本组件内部按 `memoryApi` 挂载默认辅助视图（T017）；显式传入则覆盖内部动作（测试/外部接管用）。
  */
 export interface WorkspaceMemoryActions {
   readonly onExport?: () => void
@@ -340,7 +349,13 @@ export interface WorkspaceEntryProps {
    * （组件测试保持离线，页面回到 T008 默认空态）。与 `caseDetailApi` 同一条注入纪律。
    */
   memoryApi?: MemoryApi
-  /** 【保留的定制 · 同步上游时不要丢】（027 T009b）个人记忆辅助视图回调（T017 接入）。 */
+  /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T017 / C-UI-7）工作足迹关闭开关的账号偏好客户端。
+   * 生产由 `pages/layout-new.tsx` 注入同一个 `createPreferencesApi()` 实例；省略时 `MemoryFootprint`
+   * 懒创建默认实现（组件测试可注入替身保持离线）。
+   */
+  memoryPreferences?: PreferencesApi
+  /** 【保留的定制 · 同步上游时不要丢】（027 T009b / T017）个人记忆辅助视图回调；省略走内部挂载。 */
   memoryActions?: WorkspaceMemoryActions
 }
 
@@ -555,8 +570,17 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
     api: props.memoryApi,
     project: () => currentProject()?.id,
   })
+  /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T017 / C-UI-8）个人记忆辅助视图：体检 / 整理。
+   * 与待确认区 / 足迹分段互斥——点左栏分段或类别时收起辅助视图；点体检 / 整理时清掉待确认高亮。
+   */
+  const [记忆辅助, set记忆辅助] = createSignal<"checkup" | "tidy" | null>(null)
+
   createEffect(() => {
-    if (视图() !== "personal-memory") return
+    if (视图() !== "personal-memory") {
+      set记忆辅助(null)
+      return
+    }
     if (!记忆已接入()) return
     void 记忆.load()
   })
@@ -567,6 +591,72 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
    * `switchModule` 会读写中心状态，effect 读它即订阅它；不清信号/不加局部守卫的话，
    * 用户随后切到别的模块时 effect 会重跑并把界面拽回 `personal-memory`（`#006-16`）。
    */
+  /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T017 / C-UI-8 / C-UI-9）辅助入口的默认实现：
+   * - 导出：复用 `DialogV2` 弹窗给出「压缩包（可导入）」与「阅读版 Markdown（不可导入）」两个入口；
+   * - 导入：复用 `MemoryImportDialog`（`dialog.show`），提交成功后刷新记忆与右栏提醒；
+   * - 体检 / 整理：在中栏挂载对应只读/确认面板。
+   * `memoryActions` 显式传入时优先（外部覆盖）；未注入 `memoryApi` 时不发任何请求（离线测试保持原样）。
+   */
+  const 打开记忆导出 = () => {
+    const api = props.memoryApi
+    if (api === undefined) return
+    void dialog.show(() => <MemoryExportDialog api={api} />)
+  }
+  const 打开记忆导入 = () => {
+    const api = props.memoryApi
+    if (api === undefined) return
+    void dialog.show(() => (
+      <MemoryImportDialog
+        api={api}
+        onImported={() => {
+          void 记忆.refresh()
+          refreshMemoryAlerts()
+        }}
+      />
+    ))
+  }
+  const 记忆导出入口 = () => {
+    if (props.memoryActions?.onExport !== undefined) {
+      props.memoryActions.onExport()
+      return
+    }
+    if (记忆已接入()) 打开记忆导出()
+  }
+  const 记忆导入入口 = () => {
+    if (props.memoryActions?.onImport !== undefined) {
+      props.memoryActions.onImport()
+      return
+    }
+    if (记忆已接入()) 打开记忆导入()
+  }
+  const 记忆体检入口 = () => {
+    if (props.memoryActions?.onCheckup !== undefined) {
+      props.memoryActions.onCheckup()
+      return
+    }
+    if (!记忆已接入()) return
+    记忆.setSegment(记忆.segment())
+    set记忆辅助("checkup")
+  }
+  const 记忆整理入口 = () => {
+    if (props.memoryActions?.onTidy !== undefined) {
+      props.memoryActions.onTidy()
+      return
+    }
+    if (!记忆已接入()) return
+    记忆.setSegment(记忆.segment())
+    set记忆辅助("tidy")
+  }
+  const 辅助在 = () => (记忆已接入() ? 记忆辅助() : null)
+  const 显示待确认 = () =>
+    辅助在() === null && 记忆已接入() && 记忆.activeSection() === "pending"
+  const 显示足迹 = () =>
+    辅助在() === null &&
+    记忆已接入() &&
+    记忆.activeSection() !== "pending" &&
+    记忆.segment() === "footprint"
+
   let 记忆入口已处理 = false
   createEffect(() => {
     if (props.openMemory !== true) {
@@ -576,6 +666,7 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
     if (记忆入口已处理) return
     记忆入口已处理 = true
     center.switchModule(PERSONAL_MEMORY_MODULE)
+    set记忆辅助(null)
     // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口进入待确认区。
     if (props.openMemoryPending === true) {
       记忆.clearFocus()
@@ -2067,20 +2158,33 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
               <MemoryNav
                 userName={会话?.identity?.name ?? currentUser()?.name ?? ""}
                 segment={记忆.segment()}
-                onSegmentChange={记忆.setSegment}
+                onSegmentChange={(segment) => {
+                  set记忆辅助(null)
+                  记忆.setSegment(segment)
+                }}
                 activeSection={记忆.activeSection()}
-                onSelectSection={记忆.selectSection}
+                onSelectSection={(section) => {
+                  set记忆辅助(null)
+                  记忆.selectSection(section)
+                }}
                 counts={记忆已接入() ? 记忆.counts() : undefined}
                 usage={记忆已接入() ? 记忆.usage() : undefined}
                 mergeSuggestionCount={
                   记忆已接入() ? 记忆.mergeSuggestionCount() : undefined
                 }
                 readFailed={记忆已接入() && 记忆.readFailed()}
-                onAdd={记忆已接入() ? 记忆.requestAdd : undefined}
-                onExport={props.memoryActions?.onExport}
-                onImport={props.memoryActions?.onImport}
-                onCheckup={props.memoryActions?.onCheckup}
-                onTidy={props.memoryActions?.onTidy}
+                onAdd={
+                  记忆已接入()
+                    ? () => {
+                        set记忆辅助(null)
+                        记忆.requestAdd()
+                      }
+                    : undefined
+                }
+                onExport={记忆导出入口}
+                onImport={记忆导入入口}
+                onCheckup={记忆体检入口}
+                onTidy={记忆整理入口}
               />
             ) : 视图() === "project" ? (
               // 这一层 `relative` 是给面板当定位祖先的：面板按设计 §3 是**滑出**的浮层
@@ -2782,7 +2886,34 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                 )}
               </Show>
               <div class="min-h-0 flex-1">
-                <Show keyed when={记忆.centerKey()}>
+                {/* 【保留的定制 · 同步上游时不要丢】（027 T017 / C-UI-7/8/9）按入口挂载辅助视图：
+                    体检 / 整理 / 待确认 / 工作足迹；未注入 memoryApi 时保持 T008 的默认空态。 */}
+                <Show when={辅助在() === "checkup"}>
+                  <MemoryCheckup api={props.memoryApi} entries={记忆.entries()} />
+                </Show>
+                <Show when={辅助在() === "tidy"}>
+                  <MemoryTidyPanel
+                    api={props.memoryApi}
+                    entries={记忆.entries()}
+                    onChanged={() => void 记忆.refresh()}
+                    onClose={() => set记忆辅助(null)}
+                  />
+                </Show>
+                <Show when={显示待确认()}>
+                  <MemoryPending
+                    api={props.memoryApi}
+                    onChanged={() => void 记忆.refresh()}
+                    scopeOptions={记忆.scopeOptions()}
+                  />
+                </Show>
+                <Show when={显示足迹()}>
+                  <MemoryFootprint
+                    api={props.memoryApi}
+                    preferences={props.memoryPreferences}
+                    onChanged={() => void 记忆.refresh()}
+                  />
+                </Show>
+                <Show keyed when={辅助在() === null && !显示待确认() && !显示足迹() ? 记忆.centerKey() : 0}>
                   {(_key) => (
                     <PersonalMemoryCenter
                       loadState={记忆已接入() ? 记忆.loadState() : "ok"}
@@ -2792,7 +2923,7 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                       scopeOptions={记忆.scopeOptions()}
                       addRequest={记忆.addRequest()}
                       onAdd={记忆.clearSaveError}
-                      onExport={props.memoryActions?.onExport}
+                      onExport={记忆导出入口}
                       onEdit={
                         记忆已接入()
                           ? (entry) => void 记忆.openForm(entry, "edit")
@@ -2894,6 +3025,125 @@ function 存到本地(blob: Blob, name: string) {
   a.click()
   a.remove()
   URL.revokeObjectURL(url)
+}
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】（027 T017 / C-UI-8 / FR-051）导出记忆弹窗。
+ *
+ * 复用 `DialogV2` 壳，给出两个入口并说明差异：
+ * - 「导出（压缩包）」：完整导出包，可再次导入恢复；
+ * - 「导出（阅读版 Markdown）」：仅用于阅读，不能重新导入。
+ * 下载成功后交给 `存到本地`（`<a download>`）；失败显示错误并保持弹窗可重试。
+ */
+function MemoryExportDialog(props: { api: Pick<MemoryApi, "exportArchive"> }) {
+  const dialog = useDialog()
+  const [下载中, set下载中] = createSignal<"zip" | "markdown" | null>(null)
+  const [错误, set错误] = createSignal<string | null>(null)
+  let 作废 = false
+  onCleanup(() => {
+    作废 = true
+  })
+
+  const 导出 = async (format: "zip" | "markdown") => {
+    if (下载中() !== null) return
+    set错误(null)
+    set下载中(format)
+    try {
+      const outcome = await props.api.exportArchive(format)
+      if (作废) return
+      if (outcome.kind !== "ok") {
+        set错误(
+          outcome.kind === "rejected"
+            ? outcome.error
+            : outcome.message || EXPORT_COPY.error,
+        )
+        return
+      }
+      const buffer = new ArrayBuffer(outcome.value.bytes.byteLength)
+      new Uint8Array(buffer).set(outcome.value.bytes)
+      存到本地(new Blob([buffer], { type: outcome.value.contentType }), outcome.value.filename)
+    } catch {
+      if (!作废) set错误(EXPORT_COPY.error)
+    } finally {
+      if (!作废) set下载中(null)
+    }
+  }
+
+  return (
+    <DialogV2 fit class="w-[min(32rem,calc(100vw-3rem))]">
+      <form
+        data-slot="memory-export-dialog"
+        class="contents"
+        onSubmit={(event) => {
+          event.preventDefault()
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>
+            <span data-slot="memory-export-title">{EXPORT_COPY.title}</span>
+          </DialogTitle>
+        </DialogHeader>
+        <DialogBody class="flex w-full flex-col gap-3 px-4 pt-4 pb-2 !overflow-y-auto text-[12px] text-v2-text-text-base">
+          <p data-slot="memory-export-intro" class="text-v2-text-text-muted">
+            {EXPORT_COPY.intro}
+          </p>
+          <div class="flex flex-col gap-1">
+            <ButtonV2
+              type="button"
+              variant="outline"
+              data-slot="memory-export-zip"
+              disabled={下载中() !== null}
+              onClick={() => void 导出("zip")}
+            >
+              {EXPORT_COPY.zipLabel}
+            </ButtonV2>
+            <p data-slot="memory-export-zip-note" class="text-[11px] text-v2-text-text-muted">
+              {EXPORT_COPY.zipNote}
+            </p>
+          </div>
+          <div class="flex flex-col gap-1">
+            <ButtonV2
+              type="button"
+              variant="outline"
+              data-slot="memory-export-markdown"
+              disabled={下载中() !== null}
+              onClick={() => void 导出("markdown")}
+            >
+              {EXPORT_COPY.markdownLabel}
+            </ButtonV2>
+            <p data-slot="memory-export-markdown-note" class="text-[11px] text-v2-text-text-muted">
+              {EXPORT_COPY.markdownNote}
+            </p>
+          </div>
+          <Show when={下载中() !== null}>
+            <p data-slot="memory-export-downloading" class="text-[11px] text-v2-text-text-muted">
+              {EXPORT_COPY.downloading}
+            </p>
+          </Show>
+          <Show when={错误() !== null}>
+            <p
+              data-slot="memory-export-error"
+              role="alert"
+              class="rounded-md bg-v2-background-bg-accent-soft px-3 py-2 text-[12px] text-[var(--v2-brand-gold-deep)]"
+            >
+              {错误()}
+            </p>
+          </Show>
+        </DialogBody>
+        <DialogFooter>
+          <ButtonV2
+            type="button"
+            variant="outline"
+            data-slot="memory-export-close"
+            disabled={下载中() !== null}
+            onClick={() => dialog.close()}
+          >
+            {EXPORT_COPY.close}
+          </ButtonV2>
+        </DialogFooter>
+      </form>
+    </DialogV2>
+  )
 }
 
 /**

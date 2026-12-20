@@ -228,6 +228,129 @@ export const CONFLICT_COPY = {
   actionFailed: "操作失败，请稍后重试",
 } as const
 
+/** C-UI-4 / C-UI-8 / FR-016 / FR-045：待确认区固定短语。 */
+export const PENDING_COPY = {
+  title: "待确认的提议",
+  note: "逐条确认后才保存；不设默认动作，想起来再处理",
+  loading: "正在读取…",
+  readFailed: "读取失败",
+  empty: "没有待确认的提议",
+  tidyHint: "待确认较多，可在左下方点『整理一下』批量处理",
+  editTitle: "修改后保存",
+  savedStatus: "已保存到我的记忆",
+  actionFailed: "操作失败，请稍后重试",
+} as const
+
+/** C-UI-7 / FR-044 / FR-046 / FR-047：工作足迹固定短语。 */
+export const FOOTPRINT_COPY = {
+  bar: (summaryLine: string) => `工作足迹（近 12 个月）· ${summaryLine} · 自动汇总，不占字数`,
+  expand: "展开 ▾",
+  collapse: "收起 ▴",
+  loading: "正在读取…",
+  readFailed: "读取失败",
+  close: "关闭工作足迹",
+  reopen: "开启工作足迹",
+  closeNote: "关闭后不再汇总，可随时重开",
+  privacyNote: "只记项目类型、时间范围和产出类型，不记案件名、人名、金额",
+  disabled: "工作足迹已关闭",
+  disabledHint: "关闭后不再汇总，也不展示；可随时重开",
+  error: "操作失败，请稍后重试",
+  monthlyTitle: "近 12 个月",
+  yearlyTitle: "更早年份 · 年度汇总",
+  yearlyLine: (year: number, projectCount: number, sessionCount: number, artifactCount: number) =>
+    `${year} 年 · ${projectCount} 个项目 · ${sessionCount} 次会话 · ${artifactCount} 份成果`,
+  projectType: {
+    private: "私有项目",
+    shared: "共享项目",
+    未知: "未知",
+  },
+  monthLabel: (month: string) => {
+    const matched = /^(\d{4})-(\d{2})$/.exec(month)
+    return matched ? `${matched[1]} 年 ${Number(matched[2])} 月` : month
+  },
+  docLine: (type: string, count: number) => `${type} ${count} 份`,
+} as const
+
+export const WORK_FOOTPRINT_PREF_KEY = "personalMemory.workFootprint"
+
+/** C-UI-8 / FR-048：整理建议面板固定短语。 */
+export const TIDY_COPY = {
+  title: "整理建议",
+  note: "只给建议，不会自动修改；逐条确认后才生效",
+  loading: "正在生成整理建议…",
+  readFailed: "读取失败",
+  empty: "没有需要整理的建议",
+  confirm: "确认",
+  reject: "不要",
+  rejectAll: "一键拒绝",
+  statusDone: "已按建议处理",
+  error: "操作失败，请稍后重试",
+  involved: (count: number) => `涉及 ${count} 条记忆`,
+  typeLabels: {
+    merge_similar: "合并近似",
+    downgrade_scope: "降级作用域",
+    archive_disable: "停用归档",
+    fix_contradiction: "修正矛盾",
+  },
+} as const
+
+/** C-UI-8 / FR-049：检查记忆报告固定短语。 */
+export const CHECKUP_COPY = {
+  title: "检查记忆",
+  note: "只报告问题，不会自动修改；请按提示逐条处理",
+  loading: "正在检查记忆…",
+  readFailed: "读取失败",
+  clear: "没有发现问题",
+  checked: (count: number) => `已检查 ${count} 条记忆`,
+  involved: (count: number) => `涉及 ${count} 条记忆`,
+  typeLabels: {
+    broken_supersedes: "新旧版本链接断了",
+    invalid_scenario_tag: "场景标签无效",
+    archived_project_ref: "指向已归档项目",
+    missing_source: "缺少来源",
+    over_budget_rules: "常驻规则超出预算",
+    duplicate_title: "标题重复",
+  },
+} as const
+
+/** C-UI-8 / FR-051：导入记忆弹窗固定短语。 */
+export const IMPORT_COPY = {
+  title: "导入记忆",
+  intro: "选择之前导出的记忆包；先校验内容，确认后才会替换当前数据",
+  chooseLabel: "选择导出包",
+  chosenFile: (name: string) => `已选择：${name}`,
+  validating: "正在校验导出包…",
+  summaryTitle: "校验结果",
+  summaryLine: (entries: number, pending: number, archived: number) =>
+    `条目 ${entries} · 待确认 ${pending} · 归档 ${archived}`,
+  summaryDetail: (rules: number, memories: number, conflicts: number) =>
+    `规矩 ${rules} · 资料 ${memories} · 冲突 ${conflicts}`,
+  warningsTitle: "警告",
+  confirmNote: "导入前会自动备份当前数据并生成回滚点；确认导入后整体替换当前记忆。取消不会改动任何数据。",
+  cancel: "取消",
+  confirm: "确认导入",
+  committing: "正在导入…",
+  doneTitle: "导入完成",
+  rollback: (id: string) => `回滚点：${id}`,
+  close: "关闭",
+  invalidTitle: "导出包校验失败",
+  invalidNote: "当前数据未改动；请按下面的位置修正后重新选择导出包",
+  errorTitle: "导入失败",
+  actionFailed: "操作失败，请稍后重试",
+} as const
+
+export const EXPORT_COPY = {
+  title: "导出我的记忆",
+  intro: "两种格式任选一种下载到本机",
+  zipLabel: "导出（压缩包）",
+  zipNote: "完整导出包，可再次导入恢复",
+  markdownLabel: "导出（阅读版 Markdown）",
+  markdownNote: "仅用于阅读，不能重新导入",
+  close: "关闭",
+  downloading: "正在准备下载…",
+  error: "导出失败，请稍后重试",
+} as const
+
 /** C-INJ-7 / FR-041：回复下方轻量生效提示的类别词与动作文案。 */
 export const APPLY_HINT_COPY = {
   kindWords: {
