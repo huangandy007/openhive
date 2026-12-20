@@ -104,8 +104,12 @@ export interface Conflict {
   readonly id: string
   readonly proposal_id: string
   readonly target_entry_id: string
+  /** 新侧（提议）的 kind/scope；兼容旧记录时也作为旧侧的回退值。 */
   readonly kind: PersonalMemoryKind
   readonly scope: PersonalMemoryScope
+  /** 旧侧（被更正条目）的 kind/scope 快照；旧记录缺省时按 kind/scope 回退。 */
+  readonly old_kind?: PersonalMemoryKind
+  readonly old_scope?: PersonalMemoryScope
   readonly title_new: string
   readonly body_new_snapshot: string
   readonly title_old_snapshot: string
@@ -175,6 +179,8 @@ export interface JudgeInput {
   readonly body: string
   readonly kind?: PersonalMemoryKind
   readonly knownNames?: readonly string[]
+  /** 取消/超时信号：底层模型调用必须立即可取消。 */
+  readonly signal?: AbortSignal
 }
 
 export interface JudgeVerdict {

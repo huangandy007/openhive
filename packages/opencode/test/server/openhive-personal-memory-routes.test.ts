@@ -8,12 +8,15 @@ import { HttpRouter } from "effect/unstable/http"
 import { migrate } from "@opencode-ai/auth/migrate"
 import { DEFAULT_PASSWORD_ENV } from "@opencode-ai/auth/policy"
 import { DEPLOYED_DEFAULT_PASSWORD, restorePoint, startProductionDb } from "@opencode-ai/auth/test-support"
+import { recordProject } from "@opencode-ai/auth/project-member"
 import { signToken, type TokenSubject } from "@opencode-ai/auth/token"
 import { workspaceRoot } from "@opencode-ai/auth/workspace"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { UserIdentity } from "../../src/server/user-identity"
 import { personalMemoryConfig } from "../../src/personal-memory/constants"
 import { createEntry, type CreateEntryInput, type EntryServiceOptions } from "../../src/personal-memory/entries"
+import { personalMemoryPaths } from "../../src/personal-memory/paths"
+import { clearScenarioTagCache } from "../../src/personal-memory/scenario"
 import {
   confirmProposal,
   createProposal,
@@ -46,6 +49,10 @@ const 整理用户: TokenSubject = { id: "u-pm-tidy", policeNo: "970109", name: 
 const 冲突用户: TokenSubject = { id: "u-pm-conflicts", policeNo: "970110", name: "子民警", isAdmin: false }
 const 四选用户: TokenSubject = { id: "u-pm-resolve", policeNo: "970111", name: "丑民警", isAdmin: false }
 const 损坏用户: TokenSubject = { id: "u-pm-corrupt-read", policeNo: "970112", name: "寅民警", isAdmin: false }
+const 闸用户: TokenSubject = { id: "u-pm-fix-gate", policeNo: "970113", name: "卯民警", isAdmin: false }
+const 上下文用户: TokenSubject = { id: "u-pm-fix-ctx", policeNo: "970114", name: "辰民警", isAdmin: false }
+const 截断用户: TokenSubject = { id: "u-pm-fix-trunc", policeNo: "970115", name: "巳民警", isAdmin: false }
+const 冲突快照用户: TokenSubject = { id: "u-pm-fix-old", policeNo: "970116", name: "午民警", isAdmin: false }
 
 const 沙箱根 = mkdtempSync(join(tmpdir(), "openhive-pm-routes-"))
 const restoreWs = restorePoint({ OPENHIVE_WORKSPACE_ROOT: 沙箱根 })
@@ -77,12 +84,17 @@ beforeAll(async () => {
     冲突用户,
     四选用户,
     损坏用户,
+    闸用户,
+    上下文用户,
+    截断用户,
+    冲突快照用户,
   ]) {
     await pg.db.execute(sql`
       insert into auth.user (id, police_no, name, id_card, phone, org, dept, section, status, is_admin, password_hash, created_at)
       values (${subject.id}, ${subject.policeNo}, ${subject.name}, 'x', 'x', '基座单位', '经侦支队', '基座科室', 1, 0, 'h', 0)
     `)
   }
+  await recordProject(pg.db, { projectId: "p-fw-ctx", name: "合成项目甲", type: "private" })
 })
 
 afterAll(async () => {
@@ -1044,19 +1056,34 @@ describe("027 · 个人记忆待确认区出口（C-API-3）", () => {
       )
       expect(仍待确认.proposal.state).toBe("pending")
 
+      // 改稿触发完整非事实闸；路由无可用 judge ⇒ fail-closed 400，提议保持 pending、零落盘。
       const 改后 = yield* 发JSON(提议用户, 提议路径(改id, "confirm"), "POST", {
         edits: { title: "改后标题", body: "改后正文。" },
       })
-      expect(改后.status).toBe(200)
-      const 改后体 = yield* 读回<{ state: string; entry_id: string; one_time_note?: string }>(改后)
-      expect(改后体.state).toBe("confirmed")
-      expect("one_time_note" in 改后体).toBe(false)
-      const 改后详情 = yield* 读回<{ entry: EntryView }>(
-        yield* 发(提议用户, 条目路径(改后体.entry_id)),
+      expect(改后.status).toBe(400)
+      expect((yield* 读回<失败体>(改后)).code).toBe("non_fact_blocked")
+      const 仍待改 = yield* 读回<{ proposal: PendingView }>(
+        yield* 发(提议用户, 提议路径(改id)),
       )
-      expect(改后详情.entry.title).toBe("改后标题")
-      expect(改后详情.entry.body).toBe("改后正文。")
-      expect(改后详情.entry.source).toEqual({ type: "conversation", label: "来自会话" })
+      expect(仍待改.proposal.state).toBe("pending")
+      expect(仍待改.proposal.title).toBe("改前标题")
+      const 改后搜索 = yield* 读回<{ entries: EntryCard[]; total: number }>(
+        yield* 发(提议用户, `/openhive/personal-memory/entries?q=${encodeURIComponent("改后标题")}`),
+      )
+      expect(改后搜索.total).toBe(0)
+
+      // 不改稿（内容未变）⇒ 只走确定性扫描，确认成功并保留原文。
+      const 原样确认 = yield* 发JSON(提议用户, 提议路径(改id, "confirm"), "POST", {})
+      expect(原样确认.status).toBe(200)
+      const 原样体 = yield* 读回<{ state: string; entry_id: string; one_time_note?: string }>(原样确认)
+      expect(原样体.state).toBe("confirmed")
+      expect("one_time_note" in 原样体).toBe(false)
+      const 原样详情 = yield* 读回<{ entry: EntryView }>(
+        yield* 发(提议用户, 条目路径(原样体.entry_id)),
+      )
+      expect(原样详情.entry.title).toBe("改前标题")
+      expect(原样详情.entry.body).toBe("改前正文。")
+      expect(原样详情.entry.source).toEqual({ type: "conversation", label: "来自会话" })
 
       // CORRECT：不直接改旧条目，建冲突记录，提议保持 pending。
       const 目标 = yield* Effect.promise(async () => {
@@ -1132,7 +1159,7 @@ describe("027 · 个人记忆待确认区出口（C-API-3）", () => {
     }),
   )
 
-  it("pending：keep-in-project 用提议 project_id 并强制 project:<id>；无项目上下文 ⇒ 400 no_project_context", () =>
+  it("pending：keep-in-project 用提议 project_id 并强制 project:<id>；改作用域走完整闸 fail-closed；无项目上下文 ⇒ 400 no_project_context", () =>
     Effect.gen(function* () {
       const 项目id = yield* Effect.promise(() =>
         建提议(提议用户.id, {
@@ -1142,9 +1169,32 @@ describe("027 · 个人记忆待确认区出口（C-API-3）", () => {
           project_id: "p-keep",
         }),
       )
-      const 留 = yield* 发JSON(提议用户, 提议路径(项目id, "keep-in-project"), "POST", {
+      // 强制作用域变化 ⇒ 完整非事实闸；路由无可用 judge ⇒ fail-closed，零落盘。
+      const 留改 = yield* 发JSON(提议用户, 提议路径(项目id, "keep-in-project"), "POST", {
         edits: { scope: "global" },
       })
+      expect(留改.status).toBe(400)
+      expect((yield* 读回<失败体>(留改)).code).toBe("non_fact_blocked")
+      const 仍待改 = yield* 读回<{ proposal: PendingView }>(
+        yield* 发(提议用户, 提议路径(项目id)),
+      )
+      expect(仍待改.proposal.state).toBe("pending")
+      expect(仍待改.proposal.scope).toBe("global")
+      const 留改搜索 = yield* 读回<{ entries: EntryCard[]; total: number }>(
+        yield* 发(提议用户, `/openhive/personal-memory/entries?q=${encodeURIComponent("只留本项目")}`),
+      )
+      expect(留改搜索.total).toBe(0)
+
+      // 提议已是 project:p-keep 且不改稿 ⇒ 作用域未变、只走确定性扫描，keep 成功。
+      const 已项目id = yield* Effect.promise(() =>
+        建提议(提议用户.id, {
+          title: "已在本项目",
+          body: "项目内正文二。",
+          scope: "project:p-keep",
+          project_id: "p-keep",
+        }),
+      )
+      const 留 = yield* 发JSON(提议用户, 提议路径(已项目id, "keep-in-project"), "POST", {})
       expect(留.status).toBe(200)
       const 留体 = yield* 读回<{ ok: boolean; state: string; entry_id: string; one_time_note?: string }>(留)
       expect(留体.ok).toBe(true)
@@ -1153,7 +1203,7 @@ describe("027 · 个人记忆待确认区出口（C-API-3）", () => {
         yield* 发(提议用户, 条目路径(留体.entry_id)),
       )
       expect(留详情.entry.scope).toBe("project:p-keep")
-      expect(留详情.entry.title).toBe("只留本项目")
+      expect(留详情.entry.title).toBe("已在本项目")
 
       const 无项目id = yield* Effect.promise(() =>
         建提议(提议用户.id, {
@@ -1722,6 +1772,228 @@ describe("027 · 个人记忆出口鉴权与读取失败（C-SEC-1 / C-API-7）"
           error: "读取失败",
         })
       }
+    }),
+  )
+})
+
+describe("027 fix wave · 路由层修复", () => {
+  it("Critical 1 路由层：手动新建/编辑/更正命中敏感内容返回 400 non_fact_blocked 且零落盘", () =>
+    Effect.gen(function* () {
+      const 敏感新建: Array<{ scope: string; body: string }> = [
+        { scope: "global", body: "联系电话 13912345678。" },
+        { scope: "global", body: "证件号码 110101199001011234。" },
+        { scope: "global", body: "收款账户 6222021234567890123。" },
+        { scope: "global", body: "本次预算 5000元。" },
+        { scope: "project:p-fw-ctx", body: "按合成项目甲的既有口径处理。" },
+      ]
+      for (let index = 0; index < 敏感新建.length; index += 1) {
+        const item = 敏感新建[index]!
+        const res = yield* 发JSON(闸用户, "/openhive/personal-memory/entries", "POST", {
+          kind: "preference",
+          scope: item.scope,
+          title: `敏感新建${index}`,
+          body: item.body,
+        })
+        expect(res.status).toBe(400)
+        expect((yield* 读回<失败体>(res)).code).toBe("non_fact_blocked")
+      }
+      const 新建后 = yield* 读回<{ entries: EntryCard[]; total: number }>(
+        yield* 发(闸用户, "/openhive/personal-memory/entries?include_truncated=true"),
+      )
+      expect(新建后.total).toBe(0)
+
+      const 种子 = yield* 发JSON(闸用户, "/openhive/personal-memory/entries", "POST", {
+        kind: "preference",
+        scope: "global",
+        title: "合法条目",
+        body: "先列提纲再分析。",
+      })
+      expect(种子.status).toBe(201)
+      const 条目 = (yield* 读回<{ entry: EntryView }>(种子)).entry
+
+      const 敏感编辑 = yield* 发JSON(闸用户, 条目路径(条目.id), "PATCH", {
+        title: "敏感编辑",
+        body: "联系电话 13912345678。",
+        expected_updated_at: 条目.updated_at,
+      })
+      expect(敏感编辑.status).toBe(400)
+      expect((yield* 读回<失败体>(敏感编辑)).code).toBe("non_fact_blocked")
+
+      const 敏感更正 = yield* 发JSON(闸用户, 条目路径(条目.id, "correct"), "POST", {
+        title: "敏感更正",
+        body: "本次预算 5000元。",
+        expected_updated_at: 条目.updated_at,
+      })
+      expect(敏感更正.status).toBe(400)
+      expect((yield* 读回<失败体>(敏感更正)).code).toBe("non_fact_blocked")
+
+      const 详情 = yield* 读回<{ entry: EntryView }>(yield* 发(闸用户, 条目路径(条目.id)))
+      expect(详情.entry.title).toBe("合法条目")
+      expect(详情.entry.body).toBe("先列提纲再分析。")
+      const 终态 = yield* 读回<{ entries: EntryCard[]; total: number }>(
+        yield* 发(闸用户, "/openhive/personal-memory/entries?include_truncated=true"),
+      )
+      expect(终态.total).toBe(1)
+      expect(终态.entries[0]!.id).toBe(条目.id)
+    }),
+  )
+
+  it("Minor 1 GET /entries：loaded 按请求上下文计算，include_truncated 带回未加载规则，memory 恒 true", () =>
+    Effect.gen(function* () {
+      clearScenarioTagCache()
+      yield* Effect.promise(async () => {
+        const seeds: Array<
+          Partial<CreateEntryInput> & Pick<CreateEntryInput, "id" | "title" | "body">
+        > = [
+          { id: "pm_ctx000000001", kind: "iron_rule", scope: "global", title: "全局规矩", body: "全局规矩正文。" },
+          { id: "pm_ctx000000002", kind: "iron_rule", scope: "project:p-fw-ctx", title: "项目规矩", body: "项目规矩正文。" },
+          { id: "pm_ctx000000003", kind: "iron_rule", scope: "scenario:private", title: "场景规矩", body: "场景规矩正文。" },
+          { id: "pm_ctx000000004", kind: "method", scope: "global", title: "方法资料", body: "方法资料正文。" },
+        ]
+        for (const seed of seeds) {
+          const created = await 造条目(上下文用户.id, seed)
+          if (!created.ok) throw new Error(`seed ctx entry failed: ${created.code} ${created.message}`)
+        }
+      })
+      const 查 = (query: string) =>
+        发(上下文用户, `/openhive/personal-memory/entries${query}`).pipe(
+          Effect.flatMap((res) => 读回<{ entries: EntryCard[]; total: number; ok: boolean }>(res)),
+        )
+      const 按Id = (entries: readonly EntryCard[]) => new Map(entries.map((item) => [item.id, item]))
+
+      const 默认 = yield* 查("")
+      expect(默认.total).toBe(2)
+      expect(默认.entries.map((item) => item.id).sort()).toEqual(["pm_ctx000000001", "pm_ctx000000004"])
+      expect(默认.entries.every((item) => item.loaded)).toBe(true)
+
+      const 全量 = yield* 查("?include_truncated=true")
+      expect(全量.total).toBe(4)
+      const 全量卡 = 按Id(全量.entries)
+      expect(全量卡.get("pm_ctx000000001")!.loaded).toBe(true)
+      expect(全量卡.get("pm_ctx000000002")!.loaded).toBe(false)
+      expect(全量卡.get("pm_ctx000000003")!.loaded).toBe(false)
+      expect(全量卡.get("pm_ctx000000004")!.loaded).toBe(true)
+
+      const 项目上下文 = yield* 查("?project=p-fw-ctx")
+      expect(项目上下文.total).toBe(4)
+      expect(项目上下文.entries.every((item) => item.loaded)).toBe(true)
+
+      const 按项目作用域 = yield* 查(`?scope=${encodeURIComponent("project:p-fw-ctx")}`)
+      expect(按项目作用域.total).toBe(1)
+      expect(按项目作用域.entries[0]!.loaded).toBe(true)
+
+      const 仅场景作用域 = yield* 查(`?scope=${encodeURIComponent("scenario:private")}`)
+      expect(仅场景作用域.total).toBe(0)
+      const 仅场景全量 = yield* 查(`?scope=${encodeURIComponent("scenario:private")}&include_truncated=true`)
+      expect(仅场景全量.total).toBe(1)
+      expect(仅场景全量.entries[0]!.loaded).toBe(false)
+    }),
+  )
+
+  it("Minor 1 GET /entries：常驻预算截断时默认隐藏未加载规则，include_truncated 返回且 loaded=false", () =>
+    Effect.gen(function* () {
+      const 总数 = 8
+      yield* Effect.promise(async () => {
+        for (let index = 0; index < 总数; index += 1) {
+          const created = await 造条目(截断用户.id, {
+            id: `pm_trc${index.toString().padStart(9, "0")}`,
+            kind: "iron_rule",
+            scope: "global",
+            title: `长规矩${index}`,
+            body: "详".repeat(145),
+          })
+          if (!created.ok) throw new Error(`seed rule ${index} failed: ${created.message}`)
+        }
+      })
+      const 默认 = yield* 读回<{ entries: EntryCard[]; total: number }>(
+        yield* 发(截断用户, "/openhive/personal-memory/entries"),
+      )
+      expect(默认.total > 0).toBe(true)
+      expect(默认.total < 总数).toBe(true)
+      expect(默认.entries.every((item) => item.loaded)).toBe(true)
+
+      const 全量 = yield* 读回<{ entries: EntryCard[]; total: number }>(
+        yield* 发(截断用户, "/openhive/personal-memory/entries?include_truncated=true"),
+      )
+      expect(全量.total).toBe(总数)
+      const 全量卡 = new Map(全量.entries.map((item) => [item.id, item]))
+      const 默认id = new Set(默认.entries.map((item) => item.id))
+      for (const item of 默认.entries) {
+        expect(全量卡.get(item.id)!.loaded).toBe(true)
+      }
+      for (const item of 全量.entries) {
+        if (!默认id.has(item.id)) expect(item.loaded).toBe(false)
+      }
+      expect(全量.entries.filter((item) => item.loaded).length).toBe(默认.total)
+    }),
+  )
+
+  it("Minor 3 冲突详情旧侧 kind/scope 用旧快照，旧记录缺字段回退新侧字段", () =>
+    Effect.gen(function* () {
+      yield* Effect.promise(async () => {
+        const old = await 造条目(冲突快照用户.id, {
+          id: "pm_old000000001",
+          kind: "preference",
+          scope: "global",
+          title: "旧侧标题",
+          body: "旧侧正文。",
+        })
+        if (!old.ok) throw new Error(`seed old entry failed: ${old.message}`)
+      })
+      const proposalId = yield* Effect.promise(() =>
+        建提议(冲突快照用户.id, {
+          action: "correct",
+          kind: "conduct",
+          scope: "project:p-old",
+          title: "新侧标题",
+          body: "新侧正文。",
+          target_entry_id: "pm_old000000001",
+        }),
+      )
+      const 确认 = yield* 发JSON(冲突快照用户, 提议路径(proposalId, "confirm"), "POST", {})
+      expect(确认.status).toBe(200)
+      const 确认体 = yield* 读回<{ state: string; conflict_id: string }>(确认)
+      expect(确认体.state).toBe("pending")
+      expect(确认体.conflict_id.startsWith("cf_")).toBe(true)
+
+      const 列表1 = yield* 读回<{ conflicts: ConflictView[] }>(
+        yield* 发(冲突快照用户, "/openhive/personal-memory/conflicts"),
+      )
+      const 新快照 = 列表1.conflicts.find((item) => item.id === 确认体.conflict_id)!
+      expect(新快照.new.kind).toBe("conduct")
+      expect(新快照.new.scope).toBe("project:p-old")
+      expect(新快照.old.kind).toBe("preference")
+      expect(新快照.old.scope).toBe("global")
+
+      const conflictFile = personalMemoryPaths(根, 冲突快照用户.id).conflicts
+      const raw = JSON.parse(readFileSync(conflictFile, "utf8")) as {
+        version: number
+        conflicts: Array<Record<string, unknown>>
+      }
+      raw.conflicts.push({
+        id: "cf_legacy000001",
+        proposal_id: "pr_legacy000001",
+        target_entry_id: "pm_old000000001",
+        kind: "conduct",
+        scope: "project:p-legacy",
+        title_new: "旧记录新标题",
+        body_new_snapshot: "旧记录新正文",
+        title_old_snapshot: "旧记录旧标题",
+        body_old_snapshot: "旧记录旧正文",
+        old_confirmed_at: null,
+        old_usage_count: 0,
+        state: "open",
+        resolution: null,
+        created_at: "2026-12-20T12:00:00Z",
+      })
+      writeFileSync(conflictFile, `${JSON.stringify(raw, null, 2)}\n`)
+
+      const 列表2 = yield* 读回<{ conflicts: ConflictView[] }>(
+        yield* 发(冲突快照用户, "/openhive/personal-memory/conflicts"),
+      )
+      const 旧记录 = 列表2.conflicts.find((item) => item.id === "cf_legacy000001")!
+      expect(旧记录.old.kind).toBe("conduct")
+      expect(旧记录.old.scope).toBe("project:p-legacy")
     }),
   )
 })

@@ -605,9 +605,22 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await pg?.stop()
+  // win32：会话 SQLite 句柄可能短期内仍被持有（来源标签解析会按用户库查询会话），
+  // 退避重试几次；仍删不掉时仅对已知文件锁错误放行，临时目录残留不该判红。
+  for (let 次 = 0; 次 < 5; 次 += 1) {
+    try {
+      rmSync(沙箱根, { recursive: true, force: true })
+      return
+    } catch (error) {
+      const code =
+        typeof error === "object" && error !== null && "code" in error ? error.code : undefined
+      const 可重试 = code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY"
+      if (process.platform === "win32" && 可重试 && 次 === 4) return
+      if (!可重试) throw error
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+  }
 })
-
-afterAll(() => rmSync(沙箱根, { recursive: true, force: true }))
 
 /* -------------------------------------------------------------------------- */
 /* 断言类型                                                                     */

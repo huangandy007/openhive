@@ -18,7 +18,7 @@ import {
   buildRejectAuditEvent,
   buildUpdateAuditEvent,
 } from "./audit-adapter"
-import { isRuleKind } from "./constants"
+import { isPersonalMemoryKind, isRuleKind } from "./constants"
 import {
   checkResidentBudget,
   isScopeWidened,
@@ -137,6 +137,12 @@ function isValidConflictShape(value: unknown): value is Conflict {
   if (typeof value.id !== "string" || !isConflictId(value.id)) return false
   if (typeof value.proposal_id !== "string" || typeof value.target_entry_id !== "string") return false
   if (typeof value.kind !== "string" || typeof value.scope !== "string") return false
+  if (value.old_kind !== undefined && (typeof value.old_kind !== "string" || !isPersonalMemoryKind(value.old_kind))) {
+    return false
+  }
+  if (value.old_scope !== undefined && (typeof value.old_scope !== "string" || !isValidScope(value.old_scope))) {
+    return false
+  }
   if (
     typeof value.title_new !== "string" ||
     typeof value.body_new_snapshot !== "string" ||
@@ -396,6 +402,8 @@ export async function createConflict(
     target_entry_id: target.id,
     kind: proposal.kind,
     scope: proposal.scope,
+    old_kind: target.kind,
+    old_scope: target.scope,
     title_new: proposal.title,
     body_new_snapshot: proposal.body,
     title_old_snapshot: target.title,
