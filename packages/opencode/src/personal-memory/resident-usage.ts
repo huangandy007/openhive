@@ -94,3 +94,104 @@ export function computeResidentUsage(entries: readonly Entry[], config: Resident
     rules_truncated_count: 0,
   }
 }
+
+/** 当前会话上下文：项目 id 与场景标签（C-INJ-1）。省略 projectId 时只匹配 global。 */
+export interface ResidentContext {
+  readonly projectId?: string | null
+  readonly scenarioTags?: readonly string[]
+}
+
+/** 单条作用域是否属于当前上下文（global 恒匹配；scenario:/project: 精确匹配）。 */
+export function residentEntryMatchesContext(
+  entry: Pick<Entry, "scope">,
+  context: ResidentContext = {},
+): boolean {
+  if (entry.scope === "global") return true
+  if (entry.scope.startsWith("scenario:")) {
+    const tag = entry.scope.slice("scenario:".length)
+    return (context.scenarioTags ?? []).includes(tag)
+  }
+  if (entry.scope.startsWith("project:")) {
+    const projectId = entry.scope.slice("project:".length)
+    return context.projectId !== undefined && context.projectId !== null && context.projectId === projectId
+  }
+  return false
+}
+
+/** 符合当前上下文的 active 常驻条目（尚未做同名优先级与预算截断）。 */
+export function selectResidentContextEntries(
+  entries: readonly Entry[],
+  context: ResidentContext = {},
+): Entry[] {
+  return selectActiveResidentEntries(entries).filter((entry) =>
+    residentEntryMatchesContext(entry, context),
+  )
+}
+
+/** 同名优先级（C-INJ-1）：归一化标题 = NFKC + 去空白 + 小写；越窄作用域越优先。 */
+export function normalizeResidentTitle(title: string): string {
+  return title.normalize("NFKC").replace(/\s+/g, "").toLowerCase()
+}
+
+function groupRank(group: ResidentGroup): number {
+  return RESIDENT_GROUP_ORDER.indexOf(group)
+}
+
+function compareInclusionOrder(left: Entry, right: Entry): number {
+  const kindDelta = kindPriority(left.kind) - kindPriority(right.kind)
+  if (kindDelta !== 0) return kindDelta
+  if (left.updated_at !== right.updated_at) return left.updated_at < right.updated_at ? 1 : -1
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+}
+
+export interface ResidentSelection {
+  /** 实际纳入注入的条目（按渲染顺序）。 */
+  readonly included: Entry[]
+  readonly includedIds: ReadonlySet<string>
+  /** 未加载条数 = 符合上下文的常驻条目 - 实际纳入条数（含同名被窄作用域覆盖者）。 */
+  readonly truncatedCount: number
+}
+
+/**
+ * 按 C-INJ-2 从「符合上下文的 active 常驻条目」选出实际加载集合：
+ * ① 同名按作用域窄者优先（project > scenario > global），同组同名按纳入优先级取第一条；
+ * ② 按 kind 优先级 → updated_at 降序 → id 升序整条纳入；
+ * ③ 若下一条会使总字数或条数超限，立即停止纳入后续条目（不截半条）。
+ */
+export function selectResidentIncluded(
+  contextEntries: readonly Entry[],
+  config: ResidentConfig,
+): ResidentSelection {
+  const eligible = selectActiveResidentEntries(contextEntries)
+  const ranked = [...eligible].sort(compareInclusionOrder)
+
+  const winnersByTitle = new Map<string, Entry>()
+  for (const entry of ranked) {
+    const key = normalizeResidentTitle(entry.title)
+    const existing = winnersByTitle.get(key)
+    if (existing === undefined) {
+      winnersByTitle.set(key, entry)
+      continue
+    }
+    if (groupRank(residentGroupOf(entry.scope)) < groupRank(residentGroupOf(existing.scope))) {
+      winnersByTitle.set(key, entry)
+    }
+  }
+
+  const winners = ranked.filter((entry) => winnersByTitle.get(normalizeResidentTitle(entry.title)) === entry)
+  const included: Entry[] = []
+  for (const entry of winners) {
+    if (included.length >= config.rulesMaxEntries) break
+    const trial = [...included, entry]
+    const rendered = renderResidentSection(trial)
+    const chars = rendered === undefined ? 0 : charLength(rendered)
+    if (chars > config.rulesBudgetChars) break
+    included.push(entry)
+  }
+  const sorted = sortResidentEntries(included)
+  return {
+    included: sorted,
+    includedIds: new Set(sorted.map((entry) => entry.id)),
+    truncatedCount: eligible.length - included.length,
+  }
+}

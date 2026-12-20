@@ -1,0 +1,1036 @@
+export * as OpenhivePersonalMemory from "./personal-memory"
+
+/**
+ * 027 · 个人记忆核心 HTTP 出口（T007）：`/openhive/personal-memory/*`。
+ *
+ * 【保留的定制 · 同步上游时不要丢】—— openhive 个人记忆（027）。
+ *
+ * ## 这一层只做三件事
+ *
+ * 身份 → HTTP 输入收窄/根路径推导 → 调 `src/personal-memory/*` 领域模块 → 结果/错误映射。
+ * 业务判定一律复用领域模块（`#002-06`）：不在这里重写长度/作用域/预算/状态机/去重逻辑，
+ * 也不自己拼个人记忆目录（目录唯一出处 `personalMemoryDirectory`，由领域模块按 root 推导）。
+ *
+ * ## 身份与隔离
+ *
+ * 每请求从 `User.Service` 取已验签身份（`middleware/user-identity.ts` 注入）；**绝不**接受
+ * 请求体/查询串里的 userId，也不读 `session.metadata` 当身份（C-SEC-1）。跨用户/伪造 id
+ * 由领域层按「本人目录」自然查不到，统一回 `404 not_found`，不透露存在性。
+ *
+ * ## 读失败口径（C-API-7）
+ *
+ * 目录存在但读取/解析失败 ⇒ `500 { ok:false, code:"read_failed", error:"读取失败" }`；
+ * 目录不存在 ⇒ 正常空结果（alerts 仍回 0，overview state=empty）。
+ */
+
+import { workspaceRoot } from "@opencode-ai/auth/workspace"
+import { User } from "@opencode-ai/core/user"
+import type { SQL } from "drizzle-orm"
+import { Effect, Option, Schema } from "effect"
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { Session } from "@/session/session"
+import { SessionID } from "@/session/schema"
+import type { PersonalMemoryAuditOptions } from "@/personal-memory/audit-adapter"
+import { KIND_LABELS, isPersonalMemoryKind, isRuleKind, personalMemoryConfig } from "@/personal-memory/constants"
+import {
+  correctEntry,
+  createEntry,
+  deleteEntry,
+  disableEntry,
+  enableEntry,
+  restoreEntry,
+  updateEntry,
+} from "@/personal-memory/entries"
+import { charLength, isValidScope } from "@/personal-memory/frontmatter"
+import { projectIdOfDirectory } from "@/personal-memory/identity"
+import { readIndex } from "@/personal-memory/index-store"
+import { isEntryId, isSafePathSegment } from "@/personal-memory/paths"
+import {
+  confirmProposal,
+  deferProposal,
+  keepProposalInProject,
+  readProposal,
+  rejectProposal,
+} from "@/personal-memory/proposals"
+import {
+  computeResidentUsage,
+  normalizeResidentTitle,
+  residentGroupOf,
+  selectResidentContextEntries,
+  selectResidentIncluded,
+} from "@/personal-memory/resident-usage"
+import { scenarioTagsOf } from "@/personal-memory/scenario"
+import { listProposalRecords } from "@/personal-memory/proposal-store"
+import { listOpenConflicts, resolveConflict } from "@/personal-memory/conflicts"
+import { probePersonalMemoryRoot, scanEntries } from "@/personal-memory/storage"
+import type { Conflict, Entry, Proposal, UsageSummary } from "@/personal-memory/types"
+import { OpenhivePg } from "./pg"
+
+export const PREFIX = "/openhive/personal-memory"
+
+export const PATH = {
+  overview: `${PREFIX}/overview`,
+  alerts: `${PREFIX}/alerts`,
+  entries: `${PREFIX}/entries`,
+  entry: `${PREFIX}/entries/:id`,
+  entryCorrect: `${PREFIX}/entries/:id/correct`,
+  entryDisable: `${PREFIX}/entries/:id/disable`,
+  entryEnable: `${PREFIX}/entries/:id/enable`,
+  entryDelete: `${PREFIX}/entries/:id/delete`,
+  entryRestore: `${PREFIX}/entries/:id/restore`,
+  pending: `${PREFIX}/pending`,
+  pendingDetail: `${PREFIX}/pending/:proposalId`,
+  pendingConfirm: `${PREFIX}/pending/:proposalId/confirm`,
+  pendingReject: `${PREFIX}/pending/:proposalId/reject`,
+  pendingKeepInProject: `${PREFIX}/pending/:proposalId/keep-in-project`,
+  pendingDefer: `${PREFIX}/pending/:proposalId/defer`,
+  conflicts: `${PREFIX}/conflicts`,
+  conflictResolve: `${PREFIX}/conflicts/:id/resolve`,
+} as const
+
+interface Deps {
+  readonly pg: OpenhivePg.Interface["pg"]
+  readonly session: Option.Option<Session.Interface>
+}
+
+export const routes = HttpRouter.use((router) =>
+  Effect.gen(function* () {
+    const openhivePg = yield* OpenhivePg.Service
+    const session = yield* Effect.serviceOption(Session.Service)
+    const deps: Deps = { pg: openhivePg.pg, session }
+    yield* router.add("GET", PATH.overview, (request) => handleOverview(request, deps))
+    yield* router.add("GET", PATH.alerts, () => handleAlerts())
+    yield* router.add("GET", PATH.entries, (request) => handleListEntries(request))
+    yield* router.add("POST", PATH.entries, (request) => handleCreateEntry(request, deps))
+    yield* router.add("GET", PATH.entry, (request) => handleGetEntry(request))
+    yield* router.add("PATCH", PATH.entry, (request) => handleUpdateEntry(request, deps))
+    yield* router.add("POST", PATH.entryCorrect, (request) => handleCorrectEntry(request, deps))
+    yield* router.add("POST", PATH.entryDisable, (request) => handleDisableEntry(request, deps))
+    yield* router.add("POST", PATH.entryEnable, (request) => handleEnableEntry(request, deps))
+    yield* router.add("POST", PATH.entryDelete, (request) => handleDeleteEntry(request, deps))
+    yield* router.add("POST", PATH.entryRestore, (request) => handleRestoreEntry(request, deps))
+    yield* router.add("GET", PATH.pending, () => handleListPending())
+    yield* router.add("POST", PATH.pendingConfirm, (request) => handleConfirmPending(request, deps))
+    yield* router.add("POST", PATH.pendingReject, (request) => handleRejectPending(request, deps))
+    yield* router.add("POST", PATH.pendingKeepInProject, (request) => handleKeepPending(request, deps))
+    yield* router.add("POST", PATH.pendingDefer, (request) => handleDeferPending(request, deps))
+    yield* router.add("GET", PATH.pendingDetail, (request) => handleGetPending(request))
+    yield* router.add("GET", PATH.conflicts, () => handleListConflicts())
+    yield* router.add("POST", PATH.conflictResolve, (request) => handleResolveConflict(request, deps))
+  }),
+)
+
+const 身份 = Effect.serviceOption(User.Service)
+
+function 当前用户() {
+  return 身份.pipe(Effect.map((user) => (Option.isNone(user) ? null : user.value)))
+}
+
+function ok(value: Record<string, unknown>, status = 200) {
+  return HttpServerResponse.jsonUnsafe({ ok: true, ...value }, { status })
+}
+
+function fail(status: number, code: string, error: string, extra: Record<string, unknown> = {}) {
+  return HttpServerResponse.jsonUnsafe({ ok: false, code, error, ...extra }, { status })
+}
+
+function 未登录() {
+  return fail(401, "unauthenticated", "未登录")
+}
+
+type DomainFailureLike = {
+  readonly code: string
+  readonly message: string
+  readonly field?: string
+  readonly current_updated_at?: string | null
+  readonly usage?: UsageSummary
+}
+
+function mapFailure(failure: DomainFailureLike) {
+  switch (failure.code) {
+    case "not_found":
+      return fail(404, "not_found", failure.message, failure.field !== undefined ? { field: failure.field } : {})
+    case "invalid_state":
+      return fail(409, "invalid_state", failure.message)
+    case "conflict":
+      return fail(409, "conflict", failure.message, {
+        ...(failure.current_updated_at !== undefined
+          ? { current_updated_at: failure.current_updated_at, updated_at: failure.current_updated_at }
+          : {}),
+        ...(failure.field !== undefined ? { field: failure.field } : {}),
+      })
+    case "rules_budget_exceeded":
+      return fail(409, "rules_budget_exceeded", failure.message, {
+        ...(failure.usage !== undefined ? { usage: failure.usage } : {}),
+        ...(failure.field !== undefined ? { field: failure.field } : {}),
+      })
+    case "protected_entry":
+      return fail(409, "protected_entry", failure.message)
+    case "read_failed":
+      return fail(500, "read_failed", "读取失败")
+    case "write_failed":
+      return fail(500, "write_failed", failure.message)
+    default:
+      // 写入校验类错误码（frontmatter / confirm_required / no_project_context / non_fact_blocked 等）⇒ 400。
+      return fail(400, failure.code, failure.message, failure.field !== undefined ? { field: failure.field } : {})
+  }
+}
+
+function parseBody(request: HttpServerRequest.HttpServerRequest) {
+  return request.json.pipe(
+    Effect.match({
+      onFailure: () => undefined,
+      onSuccess: (value: unknown) => value,
+    }),
+  )
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function 根目录() {
+  return workspaceRoot(process.env)
+}
+
+// ── C-API-1 总览与提醒 ───────────────────────────────────────────────
+
+function handleOverview(request: HttpServerRequest.HttpServerRequest, _deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const userId = user.id
+    const root = 根目录()
+    const config = personalMemoryConfig(process.env)
+    const params = new URL(request.url, "http://localhost").searchParams
+    const rawProject = params.get("project")
+    const projectId =
+      rawProject !== null && rawProject !== "" && isSafePathSegment(rawProject) ? rawProject : null
+
+    const scan = yield* Effect.promise(() => scanEntries(root, userId))
+    if (scan.status === "read_failed") {
+      return mapFailure({ code: "read_failed", message: scan.message })
+    }
+    const allEntries = scan.status === "ok" ? scan.entries.filter((item) => !item.archived).map((item) => item.entry) : []
+
+    const proposals = yield* Effect.promise(() => listProposalRecords(root, userId))
+    if (!proposals.ok) return mapFailure({ code: "read_failed", message: proposals.message })
+
+    const conflicts = yield* Effect.promise(() => listOpenConflicts(root, userId))
+    if (!conflicts.ok) return mapFailure(conflicts)
+
+    const activeRules = allEntries.filter((entry) => entry.status === "active" && isRuleKind(entry.kind))
+    const baseUsage = computeResidentUsage(activeRules, config)
+    const scenarioTags =
+      projectId !== null ? yield* Effect.promise(() => scenarioTagsOf(projectId, { env: process.env })) : []
+    const eligible = selectResidentContextEntries(activeRules, { projectId, scenarioTags })
+    const selection = selectResidentIncluded(eligible, config)
+    const scopeDistribution = { global: 0, scenario: 0, project: 0 }
+    for (const entry of activeRules) scopeDistribution[residentGroupOf(entry.scope)] += 1
+
+    const titleCounts = new Map<string, number>()
+    for (const entry of allEntries) {
+      if (entry.status !== "active") continue
+      const key = normalizeResidentTitle(entry.title)
+      titleCounts.set(key, (titleCounts.get(key) ?? 0) + 1)
+    }
+    let duplicateTitleCount = 0
+    for (const count of titleCounts.values()) if (count > 1) duplicateTitleCount += count - 1
+
+    const now = Date.now()
+    const overdueReviewCount = allEntries.filter((entry) => {
+      if (entry.status !== "active") return false
+      if (entry.review_at === null) return false
+      const due = Date.parse(entry.review_at)
+      return Number.isFinite(due) && due <= now
+    }).length
+
+    const pendingCount = proposals.proposals.filter((item) => item.state === "pending").length
+    const deferredCount = proposals.proposals.filter((item) => item.state === "deferred").length
+    const firstRememberExplained = proposals.proposals.some((item) => item.state === "confirmed")
+
+    return ok({
+      state: scan.status === "ok" && scan.entries.length > 0 ? "ok" : "empty",
+      usage: {
+        rules_chars: baseUsage.rules_chars,
+        rules_count: baseUsage.rules_count,
+        rules_budget_chars: baseUsage.rules_budget_chars,
+        rules_budget_count: baseUsage.rules_budget_count,
+        truncated_count: selection.truncatedCount,
+        scope_distribution: scopeDistribution,
+      },
+      pending_count: pendingCount,
+      deferred_count: deferredCount,
+      conflict_open_count: conflicts.conflicts.length,
+      duplicate_title_count: duplicateTitleCount,
+      overdue_review_count: overdueReviewCount,
+      first_remember_explained: firstRememberExplained,
+      search_budget: { limit: config.sessionSearchBudget },
+    })
+  })
+}
+
+function handleAlerts() {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const root = 根目录()
+    // Windows 上「根路径被普通文件占住」时 readdir 会报 ENOENT（与目录不存在同码），
+    // 先探测根目录把「不可用」判成 read_failed，避免读失败被当成空结果回 0（C-API-7）。
+    const probe = yield* Effect.promise(() => probePersonalMemoryRoot(root, user.id))
+    if (probe.status === "read_failed") return mapFailure({ code: "read_failed", message: probe.message })
+    const proposals = yield* Effect.promise(() => listProposalRecords(root, user.id))
+    if (!proposals.ok) return mapFailure({ code: "read_failed", message: proposals.message })
+    const pendingCount = proposals.proposals.filter((item) => item.state === "pending").length
+    return ok({ state: "ok", pending_count: pendingCount })
+  })
+}
+
+// ── C-API-2 条目（显式维护） ─────────────────────────────────────────
+
+const 来源标签: Readonly<Record<Entry["source"]["type"], string>> = {
+  manual: "手动添加",
+  conversation: "来自会话",
+  project: "来自项目",
+}
+
+function 来源标签Of(type: Entry["source"]["type"]): string {
+  return 来源标签[type] ?? "来自项目"
+}
+
+function 摘要(body: string, limit: number): string {
+  return Array.from(body).slice(0, limit).join("")
+}
+
+function 条目详情(entry: Entry, usageCount: number) {
+  return {
+    id: entry.id,
+    kind: entry.kind,
+    kind_label: KIND_LABELS[entry.kind],
+    scope: entry.scope,
+    status: entry.status,
+    title: entry.title,
+    body: entry.body,
+    source: { type: entry.source.type, label: 来源标签Of(entry.source.type) },
+    confirmed_at: entry.confirmed_at,
+    created_at: entry.created_at,
+    updated_at: entry.updated_at,
+    review_at: entry.review_at,
+    supersedes: entry.supersedes,
+    superseded_by: entry.superseded_by,
+    confidence: entry.confidence,
+    usage_count: usageCount,
+    archive_meta: null,
+  }
+}
+
+function 审计选项(
+  user: { readonly id: string; readonly name: string; readonly policeNo: string },
+  deps: Deps,
+): PersonalMemoryAuditOptions {
+  return {
+    target: {
+      execute: (query: SQL) => Promise.resolve().then(() => deps.pg().execute(query)),
+    },
+    actor: { actorId: user.id, actorName: user.name, actorPoliceNo: user.policeNo },
+  }
+}
+
+function 读索引(root: string, userId: string) {
+  return Effect.promise(() => readIndex(root, userId))
+}
+
+function 用量Of(index: { readonly stats: Record<string, { readonly injected_count: number }> }, id: string): number {
+  return index.stats[id]?.injected_count ?? 0
+}
+
+const 条目状态闭集 = ["active", "disabled", "superseded", "archived"] as const
+
+function 已过期(entry: Entry, now: number): boolean {
+  if (entry.status !== "active" || entry.review_at === null) return false
+  const due = Date.parse(entry.review_at)
+  return Number.isFinite(due) && due <= now
+}
+
+function 条目卡片(entry: Entry, usageCount: number, loaded: boolean, now: number) {
+  return {
+    id: entry.id,
+    kind: entry.kind,
+    kind_label: KIND_LABELS[entry.kind],
+    scope: entry.scope,
+    status: entry.status,
+    title: entry.title,
+    excerpt: 摘要(entry.body, 150),
+    updated_at: entry.updated_at,
+    review_at: entry.review_at,
+    overdue: 已过期(entry, now),
+    source_type: entry.source.type,
+    source_label: 来源标签Of(entry.source.type),
+    usage_count: usageCount,
+    loaded,
+    supersedes: entry.supersedes,
+    superseded_by: entry.superseded_by,
+  }
+}
+
+function handleListEntries(request: HttpServerRequest.HttpServerRequest) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = new URL(request.url, "http://localhost").searchParams
+    const group = params.get("group") ?? "all"
+    if (group !== "all" && group !== "rules" && group !== "memory") {
+      return fail(400, "bad_request", "分组参数不合法")
+    }
+    const kind = params.get("kind")
+    if (kind !== null && !isPersonalMemoryKind(kind)) {
+      return fail(400, "invalid_kind", "类别不在可选范围内")
+    }
+    const scope = params.get("scope")
+    if (scope !== null && !isValidScope(scope)) {
+      return fail(400, "invalid_scope", "作用域不合法")
+    }
+    const status = params.get("status") ?? "active"
+    if (!(条目状态闭集 as readonly string[]).includes(status)) {
+      return fail(400, "invalid_status", "状态参数不合法")
+    }
+    const qRaw = params.get("q") ?? ""
+    if (charLength(qRaw) > 100) return fail(400, "bad_request", "搜索词不能超过 100 字")
+    const q = qRaw.trim().toLowerCase()
+
+    const root = 根目录()
+    const scan = yield* Effect.promise(() => scanEntries(root, user.id))
+    if (scan.status === "read_failed") {
+      return mapFailure({ code: "read_failed", message: scan.message })
+    }
+    const index = yield* 读索引(root, user.id)
+    if (!index.ok) return mapFailure({ code: "read_failed", message: index.message })
+
+    const all = scan.status === "ok" ? scan.entries : []
+    const config = personalMemoryConfig(process.env)
+    const activeRules = all
+      .filter((item) => !item.archived && item.entry.status === "active" && isRuleKind(item.entry.kind))
+      .map((item) => item.entry)
+    const selection = selectResidentIncluded(selectResidentContextEntries(activeRules), config)
+
+    const filtered = all.filter((item) => {
+      const entry = item.entry
+      if (status === "archived" || status === "superseded") {
+        if (!item.archived || entry.status !== status) return false
+      } else if (item.archived || entry.status !== status) {
+        return false
+      }
+      if (group === "rules" && !isRuleKind(entry.kind)) return false
+      if (group === "memory" && isRuleKind(entry.kind)) return false
+      if (kind !== null && entry.kind !== kind) return false
+      if (scope !== null && entry.scope !== scope) return false
+      if (q !== "") {
+        const haystack = `${entry.title}\n${entry.body}\n${KIND_LABELS[entry.kind]}\n${entry.scope}`.toLowerCase()
+        if (!haystack.includes(q)) return false
+      }
+      return true
+    })
+
+    const sorted = [...filtered].sort((left, right) => {
+      if (left.entry.updated_at !== right.entry.updated_at) {
+        return left.entry.updated_at < right.entry.updated_at ? 1 : -1
+      }
+      return left.entry.id < right.entry.id ? -1 : left.entry.id > right.entry.id ? 1 : 0
+    })
+    const now = Date.now()
+    const entries = sorted.map((item) => {
+      const entry = item.entry
+      const loaded =
+        entry.status === "active" &&
+        (isRuleKind(entry.kind) ? selection.includedIds.has(entry.id) : true)
+      return 条目卡片(entry, 用量Of(index.index, entry.id), loaded, now)
+    })
+    return ok({ entries, total: entries.length })
+  })
+}
+
+function handleGetEntry(_request: HttpServerRequest.HttpServerRequest) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const id = params.id ?? ""
+    if (!isEntryId(id)) return fail(404, "not_found", "未找到这条记忆")
+    const root = 根目录()
+    const scan = yield* Effect.promise(() => scanEntries(root, user.id))
+    if (scan.status === "read_failed") {
+      return mapFailure({ code: "read_failed", message: scan.message })
+    }
+    const all = scan.status === "ok" ? scan.entries : []
+    const skipped = scan.status === "ok" ? scan.skipped : []
+    if (all.length === 0 && skipped.some((item) => item.relativePath.endsWith(`/${id}.md`))) {
+      return mapFailure({ code: "read_failed", message: "读取条目失败" })
+    }
+    const matched =
+      all.find((item) => !item.archived && item.entry.id === id) ??
+      all.find((item) => item.archived && item.entry.id === id)
+    if (matched === undefined) {
+      if (skipped.some((item) => item.relativePath.endsWith(`/${id}.md`))) {
+        return mapFailure({ code: "read_failed", message: "读取条目失败" })
+      }
+      return fail(404, "not_found", "未找到这条记忆")
+    }
+    const index = yield* 读索引(root, user.id)
+    if (!index.ok) return mapFailure({ code: "read_failed", message: index.message })
+    return ok({ entry: 条目详情(matched.entry, 用量Of(index.index, matched.entry.id)) })
+  })
+}
+
+function handleCreateEntry(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const body = yield* parseBody(request)
+    if (!isRecord(body)) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const kind = body["kind"]
+    const scope = body["scope"]
+    const title = body["title"]
+    const bodyText = body["body"]
+    if (
+      typeof kind !== "string" ||
+      typeof scope !== "string" ||
+      typeof title !== "string" ||
+      typeof bodyText !== "string"
+    ) {
+      return fail(400, "bad_request", "缺少必填字段")
+    }
+    const reviewAt = body["review_at"]
+    if (reviewAt !== undefined && reviewAt !== null && typeof reviewAt !== "string") {
+      return fail(400, "bad_request", "复核时间格式不正确")
+    }
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      createEntry(
+        root,
+        user.id,
+        {
+          kind,
+          scope,
+          title,
+          body: bodyText,
+          ...(reviewAt !== undefined ? { review_at: reviewAt } : {}),
+        },
+        { audit: 审计选项(user, deps) },
+      ),
+    )
+    if (!result.ok) return mapFailure(result)
+    const index = yield* 读索引(root, user.id)
+    if (!index.ok) return mapFailure({ code: "read_failed", message: index.message })
+    return ok(
+      {
+        entry: 条目详情(result.entry, 用量Of(index.index, result.entry.id)),
+        ...(result.warning !== undefined ? { warning: result.warning } : {}),
+      },
+      201,
+    )
+  })
+}
+
+function handleUpdateEntry(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const id = params.id ?? ""
+    const body = yield* parseBody(request)
+    if (!isRecord(body)) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const expected = body["expected_updated_at"]
+    if (typeof expected !== "string" || expected === "") {
+      return fail(400, "bad_request", "缺少更新时间，请刷新后再试")
+    }
+    const title = body["title"]
+    const bodyText = body["body"]
+    const kind = body["kind"]
+    const scope = body["scope"]
+    const reviewAt = body["review_at"]
+    if (title !== undefined && typeof title !== "string") return fail(400, "bad_request", "标题格式不正确")
+    if (bodyText !== undefined && typeof bodyText !== "string") return fail(400, "bad_request", "正文格式不正确")
+    if (kind !== undefined && typeof kind !== "string") return fail(400, "bad_request", "类别格式不正确")
+    if (scope !== undefined && typeof scope !== "string") return fail(400, "bad_request", "作用域格式不正确")
+    if (reviewAt !== undefined && reviewAt !== null && typeof reviewAt !== "string") {
+      return fail(400, "bad_request", "复核时间格式不正确")
+    }
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      updateEntry(
+        root,
+        user.id,
+        id,
+        {
+          ...(title !== undefined ? { title } : {}),
+          ...(bodyText !== undefined ? { body: bodyText } : {}),
+          ...(kind !== undefined ? { kind } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          ...(reviewAt !== undefined ? { review_at: reviewAt } : {}),
+          expected_updated_at: expected,
+        },
+        { audit: 审计选项(user, deps) },
+      ),
+    )
+    if (!result.ok) return mapFailure(result)
+    const index = yield* 读索引(root, user.id)
+    if (!index.ok) return mapFailure({ code: "read_failed", message: index.message })
+    return ok({
+      entry: 条目详情(result.entry, 用量Of(index.index, result.entry.id)),
+      ...(result.warning !== undefined ? { warning: result.warning } : {}),
+    })
+  })
+}
+
+function handleCorrectEntry(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const id = params.id ?? ""
+    const body = yield* parseBody(request)
+    if (!isRecord(body)) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const title = body["title"]
+    const bodyText = body["body"]
+    const expected = body["expected_updated_at"]
+    if (typeof title !== "string" || typeof bodyText !== "string") {
+      return fail(400, "bad_request", "缺少标题或正文")
+    }
+    if (typeof expected !== "string" || expected === "") {
+      return fail(400, "bad_request", "缺少更新时间，请刷新后再试")
+    }
+    const kind = body["kind"]
+    const scope = body["scope"]
+    const reviewAt = body["review_at"]
+    if (kind !== undefined && typeof kind !== "string") return fail(400, "bad_request", "类别格式不正确")
+    if (scope !== undefined && typeof scope !== "string") return fail(400, "bad_request", "作用域格式不正确")
+    if (reviewAt !== undefined && reviewAt !== null && typeof reviewAt !== "string") {
+      return fail(400, "bad_request", "复核时间格式不正确")
+    }
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      correctEntry(
+        root,
+        user.id,
+        id,
+        {
+          title,
+          body: bodyText,
+          ...(kind !== undefined ? { kind } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          ...(reviewAt !== undefined ? { review_at: reviewAt } : {}),
+          expected_updated_at: expected,
+        },
+        { audit: 审计选项(user, deps) },
+      ),
+    )
+    if (!result.ok) return mapFailure(result)
+    const index = yield* 读索引(root, user.id)
+    if (!index.ok) return mapFailure({ code: "read_failed", message: index.message })
+    return ok({
+      entry: 条目详情(result.entry, 用量Of(index.index, result.entry.id)),
+      superseded_entry_id: result.superseded_entry_id,
+      ...(result.warning !== undefined ? { warning: result.warning } : {}),
+    })
+  })
+}
+
+function 空体或对象(raw: unknown): Record<string, unknown> | null | undefined {
+  if (raw === undefined) return {}
+  if (!isRecord(raw)) return null
+  return raw
+}
+
+function handleDisableEntry(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const id = params.id ?? ""
+    const raw = yield* parseBody(request)
+    const body = 空体或对象(raw)
+    if (body === null || body === undefined) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const reason = body["reason"]
+    if (reason !== undefined && typeof reason !== "string") {
+      return fail(400, "bad_request", "停用原因格式不正确")
+    }
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      disableEntry(
+        root,
+        user.id,
+        id,
+        reason !== undefined ? { reason } : {},
+        { audit: 审计选项(user, deps) },
+      ),
+    )
+    if (!result.ok) return mapFailure(result)
+    const index = yield* 读索引(root, user.id)
+    if (!index.ok) return mapFailure({ code: "read_failed", message: index.message })
+    return ok({
+      entry: 条目详情(result.entry, 用量Of(index.index, result.entry.id)),
+      ...(result.warning !== undefined ? { warning: result.warning } : {}),
+    })
+  })
+}
+
+function handleEnableEntry(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const id = params.id ?? ""
+    const raw = yield* parseBody(request)
+    const body = 空体或对象(raw)
+    if (body === null || body === undefined) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      enableEntry(root, user.id, id, {}, { audit: 审计选项(user, deps) }),
+    )
+    if (!result.ok) return mapFailure(result)
+    const index = yield* 读索引(root, user.id)
+    if (!index.ok) return mapFailure({ code: "read_failed", message: index.message })
+    return ok({
+      entry: 条目详情(result.entry, 用量Of(index.index, result.entry.id)),
+      ...(result.warning !== undefined ? { warning: result.warning } : {}),
+    })
+  })
+}
+
+function handleDeleteEntry(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const id = params.id ?? ""
+    const raw = yield* parseBody(request)
+    const body = 空体或对象(raw)
+    if (body === null || body === undefined) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const hard = body["hard"]
+    const confirm = body["confirm"]
+    const expected = body["expected_updated_at"]
+    if (hard !== undefined && typeof hard !== "boolean") return fail(400, "bad_request", "参数格式不正确")
+    if (confirm !== undefined && typeof confirm !== "boolean") return fail(400, "bad_request", "参数格式不正确")
+    if (expected !== undefined && typeof expected !== "string") {
+      return fail(400, "bad_request", "更新时间格式不正确")
+    }
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      deleteEntry(
+        root,
+        user.id,
+        id,
+        {
+          ...(hard !== undefined ? { hard } : {}),
+          ...(confirm !== undefined ? { confirm } : {}),
+          ...(expected !== undefined ? { expected_updated_at: expected } : {}),
+        },
+        { audit: 审计选项(user, deps) },
+      ),
+    )
+    if (!result.ok) return mapFailure(result)
+    const index = yield* 读索引(root, user.id)
+    if (!index.ok) return mapFailure({ code: "read_failed", message: index.message })
+    return ok({
+      entry: 条目详情(result.entry, 用量Of(index.index, result.entry.id)),
+      ...(result.warning !== undefined ? { warning: result.warning } : {}),
+    })
+  })
+}
+
+function handleRestoreEntry(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const id = params.id ?? ""
+    const raw = yield* parseBody(request)
+    const body = 空体或对象(raw)
+    if (body === null || body === undefined) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const expected = body["expected_updated_at"]
+    if (expected !== undefined && typeof expected !== "string") {
+      return fail(400, "bad_request", "更新时间格式不正确")
+    }
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      restoreEntry(
+        root,
+        user.id,
+        id,
+        expected !== undefined ? { expected_updated_at: expected } : {},
+        { audit: 审计选项(user, deps) },
+      ),
+    )
+    if (!result.ok) return mapFailure(result)
+    const index = yield* 读索引(root, user.id)
+    if (!index.ok) return mapFailure({ code: "read_failed", message: index.message })
+    return ok({
+      entry: 条目详情(result.entry, 用量Of(index.index, result.entry.id)),
+      ...(result.warning !== undefined ? { warning: result.warning } : {}),
+    })
+  })
+}
+
+// ── C-API-3 待确认区与确认卡 ─────────────────────────────────────────
+
+function 提议来源标签(type: Proposal["source"]["type"]): string {
+  return type === "conversation" ? "来自会话" : "来自项目"
+}
+
+function 提议视图(proposal: Proposal) {
+  return {
+    id: proposal.id,
+    action: proposal.action,
+    kind: proposal.kind,
+    kind_label: KIND_LABELS[proposal.kind],
+    kind_reason: proposal.kind_reason,
+    scope: proposal.scope,
+    title: proposal.title,
+    body: proposal.body,
+    body_excerpt: 摘要(proposal.body, 200),
+    body_truncated: charLength(proposal.body) > 200,
+    source_label: 提议来源标签(proposal.source.type),
+    applicable_when: proposal.applicable_when,
+    not_applicable_when: proposal.not_applicable_when,
+    confidence: proposal.confidence,
+    target_entry_id: proposal.target_entry_id,
+    created_at: proposal.created_at,
+    state: proposal.state,
+    message_id: proposal.message_id,
+    session_id: proposal.session_id,
+    card_available: true,
+  }
+}
+
+function handleListPending() {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const root = 根目录()
+    const probe = yield* Effect.promise(() => probePersonalMemoryRoot(root, user.id))
+    if (probe.status === "read_failed") {
+      return mapFailure({ code: "read_failed", message: probe.message })
+    }
+    const listed = yield* Effect.promise(() => listProposalRecords(root, user.id))
+    if (!listed.ok) return mapFailure({ code: "read_failed", message: listed.message })
+    const visible = listed.proposals
+      .filter((item) => item.state === "pending" || item.state === "deferred")
+      .sort((left, right) => {
+        if (left.created_at !== right.created_at) return left.created_at < right.created_at ? 1 : -1
+        return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+      })
+    const pendingCount = visible.filter((item) => item.state === "pending").length
+    const config = personalMemoryConfig(process.env)
+    return ok({
+      pending: visible.map(提议视图),
+      pending_count: pendingCount,
+      tidy_hint: pendingCount >= config.tidyPendingThreshold,
+    })
+  })
+}
+
+function handleGetPending(_request: HttpServerRequest.HttpServerRequest) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const proposalId = params.proposalId ?? ""
+    const root = 根目录()
+    const probe = yield* Effect.promise(() => probePersonalMemoryRoot(root, user.id))
+    if (probe.status === "read_failed") {
+      return mapFailure({ code: "read_failed", message: probe.message })
+    }
+    const read = yield* Effect.promise(() => readProposal(root, user.id, proposalId))
+    if (!read.ok) return mapFailure(read)
+    return ok({ proposal: 提议视图(read.proposal) })
+  })
+}
+
+function 解析提议体(raw: unknown): Record<string, unknown> | null {
+  const body = 空体或对象(raw)
+  if (body === null || body === undefined) return null
+  return body
+}
+
+function 确认成功响应(result: {
+  readonly state: "confirmed" | "pending"
+  readonly entry_id?: string
+  readonly conflict_id?: string
+  readonly one_time_note?: string
+}) {
+  if (result.state === "confirmed") {
+    return ok({
+      state: "confirmed",
+      entry_id: result.entry_id,
+      ...(result.one_time_note !== undefined ? { one_time_note: result.one_time_note } : {}),
+    })
+  }
+  return ok({ state: "pending", conflict_id: result.conflict_id })
+}
+
+function handleConfirmPending(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const proposalId = params.proposalId ?? ""
+    const body = 解析提议体(yield* parseBody(request))
+    if (body === null) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const input = body["edits"] !== undefined ? { edits: body["edits"] } : {}
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      confirmProposal(root, user.id, proposalId, input, { audit: 审计选项(user, deps) }),
+    )
+    if (!result.ok) return mapFailure(result)
+    return 确认成功响应(result)
+  })
+}
+
+function handleRejectPending(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const proposalId = params.proposalId ?? ""
+    const body = 解析提议体(yield* parseBody(request))
+    if (body === null) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      rejectProposal(root, user.id, proposalId, { audit: 审计选项(user, deps) }),
+    )
+    if (!result.ok) return mapFailure(result)
+    return ok({ state: "rejected" })
+  })
+}
+
+function handleDeferPending(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const proposalId = params.proposalId ?? ""
+    const body = 解析提议体(yield* parseBody(request))
+    if (body === null) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      deferProposal(root, user.id, proposalId, { audit: 审计选项(user, deps) }),
+    )
+    if (!result.ok) return mapFailure(result)
+    return ok({ state: "deferred" })
+  })
+}
+
+function 会话项目Id(
+  root: string,
+  user: { readonly id: string },
+  proposal: Proposal,
+  deps: Deps,
+): Effect.Effect<string | null> {
+  return Effect.gen(function* () {
+    const sessionId = proposal.session_id
+    if (sessionId === null || !Schema.is(SessionID)(sessionId)) return null
+    if (Option.isNone(deps.session)) return null
+    const found = yield* deps.session.value.get(SessionID.make(sessionId)).pipe(Effect.option)
+    if (Option.isNone(found)) return null
+    return projectIdOfDirectory(found.value.directory, root, user.id)
+  })
+}
+
+function handleKeepPending(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const proposalId = params.proposalId ?? ""
+    const body = 解析提议体(yield* parseBody(request))
+    if (body === null) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const root = 根目录()
+    const read = yield* Effect.promise(() => readProposal(root, user.id, proposalId))
+    if (!read.ok) return mapFailure(read)
+    const 会话项目 =
+      read.proposal.project_id === null ? yield* 会话项目Id(root, user, read.proposal, deps) : null
+    const input = {
+      ...(body["edits"] !== undefined ? { edits: body["edits"] } : {}),
+      projectId: 会话项目,
+    }
+    const result = yield* Effect.promise(() =>
+      keepProposalInProject(root, user.id, proposalId, input, { audit: 审计选项(user, deps) }),
+    )
+    if (!result.ok) return mapFailure(result)
+    return 确认成功响应(result)
+  })
+}
+
+// ── 冲突四选一（FR-020 / C-API-3） ──────────────────────────────────
+
+function 冲突视图(conflict: Conflict) {
+  return {
+    id: conflict.id,
+    proposal_id: conflict.proposal_id,
+    target_entry_id: conflict.target_entry_id,
+    new: {
+      title: conflict.title_new,
+      body: conflict.body_new_snapshot,
+      kind: conflict.kind,
+      scope: conflict.scope,
+      confirmed_at: null,
+    },
+    old: {
+      title: conflict.title_old_snapshot,
+      body: conflict.body_old_snapshot,
+      kind: conflict.kind,
+      scope: conflict.scope,
+      confirmed_at: conflict.old_confirmed_at,
+      usage_count: conflict.old_usage_count,
+    },
+    created_at: conflict.created_at,
+  }
+}
+
+function handleListConflicts() {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const root = 根目录()
+    const probe = yield* Effect.promise(() => probePersonalMemoryRoot(root, user.id))
+    if (probe.status === "read_failed") {
+      return mapFailure({ code: "read_failed", message: probe.message })
+    }
+    const listed = yield* Effect.promise(() => listOpenConflicts(root, user.id))
+    if (!listed.ok) return mapFailure(listed)
+    return ok({ conflicts: listed.conflicts.map(冲突视图) })
+  })
+}
+
+function handleResolveConflict(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = yield* HttpRouter.params
+    const id = params.id ?? ""
+    const body = 解析提议体(yield* parseBody(request))
+    if (body === null) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const rawChoice = body["choice"]
+    const rawScope = body["scope"]
+    const input = {
+      ...(typeof rawChoice === "string" ? { choice: rawChoice } : {}),
+      // 非字符串 scope 归一成必非法值，让领域层按既定顺序校验（缺/非法 choice 先于 scope）。
+      ...(rawScope === undefined
+        ? {}
+        : { scope: typeof rawScope === "string" ? rawScope : "\u0000" }),
+    }
+    const root = 根目录()
+    const result = yield* Effect.promise(() =>
+      resolveConflict(root, user.id, id, input, { audit: 审计选项(user, deps) }),
+    )
+    if (!result.ok) return mapFailure(result)
+    return ok({
+      conflict_id: result.conflict_id,
+      state: result.state,
+      ...(result.entry_id !== undefined ? { entry_id: result.entry_id } : {}),
+      ...(result.archived_entry_id !== undefined ? { archived_entry_id: result.archived_entry_id } : {}),
+      ...(result.warning !== undefined ? { warning: result.warning } : {}),
+    })
+  })
+}
+

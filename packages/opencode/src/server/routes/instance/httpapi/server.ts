@@ -130,6 +130,7 @@ import { OpenhiveAssetFavorite } from "@/server/openhive/favorites"
 import { OpenhiveAssets } from "@/server/openhive/assets"
 import { OpenhiveCategories } from "@/server/openhive/categories"
 import { OpenhivePreferences } from "@/server/openhive/preferences"
+import { OpenhivePersonalMemory } from "@/server/openhive/personal-memory"
 import { OpenhiveBackup } from "@/server/openhive/backup"
 import { OpenhiveFile } from "@/server/openhive/file"
 import { OpenhiveCaseParse } from "@/server/openhive/case-parse"
@@ -514,6 +515,10 @@ export function createRoutes(
     // 只供业务 PG（`auth.user_preference`）；值的白名单复用 `paging.ts` 的 `PAGE_SIZES`。
     // 【保留的定制 · 同步上游时不要丢】—— openhive 资产中心（需求 6）。
     OpenhivePreferences.routes.pipe(Layer.provide(OpenhivePg.layer)),
+    // openhive 个人记忆核心出口（027 T007）：`/openhive/personal-memory/*`（总览 / 提醒 / 条目 / 待确认 / 冲突）。
+    // 身份只从 `User.Service` 取；业务判定复用 `src/personal-memory/*` 领域模块。
+    // 【保留的定制 · 同步上游时不要丢】—— openhive 个人记忆（027）。
+    OpenhivePersonalMemory.routes.pipe(Layer.provide(OpenhivePg.layer)),
     // openhive 使用面业务分类出口（需求 4，2026-10-27）：左栏分类改由服务端给（管理员可维护），
     // 只回启用项。与资产列表同一条口径：登录即可读，卡在这里等于整页打不开。
     // 【保留的定制 · 同步上游时不要丢】—— openhive 资产中心（需求 4）。
