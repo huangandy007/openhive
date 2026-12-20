@@ -29,6 +29,15 @@ import { FORM_COPY, scopeLabel } from "./memory-copy"
 import type { MemoryFormScopeOption, MemoryFormValues } from "./memory-form"
 import type { MemoryNavCounts, MemoryNavSection, MemoryNavSegment } from "./memory-nav"
 
+export function memoryScopeOptionsFor(projectId?: string): readonly MemoryFormScopeOption[] {
+  const list: MemoryFormScopeOption[] = [{ value: "global", label: FORM_COPY.globalScope }]
+  if (projectId !== undefined && projectId.length > 0) {
+    const value = `project:${projectId}`
+    list.push({ value, label: scopeLabel(value) })
+  }
+  return list
+}
+
 export type MemoryLoadState = "loading" | "ok" | "read_failed"
 
 export type MemoryEditMode = "edit" | "correct" | "rescope"
@@ -64,6 +73,9 @@ export interface MemoryController {
   readonly setSegment: (segment: MemoryNavSegment) => void
   readonly activeSection: () => MemoryNavSection | undefined
   readonly selectSection: (section: MemoryNavSection) => void
+  readonly highlightedEntryId: () => string | null
+  readonly requestFocusEntry: (entryId: string) => void
+  readonly clearFocus: () => void
   readonly scopeOptions: () => readonly MemoryFormScopeOption[]
   readonly addRequest: () => number
   readonly requestAdd: () => void
@@ -101,6 +113,7 @@ export function createMemoryController(options: MemoryControllerOptions = {}): M
   const [entries, setEntries] = createSignal<readonly MemoryEntryCard[]>([])
   const [segment, setSegmentSignal] = createSignal<MemoryNavSegment>("rules")
   const [activeSection, setActiveSection] = createSignal<MemoryNavSection | undefined>(undefined)
+  const [highlightedEntryId, setHighlightedEntryId] = createSignal<string | null>(null)
   const [saving, setSaving] = createSignal(false)
   const [saveError, setSaveError] = createSignal<string | null>(null)
   // keyed `<Show when={centerKey()}>`：0 是假值，故从 1 开始（`#013-12` 同族陷阱）。
@@ -114,6 +127,26 @@ export function createMemoryController(options: MemoryControllerOptions = {}): M
   let refreshSeq = 0
   let formSeq = 0
   let formKey = 0
+  let 待定位条目: string | null = null
+
+  const clearFocus = () => {
+    待定位条目 = null
+    setHighlightedEntryId(null)
+  }
+
+  const 应用待定位 = () => {
+    if (待定位条目 === null) return
+    const target = 待定位条目
+    const found = entries().find((entry) => entry.id === target)
+    if (found === undefined) {
+      clearFocus()
+      return
+    }
+    待定位条目 = null
+    setSegmentSignal(isResidentKind(found.kind) ? "rules" : "memory")
+    setActiveSection(found.kind)
+    setHighlightedEntryId(found.id)
+  }
 
   const refresh = async (): Promise<boolean> => {
     const seq = ++refreshSeq
@@ -127,11 +160,13 @@ export function createMemoryController(options: MemoryControllerOptions = {}): M
       setOverview(undefined)
       setEntries([])
       setLoadState("read_failed")
+      clearFocus()
       return false
     }
     setOverview(overviewOutcome.value)
     setEntries(entriesOutcome.value.entries)
     setLoadState("ok")
+    应用待定位()
     return true
   }
 
@@ -172,11 +207,13 @@ export function createMemoryController(options: MemoryControllerOptions = {}): M
   })
 
   const setSegment = (next: MemoryNavSegment) => {
+    clearFocus()
     setSegmentSignal(next)
     setActiveSection(undefined)
   }
 
   const selectSection = (section: MemoryNavSection) => {
+    clearFocus()
     if (section === "pending") {
       setActiveSection("pending")
       return
@@ -185,22 +222,30 @@ export function createMemoryController(options: MemoryControllerOptions = {}): M
     setActiveSection(section)
   }
 
+  const requestFocusEntry = (entryId: string) => {
+    if (entryId.length === 0) {
+      clearFocus()
+      return
+    }
+    待定位条目 = entryId
+    setHighlightedEntryId(null)
+    if (loadState() === "ok") 应用待定位()
+  }
+
   const scopeOptions = createMemo<readonly MemoryFormScopeOption[]>(() => {
     if (options.scopeOptions !== undefined) return options.scopeOptions()
-    const list: MemoryFormScopeOption[] = [{ value: "global", label: FORM_COPY.globalScope }]
-    const project = options.project?.()
-    if (project !== undefined && project.length > 0) {
-      const value = `project:${project}`
-      list.push({ value, label: scopeLabel(value) })
-    }
-    return list
+    return memoryScopeOptionsFor(options.project?.())
   })
 
-  const requestAdd = () => setAddRequest((n) => n + 1)
+  const requestAdd = () => {
+    clearFocus()
+    setAddRequest((n) => n + 1)
+  }
 
   const clearSaveError = () => setSaveError(null)
 
   const saveAdd = async (values: MemoryFormValues): Promise<void> => {
+    clearFocus()
     setSaving(true)
     setSaveError(null)
     try {
@@ -223,6 +268,7 @@ export function createMemoryController(options: MemoryControllerOptions = {}): M
   }
 
   const openForm = async (entry: MemoryEntryCard, mode: MemoryEditMode): Promise<void> => {
+    clearFocus()
     const seq = ++formSeq
     setActionError(null)
     setFormError(null)
@@ -245,6 +291,7 @@ export function createMemoryController(options: MemoryControllerOptions = {}): M
   }
 
   const submitForm = async (values: MemoryFormValues): Promise<void> => {
+    clearFocus()
     const current = form()
     if (current === undefined || formBusy()) return
     setFormBusy(true)
@@ -277,6 +324,7 @@ export function createMemoryController(options: MemoryControllerOptions = {}): M
   }
 
   const runAction = async (run: () => Promise<MemoryOutcome<unknown>>): Promise<void> => {
+    clearFocus()
     setActionError(null)
     const outcome = await run()
     if (outcome.kind !== "ok") {
@@ -305,6 +353,9 @@ export function createMemoryController(options: MemoryControllerOptions = {}): M
     setSegment,
     activeSection,
     selectSection,
+    highlightedEntryId,
+    requestFocusEntry,
+    clearFocus,
     scopeOptions,
     addRequest,
     requestAdd,

@@ -6607,6 +6607,7 @@ function 记忆宿主(props: { right?: () => JSX.Element; memoryApi?: MemoryApi 
   const [打开, set打开] = createSignal(false)
   const [待确认, set待确认] = createSignal(false)
   const [清除次数, set清除次数] = createSignal(0)
+  const [定位条目, set定位条目] = createSignal<string | null>(null)
   return (
     <>
       <button type="button" data-slot="open-memory" onClick={() => set打开(true)}>
@@ -6623,15 +6624,28 @@ function 记忆宿主(props: { right?: () => JSX.Element; memoryApi?: MemoryApi 
       >
         打开记忆待确认
       </button>
+      <button
+        type="button"
+        data-slot="open-memory-entry"
+        onClick={() => {
+          set定位条目("pm_exp_focus")
+          set打开(true)
+        }}
+      >
+        查看记忆条目
+      </button>
       <div data-slot="memory-open-state">{打开() ? "true" : "false"}</div>
       <div data-slot="memory-pending-state">{待确认() ? "true" : "false"}</div>
       <div data-slot="memory-clear-count">{清除次数()}</div>
+      <div data-slot="memory-entry-state">{定位条目() ?? "none"}</div>
       <WorkspaceEntry
         right={props.right}
         memoryApi={props.memoryApi}
         openMemory={打开()}
         openMemoryPending={待确认()}
+        openMemoryEntry={定位条目()}
         onMemoryPendingOpened={() => set待确认(false)}
+        onMemoryEntryOpened={() => set定位条目(null)}
         onMemoryOpened={() => {
           set清除次数((n) => n + 1)
           set打开(false)
@@ -7121,6 +7135,62 @@ describe("个人记忆数据接线（027 T009b）", () => {
 
     expect(不存在(host, "[data-slot='memory-edit-panel']")).toBe(true)
     expect(不存在(host, "[data-slot='memory-form']")).toBe(true)
+  })
+
+  test("查看条目带 entryId：打开即切到目标分段/类别并高亮该卡片，消费后清信号；切类别清高亮，不泄露内部 id", async () => {
+    const { send } = 造替身(({ url }) => {
+      if (url === "/openhive/personal-memory/overview") return json(概览响应())
+      if (url === "/openhive/personal-memory/entries?include_truncated=true") {
+        return json(
+          列表响应([
+            卡片响应(),
+            卡片响应({
+              id: "pm_exp_focus",
+              kind: "experience",
+              kind_label: "经验",
+              title: "先列提纲后写报告",
+              excerpt: "写长文前先列提纲。",
+            }),
+          ]),
+        )
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${url}` }, 404)
+    })
+    const host = mount(() => <记忆宿主 memoryApi={createMemoryApi(send)} />)
+
+    expect(text(host, "memory-entry-state")).toBe("none")
+    host.querySelector<HTMLButtonElement>("[data-slot='open-memory-entry']")!.click()
+
+    await 等待(
+      () =>
+        host.querySelector<HTMLElement>("[data-slot='memory-card'][data-highlighted='true']") !== null,
+    )
+    // 一次性信号已被消费清掉。
+    expect(text(host, "memory-entry-state")).toBe("none")
+    const 卡片们 = [...host.querySelectorAll<HTMLElement>("[data-slot='memory-card']")]
+    expect(卡片们.length).toBe(1)
+    expect(卡片们[0]!.querySelector("[data-slot='memory-card-title']")?.textContent?.trim()).toBe(
+      "先列提纲后写报告",
+    )
+    expect(卡片们[0]!.getAttribute("data-highlighted")).toBe("true")
+    const 资料段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "memory")
+    expect(资料段?.getAttribute("aria-pressed")).toBe("true")
+    const 经验项 = host.querySelector<HTMLElement>(
+      "[data-slot='memory-nav-kind'][data-kind='experience']",
+    )
+    expect(经验项?.getAttribute("aria-current")).toBe("true")
+    expect((host.textContent ?? "").includes("pm_exp_focus")).toBe(false)
+
+    // 用户主动切类别：焦点/高亮清掉。
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-kind'][data-kind='iron_rule']")!.click()
+    await 等待(
+      () =>
+        host.querySelector("[data-slot='memory-card-title']")?.textContent?.trim() ===
+        "数字必须标注来源",
+    )
+    expect(host.querySelector("[data-slot='memory-card'][data-highlighted='true']") === null).toBe(true)
   })
 })
 

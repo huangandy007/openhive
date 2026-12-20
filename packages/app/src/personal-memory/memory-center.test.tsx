@@ -321,6 +321,28 @@ describe("PersonalMemoryCenter 分组与卡片", () => {
     expect(调用).toEqual(["edit:pm_r1"])
     dispose()
   })
+
+  test("highlightedEntryId 只给匹配条目加 data-highlighted=true，且不把内部 id 渲染进文本", () => {
+    const 铁律 = 条目({ id: "pm_r1", title: "铁律标题", kind: "iron_rule", kindLabel: "铁律" })
+    const 经验 = 条目({
+      id: "pm_l1",
+      title: "经验标题",
+      kind: "experience",
+      kindLabel: "经验",
+    })
+    const { host, dispose } = 挂({
+      overview: 概览(),
+      entries: [铁律, 经验],
+      highlightedEntryId: "pm_l1",
+    })
+    const 卡们 = [...host.querySelectorAll<HTMLElement>('[data-slot="memory-card"]')]
+    expect(卡们.length).toBe(2)
+    const 高亮 = 卡们.filter((卡) => 卡.getAttribute("data-highlighted") === "true")
+    expect(高亮.length).toBe(1)
+    expect(高亮[0]!.querySelector('[data-slot="memory-card-title"]')?.textContent?.trim()).toBe("经验标题")
+    expect((host.textContent ?? "").includes("pm_l1")).toBe(false)
+    dispose()
+  })
 })
 
 describe("PersonalMemoryCenter 空状态（C-UI-5）", () => {

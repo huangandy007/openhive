@@ -13,9 +13,11 @@ import { useServerSync, type ServerSync } from "@/context/server-sync"
 import { useSettings } from "@/context/settings"
 import { useTabs } from "@/context/tabs"
 import { CaseAlertEntryConnected } from "@/project/case-alert-entry-connected"
-// 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3 / C-INJ-7）个人记忆提醒入口与接口注入缝。
-import { MemoryAlertEntryConnected } from "@/personal-memory/memory-alert-entry-connected"
+// 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3 / C-INJ-7）个人记忆提醒横带与接口注入缝。
+import { MemoryAlertBand } from "@/personal-memory/memory-alert-band"
 import type { MemoryApi } from "@/personal-memory/memory-api"
+import type { PreferencesApi } from "@/ai-assets/preferences-api"
+import type { MemoryFormScopeOption } from "@/personal-memory/memory-form"
 import { 案件动作列表 } from "@/project/case-actions"
 import { projectFiles } from "@/project/project-files"
 import { 是案件项目 } from "@/workspace/case-overview"
@@ -186,6 +188,10 @@ export function AiSessionSlot(
     onOpenMemoryPending?: () => void
     /** 【保留的定制 · 同步上游时不要丢】（027 T010 / FR-041）生效提示「查看」→ 记忆条目。 */
     onOpenMemoryEntry?: (entryId: string) => void
+    /** 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）会话内「改一改」作用域选项。 */
+    memoryScopeOptions?: () => readonly MemoryFormScopeOption[]
+    /** 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）账号偏好读/写接口（applyHint）。 */
+    memoryPreferences?: Pick<PreferencesApi, "read" | "write">
   } = {},
 ): JSX.Element {
   const location = useLocation()
@@ -247,6 +253,8 @@ export function AiSessionSlot(
                 memoryApi={props.memoryApi}
                 onOpenMemoryPending={props.onOpenMemoryPending}
                 onOpenMemoryEntry={props.onOpenMemoryEntry}
+                memoryScopeOptions={props.memoryScopeOptions}
+                memoryPreferences={props.memoryPreferences}
               />
             </LocalProvider>
           </SDKProvider>
@@ -272,6 +280,10 @@ function 右栏主体(props: {
   onOpenMemoryPending?: () => void
   /** 【保留的定制 · 同步上游时不要丢】（027 T010）生效提示「查看」→ 记忆条目。 */
   onOpenMemoryEntry?: (entryId: string) => void
+  /** 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）作用域选项访问器。 */
+  memoryScopeOptions?: () => readonly MemoryFormScopeOption[]
+  /** 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）账号偏好接口。 */
+  memoryPreferences?: Pick<PreferencesApi, "read" | "write">
 }): JSX.Element {
   const location = useLocation()
   const navigate = useNavigate()
@@ -452,8 +464,8 @@ function 右栏主体(props: {
           提醒入口={
             <>
               <CaseAlertEntryConnected enablement={props.enablement} />
-              {/* 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3 / FR-037）并列记忆提议提醒行。 */}
-              <MemoryAlertEntryConnected
+              {/* 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）记忆提议提醒独立 shrink-0 横带。 */}
+              <MemoryAlertBand
                 api={props.memoryApi}
                 onOpen={props.onOpenMemoryPending}
               />
@@ -462,6 +474,8 @@ function 右栏主体(props: {
           // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4 / C-INJ-7）会话内记忆 UI 数据与回调。
           记忆接口={props.memoryApi}
           onOpenMemoryEntry={props.onOpenMemoryEntry}
+          记忆作用域选项={props.memoryScopeOptions?.()}
+          记忆偏好接口={props.memoryPreferences}
           // 案件快捷动作（2026-11-30 用户裁定：坐在输入框上方、替代「更多 skill」）。
           // 判据复用 `是案件项目`（唯一判据），清单走模块级信号——`undefined`（还没回来）⇒ 不给，
           // 右栏保持「▸ 更多 skill」。清单什么时候拨由 `WorkspaceEntry` 的 `会话可见` 闸负责。

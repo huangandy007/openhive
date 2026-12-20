@@ -44,6 +44,8 @@ export interface PersonalMemoryCenterProps {
   readonly loadState?: MemoryCenterLoadState
   readonly overview?: MemoryOverview
   readonly entries?: readonly MemoryEntryCard[]
+  /** 「查看」跳转目标条目：只高亮匹配卡片，不把内部 id 渲染到文本。 */
+  readonly highlightedEntryId?: string | null
   /** 受控搜索词；省略时组件自持（仍回调 onSearchChange）。 */
   readonly search?: string
   readonly onSearchChange?: (value: string) => void
@@ -430,6 +432,7 @@ export function PersonalMemoryCenter(props: PersonalMemoryCenterProps) {
                 {(entry) => (
                   <MemoryCard
                     entry={entry}
+                    highlighted={props.highlightedEntryId === entry.id}
                     onEdit={props.onEdit}
                     onDisable={props.onDisable}
                     onEnable={props.onEnable}
@@ -457,6 +460,7 @@ export function PersonalMemoryCenter(props: PersonalMemoryCenterProps) {
                 {(entry) => (
                   <MemoryCard
                     entry={entry}
+                    highlighted={props.highlightedEntryId === entry.id}
                     onEdit={props.onEdit}
                     onDisable={props.onDisable}
                     onEnable={props.onEnable}

@@ -328,6 +328,13 @@ export interface WorkspaceEntryProps {
   /** 见 `openMemoryPending`：切完模块并选中待确认区后通知入口层清回 false。 */
   onMemoryPendingOpened?: () => void
   /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）「查看」定位条目 id。
+   * 置真打开模块后由控制器定位到该条目分段/类别并高亮；消费后回调 `onMemoryEntryOpened`。
+   */
+  openMemoryEntry?: string | null
+  /** 见 `openMemoryEntry`：定位动作消费后通知入口层清空条目信号。 */
+  onMemoryEntryOpened?: () => void
+  /**
    * 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆 API 注入缝。
    * 生产由 `pages/layout-new.tsx` 注入 `createMemoryApi()`；省略 = 不取数、不发请求
    * （组件测试保持离线，页面回到 T008 默认空态）。与 `caseDetailApi` 同一条注入纪律。
@@ -571,8 +578,15 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
     center.switchModule(PERSONAL_MEMORY_MODULE)
     // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口进入待确认区。
     if (props.openMemoryPending === true) {
+      记忆.clearFocus()
       记忆.selectSection("pending")
       props.onMemoryPendingOpened?.()
+    } else if (typeof props.openMemoryEntry === "string" && props.openMemoryEntry.length > 0) {
+      // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）「查看」定位到对应条目。
+      记忆.requestFocusEntry(props.openMemoryEntry)
+      props.onMemoryEntryOpened?.()
+    } else {
+      记忆.clearFocus()
     }
     props.onMemoryOpened?.()
   })
@@ -2774,6 +2788,7 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                       loadState={记忆已接入() ? 记忆.loadState() : "ok"}
                       overview={记忆已接入() ? 记忆.overview() : undefined}
                       entries={记忆已接入() ? 记忆.visibleEntries() : []}
+                      highlightedEntryId={记忆.highlightedEntryId()}
                       scopeOptions={记忆.scopeOptions()}
                       addRequest={记忆.addRequest()}
                       onAdd={记忆.clearSaveError}

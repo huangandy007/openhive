@@ -206,6 +206,48 @@ describe("MemoryConfirmCard 回调与状态（C-UI-4）", () => {
     expect(文(取(host, "memory-confirm-status"))).toBe("已保存到我的记忆")
   })
 
+  test("确认产生待处理冲突（pending）：不显示已保存、不置已完成，也不冒充失败", async () => {
+    let 调用次数 = 0
+    const host = 挂({
+      proposal: 提议(),
+      onConfirm: () => {
+        调用次数 += 1
+        return { ok: true, pending: true, conflictId: "cf_secret001" }
+      },
+    })
+
+    取(host, "memory-confirm-confirm")!.click()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(调用次数).toBe(1)
+    expect(取(host, "memory-confirm-status") === null).toBe(true)
+    expect((host.textContent ?? "").includes("已保存到我的记忆")).toBe(false)
+    expect(取(host, "memory-confirm-error") === null).toBe(true)
+    expect(取(host, "memory-confirm-edit")!.hasAttribute("disabled")).toBe(false)
+  })
+
+  test("只留本项目产生待处理冲突（pending）：同样不显示已保存、不冒充失败", async () => {
+    let 本项目次数 = 0
+    const host = 挂({
+      proposal: 提议(),
+      onConfirm: () => ({ ok: false, error: "不应调用确认" }),
+      onKeepInProject: () => {
+        本项目次数 += 1
+        return { ok: true, pending: true, conflictId: "cf_secret002" }
+      },
+    })
+
+    取(host, "memory-confirm-keep-in-project")!.click()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(本项目次数).toBe(1)
+    expect(取(host, "memory-confirm-status") === null).toBe(true)
+    expect((host.textContent ?? "").includes("已保存到我的记忆")).toBe(false)
+    expect(取(host, "memory-confirm-error") === null).toBe(true)
+  })
+
   test("不要：调用拒绝回调并显示 ≤20 字状态", async () => {
     let 拒绝次数 = 0
     const host = 挂({

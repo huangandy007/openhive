@@ -221,6 +221,7 @@ describe("memory-copy 提醒/确认/冲突/客户端错误文案（C-UI-3 / C-UI
     expect(CONFLICT_COPY.usageCount(5)).toBe("引用 5 次")
     expect(CONFLICT_COPY.proposedAtLabel("2026-12-21")).toBe("提议于 2026-12-21")
     expect(CONFLICT_COPY.resolvedStatus).toBe("已处理")
+    expect(CONFLICT_COPY.indexWarning).toBe("索引稍后更新")
     expect(CONFLICT_COPY.resolvedStatus.length <= 20).toBe(true)
     expect(CONFLICT_COPY.actionFailed).toBe("操作失败，请稍后重试")
   })

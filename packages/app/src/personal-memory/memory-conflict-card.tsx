@@ -37,7 +37,7 @@ export function MemoryConflictCard(props: MemoryConflictCardProps): JSX.Element 
   const [进行中, set进行中] = createSignal(false)
   const [已完成, set已完成] = createSignal(false)
   const [状态文字, set状态文字] = createSignal<string | null>(null)
-  const [提醒, set提醒] = createSignal<string | null>(null)
+  const [提醒, set提醒] = createSignal(false)
   const [错误, set错误] = createSignal<string | null>(null)
 
   const 选 = async (choice: ConflictChoice) => {
@@ -48,7 +48,7 @@ export function MemoryConflictCard(props: MemoryConflictCardProps): JSX.Element 
       const 结果 = await props.onResolve(choice)
       if (结果.ok) {
         set状态文字(CONFLICT_COPY.resolvedStatus)
-        set提醒(结果.warning ?? null)
+        set提醒(typeof 结果.warning === "string" && 结果.warning.length > 0)
         set已完成(true)
       } else {
         set错误(结果.error)
@@ -145,9 +145,9 @@ export function MemoryConflictCard(props: MemoryConflictCardProps): JSX.Element 
           {状态文字()}
         </p>
       </Show>
-      <Show when={提醒() !== null}>
+      <Show when={提醒()}>
         <p data-slot="memory-conflict-warning" class="text-[11px] text-[var(--v2-brand-gold-deep)]">
-          {提醒()}
+          {CONFLICT_COPY.indexWarning}
         </p>
       </Show>
 

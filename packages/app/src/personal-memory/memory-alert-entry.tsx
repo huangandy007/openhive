@@ -33,7 +33,7 @@ export function MemoryAlertEntry(props: MemoryAlertEntryProps): JSX.Element {
           data-slot="memory-alert-entry"
           data-state="failed"
           role="alert"
-          class="min-w-0 flex-1 overflow-hidden whitespace-nowrap text-[12px] text-v2-state-fg-danger"
+          class="min-w-0 shrink-0 overflow-hidden whitespace-nowrap text-[12px] text-v2-state-fg-danger"
         >
           {ALERT_COPY.readFailed}
         </span>
@@ -45,7 +45,7 @@ export function MemoryAlertEntry(props: MemoryAlertEntryProps): JSX.Element {
           <span
             data-slot="memory-alert-entry"
             data-state="none"
-            class="min-w-0 flex-1 overflow-hidden whitespace-nowrap text-[12px] text-v2-text-text-muted"
+            class="min-w-0 shrink-0 overflow-hidden whitespace-nowrap text-[12px] text-v2-text-text-muted"
           >
             {ALERT_COPY.none}
           </span>
@@ -55,7 +55,7 @@ export function MemoryAlertEntry(props: MemoryAlertEntryProps): JSX.Element {
           type="button"
           data-slot="memory-alert-entry"
           data-state="pending"
-          class="flex min-w-0 flex-1 cursor-pointer items-center gap-1 overflow-hidden whitespace-nowrap text-start text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+          class="flex min-w-0 shrink-0 cursor-pointer items-center gap-1 overflow-hidden whitespace-nowrap text-start text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
           onClick={() => props.onOpen?.()}
         >
           <span

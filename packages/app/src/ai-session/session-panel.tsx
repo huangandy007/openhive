@@ -39,7 +39,13 @@ import { useLanguage } from "@/context/language"
 import type { 案件动作定义 } from "@/project/case-actions"
 import { showToast } from "@/utils/toast"
 // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4 / C-INJ-7）会话内记忆卡片、冲突卡、生效提示与表单。
-import { MemoryApplyHint, parseMemoryApplyHints, type MemoryApplyHintItem } from "@/personal-memory/memory-apply-hint"
+import {
+  APPLY_HINT_PREFERENCE_KEY,
+  MemoryApplyHint,
+  parseMemoryApplyHints,
+  type MemoryApplyHintItem,
+} from "@/personal-memory/memory-apply-hint"
+import { refreshMemoryAlerts } from "@/personal-memory/memory-alert-entry-connected"
 import { ALERT_COPY, CONFIRM_COPY, CONFLICT_COPY } from "@/personal-memory/memory-copy"
 import { MemoryConfirmCard, type MemoryConfirmOutcome } from "@/personal-memory/memory-confirm-card"
 import { MemoryConflictCard, type MemoryConflictOutcome } from "@/personal-memory/memory-conflict-card"
@@ -304,7 +310,7 @@ export interface SessionPanelProps {
   /** 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4）「改一改」表单的作用域可选项。 */
   记忆作用域选项?: readonly MemoryFormScopeOption[]
   /** 【保留的定制 · 同步上游时不要丢】（027 T010 / FR-041）「不再提示」写偏好的客户端注入缝。 */
-  记忆偏好接口?: Pick<PreferencesApi, "write">
+  记忆偏好接口?: Pick<PreferencesApi, "read" | "write">
 }
 
 /** 021：右栏技能快捷按钮的一条（只要有名字就能画）。 */
@@ -1039,6 +1045,31 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   const [记忆保存中, set记忆保存中] = createSignal(false)
   const [记忆提示已关闭, set记忆提示已关闭] = createSignal(false)
 
+  // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）挂载读取账号偏好 applyHint；读不到默认显示。
+  createEffect(() => {
+    const 偏好 = props.记忆偏好接口
+    let 作废 = false
+    onCleanup(() => {
+      作废 = true
+    })
+    if (偏好 === undefined) {
+      set记忆提示已关闭(false)
+      return
+    }
+    void Promise.resolve()
+      .then(() => 偏好.read())
+      .then(
+        (映射) => {
+          if (作废) return
+          set记忆提示已关闭(映射?.[APPLY_HINT_PREFERENCE_KEY] === "off")
+        },
+        () => {
+          if (作废) return
+          set记忆提示已关闭(false)
+        },
+      )
+  })
+
   createEffect(() => {
     const 客户端 = props.记忆接口
     const 当前会话 = props.sessionID
@@ -1077,6 +1108,12 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
 
   const 记忆消息列表 = createMemo(() => props.data.message[props.sessionID] ?? [])
 
+  // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）<For> 按对象身份复用 DOM：
+  // 刷新后内容未变的卡片/提示必须复用同一对象，否则整卡重建会丢本地展开态/停用态（#013-13）。
+  type 记忆卡片项 = { readonly proposal: MemoryProposal; readonly conflict?: MemoryConflict }
+  const 卡片缓存 = new Map<string, { readonly 签名: string; readonly 项: 记忆卡片项 }>()
+  const 提示缓存 = new Map<string, { readonly 签名: string; readonly 项: MemoryApplyHintItem }>()
+
   const 记忆卡片归属 = createMemo(() => {
     const 消息列表 = 记忆消息列表()
     const 助手父 = new Map<string, string>()
@@ -1090,7 +1127,8 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
       const 父 = 读记忆消息字段(消息, "parentID")
       if (typeof 父 === "string" && 父.length > 0) 助手父.set(消息.id, 父)
     }
-    const 归属 = new Map<string, Array<{ readonly proposal: MemoryProposal; readonly conflict?: MemoryConflict }>>()
+    const 归属 = new Map<string, 记忆卡片项[]>()
+    const 已用键 = new Set<string>()
     for (const 提议 of 记忆待确认()) {
       if (提议.state !== "pending" || !提议.cardAvailable) continue
       if (提议.sessionId !== null && 提议.sessionId !== props.sessionID) continue
@@ -1098,15 +1136,30 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
       const 轮id = 助手父.get(提议.messageId)
       if (轮id === undefined || !用户ids.has(轮id)) continue
       const 冲突 = 记忆冲突项().find((项) => 项.proposalId === 提议.id)
+      const 键 = `${轮id}|${提议.id}`
+      已用键.add(键)
+      const 签名 = JSON.stringify([提议, 冲突 ?? null])
+      const 旧 = 卡片缓存.get(键)
+      const 项: 记忆卡片项 =
+        旧 !== undefined && 旧.签名 === 签名
+          ? 旧.项
+          : 冲突 === undefined
+            ? { proposal: 提议 }
+            : { proposal: 提议, conflict: 冲突 }
+      if (旧 === undefined || 旧.签名 !== 签名) 卡片缓存.set(键, { 签名, 项 })
       const 列表 = 归属.get(轮id) ?? []
-      列表.push(冲突 === undefined ? { proposal: 提议 } : { proposal: 提议, conflict: 冲突 })
+      列表.push(项)
       归属.set(轮id, 列表)
+    }
+    for (const 键 of [...卡片缓存.keys()]) {
+      if (!已用键.has(键)) 卡片缓存.delete(键)
     }
     return 归属
   })
 
   const 记忆提示归属 = createMemo(() => {
     const 归属 = new Map<string, MemoryApplyHintItem[]>()
+    const 已用键 = new Set<string>()
     for (const 消息 of 记忆消息列表()) {
       if (消息.role !== "assistant") continue
       const 父 = 读记忆消息字段(消息, "parentID")
@@ -1114,8 +1167,19 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
       const 提示们 = parseMemoryApplyHints(消息)
       if (提示们.length === 0) continue
       const 列表 = 归属.get(父) ?? []
-      列表.push(...提示们)
+      提示们.forEach((提示, 序) => {
+        const 键 = `${父}|${消息.id}|${序}|${提示.entryId}`
+        已用键.add(键)
+        const 签名 = JSON.stringify(提示)
+        const 旧 = 提示缓存.get(键)
+        const 项 = 旧 !== undefined && 旧.签名 === 签名 ? 旧.项 : 提示
+        if (旧 === undefined || 旧.签名 !== 签名) 提示缓存.set(键, { 签名, 项 })
+        列表.push(项)
+      })
       归属.set(父, 列表)
+    }
+    for (const 键 of [...提示缓存.keys()]) {
+      if (!已用键.has(键)) 提示缓存.delete(键)
     }
     return 归属
   })
@@ -1141,15 +1205,22 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     return 文字.trim().length > 0 ? 文字 : 兜底
   }
 
-  const 记忆确认完成 = (提议: MemoryProposal, 轮id: string, 结果: ConfirmResult) => {
+  const 记忆确认完成 = (
+    提议: MemoryProposal,
+    轮id: string,
+    结果: ConfirmResult,
+  ): MemoryConfirmOutcome => {
     if (结果.state === "confirmed") {
       记记忆回话(轮id, CONFIRM_COPY.savedStatus)
       set记忆待确认((当前) => 当前.filter((项) => 项.id !== 提议.id))
       set记忆冲突项((当前) => 当前.filter((项) => 项.proposalId !== 提议.id))
-      return
+      refreshMemoryAlerts()
+      return { ok: true }
     }
-    // 冲突已生成：保留提议并重拉清单，让确认卡换成冲突卡。
+    // 冲突已生成：保留提议并重拉清单，让确认卡换成冲突卡；不冒充「已保存」。
     set记忆刷新代((代) => 代 + 1)
+    refreshMemoryAlerts()
+    return { ok: true, pending: true, conflictId: 结果.conflictId }
   }
 
   const 确认记忆提议 = async (提议: MemoryProposal, 轮id: string): Promise<MemoryConfirmOutcome> => {
@@ -1158,8 +1229,7 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     try {
       const 回 = await 客户端.confirmPending(提议.id)
       if (回.kind !== "ok") return { ok: false, error: 记忆错误文字(回, CONFIRM_COPY.actionFailed) }
-      记忆确认完成(提议, 轮id, 回.value)
-      return { ok: true }
+      return 记忆确认完成(提议, 轮id, 回.value)
     } catch {
       return { ok: false, error: CONFIRM_COPY.actionFailed }
     }
@@ -1174,8 +1244,7 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     try {
       const 回 = await 客户端.keepInProject(提议.id)
       if (回.kind !== "ok") return { ok: false, error: 记忆错误文字(回, CONFIRM_COPY.actionFailed) }
-      记忆确认完成(提议, 轮id, 回.value)
-      return { ok: true }
+      return 记忆确认完成(提议, 轮id, 回.value)
     } catch {
       return { ok: false, error: CONFIRM_COPY.actionFailed }
     }
@@ -1190,6 +1259,7 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
       记记忆回话(轮id, CONFIRM_COPY.rejectedStatus)
       set记忆待确认((当前) => 当前.filter((项) => 项.id !== 提议.id))
       set记忆冲突项((当前) => 当前.filter((项) => 项.proposalId !== 提议.id))
+      refreshMemoryAlerts()
       return { ok: true }
     } catch {
       return { ok: false, error: CONFIRM_COPY.actionFailed }
@@ -1250,11 +1320,15 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     const 客户端 = props.记忆接口
     if (客户端 === undefined) return { ok: false, error: CONFLICT_COPY.actionFailed }
     try {
-      const 回 = await 客户端.resolveConflict(冲突.id, { choice: 选择 })
+      const 回 = await 客户端.resolveConflict(
+        冲突.id,
+        选择 === "keep_both" ? { choice: 选择, scope: 提议.scope } : { choice: 选择 },
+      )
       if (回.kind !== "ok") return { ok: false, error: 记忆错误文字(回, CONFLICT_COPY.actionFailed) }
       记记忆回话(轮id, CONFLICT_COPY.resolvedStatus)
       set记忆冲突项((当前) => 当前.filter((项) => 项.id !== 冲突.id))
       set记忆待确认((当前) => 当前.filter((项) => 项.id !== 提议.id))
+      refreshMemoryAlerts()
       return { ok: true, warning: 回.value.warning ?? undefined }
     } catch {
       return { ok: false, error: CONFLICT_COPY.actionFailed }

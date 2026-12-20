@@ -13,7 +13,7 @@
 
 import { describe, expect, test } from "bun:test"
 import type { MemoryEntryCard, MemoryFetch } from "./memory-api"
-import { createMemoryController } from "./memory-controller"
+import { createMemoryController, memoryScopeOptionsFor } from "./memory-controller"
 import type { MemoryFormValues } from "./memory-form"
 
 const 概览响应 = (over: Record<string, unknown> = {}) => ({
@@ -400,6 +400,70 @@ describe("memory-controller 分段与类别筛选", () => {
 
     c.setSegment("rules")
     expect(c.visibleEntries().map((entry) => entry.id)).toEqual(["pm_rule", "pm_pref"])
+  })
+
+  test("作用域选项提取成唯一出处：无项目仅全局，有项目追加当前项目（#002-06）", () => {
+    expect(memoryScopeOptionsFor()).toEqual([{ value: "global", label: "全局（所有项目）" }])
+    expect(memoryScopeOptionsFor("")).toEqual([{ value: "global", label: "全局（所有项目）" }])
+    expect(memoryScopeOptionsFor("p-77")).toEqual([
+      { value: "global", label: "全局（所有项目）" },
+      { value: "project:p-77", label: "具体项目" },
+    ])
+  })
+
+  test("requestFocusEntry：加载后定位条目的分段+类别并高亮；切换分段/类别/动作清焦点", async () => {
+    const { send } = 造替身(({ url }) => {
+      if (url === "/openhive/personal-memory/overview") return json(概览响应())
+      if (url === "/openhive/personal-memory/entries?include_truncated=true") {
+        return json(
+          列表响应([
+            卡片响应({ id: "pm_rule", kind: "iron_rule", kind_label: "铁律", title: "铁律一" }),
+            卡片响应({ id: "pm_exp", kind: "experience", kind_label: "经验", title: "经验一" }),
+            卡片响应({ id: "pm_know", kind: "knowledge", kind_label: "知识", title: "知识一" }),
+          ]),
+        )
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${url}` }, 404)
+    })
+    const c = createMemoryController({ send })
+    c.requestFocusEntry("pm_exp")
+    await c.load()
+
+    expect(c.segment()).toBe("memory")
+    expect(c.activeSection()).toBe("experience")
+    expect(c.highlightedEntryId()).toBe("pm_exp")
+    expect(c.visibleEntries().map((entry) => entry.id)).toEqual(["pm_exp"])
+
+    c.setSegment("rules")
+    expect(c.highlightedEntryId() === null).toBe(true)
+
+    c.requestFocusEntry("pm_know")
+    expect(c.segment()).toBe("memory")
+    expect(c.activeSection()).toBe("knowledge")
+    expect(c.highlightedEntryId()).toBe("pm_know")
+    expect(c.visibleEntries().map((entry) => entry.id)).toEqual(["pm_know"])
+
+    c.requestAdd()
+    expect(c.highlightedEntryId() === null).toBe(true)
+  })
+
+  test("requestFocusEntry 目标不在条目中：刷新后清掉焦点，不残留高亮", async () => {
+    const { send } = 造替身(({ url }) => {
+      if (url === "/openhive/personal-memory/overview") return json(概览响应())
+      if (url === "/openhive/personal-memory/entries?include_truncated=true") {
+        return json(列表响应([卡片响应()]))
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${url}` }, 404)
+    })
+    const c = createMemoryController({ send })
+    c.requestFocusEntry("pm_missing")
+    await c.load()
+    expect(c.highlightedEntryId() === null).toBe(true)
+    expect(c.activeSection() === undefined).toBe(true)
+
+    c.requestFocusEntry("pm_missing_again")
+    await c.refresh()
+    expect(c.highlightedEntryId() === null).toBe(true)
   })
 })
 

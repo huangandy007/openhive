@@ -229,6 +229,32 @@ describe("MemoryApplyHint 动作（FR-041）", () => {
     expect(取(host, "memory-apply-hint") === null).toBe(true)
   })
 
+  test("省略接口注入缝时不偷建真实客户端、不发网络请求；动作显式失败", async () => {
+    const 原fetch = globalThis.fetch
+    let fetch次数 = 0
+    globalThis.fetch = (async () => {
+      fetch次数 += 1
+      throw new Error("测试期不应发真实网络")
+    }) as unknown as typeof fetch
+    try {
+      const 无api = 挂({ hint: 提示() })
+      取(无api, "memory-apply-hint-disable")!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(fetch次数).toBe(0)
+      expect(文(取(无api, "memory-apply-hint-error"))).toBe("操作失败，请稍后重试")
+
+      const 无偏好 = 挂({ hint: 提示() })
+      取(无偏好, "memory-apply-hint-mute")!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(fetch次数).toBe(0)
+      expect(文(取(无偏好, "memory-apply-hint-error"))).toBe("操作失败，请稍后重试")
+    } finally {
+      globalThis.fetch = 原fetch
+    }
+  })
+
   test("不再提示写入失败 / 抛错：显示明确错误，提示行保留", async () => {
     const 失败 = 挂({
       hint: 提示(),

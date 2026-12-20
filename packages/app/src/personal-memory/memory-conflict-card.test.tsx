@@ -170,6 +170,29 @@ describe("MemoryConflictCard 不自动覆盖与一次性提交（FR-020）", () 
     }
   })
 
+  test("服务端 warning 不原样透出：只渲染固定中文提示，不泄露内部路径/英文/代码", async () => {
+    const host = 挂({
+      conflict: 冲突(),
+      onResolve: () => ({
+        ok: true,
+        warning: "rules/secret.md HTTP 500 fingerprint mismatch",
+      }),
+    })
+
+    host.querySelector<HTMLButtonElement>('[data-slot="memory-conflict-choice"][data-choice="keep_old"]')!.click()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(文(取(host, "memory-conflict-status"))).toBe("已处理")
+    const 警告 = 取(host, "memory-conflict-warning")
+    expect(警告 !== null).toBe(true)
+    expect(文(警告)).toBe("索引稍后更新")
+    const 全文 = host.textContent ?? ""
+    expect(全文.includes("secret.md")).toBe(false)
+    expect(全文.includes("HTTP")).toBe(false)
+    expect(全文.includes("fingerprint")).toBe(false)
+  })
+
   test("服务端拒绝：显示错误、不显示成功状态、选项可重试", async () => {
     let 次数 = 0
     const host = 挂({

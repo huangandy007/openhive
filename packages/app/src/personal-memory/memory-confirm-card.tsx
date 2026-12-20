@@ -10,7 +10,8 @@ import type { MemoryProposal } from "./memory-api"
 import { CONFIRM_COPY, KIND_COPY, scopeLabel } from "./memory-copy"
 
 export type MemoryConfirmOutcome =
-  | { readonly ok: true }
+  | { readonly ok: true; readonly pending?: false }
+  | { readonly ok: true; readonly pending: true; readonly conflictId?: string }
   | { readonly ok: false; readonly error: string }
 
 export interface MemoryConfirmCardProps {
@@ -52,6 +53,8 @@ export function MemoryConfirmCard(props: MemoryConfirmCardProps): JSX.Element {
     try {
       const 结果 = await 回调()
       if (结果.ok) {
+        // 待处理冲突：既不算保存成功，也不算失败；由上层刷新后换成冲突卡。
+        if (结果.pending === true) return
         set状态文字(成功状态)
         set已完成(true)
       } else {

@@ -224,6 +224,7 @@ export const CONFLICT_COPY = {
   usageCount: (count: number) => `引用 ${count} 次`,
   proposedAtLabel: (date: string) => `提议于 ${date}`,
   resolvedStatus: "已处理",
+  indexWarning: "索引稍后更新",
   actionFailed: "操作失败，请稍后重试",
 } as const
 

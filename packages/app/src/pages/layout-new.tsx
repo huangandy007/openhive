@@ -67,6 +67,7 @@ import { createCaseMaterials } from "@/project/case-materials-state"
 import { createCaseDetailApi } from "@/center/case-detail-api"
 // 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆 API 客户端。
 import { createMemoryApi } from "@/personal-memory/memory-api"
+import { memoryScopeOptionsFor } from "@/personal-memory/memory-controller"
 // ⚠️ openhive 定制（2026-10-08 顶栏改造）：这三行是要保留的定制 —— 合并上游时两侧都留着。
 // 顶栏（含品牌组 / 主页 / 站内信 / 全屏 / 用户区）从 `workspace-entry.tsx` 挪到这里挂：
 // 它现在顶掉的是上游那条带子，必须跟 `Titlebar` 同一层（理由见 `@/topbar/titlebar-host`）。
@@ -122,6 +123,8 @@ export default function NewLayout(props: ParentProps) {
   const [我的记忆, 设我的记忆] = createSignal(false)
   // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口进入「我的记忆 · 待确认」区。
   const [我的记忆待确认, 设我的记忆待确认] = createSignal(false)
+  // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）「查看」定位条目；一次性信号，消费后清空。
+  const [我的记忆条目, 设我的记忆条目] = createSignal<string | null>(null)
   // ⚠️ openhive 定制（T017 / 需求 6）：这是要保留的定制 —— 合并上游时两侧都留着。
   // AI 资产使用面的数据源在**这一层**建：拉取要走同源 HTTP（`@/ai-assets/asset-catalog-api`），
   // 而 `WorkspaceEntry` 被组件测试裸挂，不能自己 import 生产实现（见它 `catalog` prop 的注释）。
@@ -226,7 +229,10 @@ export default function NewLayout(props: ParentProps) {
         // ⚠️ openhive 定制（010 T001）：用户下拉「用户管理」⇒ 打开治理后台。
         onOpenGovernance={() => 设治理后台(true)}
         // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）用户下拉「我的记忆」。
-        onOpenMemory={() => 设我的记忆(true)}
+        onOpenMemory={() => {
+          设我的记忆条目(null)
+          设我的记忆(true)
+        }}
       />
       <main class="flex-1 min-h-0 min-w-0 overflow-x-hidden flex flex-col items-start contain-strict">
         {/* ⚠️ openhive 定制（010 T001 / T003）：这是要保留的定制 —— 合并上游时两侧都留着。
@@ -252,11 +258,19 @@ export default function NewLayout(props: ParentProps) {
                 // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口 → 待确认区。
                 onOpenMemoryPending={() => {
                   // Solid 的 effect 同步执行：先置目标区，再打开模块，否则 effect 先消费「打开」那一下。
+                  设我的记忆条目(null)
                   设我的记忆待确认(true)
                   设我的记忆(true)
                 }}
-                // 【保留的定制 · 同步上游时不要丢】（027 T010 / FR-041）生效提示「查看」→ 我的记忆。
-                onOpenMemoryEntry={() => 设我的记忆(true)}
+                // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）生效提示「查看」→ 定位条目。
+                onOpenMemoryEntry={(entryId) => {
+                  设我的记忆条目(entryId)
+                  设我的记忆(true)
+                }}
+                // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）改一改作用域选项随当前项目变化。
+                memoryScopeOptions={() => memoryScopeOptionsFor(currentProject()?.id)}
+                // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）账号偏好真实读/写（applyHint）。
+                memoryPreferences={偏好}
               />
             )}
             // ⚠️ openhive 定制（2026-10-08）：这是要保留的定制 —— 合并上游时两侧都留着。
@@ -320,6 +334,9 @@ export default function NewLayout(props: ParentProps) {
             // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口的「待确认」目标区。
             openMemoryPending={我的记忆待确认()}
             onMemoryPendingOpened={() => 设我的记忆待确认(false)}
+            // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）查看条目定位信号与消费回调。
+            openMemoryEntry={我的记忆条目()}
+            onMemoryEntryOpened={() => 设我的记忆条目(null)}
             // 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆 API 注入缝。
             memoryApi={记忆API}
           >

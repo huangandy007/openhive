@@ -7,8 +7,8 @@
  */
 
 import { createSignal, Show, type JSX } from "solid-js"
-import { createPreferencesApi, type PreferencesApi } from "@/ai-assets/preferences-api"
-import { createMemoryApi, type MemoryApi, type MemoryKind } from "./memory-api"
+import type { PreferencesApi } from "@/ai-assets/preferences-api"
+import type { MemoryApi, MemoryKind } from "./memory-api"
 import { APPLY_HINT_COPY, KIND_COPY } from "./memory-copy"
 
 /** C-INJ-7 / FR-041：账号级偏好键（与内核 auth/preference.ts 闭集对应）。 */
@@ -30,9 +30,9 @@ export interface MemoryApplyHintProps {
   readonly onView?: (entryId: string) => void
   /** 「不再提示」写入成功后通知父级隐藏同会话其余提示。 */
   readonly onMute?: () => void
-  /** 测试替身缝；生产默认用 `createMemoryApi()`。 */
+  /** 停用接口注入缝；生产由会话面板传真实客户端，缺省时动作显式失败（不偷建客户端发请求）。 */
   readonly api?: Pick<MemoryApi, "disableEntry">
-  /** 测试替身缝；生产默认用 `createPreferencesApi()`。 */
+  /** 偏好写入注入缝；生产由会话面板传真实客户端，缺省时动作显式失败。 */
   readonly preferences?: Pick<PreferencesApi, "write">
 }
 
@@ -75,11 +75,6 @@ export function parseMemoryApplyHints(message: unknown): readonly MemoryApplyHin
 const 链接按钮 = "text-[11px] text-v2-text-text-muted hover:underline disabled:opacity-50"
 
 export function MemoryApplyHint(props: MemoryApplyHintProps): JSX.Element {
-  let 默认api: Pick<MemoryApi, "disableEntry"> | undefined
-  let 默认偏好: Pick<PreferencesApi, "write"> | undefined
-  const api = () => props.api ?? (默认api ??= createMemoryApi())
-  const 偏好 = () => props.preferences ?? (默认偏好 ??= createPreferencesApi())
-
   const [停用中, set停用中] = createSignal(false)
   const [提示中, set提示中] = createSignal(false)
   const [已停用, set已停用] = createSignal(false)
@@ -88,10 +83,15 @@ export function MemoryApplyHint(props: MemoryApplyHintProps): JSX.Element {
 
   const 停用 = async () => {
     if (停用中() || 提示中() || 已停用() || 已关闭()) return
-    set停用中(true)
+    const api = props.api
     set错误(null)
+    if (api === undefined) {
+      set错误(APPLY_HINT_COPY.actionFailed)
+      return
+    }
+    set停用中(true)
     try {
-      const 结果 = await api().disableEntry(props.hint.entryId)
+      const 结果 = await api.disableEntry(props.hint.entryId)
       if (结果.kind === "ok") {
         set已停用(true)
         return
@@ -107,10 +107,15 @@ export function MemoryApplyHint(props: MemoryApplyHintProps): JSX.Element {
 
   const 不再提示 = async () => {
     if (停用中() || 提示中() || 已关闭()) return
-    set提示中(true)
+    const 偏好 = props.preferences
     set错误(null)
+    if (偏好 === undefined) {
+      set错误(APPLY_HINT_COPY.actionFailed)
+      return
+    }
+    set提示中(true)
     try {
-      const 成功 = await 偏好().write(APPLY_HINT_PREFERENCE_KEY, "off")
+      const 成功 = await 偏好.write(APPLY_HINT_PREFERENCE_KEY, "off")
       if (成功) {
         set已关闭(true)
         props.onMute?.()

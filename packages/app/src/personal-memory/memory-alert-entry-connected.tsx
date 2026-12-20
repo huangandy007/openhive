@@ -17,6 +17,13 @@ export interface MemoryAlertEntryConnectedProps {
   readonly onOpen?: () => void
 }
 
+const [记忆提醒刷新代, set记忆提醒刷新代] = createSignal(0)
+
+/** 确认/拒绝/处理冲突等动作成功后调用，通知所有已挂载提醒入口重新读取计数。 */
+export function refreshMemoryAlerts(): void {
+  set记忆提醒刷新代((代) => 代 + 1)
+}
+
 const 读待确认数 = (value: unknown): number | null => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null
   const 计数 = (value as { pendingCount?: unknown }).pendingCount
@@ -31,6 +38,7 @@ export function MemoryAlertEntryConnected(props: MemoryAlertEntryConnectedProps 
   const [结果, set结果] = createSignal<MemoryAlertEntryState | undefined>(undefined)
 
   createEffect(() => {
+    void 记忆提醒刷新代()
     const 客户端 = api()
     let 作废 = false
     onCleanup(() => {

@@ -10,7 +10,8 @@ import { render } from "solid-js/web"
 import { ALERT_COPY } from "./memory-copy"
 import { createMemoryApi, type MemoryApi, type MemoryOutcome } from "./memory-api"
 import { MemoryAlertEntry, type MemoryAlertEntryProps } from "./memory-alert-entry"
-import { MemoryAlertEntryConnected, type MemoryAlertEntryConnectedProps } from "./memory-alert-entry-connected"
+import { MemoryAlertEntryConnected, type MemoryAlertEntryConnectedProps, refreshMemoryAlerts } from "./memory-alert-entry-connected"
+import { MemoryAlertBand } from "./memory-alert-band"
 
 const 挂过的: Array<() => void> = []
 
@@ -245,5 +246,61 @@ describe("MemoryAlertEntryConnected（C-UI-3 / FR-037）", () => {
     await 等数轮()
 
     expect(document.body.textContent ?? "").toBe("")
+  })
+})
+
+describe("MemoryAlertBand（027 T010 修复轮 1：提醒入口独立 shrink-0 横带，不纵向撑开）", () => {
+  const 有类 = (节点: HTMLElement, 名: string) =>
+    (节点.className ?? "").split(/\s+/).includes(名)
+
+  test("独立横带与 026 提醒带同构（flex/shrink-0/items-center/gap-2/border-b/px-3/py-1），入口不自带 flex-1", async () => {
+    const host = 挂元素(() => (
+      <MemoryAlertBand api={假告警api(async () => ({ kind: "ok", value: { pendingCount: 2 } }))} />
+    ))
+    await 等数轮()
+
+    const 带 = 取(host, "memory-alert-band")
+    expect(带 !== null).toBe(true)
+    expect(带!.getAttribute("data-slot") === "memory-alert-band").toBe(true)
+    for (const 类 of ["flex", "min-w-0", "shrink-0", "items-center", "gap-2", "border-b", "px-3", "py-1"]) {
+      expect(有类(带!, 类)).toBe(true)
+    }
+    expect(有类(带!, "flex-col")).toBe(false)
+
+    const 行 = 取(host, "memory-alert-entry")
+    expect(行 !== null).toBe(true)
+    expect(带!.contains(行!)).toBe(true)
+    expect(有类(行!, "flex-1")).toBe(false)
+  })
+
+  test("三态入口根节点都不带 flex-1（不会在纵向 flex 容器里被拉高）", () => {
+    for (const 状态 of [
+      { kind: "ok", pendingCount: 3 } as const,
+      { kind: "ok", pendingCount: 0 } as const,
+      { kind: "failed" } as const,
+    ]) {
+      const host = 挂行({ state: 状态 })
+      const 行 = 取(host, "memory-alert-entry")
+      expect(行 !== null).toBe(true)
+      expect(有类(行!, "flex-1")).toBe(false)
+    }
+  })
+
+  test("refreshMemoryAlerts 触发已挂载入口重新读取（动作后共享刷新触发）", async () => {
+    let 调用 = 0
+    const host = 挂接线({
+      api: 假告警api(async () => {
+        调用 += 1
+        return { kind: "ok", value: { pendingCount: 调用 === 1 ? 2 : 0 } }
+      }),
+    })
+    await 等数轮()
+    expect(调用).toBe(1)
+    expect(文(取(host, "memory-alert-pending"))).toBe("● 记忆提议 2")
+
+    refreshMemoryAlerts()
+    await 等数轮()
+    expect(调用).toBe(2)
+    expect(文(取(host, "memory-alert-entry"))).toBe("没有新提醒")
   })
 })

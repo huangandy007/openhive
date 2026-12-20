@@ -5,7 +5,7 @@
  * 操作菜单按传入回调出现（停用/启用随条目状态二选一），点击回调收到整条 `entry`。
  */
 
-import { For, Show, createMemo, createSignal } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js"
 import type { MemoryEntryCard } from "./memory-api"
 import { CARD_COPY, KIND_COPY, scopeLabel } from "./memory-copy"
 
@@ -17,6 +17,8 @@ export interface MemoryCardProps {
   readonly onCorrect?: (entry: MemoryEntryCard) => void
   readonly onDelete?: (entry: MemoryEntryCard) => void
   readonly onRescope?: (entry: MemoryEntryCard) => void
+  /** 「查看」跳转目标：标记高亮并尽量滚动到可见处（不渲染内部 id）。 */
+  readonly highlighted?: boolean
 }
 
 interface 菜单项 {
@@ -30,6 +32,14 @@ const 标签 = "rounded-[4px] bg-v2-background-bg-layer-02 px-1.5 py-0.5 text-[1
 
 export function MemoryCard(props: MemoryCardProps) {
   const [打开, setOpen] = createSignal(false)
+  let 卡片元素: HTMLElement | undefined
+
+  createEffect(() => {
+    if (props.highlighted !== true || 卡片元素 === undefined) return
+    if (typeof 卡片元素.scrollIntoView === "function") {
+      卡片元素.scrollIntoView({ block: "nearest" })
+    }
+  })
 
   const 菜单项列表 = createMemo<readonly 菜单项[]>(() => {
     const list: 菜单项[] = []
@@ -66,10 +76,16 @@ export function MemoryCard(props: MemoryCardProps) {
 
   return (
     <article
+      ref={卡片元素}
       data-slot="memory-card"
       data-kind={props.entry.kind}
       data-status={props.entry.status}
-      class="flex flex-col gap-2 rounded-lg border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base p-3 text-v2-text-text-base"
+      data-highlighted={props.highlighted === true ? "true" : undefined}
+      class={`flex flex-col gap-2 rounded-lg border bg-v2-background-bg-base p-3 text-v2-text-text-base ${
+        props.highlighted === true
+          ? "border-[var(--v2-brand-gold)] ring-1 ring-[var(--v2-brand-gold)]"
+          : "border-[var(--v2-border-border-muted)]"
+      }`}
     >
       <div class="flex items-start justify-between gap-2">
         <h3 data-slot="memory-card-title" class="text-[14px] font-medium">

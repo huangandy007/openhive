@@ -26,6 +26,7 @@ import type {
   MemoryConflict,
   MemoryProposal,
 } from "@/personal-memory/memory-api"
+import { MemoryAlertEntryConnected } from "@/personal-memory/memory-alert-entry-connected"
 
 /**
  * 右栏「最小可用会话」（T008 / FR-010 / DESIGN §4.7.5）。
@@ -4262,6 +4263,101 @@ describe("SessionPanel 会话内记忆卡片挂载（T010 / C-UI-4）", () => {
     expect(历史快照(data)).toBe(前)
   })
 
+  test("确认返回 pending（生成冲突）：不显示已保存状态，刷新后换成冲突卡", async () => {
+    const data = 造记忆对话()
+    const 前 = 历史快照(data)
+    const 提议 = 提议夹具()
+    let 确认调用 = 0
+    let 已确认 = false
+    let 放冲突!: () => void
+    const 冲突闸 = new Promise<void>((resolve) => {
+      放冲突 = resolve
+    })
+    const 宿主 = 摆记忆右栏(
+      data,
+      造记忆接口({
+        listPending: async () => ({
+          kind: "ok",
+          value: { pending: [提议], pendingCount: 1, tidyHint: false },
+        }),
+        listConflicts: async () => {
+          if (!已确认) return { kind: "ok", value: { conflicts: [] } }
+          await 冲突闸
+          return { kind: "ok", value: { conflicts: [冲突夹具()] } }
+        },
+        confirmPending: async (id) => {
+          确认调用 += 1
+          expect(id).toBe("pr_sess_secret01")
+          已确认 = true
+          return { kind: "ok", value: { state: "pending", conflictId: "cf_sess_secret01" } }
+        },
+      }),
+    )
+
+    await 等到(() => 宿主.querySelector('[data-slot="memory-confirm-confirm"]') !== null)
+    宿主.querySelector<HTMLButtonElement>('[data-slot="memory-confirm-confirm"]')!.click()
+    await 等到(() => 确认调用 === 1)
+    for (let 趟 = 0; 趟 < 8; 趟 += 1) await Promise.resolve()
+    // 冲突刷新尚未返回：卡片必须仍未冒充「已保存」。
+    expect(宿主.querySelector('[data-slot="memory-session-status"]') === null).toBe(true)
+    expect(宿主.querySelector('[data-slot="memory-confirm-status"]') === null).toBe(true)
+    expect((宿主.textContent ?? "").includes("已保存到我的记忆")).toBe(false)
+
+    放冲突()
+    await 等到(() => 宿主.querySelector('[data-slot="memory-conflict-card"]') !== null)
+    expect(确认调用).toBe(1)
+    expect(宿主.querySelector('[data-slot="memory-session-status"]') === null).toBe(true)
+    expect((宿主.textContent ?? "").includes("已保存到我的记忆")).toBe(false)
+    expect(某轮(宿主, "usr_2").querySelector('[data-slot="memory-conflict-card"]') !== null).toBe(true)
+    expect(历史快照(data)).toBe(前)
+  })
+
+  test("只留本项目返回 pending（生成冲突）：同样不显示已保存状态，刷新后换成冲突卡", async () => {
+    const data = 造记忆对话()
+    const 提议 = 提议夹具()
+    let 本项目调用 = 0
+    let 已确认 = false
+    let 放冲突!: () => void
+    const 冲突闸 = new Promise<void>((resolve) => {
+      放冲突 = resolve
+    })
+    const 宿主 = 摆记忆右栏(
+      data,
+      造记忆接口({
+        listPending: async () => ({
+          kind: "ok",
+          value: { pending: [提议], pendingCount: 1, tidyHint: false },
+        }),
+        listConflicts: async () => {
+          if (!已确认) return { kind: "ok", value: { conflicts: [] } }
+          await 冲突闸
+          return { kind: "ok", value: { conflicts: [冲突夹具()] } }
+        },
+        keepInProject: async (id) => {
+          本项目调用 += 1
+          expect(id).toBe("pr_sess_secret01")
+          已确认 = true
+          return { kind: "ok", value: { state: "pending", conflictId: "cf_sess_secret01" } }
+        },
+      }),
+    )
+
+    await 等到(() => 宿主.querySelector('[data-slot="memory-confirm-keep-in-project"]') !== null)
+    宿主.querySelector<HTMLButtonElement>('[data-slot="memory-confirm-keep-in-project"]')!.click()
+    await 等到(() => 本项目调用 === 1)
+    for (let 趟 = 0; 趟 < 8; 趟 += 1) await Promise.resolve()
+    expect(宿主.querySelector('[data-slot="memory-session-status"]') === null).toBe(true)
+    expect(宿主.querySelector('[data-slot="memory-confirm-status"]') === null).toBe(true)
+    expect((宿主.textContent ?? "").includes("已保存到我的记忆")).toBe(false)
+
+    放冲突()
+    await 等到(() => 宿主.querySelector('[data-slot="memory-conflict-card"]') !== null)
+    expect(本项目调用).toBe(1)
+    expect(宿主.querySelector('[data-slot="memory-session-status"]') === null).toBe(true)
+    expect((宿主.textContent ?? "").includes("已保存到我的记忆")).toBe(false)
+    expect(某轮(宿主, "usr_2").querySelector('[data-slot="memory-conflict-card"]') !== null).toBe(true)
+  })
+
   test("只留本项目 / 不要 各自调用对应接口一次并留下对应状态", async () => {
     const 留调用: string[] = []
     const 拒调用: string[] = []
@@ -4364,6 +4460,77 @@ describe("SessionPanel 会话内记忆卡片挂载（T010 / C-UI-4）", () => {
     expect(历史快照(data)).toBe(前)
   })
 
+  test("冲突选 keep_both：带提议作用域提交（scope 由前端明确给出，不依赖服务端默认）", async () => {
+    const data = 造记忆对话()
+    const 提议 = 提议夹具({ messageId: "ast_1", scope: "project:p-9" })
+    const 冲突 = 冲突夹具()
+    const 解决调用: Array<{ id: string; 入参: { choice: ConflictChoice; scope?: string } }> = []
+    const 宿主 = 摆记忆右栏(
+      data,
+      造记忆接口({
+        listPending: async () => ({ kind: "ok", value: { pending: [提议], pendingCount: 1, tidyHint: false } }),
+        listConflicts: async () => ({ kind: "ok", value: { conflicts: [冲突] } }),
+        resolveConflict: async (id, 入参) => {
+          解决调用.push({ id, 入参 })
+          return {
+            kind: "ok",
+            value: {
+              conflictId: 冲突.id,
+              state: "keep_both",
+              entryId: "pm_both_secret01",
+              archivedEntryId: null,
+              warning: null,
+            },
+          }
+        },
+      }),
+    )
+
+    await 等到(() => 宿主.querySelector('[data-slot="memory-conflict-card"]') !== null)
+    宿主
+      .querySelector<HTMLButtonElement>('[data-slot="memory-conflict-choice"][data-choice="keep_both"]')!
+      .click()
+    await 等到(() => 宿主.querySelector('[data-slot="memory-session-status"]') !== null)
+
+    expect(解决调用).toEqual([
+      { id: "cf_sess_secret01", 入参: { choice: "keep_both", scope: "project:p-9" } },
+    ])
+  })
+
+  test("改一改可改作用域：提交时带所选作用域，不只限全局/当前", async () => {
+    const data = 造记忆对话()
+    const 提议 = 提议夹具({ messageId: "ast_1", scope: "global" })
+    const 保存调用: Array<{ id: string; edits: unknown }> = []
+    const 宿主 = 摆记忆右栏(
+      data,
+      造记忆接口({
+        listPending: async () => ({ kind: "ok", value: { pending: [提议], pendingCount: 1, tidyHint: false } }),
+        confirmPending: async (id, edits) => {
+          保存调用.push({ id, edits })
+          return { kind: "ok", value: { state: "confirmed", entryId: "pm_scope_secret01" } }
+        },
+      }),
+      {
+        记忆作用域选项: [
+          { value: "global", label: "全局（所有项目）" },
+          { value: "project:p-77", label: "具体项目" },
+        ],
+      },
+    )
+
+    await 等到(() => 宿主.querySelector('[data-slot="memory-confirm-edit"]') !== null)
+    宿主.querySelector<HTMLButtonElement>('[data-slot="memory-confirm-edit"]')!.click()
+    await 等到(() => 宿主.querySelector('[data-slot="memory-form-scope"]') !== null)
+    const 作用域 = 某轮(宿主, "usr_1").querySelector<HTMLSelectElement>('[data-slot="memory-form-scope"]')!
+    expect([...作用域.options].map((项) => 项.value)).toEqual(["global", "project:p-77"])
+    作用域.value = "project:p-77"
+    作用域.dispatchEvent(new Event("change", { bubbles: true }))
+    某轮(宿主, "usr_1").querySelector<HTMLButtonElement>('[data-slot="memory-form-submit"]')!.click()
+    await 等到(() => 宿主.querySelector('[data-slot="memory-session-status"]') !== null)
+    expect(保存调用.length).toBe(1)
+    expect((保存调用[0]!.edits as { scope: string }).scope).toBe("project:p-77")
+  })
+
   test("冲突卡挂到提议对应的 user turn；选择只调一次处理接口并留下已处理状态", async () => {
     const data = 造记忆对话()
     const 前 = 历史快照(data)
@@ -4409,6 +4576,56 @@ describe("SessionPanel 会话内记忆卡片挂载（T010 / C-UI-4）", () => {
     expect(取文本(一轮.querySelector('[data-slot="memory-session-status"]')).length <= 20).toBe(true)
     expect(一轮.querySelector('[data-slot="memory-conflict-card"]') === null).toBe(true)
     expect(历史快照(data)).toBe(前)
+  })
+
+  test("刷新后未变化的确认卡复用同一 DOM 节点与本地展开态（<For> 对象身份稳定，LEARNINGS #013-13）", async () => {
+    const data = 造记忆对话()
+    const 长文 = "引用任何金额、数量、结论，都必须写明来源文件和页码；没有出处宁可不写。".repeat(4)
+    const 甲 = 提议夹具({
+      id: "pr_stable_a",
+      messageId: "ast_1",
+      title: "第一条长提议",
+      bodyTruncated: true,
+      bodyExcerpt: "第一段摘要",
+      body: 长文,
+    })
+    const 乙 = 提议夹具({ id: "pr_stable_b", messageId: "ast_2", title: "第二条提议" })
+    let 触发刷新 = false
+    const 宿主 = 摆记忆右栏(
+      data,
+      造记忆接口({
+        listPending: async () => ({
+          kind: "ok",
+          value: { pending: [甲, 乙], pendingCount: 2, tidyHint: false },
+        }),
+        listConflicts: async () => ({
+          kind: "ok",
+          value: { conflicts: 触发刷新 ? [冲突夹具({ proposalId: "pr_stable_b" })] : [] },
+        }),
+        confirmPending: async () => {
+          触发刷新 = true
+          return { kind: "ok", value: { state: "pending", conflictId: "cf_sess_secret01" } }
+        },
+      }),
+    )
+
+    await 等到(() => 宿主.querySelectorAll('[data-slot="memory-confirm-card"]').length === 2)
+    const 卡甲 = [...宿主.querySelectorAll('[data-slot="memory-confirm-card"]')].find(
+      (卡) => 取文本(卡.querySelector('[data-slot="memory-confirm-title"]')) === "第一条长提议",
+    )!
+    expect(卡甲 !== undefined).toBe(true)
+    卡甲.querySelector<HTMLButtonElement>('[data-slot="memory-confirm-expand"]')!.click()
+    expect(取文本(卡甲.querySelector('[data-slot="memory-confirm-expand"]'))).toBe("收起")
+
+    const 卡乙 = [...宿主.querySelectorAll('[data-slot="memory-confirm-card"]')].find(
+      (卡) => 取文本(卡.querySelector('[data-slot="memory-confirm-title"]')) === "第二条提议",
+    )!
+    卡乙.querySelector<HTMLButtonElement>('[data-slot="memory-confirm-confirm"]')!.click()
+    await 等到(() => 宿主.querySelector('[data-slot="memory-conflict-card"]') !== null)
+
+    const 卡甲刷新后 = 某轮(宿主, "usr_1").querySelector('[data-slot="memory-confirm-card"]')
+    expect(卡甲刷新后 === 卡甲).toBe(true)
+    expect(取文本(卡甲.querySelector('[data-slot="memory-confirm-expand"]'))).toBe("收起")
   })
 
   test("读取失败：卡片区域显示「读取失败」，不显示 0 / 没有新提醒，会话照常可输入", async () => {
@@ -4517,6 +4734,7 @@ describe("SessionPanel 轻量生效提示挂载（T010 / C-INJ-7 / FR-041）", (
       {
         onOpenMemoryEntry: (entryId) => 查看.push(entryId),
         记忆偏好接口: {
+          read: async () => ({}),
           write: async (key, value) => {
             偏好写入.push([key, value])
             return true
@@ -4542,6 +4760,7 @@ describe("SessionPanel 轻量生效提示挂载（T010 / C-INJ-7 / FR-041）", (
       {
         onOpenMemoryEntry: (entryId) => 查看.push(entryId),
         记忆偏好接口: {
+          read: async () => ({}),
           write: async (key, value) => {
             偏好写入.push([key, value])
             return true
@@ -4554,5 +4773,130 @@ describe("SessionPanel 轻量生效提示挂载（T010 / C-INJ-7 / FR-041）", (
     await 等到(() => 静音宿主.querySelector('[data-slot="memory-apply-hint"]') === null)
     expect(偏好写入).toEqual([["personalMemory.applyHint", "off"]])
     expect(历史快照(data)).toBe(前)
+  })
+
+  test("挂载读取账号偏好：applyHint=off 时隐藏提示；读取不到则默认显示", async () => {
+    const data = 造记忆对话({
+      ast_2: {
+        oh_personal_memory: {
+          applyHints: [
+            {
+              entryId: "pm_apply_pref01",
+              kind: "preference",
+              title: "结论先行",
+              shown: true,
+              at: "2026-12-21T09:00:00.000Z",
+            },
+          ],
+        },
+      },
+    })
+    let 读取次数 = 0
+    const 关者 = 摆记忆右栏(data, 造记忆接口(), {
+      记忆偏好接口: {
+        read: async () => {
+          读取次数 += 1
+          return { "personalMemory.applyHint": "off" }
+        },
+        write: async () => true,
+      },
+    })
+    await 等到(() => 读取次数 === 1)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(关者.querySelector('[data-slot="memory-apply-hint"]') === null).toBe(true)
+
+    const 开者 = 摆记忆右栏(data, 造记忆接口(), {
+      记忆偏好接口: {
+        read: async () => undefined,
+        write: async () => true,
+      },
+    })
+    await 等到(() => 开者.querySelector('[data-slot="memory-apply-hint"]') !== null)
+    expect(取文本(开者.querySelector('[data-slot="memory-apply-hint-line"]'))).toBe("已按你的偏好：结论先行")
+  })
+
+  test("刷新后未变化的生效提示复用同一 DOM 节点与本会话停用态（<For> 对象身份稳定）", async () => {
+    const 提示元 = (entryId: string, title: string) => ({
+      entryId,
+      kind: "preference",
+      title,
+      shown: true,
+      at: "2026-12-21T09:00:00.000Z",
+    })
+    const [数据, 改数据] = createStore<SessionPanelData>(
+      造记忆对话({
+        ast_2: { oh_personal_memory: { applyHints: [提示元("pm_keep_stable", "结论先行")] } },
+      }),
+    )
+    const 宿主 = 挂(() =>
+      原语环境(() => (
+        <SessionPanel
+          data={数据}
+          directory="/tmp/openhive-test"
+          sessionID="ses_1"
+          projection={空投影}
+          斜杠内建命令={{ 选项: () => [], 执行: () => {} }}
+          模型控件={<button data-probe="模型控件">右栏这一颗</button>}
+          showReasoningSummaries={false}
+          记忆接口={造记忆接口({
+            disableEntry: async () => ({ kind: "ok", value: {} as never }),
+          })}
+        />
+      )),
+    )
+
+    await 等到(() => 宿主.querySelector('[data-slot="memory-apply-hint"]') !== null)
+    const 原提示 = 宿主.querySelector('[data-slot="memory-apply-hint"]')!
+    宿主.querySelector<HTMLButtonElement>('[data-slot="memory-apply-hint-disable"]')!.click()
+    await 等到(() => 宿主.querySelector('[data-slot="memory-apply-hint-status"]') !== null)
+    expect(取文本(宿主.querySelector('[data-slot="memory-apply-hint-status"]'))).toBe("已停用")
+
+    改数据("message", "ses_1", (旧) =>
+      旧.map((消息) =>
+        消息.id === "ast_2"
+          ? ({
+              ...消息,
+              metadata: {
+                oh_personal_memory: {
+                  applyHints: [
+                    提示元("pm_keep_stable", "结论先行"),
+                    提示元("pm_second_hint", "数字标注来源"),
+                  ],
+                },
+              },
+            } as unknown as Message)
+          : 消息,
+      ),
+    )
+    await 等到(() => 宿主.querySelectorAll('[data-slot="memory-apply-hint"]').length === 2)
+
+    expect(宿主.querySelector('[data-slot="memory-apply-hint"]') === 原提示).toBe(true)
+    expect(取文本(原提示.querySelector('[data-slot="memory-apply-hint-status"]'))).toBe("已停用")
+  })
+
+  test("确认/拒绝/处理成功后刷新右栏提醒入口计数（共享刷新触发）", async () => {
+    const data = 造记忆对话()
+    const 提议 = 提议夹具()
+    let 告警次数 = 0
+    const api = 造记忆接口({
+      listPending: async () => ({ kind: "ok", value: { pending: [提议], pendingCount: 1, tidyHint: false } }),
+      confirmPending: async () => ({ kind: "ok", value: { state: "confirmed", entryId: "pm_alert_secret01" } }),
+      alerts: async () => {
+        告警次数 += 1
+        return { kind: "ok", value: { pendingCount: 告警次数 === 1 ? 1 : 0 } }
+      },
+    })
+    const 宿主 = 摆记忆右栏(data, api)
+    const 告警宿主 = 挂(() => <MemoryAlertEntryConnected api={api} />)
+
+    await 等到(() => 告警宿主.querySelector('[data-slot="memory-alert-pending"]') !== null)
+    await 等到(() => 宿主.querySelector('[data-slot="memory-confirm-confirm"]') !== null)
+    const 初次告警 = 告警次数
+    宿主.querySelector<HTMLButtonElement>('[data-slot="memory-confirm-confirm"]')!.click()
+    await 等到(() => 宿主.querySelector('[data-slot="memory-session-status"]') !== null)
+    await 等到(() => 告警次数 > 初次告警)
+    await 等到(() => 取文本(告警宿主.querySelector('[data-slot="memory-alert-entry"]')) === "没有新提醒")
+    expect(告警次数).toBe(初次告警 + 1)
   })
 })

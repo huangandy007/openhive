@@ -14,6 +14,7 @@ import { render } from "solid-js/web"
 import type { WorkspaceEntryProps } from "@/workspace/workspace-entry"
 import { 订阅会话输入 } from "@/ai-session/send-to-session"
 import { 冲突文件版本, 记冲突文件变化 } from "@/project/conflict-file"
+import { setCurrentProject } from "@/project/current-project"
 
 let 当前路径 = "/server/s1/session/sess-a"
 const 导航记录: string[] = []
@@ -29,7 +30,13 @@ let 顶栏捕获: { onOpenMemory?: () => void } | undefined
 let 右栏捕获:
   | {
       onOpenMemoryPending?: () => void
+      onOpenMemoryEntry?: (entryId: string) => void
       memoryApi?: unknown
+      memoryScopeOptions?: () => readonly { value: string; label: string }[]
+      memoryPreferences?: {
+        read?: () => Promise<Record<string, string> | undefined>
+        write?: (key: string, value: string) => unknown
+      }
     }
   | undefined
 let NewLayout: Component<ParentProps>
@@ -60,7 +67,16 @@ beforeAll(async () => {
     createPreferencesApi: () => ({ read: async () => ({}), write: () => {} }),
   }))
   mock.module("@/ai-session/ai-session-slot", () => ({
-    AiSessionSlot: (props: { onOpenMemoryPending?: () => void; memoryApi?: unknown }) => {
+    AiSessionSlot: (props: {
+      onOpenMemoryPending?: () => void
+      onOpenMemoryEntry?: (entryId: string) => void
+      memoryApi?: unknown
+      memoryScopeOptions?: () => readonly { value: string; label: string }[]
+      memoryPreferences?: {
+        read?: () => Promise<Record<string, string> | undefined>
+        write?: (key: string, value: string) => unknown
+      }
+    }) => {
       右栏捕获 = props
       return null
     },
@@ -130,6 +146,7 @@ afterEach(() => {
   顶栏捕获 = undefined
   右栏捕获 = undefined
   监听调用.length = 0
+  setCurrentProject(undefined)
 })
 
 function 挂布局() {
@@ -213,5 +230,44 @@ describe("NewLayout 生产装配 · 冲突接线（FR-034、FR-045、FR-047）",
     expect(typeof 捕获?.memoryApi?.listEntries).toBe("function")
     expect(typeof 捕获?.memoryApi?.createEntry).toBe("function")
     expect(typeof 捕获?.memoryApi?.updateEntry).toBe("function")
+  })
+
+  test("「我的记忆」装配（027 T010 修复轮 1）：作用域选项随当前项目变化，偏好接口真实注入", () => {
+    挂布局()
+    捕获?.right?.()
+    expect(typeof 右栏捕获?.memoryScopeOptions).toBe("function")
+    expect(右栏捕获!.memoryScopeOptions!()).toEqual([{ value: "global", label: "全局（所有项目）" }])
+
+    setCurrentProject({ id: "p-77", name: "甲项目" })
+    expect(右栏捕获!.memoryScopeOptions!()).toEqual([
+      { value: "global", label: "全局（所有项目）" },
+      { value: "project:p-77", label: "具体项目" },
+    ])
+    expect(typeof 右栏捕获?.memoryPreferences?.read).toBe("function")
+    expect(typeof 右栏捕获?.memoryPreferences?.write).toBe("function")
+  })
+
+  test("「我的记忆」装配（027 T010 修复轮 1）：查看条目带 entryId 跳转，消费后清信号；再次入口清旧焦点", () => {
+    挂布局()
+    捕获?.right?.()
+    expect(typeof 右栏捕获?.onOpenMemoryEntry).toBe("function")
+
+    右栏捕获!.onOpenMemoryEntry!("pm_focus_1")
+    expect(捕获?.openMemory).toBe(true)
+    expect(捕获?.openMemoryEntry).toBe("pm_focus_1")
+
+    捕获?.onMemoryEntryOpened?.()
+    expect(捕获?.openMemoryEntry === null).toBe(true)
+
+    // 下一次从顶栏打开「我的记忆」必须清掉遗留焦点（不能再次高亮旧条目）。
+    右栏捕获!.onOpenMemoryEntry!("pm_focus_2")
+    顶栏捕获!.onOpenMemory!()
+    expect(捕获?.openMemoryEntry === null).toBe(true)
+
+    // 从提醒进入待确认区同样不带旧焦点。
+    右栏捕获!.onOpenMemoryEntry!("pm_focus_3")
+    右栏捕获!.onOpenMemoryPending!()
+    expect(捕获?.openMemoryEntry === null).toBe(true)
+    expect(捕获?.openMemoryPending).toBe(true)
   })
 })
