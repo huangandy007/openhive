@@ -45,7 +45,7 @@ import {
   type PersonalMemoryMutationOptions,
 } from "./proposal-support"
 import { personalMemoryPaths, proposalPath } from "./paths"
-import { resolveStorageDeps } from "./storage"
+import { resolveStorageDeps, errorCodeOf } from "./storage"
 import {
   entryPathsForId,
   FileJournal,
@@ -67,6 +67,8 @@ export interface ProposalServiceOptions extends PersonalMemoryMutationOptions {
   readonly judge?: PersonalMemoryJudge
   /** 当前项目/会话已知专名（只做本地确定性比对，不入库、不回显）。 */
   readonly knownNames?: readonly string[]
+  /** 取消检查：写入前/写入后检查，取消时清理已写入的提议文件且不写审计。 */
+  readonly isCancelled?: () => boolean
 }
 
 export interface CreateProposalInput {
@@ -333,6 +335,8 @@ export async function createProposal(
   options: ProposalServiceOptions = {},
 ): Promise<CreateProposalResult> {
   return withProposalMutationLock(root, userId, async () => {
+    const cancelled = (): boolean => options.isCancelled?.() === true
+    if (cancelled()) return domainFailure("cancelled", "已取消")
     const parsed = parseProposalFields(input, options)
     if (!parsed.ok) return parsed
     const proposal = parsed.proposal
@@ -355,8 +359,24 @@ export async function createProposal(
     if (listed.proposals.some((item) => item.id === proposal.id)) {
       return domainFailure("conflict", "提议编号已存在", { field: "id" })
     }
+    if (cancelled()) return domainFailure("cancelled", "已取消")
     const written = await writeProposalRecord(root, userId, proposal, storeOptionsFrom(options))
     if (!written.ok) return domainFailure("write_failed", written.message)
+
+    // 写入期间被取消：删除刚落盘的提议文件，不写审计，避免取消后残留提议。
+    if (cancelled()) {
+      const deps = resolveStorageDeps(options.deps)
+      const log = options.log ?? deps.log
+      try {
+        await deps.removeFile(proposalPath(root, userId, proposal.id))
+      } catch (error) {
+        log("[personal-memory] 取消后清理提议文件失败", {
+          error_code: errorCodeOf(error) ?? "unknown",
+        })
+        return domainFailure("write_failed", "已取消，但清理未完成，请稍后再试")
+      }
+      return domainFailure("cancelled", "已取消")
+    }
 
     await emitAudit(options, (base) =>
       buildProposeAuditEvent({

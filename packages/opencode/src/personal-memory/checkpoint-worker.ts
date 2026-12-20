@@ -962,6 +962,7 @@ export function createCheckpointWorker(
           dedupeStates: WORKER_DEDUPE_STATES,
           validateBeforeCount: true,
           isCancelled: aborted,
+          ...(signal !== undefined ? { signal } : {}),
           loadGateContext: async () => ({ knownNames, judge }),
           loadAudit: async () => audit,
         })

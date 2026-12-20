@@ -209,6 +209,8 @@ export interface NonFactGateInput extends DeterministicScanInput {
   readonly title: string
   readonly body: string
   readonly kind?: JudgeInput["kind"]
+  /** 取消/超时信号：透传给判定器以 abort 底层模型调用。 */
+  readonly signal?: AbortSignal
 }
 
 export interface WriteNonFactGateInput extends NonFactGateInput {
@@ -260,6 +262,7 @@ export async function checkWriteNonFactGate(
       body: input.body,
       ...(input.kind !== undefined ? { kind: input.kind } : {}),
       ...(input.knownNames !== undefined ? { knownNames: [...input.knownNames] } : {}),
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
     })
   } catch (error) {
     return {

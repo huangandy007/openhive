@@ -454,4 +454,108 @@ describe("judge-ai · 模型判定适配器（FR-012）", () => {
     expect(delay).toBe(500)
     expect(cancelled).toBe(true)
   })
+
+  test("FR-012 判定超时立即 abort 底层模型调用信号", async () => {
+    let received: AbortSignal | undefined
+    let trigger: (() => void) | undefined
+    const judge = createAiJudge(
+      () => async (input) => {
+        received = input.signal
+        return await new Promise((_, reject) => {
+          input.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")))
+        })
+      },
+      {
+        scheduleTimeout: (callback) => {
+          trigger = callback
+          return () => {}
+        },
+      },
+    )
+    const pending = judge.classify(INPUT)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(received !== undefined).toBe(true)
+    expect(received?.aborted).toBe(false)
+    trigger?.()
+    expect(await pending).toEqual({ nonFact: "blocked", reason: JUDGE_TIMEOUT_REASON })
+    expect(received?.aborted).toBe(true)
+  })
+
+  test("FR-012 外部取消进行中的判定：立即 abort 底层调用并快速返回 blocked", async () => {
+    let received: AbortSignal | undefined
+    let startedResolve: (() => void) | undefined
+    const started = new Promise<void>((resolve) => {
+      startedResolve = resolve
+    })
+    const judge = createAiJudge(() => async (input) => {
+      received = input.signal
+      startedResolve?.()
+      return await new Promise((_, reject) => {
+        input.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")))
+      })
+    })
+    const controller = new AbortController()
+    const pending = judge.classify({ ...INPUT, signal: controller.signal })
+    await started
+    expect(received?.aborted).toBe(false)
+    controller.abort()
+    expect(await pending).toEqual({ nonFact: "blocked", reason: JUDGE_ERROR_REASON })
+    expect(received?.aborted).toBe(true)
+  })
+
+  test("FR-012 已取消的 signal 不再启动 factory/底层模型调用", async () => {
+    let factoryCalls = 0
+    let callCalls = 0
+    const judge = createAiJudge(() => {
+      factoryCalls += 1
+      return async () => {
+        callCalls += 1
+        return { nonFact: "pass", modelFact: false, threeQuestions: THREE_ALL_TRUE }
+      }
+    })
+    const controller = new AbortController()
+    controller.abort()
+    expect(await judge.classify({ ...INPUT, signal: controller.signal })).toEqual({
+      nonFact: "blocked",
+      reason: JUDGE_ERROR_REASON,
+    })
+    expect(factoryCalls).toBe(0)
+    expect(callCalls).toBe(0)
+  })
+
+  test("FR-012 createJudgeModelCall 将 signal 透传进底层 generateObject abortSignal 并随取消中止", async () => {
+    let captured: AbortSignal | undefined
+    const model = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        captured = options.abortSignal
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                nonFact: "pass",
+                modelFact: false,
+                threeQuestions: THREE_ALL_TRUE,
+              }),
+            },
+          ],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: {
+            inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+            outputTokens: { total: 1, text: 1, reasoning: 0 },
+          },
+          warnings: [],
+        } satisfies LanguageModelV3GenerateResult
+      },
+    })
+    const controller = new AbortController()
+    const call = createJudgeModelCall(model)
+    const result = await call({ 系统: "系统", 用户: "用户", signal: controller.signal })
+    expect(captured !== undefined).toBe(true)
+    expect(captured?.aborted).toBe(false)
+    controller.abort()
+    expect(captured?.aborted).toBe(true)
+    expect((result as { nonFact?: unknown }).nonFact).toBe("pass")
+  })
 })

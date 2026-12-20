@@ -59,6 +59,7 @@ export type DomainErrorCode =
   | "confirm_required"
   | "read_failed"
   | "write_failed"
+  | "cancelled"
 
 export interface DomainFailure {
   readonly ok: false

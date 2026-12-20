@@ -18,7 +18,7 @@ import type { DatabaseConnectionRouting } from "@opencode-ai/core/database/conne
 import type { PersonalMemoryAuditOptions } from "./audit-adapter"
 import type { PersonalMemoryConfig } from "./constants"
 import { evaluateNonFactGate, validateProposalGateFields } from "./gates"
-import { isEntryId } from "./paths"
+import { isEntryId, proposalPath } from "./paths"
 import {
   computeProposalFingerprint,
   DEDUPE_MESSAGE,
@@ -38,7 +38,7 @@ import {
   type PersonalMemorySessionState,
   type SessionStateStore,
 } from "./session-state"
-import type { LogFn, StorageDeps } from "./storage"
+import { errorCodeOf, resolveStorageDeps, type LogFn, type StorageDeps } from "./storage"
 import type {
   CheckResult,
   Confidence,
@@ -90,6 +90,8 @@ export interface ProposeFlowOptions {
   readonly validateBeforeCount?: boolean
   /** 超时/取消检查：返回 true 时在副作用前安全退出。 */
   readonly isCancelled?: () => boolean
+  /** 取消/超时信号：透传到判定器并参与取消检查，中止后不留提议/计次。 */
+  readonly signal?: AbortSignal
 }
 
 type GateFields = Extract<ReturnType<typeof validateProposalGateFields>, { readonly ok: true }>
@@ -120,12 +122,56 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
   const readFailedMessage = options.readFailedMessage ?? READ_FAILED_MESSAGE
   const reject = (code: string, message: string): ProposeFlowResult => ({ kind: "rejected", code, message })
   const cancel = (): ProposeFlowResult => reject("cancelled", "已取消")
-  const cancelled = (): boolean => options.isCancelled?.() === true
+  const cancelled = (): boolean => options.isCancelled?.() === true || options.signal?.aborted === true
   const storeOptions = {
     ...(options.deps !== undefined ? { deps: options.deps } : {}),
     ...(options.log !== undefined ? { log: options.log } : {}),
   }
   const dedupeStates = options.dedupeStates ?? (["rejected", "confirmed"] as const)
+  let countIncremented = false
+  const incrementCalls = async (): Promise<PersonalMemorySessionState> => {
+    const next = await Effect.runPromise(
+      updatePersonalMemorySessionState(
+        options.sessionID,
+        (state) => ({ ...state, proposeCalls: state.proposeCalls + 1 }),
+        sessionOptions,
+      ),
+    )
+    countIncremented = true
+    return next
+  }
+  const compensateCall = async (): Promise<void> => {
+    if (!countIncremented) return
+    countIncremented = false
+    try {
+      await Effect.runPromise(
+        updatePersonalMemorySessionState(
+          options.sessionID,
+          (state) => ({ ...state, proposeCalls: Math.max(0, state.proposeCalls - 1) }),
+          sessionOptions,
+        ),
+      )
+    } catch (error) {
+      options.log?.("[personal-memory] 取消后回滚提议计次失败", {
+        error_code: errorCodeOf(error) ?? "unknown",
+      })
+    }
+  }
+  const cancelAfterCount = async (): Promise<ProposeFlowResult> => {
+    await compensateCall()
+    return cancel()
+  }
+  const cleanupProposal = async (proposalId: string): Promise<void> => {
+    const deps = resolveStorageDeps(options.deps)
+    const log = options.log ?? deps.log
+    try {
+      await deps.removeFile(proposalPath(options.root, options.userId, proposalId))
+    } catch (error) {
+      log("[personal-memory] 取消后清理提议文件失败", {
+        error_code: errorCodeOf(error) ?? "unknown",
+      })
+    }
+  }
 
   if (cancelled()) return cancel()
 
@@ -255,31 +301,28 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
     const checked = await validate()
     if (!checked.ok) return checked.result
     if (cancelled()) return cancel()
-    stateAfter = await Effect.runPromise(
-      updatePersonalMemorySessionState(
-        options.sessionID,
-        (state) => ({ ...state, proposeCalls: state.proposeCalls + 1 }),
-        sessionOptions,
-      ),
-    )
-    if (cancelled()) return cancel()
+    stateAfter = await incrementCalls()
+    if (cancelled()) return await cancelAfterCount()
     const deduped = await checkDedupe()
-    if (deduped !== null) return deduped
+    if (deduped !== null) {
+      if (cancelled()) return await cancelAfterCount()
+      return deduped
+    }
     validated = checked.value
   } else {
-    stateAfter = await Effect.runPromise(
-      updatePersonalMemorySessionState(
-        options.sessionID,
-        (state) => ({ ...state, proposeCalls: state.proposeCalls + 1 }),
-        sessionOptions,
-      ),
-    )
-    if (cancelled()) return cancel()
+    stateAfter = await incrementCalls()
+    if (cancelled()) return await cancelAfterCount()
     // ② fingerprint 去重（本次调用次数已计入）。
     const deduped = await checkDedupe()
-    if (deduped !== null) return deduped
+    if (deduped !== null) {
+      if (cancelled()) return await cancelAfterCount()
+      return deduped
+    }
     const checked = await validate()
-    if (!checked.ok) return checked.result
+    if (!checked.ok) {
+      if (cancelled()) return await cancelAfterCount()
+      return checked.result
+    }
     validated = checked.value
   }
 
@@ -287,7 +330,7 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
 
   // ④ 非事实闸：确定性事实命中直接拒绝（不调 judge）；模型判定异常/不合法 fail-closed。
   const gateContext = await options.loadGateContext()
-  if (cancelled()) return cancel()
+  if (cancelled()) return await cancelAfterCount()
   const checkResult: CheckResult = await evaluateNonFactGate(
     {
       title: content.title,
@@ -297,10 +340,11 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
       applicable_when: gateFields.applicable_when,
       not_applicable_when: gateFields.not_applicable_when,
       knownNames: gateContext.knownNames,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
     },
     gateContext.judge,
   )
-  if (cancelled()) return cancel()
+  if (cancelled()) return await cancelAfterCount()
   if (checkResult.nonFact === "blocked") {
     return reject("non_fact_blocked", NON_FACT_BLOCKED_MESSAGE)
   }
@@ -309,7 +353,7 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
   //    一律由平台补齐，忽略输入同名字段。
   const preApproved = options.preApproved ?? stateAfter.rememberActive === true
   const audit = options.loadAudit !== undefined ? await options.loadAudit() : undefined
-  if (cancelled()) return cancel()
+  if (cancelled()) return await cancelAfterCount()
   const created = await createProposal(
     options.root,
     options.userId,
@@ -339,9 +383,15 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
       ...(options.log !== undefined ? { log: options.log } : {}),
       ...(audit !== undefined ? { audit } : {}),
       dedupeStates,
+      isCancelled: cancelled,
     },
   )
   if (!created.ok) {
+    if (created.code === "cancelled") return await cancelAfterCount()
+    if (cancelled()) {
+      await compensateCall()
+      return reject(created.code, created.message)
+    }
     if (created.code === "non_fact_blocked") {
       return reject("non_fact_blocked", NON_FACT_BLOCKED_MESSAGE)
     }
@@ -350,7 +400,12 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
     return reject(created.code, created.message)
   }
   if (created.deduped) {
+    if (cancelled()) return await cancelAfterCount()
     return { kind: "deduped", state: created.state, message: DEDUPE_MESSAGE }
+  }
+  if (cancelled()) {
+    await cleanupProposal(created.proposal_id)
+    return await cancelAfterCount()
   }
 
   // ⑥ 弹卡公式单一出处；仅当 cardsShown 实际增加时写回会话状态。
@@ -361,7 +416,7 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
     rejectStreak: stateAfter.rejectStreak,
     cardsPerSession: options.config.cardsPerSession,
   })
-  if (!cancelled() && decision.cardsShownAfter > stateAfter.cardsShown) {
+  if (decision.cardsShownAfter > stateAfter.cardsShown) {
     await Effect.runPromise(
       updatePersonalMemorySessionState(
         options.sessionID,

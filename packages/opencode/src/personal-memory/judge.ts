@@ -71,6 +71,7 @@ function cloneJudgeInput(input: JudgeInput): JudgeInput {
     body: input.body,
     ...(input.kind !== undefined ? { kind: input.kind } : {}),
     ...(input.knownNames !== undefined ? { knownNames: [...input.knownNames] } : {}),
+    ...(input.signal !== undefined ? { signal: input.signal } : {}),
   }
 }
 

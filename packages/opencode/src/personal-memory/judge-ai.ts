@@ -15,6 +15,7 @@ import { 建调用模型, 单片超时ms } from "../server/openhive/case-extract
 import { isPersonalMemoryKind, KIND_LABELS } from "./constants"
 import { sanitizeJudgeReason } from "./gates"
 import {
+  JUDGE_ERROR_REASON,
   JUDGE_INVALID_OUTPUT_REASON,
   JUDGE_UNAVAILABLE_REASON,
   judgeFailureReason,
@@ -28,6 +29,8 @@ export const JUDGE_TIMEOUT_MS = 单片超时ms
 export type JudgeModelCall = (input: {
   readonly 系统: string
   readonly 用户: string
+  /** 取消/超时信号：透传到 `建调用模型` 的 `abortSignal`，立即中止底层模型请求。 */
+  readonly signal?: AbortSignal
 }) => Promise<unknown>
 
 export type JudgeModelCallFactory = () =>
@@ -50,6 +53,14 @@ export class JudgeTimeoutError extends Error {
   constructor() {
     super("judge timeout")
     this.name = "JudgeTimeoutError"
+  }
+}
+
+/** 外部取消触发的固定错误（映射到 fail-closed 原因，不回显正文）。 */
+export class JudgeAbortError extends Error {
+  constructor() {
+    super("judge aborted")
+    this.name = "AbortError"
   }
 }
 
@@ -96,7 +107,12 @@ function buildUserPrompt(input: JudgeInput): string {
 /** 用既有模型出口构造一次结构化的判定调用（不联网直到被调用）。 */
 export function createJudgeModelCall(model: LanguageModel): JudgeModelCall {
   const 调用 = 建调用模型(model, { 结构: 判定输出, 系统后缀: 判定要求 })
-  return async (input) => await 调用(input)
+  return async (input) =>
+    await 调用({
+      系统: input.系统,
+      用户: input.用户,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+    })
 }
 
 function defaultScheduleTimeout(callback: () => void, delayMs: number): () => void {
@@ -129,24 +145,42 @@ export function createAiJudge(
 
   return {
     async classify(input: JudgeInput): Promise<JudgeVerdict> {
+      // 已取消的请求不再启动工厂/底层模型调用。
+      if (input.signal?.aborted === true) return blockedVerdict(JUDGE_ERROR_REASON)
+      const controller = new AbortController()
       let cancelTimeout: (() => void) | undefined
+      let onExternalAbort: (() => void) | undefined
       try {
-        let rejectTimeout: ((error: unknown) => void) | undefined
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          rejectTimeout = reject
+        // 超时与外部取消共用一个 AbortController：任一触发都立即中止底层模型调用，
+        // 并用 race 尽快返回 fail-closed（不等待底层 promise 自行结束）。
+        const racePromise = new Promise<never>((_, reject) => {
           cancelTimeout = schedule(() => {
-            rejectTimeout?.(new JudgeTimeoutError())
+            controller.abort()
+            reject(new JudgeTimeoutError())
           }, timeoutMs)
+          if (input.signal !== undefined) {
+            onExternalAbort = () => {
+              controller.abort()
+              reject(new JudgeAbortError())
+            }
+            if (input.signal.aborted) {
+              onExternalAbort()
+              return
+            }
+            input.signal.addEventListener("abort", onExternalAbort, { once: true })
+          }
         })
         const work = (async (): Promise<unknown> => {
           const call = await factory()
           if (call === undefined) return NO_MODEL
+          if (controller.signal.aborted) return NO_MODEL
           return await call({
             系统: 判定系统提示,
             用户: buildUserPrompt(input),
+            signal: controller.signal,
           })
         })()
-        const raw: unknown = await Promise.race([work, timeoutPromise])
+        const raw: unknown = await Promise.race([work, racePromise])
         if (raw === NO_MODEL) return blockedVerdict(JUDGE_UNAVAILABLE_REASON)
         const normalized = normalizeJudgeVerdict(raw)
         if (normalized === null || normalized.threeQuestions === undefined) {
@@ -164,6 +198,9 @@ export function createAiJudge(
         return failureVerdict(error)
       } finally {
         cancelTimeout?.()
+        if (input.signal !== undefined && onExternalAbort !== undefined) {
+          input.signal.removeEventListener("abort", onExternalAbort)
+        }
       }
     },
   }

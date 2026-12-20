@@ -568,6 +568,7 @@ export function createPersonalMemoryTools(options: PersonalMemoryToolOptions = {
                 input: args,
                 env: execution.env,
                 config,
+                signal: ctx.abort,
                 ...(options.deps !== undefined ? { deps: options.deps } : {}),
                 ...(options.now !== undefined ? { now: options.now } : {}),
                 ...(options.log !== undefined ? { log: options.log } : {}),
