@@ -314,6 +314,15 @@ function withEntriesLock<T>(root: string, userId: string, task: () => Promise<T>
   return withPathLock(entriesLockKey(root, userId), task)
 }
 
+/** 供冲突处理等跨模块编排持有条目写锁（与 entries 写入同一把锁，避免并发改写被覆盖）。 */
+export function withEntriesMutationLock<T>(
+  root: string,
+  userId: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  return withEntriesLock(root, userId, task)
+}
+
 function storeOptions(options: EntryServiceOptions): IndexStoreOptions {
   return {
     ...(options.deps !== undefined ? { deps: options.deps } : {}),

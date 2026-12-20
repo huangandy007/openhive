@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtemp, readFile, rename, rm, stat } from "node:fs/promises"
+import { mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Audit } from "@opencode-ai/auth/audit"
@@ -9,6 +9,7 @@ import {
   corroboratingSourcesOf,
 } from "../../src/personal-memory/actions"
 import { createEntry } from "../../src/personal-memory/entries"
+import { normalizeEntry, serializeEntry } from "../../src/personal-memory/frontmatter"
 import { confirmProposal, createProposal, readProposal } from "../../src/personal-memory/proposals"
 import {
   archiveEntryPath,
@@ -16,6 +17,7 @@ import {
   personalMemoryPaths,
   proposalPath,
 } from "../../src/personal-memory/paths"
+import { isPlainRecord } from "../../src/personal-memory/proposal-store"
 import { readEntry } from "../../src/personal-memory/storage"
 import type { Entry, Proposal } from "../../src/personal-memory/types"
 
@@ -23,7 +25,6 @@ const USER_ID = "u_t005_actions"
 const T0 = "2026-12-20T11:00:00Z"
 const T1 = "2026-12-20T11:01:00Z"
 const T2 = "2026-12-20T11:02:00Z"
-const T3 = "2026-12-20T11:03:00Z"
 const tempDirs: string[] = []
 
 async function tempDir(): Promise<string> {
@@ -32,12 +33,17 @@ async function tempDir(): Promise<string> {
   return dir
 }
 
+function errorCode(error: unknown): unknown {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined
+  return error.code
+}
+
 async function exists(path: string): Promise<boolean> {
   try {
     await stat(path)
     return true
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
+    const code = errorCode(error)
     if (code === "ENOENT") return false
     throw error
   }
@@ -47,10 +53,21 @@ async function readBytes(path: string): Promise<string | null> {
   try {
     return await readFile(path, "utf8")
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
+    const code = errorCode(error)
     if (code === "ENOENT") return null
     throw error
   }
+}
+
+async function readJsonRecord(path: string): Promise<Record<string, unknown>> {
+  const raw: unknown = JSON.parse(await readFile(path, "utf8"))
+  if (!isPlainRecord(raw)) throw new Error(`JSON 不是对象：${path}`)
+  return raw
+}
+
+function recordsOf(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return []
+  return value.filter(isPlainRecord)
 }
 
 function options(now = T0, extra: Record<string, unknown> = {}) {
@@ -203,8 +220,51 @@ describe("FR-016 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () 
     }
     const createEvents = ctx.events.filter((event) => event.action === "personal_memory.create")
     expect(createEvents.length).toBe(1)
-    expect(createEvents[0]!.targetId).toBe("pm_aaaaaaaaaaaa")
-    expect(createEvents[0]!.detail?.source_type).toBe("conversation")
+    expect(createEvents[0].targetId).toBe("pm_aaaaaaaaaaaa")
+    expect(createEvents[0].detail?.source_type).toBe("conversation")
+  })
+
+  test("无 decidedBy 且无审计操作人时 confirmed_by 回退 userId（本人确认）", async () => {
+    const root = await tempDir()
+    const proposal = await seedProposal(root, "pr_aaaaaaaaaaaa")
+    const applied = await applyProposalAction(root, USER_ID, proposal, {
+      ...options(T1),
+      newEntryId: "pm_aaaaaaaaaaaa",
+    })
+    expect(applied.ok).toBe(true)
+    const read = await readEntry(root, USER_ID, "preference", "pm_aaaaaaaaaaaa")
+    expect(read.status).toBe("ok")
+    if (read.status === "ok") expect(read.entry.confirmed_by).toBe(USER_ID)
+  })
+
+  test("CORROBORATE 遇损坏的 corroborating_sources 拒绝覆盖并返回 read_failed", async () => {
+    const root = await tempDir()
+    const ctx = auditContext()
+    const target = await seedEntry(root, "pm_aaaaaaaaaaaa")
+    const targetFile = entryPath(root, USER_ID, "preference", "pm_aaaaaaaaaaaa")
+    const corrupted = normalizeEntry({
+      ...target,
+      extra: { [CORROBORATING_SOURCES_KEY]: "{not-json" },
+    })
+    await writeFile(targetFile, serializeEntry(corrupted), "utf8")
+    const bytesBefore = await readFile(targetFile, "utf8")
+    const proposal = await seedProposal(root, "pr_bbbbbbbbbbbb", {
+      action: "corroborate",
+      kind_reason: "会话中再次出现同一偏好",
+      target_entry_id: "pm_aaaaaaaaaaaa",
+      title: "结论先行",
+      body: "先给结论，再给依据。",
+      source: { type: "conversation", ref: "ses_new_002" },
+    })
+    const applied = await applyProposalAction(root, USER_ID, proposal, {
+      ...options(T1),
+      audit: ctx.audit,
+      newEntryId: "pm_bbbbbbbbbbbb",
+    })
+    expect(applied.ok).toBe(false)
+    if (!applied.ok) expect(applied.code).toBe("read_failed")
+    expect(await readFile(targetFile, "utf8")).toBe(bytesBefore)
+    expect(ctx.events.length).toBe(0)
   })
 
   test("CORROBORATE 仅追加去重来源，正文/标题/主来源不变，updated_at 更新并写 update 审计", async () => {
@@ -252,7 +312,8 @@ describe("FR-016 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () 
       expect(sources[1]).toEqual({ type: "conversation", ref: "ses_new_002" })
       const rawExtra = entry.extra?.[CORROBORATING_SOURCES_KEY]
       expect(typeof rawExtra).toBe("string")
-      expect(JSON.parse(rawExtra as string)).toEqual([{ type: "conversation", ref: "ses_new_002" }])
+      if (typeof rawExtra !== "string") throw new Error("预期存在佐证来源 JSON")
+      expect(JSON.parse(rawExtra)).toEqual([{ type: "conversation", ref: "ses_new_002" }])
     }
     const afterText = await readFile(targetFile, "utf8")
     expect(afterText.includes("旧正文内容。")).toBe(true)
@@ -260,9 +321,9 @@ describe("FR-016 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () 
 
     const updateEvents = ctx.events.filter((event) => event.action === "personal_memory.update")
     expect(updateEvents.length).toBe(1)
-    expect(updateEvents[0]!.targetId).toBe("pm_aaaaaaaaaaaa")
-    expect(updateEvents[0]!.detail?.change_type).toBe("edit")
-    expect(Object.keys(updateEvents[0]!.detail ?? {}).sort()).toEqual(["change_type", "kind", "scope"])
+    expect(updateEvents[0].targetId).toBe("pm_aaaaaaaaaaaa")
+    expect(updateEvents[0].detail?.change_type).toBe("edit")
+    expect(Object.keys(updateEvents[0].detail ?? {}).sort()).toEqual(["change_type", "kind", "scope"])
     expect(JSON.stringify(updateEvents[0]).includes("旧正文内容")).toBe(false)
 
     // 同一来源再次佐证去重，不重复追加
@@ -332,9 +393,9 @@ describe("FR-016 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () 
     }
     const updateEvents = ctx.events.filter((event) => event.action === "personal_memory.update")
     expect(updateEvents.length).toBe(1)
-    expect(updateEvents[0]!.targetId).toBe("pm_bbbbbbbbbbbb")
-    expect(updateEvents[0]!.detail?.change_type).toBe("refine")
-    expect(updateEvents[0]!.detail?.supersedes).toBe("pm_aaaaaaaaaaaa")
+    expect(updateEvents[0].targetId).toBe("pm_bbbbbbbbbbbb")
+    expect(updateEvents[0].detail?.change_type).toBe("refine")
+    expect(updateEvents[0].detail?.supersedes).toBe("pm_aaaaaaaaaaaa")
   })
 
   test("CORRECT 只创建冲突记录，绝不改旧条目、不归档、不建新条目；重复确认幂等返回同一 conflict_id", async () => {
@@ -378,13 +439,11 @@ describe("FR-016 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () 
     expect(await exists(entryPath(root, USER_ID, "preference", "pm_cccccccccccc"))).toBe(false)
 
     const paths = personalMemoryPaths(root, USER_ID)
-    const conflictFile = JSON.parse(await readFile(paths.conflicts, "utf8")) as {
-      version: number
-      conflicts: Array<Record<string, unknown>>
-    }
+    const conflictFile = await readJsonRecord(paths.conflicts)
     expect(conflictFile.version).toBe(1)
-    expect(conflictFile.conflicts.length).toBe(1)
-    const conflict = conflictFile.conflicts[0]!
+    const conflicts = recordsOf(conflictFile.conflicts)
+    expect(conflicts.length).toBe(1)
+    const conflict = conflicts[0]
     expect(conflict.id).toBe("cf_aaaaaaaaaaaa")
     expect(conflict.proposal_id).toBe("pr_eeeeeeeeeeee")
     expect(conflict.target_entry_id).toBe("pm_aaaaaaaaaaaa")
@@ -392,7 +451,7 @@ describe("FR-016 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () 
     expect(conflict.body_old_snapshot).toBe("旧规则正文，保持原样。")
     expect(conflict.title_new).toBe("新规则")
     expect(conflict.body_new_snapshot).toBe("新规则正文，先给依据再给结论。")
-    expect(conflict.old_confirmed_at).toBe(target.confirmed_at as string)
+    expect(conflict.old_confirmed_at).toBe(target.confirmed_at)
     expect(conflict.old_usage_count).toBe(0)
     expect(conflict.state).toBe("open")
 
@@ -410,10 +469,8 @@ describe("FR-016 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () 
     })
     expect(again.ok).toBe(true)
     if (again.ok && again.action === "correct") expect(again.conflict_id).toBe("cf_aaaaaaaaaaaa")
-    const conflictAgain = JSON.parse(await readFile(paths.conflicts, "utf8")) as {
-      conflicts: Array<Record<string, unknown>>
-    }
-    expect(conflictAgain.conflicts.length).toBe(1)
+    const conflictAgain = await readJsonRecord(paths.conflicts)
+    expect(recordsOf(conflictAgain.conflicts).length).toBe(1)
     expect(await readFile(oldFile, "utf8")).toBe(oldBytesBefore)
   })
 
@@ -456,8 +513,9 @@ describe("FR-016 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () 
 })
 
 describe("C-API-3 / data-model §3 确认流程与故障回滚", () => {
-  test("确认写提议失败时整体回滚：新条目不落盘、索引回到操作前字节、提议仍为 pending", async () => {
+  test("确认写提议失败时整体回滚：新条目不落盘、索引回到操作前字节、零 create/confirm 审计", async () => {
     const root = await tempDir()
+    const ctx = auditContext()
     const baseline = await seedEntry(root, "pm_000000000001", {
       title: "基线条目",
       body: "基线正文。",
@@ -479,6 +537,7 @@ describe("C-API-3 / data-model §3 确认流程与故障回滚", () => {
       {
         ...options(T1),
         deps: fault.deps,
+        audit: ctx.audit,
         newEntryId: "pm_bbbbbbbbbbbb",
       },
     )
@@ -486,10 +545,11 @@ describe("C-API-3 / data-model §3 确认流程与故障回滚", () => {
     expect(confirmed.ok).toBe(false)
     if (!confirmed.ok) expect(confirmed.code).toBe("write_failed")
 
-    // 新条目被回滚清理，索引与提议文件逐字节还原
+    // 新条目被回滚清理，索引与提议文件逐字节还原，且零审计事件
     expect(await exists(entryPath(root, USER_ID, "preference", "pm_bbbbbbbbbbbb"))).toBe(false)
     expect(await readBytes(paths.index)).toBe(indexBefore)
     expect(await readFile(proposalFile, "utf8")).toBe(proposalBytesBefore)
+    expect(ctx.events.length).toBe(0)
     const read = await readProposal(root, USER_ID, "pr_aaaaaaaaaaaa", options(T1))
     expect(read.ok).toBe(true)
     if (!read.ok) throw new Error("读提议失败")
@@ -497,8 +557,9 @@ describe("C-API-3 / data-model §3 确认流程与故障回滚", () => {
     expect(read.proposal).toEqual(proposalBefore)
   })
 
-  test("REFINE 确认写提议失败时整体回滚：旧条目原样在活跃区、无归档无新条目、索引逐字节还原", async () => {
+  test("REFINE 确认写提议失败时整体回滚：旧条目原样在活跃区、无归档无新条目、索引逐字节还原、零 update/confirm 审计", async () => {
     const root = await tempDir()
+    const ctx = auditContext()
     const target = await seedEntry(root, "pm_aaaaaaaaaaaa", {
       title: "旧偏好",
       body: "旧正文内容。",
@@ -527,6 +588,7 @@ describe("C-API-3 / data-model §3 确认流程与故障回滚", () => {
       {
         ...options(T1),
         deps: fault.deps,
+        audit: ctx.audit,
         newEntryId: "pm_bbbbbbbbbbbb",
       },
     )
@@ -546,6 +608,83 @@ describe("C-API-3 / data-model §3 确认流程与故障回滚", () => {
     }
     expect(await readBytes(paths.index)).toBe(indexBefore)
     expect(await readFile(proposalFile, "utf8")).toBe(proposalBytesBefore)
+    expect(ctx.events.length).toBe(0)
+  })
+
+  test("CORROBORATE 确认写提议失败时整体回滚：条目与索引逐字节还原、零 update/confirm 审计", async () => {
+    const root = await tempDir()
+    const ctx = auditContext()
+    await seedEntry(root, "pm_aaaaaaaaaaaa")
+    const targetFile = entryPath(root, USER_ID, "preference", "pm_aaaaaaaaaaaa")
+    const targetBytes = await readFile(targetFile, "utf8")
+    const paths = personalMemoryPaths(root, USER_ID)
+    const indexBefore = await readBytes(paths.index)
+    await seedProposal(root, "pr_aaaaaaaaaaaa", {
+      action: "corroborate",
+      kind_reason: "再次出现同一偏好",
+      target_entry_id: "pm_aaaaaaaaaaaa",
+      title: "结论先行",
+      body: "先给结论，再给依据。",
+      source: { type: "conversation", ref: "ses_corroborate_rollback" },
+    })
+    const proposalFile = proposalPath(root, USER_ID, "pr_aaaaaaaaaaaa")
+    const proposalBytesBefore = await readFile(proposalFile, "utf8")
+    const fault = oneShotRenameFailure(proposalFile)
+
+    const confirmed = await confirmProposal(
+      root,
+      USER_ID,
+      "pr_aaaaaaaaaaaa",
+      {},
+      {
+        ...options(T1),
+        deps: fault.deps,
+        audit: ctx.audit,
+        newEntryId: "pm_bbbbbbbbbbbb",
+      },
+    )
+    expect(fault.fired).toBe(true)
+    expect(confirmed.ok).toBe(false)
+    if (!confirmed.ok) expect(confirmed.code).toBe("write_failed")
+    expect(await readFile(targetFile, "utf8")).toBe(targetBytes)
+    expect(await readBytes(paths.index)).toBe(indexBefore)
+    expect(await readFile(proposalFile, "utf8")).toBe(proposalBytesBefore)
+    expect(ctx.events.length).toBe(0)
+    const stored = await readProposal(root, USER_ID, "pr_aaaaaaaaaaaa", options(T1))
+    if (stored.ok) expect(stored.proposal.state).toBe("pending")
+  })
+
+  test("审计 record 抛错不阻断确认，条目与提议照常落盘", async () => {
+    const root = await tempDir()
+    const ctx = auditContext()
+    const brokenAudit = {
+      ...ctx.audit,
+      record: async (): Promise<void> => {
+        throw new Error("审计库不可用")
+      },
+    }
+    await seedProposal(root, "pr_aaaaaaaaaaaa")
+    const confirmed = await confirmProposal(
+      root,
+      USER_ID,
+      "pr_aaaaaaaaaaaa",
+      {},
+      {
+        ...options(T1),
+        audit: brokenAudit,
+        newEntryId: "pm_aaaaaaaaaaaa",
+      },
+    )
+    expect(confirmed.ok).toBe(true)
+    if (confirmed.ok && confirmed.state === "confirmed") {
+      expect(confirmed.entry_id).toBe("pm_aaaaaaaaaaaa")
+    } else {
+      throw new Error("审计失败不应阻断确认")
+    }
+    expect(await exists(entryPath(root, USER_ID, "preference", "pm_aaaaaaaaaaaa"))).toBe(true)
+    expect(ctx.warnings.length > 0).toBe(true)
+    const stored = await readProposal(root, USER_ID, "pr_aaaaaaaaaaaa", options(T1))
+    if (stored.ok) expect(stored.proposal.state).toBe("confirmed")
   })
 
   test("首次确认为 CORRECT 时提议保持 pending 并返回 conflict_id，不附首次说明", async () => {

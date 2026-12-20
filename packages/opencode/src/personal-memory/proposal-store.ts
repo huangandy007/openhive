@@ -33,7 +33,6 @@ import type {
   CheckResult,
   Confidence,
   Entry,
-  EntrySourceType,
   PersonalMemoryScope,
   Proposal,
   ProposalAction,
@@ -45,9 +44,12 @@ import type {
 export const PROPOSAL_ACTIONS = ["create", "corroborate", "refine", "correct"] as const
 export const PROPOSAL_STATES = ["pending", "confirmed", "rejected", "deferred"] as const
 export const DEDUPE_MESSAGE = "已有相同的提议"
+export const NON_FACT_BLOCKED_MESSAGE =
+  "这条内容涉及具体事实信息，不能存为跨项目记忆。可改写为不含事实的方法或偏好后再试，或在项目知识库中记录。"
 
 export type DomainErrorCode =
   | FrontmatterErrorCode
+  | "non_fact_blocked"
   | "conflict"
   | "not_found"
   | "invalid_state"
@@ -125,8 +127,11 @@ export function normalizeCheckResult(value: unknown): CheckResult | null {
   const hits = value.deterministicHits
   let deterministicHits: string[] = []
   if (hits !== undefined) {
-    if (!Array.isArray(hits) || hits.some((item) => typeof item !== "string")) return null
-    deterministicHits = [...(hits as string[])]
+    if (!Array.isArray(hits)) return null
+    for (const item of hits) {
+      if (typeof item !== "string") return null
+      deterministicHits.push(item)
+    }
   }
   const normalized: {
     nonFact: "pass" | "blocked"
@@ -163,10 +168,10 @@ export function normalizeCheckResult(value: unknown): CheckResult | null {
 }
 
 export interface ProposalContentInput {
-  readonly kind: string
-  readonly scope: string
-  readonly title: string
-  readonly body: string
+  readonly kind: unknown
+  readonly scope: unknown
+  readonly title: unknown
+  readonly body: unknown
   readonly source: ProposalSource
   readonly confidence: Confidence
 }
@@ -192,14 +197,46 @@ export function validateProposalContent(input: ProposalContentInput): ProposalCo
   if (typeof input.confidence !== "string" || !isEntryConfidence(input.confidence)) {
     return domainFailure("invalid_confidence", "确认状态不合法", { field: "confidence" })
   }
-  const dummy: Entry = normalizeEntry({
+  const raw = {
     id: "pm_000000000000",
-    kind: input.kind as PersonalMemoryKind,
-    scope: input.scope as PersonalMemoryScope,
+    kind: input.kind,
+    scope: input.scope,
     status: "active",
     title: input.title,
     body: input.body,
-    source: { type: input.source.type as EntrySourceType, ref: input.source.ref },
+    source: { type: input.source.type, ref: input.source.ref },
+    confidence: input.confidence,
+    confirmed_by: "validation",
+    confirmed_at: "2026-01-01T00:00:00Z",
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    supersedes: null,
+    superseded_by: null,
+    review_at: null,
+  }
+  const error = validateEntry(raw)
+  if (error !== null) {
+    return domainFailure(error.code, error.message, error.field !== undefined ? { field: error.field } : {})
+  }
+  const { kind, scope, title, body } = input
+  if (
+    typeof kind !== "string" ||
+    !isPersonalMemoryKind(kind) ||
+    typeof scope !== "string" ||
+    !isValidScope(scope) ||
+    typeof title !== "string" ||
+    typeof body !== "string"
+  ) {
+    return domainFailure("bad_request", "提议内容不合法")
+  }
+  const dummy: Entry = normalizeEntry({
+    id: "pm_000000000000",
+    kind,
+    scope,
+    status: "active",
+    title,
+    body,
+    source: { type: input.source.type, ref: input.source.ref },
     confidence: input.confidence,
     confirmed_by: "validation",
     confirmed_at: "2026-01-01T00:00:00Z",
@@ -209,10 +246,6 @@ export function validateProposalContent(input: ProposalContentInput): ProposalCo
     superseded_by: null,
     review_at: null,
   })
-  const error = validateEntry(dummy)
-  if (error !== null) {
-    return domainFailure(error.code, error.message, error.field !== undefined ? { field: error.field } : {})
-  }
   return {
     ok: true,
     kind: dummy.kind,

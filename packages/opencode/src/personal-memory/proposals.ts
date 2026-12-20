@@ -14,12 +14,9 @@ import {
   buildConfirmAuditEvent,
   buildProposeAuditEvent,
   buildRejectAuditEvent,
-  recordPersonalMemoryAudit,
   type PersonalMemoryAuditEvent,
-  type PersonalMemoryAuditOptions,
 } from "./audit-adapter"
 import { applyProposalAction, type ActionServiceOptions } from "./actions"
-import type { PersonalMemoryConfig } from "./constants"
 import { isEntryConfidence, isValidScope } from "./frontmatter"
 import { isEntryId, isProposalId, isSafePathSegment } from "./paths"
 import {
@@ -29,6 +26,7 @@ import {
   isPlainRecord,
   isProposalAction,
   listProposalRecords,
+  NON_FACT_BLOCKED_MESSAGE,
   normalizeCheckResult,
   readProposalRecord,
   validateProposalContent,
@@ -37,14 +35,20 @@ import {
   type DomainFailure,
   type ReadProposalResult,
 } from "./proposal-store"
+import {
+  confirmedByOf,
+  emitAudit,
+  emitCollectedAudits,
+  storeOptionsFrom,
+  timestampOf as timestampOfShared,
+  type PersonalMemoryMutationOptions,
+} from "./proposal-support"
 import { personalMemoryPaths, proposalPath } from "./paths"
-import { resolveStorageDeps, type LogFn, type StorageDeps } from "./storage"
+import { resolveStorageDeps } from "./storage"
 import {
   entryPathsForId,
-  errorMessageOf,
   FileJournal,
   generateId,
-  timestampOfNow,
   withProposalMutationLock,
 } from "./transaction"
 import type { Proposal, ProposalAction, ProposalState } from "./types"
@@ -54,16 +58,7 @@ export { computeProposalFingerprint } from "./proposal-store"
 export const ONE_TIME_NOTE =
   "以后每个项目里的会话都会按这条来；可在头像菜单 → 我的记忆里改或停用"
 
-export interface ProposalServiceOptions {
-  readonly now?: () => Date
-  readonly deps?: StorageDeps
-  readonly config?: PersonalMemoryConfig
-  readonly env?: Record<string, string | undefined>
-  readonly log?: LogFn
-  readonly audit?: PersonalMemoryAuditOptions
-  readonly decidedBy?: string
-  readonly newEntryId?: string
-  readonly newConflictId?: string
+export interface ProposalServiceOptions extends PersonalMemoryMutationOptions {
   readonly origin?: "user" | "system"
 }
 
@@ -168,28 +163,15 @@ export type ListProposalsResult =
 export type ReadProposalResultPublic = ReadProposalResult
 
 function timestampOf(options: ProposalServiceOptions): string {
-  return timestampOfNow(options.now)
-}
-
-function decidedByOf(options: ProposalServiceOptions): string | null {
-  if (options.decidedBy !== undefined && options.decidedBy.trim().length > 0) {
-    return options.decidedBy
-  }
-  const actorId = options.audit?.actor.actorId
-  if (actorId !== undefined && actorId.trim().length > 0) return actorId
-  return null
-}
-
-function storeOptionsFrom(options: ProposalServiceOptions) {
-  return {
-    ...(options.deps !== undefined ? { deps: options.deps } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
-  }
+  return timestampOfShared(options)
 }
 
 function actionOptionsFrom(
   options: ProposalServiceOptions,
-  extra: { readonly newEntryId?: string } = {},
+  extra: {
+    readonly newEntryId?: string
+    readonly auditCollector?: PersonalMemoryAuditEvent[]
+  } = {},
 ): ActionServiceOptions {
   return {
     ...(options.now !== undefined ? { now: options.now } : {}),
@@ -201,44 +183,8 @@ function actionOptionsFrom(
     ...(options.decidedBy !== undefined ? { decidedBy: options.decidedBy } : {}),
     ...(options.newConflictId !== undefined ? { newConflictId: options.newConflictId } : {}),
     ...(extra.newEntryId !== undefined ? { newEntryId: extra.newEntryId } : {}),
+    ...(extra.auditCollector !== undefined ? { auditCollector: extra.auditCollector } : {}),
     ...(options.origin !== undefined ? { origin: options.origin } : { origin: "user" as const }),
-  }
-}
-
-function auditBaseOf(options: ProposalServiceOptions): {
-  actor: PersonalMemoryAuditOptions["actor"]
-  occurredAt?: number
-} | null {
-  const audit = options.audit
-  if (audit === undefined) return null
-  const occurredAt =
-    audit.occurredAt ??
-    (options.now !== undefined ? Math.floor(options.now().getTime() / 1000) : undefined)
-  return {
-    actor: audit.actor,
-    ...(occurredAt !== undefined ? { occurredAt } : {}),
-  }
-}
-
-async function emitAudit(
-  options: ProposalServiceOptions,
-  build: (base: {
-    actor: PersonalMemoryAuditOptions["actor"]
-    occurredAt?: number
-  }) => PersonalMemoryAuditEvent,
-): Promise<void> {
-  const audit = options.audit
-  const base = auditBaseOf(options)
-  if (audit === undefined || base === null) return
-  try {
-    const event = build(base)
-    await recordPersonalMemoryAudit(audit.target, event, {
-      ...(audit.warn !== undefined ? { warn: audit.warn } : {}),
-      ...(audit.record !== undefined ? { record: audit.record } : {}),
-    })
-  } catch (error) {
-    const log = options.log ?? resolveStorageDeps(options.deps).log
-    log(`[personal-memory] 审计事件构造或写入失败，已忽略（不阻断业务）：${errorMessageOf(error)}`)
   }
 }
 
@@ -320,18 +266,21 @@ function parseProposalFields(
     }
     preApproved = input.pre_approved
   }
-  let checkResult = normalizeCheckResult({ nonFact: "pass", deterministicHits: [] })
-  if (input.check_result !== undefined) {
-    checkResult = normalizeCheckResult(input.check_result)
+  if (input.check_result === undefined) {
+    return domainFailure("bad_request", "缺少非事实校验结果", { field: "check_result" })
   }
+  const checkResult = normalizeCheckResult(input.check_result)
   if (checkResult === null) {
     return domainFailure("bad_request", "非事实校验结果不合法", { field: "check_result" })
   }
+  if (checkResult.nonFact === "blocked") {
+    return domainFailure("non_fact_blocked", NON_FACT_BLOCKED_MESSAGE)
+  }
   const content = validateProposalContent({
-    kind: input.kind as string,
-    scope: input.scope as string,
-    title: input.title as string,
-    body: input.body as string,
+    kind: input.kind,
+    scope: input.scope,
+    title: input.title,
+    body: input.body,
     source: input.source,
     confidence,
   })
@@ -452,19 +401,29 @@ export async function listProposals(
   return { ok: true, proposals: listed.proposals, skipped: listed.skipped }
 }
 
+async function probeConfirmedProposal(
+  root: string,
+  userId: string,
+  options: ProposalServiceOptions,
+): Promise<{ readonly ok: true; readonly exists: boolean } | DomainFailure> {
+  const listed = await listProposalRecords(root, userId, storeOptionsFrom(options))
+  if (!listed.ok) return domainFailure("read_failed", listed.message)
+  return { ok: true, exists: listed.proposals.some((item) => item.state === "confirmed") }
+}
+
 /** 本次确认前 `_inbox/` 是否已有 `state=confirmed` 的提议（首次「记住」说明与 overview 共用口径）。 */
 export async function hasConfirmedProposal(
   root: string,
   userId: string,
   options: ProposalServiceOptions = {},
 ): Promise<boolean> {
-  const listed = await listProposalRecords(root, userId, storeOptionsFrom(options))
-  if (!listed.ok) {
+  const probed = await probeConfirmedProposal(root, userId, options)
+  if (!probed.ok) {
     const log = options.log ?? resolveStorageDeps(options.deps).log
-    log(`[personal-memory] 读取待确认区失败，首次说明按未确认处理：${listed.message}`)
+    log(`[personal-memory] 读取待确认区失败，首次说明按未确认处理：${probed.message}`)
     return false
   }
-  return listed.proposals.some((item) => item.state === "confirmed")
+  return probed.exists
 }
 
 interface EffectiveProposalResult {
@@ -509,10 +468,10 @@ function resolveEditedProposal(
     }
   }
   const validated = validateProposalContent({
-    kind: kind as string,
-    scope: scope as string,
-    title: title as string,
-    body: body as string,
+    kind,
+    scope,
+    title,
+    body,
     source: proposal.source,
     confidence: proposal.confidence,
   })
@@ -567,7 +526,7 @@ async function confirmUnlocked(
   if (!effectiveResult.ok) return effectiveResult
   const effective = effectiveResult.proposal
   const nowTs = timestampOf(options)
-  const by = decidedByOf(options)
+  const by = confirmedByOf(options, userId)
   const paths = personalMemoryPaths(root, userId)
 
   if (effective.action === "correct") {
@@ -610,7 +569,9 @@ async function confirmUnlocked(
     }
   }
 
-  const firstRemember = !(await hasConfirmedProposal(root, userId, options))
+  const confirmedProbe = await probeConfirmedProposal(root, userId, options)
+  if (!confirmedProbe.ok) return confirmedProbe
+  const firstRemember = !confirmedProbe.exists
   const newEntryId = options.newEntryId ?? generateId("pm", options.deps)
   if (!isEntryId(newEntryId)) {
     return domainFailure("invalid_id", "条目编号不合法", { field: "entry_id" })
@@ -631,11 +592,12 @@ async function confirmUnlocked(
     return domainFailure("read_failed", captured.message ?? "读取文件失败，请稍后再试")
   }
 
+  const collected: PersonalMemoryAuditEvent[] = []
   const applied = await applyProposalAction(
     root,
     userId,
     effective,
-    actionOptionsFrom(options, { newEntryId }),
+    actionOptionsFrom(options, { newEntryId, auditCollector: collected }),
   )
   if (!applied.ok) {
     await journal.rollback()
@@ -658,6 +620,7 @@ async function confirmUnlocked(
     return domainFailure("write_failed", wrote.message)
   }
 
+  await emitCollectedAudits(options, collected)
   await emitAudit(options, (base) =>
     buildConfirmAuditEvent({
       ...base,
@@ -755,7 +718,7 @@ export async function rejectProposal(
       ...proposal,
       state: "rejected",
       decided_at: nowTs,
-      decided_by: decidedByOf(options),
+      decided_by: confirmedByOf(options, userId),
     }
     const wrote = await writeProposalRecord(root, userId, next, storeOptionsFrom(options))
     if (!wrote.ok) {
@@ -806,7 +769,7 @@ export async function deferProposal(
       ...proposal,
       state: "deferred",
       decided_at: nowTs,
-      decided_by: decidedByOf(options),
+      decided_by: confirmedByOf(options, userId),
     }
     const wrote = await writeProposalRecord(root, userId, next, storeOptionsFrom(options))
     if (!wrote.ok) {

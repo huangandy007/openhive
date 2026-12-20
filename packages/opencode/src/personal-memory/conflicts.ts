@@ -17,15 +17,13 @@ import {
   buildCreateAuditEvent,
   buildRejectAuditEvent,
   buildUpdateAuditEvent,
-  recordPersonalMemoryAudit,
-  type PersonalMemoryAuditEvent,
-  type PersonalMemoryAuditOptions,
 } from "./audit-adapter"
-import { KIND_IDS, isRuleKind, personalMemoryConfig, type PersonalMemoryConfig } from "./constants"
+import { isRuleKind } from "./constants"
 import {
   checkResidentBudget,
   isScopeWidened,
   RESIDENT_BUDGET_EXCEEDED_MESSAGE,
+  withEntriesMutationLock,
 } from "./entries"
 import { isValidScope, normalizeEntry, validateEntry } from "./frontmatter"
 import { rebuildIndex } from "./index-store"
@@ -43,14 +41,21 @@ import {
   type DomainFailure,
 } from "./proposal-store"
 import {
+  configOf,
+  confirmedByOf,
+  emitAudit,
+  locateActiveEntry,
+  storeOptionsFrom,
+  timestampOf,
+  type PersonalMemoryMutationOptions,
+} from "./proposal-support"
+import {
   atomicWriteFile,
   errorCodeOf,
   readEntry,
   resolveStorageDeps,
   scanEntries,
   writeEntry,
-  type LogFn,
-  type StorageDeps,
   type WriteEntryResult,
 } from "./storage"
 import {
@@ -58,7 +63,6 @@ import {
   errorMessageOf,
   FileJournal,
   generateId,
-  timestampOfNow,
   withProposalMutationLock,
 } from "./transaction"
 import type {
@@ -67,7 +71,6 @@ import type {
   ConflictResolution,
   ConflictState,
   Entry,
-  PersonalMemoryScope,
   Proposal,
 } from "./types"
 
@@ -75,17 +78,7 @@ export const CONFLICT_ID_PATTERN = /^cf_[a-z0-9]{12}$/
 export const CONFLICT_CHOICES = ["new_replaces_old", "keep_old", "keep_both", "defer"] as const
 export type ConflictChoice = (typeof CONFLICT_CHOICES)[number]
 
-export interface ConflictServiceOptions {
-  readonly now?: () => Date
-  readonly deps?: StorageDeps
-  readonly config?: PersonalMemoryConfig
-  readonly env?: Record<string, string | undefined>
-  readonly log?: LogFn
-  readonly audit?: PersonalMemoryAuditOptions
-  readonly decidedBy?: string
-  readonly newEntryId?: string
-  readonly newConflictId?: string
-}
+export interface ConflictServiceOptions extends PersonalMemoryMutationOptions {}
 
 export interface CreateConflictSuccess {
   readonly ok: true
@@ -132,67 +125,6 @@ function isConflictState(value: string): value is ConflictState {
     value === "keep_both" ||
     value === "deferred"
   )
-}
-
-function decidedByOf(options: ConflictServiceOptions): string {
-  if (options.decidedBy !== undefined && options.decidedBy.trim().length > 0) {
-    return options.decidedBy
-  }
-  const actorId = options.audit?.actor.actorId
-  if (actorId !== undefined && actorId.trim().length > 0) return actorId
-  return ""
-}
-
-function timestampOf(options: ConflictServiceOptions): string {
-  return timestampOfNow(options.now)
-}
-
-function configOf(options: ConflictServiceOptions): PersonalMemoryConfig {
-  return options.config ?? personalMemoryConfig(options.env ?? process.env)
-}
-
-function storeOptionsFrom(options: ConflictServiceOptions) {
-  return {
-    ...(options.deps !== undefined ? { deps: options.deps } : {}),
-    ...(options.now !== undefined ? { now: options.now } : {}),
-    ...(options.config !== undefined ? { config: options.config } : {}),
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
-  }
-}
-
-function auditBaseOf(options: ConflictServiceOptions): { actor: PersonalMemoryAuditOptions["actor"]; occurredAt?: number } | null {
-  const audit = options.audit
-  if (audit === undefined) return null
-  const occurredAt =
-    audit.occurredAt ??
-    (options.now !== undefined ? Math.floor(options.now().getTime() / 1000) : undefined)
-  return {
-    actor: audit.actor,
-    ...(occurredAt !== undefined ? { occurredAt } : {}),
-  }
-}
-
-async function emitAudit(
-  options: ConflictServiceOptions,
-  build: (base: {
-    actor: PersonalMemoryAuditOptions["actor"]
-    occurredAt?: number
-  }) => PersonalMemoryAuditEvent,
-): Promise<void> {
-  const audit = options.audit
-  const base = auditBaseOf(options)
-  if (audit === undefined || base === null) return
-  try {
-    const event = build(base)
-    await recordPersonalMemoryAudit(audit.target, event, {
-      ...(audit.warn !== undefined ? { warn: audit.warn } : {}),
-      ...(audit.record !== undefined ? { record: audit.record } : {}),
-    })
-  } catch (error) {
-    const log = options.log ?? resolveStorageDeps(options.deps).log
-    log(`[personal-memory] 审计事件构造或写入失败，已忽略（不阻断业务）：${errorMessageOf(error)}`)
-  }
 }
 
 function isValidConflictShape(value: unknown): value is Conflict {
@@ -251,12 +183,14 @@ async function readConflictFile(
   if (!isPlainRecord(parsed) || typeof parsed.version !== "number" || !Array.isArray(parsed.conflicts)) {
     return domainFailure("read_failed", "冲突记录损坏")
   }
+  const conflicts: Conflict[] = []
   for (const item of parsed.conflicts) {
     if (!isValidConflictShape(item)) return domainFailure("read_failed", "冲突记录损坏")
+    conflicts.push(item)
   }
   return {
     ok: true,
-    file: { version: parsed.version, conflicts: parsed.conflicts as Conflict[] },
+    file: { version: parsed.version, conflicts },
   }
 }
 
@@ -310,34 +244,18 @@ async function readOldUsageCount(
   return count
 }
 
-type LocateActiveResult = { readonly ok: true; readonly entry: Entry } | DomainFailure
-
-async function locateActiveEntry(
+function locateConflictTarget(
   root: string,
   userId: string,
-  entryId: string,
+  entryId: string | null,
   options: ConflictServiceOptions,
-): Promise<LocateActiveResult> {
-  if (!isEntryId(entryId)) return domainFailure("not_found", "未找到这条记忆")
-  const readOpts = options.deps !== undefined ? { deps: options.deps } : {}
-  for (const kind of KIND_IDS) {
-    const active = await readEntry(root, userId, kind, entryId, readOpts)
-    if (active.status === "read_failed") return domainFailure("read_failed", active.message)
-    if (active.status === "ok") {
-      if (active.entry.status !== "active") {
-        return domainFailure("invalid_state", "旧条目当前状态不支持该处理")
-      }
-      return { ok: true, entry: active.entry }
-    }
-  }
-  for (const kind of KIND_IDS) {
-    const archived = await readEntry(root, userId, kind, entryId, { ...readOpts, archived: true })
-    if (archived.status === "read_failed") return domainFailure("read_failed", archived.message)
-    if (archived.status === "ok") {
-      return domainFailure("invalid_state", "旧条目当前状态不支持该处理")
-    }
-  }
-  return domainFailure("not_found", "未找到这条记忆")
+) {
+  return locateActiveEntry(root, userId, entryId, options, {
+    unknownId: "not_found",
+    unknownIdMessage: "未找到这条记忆",
+    inactiveMessage: "旧条目当前状态不支持该处理",
+    notFoundMessage: "未找到这条记忆",
+  })
 }
 
 function fromWriteEntryFailure(
@@ -459,7 +377,7 @@ export async function createConflict(
   if (targetId === null || !isEntryId(targetId)) {
     return domainFailure("bad_request", "缺少目标条目", { field: "target_entry_id" })
   }
-  const located = await locateActiveEntry(root, userId, targetId, options)
+  const located = await locateConflictTarget(root, userId, targetId, options)
   if (!located.ok) return located
   const target = located.entry
 
@@ -601,7 +519,12 @@ async function resolveDefer(
   return { ok: true, conflict_id: conflict.id, state: "deferred" }
 }
 
-async function resolveNewReplacesOld(
+/**
+ * `new_replaces_old` 与 `keep_both` 的共享落盘流程（#002-06 单一出处）：
+ * 相同部分（定位旧条目、校验新条目、预算、日志快照、写新条目/索引/冲突/提议、审计）只写一次，
+ * 差异仅在是否取代旧条目（归档旧版 + 复核 updated_at 后删除活跃文件 + update(refine) 审计）。
+ */
+async function resolveReplacement(
   root: string,
   userId: string,
   conflict: Conflict,
@@ -610,9 +533,10 @@ async function resolveNewReplacesOld(
   by: string,
   nowTs: string,
   scopeOverride: string | undefined,
+  replaceOld: boolean,
   options: ConflictServiceOptions,
 ): Promise<ResolveConflictResult> {
-  const located = await locateActiveEntry(root, userId, conflict.target_entry_id, options)
+  const located = await locateConflictTarget(root, userId, conflict.target_entry_id, options)
   if (!located.ok) return located
   const old = located.entry
   const newId = options.newEntryId ?? generateId("pm", options.deps)
@@ -620,7 +544,10 @@ async function resolveNewReplacesOld(
   if (newId === old.id) {
     return domainFailure("bad_request", "新条目编号不能与旧条目相同")
   }
-  const newScope = (scopeOverride ?? conflict.scope) as PersonalMemoryScope
+  const newScope = scopeOverride ?? conflict.scope
+  if (!isValidScope(newScope)) {
+    return domainFailure("invalid_scope", "适用范围不可用", { field: "scope" })
+  }
   const candidate = normalizeEntry({
     id: newId,
     kind: conflict.kind,
@@ -630,11 +557,11 @@ async function resolveNewReplacesOld(
     body: conflict.body_new_snapshot,
     source: proposal.source,
     confidence: "CONFIRMED",
-    confirmed_by: by.length > 0 ? by : null,
+    confirmed_by: by,
     confirmed_at: nowTs,
     created_at: nowTs,
     updated_at: nowTs,
-    supersedes: old.id,
+    supersedes: replaceOld ? old.id : null,
     superseded_by: null,
     review_at: null,
   })
@@ -646,29 +573,35 @@ async function resolveNewReplacesOld(
       candidateError.field !== undefined ? { field: candidateError.field } : {},
     )
   }
-  const archivedOld = normalizeEntry({
-    ...old,
-    status: "superseded",
-    superseded_by: newId,
-    updated_at: nowTs,
-  })
-  const archivedError = validateEntry(archivedOld)
-  if (archivedError !== null) {
-    return domainFailure(
-      archivedError.code,
-      archivedError.message,
-      archivedError.field !== undefined ? { field: archivedError.field } : {},
-    )
+  let archivedOld: Entry | null = null
+  if (replaceOld) {
+    const archived = normalizeEntry({
+      ...old,
+      status: "superseded",
+      superseded_by: newId,
+      updated_at: nowTs,
+    })
+    const archivedError = validateEntry(archived)
+    if (archivedError !== null) {
+      return domainFailure(
+        archivedError.code,
+        archivedError.message,
+        archivedError.field !== undefined ? { field: archivedError.field } : {},
+      )
+    }
+    archivedOld = archived
   }
-  if (isRuleKind(old.kind) || isRuleKind(candidate.kind)) {
+  if (replaceOld ? isRuleKind(old.kind) || isRuleKind(candidate.kind) : isRuleKind(candidate.kind)) {
     const loaded = await loadActiveEntriesForBudget(root, userId, options)
     if (!loaded.ok) return loaded
     const decision = checkResidentBudget({
       before: loaded.entries,
-      after: replaceActiveEntry(loaded.entries, old.id, candidate),
+      after: replaceOld
+        ? replaceActiveEntry(loaded.entries, old.id, candidate)
+        : [...loaded.entries, candidate],
       config: configOf(options),
-      mode: "replace",
-      scopeWidened: isScopeWidened(old.scope, candidate.scope),
+      mode: replaceOld ? "replace" : "add",
+      ...(replaceOld ? { scopeWidened: isScopeWidened(old.scope, candidate.scope) } : {}),
     })
     if (!decision.ok) {
       return domainFailure("rules_budget_exceeded", RESIDENT_BUDGET_EXCEEDED_MESSAGE, {
@@ -701,188 +634,53 @@ async function resolveNewReplacesOld(
     await journal.journal.rollback()
     return fromWriteEntryFailure(writtenNew)
   }
-  const writtenArchive = await writeEntry(root, userId, archivedOld, {
-    expectedUpdatedAt: null,
-    archived: true,
-    ...(options.deps !== undefined ? { deps: options.deps } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
-  })
-  if (!writtenArchive.ok) {
-    await journal.journal.rollback()
-    return fromWriteEntryFailure(writtenArchive)
-  }
-  const d = resolveStorageDeps(options.deps)
-  const log = options.log ?? d.log
-  try {
-    await d.removeFile(entryPath(root, userId, old.kind, old.id))
-  } catch (error) {
-    log(`[personal-memory] 冲突新替旧删除旧条目失败，回滚 (conflict_rollback)：${errorMessageOf(error)}`)
-    await journal.journal.rollback()
-    return domainFailure("write_failed", "写入文件失败，请稍后再试")
-  }
-  const index = await rebuildIndexForResolution(root, userId, options)
-
-  const nextConflictFile = replaceConflict(file, conflict.id, {
-    state: "new_replaces_old",
-    resolution: {
-      chosen: "new_replaces_old",
-      by,
-      at: nowTs,
-      archived_entry_id: old.id,
-    },
-  })
-  const wroteConflict = await writeConflictFile(root, userId, nextConflictFile, options)
-  if (!wroteConflict.ok) {
-    await journal.journal.rollback()
-    return fromProposalWriteFailure(wroteConflict.message)
-  }
-  const nextProposal: Proposal = {
-    ...proposal,
-    state: "confirmed",
-    decided_at: nowTs,
-    decided_by: by,
-  }
-  const wroteProposal = await writeProposalRecord(root, userId, nextProposal, {
-    ...(options.deps !== undefined ? { deps: options.deps } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
-  })
-  if (!wroteProposal.ok) {
-    await journal.journal.rollback()
-    return fromProposalWriteFailure(wroteProposal.message)
-  }
-
-  await emitAudit(options, (base) =>
-    buildCreateAuditEvent({
-      ...base,
-      entryId: writtenNew.entry.id,
-      kind: writtenNew.entry.kind,
-      scope: writtenNew.entry.scope,
-      title: writtenNew.entry.title,
-      body: writtenNew.entry.body,
-      sourceType: writtenNew.entry.source.type,
-    }),
-  )
-  await emitAudit(options, (base) =>
-    buildUpdateAuditEvent({
-      ...base,
-      entryId: old.id,
-      kind: old.kind,
-      scope: old.scope,
-      changeType: "refine",
-    }),
-  )
-  await emitAudit(options, (base) =>
-    buildConfirmAuditEvent({
-      ...base,
-      proposalId: proposal.id,
-      action: proposal.action.toUpperCase(),
-      kind: candidate.kind,
-      scope: candidate.scope,
-      targetEntryId: old.id,
-      entryId: candidate.id,
-    }),
-  )
-  return {
-    ok: true,
-    conflict_id: conflict.id,
-    state: "new_replaces_old",
-    entry_id: candidate.id,
-    archived_entry_id: old.id,
-    index_stale: index.index_stale,
-    ...(index.warning !== undefined ? { warning: index.warning } : {}),
-  }
-}
-
-async function resolveKeepBoth(
-  root: string,
-  userId: string,
-  conflict: Conflict,
-  file: ConflictFile,
-  proposal: Proposal,
-  by: string,
-  nowTs: string,
-  scopeOverride: string | undefined,
-  options: ConflictServiceOptions,
-): Promise<ResolveConflictResult> {
-  const located = await locateActiveEntry(root, userId, conflict.target_entry_id, options)
-  if (!located.ok) return located
-  const old = located.entry
-  const newId = options.newEntryId ?? generateId("pm", options.deps)
-  if (!isEntryId(newId)) return domainFailure("invalid_id", "条目编号不合法", { field: "id" })
-  if (newId === old.id) {
-    return domainFailure("bad_request", "新条目编号不能与旧条目相同")
-  }
-  const newScope = (scopeOverride ?? conflict.scope) as PersonalMemoryScope
-  const candidate = normalizeEntry({
-    id: newId,
-    kind: conflict.kind,
-    scope: newScope,
-    status: "active",
-    title: conflict.title_new,
-    body: conflict.body_new_snapshot,
-    source: proposal.source,
-    confidence: "CONFIRMED",
-    confirmed_by: by.length > 0 ? by : null,
-    confirmed_at: nowTs,
-    created_at: nowTs,
-    updated_at: nowTs,
-    supersedes: null,
-    superseded_by: null,
-    review_at: null,
-  })
-  const candidateError = validateEntry(candidate)
-  if (candidateError !== null) {
-    return domainFailure(
-      candidateError.code,
-      candidateError.message,
-      candidateError.field !== undefined ? { field: candidateError.field } : {},
-    )
-  }
-  if (isRuleKind(candidate.kind)) {
-    const loaded = await loadActiveEntriesForBudget(root, userId, options)
-    if (!loaded.ok) return loaded
-    const decision = checkResidentBudget({
-      before: loaded.entries,
-      after: [...loaded.entries, candidate],
-      config: configOf(options),
-      mode: "add",
+  if (replaceOld && archivedOld !== null) {
+    const writtenArchive = await writeEntry(root, userId, archivedOld, {
+      expectedUpdatedAt: null,
+      archived: true,
+      ...(options.deps !== undefined ? { deps: options.deps } : {}),
+      ...(options.log !== undefined ? { log: options.log } : {}),
     })
-    if (!decision.ok) {
-      return domainFailure("rules_budget_exceeded", RESIDENT_BUDGET_EXCEEDED_MESSAGE, {
-        usage: decision.usage,
+    if (!writtenArchive.ok) {
+      await journal.journal.rollback()
+      return fromWriteEntryFailure(writtenArchive)
+    }
+    // 写入归档期间可能已有并发改写落盘：删除活跃旧条目之前重读核对 updated_at，绝不无条件 remove。
+    const recheck = await readEntry(
+      root,
+      userId,
+      old.kind,
+      old.id,
+      options.deps !== undefined ? { deps: options.deps } : {},
+    )
+    if (recheck.status === "read_failed") {
+      await journal.journal.rollback()
+      return domainFailure("read_failed", recheck.message)
+    }
+    if (recheck.status !== "ok" || recheck.entry.updated_at !== old.updated_at) {
+      const currentUpdatedAt = recheck.status === "ok" ? recheck.entry.updated_at : null
+      await journal.journal.rollback()
+      return domainFailure("conflict", "这条记忆已被修改，请刷新后再试", {
+        current_updated_at: currentUpdatedAt,
       })
     }
-  }
-
-  const paths = personalMemoryPaths(root, userId)
-  const journal = await prepareJournal(
-    root,
-    userId,
-    [
-      paths.conflicts,
-      proposalPath(root, userId, proposal.id),
-      paths.index,
-      ...entryPathsForId(root, userId, newId),
-      ...entryPathsForId(root, userId, old.id),
-    ],
-    options,
-  )
-  if (!journal.ok) return journal
-
-  const writtenNew = await writeEntry(root, userId, candidate, {
-    expectedUpdatedAt: null,
-    ...(options.deps !== undefined ? { deps: options.deps } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
-  })
-  if (!writtenNew.ok) {
-    await journal.journal.rollback()
-    return fromWriteEntryFailure(writtenNew)
+    const d = resolveStorageDeps(options.deps)
+    const log = options.log ?? d.log
+    try {
+      await d.removeFile(entryPath(root, userId, old.kind, old.id))
+    } catch (error) {
+      log(`[personal-memory] 冲突新替旧删除旧条目失败，回滚 (conflict_rollback)：${errorMessageOf(error)}`)
+      await journal.journal.rollback()
+      return domainFailure("write_failed", "写入文件失败，请稍后再试")
+    }
   }
   const index = await rebuildIndexForResolution(root, userId, options)
 
   const nextConflictFile = replaceConflict(file, conflict.id, {
-    state: "keep_both",
-    resolution: { chosen: "keep_both", by, at: nowTs },
+    state: replaceOld ? "new_replaces_old" : "keep_both",
+    resolution: replaceOld
+      ? { chosen: "new_replaces_old", by, at: nowTs, archived_entry_id: old.id }
+      : { chosen: "keep_both", by, at: nowTs },
   })
   const wroteConflict = await writeConflictFile(root, userId, nextConflictFile, options)
   if (!wroteConflict.ok) {
@@ -915,6 +713,17 @@ async function resolveKeepBoth(
       sourceType: writtenNew.entry.source.type,
     }),
   )
+  if (replaceOld) {
+    await emitAudit(options, (base) =>
+      buildUpdateAuditEvent({
+        ...base,
+        entryId: old.id,
+        kind: old.kind,
+        scope: old.scope,
+        changeType: "refine",
+      }),
+    )
+  }
   await emitAudit(options, (base) =>
     buildConfirmAuditEvent({
       ...base,
@@ -929,8 +738,9 @@ async function resolveKeepBoth(
   return {
     ok: true,
     conflict_id: conflict.id,
-    state: "keep_both",
+    state: replaceOld ? "new_replaces_old" : "keep_both",
     entry_id: candidate.id,
+    ...(replaceOld ? { archived_entry_id: old.id } : {}),
     index_stale: index.index_stale,
     ...(index.warning !== undefined ? { warning: index.warning } : {}),
   }
@@ -943,54 +753,54 @@ export async function resolveConflict(
   input: ResolveConflictInput,
   options: ConflictServiceOptions = {},
 ): Promise<ResolveConflictResult> {
-  return withProposalMutationLock(root, userId, async () => {
-    if (!isConflictId(conflictId)) return domainFailure("not_found", "未找到这条冲突记录")
-    const rawChoice = input.choice
-    if (rawChoice === undefined || rawChoice === "") {
-      return domainFailure("bad_request", "缺少冲突处理选项", { field: "choice" })
-    }
-    if (typeof rawChoice !== "string" || !isConflictChoice(rawChoice)) {
-      return domainFailure("bad_request", "冲突处理选项不合法", { field: "choice" })
-    }
-    const choice = rawChoice
-    const fileRead = await readConflictFile(root, userId, options)
-    if (!fileRead.ok) return fileRead
-    const conflict = fileRead.file.conflicts.find((item) => item.id === conflictId)
-    if (conflict === undefined) return domainFailure("not_found", "未找到这条冲突记录")
-    if (conflict.state !== "open") {
-      return domainFailure("invalid_state", "这条冲突已处理，不能重复处理")
-    }
-
-    let scopeOverride: string | undefined
-    if (input.scope !== undefined && (choice === "new_replaces_old" || choice === "keep_both")) {
-      if (typeof input.scope !== "string" || !isValidScope(input.scope)) {
-        return domainFailure("invalid_scope", "适用范围不可用", { field: "scope" })
+  return withProposalMutationLock(root, userId, () =>
+    withEntriesMutationLock(root, userId, async () => {
+      if (!isConflictId(conflictId)) return domainFailure("not_found", "未找到这条冲突记录")
+      const rawChoice = input.choice
+      if (rawChoice === undefined || rawChoice === "") {
+        return domainFailure("bad_request", "缺少冲突处理选项", { field: "choice" })
       }
-      scopeOverride = input.scope
-    }
-
-    const proposalRead = await readProposalRecord(root, userId, conflict.proposal_id, {
-      ...(options.deps !== undefined ? { deps: options.deps } : {}),
-      ...(options.log !== undefined ? { log: options.log } : {}),
-    })
-    if (!proposalRead.ok) {
-      if (proposalRead.code === "not_found") {
-        return domainFailure("not_found", proposalRead.message)
+      if (typeof rawChoice !== "string" || !isConflictChoice(rawChoice)) {
+        return domainFailure("bad_request", "冲突处理选项不合法", { field: "choice" })
       }
-      return domainFailure("read_failed", proposalRead.message)
-    }
-    const proposal = proposalRead.proposal
-    const by = decidedByOf(options)
-    const nowTs = timestampOf(options)
+      const choice = rawChoice
+      const fileRead = await readConflictFile(root, userId, options)
+      if (!fileRead.ok) return fileRead
+      const conflict = fileRead.file.conflicts.find((item) => item.id === conflictId)
+      if (conflict === undefined) return domainFailure("not_found", "未找到这条冲突记录")
+      if (conflict.state !== "open") {
+        return domainFailure("invalid_state", "这条冲突已处理，不能重复处理")
+      }
 
-    if (choice === "keep_old") {
-      return resolveKeepOld(root, userId, conflict, fileRead.file, proposal, by, nowTs, options)
-    }
-    if (choice === "defer") {
-      return resolveDefer(root, userId, conflict, fileRead.file, proposal, by, nowTs, options)
-    }
-    if (choice === "new_replaces_old") {
-      return resolveNewReplacesOld(
+      let scopeOverride: string | undefined
+      if (input.scope !== undefined && (choice === "new_replaces_old" || choice === "keep_both")) {
+        if (typeof input.scope !== "string" || !isValidScope(input.scope)) {
+          return domainFailure("invalid_scope", "适用范围不可用", { field: "scope" })
+        }
+        scopeOverride = input.scope
+      }
+
+      const proposalRead = await readProposalRecord(root, userId, conflict.proposal_id, {
+        ...(options.deps !== undefined ? { deps: options.deps } : {}),
+        ...(options.log !== undefined ? { log: options.log } : {}),
+      })
+      if (!proposalRead.ok) {
+        if (proposalRead.code === "not_found") {
+          return domainFailure("not_found", proposalRead.message)
+        }
+        return domainFailure("read_failed", proposalRead.message)
+      }
+      const proposal = proposalRead.proposal
+      const by = confirmedByOf(options, userId)
+      const nowTs = timestampOf(options)
+
+      if (choice === "keep_old") {
+        return resolveKeepOld(root, userId, conflict, fileRead.file, proposal, by, nowTs, options)
+      }
+      if (choice === "defer") {
+        return resolveDefer(root, userId, conflict, fileRead.file, proposal, by, nowTs, options)
+      }
+      return resolveReplacement(
         root,
         userId,
         conflict,
@@ -999,19 +809,9 @@ export async function resolveConflict(
         by,
         nowTs,
         scopeOverride,
+        choice === "new_replaces_old",
         options,
       )
-    }
-    return resolveKeepBoth(
-      root,
-      userId,
-      conflict,
-      fileRead.file,
-      proposal,
-      by,
-      nowTs,
-      scopeOverride,
-      options,
-    )
-  })
+    }),
+  )
 }

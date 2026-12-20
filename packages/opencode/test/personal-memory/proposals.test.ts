@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Audit } from "@opencode-ai/auth/audit"
@@ -16,6 +16,7 @@ import {
   rejectProposal,
 } from "../../src/personal-memory/proposals"
 import { KIND_IDS } from "../../src/personal-memory/constants"
+import { isPlainRecord } from "../../src/personal-memory/proposal-store"
 import { readEntry } from "../../src/personal-memory/storage"
 import { entryPath, personalMemoryPaths, proposalPath } from "../../src/personal-memory/paths"
 
@@ -32,15 +33,26 @@ async function tempDir(): Promise<string> {
   return dir
 }
 
+function errorCode(error: unknown): unknown {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined
+  return error.code
+}
+
 async function exists(path: string): Promise<boolean> {
   try {
     await stat(path)
     return true
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
+    const code = errorCode(error)
     if (code === "ENOENT") return false
     throw error
   }
+}
+
+async function readJsonRecord(path: string): Promise<Record<string, unknown>> {
+  const raw: unknown = JSON.parse(await readFile(path, "utf8"))
+  if (!isPlainRecord(raw)) throw new Error(`JSON 不是对象：${path}`)
+  return raw
 }
 
 function options(now = T0, extra: Record<string, unknown> = {}) {
@@ -118,10 +130,11 @@ describe("FR-014 / C-TOOL-3 提议落盘 schema 与 fingerprint 去重", () => {
     if (!created.ok || created.deduped) return
     const file = proposalPath(root, USER_ID, "pr_aaaaaaaaaaaa")
     expect(await exists(file)).toBe(true)
-    const raw = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>
+    const raw = await readJsonRecord(file)
     expect(raw.id).toBe("pr_aaaaaaaaaaaa")
-    expect(typeof raw.fingerprint).toBe("string")
-    expect((raw.fingerprint as string).length).toBe(64)
+    const rawFingerprint = raw.fingerprint
+    expect(typeof rawFingerprint === "string" && rawFingerprint.length === 64).toBe(true)
+    if (typeof rawFingerprint !== "string") throw new Error("预期 fingerprint 为字符串")
     expect(raw.action).toBe("create")
     expect(raw.kind).toBe("preference")
     expect(raw.kind_reason).toBe("用户表达了固定输出偏好")
@@ -148,15 +161,15 @@ describe("FR-014 / C-TOOL-3 提议落盘 schema 与 fingerprint 去重", () => {
     if (read.ok) {
       expect(read.proposal.id).toBe("pr_aaaaaaaaaaaa")
       expect(read.proposal.state).toBe("pending")
-      expect(read.proposal.fingerprint).toBe(raw.fingerprint as string)
+      expect(read.proposal.fingerprint).toBe(rawFingerprint)
     }
 
     // 写审计 propose：detail 仅白名单且不含正文/标题/source.ref 原值
     expect(ctx.events.length).toBe(1)
-    expect(ctx.events[0]!.action).toBe("personal_memory.propose")
-    expect(ctx.events[0]!.targetType).toBe("personal_memory_proposal")
-    expect(ctx.events[0]!.targetId).toBe("pr_aaaaaaaaaaaa")
-    expect(Object.keys(ctx.events[0]!.detail ?? {}).sort()).toEqual([
+    expect(ctx.events[0].action).toBe("personal_memory.propose")
+    expect(ctx.events[0].targetType).toBe("personal_memory_proposal")
+    expect(ctx.events[0].targetId).toBe("pr_aaaaaaaaaaaa")
+    expect(Object.keys(ctx.events[0].detail ?? {}).sort()).toEqual([
       "action",
       "fingerprint",
       "kind",
@@ -392,8 +405,9 @@ describe("FR-016 / FR-017 / FR-020 确认、拒绝、只留本项目、延后与
     }
   })
 
-  test("FR-012 非事实闸 blocked 的提议不允许确认转正", async () => {
+  test("FR-012 非事实闸 blocked 的提议在创建阶段拒绝且不写 _inbox", async () => {
     const root = await tempDir()
+    const ctx = auditContext()
     const created = await createProposal(
       root,
       USER_ID,
@@ -401,8 +415,78 @@ describe("FR-016 / FR-017 / FR-020 确认、拒绝、只留本项目、延后与
         id: "pr_aaaaaaaaaaaa",
         check_result: { nonFact: "blocked", deterministicHits: ["id_card"] },
       }),
-      options(T0),
+      { ...options(T0), audit: ctx.audit },
     )
+    expect(created.ok).toBe(false)
+    if (!created.ok) {
+      expect(created.code).toBe("non_fact_blocked")
+      expect(created.message).toBe(
+        "这条内容涉及具体事实信息，不能存为跨项目记忆。可改写为不含事实的方法或偏好后再试，或在项目知识库中记录。",
+      )
+    }
+    expect(await exists(proposalPath(root, USER_ID, "pr_aaaaaaaaaaaa"))).toBe(false)
+    expect(ctx.events.length).toBe(0)
+    const listed = await listProposals(root, USER_ID, options(T0))
+    expect(listed.ok).toBe(true)
+    if (listed.ok) expect(listed.proposals.length).toBe(0)
+  })
+
+  test("FR-012 缺 check_result 拒绝创建（fail-closed，无默认 pass，不写 _inbox）", async () => {
+    const root = await tempDir()
+    const ctx = auditContext()
+    const withoutCheckResult = proposalInput({ id: "pr_aaaaaaaaaaaa" })
+    delete (withoutCheckResult as Record<string, unknown>).check_result
+    const created = await createProposal(root, USER_ID, withoutCheckResult, {
+      ...options(T0),
+      audit: ctx.audit,
+    })
+    expect(created.ok).toBe(false)
+    if (!created.ok) {
+      expect(created.code).toBe("bad_request")
+      expect(created.field).toBe("check_result")
+    }
+    expect(await exists(proposalPath(root, USER_ID, "pr_aaaaaaaaaaaa"))).toBe(false)
+    expect(ctx.events.length).toBe(0)
+  })
+
+  test("FR-018 state=confirmed 的同指纹提议命中去重，不写新文件与新审计", async () => {
+    const root = await tempDir()
+    const ctx = auditContext()
+    const first = await createProposal(root, USER_ID, proposalInput({ id: "pr_aaaaaaaaaaaa" }), {
+      ...options(T0),
+      audit: ctx.audit,
+    })
+    expect(first.ok).toBe(true)
+    const confirmed = await confirmProposal(
+      root,
+      USER_ID,
+      "pr_aaaaaaaaaaaa",
+      {},
+      { ...options(T1), audit: ctx.audit, newEntryId: "pm_aaaaaaaaaaaa" },
+    )
+    expect(confirmed.ok).toBe(true)
+    const eventsBefore = ctx.events.length
+    const dup = await createProposal(
+      root,
+      USER_ID,
+      proposalInput({ id: "pr_bbbbbbbbbbbb", title: " 结论先行 ", body: "  先给结论，再给依据。  " }),
+      { ...options(T2), audit: ctx.audit },
+    )
+    expect(dup.ok).toBe(true)
+    if (dup.ok && dup.deduped) {
+      expect(dup.state).toBe("confirmed")
+      expect(dup.proposal_id).toBe("pr_aaaaaaaaaaaa")
+      expect(dup.message).toBe("已有相同的提议")
+    } else {
+      throw new Error("预期命中 confirmed 去重")
+    }
+    expect(await exists(proposalPath(root, USER_ID, "pr_bbbbbbbbbbbb"))).toBe(false)
+    expect(ctx.events.length).toBe(eventsBefore)
+  })
+
+  test("无操作人时确认回退 userId（decided_by 与条目 confirmed_by 不为 null）", async () => {
+    const root = await tempDir()
+    const created = await createProposal(root, USER_ID, proposalInput({ id: "pr_aaaaaaaaaaaa" }), options(T0))
     expect(created.ok).toBe(true)
     const confirmed = await confirmProposal(
       root,
@@ -411,8 +495,37 @@ describe("FR-016 / FR-017 / FR-020 确认、拒绝、只留本项目、延后与
       {},
       { ...options(T1), newEntryId: "pm_aaaaaaaaaaaa" },
     )
+    expect(confirmed.ok).toBe(true)
+    const stored = await readProposal(root, USER_ID, "pr_aaaaaaaaaaaa", options(T1))
+    expect(stored.ok).toBe(true)
+    if (stored.ok) expect(stored.proposal.decided_by).toBe(USER_ID)
+    const entry = await readEntry(root, USER_ID, "preference", "pm_aaaaaaaaaaaa")
+    expect(entry.status).toBe("ok")
+    if (entry.status === "ok") expect(entry.entry.confirmed_by).toBe(USER_ID)
+  })
+
+  test("读取待确认区失败时确认返回 read_failed，不落条目且提议保持 pending", async () => {
+    const root = await tempDir()
+    const created = await createProposal(root, USER_ID, proposalInput({ id: "pr_aaaaaaaaaaaa" }), options(T0))
+    expect(created.ok).toBe(true)
+    const inboxPath = personalMemoryPaths(root, USER_ID).inbox
+    const deps = {
+      readDir: async (path: string) => {
+        if (path === inboxPath) {
+          throw Object.assign(new Error("目录无权限"), { code: "EACCES" })
+        }
+        return readdir(path, { withFileTypes: true })
+      },
+    }
+    const confirmed = await confirmProposal(
+      root,
+      USER_ID,
+      "pr_aaaaaaaaaaaa",
+      {},
+      { ...options(T1), deps, newEntryId: "pm_aaaaaaaaaaaa" },
+    )
     expect(confirmed.ok).toBe(false)
-    if (!confirmed.ok) expect(confirmed.code).toBe("invalid_state")
+    if (!confirmed.ok) expect(confirmed.code).toBe("read_failed")
     expect(await exists(entryPath(root, USER_ID, "preference", "pm_aaaaaaaaaaaa"))).toBe(false)
     const stored = await readProposal(root, USER_ID, "pr_aaaaaaaaaaaa", options(T1))
     if (stored.ok) expect(stored.proposal.state).toBe("pending")
@@ -454,7 +567,7 @@ describe("FR-016 / FR-017 / FR-020 确认、拒绝、只留本项目、延后与
     }
     const rejectEvents = ctx.events.filter((event) => event.action === "personal_memory.reject")
     expect(rejectEvents.length).toBe(1)
-    expect(rejectEvents[0]!.detail?.fingerprint).toBe(stored.ok ? stored.proposal.fingerprint : "")
+    expect(rejectEvents[0].detail?.fingerprint).toBe(stored.ok ? stored.proposal.fingerprint : "")
 
     const userCreated = await createProposal(
       root,

@@ -15,11 +15,8 @@
 import {
   buildCreateAuditEvent,
   buildUpdateAuditEvent,
-  recordPersonalMemoryAudit,
   type PersonalMemoryAuditEvent,
-  type PersonalMemoryAuditOptions,
 } from "./audit-adapter"
-import { KIND_IDS, type PersonalMemoryConfig } from "./constants"
 import { createConflict } from "./conflicts"
 import {
   correctEntry,
@@ -29,30 +26,30 @@ import {
 } from "./entries"
 import { isEntrySourceType, normalizeEntry } from "./frontmatter"
 import { rebuildIndex } from "./index-store"
-import { isEntryId } from "./paths"
+import {
+  confirmedByOf,
+  emitAudit,
+  locateActiveEntry as locateActiveEntryShared,
+  storeOptionsFrom,
+  timestampOf as timestampOfShared,
+  type PersonalMemoryMutationOptions,
+} from "./proposal-support"
 import {
   domainFailure,
+  isPlainRecord,
   validateProposalContent,
   type DomainErrorCode,
   type DomainFailure,
 } from "./proposal-store"
-import { readEntry, resolveStorageDeps, writeEntry, type LogFn, type StorageDeps } from "./storage"
-import { errorMessageOf, generateId, timestampOfNow } from "./transaction"
+import { resolveStorageDeps, writeEntry } from "./storage"
+import { generateId } from "./transaction"
 import type { Entry, EntrySource, Proposal, ProposalAction } from "./types"
 
 export const CORROBORATING_SOURCES_KEY = "corroborating_sources"
 
-export interface ActionServiceOptions {
-  readonly now?: () => Date
-  readonly deps?: StorageDeps
-  readonly config?: PersonalMemoryConfig
-  readonly env?: Record<string, string | undefined>
-  readonly log?: LogFn
-  readonly audit?: PersonalMemoryAuditOptions
-  readonly decidedBy?: string
-  readonly newEntryId?: string
-  readonly newConflictId?: string
+export interface ActionServiceOptions extends PersonalMemoryMutationOptions {
   readonly origin?: "user" | "system"
+  readonly auditCollector?: PersonalMemoryAuditEvent[]
 }
 
 export interface ActionSuccessConfirmed {
@@ -94,7 +91,6 @@ function fromEntryFailure(failure: EntryMutationFailure): DomainFailure {
 function entryOptionsFrom(
   userId: string,
   options: ActionServiceOptions,
-  withAudit: boolean,
 ): EntryServiceOptions {
   return {
     ...(options.now !== undefined ? { now: options.now } : {}),
@@ -103,31 +99,11 @@ function entryOptionsFrom(
     ...(options.env !== undefined ? { env: options.env } : {}),
     ...(options.log !== undefined ? { log: options.log } : {}),
     ...(options.origin !== undefined ? { origin: options.origin } : { origin: "user" as const }),
-    ...(withAudit && options.audit !== undefined ? { audit: options.audit } : {}),
   }
-}
-
-function decidedByOf(options: ActionServiceOptions): string | null {
-  if (options.decidedBy !== undefined && options.decidedBy.trim().length > 0) {
-    return options.decidedBy
-  }
-  const actorId = options.audit?.actor.actorId
-  if (actorId !== undefined && actorId.trim().length > 0) return actorId
-  return null
 }
 
 function timestampOf(options: ActionServiceOptions): string {
-  return timestampOfNow(options.now)
-}
-
-function storeOptionsFrom(options: ActionServiceOptions) {
-  return {
-    ...(options.deps !== undefined ? { deps: options.deps } : {}),
-    ...(options.now !== undefined ? { now: options.now } : {}),
-    ...(options.config !== undefined ? { config: options.config } : {}),
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
-  }
+  return timestampOfShared(options)
 }
 
 async function refreshIndex(
@@ -147,111 +123,74 @@ async function refreshIndex(
   }
 }
 
-function auditBaseOf(options: ActionServiceOptions): { actor: PersonalMemoryAuditOptions["actor"]; occurredAt?: number } | null {
-  const audit = options.audit
-  if (audit === undefined) return null
-  const occurredAt =
-    audit.occurredAt ??
-    (options.now !== undefined ? Math.floor(options.now().getTime() / 1000) : undefined)
-  return {
-    actor: audit.actor,
-    ...(occurredAt !== undefined ? { occurredAt } : {}),
-  }
-}
-
-async function emitAudit(
-  options: ActionServiceOptions,
-  build: (base: { actor: PersonalMemoryAuditOptions["actor"]; occurredAt?: number }) => PersonalMemoryAuditEvent,
-): Promise<void> {
-  const audit = options.audit
-  const base = auditBaseOf(options)
-  if (audit === undefined || base === null) return
-  try {
-    const event = build(base)
-    await recordPersonalMemoryAudit(audit.target, event, {
-      ...(audit.warn !== undefined ? { warn: audit.warn } : {}),
-      ...(audit.record !== undefined ? { record: audit.record } : {}),
-    })
-  } catch (error) {
-    const log = options.log ?? resolveStorageDeps(options.deps).log
-    log(`[personal-memory] 审计事件构造或写入失败，已忽略（不阻断业务）：${errorMessageOf(error)}`)
-  }
-}
-
-type LocateActiveResult =
-  | { readonly ok: true; readonly entry: Entry }
-  | DomainFailure
-
 async function locateActiveEntry(
   root: string,
   userId: string,
   entryId: string | null,
   options: ActionServiceOptions,
-): Promise<LocateActiveResult> {
-  if (entryId === null || !isEntryId(entryId)) {
-    return domainFailure("bad_request", "缺少目标条目", { field: "target_entry_id" })
-  }
-  const readOpts = options.deps !== undefined ? { deps: options.deps } : {}
-  for (const kind of KIND_IDS) {
-    const active = await readEntry(root, userId, kind, entryId, readOpts)
-    if (active.status === "read_failed") {
-      return domainFailure("read_failed", active.message)
-    }
-    if (active.status === "ok") {
-      if (active.entry.status !== "active") {
-        return domainFailure("invalid_state", "只有生效中的记忆可以执行该动作")
-      }
-      return { ok: true, entry: active.entry }
-    }
-  }
-  for (const kind of KIND_IDS) {
-    const archived = await readEntry(root, userId, kind, entryId, { ...readOpts, archived: true })
-    if (archived.status === "read_failed") {
-      return domainFailure("read_failed", archived.message)
-    }
-    if (archived.status === "ok") {
-      return domainFailure("invalid_state", "只有生效中的记忆可以执行该动作")
-    }
-  }
-  return domainFailure("not_found", "未找到这条记忆")
+) {
+  return locateActiveEntryShared(root, userId, entryId, options, {
+    unknownId: "bad_request",
+    inactiveMessage: "只有生效中的记忆可以执行该动作",
+  })
 }
 
 function sameSource(left: EntrySource, right: EntrySource): boolean {
   return left.type === right.type && left.ref === right.ref
 }
 
-/** 解析 `extra.corroborating_sources` 里已追加的来源（忽略损坏内容，绝不跳过校验导致的半条）。 */
-function parseAppendedSources(entry: Entry): EntrySource[] {
+type AppendedSourcesResult =
+  | { readonly ok: true; readonly sources: EntrySource[] }
+  | { readonly ok: false; readonly message: string }
+
+/**
+ * 严格解析 `extra.corroborating_sources`：字段缺失视为空；存在但损坏（非 JSON、非数组、
+ * 条目形状非法）返回失败，由写路径拒绝覆盖并以 `read_failed` 报错（#006-28 不静默吞错）。
+ */
+function readAppendedSources(entry: Entry): AppendedSourcesResult {
   const raw = entry.extra?.[CORROBORATING_SOURCES_KEY]
-  if (typeof raw !== "string") return []
+  if (raw === undefined) return { ok: true, sources: [] }
+  if (typeof raw !== "string") {
+    return { ok: false, message: "记忆文件损坏，请稍后再试" }
+  }
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
-    return []
+    return { ok: false, message: "记忆文件损坏，请稍后再试" }
   }
-  if (!Array.isArray(parsed)) return []
+  if (!Array.isArray(parsed)) {
+    return { ok: false, message: "记忆文件损坏，请稍后再试" }
+  }
   const sources: EntrySource[] = []
   for (const item of parsed) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) continue
-    const record = item as Record<string, unknown>
-    const type = record.type
-    const ref = record.ref
-    if (typeof type !== "string" || !isEntrySourceType(type)) continue
-    if (typeof ref !== "string" || ref.trim().length === 0 || /[\r\n]/.test(ref)) continue
+    if (!isPlainRecord(item)) {
+      return { ok: false, message: "记忆文件损坏，请稍后再试" }
+    }
+    const type = item.type
+    const ref = item.ref
+    if (typeof type !== "string" || !isEntrySourceType(type)) {
+      return { ok: false, message: "记忆文件损坏，请稍后再试" }
+    }
+    if (typeof ref !== "string" || ref.trim().length === 0 || /[\r\n]/.test(ref)) {
+      return { ok: false, message: "记忆文件损坏，请稍后再试" }
+    }
     const source: EntrySource = { type, ref }
     if (!sources.some((existing) => sameSource(existing, source))) sources.push(source)
   }
-  return sources
+  return { ok: true, sources }
 }
 
 /**
  * 条目全部来源（主来源在前，随后是去重后的佐证来源）。供检索/详情呈现复用同一读法，
  * 避免各模块各自解析 `extra.corroborating_sources`（#002-06 单一出处）。
+ * 只读展示用：损坏时降级为仅主来源，不改写文件；写路径用严格解析返回 read_failed。
  */
 export function corroboratingSourcesOf(entry: Entry): EntrySource[] {
   const sources: EntrySource[] = [entry.source]
-  for (const appended of parseAppendedSources(entry)) {
+  const parsed = readAppendedSources(entry)
+  if (!parsed.ok) return sources
+  for (const appended of parsed.sources) {
     if (sources.some((existing) => sameSource(existing, appended))) continue
     sources.push(appended)
   }
@@ -277,12 +216,23 @@ async function applyCreate(
       body: proposal.body,
       source: proposal.source,
       confidence: "CONFIRMED",
-      confirmed_by: decidedByOf(options),
+      confirmed_by: confirmedByOf(options, userId),
       confirmed_at: nowTs,
     },
-    entryOptionsFrom(userId, options, true),
+    entryOptionsFrom(userId, options),
   )
   if (!created.ok) return fromEntryFailure(created)
+  await emitAudit(options, (base) =>
+    buildCreateAuditEvent({
+      ...base,
+      entryId: created.entry.id,
+      kind: created.entry.kind,
+      scope: created.entry.scope,
+      title: created.entry.title,
+      body: created.entry.body,
+      sourceType: created.entry.source.type,
+    }),
+  )
   return {
     ok: true,
     action: "create",
@@ -319,14 +269,24 @@ async function applyRefine(
       kind: proposal.kind,
       scope: proposal.scope,
       source: proposal.source,
-      confirmed_by: decidedByOf(options),
+      confirmed_by: confirmedByOf(options, userId),
       confirmed_at: nowTs,
       expected_updated_at: target.updated_at,
       changeType: "refine",
     },
-    entryOptionsFrom(userId, options, true),
+    entryOptionsFrom(userId, options),
   )
   if (!corrected.ok) return fromEntryFailure(corrected)
+  await emitAudit(options, (base) =>
+    buildUpdateAuditEvent({
+      ...base,
+      entryId: corrected.entry.id,
+      kind: corrected.entry.kind,
+      scope: corrected.entry.scope,
+      changeType: "refine",
+      supersedes: target.id,
+    }),
+  )
   return {
     ok: true,
     action: "refine",
@@ -347,10 +307,16 @@ async function applyCorroborate(
   const located = await locateActiveEntry(root, userId, proposal.target_entry_id, options)
   if (!located.ok) return located
   const target = located.entry
-  const existingExtras = parseAppendedSources(target)
+  const existing = readAppendedSources(target)
+  if (!existing.ok) {
+    const log = options.log ?? resolveStorageDeps(options.deps).log
+    log(`[personal-memory] 条目佐证来源字段损坏，拒绝覆盖：${target.id}`)
+    return domainFailure("read_failed", existing.message)
+  }
+  const existingExtras = existing.sources
   const alreadyKnown =
     sameSource(target.source, proposal.source) ||
-    existingExtras.some((existing) => sameSource(existing, proposal.source))
+    existingExtras.some((item) => sameSource(item, proposal.source))
   if (alreadyKnown) {
     return {
       ok: true,
@@ -367,7 +333,7 @@ async function applyCorroborate(
     ...target,
     updated_at: nowTs,
     extra: {
-      ...(target.extra ?? {}),
+      ...target.extra,
       [CORROBORATING_SOURCES_KEY]: JSON.stringify(appended),
     },
   })

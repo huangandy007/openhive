@@ -121,7 +121,7 @@ export class FileJournal {
     const d = resolveStorageDeps(this.options.deps)
     const log = this.options.log ?? d.log
     for (let index = this.entries.length - 1; index >= 0; index -= 1) {
-      const entry = this.entries[index]!
+      const entry = this.entries[index]
       if (entry.bytes === null) {
         try {
           await d.removeFile(entry.path)
