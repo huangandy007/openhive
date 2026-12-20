@@ -80,6 +80,16 @@ export const AUDIT_ACTIONS = [
   "data-source.update",
   "tool.denied",
   "governance.denied",
+  // 【保留的定制 · 同步上游时不要丢】个人记忆 MVP 7 个审计动作（027 · C-AUDIT-1 / FR-022）。
+  // 第二期上线时再追加到闭集（MVP 不产生事件）：personal_memory.admin_view、
+  // personal_memory.promote_request、personal_memory.promote_approved、personal_memory.promote_rejected。
+  "personal_memory.propose",
+  "personal_memory.confirm",
+  "personal_memory.reject",
+  "personal_memory.create",
+  "personal_memory.update",
+  "personal_memory.disable",
+  "personal_memory.delete",
 ] as const
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[number]

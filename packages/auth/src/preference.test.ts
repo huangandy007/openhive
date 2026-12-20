@@ -86,6 +86,15 @@ describe("auth.user_preference", () => {
     expect(PREFERENCE_KEYS).toContain("asset.pageSize")
   })
 
+  /** 【保留的定制 · 同步上游时不要丢】027 · 个人记忆两个账号偏好键（C-PREF-1）。 */
+  test("闭集追加 personalMemory.applyHint 与 personalMemory.workFootprint", () => {
+    expect(PREFERENCE_KEYS).toEqual([
+      "asset.pageSize",
+      "personalMemory.applyHint",
+      "personalMemory.workFootprint",
+    ])
+  })
+
   test("用户注销级联删除偏好", async () => {
     const db = await freshDb()
     await writePreference(db, "u1", "asset.pageSize", "20", 1)

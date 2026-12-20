@@ -21,8 +21,17 @@ import { rowsOf } from "./migrate"
  * 这个键谁校验。本层只保证「键认得出、值放得进」。
  */
 
-/** 认识的偏好键（闭集）。键名带域前缀，避免不同模块撞名。 */
-export const PREFERENCE_KEYS = ["asset.pageSize"] as const
+/**
+ * 认识的偏好键（闭集）。键名带域前缀，避免不同模块撞名。
+ *
+ * 【保留的定制 · 同步上游时不要丢】027 · 个人记忆账号开关（C-PREF-1 / FR-029、FR-046）：
+ * `personalMemory.applyHint` / `personalMemory.workFootprint`，取值仅 `"on" | "off"`（由出口校验）。
+ */
+export const PREFERENCE_KEYS = [
+  "asset.pageSize",
+  "personalMemory.applyHint",
+  "personalMemory.workFootprint",
+] as const
 export type PreferenceKey = (typeof PREFERENCE_KEYS)[number]
 
 /** 值的长度上限：偏好是标量，不是文档。超长一律拒绝，别让一张表变成存储。 */

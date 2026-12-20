@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { SHARED_ROOT_ENV, WORKSPACE_ROOT_ENV, createWorkspace, sharedRoot, workspaceRoot } from "./workspace"
+import {
+  SHARED_ROOT_ENV,
+  WORKSPACE_ROOT_ENV,
+  createWorkspace,
+  personalMemoryDirectory,
+  sharedRoot,
+  workspaceRoot,
+} from "./workspace"
 
 const USER_ID = "0f9c2a5e-1b3d-4a6f-8c7e-2d4b6a8c0e1f"
 
@@ -53,6 +60,26 @@ describe("sharedRoot", () => {
   /** 空串按「未配置」处理——与 `workspaceRoot` 同一个 `||` 语义，不是 `??`（空串不是合法根）。 */
   test("空串按未配置处理（与 workspaceRoot 同款）", () => {
     expect(sharedRoot({ [SHARED_ROOT_ENV]: "" })).toBe("/shared")
+  })
+})
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】027 · 个人记忆目录单一出处（C-STORAGE-1 / data-model §1）。
+ *
+ * 根必须是 `{root}/{userId}/.openhive/personal-memory`，且 userId 校验走既有 `assertSafeUserId`
+ * ——所有入口（工具、注入、HTTP、导入导出）只经这一个函数取目录，`../` 不能逃出沙箱。
+ */
+describe("personalMemoryDirectory", () => {
+  test("拼出 {root}/{userId}/.openhive/personal-memory", () => {
+    expect(personalMemoryDirectory("/workspaces", USER_ID)).toBe(
+      join("/workspaces", USER_ID, ".openhive", "personal-memory"),
+    )
+  })
+
+  test("userId 含路径穿越 / 分隔符 / 空串时拒绝", () => {
+    for (const bad of ["../escape", "..\\escape", "a/b", "a\\b", "", ".", ".."]) {
+      expect(() => personalMemoryDirectory("/workspaces", bad)).toThrow()
+    }
   })
 })
 
