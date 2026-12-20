@@ -49,6 +49,10 @@ export function isRuleKind(kind: PersonalMemoryKind): kind is RuleKind {
   return (RULE_KINDS as readonly string[]).includes(kind)
 }
 
+export function isMemoryKind(kind: string): kind is MemoryKind {
+  return (MEMORY_KINDS as readonly string[]).includes(kind)
+}
+
 /** 条目落点相对目录（相对个人记忆根）。 */
 export const KIND_DIRECTORIES: Record<PersonalMemoryKind, string> = {
   iron_rule: "rules",
