@@ -12,6 +12,8 @@ import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Config } from "@/config/config"
 import { FrontmatterError } from "@opencode-ai/core/v1/config/error"
 import { ConfigMarkdown } from "@/config/markdown"
+import { RESERVED_SKILL_NAMES } from "@opencode-ai/core/skill/reserved"
+import { systemSkillsRoot } from "@/personal-memory/constants"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Glob } from "@opencode-ai/core/util/glob"
 import { Discovery } from "./discovery"
@@ -36,7 +38,7 @@ const SKILL_PATTERN = "**/SKILL.md"
  * 规则：**越贴近项目的副本越优先**；同档再按路径字典序（`更强` 里），所以最终赢家是
  * `(tier, path)` 上的全序，与到达顺序无关。内置技能档位最低 ⇒ 磁盘上任何同名技能都能盖掉它。
  */
-const TIER = {
+export const TIER = {
   builtIn: 0,
   /** `~/.claude/skills`、`.agents/skills`（含向上找到的）：别人家的兼容目录。 */
   external: 1,
@@ -46,6 +48,8 @@ const TIER = {
   opencode: 3,
   /** 本项目目录里的 `.opencode/{skill,skills}`：项目自己的技能，最优先。 */
   project: 4,
+  /** 【保留的定制 · 同步上游时不要丢】027 · 系统内置 skill 目录（`OPENHIVE_SYSTEM_SKILLS_ROOT`）：最高档，保留名不可被遮蔽。 */
+  system: 5,
 } as const
 
 const 更强 = (a: { tier: number; path: string }, b: { tier: number; path: string }) =>
@@ -165,6 +169,18 @@ const add = Effect.fnUntraced(function* (
 
   if (!isSkillFrontmatter(md.data)) return
 
+  // 【保留的定制 · 同步上游时不要丢】027 · 保留名防遮蔽（C-SKILL-1 / FR-010）：
+  // 系统保留名（`RESERVED_SKILL_NAMES`）只接受 `TIER.system` 来源；低档同名来源直接丢弃
+  // 并告警，不论扫描/解析先后，系统内置版本都不会被遮蔽。
+  if (tier !== TIER.system && RESERVED_SKILL_NAMES.includes(md.data.name)) {
+    yield* Effect.logWarning("reserved skill name shadowing blocked", {
+      name: md.data.name,
+      source: match,
+      tier,
+    })
+    return
+  }
+
   state.dirs.add(path.dirname(match))
 
   // 同名去重：按 `(档位, 路径)` 全序判定，**与解析完成顺序无关**（见 `TIER`）。
@@ -234,6 +250,14 @@ const discoverSkills = Effect.fnUntraced(function* (
   worktree: string,
 ) {
   const state: ScanState = { matches: new Map(), dirs: new Set() }
+
+  // 【保留的定制 · 同步上游时不要丢】027 · 系统内置 skill 目录（C-SKILL-1 / FR-010）：
+  // 默认 `${OPENHIVE_ASSETS_ROOT:-/assets}/system/skills`，与 `/assets/global/skills` 平行；
+  // 目录缺失时 fail-safe（不阻断其它技能发现），以最高档 `TIER.system` 入表。
+  const 系统技能目录 = systemSkillsRoot(process.env)
+  if (yield* fsys.isDir(系统技能目录)) {
+    yield* scan(state, 系统技能目录, SKILL_PATTERN, TIER.system, { scope: "system" })
+  }
 
   const externalDirs: string[] = []
   if (!disableExternalSkills) {
