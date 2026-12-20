@@ -17,7 +17,6 @@ import {
   FILE_NAMES,
   KIND_DIRECTORIES,
   isPersonalMemoryKind,
-  isRuleKind,
   personalMemoryConfig,
   type PersonalMemoryConfig,
 } from "./constants"
@@ -34,6 +33,7 @@ import {
   isEntryId,
   personalMemoryPaths,
 } from "./paths"
+import { computeResidentUsage } from "./resident-usage"
 import {
   atomicWriteFile,
   errorCodeOf,
@@ -203,27 +203,17 @@ function indexEntryOf(item: ScannedEntry): IndexEntry {
 }
 
 /**
- * 预算快照：条数按全量 active 常驻条目统计；字数暂按标题+正文码点估算，
- * 待写入期预算 / 渲染契约的单一计算落地后替换（保持 `_index.json.usage` 为只读缓存）。
+ * 预算快照：与写入期预算共用 `resident-usage.ts` 的单一计算
+ * （全量 active 常驻条目的渲染契约字数 / 条数；`_index.json.usage` 只是只读缓存）。
  */
 function computeUsage(
   scanned: readonly ScannedEntry[],
   config: PersonalMemoryConfig,
 ): UsageSummary {
-  const activeRules = scanned.filter(
-    (item) => !item.archived && item.entry.status === "active" && isRuleKind(item.entry.kind),
+  return computeResidentUsage(
+    scanned.filter((item) => !item.archived).map((item) => item.entry),
+    config,
   )
-  const rulesChars = activeRules.reduce(
-    (sum, item) => sum + charLength(item.entry.title) + charLength(item.entry.body),
-    0,
-  )
-  return {
-    rules_chars: rulesChars,
-    rules_count: activeRules.length,
-    rules_budget_chars: config.rulesBudgetChars,
-    rules_budget_count: config.rulesMaxEntries,
-    rules_truncated_count: 0,
-  }
 }
 
 function toNumberOr(value: unknown, fallback: number): number {
@@ -529,6 +519,92 @@ export async function mergeIndexStats(
 ): Promise<MergeIndexStatsResult> {
   return withPathLock(indexLockKey(root, userId), () =>
     mergeIndexStatsUnlocked(root, userId, updates, options),
+  )
+}
+
+export type RemoveIndexStatsResult =
+  | {
+      readonly ok: true
+      readonly index: IndexFile
+      readonly index_stale: boolean
+      readonly directoryMissing: boolean
+      readonly removed: readonly string[]
+      readonly warning?: string
+    }
+  | { readonly ok: false; readonly code: "read_failed"; readonly message: string }
+
+async function removeIndexStatsUnlocked(
+  root: string,
+  userId: string,
+  ids: readonly string[],
+  options: IndexStoreOptions = {},
+): Promise<RemoveIndexStatsResult> {
+  const d = resolveStorageDeps(options.deps)
+  const log = options.log ?? d.log
+  const read = await readIndexUnlocked(root, userId, options)
+  if (!read.ok) return read
+  if (read.directoryMissing) {
+    return {
+      ok: true,
+      index: read.index,
+      index_stale: read.index_stale,
+      directoryMissing: true,
+      removed: [],
+    }
+  }
+
+  const stats: Record<string, EntryStats> = { ...read.index.stats }
+  const removed: string[] = []
+  for (const id of [...new Set(ids)].sort()) {
+    if (!Object.prototype.hasOwnProperty.call(stats, id)) continue
+    delete stats[id]
+    removed.push(id)
+  }
+  if (removed.length === 0) {
+    return {
+      ok: true,
+      index: read.index,
+      index_stale: read.index_stale,
+      directoryMissing: false,
+      removed,
+    }
+  }
+
+  const index: IndexFile = { ...read.index, stats }
+  const paths = personalMemoryPaths(root, userId)
+  const written = await atomicWriteFile(paths.index, `${JSON.stringify(index, null, 2)}\n`, options.deps)
+  if (!written.ok) {
+    log(`[personal-memory] 清理索引统计失败，标记索引待重建：${written.message}`)
+    return {
+      ok: true,
+      index,
+      index_stale: true,
+      directoryMissing: false,
+      removed,
+      warning: written.message,
+    }
+  }
+  return {
+    ok: true,
+    index,
+    index_stale: false,
+    directoryMissing: false,
+    removed,
+  }
+}
+
+/**
+ * 彻底删除条目后清理 `_index.json.stats` 中对应键（重建会保留旧 stats，需显式清除）。
+ * 不改变 version 与 generated_at，与重建/合并按索引路径串行化。
+ */
+export async function removeIndexStats(
+  root: string,
+  userId: string,
+  ids: readonly string[],
+  options: IndexStoreOptions = {},
+): Promise<RemoveIndexStatsResult> {
+  return withPathLock(indexLockKey(root, userId), () =>
+    removeIndexStatsUnlocked(root, userId, ids, options),
   )
 }
 

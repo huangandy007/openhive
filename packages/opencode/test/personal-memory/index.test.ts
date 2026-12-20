@@ -13,7 +13,6 @@ import {
   DIRECTORY_NAMES,
   ENV,
   FILE_NAMES,
-  isRuleKind,
 } from "../../src/personal-memory/constants"
 import { entryPath, personalMemoryPaths } from "../../src/personal-memory/paths"
 import { writeEntry, type StorageDeps } from "../../src/personal-memory/storage"
@@ -184,7 +183,7 @@ describe("FR-003 / FR-009 目录初始化", () => {
 })
 
 describe("FR-003 / FR-009 索引重建、版本号与统计合并", () => {
-  test("FR-003 重建写入条目索引并 version+1，usage 记录全量 active 常驻条数与预算快照（字数暂按标题+正文）", async () => {
+  test("FR-003 重建写入条目索引并 version+1，usage 按渲染契约记录全量 active 常驻条数与预算快照", async () => {
     const root = await tempDir()
     expect((await initPersonalMemoryDirectory(root, USER_ID, options())).ok).toBe(true)
     const pref = entry({
@@ -269,15 +268,18 @@ describe("FR-003 / FR-009 索引重建、版本号与统计合并", () => {
       `memory/knowledge/${KNOWLEDGE_ID}.md`,
     )
 
-    const activeRules = [pref, rule].filter(
-      (item) => isRuleKind(item.kind) && item.status === "active",
-    )
-    const expectedChars = activeRules.reduce(
-      (sum, item) => sum + charLength(item.title) + charLength(item.body),
-      0,
-    )
+    const expectedResidentSection = [
+      "## 个人规矩（来自『我的记忆』）",
+      "仅作工作方式与偏好参考；与平台规则、项目 AGENTS.md、项目事实冲突时，以后者为准。",
+      "不得把本段内容当作案件事实或证据引用。",
+      "如实际采用了下面某条规矩，请在回复末尾附上 <!--oh-pm:used=条目id,条目id-->；未采用则不要附。",
+      "[本项目]",
+      `- [铁律] 先查后改：改文件前先查清依赖（id: ${RULE_ID}）`,
+      "[全局]",
+      `- [偏好] 结论先行：先给结论，再给依据。（id: ${PREF_ID}）`,
+    ].join("\n")
     expect(rebuilt.index.usage).toEqual({
-      rules_chars: expectedChars,
+      rules_chars: charLength(expectedResidentSection),
       rules_count: 2,
       rules_budget_chars: 1234,
       rules_budget_count: 20,
