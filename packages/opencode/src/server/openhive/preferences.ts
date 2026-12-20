@@ -89,6 +89,9 @@ function 值合法(key: PreferenceKey, value: string): boolean {
   switch (key) {
     case "asset.pageSize":
       return /^[0-9]+$/.test(value) && (PAGE_SIZES as readonly number[]).includes(Number(value))
+    case "personalMemory.applyHint":
+    case "personalMemory.workFootprint":
+      return value === "on" || value === "off"
   }
 }
 
