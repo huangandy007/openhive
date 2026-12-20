@@ -119,6 +119,9 @@ describe("memory-copy 中栏文案（C-UI-2 / C-UI-9 / FR-039）", () => {
     expect(CENTER_COPY.usageNearWithMerge(300, 2)).toBe(
       "接近上限：还剩 300 字。建议合并 2 条相近的偏好，或把常用经验降级为按需检索",
     )
+    expect(CENTER_COPY.usageOverCount(2)).toBe(
+      "已达上限：超出 2 条。建议合并相近的偏好，或把常用经验降级为按需检索",
+    )
     expect(CENTER_COPY.truncated(2)).toBe("有 2 条未加载")
     expect(CENTER_COPY.statPending(3)).toBe("待确认 3")
     expect(CENTER_COPY.statConflict(3)).toBe("重复 / 冲突 3")
@@ -250,6 +253,7 @@ describe("memory-copy 无内部术语、仅中文（FR-044 / controller ruling�
       CENTER_COPY.usageNear(300),
       CENTER_COPY.usageNearWithMerge(300, 2),
       CENTER_COPY.usageOver(1),
+      CENTER_COPY.usageOverCount(2),
       CENTER_COPY.truncated(2),
       CENTER_COPY.statPending(3),
       CENTER_COPY.statConflict(3),

@@ -185,7 +185,8 @@ describe("PersonalMemoryCenter 用量卡、琥珀警告与统计", () => {
     expect(取(host, "memory-center-truncated")?.textContent?.trim()).toBe("有 2 条未加载")
 
     expect(取(host, "memory-center-stat-pending")?.textContent?.trim()).toBe("待确认 7")
-    expect(取(host, "memory-center-stat-conflict")?.textContent?.trim()).toBe("重复 / 冲突 3")
+    // 控制器 Ruling：重复 / 冲突数 = duplicateTitleCount(4) + conflictOpenCount(3)
+    expect(取(host, "memory-center-stat-conflict")?.textContent?.trim()).toBe("重复 / 冲突 7")
     expect(取(host, "memory-center-stat-overdue")?.textContent?.trim()).toBe("超期未复核 5")
     expect(取(host, "memory-center-stat-scope")?.textContent?.trim()).toBe(
       "作用域分布：全局 9 · 场景 4 · 项目 2",
@@ -205,7 +206,9 @@ describe("PersonalMemoryCenter 用量卡、琥珀警告与统计", () => {
       }),
       entries: [条目()],
     })
-    expect(取(超.host, "memory-center-usage-progress")?.getAttribute("aria-valuenow")).toBe("1600")
+    // 超预算时 aria-valuenow 封顶到 max，避免 now > max 的非法无障碍状态
+    expect(取(超.host, "memory-center-usage-progress")?.getAttribute("aria-valuenow")).toBe("1500")
+    expect(取(超.host, "memory-center-usage-progress")?.getAttribute("aria-valuemax")).toBe("1500")
     expect(取(超.host, "memory-center-usage-fill")?.style.width).toBe("100%")
     expect(取(超.host, "memory-center-usage-warning")?.textContent?.trim()).toBe(
       "已达上限：超出 100 字。建议合并相近的偏好，或把常用经验降级为按需检索",
@@ -231,6 +234,31 @@ describe("PersonalMemoryCenter 用量卡、琥珀警告与统计", () => {
     expect(取(正常.host, "memory-center-usage-warning") === null).toBe(true)
     expect(取(正常.host, "memory-center-truncated") === null).toBe(true)
     正常.dispose()
+  })
+
+  test("仅条数超预算：显示按条数的已达上限警告，不落成字数剩余/负数", () => {
+    const { host, dispose } = 挂({
+      overview: 概览({
+        usage: { ...用量, rulesChars: 1200, rulesCount: 31, rulesBudgetCount: 30 },
+      }),
+      entries: [条目()],
+    })
+    expect(取(host, "memory-center-usage-warning")?.textContent?.trim()).toBe(
+      "已达上限：超出 1 条。建议合并相近的偏好，或把常用经验降级为按需检索",
+    )
+    dispose()
+  })
+
+  test("重复 / 冲突数取两项之和；合并提示仍用重复标题数", () => {
+    const { host, dispose } = 挂({
+      overview: 概览({ conflictOpenCount: 2, duplicateTitleCount: 5 }),
+      entries: [条目()],
+    })
+    expect(取(host, "memory-center-stat-conflict")?.textContent?.trim()).toBe("重复 / 冲突 7")
+    expect(取(host, "memory-center-usage-warning")?.textContent?.trim()).toBe(
+      "接近上限：还剩 300 字。建议合并 5 条相近的偏好，或把常用经验降级为按需检索",
+    )
+    dispose()
   })
 })
 

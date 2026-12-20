@@ -115,8 +115,10 @@ export function PersonalMemoryCenter(props: PersonalMemoryCenterProps) {
     const overview = props.overview
     if (overview === undefined) return null
     const usage = overview.usage
-    const 超出 = usage.rulesChars - usage.rulesBudgetChars
-    if (超出 > 0) return CENTER_COPY.usageOver(超出)
+    const 超出字 = usage.rulesChars - usage.rulesBudgetChars
+    if (超出字 > 0) return CENTER_COPY.usageOver(超出字)
+    const 超出条 = usage.rulesCount - usage.rulesBudgetCount
+    if (超出条 > 0) return CENTER_COPY.usageOverCount(超出条)
     const 字比 = usage.rulesBudgetChars > 0 ? usage.rulesChars / usage.rulesBudgetChars : 0
     const 条比 = usage.rulesBudgetCount > 0 ? usage.rulesCount / usage.rulesBudgetCount : 0
     if (字比 < 0.8 && 条比 < 0.8) return null
@@ -341,7 +343,10 @@ export function PersonalMemoryCenter(props: PersonalMemoryCenterProps) {
                 role="progressbar"
                 aria-label={CENTER_COPY.usageTitle}
                 aria-valuemin="0"
-                aria-valuenow={props.overview!.usage.rulesChars}
+                aria-valuenow={Math.min(
+                  props.overview!.usage.rulesChars,
+                  props.overview!.usage.rulesBudgetChars,
+                )}
                 aria-valuemax={props.overview!.usage.rulesBudgetChars}
                 class="h-2 w-full overflow-hidden rounded-full bg-v2-background-bg-base"
               >
@@ -373,7 +378,10 @@ export function PersonalMemoryCenter(props: PersonalMemoryCenterProps) {
                 {CENTER_COPY.statPending(props.overview!.pendingCount)}
               </span>
               <span data-slot="memory-center-stat-conflict">
-                {CENTER_COPY.statConflict(props.overview!.conflictOpenCount)}
+                {/* 控制器 Ruling：重复 / 冲突数 = 重复标题数 + 未关闭冲突数；合并提示仍用重复标题数 */}
+                {CENTER_COPY.statConflict(
+                  props.overview!.duplicateTitleCount + props.overview!.conflictOpenCount,
+                )}
               </span>
               <span data-slot="memory-center-stat-overdue">
                 {CENTER_COPY.statOverdue(props.overview!.overdueReviewCount)}

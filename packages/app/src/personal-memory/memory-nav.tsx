@@ -160,7 +160,7 @@ export function MemoryNav(props: MemoryNavProps) {
             role="progressbar"
             aria-label={NAV_COPY.usageTitle}
             aria-valuemin="0"
-            aria-valuenow={props.usage!.rulesChars}
+            aria-valuenow={Math.min(props.usage!.rulesChars, props.usage!.rulesBudgetChars)}
             aria-valuemax={props.usage!.rulesBudgetChars}
             class="h-1.5 w-full overflow-hidden rounded-full bg-v2-background-bg-base"
           >

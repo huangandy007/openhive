@@ -68,6 +68,19 @@ export interface MemoryUsage {
   }
 }
 
+/**
+ * 409 `rules_budget_exceeded` 响应里的 `usage`（服务端 `UsageSummary`）：
+ * 只有 5 个字段，**没有** overview 的 `truncated_count` / `scope_distribution`。
+ * 不复用 `MemoryUsage`，避免两种服务端形状互相冒充。
+ */
+export interface MemoryBudgetUsage {
+  readonly rulesChars: number
+  readonly rulesCount: number
+  readonly rulesBudgetChars: number
+  readonly rulesBudgetCount: number
+  readonly rulesTruncatedCount: number
+}
+
 export interface MemoryOverview {
   readonly state: "ok" | "empty"
   readonly usage: MemoryUsage
@@ -237,7 +250,7 @@ export type MemoryOutcome<T> =
       readonly kind: "rejected"
       readonly code: string
       readonly error: string
-      readonly usage?: MemoryUsage
+      readonly usage?: MemoryBudgetUsage
     }
   | { readonly kind: "failed"; readonly message: string; readonly code?: string }
 
@@ -359,6 +372,18 @@ const parseUsage = (value: unknown): MemoryUsage => {
       scenario: num(dist.scenario, "usage.scope_distribution.scenario"),
       project: num(dist.project, "usage.scope_distribution.project"),
     },
+  }
+}
+
+/** 409 拒绝响应专用：只接受服务端真实 `UsageSummary` 五字段，缺一即形状漂移。 */
+const parseBudgetUsage = (value: unknown): MemoryBudgetUsage => {
+  const r = record(value, "usage")
+  return {
+    rulesChars: num(r.rules_chars, "usage.rules_chars"),
+    rulesCount: num(r.rules_count, "usage.rules_count"),
+    rulesBudgetChars: num(r.rules_budget_chars, "usage.rules_budget_chars"),
+    rulesBudgetCount: num(r.rules_budget_count, "usage.rules_budget_count"),
+    rulesTruncatedCount: num(r.rules_truncated_count, "usage.rules_truncated_count"),
   }
 }
 
@@ -567,10 +592,10 @@ async function request<T>(
     const code = typeof raw.code === "string" && raw.code.length > 0 ? raw.code : "request_failed"
     const error =
       typeof raw.error === "string" && raw.error.length > 0 ? raw.error : fallbackErrorFor(code)
-    let usage: MemoryUsage | undefined
+    let usage: MemoryBudgetUsage | undefined
     if (raw.usage !== undefined) {
       try {
-        usage = parseUsage(raw.usage)
+        usage = parseBudgetUsage(raw.usage)
       } catch {
         return { kind: "failed", message: API_COPY.badResponse }
       }

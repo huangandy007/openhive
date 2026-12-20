@@ -6,7 +6,7 @@
  * 作用域下拉默认只有「全局」，具体项目/场景选项由父级通过 `scopeOptions` 传入（T009 装配）。
  */
 
-import { For, Show, createMemo, createSignal } from "solid-js"
+import { For, Show, createMemo, createSignal, createUniqueId } from "solid-js"
 import { KIND_IDS, KIND_LIMITS, type MemoryKind } from "./memory-api"
 import { FORM_COPY, KIND_COPY, scopeLabel } from "./memory-copy"
 
@@ -49,29 +49,68 @@ export interface MemoryFormProps {
 
 const 徽标 = "rounded-[4px] bg-v2-background-bg-layer-02 px-1.5 py-0.5 text-[11px] text-v2-text-text-muted"
 
-const 归一复核 = (value: string | null | undefined): string => {
+const 纯日期 = /^\d{4}-\d{2}-\d{2}$/
+
+/** `<input type="date">` 只认日期；完整时间戳显示时取前 10 位。 */
+const 显示复核 = (value: string | null | undefined): string => {
   if (value === null || value === undefined) return ""
   return value.length >= 10 ? value.slice(0, 10) : value
 }
 
+/**
+ * review_at 归一的唯一收口处（表单提交边界）：
+ * 服务端只接受 `YYYY-MM-DDTHH:mm:ssZ` 或带偏移 ISO，纯日期会 400 `invalid_time`。
+ * - 初始值已是完整时间戳且用户没改日期 ⇒ 原样保留（避免把时分秒截成零点）；
+ * - 用户选了新日期 / 初始值是纯日期 ⇒ 补成 `YYYY-MM-DDT00:00:00Z`；
+ * - 清空 ⇒ null。
+ */
+const 归一提交复核 = (
+  日期: string,
+  初始原始: string | null | undefined,
+  已改: boolean,
+): string | null => {
+  const value = 日期.trim()
+  if (value === "") return null
+  if (
+    !已改 &&
+    typeof 初始原始 === "string" &&
+    初始原始.startsWith(`${value}T`) &&
+    初始原始.length > value.length
+  ) {
+    return 初始原始
+  }
+  if (纯日期.test(value)) return `${value}T00:00:00Z`
+  return value
+}
+
 export function MemoryForm(props: MemoryFormProps) {
   const 模式 = () => props.mode ?? "add"
+  const 实例 = createUniqueId()
+  const 标题id = `memory-form-title-${实例}`
+  const 正文id = `memory-form-body-${实例}`
+  const 作用域id = `memory-form-scope-${实例}`
+  const 复核id = `memory-form-review-${实例}`
 
   const [类别, set类别] = createSignal(props.initial?.kind ?? "preference")
   const [作用域, set作用域] = createSignal(props.initial?.scope ?? "global")
   const [标题, set标题] = createSignal(props.initial?.title ?? "")
   const [正文, set正文] = createSignal(props.initial?.body ?? "")
-  const [复核, set复核] = createSignal(归一复核(props.initial?.reviewAt))
+  const [复核, set复核] = createSignal(显示复核(props.initial?.reviewAt))
+  const [复核已改, set复核已改] = createSignal(false)
 
   const 上限 = createMemo(() => KIND_LIMITS[类别()])
   const 标题超长 = () => 标题().length > 上限().title
   const 正文超长 = () => 正文().length > 上限().body
-  const 可提交 = () =>
-    props.busy !== true &&
-    标题().trim().length > 0 &&
-    正文().trim().length > 0 &&
-    !标题超长() &&
-    !正文超长()
+  const 可提交 = () => {
+    if (props.busy === true) return false
+    if (模式() === "rescope") return 作用域().trim().length > 0
+    return (
+      标题().trim().length > 0 &&
+      正文().trim().length > 0 &&
+      !标题超长() &&
+      !正文超长()
+    )
+  }
 
   const 作用域选项 = createMemo<readonly MemoryFormScopeOption[]>(() => {
     const list: MemoryFormScopeOption[] = props.scopeOptions
@@ -100,13 +139,24 @@ export function MemoryForm(props: MemoryFormProps) {
   const 提交 = (event: Event) => {
     event.preventDefault()
     if (!可提交()) return
-    const 复核值 = 复核().trim()
+    if (模式() === "rescope") {
+      // 改作用域模式只提交新作用域；其余字段原样带回 initial（不 trim、不校验长度）。
+      const 原始 = props.initial
+      props.onSubmit?.({
+        kind: 原始?.kind ?? "preference",
+        scope: 作用域(),
+        title: 原始?.title ?? "",
+        body: 原始?.body ?? "",
+        reviewAt: 原始?.reviewAt ?? null,
+      })
+      return
+    }
     props.onSubmit?.({
       kind: 类别(),
       scope: 作用域(),
       title: 标题().trim(),
       body: 正文().trim(),
-      reviewAt: 复核值 === "" ? null : 复核值,
+      reviewAt: 归一提交复核(复核(), props.initial?.reviewAt, 复核已改()),
     })
   }
 
@@ -174,7 +224,7 @@ export function MemoryForm(props: MemoryFormProps) {
 
         <div class="flex flex-col gap-1">
           <div class="flex items-center justify-between">
-            <label class="text-[12px] font-medium" for="memory-form-title-input">
+            <label class="text-[12px] font-medium" for={标题id}>
               {FORM_COPY.titleLabel}
             </label>
             <span data-slot="memory-form-title-count" class="text-[11px] text-v2-text-text-muted">
@@ -182,7 +232,7 @@ export function MemoryForm(props: MemoryFormProps) {
             </span>
           </div>
           <input
-            id="memory-form-title-input"
+            id={标题id}
             type="text"
             data-slot="memory-form-title"
             placeholder={FORM_COPY.titlePlaceholder}
@@ -199,7 +249,7 @@ export function MemoryForm(props: MemoryFormProps) {
 
         <div class="flex flex-col gap-1">
           <div class="flex items-center justify-between">
-            <label class="text-[12px] font-medium" for="memory-form-body-input">
+            <label class="text-[12px] font-medium" for={正文id}>
               {FORM_COPY.bodyLabel}
             </label>
             <span data-slot="memory-form-body-count" class="text-[11px] text-v2-text-text-muted">
@@ -207,7 +257,7 @@ export function MemoryForm(props: MemoryFormProps) {
             </span>
           </div>
           <textarea
-            id="memory-form-body-input"
+            id={正文id}
             data-slot="memory-form-body"
             rows={4}
             placeholder={FORM_COPY.bodyPlaceholder}
@@ -233,11 +283,11 @@ export function MemoryForm(props: MemoryFormProps) {
       </Show>
 
       <div class="flex flex-col gap-1">
-        <label class="text-[12px] font-medium" for="memory-form-scope-select">
+        <label class="text-[12px] font-medium" for={作用域id}>
           {FORM_COPY.scopeLabel}
         </label>
         <select
-          id="memory-form-scope-select"
+          id={作用域id}
           data-slot="memory-form-scope"
           value={作用域()}
           onChange={(event) => 选作用域(event.currentTarget.value)}
@@ -251,15 +301,18 @@ export function MemoryForm(props: MemoryFormProps) {
 
       <Show when={模式() !== "rescope"}>
         <div class="flex flex-col gap-1">
-          <label class="text-[12px] font-medium" for="memory-form-review-input">
+          <label class="text-[12px] font-medium" for={复核id}>
             {FORM_COPY.reviewAtLabel}
           </label>
           <input
-            id="memory-form-review-input"
+            id={复核id}
             type="date"
             data-slot="memory-form-review-at"
             value={复核()}
-            onInput={(event) => set复核(event.currentTarget.value)}
+            onInput={(event) => {
+              set复核(event.currentTarget.value)
+              set复核已改(true)
+            }}
             class="rounded-md border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base px-2 py-1.5 text-[13px]"
           />
         </div>

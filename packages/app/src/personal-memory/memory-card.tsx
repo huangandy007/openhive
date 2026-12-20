@@ -7,7 +7,7 @@
 
 import { For, Show, createMemo, createSignal } from "solid-js"
 import type { MemoryEntryCard } from "./memory-api"
-import { CARD_COPY, scopeLabel } from "./memory-copy"
+import { CARD_COPY, KIND_COPY, scopeLabel } from "./memory-copy"
 
 export interface MemoryCardProps {
   readonly entry: MemoryEntryCard
@@ -56,6 +56,12 @@ export function MemoryCard(props: MemoryCardProps) {
   const 更新日期 = () => {
     const raw = props.entry.updatedAt
     return raw.length >= 10 ? raw.slice(0, 10) : raw
+  }
+
+  // 类别文案与左栏/表单统一走本地九类词（如偏好显示「我的偏好」）；本地取不到才回退 payload。
+  const 类别标签 = () => {
+    const 本地 = KIND_COPY[props.entry.kind]
+    return 本地 !== undefined && 本地.label.length > 0 ? 本地.label : props.entry.kindLabel
   }
 
   return (
@@ -109,7 +115,7 @@ export function MemoryCard(props: MemoryCardProps) {
 
       <div class="flex flex-wrap items-center gap-1.5">
         <span data-slot="memory-card-kind" class={标签}>
-          {props.entry.kindLabel}
+          {类别标签()}
         </span>
         <span data-slot="memory-card-scope" class={标签}>
           {scopeLabel(props.entry.scope)}

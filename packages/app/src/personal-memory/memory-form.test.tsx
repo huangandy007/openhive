@@ -206,7 +206,7 @@ describe("MemoryForm 长度限制与禁用态", () => {
 })
 
 describe("MemoryForm 提交与模式", () => {
-  test("提交回传完整取值（复核日期为空转 null），且只回调一次", () => {
+  test("提交回传完整取值（复核日期归一为 UTC 时间戳、为空转 null），且只回调一次", () => {
     const 提交: MemoryFormValues[] = []
     const { host, dispose } = 挂({
       initial: {
@@ -226,7 +226,7 @@ describe("MemoryForm 提交与模式", () => {
         scope: "project:p-9",
         title: "参考文件",
         body: "见平台知识库对应规范。",
-        reviewAt: "2026-12-25",
+        reviewAt: "2026-12-25T00:00:00Z",
       },
     ])
     dispose()
@@ -247,6 +247,55 @@ describe("MemoryForm 提交与模式", () => {
       },
     ])
     二.dispose()
+  })
+
+  test("已有完整 UTC 时间戳初始值：日期框显示前 10 位，未改直接提交仍为原 UTC 时间戳", () => {
+    const 提交: MemoryFormValues[] = []
+    const { host, dispose } = 挂({
+      initial: {
+        kind: "experience",
+        scope: "global",
+        title: "教训",
+        body: "正文",
+        reviewAt: "2027-01-01T08:30:00Z",
+      },
+      onSubmit: (v) => 提交.push(v),
+    })
+    expect(取<HTMLInputElement>(host, "memory-form-review-at")?.value).toBe("2027-01-01")
+    取<HTMLButtonElement>(host, "memory-form-submit")!.click()
+    expect(提交).toEqual([
+      {
+        kind: "experience",
+        scope: "global",
+        title: "教训",
+        body: "正文",
+        reviewAt: "2027-01-01T08:30:00Z",
+      },
+    ])
+    dispose()
+  })
+
+  test("改动复核日期生成 UTC 时间戳，清空转 null", () => {
+    const 提交: MemoryFormValues[] = []
+    const { host, dispose } = 挂({
+      initial: {
+        kind: "experience",
+        scope: "global",
+        title: "教训",
+        body: "正文",
+        reviewAt: "2027-01-01T08:30:00Z",
+      },
+      onSubmit: (v) => 提交.push(v),
+    })
+    const 日期框 = 取<HTMLInputElement>(host, "memory-form-review-at")!
+    输入(日期框, "2027-02-03")
+    取<HTMLButtonElement>(host, "memory-form-submit")!.click()
+    expect(提交[0]?.reviewAt).toBe("2027-02-03T00:00:00Z")
+
+    输入(日期框, "")
+    取<HTMLButtonElement>(host, "memory-form-submit")!.click()
+    expect(提交[1]?.reviewAt === null).toBe(true)
+    dispose()
   })
 
   test("作用域选项来自 props，切换回传 onScopeChange", () => {
@@ -318,6 +367,61 @@ describe("MemoryForm 提交与模式", () => {
       { kind: "experience", scope: "global", title: "教训", body: "正文", reviewAt: null },
     ])
     改域.dispose()
+  })
+
+  test("改作用域模式只校验作用域：标题/正文为空也能提交，其余字段原样带回", () => {
+    const 提交: MemoryFormValues[] = []
+    const { host, dispose } = 挂({
+      mode: "rescope",
+      initial: {
+        kind: "method",
+        scope: "project:p-9",
+        title: "",
+        body: "",
+        reviewAt: "2027-01-01T08:30:00Z",
+      },
+      scopeOptions: [
+        { value: "global", label: "全局（所有项目）" },
+        { value: "project:p-9", label: "当前项目" },
+      ],
+      onSubmit: (v) => 提交.push(v),
+    })
+    const 按钮 = 取<HTMLButtonElement>(host, "memory-form-submit")!
+    expect(按钮.disabled).toBe(false)
+    选择(取<HTMLSelectElement>(host, "memory-form-scope")!, "global")
+    按钮.click()
+    expect(提交).toEqual([
+      {
+        kind: "method",
+        scope: "global",
+        title: "",
+        body: "",
+        reviewAt: "2027-01-01T08:30:00Z",
+      },
+    ])
+    dispose()
+  })
+
+  test("多个表单实例同时挂载时静态 DOM id 不冲突，每个 label 指向本实例控件", () => {
+    const 甲 = 挂({ initial: { kind: "knowledge", title: "甲", body: "甲正文" } })
+    const 乙 = 挂({ initial: { kind: "knowledge", title: "乙", body: "乙正文" } })
+    const 收集 = (host: HTMLElement) =>
+      [...host.querySelectorAll<HTMLLabelElement>("label[for]")].map((label) => {
+        const id = label.getAttribute("for") ?? ""
+        return { id, 命中: host.querySelector(`[id="${id}"]`) !== null }
+      })
+    const 甲对 = 收集(甲.host)
+    const 乙对 = 收集(乙.host)
+    expect(甲对.length).toBe(4)
+    expect(乙对.length).toBe(4)
+    expect(甲对.every((项) => 项.命中)).toBe(true)
+    expect(乙对.every((项) => 项.命中)).toBe(true)
+    const 甲ids = 甲对.map((项) => 项.id)
+    const 乙ids = 乙对.map((项) => 项.id)
+    expect(甲ids.includes("memory-form-title-input")).toBe(false)
+    expect(甲ids.filter((id) => 乙ids.includes(id))).toEqual([])
+    甲.dispose()
+    乙.dispose()
   })
 
   test("服务端拒绝信息显示，用户输入不丢", () => {

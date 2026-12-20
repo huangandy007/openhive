@@ -6,7 +6,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { render } from "solid-js/web"
-import type { MemoryEntryCard } from "./memory-api"
+import type { MemoryEntryCard, MemoryKind } from "./memory-api"
 import { MemoryCard, type MemoryCardProps } from "./memory-card"
 
 function 挂(props: MemoryCardProps) {
@@ -55,6 +55,18 @@ describe("MemoryCard 展示", () => {
     expect(取(host, "memory-card-source")?.textContent?.trim()).toBe("来自会话『周例会记录』· 2026-12-20")
     expect(取(host, "memory-card-usage")?.textContent?.trim()).toBe("引用 3 次")
     dispose()
+  })
+
+  test("类别标签优先本地九类文案（偏好显示我的偏好），本地取不到才回退 payload", () => {
+    const 偏好 = 挂({ entry: 条目({ kind: "preference", kindLabel: "偏好" }) })
+    expect(取(偏好.host, "memory-card-kind")?.textContent?.trim()).toBe("我的偏好")
+    偏好.dispose()
+
+    const 未知 = 挂({
+      entry: 条目({ kind: "mystery" as MemoryKind, kindLabel: "服务端自报类别" }),
+    })
+    expect(取(未知.host, "memory-card-kind")?.textContent?.trim()).toBe("服务端自报类别")
+    未知.dispose()
   })
 
   test("作用域标签随 payload：场景 / 具体项目", () => {

@@ -208,6 +208,19 @@ describe("MemoryNav 用量与底部入口", () => {
     dispose()
   })
 
+  test("超出预算时进度条 aria-valuenow 封顶到 aria-valuemax（不出现 now > max）", () => {
+    const { host, dispose } = 挂({
+      userName: "王五",
+      segment: "rules",
+      usage: { ...用量, rulesChars: 1800, rulesCount: 31 },
+    })
+    const 进度 = 取(host, "memory-nav-usage-progress")!
+    expect(进度.getAttribute("aria-valuemin")).toBe("0")
+    expect(进度.getAttribute("aria-valuenow")).toBe("1500")
+    expect(进度.getAttribute("aria-valuemax")).toBe("1500")
+    dispose()
+  })
+
   test("合并建议为 0 时不显示建议行", () => {
     const { host, dispose } = 挂({
       userName: "王五",

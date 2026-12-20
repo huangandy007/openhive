@@ -108,6 +108,7 @@ export const CENTER_COPY = {
   usageNearWithMerge: (remaining: number, mergeCount: number) =>
     `接近上限：还剩 ${remaining} 字。建议合并 ${mergeCount} 条相近的偏好，或把常用经验降级为按需检索`,
   usageOver: (over: number) => `已达上限：超出 ${over} 字。建议合并相近的偏好，或把常用经验降级为按需检索`,
+  usageOverCount: (over: number) => `已达上限：超出 ${over} 条。建议合并相近的偏好，或把常用经验降级为按需检索`,
   truncated: (count: number) => `有 ${count} 条未加载`,
   statPending: (count: number) => `待确认 ${count}`,
   statConflict: (count: number) => `重复 / 冲突 ${count}`,

@@ -6,7 +6,15 @@
  */
 
 import { describe, expect, test } from "bun:test"
-import { createMemoryApi, KIND_IDS, KIND_LIMITS, TIMEOUT_MS, type MemoryFetch } from "./memory-api"
+import {
+  createMemoryApi,
+  KIND_IDS,
+  KIND_LIMITS,
+  TIMEOUT_MS,
+  type MemoryApi,
+  type MemoryFetch,
+  type MemoryOutcome,
+} from "./memory-api"
 
 function 替身(应答: (call: { input: string; init?: RequestInit }) => Response | Promise<Response>): {
   send: MemoryFetch
@@ -23,6 +31,7 @@ function 替身(应答: (call: { input: string; init?: RequestInit }) => Respons
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } })
 
+/** 仅用于 GET /overview 的响应（含 truncated_count / scope_distribution）。 */
 const 概览 = (overrides: Record<string, unknown> = {}) => ({
   ok: true,
   state: "ok",
@@ -43,6 +52,33 @@ const 概览 = (overrides: Record<string, unknown> = {}) => ({
   search_budget: { limit: 6000 },
   ...overrides,
 })
+
+/**
+ * 服务端 409 rules_budget_exceeded 的真实 usage：`UsageSummary`（没有 truncated_count /
+ * scope_distribution）。字段与 packages/opencode/test/server/openhive-personal-memory-routes.test.ts
+ * 的 409 用例逐字对齐。
+ */
+const 预算用量 = (overrides: Record<string, unknown> = {}) => ({
+  rules_chars: 1608,
+  rules_count: 9,
+  rules_budget_chars: 1500,
+  rules_budget_count: 30,
+  rules_truncated_count: 0,
+  ...overrides,
+})
+
+const 预算超限响应 = (overrides: Record<string, unknown> = {}) =>
+  json(
+    {
+      ok: false,
+      code: "rules_budget_exceeded",
+      error:
+        "常驻规则已达上限，请合并、缩小范围或替换已有条目；编辑缩小、停用、删除、降级作用域始终允许",
+      usage: 预算用量(),
+      ...overrides,
+    },
+    409,
+  )
 
 const 条目卡片 = (overrides: Record<string, unknown> = {}) => ({
   id: "pm_abc123def456",
@@ -319,7 +355,7 @@ describe("memory-api 条目（C-API-2）", () => {
     }
   })
 
-  test("400 title_too_long ⇒ rejected 带 code/error；409 预算超限保留 usage", async () => {
+  test("400 title_too_long ⇒ rejected 带 code/error；409 预算超限保留服务端真实 UsageSummary", async () => {
     const { send } = 替身(() =>
       json({ ok: false, code: "title_too_long", error: "标题过长：最多 30 字" }, 400),
     )
@@ -335,17 +371,7 @@ describe("memory-api 条目（C-API-2）", () => {
       expect(out.error).toBe("标题过长：最多 30 字")
     }
 
-    const { send: budget } = 替身(() =>
-      json(
-        {
-          ok: false,
-          code: "rules_budget_exceeded",
-          error: "常驻规矩已达上限",
-          usage: 概览().usage,
-        },
-        409,
-      ),
-    )
+    const { send: budget } = 替身(() => 预算超限响应())
     const out2 = await createMemoryApi(budget).createEntry({
       kind: "preference",
       scope: "global",
@@ -355,8 +381,109 @@ describe("memory-api 条目（C-API-2）", () => {
     expect(out2.kind).toBe("rejected")
     if (out2.kind === "rejected") {
       expect(out2.code).toBe("rules_budget_exceeded")
-      expect(out2.usage?.rulesChars).toBe(1200)
+      expect(out2.error).toBe(
+        "常驻规则已达上限，请合并、缩小范围或替换已有条目；编辑缩小、停用、删除、降级作用域始终允许",
+      )
+      expect(out2.usage).toEqual({
+        rulesChars: 1608,
+        rulesCount: 9,
+        rulesBudgetChars: 1500,
+        rulesBudgetCount: 30,
+        rulesTruncatedCount: 0,
+      })
     }
+  })
+
+  test("409 预算超限在所有写入/确认/解决路径都按真实 UsageSummary 解析为 rejected", async () => {
+    const 路径: ReadonlyArray<readonly [string, (api: MemoryApi) => Promise<MemoryOutcome<unknown>>]> = [
+      [
+        "createEntry",
+        (api) => api.createEntry({ kind: "preference", scope: "global", title: "标题", body: "正文" }),
+      ],
+      [
+        "updateEntry(edit)",
+        (api) =>
+          api.updateEntry("pm_abc123def456", {
+            title: "新标题",
+            expectedUpdatedAt: "2026-12-20T10:00:00.000Z",
+          }),
+      ],
+      [
+        "updateEntry(rescope)",
+        (api) =>
+          api.updateEntry("pm_abc123def456", {
+            scope: "project:p-9",
+            expectedUpdatedAt: "2026-12-20T10:00:00.000Z",
+          }),
+      ],
+      [
+        "correctEntry",
+        (api) =>
+          api.correctEntry("pm_abc123def456", {
+            title: "更正",
+            body: "正文",
+            expectedUpdatedAt: "2026-12-20T10:00:00.000Z",
+          }),
+      ],
+      ["enableEntry", (api) => api.enableEntry("pm_abc123def456")],
+      ["restoreEntry", (api) => api.restoreEntry("pm_abc123def456")],
+      ["confirmPending", (api) => api.confirmPending("pr_abc123def456")],
+      ["keepInProject", (api) => api.keepInProject("pr_abc123def456")],
+      [
+        "resolveConflict",
+        (api) => api.resolveConflict("cf_abc123def456", { choice: "new_replaces_old" }),
+      ],
+    ]
+    for (const [名称, 执行] of 路径) {
+      const { send } = 替身(() => 预算超限响应())
+      const out = await 执行(createMemoryApi(send))
+      expect(out.kind, 名称).toBe("rejected")
+      if (out.kind !== "rejected") continue
+      expect(out.code, 名称).toBe("rules_budget_exceeded")
+      expect(out.error, 名称).toBe(
+        "常驻规则已达上限，请合并、缩小范围或替换已有条目；编辑缩小、停用、删除、降级作用域始终允许",
+      )
+      expect(out.usage, 名称).toEqual({
+        rulesChars: 1608,
+        rulesCount: 9,
+        rulesBudgetChars: 1500,
+        rulesBudgetCount: 30,
+        rulesTruncatedCount: 0,
+      })
+    }
+  })
+
+  test("409 usage 仍是 overview 自造形状（缺 rules_truncated_count）⇒ failed，不静默混用解析器", async () => {
+    const { send } = 替身(() => 预算超限响应({ usage: 概览().usage }))
+    const out = await createMemoryApi(send).createEntry({
+      kind: "preference",
+      scope: "global",
+      title: "标题",
+      body: "正文",
+    })
+    expect(out.kind).toBe("failed")
+    if (out.kind === "failed") expect(out.message).toBe("服务返回的数据格式不对")
+  })
+
+  test("与服务端路由测试同形：review_at 发 UTC 秒精度字面量，409 usage 字段集为 UsageSummary", async () => {
+    const { send, calls } = 替身(() => json({ ok: true, entry: 条目详情({ review_at: "2027-01-01T00:00:00Z" }) }, 201))
+    const out = await createMemoryApi(send).createEntry({
+      kind: "experience",
+      scope: "global",
+      title: "参考文件",
+      body: "见平台知识库对应规范。",
+      reviewAt: "2027-01-01T00:00:00Z",
+    })
+    expect(out.kind).toBe("ok")
+    // 字面量与 packages/opencode/test/personal-memory/frontmatter.test.ts / 路由测试一致
+    expect(JSON.parse(String(calls[0]?.init?.body)).review_at).toBe("2027-01-01T00:00:00Z")
+    expect(Object.keys(预算用量()).sort()).toEqual([
+      "rules_budget_chars",
+      "rules_budget_count",
+      "rules_chars",
+      "rules_count",
+      "rules_truncated_count",
+    ])
   })
 
   test("401 ⇒ rejected unauthenticated（无 body 也能给中文提示）", async () => {
