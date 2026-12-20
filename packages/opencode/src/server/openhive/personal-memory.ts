@@ -49,6 +49,13 @@ import {
 } from "@/personal-memory/entries"
 import { charLength, isValidScope } from "@/personal-memory/frontmatter"
 import { commitImport, exportPersonalMemory, validateImport } from "@/personal-memory/export-import"
+import { createPgCheckupProjectReader, runCheckup } from "@/personal-memory/checkup"
+import {
+  createPgWorkFootprintSource,
+  getWorkFootprintView,
+  readWorkFootprintPreference,
+} from "@/personal-memory/footprint"
+import { suggestTidy } from "@/personal-memory/tidy"
 import { projectIdOfDirectory } from "@/personal-memory/identity"
 import { readIndex } from "@/personal-memory/index-store"
 import { isEntryId, isSafePathSegment } from "@/personal-memory/paths"
@@ -96,6 +103,9 @@ export const PATH = {
   export: `${PREFIX}/export`,
   importValidate: `${PREFIX}/import/validate`,
   importCommit: `${PREFIX}/import/commit`,
+  tidySuggest: `${PREFIX}/tidy/suggest`,
+  checkup: `${PREFIX}/checkup`,
+  footprint: `${PREFIX}/footprint`,
 } as const
 
 interface Deps {
@@ -130,6 +140,9 @@ export const routes = HttpRouter.use((router) =>
     yield* router.add("GET", PATH.export, (request) => handleExport(request))
     yield* router.add("POST", PATH.importValidate, (request) => handleImportValidate(request))
     yield* router.add("POST", PATH.importCommit, (request) => handleImportCommit(request, deps))
+    yield* router.add("POST", PATH.tidySuggest, (request) => handleTidySuggest(request))
+    yield* router.add("GET", PATH.checkup, () => handleCheckup(deps))
+    yield* router.add("GET", PATH.footprint, () => handleFootprint(deps))
   }),
 )
 
@@ -1256,6 +1269,87 @@ function handleImportValidate(request: HttpServerRequest.HttpServerRequest) {
       default:
         return fail(500, "write_failed", "导入失败")
     }
+  })
+}
+
+function 个人记忆目标(deps: Deps) {
+  return {
+    execute: (query: SQL) => Promise.resolve().then(() => deps.pg().execute(query)),
+  }
+}
+
+function handleTidySuggest(request: HttpServerRequest.HttpServerRequest) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const body = yield* parseBody(request)
+    if (!isRecord(body)) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const focus = body["focus"]
+    if (focus !== undefined && typeof focus !== "string") {
+      return fail(400, "bad_request", "关注方向格式不正确")
+    }
+    const result = yield* Effect.promise(() =>
+      suggestTidy({
+        root: 根目录(),
+        userId: user.id,
+        env: process.env,
+        now: () => new Date(),
+        ...(focus !== undefined ? { focus } : {}),
+      }),
+    )
+    if (!result.ok) return mapFailure(result)
+    return ok({ suggestions: result.suggestions })
+  })
+}
+
+function handleCheckup(deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const target = 个人记忆目标(deps)
+    const result = yield* Effect.promise(() =>
+      runCheckup({
+        root: 根目录(),
+        userId: user.id,
+        env: process.env,
+        now: () => new Date(),
+        projectReader: createPgCheckupProjectReader(target),
+      }),
+    )
+    if (!result.ok) return mapFailure(result)
+    return ok({
+      checked_count: result.checked_count,
+      issues: result.issues,
+      ...(result.message !== undefined ? { message: result.message } : {}),
+    })
+  })
+}
+
+function handleFootprint(deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const target = 个人记忆目标(deps)
+    const result = yield* Effect.promise(() =>
+      getWorkFootprintView({
+        root: 根目录(),
+        userId: user.id,
+        env: process.env,
+        now: () => new Date(),
+        readPreference: (input) => readWorkFootprintPreference({ ...input, target }),
+        source: createPgWorkFootprintSource(target),
+      }),
+    )
+    if (!result.ok) return mapFailure(result)
+    if (!result.enabled) {
+      return ok({ enabled: false, months: [], yearly_rollup: [] })
+    }
+    return ok({
+      enabled: true,
+      summary_line: result.summary_line,
+      months: result.months,
+      yearly_rollup: result.yearly_rollup,
+    })
   })
 }
 

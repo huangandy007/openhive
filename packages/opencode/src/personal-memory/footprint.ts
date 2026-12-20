@@ -1,21 +1,33 @@
 /**
- * 027 · 工作足迹领域接口（C-TOOL-4 / FR-046、FR-047；data-model §9）。
- *
- * ⚠️ T014 只对接**最小接口 + 最小桩**，真正的近 12 个月聚合、专名/金额/路径过滤与更早年度
- * 折叠由 T016 替换本文件的 `getWorkFootprintSummary` 实现（保持本文件对外导出的函数签名与
- * 偏好开关口径不变，替换后回跑 `test/tool/personal-memory-footprint.test.ts`）。
+ * 027 · 工作足迹领域模块（C-API-6 / C-TOOL-4 / FR-046、FR-047；data-model §9）。
  *
  * 约束：
- * - 不落条目、不进索引、不进注入；
- * - 工具侧只拿聚合文字 `summary`（≤300 字，含外层 JSON），绝不放项目名/案件名/人名/金额/路径；
- * - 偏好键 `personalMemory.workFootprint` 默认 `on`，仅显式 `"off"` 关闭；
- * - 读取偏好失败由调用方（工具）fail-open 按开启处理并记固定日志。
+ * - 只读派生：不落条目、不进索引、不进注入、不写磁盘；
+ * - 输出**严格字段投影**：只有月份 / 项目类型 / 时间范围 / 文档类型与计数 / 年度聚合计数；
+ *   项目名、案件名、人名、金额、路径、会话标题、文件名等一律不进入结果；
+ * - 近 12 个月按 (月, 项目类型) 聚合；更早的年份折叠为年度计数；
+ * - 偏好键 `personalMemory.workFootprint` 默认 `on`，仅显式 `"off"` / `false` 关闭；
+ *   关闭时立即停止派生（不调用数据源、不读盘）；
+ * - 偏好读取失败 fail-open 按开启处理并记固定日志（只记固定字段与错误码）；
+ * - 数据源读取失败返回固定 `read_failed`，不泄露异常正文。
  */
 
+import {
+  membershipsOf,
+  projectMetaOf,
+  type ProjectMemberTarget,
+} from "@opencode-ai/auth/project-member"
 import { readPreferences, type PreferenceTarget } from "@opencode-ai/auth/preference"
+import { projectDirectory } from "@opencode-ai/auth/workspace"
+import { dataRoot, userDatabasePath } from "@opencode-ai/core/database/router"
+import { Database } from "bun:sqlite"
+import { existsSync, type Dirent, type Stats } from "node:fs"
+import { readdir, stat } from "node:fs/promises"
+import { extname, join } from "node:path"
 import type { PersonalMemoryConfig } from "./constants"
+import { charLength } from "./frontmatter"
 import { scenarioPg } from "./scenario"
-import type { LogFn, StorageDeps } from "./storage"
+import { errorCodeOf, type LogFn, type StorageDeps } from "./storage"
 
 export const WORK_FOOTPRINT_PREFERENCE_KEY = "personalMemory.workFootprint" as const
 export const WORK_FOOTPRINT_DISABLED_CODE = "disabled" as const
@@ -24,11 +36,11 @@ export const WORK_FOOTPRINT_READ_FAILED_CODE = "read_failed" as const
 export const WORK_FOOTPRINT_READ_FAILED_MESSAGE = "读取工作足迹失败，请稍后再试"
 export const WORK_FOOTPRINT_PREFERENCE_READ_FAILED_LOG_MESSAGE =
   "[personal-memory] 工作足迹偏好读取失败，按开启处理"
+export const WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE = "[personal-memory] 工作足迹读取失败"
 
 /** 含外层 JSON 的输出上限（C-TOOL-4）。 */
 export const WORK_FOOTPRINT_MAX_CHARS = 300
 
-/** 【T016 替换实现】最小桩的空聚合摘要（无数据时也保持非空合法聚合文字）。 */
 export const WORK_FOOTPRINT_EMPTY_SUMMARY = "近 12 个月暂无工作足迹。"
 
 export type WorkFootprintPreference = "on" | "off"
@@ -54,7 +66,7 @@ export function isWorkFootprintPreferenceOff(value: unknown): boolean {
 
 /**
  * 读取账号的 `personalMemory.workFootprint` 偏好（默认 `on`）。
- * PG 未配置 ⇒ 不查库，按默认 `on`；查询异常向上抛出，由工具捕获后 fail-open 记固定日志。
+ * PG 未配置 ⇒ 不查库，按默认 `on`；查询异常向上抛出，由调用方捕获后 fail-open 记固定日志。
  */
 export async function readWorkFootprintPreference(
   input: WorkFootprintPreferenceInput,
@@ -65,6 +77,238 @@ export async function readWorkFootprintPreference(
   return isWorkFootprintPreferenceOff(preferences[WORK_FOOTPRINT_PREFERENCE_KEY]) ? "off" : "on"
 }
 
+/* -------------------------------------------------------------------------- */
+/* 可注入数据源（离线确定性测试 + 路由复用共享 PG 句柄）                         */
+/* -------------------------------------------------------------------------- */
+
+export interface WorkFootprintProjectRecord {
+  readonly projectId: string
+  readonly type?: string | null
+  /** Date / ISO 字符串 / Unix 秒或毫秒。 */
+  readonly joinedAt?: Date | string | number | null
+  readonly [extra: string]: unknown
+}
+
+export interface WorkFootprintSessionRecord {
+  readonly projectId: string
+  readonly at?: Date | string | number | null
+  readonly [extra: string]: unknown
+}
+
+export interface WorkFootprintDocumentRecord {
+  readonly projectId: string
+  readonly at?: Date | string | number | null
+  readonly extension?: string | null
+  readonly [extra: string]: unknown
+}
+
+export interface WorkFootprintSourceData {
+  readonly projects: readonly WorkFootprintProjectRecord[]
+  readonly sessions: readonly WorkFootprintSessionRecord[]
+  readonly documents: readonly WorkFootprintDocumentRecord[]
+}
+
+export interface WorkFootprintSourceContext {
+  readonly root: string
+  readonly userId: string
+  readonly env: Record<string, string | undefined>
+  readonly now: Date
+  readonly config?: PersonalMemoryConfig
+  readonly deps?: StorageDeps
+}
+
+export type WorkFootprintSource = (
+  context: WorkFootprintSourceContext,
+) => Promise<WorkFootprintSourceData>
+
+const EMPTY_SOURCE_DATA: WorkFootprintSourceData = {
+  projects: [],
+  sessions: [],
+  documents: [],
+}
+
+/** 用调用方已有的 PG 句柄构造数据源（避免与路由再开第二个 PGlite 客户端）。 */
+export function createPgWorkFootprintSource(db: ProjectMemberTarget): WorkFootprintSource {
+  return async (context) => loadPgWorkFootprintSource(db, context.userId, context)
+}
+
+const FOOTPRINT_DOC_EXTENSIONS = new Set([
+  "xlsx",
+  "xls",
+  "csv",
+  "doc",
+  "docx",
+  "md",
+  "txt",
+  "rtf",
+  "pdf",
+  "ppt",
+  "pptx",
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "svg",
+])
+
+function isFootprintDocumentExtension(extension: string): boolean {
+  return FOOTPRINT_DOC_EXTENSIONS.has(extension.trim().toLowerCase().replace(/^\./, ""))
+}
+
+/** 读当前用户自己的 SQLite 会话元数据：只取 project_id 与 time_created 两列。 */
+function loadUserSessionRecords(
+  context: WorkFootprintSourceContext,
+  userId: string,
+  projectIds: ReadonlySet<string>,
+): WorkFootprintSessionRecord[] {
+  const path = userDatabasePath(dataRoot(context.env), userId)
+  if (!existsSync(path)) return []
+  const db = new Database(path, { readonly: true })
+  try {
+    const hasSessionTable = db
+      .query("select name from sqlite_master where type = 'table' and name = 'session'")
+      .get()
+    if (hasSessionTable === null) return []
+    const rows = db
+      .query<{ project_id: string; time_created: number }, []>(
+        "select project_id, time_created from session",
+      )
+      .all()
+    const output: WorkFootprintSessionRecord[] = []
+    for (const row of rows) {
+      const projectId = typeof row.project_id === "string" ? row.project_id : ""
+      const createdAt = row.time_created
+      if (projectId === "" || !projectIds.has(projectId)) continue
+      if (!Number.isFinite(createdAt) || createdAt <= 0) continue
+      output.push({ projectId, at: createdAt })
+    }
+    return output
+  } finally {
+    db.close()
+  }
+}
+
+async function walkProjectDocuments(
+  directory: string,
+  projectId: string,
+  output: WorkFootprintDocumentRecord[],
+): Promise<void> {
+  let entries: Dirent[]
+  try {
+    entries = await readdir(directory, { withFileTypes: true })
+  } catch (error) {
+    if (errorCodeOf(error) === "ENOENT") return
+    throw error
+  }
+  for (const entry of entries) {
+    // 跳过隐藏目录/文件与依赖目录：只统计项目产出文档，不把仓库内部文件算进来
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue
+    const full = join(directory, entry.name)
+    if (entry.isDirectory()) {
+      await walkProjectDocuments(full, projectId, output)
+      continue
+    }
+    if (!entry.isFile()) continue
+    const extension = extname(entry.name)
+    if (!isFootprintDocumentExtension(extension)) continue
+    let info: Stats
+    try {
+      info = await stat(full)
+    } catch (error) {
+      if (errorCodeOf(error) === "ENOENT") continue
+      throw error
+    }
+    if (!info.isFile()) continue
+    output.push({ projectId, at: info.mtimeMs, extension })
+  }
+}
+
+/** 读用户项目目录里的产出文档类型与数量（只留 projectId / mtime / extension）。 */
+async function loadProjectDocumentRecords(
+  context: WorkFootprintSourceContext,
+  userId: string,
+  projectIds: readonly string[],
+): Promise<WorkFootprintDocumentRecord[]> {
+  const output: WorkFootprintDocumentRecord[] = []
+  for (const projectId of projectIds) {
+    await walkProjectDocuments(projectDirectory(context.root, userId, projectId), projectId, output)
+  }
+  return output
+}
+
+async function loadPgWorkFootprintSource(
+  db: ProjectMemberTarget,
+  userId: string,
+  context: WorkFootprintSourceContext,
+): Promise<WorkFootprintSourceData> {
+  const memberships = await membershipsOf(db, userId)
+  const projectIds = memberships.map((membership) => membership.projectId)
+  const meta = await projectMetaOf(db, projectIds)
+  const projectIdSet = new Set(projectIds)
+  return {
+    projects: memberships.map((membership) => ({
+      projectId: membership.projectId,
+      type: meta.get(membership.projectId)?.type ?? null,
+      joinedAt: membership.timeCreated,
+    })),
+    sessions: loadUserSessionRecords(context, userId, projectIdSet),
+    documents: await loadProjectDocumentRecords(context, userId, projectIds),
+  }
+}
+
+/** 默认数据源：PG 已配置时读账号的项目元数据；未配置返回空数据（离线/测试）。 */
+const defaultWorkFootprintSource: WorkFootprintSource = async (context) => {
+  const db = scenarioPg(context.env)
+  if (db === undefined) return EMPTY_SOURCE_DATA
+  return loadPgWorkFootprintSource(db, context.userId, context)
+}
+
+/* -------------------------------------------------------------------------- */
+/* 输出投影与聚合                                                               */
+/* -------------------------------------------------------------------------- */
+
+export type WorkFootprintProjectType = "private" | "shared" | "未知"
+
+export interface WorkFootprintMonthDoc {
+  readonly type: string
+  readonly count: number
+}
+
+export interface WorkFootprintMonth {
+  readonly month: string
+  readonly project_type: WorkFootprintProjectType
+  readonly range: string
+  readonly docs: readonly WorkFootprintMonthDoc[]
+}
+
+export interface WorkFootprintYearlyRollup {
+  readonly year: number
+  readonly project_count: number
+  readonly session_count: number
+  readonly artifact_count: number
+}
+
+export type WorkFootprintViewResult =
+  | {
+      readonly ok: true
+      readonly enabled: true
+      readonly summary_line: string
+      readonly months: WorkFootprintMonth[]
+      readonly yearly_rollup: WorkFootprintYearlyRollup[]
+    }
+  | {
+      readonly ok: true
+      readonly enabled: false
+      readonly months: []
+      readonly yearly_rollup: []
+    }
+  | {
+      readonly ok: false
+      readonly code: typeof WORK_FOOTPRINT_READ_FAILED_CODE
+      readonly message: string
+    }
+
 export interface WorkFootprintSummaryInput {
   readonly root: string
   readonly userId: string
@@ -73,6 +317,10 @@ export interface WorkFootprintSummaryInput {
   readonly config?: PersonalMemoryConfig
   readonly deps?: StorageDeps
   readonly log?: LogFn
+  /** 测试/调用方注入的数据源；省略时走默认 PG 源（未配置则空）。 */
+  readonly source?: WorkFootprintSource
+  /** 测试/调用方注入的偏好读取器；省略时读 PG（未配置则默认开启）。 */
+  readonly readPreference?: WorkFootprintPreferenceReader
 }
 
 export type WorkFootprintSummaryResult =
@@ -87,11 +335,387 @@ export type WorkFootprintSummaryReader = (
   input: WorkFootprintSummaryInput,
 ) => Promise<WorkFootprintSummaryResult>
 
+const DOC_TYPE_ORDER = ["表格", "文档", "PDF", "演示文稿", "图片", "其他"] as const
+
+function docTypeOf(extension: unknown): string {
+  if (typeof extension !== "string") return "其他"
+  const normalized = extension.trim().toLowerCase().replace(/^\./, "")
+  if (normalized === "xlsx" || normalized === "xls" || normalized === "csv") return "表格"
+  if (normalized === "doc" || normalized === "docx" || normalized === "md" || normalized === "txt" || normalized === "rtf")
+    return "文档"
+  if (normalized === "pdf") return "PDF"
+  if (normalized === "ppt" || normalized === "pptx") return "演示文稿"
+  if (
+    normalized === "png" ||
+    normalized === "jpg" ||
+    normalized === "jpeg" ||
+    normalized === "gif" ||
+    normalized === "webp" ||
+    normalized === "svg"
+  )
+    return "图片"
+  return "其他"
+}
+
+function toMs(value: unknown): number | undefined {
+  if (value instanceof Date) {
+    const ms = value.getTime()
+    return Number.isFinite(ms) ? ms : undefined
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return undefined
+    return Math.abs(value) < 1e12 ? value * 1000 : value
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim()
+    if (trimmed === "") return undefined
+    const ms = Date.parse(trimmed)
+    return Number.isFinite(ms) ? ms : undefined
+  }
+  return undefined
+}
+
+function monthOf(ms: number): string {
+  const date = new Date(ms)
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`
+}
+
+function dateOf(ms: number): string {
+  const date = new Date(ms)
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`
+}
+
+function projectTypeOf(type: unknown): WorkFootprintProjectType {
+  return type === "private" || type === "shared" ? type : "未知"
+}
+
+function typeRank(type: WorkFootprintProjectType): number {
+  return type === "private" ? 0 : type === "shared" ? 1 : 2
+}
+
+function docTypeRank(type: string): number {
+  const index = (DOC_TYPE_ORDER as readonly string[]).indexOf(type)
+  return index === -1 ? DOC_TYPE_ORDER.length : index
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null
+}
+
+function arrayOf(value: unknown): readonly Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter(isRecord) : []
+}
+
+function validId(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined
+}
+
+interface MonthAccumulator {
+  readonly month: string
+  readonly projectType: WorkFootprintProjectType
+  minMs: number
+  maxMs: number
+  readonly projectIds: Set<string>
+  readonly docCounts: Map<string, number>
+}
+
+interface YearAccumulator {
+  readonly projectIds: Set<string>
+  sessionCount: number
+  artifactCount: number
+}
+
+function truncateSummary(value: string, max: number): string {
+  if (charLength(value) <= max) return value
+  const chars = Array.from(value)
+  return chars.slice(0, max).join("")
+}
+
 /**
- * 【T016 替换实现】最小桩：当前固定返回空聚合摘要，不读文件/数据库。
- * T016 在此实现近 12 个月聚合、专名/金额过滤、更早年度折叠与 off 早退，并保持签名兼容。
+ * 纯聚合：输入原始可注入数据，输出**只含契约字段**的视图。
+ * 任何额外字段（名字/标题/金额/路径等）在此函数内不会被读取。
  */
-export const getWorkFootprintSummary: WorkFootprintSummaryReader = async () => ({
-  ok: true,
-  summary: WORK_FOOTPRINT_EMPTY_SUMMARY,
-})
+export function aggregateWorkFootprint(
+  raw: unknown,
+  nowInput: Date,
+): {
+  readonly summary_line: string
+  readonly months: WorkFootprintMonth[]
+  readonly yearly_rollup: WorkFootprintYearlyRollup[]
+  readonly project_count: number
+  readonly session_count: number
+  readonly artifact_count: number
+} {
+  const now = Number.isFinite(nowInput.getTime()) ? nowInput : new Date()
+  const currentYear = now.getUTCFullYear()
+  const currentMonth = now.getUTCMonth()
+  const windowStart = new Date(Date.UTC(currentYear, currentMonth - 11, 1)).getTime()
+  const windowStartMonth = monthOf(windowStart)
+
+  const data: Record<string, unknown> = isRecord(raw) ? raw : {}
+  const projectRecords = arrayOf(data["projects"])
+  const sessionRecords = arrayOf(data["sessions"])
+  const documentRecords = arrayOf(data["documents"])
+
+  const projectTypes = new Map<string, WorkFootprintProjectType>()
+  for (const record of projectRecords) {
+    const projectId = validId(record["projectId"])
+    if (projectId === undefined || projectTypes.has(projectId)) continue
+    projectTypes.set(projectId, projectTypeOf(record["type"]))
+  }
+
+  const monthBuckets = new Map<string, MonthAccumulator>()
+  const yearBuckets = new Map<number, YearAccumulator>()
+  const windowProjectIds = new Set<string>()
+  const windowSessionIds: string[] = []
+  const windowDocTypes: string[] = []
+
+  function bucketForMonth(projectId: string, ms: number): void {
+    const month = monthOf(ms)
+    const projectType = projectTypes.get(projectId) ?? "未知"
+    const key = `${month}|${projectType}`
+    let bucket = monthBuckets.get(key)
+    if (bucket === undefined) {
+      bucket = {
+        month,
+        projectType,
+        minMs: ms,
+        maxMs: ms,
+        projectIds: new Set<string>(),
+        docCounts: new Map<string, number>(),
+      }
+      monthBuckets.set(key, bucket)
+    }
+    if (ms < bucket.minMs) bucket.minMs = ms
+    if (ms > bucket.maxMs) bucket.maxMs = ms
+    bucket.projectIds.add(projectId)
+    windowProjectIds.add(projectId)
+  }
+
+  function bucketForYear(projectId: string, ms: number): YearAccumulator {
+    const year = new Date(ms).getUTCFullYear()
+    let bucket = yearBuckets.get(year)
+    if (bucket === undefined) {
+      bucket = { projectIds: new Set<string>(), sessionCount: 0, artifactCount: 0 }
+      yearBuckets.set(year, bucket)
+    }
+    bucket.projectIds.add(projectId)
+    return bucket
+  }
+
+  for (const record of projectRecords) {
+    const projectId = validId(record["projectId"])
+    const ms = toMs(record["joinedAt"])
+    if (projectId === undefined || ms === undefined) continue
+    if (ms >= windowStart) bucketForMonth(projectId, ms)
+    else bucketForYear(projectId, ms)
+  }
+
+  for (const record of sessionRecords) {
+    const projectId = validId(record["projectId"])
+    const ms = toMs(record["at"])
+    if (projectId === undefined || ms === undefined) continue
+    if (ms >= windowStart) {
+      bucketForMonth(projectId, ms)
+      windowSessionIds.push(projectId)
+    } else {
+      bucketForYear(projectId, ms).sessionCount += 1
+    }
+  }
+
+  for (const record of documentRecords) {
+    const projectId = validId(record["projectId"])
+    const ms = toMs(record["at"])
+    if (projectId === undefined || ms === undefined) continue
+    const docType = docTypeOf(record["extension"])
+    if (ms >= windowStart) {
+      const month = monthOf(ms)
+      const projectType = projectTypes.get(projectId) ?? "未知"
+      bucketForMonth(projectId, ms)
+      const bucket = monthBuckets.get(`${month}|${projectType}`)
+      if (bucket !== undefined) {
+        bucket.docCounts.set(docType, (bucket.docCounts.get(docType) ?? 0) + 1)
+      }
+      windowDocTypes.push(docType)
+    } else {
+      bucketForYear(projectId, ms).artifactCount += 1
+    }
+  }
+
+  // 窗口内只保留 12 个月窗口的月份（窗口起点之前同年的数据按年度折；窗口起点按当月 1 日）
+  const months: WorkFootprintMonth[] = Array.from(monthBuckets.values())
+    .filter((bucket) => bucket.month >= windowStartMonth && monthOf(bucket.minMs) <= monthOf(now.getTime()))
+    .sort((a, b) => {
+      if (a.month !== b.month) return a.month < b.month ? 1 : -1
+      return typeRank(a.projectType) - typeRank(b.projectType)
+    })
+    .map((bucket) => ({
+      month: bucket.month,
+      project_type: bucket.projectType,
+      range: `${dateOf(bucket.minMs)} ~ ${dateOf(bucket.maxMs)}`,
+      docs: Array.from(bucket.docCounts.entries())
+        .map(([type, count]) => ({ type, count }))
+        .sort((a, b) => {
+          if (a.count !== b.count) return b.count - a.count
+          return docTypeRank(a.type) - docTypeRank(b.type)
+        }),
+    }))
+
+  const yearly_rollup: WorkFootprintYearlyRollup[] = Array.from(yearBuckets.entries())
+    .map(([year, bucket]) => ({
+      year,
+      project_count: bucket.projectIds.size,
+      session_count: bucket.sessionCount,
+      artifact_count: bucket.artifactCount,
+    }))
+    .filter((row) => row.project_count > 0 || row.session_count > 0 || row.artifact_count > 0)
+    .sort((a, b) => b.year - a.year)
+
+  const projectCount = windowProjectIds.size
+  const sessionCount = windowSessionIds.length
+  const artifactCount = windowDocTypes.length
+  const summary_line = `${projectCount} 个项目 · ${sessionCount} 次会话 · ${artifactCount} 份成果`
+
+  return {
+    summary_line,
+    months,
+    yearly_rollup,
+    project_count: projectCount,
+    session_count: sessionCount,
+    artifact_count: artifactCount,
+  }
+}
+
+function buildSummaryText(aggregate: ReturnType<typeof aggregateWorkFootprint>): string {
+  const { project_count, session_count, artifact_count } = aggregate
+  if (project_count === 0 && session_count === 0 && artifact_count === 0) {
+    return WORK_FOOTPRINT_EMPTY_SUMMARY
+  }
+  const docTypeCounts = new Map<string, number>()
+  for (const month of aggregate.months) {
+    for (const doc of month.docs) {
+      docTypeCounts.set(doc.type, (docTypeCounts.get(doc.type) ?? 0) + doc.count)
+    }
+  }
+  const topTypes = Array.from(docTypeCounts.entries())
+    .sort((a, b) => {
+      if (a[1] !== b[1]) return b[1] - a[1]
+      return docTypeRank(a[0]) - docTypeRank(b[0])
+    })
+    .slice(0, 2)
+    .map(([type]) => `${type}类`)
+  const suffix = topTypes.length > 0 ? `（多为${topTypes.join("与")}）` : ""
+  return truncateSummary(
+    `近 12 个月：${project_count} 个项目、${session_count} 次会话、${artifact_count} 份产出文档${suffix}。`,
+    WORK_FOOTPRINT_MAX_CHARS,
+  )
+}
+
+function logOf(input: {
+  readonly log?: LogFn
+  readonly deps?: StorageDeps
+}): LogFn | undefined {
+  return input.log ?? input.deps?.log
+}
+
+async function resolvePreferenceOff(input: WorkFootprintSummaryInput, log: LogFn | undefined): Promise<boolean> {
+  const reader = input.readPreference ?? readWorkFootprintPreference
+  try {
+    const value = await reader({ root: input.root, userId: input.userId, env: input.env })
+    return isWorkFootprintPreferenceOff(value)
+  } catch (error) {
+    log?.(WORK_FOOTPRINT_PREFERENCE_READ_FAILED_LOG_MESSAGE, {
+      error_code: errorCodeOf(error) ?? WORK_FOOTPRINT_READ_FAILED_CODE,
+    })
+    return false
+  }
+}
+
+function nowDateOf(input: WorkFootprintSummaryInput): Date {
+  try {
+    const value = input.now?.() ?? new Date()
+    return value instanceof Date && Number.isFinite(value.getTime()) ? value : new Date()
+  } catch {
+    return new Date()
+  }
+}
+
+/**
+ * 路由用视图：读取偏好 → off 早退（不调用数据源）→ 读取数据源并严格投影聚合。
+ * 偏好读取失败 fail-open 按开启处理；数据源读取失败返回固定 `read_failed`。
+ */
+export async function getWorkFootprintView(input: WorkFootprintSummaryInput): Promise<WorkFootprintViewResult> {
+  const log = logOf(input)
+  const off = await resolvePreferenceOff(input, log)
+  if (off) {
+    return { ok: true, enabled: false, months: [], yearly_rollup: [] }
+  }
+  const now = nowDateOf(input)
+  const source = input.source ?? defaultWorkFootprintSource
+  try {
+    const data = await source({
+      root: input.root,
+      userId: input.userId,
+      env: input.env,
+      now,
+      ...(input.config !== undefined ? { config: input.config } : {}),
+      ...(input.deps !== undefined ? { deps: input.deps } : {}),
+    })
+    const aggregate = aggregateWorkFootprint(data, now)
+    return {
+      ok: true,
+      enabled: true,
+      summary_line: aggregate.summary_line,
+      months: aggregate.months,
+      yearly_rollup: aggregate.yearly_rollup,
+    }
+  } catch (error) {
+    log?.(WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE, {
+      error_code: errorCodeOf(error) ?? WORK_FOOTPRINT_READ_FAILED_CODE,
+    })
+    return {
+      ok: false,
+      code: WORK_FOOTPRINT_READ_FAILED_CODE,
+      message: WORK_FOOTPRINT_READ_FAILED_MESSAGE,
+    }
+  }
+}
+
+/**
+ * 工具侧汇总接口：偏好 off 返回固定 disabled；读取失败返回固定 read_failed；
+ * 成功时只返回聚合文字（≤300 字），不含任何专名/金额/路径。
+ */
+export const getWorkFootprintSummary: WorkFootprintSummaryReader = async (input) => {
+  const log = logOf(input)
+  const off = await resolvePreferenceOff(input, log)
+  if (off) {
+    return {
+      ok: false,
+      code: WORK_FOOTPRINT_DISABLED_CODE,
+      message: WORK_FOOTPRINT_DISABLED_MESSAGE,
+    }
+  }
+  const now = nowDateOf(input)
+  const source = input.source ?? defaultWorkFootprintSource
+  try {
+    const data = await source({
+      root: input.root,
+      userId: input.userId,
+      env: input.env,
+      now,
+      ...(input.config !== undefined ? { config: input.config } : {}),
+      ...(input.deps !== undefined ? { deps: input.deps } : {}),
+    })
+    const aggregate = aggregateWorkFootprint(data, now)
+    return { ok: true, summary: buildSummaryText(aggregate) }
+  } catch (error) {
+    log?.(WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE, {
+      error_code: errorCodeOf(error) ?? WORK_FOOTPRINT_READ_FAILED_CODE,
+    })
+    return {
+      ok: false,
+      code: WORK_FOOTPRINT_READ_FAILED_CODE,
+      message: WORK_FOOTPRINT_READ_FAILED_MESSAGE,
+    }
+  }
+}
