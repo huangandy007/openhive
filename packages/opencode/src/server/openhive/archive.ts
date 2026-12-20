@@ -127,6 +127,9 @@ import { lstatSync } from "node:fs"
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { AnchorWorkspace } from "../routes/instance/httpapi/middleware/anchor-workspace"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：项目归档前有界检查点（失败/超时只记固定字段日志，不阻断归档）。
+import { defaultPreArchiveCheckpoint, type PreArchiveCheckpoint } from "@/personal-memory/triggers"
+import { errorCodeOf } from "@/personal-memory/storage"
 import { quiesceProject, sharedJobs, type JobRegistry } from "./backup-jobs"
 import { BACKUP_NAMESPACE } from "./backup-model"
 import { OpenhivePg } from "./pg"
@@ -374,6 +377,8 @@ export interface ArchiveProjectDeps {
   readonly minio: MinioSettings
   /** **已取出的**句柄（`Deps.pg()` 的返回值），不是那个闭包——本函数假定调用方已判完库配置。 */
   readonly pg: ReturnType<OpenhivePg.Interface["pg"]>
+  // 【保留的定制 · 同步上游时不要丢】027 个人记忆：可选归档前检查点接缝；缺省走 `defaultPreArchiveCheckpoint`。
+  readonly preArchiveCheckpoint?: PreArchiveCheckpoint
 }
 
 /**
@@ -402,6 +407,20 @@ export async function archiveProject(deps: ArchiveProjectDeps, projectId: string
     if (!User.isSafePathSegment(member.userId)) {
       throw new Error(`项目 ${projectId} 的成员 id 不是合法路径段：${JSON.stringify(member.userId)}`)
     }
+  }
+
+  // 【保留的定制 · 同步上游时不要丢】027 个人记忆：归档前有界检查点调用一次；失败/超时不阻断归档。
+  try {
+    await (deps.preArchiveCheckpoint ?? defaultPreArchiveCheckpoint)({
+      projectId,
+      members: members.map((member) => ({ userId: member.userId })),
+      root: deps.root,
+    })
+  } catch (error) {
+    console.warn("[personal-memory] 归档前检查点失败，继续归档", {
+      project_id: projectId,
+      error_code: errorCodeOf(error) ?? "failed",
+    })
   }
 
   const targets = members.map((member) => ({

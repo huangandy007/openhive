@@ -37,6 +37,15 @@ function 数据库(env: Record<string, string | undefined>): ReturnType<typeof c
   return 连接缓存.pg
 }
 
+/**
+ * 业务 PG 连接（按 `PG_*` 环境变量缓存）；任一必需项缺失返回 `undefined`。
+ * 供同功能模块（归档状态查询等）复用同一连接口径，不各自再拼一套 `PG_REQUIRED`。
+ */
+export function scenarioPg(env: Record<string, string | undefined> = process.env): ReturnType<typeof connect> | undefined {
+  if (PG_REQUIRED.some((name) => !env[name])) return undefined
+  return 数据库(env)
+}
+
 async function 默认读取(
   projectId: string,
   env: Record<string, string | undefined>,

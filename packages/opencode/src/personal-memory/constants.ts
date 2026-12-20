@@ -98,6 +98,13 @@ export const FILE_NAMES = {
 export const SCENARIO_TAGS = ["private", "shared"] as const
 export type ScenarioTag = (typeof SCENARIO_TAGS)[number]
 
+/**
+ * 记住指令固定短语表（C-INJ-6；单一出处）。命中最后一条用户消息即触发「记住」提示行。
+ * 每条短语由 `test/personal-memory/triggers.test.ts` 逐条覆盖；新增短语只改这里。
+ */
+export const REMEMBER_PHRASE_SOURCES = ["记住[:：]?", "沉淀一下", "记一下"] as const
+export const REMEMBER_PHRASE_PATTERNS: readonly RegExp[] = REMEMBER_PHRASE_SOURCES.map((source) => new RegExp(source))
+
 /** 环境变量名（C-STORAGE-8）。 */
 export const ENV = {
   WORKSPACE_ROOT: "OPENHIVE_WORKSPACE_ROOT",

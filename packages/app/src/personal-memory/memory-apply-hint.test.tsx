@@ -305,6 +305,31 @@ describe("parseMemoryApplyHints 严格解析（C-INJ-7）", () => {
     ])
   })
 
+  test("内核写入的 at 毫秒时间戳（number）规范化为 ISO string", () => {
+    const 结果 = parseMemoryApplyHints({
+      metadata: {
+        oh_personal_memory: {
+          applyHints: [
+            {
+              ...提示({ entryId: "pm_number0001", kind: "iron_rule", title: "数字必须标注来源" }),
+              at: Date.parse("2026-12-21T09:00:00.000Z"),
+            },
+          ],
+        },
+      },
+    })
+
+    expect(结果).toEqual([
+      {
+        entryId: "pm_number0001",
+        kind: "iron_rule",
+        title: "数字必须标注来源",
+        shown: true,
+        at: "2026-12-21T09:00:00.000Z",
+      },
+    ])
+  })
+
   test("缺失或畸形元数据回空数组，不抛错", () => {
     for (const 输入 of [
       null,

@@ -66,8 +66,19 @@ export function parseMemoryApplyHints(message: unknown): readonly MemoryApplyHin
     if (typeof entryId !== "string" || entryId.length === 0) continue
     if (!是类别(kind)) continue
     if (typeof title !== "string" || title.length === 0) continue
-    if (typeof at !== "string") continue
-    结果.push({ entryId, kind, title, shown: true, at })
+    // 【027 · T012 契约对齐】内核 C-META-1 的消息级 applyHints.at 是毫秒时间戳（number）；
+    // 组件入参保持 ISO string，这里同时兼容旧夹具 string 与 number（number 规范化为 ISO）。
+    let 时间: string
+    if (typeof at === "string") {
+      时间 = at
+    } else if (typeof at === "number" && Number.isFinite(at)) {
+      const 日期 = new Date(at)
+      if (Number.isNaN(日期.getTime())) continue
+      时间 = 日期.toISOString()
+    } else {
+      continue
+    }
+    结果.push({ entryId, kind, title, shown: true, at: 时间 })
   }
   return 结果
 }

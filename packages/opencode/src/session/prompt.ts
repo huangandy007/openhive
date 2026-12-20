@@ -59,6 +59,10 @@ import { SessionTable } from "@opencode-ai/core/session/sql"
 import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：回合触发（记住短语/检查点）与 Idle 有界检查点。
+import { BackgroundJob } from "@/background/job"
+import { InstanceRef } from "@/effect/instance-ref"
+import { listenIdleCheckpoints, prepareTurnTriggers } from "@/personal-memory/triggers"
 
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
@@ -142,6 +146,23 @@ const layer = Layer.effect(
     const llm = yield* LLM.Service
     const events = yield* EventV2Bridge.Service
     const flags = yield* RuntimeFlags.Service
+    // 【保留的定制 · 同步上游时不要丢】027 个人记忆：Idle 事件 → 单次有界 BackgroundJob（不轮询、不重试）。
+    // 监听在首次进入会话循环时按实例目录启动一次（需携带当前 InstanceRef，layer 构建期没有它）。
+    const background = yield* BackgroundJob.Service
+    const idleListenerDirs = new Set<string>()
+    const ensureIdleCheckpointListener = Effect.fn("SessionPrompt.personalMemoryIdleListener")(function* () {
+      const instance = yield* InstanceRef
+      if (!instance) return
+      if (idleListenerDirs.has(instance.directory)) return
+      idleListenerDirs.add(instance.directory)
+      yield* listenIdleCheckpoints(events, {
+        background,
+        log: (message, details) => {
+          if (details === undefined) console.warn(message)
+          else console.warn(message, details)
+        },
+      }).pipe(Effect.provideService(InstanceRef, instance), Effect.forkIn(scope), Effect.asVoid)
+    })
     const database = yield* Database.Service
     const { db } = database
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
@@ -1304,7 +1325,20 @@ const layer = Layer.effect(
 
             yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
 
-            const [skills, env, instructions, mcpInstructions, modelMsgs] = yield* Effect.all([
+            // 【保留的定制 · 同步上游时不要丢】027 个人记忆：按最后一条用户消息评估触发并写会话元数据
+            // （rememberActive / turnCount / lastCheckpointTurn）；同一 user message 只评估一次。
+            const triggerText = (lastUserMsg?.parts ?? [])
+              .filter((part): part is SessionV1.TextPart => part.type === "text" && !part.synthetic)
+              .map((part) => part.text)
+              .join("\n")
+            const triggers = yield* prepareTurnTriggers({
+              sessionID,
+              userMessageID: lastUser.id,
+              userText: triggerText,
+              sessions,
+            })
+
+            const [skills, env, instructions, mcpInstructions, personalMemory, modelMsgs] = yield* Effect.all([
               // 【保留的定制 · 同步上游时不要丢】—— openhive 权限控制（004 T005）。
               // 与紧邻的 `sys.mcp(agent, session.permission)` 同款：把这条会话的 capability
               // 一并交进去，否则 capability 拿掉了 `skill` 工具、提示词却照旧列出全部技能。
@@ -1312,6 +1346,8 @@ const layer = Layer.effect(
               sys.environment(model),
               instruction.system().pipe(Effect.orDie),
               sys.mcp(agent, session.permission),
+              // 【保留的定制 · 同步上游时不要丢】027 个人记忆常驻注入（含触发提示行）。
+              sys.personalMemory({ sessionID, hintLines: triggers.hintLines }),
               MessageV2.toModelMessagesEffect(msgs, model),
             ])
             const system = [
@@ -1319,6 +1355,8 @@ const layer = Layer.effect(
               ...instructions,
               ...(mcpInstructions ? [mcpInstructions] : []),
               ...(skills ? [skills] : []),
+              // 【保留的定制 · 同步上游时不要丢】027 个人记忆固定位置：skills 之后、结构化输出提示之前。
+              ...(personalMemory ? [personalMemory] : []),
             ]
             const format = lastUser.format ?? { type: "text" as const }
             if (format.type === "json_schema") system.push(STRUCTURED_OUTPUT_SYSTEM_PROMPT)
@@ -1396,6 +1434,7 @@ const layer = Layer.effect(
     const loop: (input: LoopInput) => Effect.Effect<SessionV1.WithParts> = Effect.fn("SessionPrompt.loop")(function* (
       input: LoopInput,
     ) {
+      yield* ensureIdleCheckpointListener()
       return yield* state.ensureRunning(input.sessionID, lastAssistant(input.sessionID), runLoop(input.sessionID))
     })
 
@@ -1722,6 +1761,8 @@ export const node = LayerNode.make({
     EventV2Bridge.node,
     RuntimeFlags.node,
     Database.node,
+    // 【保留的定制 · 同步上游时不要丢】027 个人记忆：Idle 检查点 BackgroundJob。
+    BackgroundJob.node,
   ],
 })
 

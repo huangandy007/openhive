@@ -2,7 +2,8 @@ import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Image } from "@/image/image"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
-import { Cause, Deferred, Effect, Exit, Layer, Context, Scope, Schema } from "effect"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：Option 用于可选读取 User.Service。
+import { Cause, Deferred, Effect, Exit, Layer, Context, Option, Scope, Schema } from "effect"
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
 import { Config } from "@/config/config"
@@ -25,6 +26,31 @@ import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：生效提示标记剥离、过滤与消息/会话元数据写入（C-INJ-7 / C-META-1）。
+import { User } from "@opencode-ai/core/user"
+import { workspaceRoot } from "@opencode-ai/auth/workspace"
+import { readPreferences } from "@opencode-ai/auth/preference"
+import type { InjectionCache } from "@/personal-memory/inject-cache"
+import { getSessionInjectedEntryIds } from "@/personal-memory/inject-cache"
+import {
+  APPLY_HINT_PREFERENCE_KEY,
+  filterApplyHints,
+  isApplyHintPreferenceOff,
+  stripApplyHintMarker,
+} from "@/personal-memory/marker"
+import { resolveIdentity } from "@/personal-memory/identity"
+import { scenarioPg } from "@/personal-memory/scenario"
+import {
+  mergePersonalMemoryMessageMetadata,
+  readPersonalMemorySessionState,
+  updatePersonalMemorySessionState,
+  type PersonalMemoryApplyHintRecord,
+} from "@/personal-memory/session-state"
+import { errorCodeOf, scanEntries, type LogFn, type ScanResult } from "@/personal-memory/storage"
+import type { Entry } from "@/personal-memory/types"
+
+const PM_PREFERENCE_READ_FAILED_MESSAGE = "[personal-memory] 生效提示偏好读取失败，按默认开启处理"
+const PM_ENTRIES_READ_FAILED_MESSAGE = "[personal-memory] 生效提示条目读取失败，跳过提示"
 
 const DOOM_LOOP_THRESHOLD = 3
 export type Result = "compact" | "stop" | "continue"
@@ -47,10 +73,26 @@ export interface Handle {
   readonly process: (streamInput: LLM.StreamInput) => Effect.Effect<Result>
 }
 
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：processor 侧可注入依赖（测试/调用方）。
+export interface PersonalMemoryProcessorOptions {
+  readonly userId?: string | null
+  readonly root?: string
+  readonly env?: Record<string, string | undefined>
+  readonly now?: () => Date
+  readonly log?: LogFn
+  readonly cache?: InjectionCache
+  /** 显式偏好值；省略时按 `readApplyHint` / 账号偏好 PG 读取。 */
+  readonly applyHint?: string | null
+  readonly readApplyHint?: (userId: string) => Promise<string | null | undefined>
+  readonly scanEntries?: (root: string, userId: string) => Promise<ScanResult>
+}
+
 type Input = {
   assistantMessage: SessionV1.Assistant
   sessionID: SessionID
   model: Provider.Model
+  // 【保留的定制 · 同步上游时不要丢】027 个人记忆：可选接缝，缺省按生产身份/沙箱根/偏好库解析。
+  personalMemory?: PersonalMemoryProcessorOptions
 }
 
 export interface Interface {
@@ -113,6 +155,169 @@ const layer = Layer.effect(
         reasoningMap: {},
       }
       let aborted = false
+
+      // 【保留的定制 · 同步上游时不要丢】027 个人记忆：剥离后标记的生效提示过滤与落盘（C-INJ-7 / C-META-1）。
+      // 只写 assistant 消息级 metadata（不写 part.metadata）；任何读取/写入失败只记固定字段日志并跳过，不阻断回复。
+      const personalMemoryLog: LogFn = (message, details) => {
+        if (details === undefined) console.warn(message)
+        else console.warn(message, details)
+      }
+
+      const applyPersonalMemoryHints: (ids: readonly string[]) => Effect.Effect<void> = Effect.fn(
+        "SessionProcessor.personalMemoryApplyHints",
+      )(function* (ids: readonly string[]) {
+        if (ids.length === 0) return
+        const options = input.personalMemory
+        const env = options?.env ?? globalThis.process.env
+        const root = options?.root ?? workspaceRoot(env)
+        const log = options?.log ?? personalMemoryLog
+        const cache = options?.cache
+
+        const rawUserId =
+          options?.userId !== undefined
+            ? options.userId
+            : yield* Effect.serviceOption(User.Service).pipe(
+                Effect.map((option) => (Option.isSome(option) ? option.value.id : null)),
+              )
+        const identity = resolveIdentity({
+          user: rawUserId === null ? null : { id: rawUserId },
+          directory: null,
+          root,
+          env,
+        })
+        if (identity === null) return
+
+        const injected = getSessionInjectedEntryIds(ctx.sessionID, cache)
+        if (injected.length === 0) return
+        const injectedSet = new Set(injected)
+        const candidateIds = ids.filter((id) => injectedSet.has(id))
+        if (candidateIds.length === 0) return
+
+        let applyHint = options?.applyHint
+        if (applyHint === undefined) {
+          const readApplyHint = options?.readApplyHint
+          if (readApplyHint !== undefined) {
+            const readExit = yield* Effect.promise(() => readApplyHint(identity.userId)).pipe(Effect.exit)
+            if (Exit.isSuccess(readExit)) {
+              applyHint = readExit.value ?? null
+            } else {
+              log(PM_PREFERENCE_READ_FAILED_MESSAGE, {
+                session_id: ctx.sessionID,
+                user_id: identity.userId,
+                error_code: errorCodeOf(Cause.squash(readExit.cause)) ?? "read_failed",
+              })
+              applyHint = null
+            }
+          } else {
+            const pg = scenarioPg(env)
+            if (pg === undefined) {
+              applyHint = null
+            } else {
+              const readExit = yield* Effect.promise(() => readPreferences(pg, identity.userId)).pipe(Effect.exit)
+              if (Exit.isSuccess(readExit)) {
+                applyHint = readExit.value[APPLY_HINT_PREFERENCE_KEY] ?? null
+              } else {
+                log(PM_PREFERENCE_READ_FAILED_MESSAGE, {
+                  session_id: ctx.sessionID,
+                  user_id: identity.userId,
+                  error_code: errorCodeOf(Cause.squash(readExit.cause)) ?? "read_failed",
+                })
+                applyHint = null
+              }
+            }
+          }
+        }
+        if (isApplyHintPreferenceOff(applyHint)) return
+
+        const scanner = options?.scanEntries ?? ((scanRoot: string, scanUserId: string) =>
+          scanEntries(scanRoot, scanUserId, { log }))
+        const scanExit = yield* Effect.promise(() => scanner(root, identity.userId)).pipe(Effect.exit)
+        if (Exit.isFailure(scanExit)) {
+          log(PM_ENTRIES_READ_FAILED_MESSAGE, {
+            session_id: ctx.sessionID,
+            user_id: identity.userId,
+            error_code: errorCodeOf(Cause.squash(scanExit.cause)) ?? "read_failed",
+          })
+          return
+        }
+        const scan = scanExit.value
+        if (scan.status === "empty") return
+        if (scan.status === "read_failed") {
+          log(PM_ENTRIES_READ_FAILED_MESSAGE, {
+            session_id: ctx.sessionID,
+            user_id: identity.userId,
+            error_code: scan.reason,
+          })
+          return
+        }
+        const entriesById = new Map<string, Entry>()
+        for (const item of scan.entries) {
+          if (item.archived) continue
+          if (item.entry.status !== "active") continue
+          entriesById.set(item.entry.id, item.entry)
+        }
+        const resolvableIds = candidateIds.filter((id) => entriesById.has(id))
+        if (resolvableIds.length === 0) return
+
+        const now = options?.now !== undefined ? options.now() : new Date()
+        const previewState = yield* readPersonalMemorySessionState(ctx.sessionID, { sessions: session, log })
+        const preview = filterApplyHints({
+          ids: resolvableIds,
+          injectedEntryIds: injected,
+          applyHint,
+          applyHintsShown: previewState.applyHintsShown,
+          applyHintByEntry: previewState.applyHintByEntry,
+          now,
+          env,
+        })
+        if (preview.acceptedEntryIds.length === 0) return
+
+        let records: PersonalMemoryApplyHintRecord[] = []
+        yield* updatePersonalMemorySessionState(
+          ctx.sessionID,
+          (state) => {
+            const result = filterApplyHints({
+              ids: resolvableIds,
+              injectedEntryIds: injected,
+              applyHint,
+              applyHintsShown: state.applyHintsShown,
+              applyHintByEntry: state.applyHintByEntry,
+              now,
+              env,
+            })
+            const accepted: PersonalMemoryApplyHintRecord[] = []
+            for (const entryId of result.acceptedEntryIds) {
+              const item = entriesById.get(entryId)
+              if (item === undefined) continue
+              accepted.push({
+                entryId,
+                kind: item.kind,
+                title: item.title,
+                shown: true,
+                at: now.getTime(),
+              })
+            }
+            records = accepted
+            return {
+              ...state,
+              applyHintsShown: result.applyHintsShown,
+              applyHintByEntry: result.applyHintByEntry,
+            }
+          },
+          { sessions: session, log },
+        )
+        if (records.length === 0) return
+
+        ctx.assistantMessage.metadata = mergePersonalMemoryMessageMetadata(ctx.assistantMessage.metadata, records)
+        const writeExit = yield* session.updateMessage(ctx.assistantMessage).pipe(Effect.exit)
+        if (Exit.isFailure(writeExit)) {
+          log("[personal-memory] 生效提示消息元数据写入失败", {
+            session_id: ctx.sessionID,
+            message_id: ctx.assistantMessage.id,
+            error_code: errorCodeOf(Cause.squash(writeExit.cause)) ?? "write_failed",
+          })
+        }
+      })
 
       const parse = (e: unknown) =>
         MessageV2.fromError(e, {
@@ -536,6 +741,15 @@ const layer = Layer.effect(
               },
               { text: ctx.currentText.text },
             )).text
+            // 【保留的定制 · 同步上游时不要丢】027 个人记忆：必须在 `session.updatePart` 之前剥离生效提示标记，
+            // 保证落盘文本与下一轮模型请求都不含 `<!--oh-pm:...-->`（C-INJ-7）。
+            {
+              const stripped = stripApplyHintMarker(ctx.currentText.text)
+              ctx.currentText.text = stripped.text
+              if (stripped.matched && stripped.ids.length > 0) {
+                yield* applyPersonalMemoryHints(stripped.ids)
+              }
+            }
             {
               const end = Date.now()
               ctx.currentText.time = { start: ctx.currentText.time?.start ?? end, end }

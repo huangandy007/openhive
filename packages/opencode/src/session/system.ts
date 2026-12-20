@@ -1,5 +1,6 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
-import { Context, Effect, Layer } from "effect"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：Option 用于可选读取 User.Service。
+import { Context, Effect, Layer, Option } from "effect"
 
 import { InstanceState } from "@/effect/instance-state"
 
@@ -24,6 +25,17 @@ import { LocationServiceMap, locationServiceMapLayer } from "@opencode-ai/core/l
 import { Reference } from "@opencode-ai/core/reference"
 import { MCP } from "@/mcp"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆常驻注入 contributor 依赖。
+import { User } from "@opencode-ai/core/user"
+import { workspaceRoot } from "@opencode-ai/auth/workspace"
+import { archiveStatesOf } from "@opencode-ai/auth/project-member"
+import { InstanceRef } from "@/effect/instance-ref"
+import type { InjectionCache } from "@/personal-memory/inject-cache"
+import { getPersonalMemoryInjection } from "@/personal-memory/inject-cache"
+import type { PersonalMemoryConfig, ScenarioTag } from "@/personal-memory/constants"
+import { resolveIdentity } from "@/personal-memory/identity"
+import { scenarioPg, scenarioTagsOf } from "@/personal-memory/scenario"
+import { errorCodeOf, type LogFn, type StorageDeps } from "@/personal-memory/storage"
 
 export function provider(model: Provider.Model) {
   if (model.api.id.includes("muse")) {
@@ -50,10 +62,33 @@ export function provider(model: Provider.Model) {
   return [PROMPT_DEFAULT]
 }
 
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆常驻注入 contributor 的显式入参（测试可注入）。
+export interface PersonalMemorySystemOptions {
+  readonly sessionID: string
+  /** 显式当前用户；省略时从 `User.Service` 取；`null` 表示匿名。 */
+  readonly user?: { readonly id: string } | null
+  /** 显式实例目录；省略时取 `InstanceRef`。 */
+  readonly directory?: string | null
+  /** 沙箱根；省略时按 `env` 的 `OPENHIVE_WORKSPACE_ROOT`（默认 `/workspaces`）。 */
+  readonly root?: string
+  readonly env?: Record<string, string | undefined>
+  readonly config?: PersonalMemoryConfig
+  readonly deps?: StorageDeps
+  readonly log?: LogFn
+  readonly now?: () => Date
+  readonly cache?: InjectionCache
+  /** 临时 system 追加行（触发提示），追加在规则段落之后，不计 1500 字预算。 */
+  readonly hintLines?: readonly string[]
+  readonly projectArchived?: boolean
+  readonly scenarioTags?: readonly ScenarioTag[]
+}
+
 export interface Interface {
   readonly environment: (model: Provider.Model) => Effect.Effect<string[]>
   readonly skills: (agent: Agent.Info, permission?: PermissionV1.Ruleset) => Effect.Effect<string | undefined>
   readonly mcp: (agent: Agent.Info, permission?: PermissionV1.Ruleset) => Effect.Effect<string | undefined>
+  // 【保留的定制 · 同步上游时不要丢】027 个人记忆常驻注入 contributor。
+  readonly personalMemory: (input: PersonalMemorySystemOptions) => Effect.Effect<string | undefined>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SystemPrompt") {}
@@ -155,6 +190,77 @@ const layer = Layer.effect(
           ]),
           "</mcp_instructions>",
         ].join("\n")
+      }),
+
+      // 【保留的定制 · 同步上游时不要丢】—— 027 个人记忆常驻注入 contributor（T012）。
+      // 委托 `personal-memory/inject-cache`（渲染 + 缓存 + 会话 entryIds 旁路）；本文件只做身份/
+      // 场景/归档态解析与临时提示行拼接。读取失败不阻塞会话（C-INJ-4），无条目/目录缺失返回 undefined。
+      // 不新增 LayerNode 依赖：`User` / `InstanceRef` 均为可选读取，测试可显式注入 `user/directory/root`。
+      personalMemory: Effect.fn("SystemPrompt.personalMemory")(function* (input: PersonalMemorySystemOptions) {
+        const env = input.env ?? process.env
+        const user =
+          input.user !== undefined
+            ? input.user
+            : yield* Effect.serviceOption(User.Service).pipe(
+                Effect.map((option) => (Option.isSome(option) ? { id: option.value.id } : null)),
+              )
+        const directory = input.directory !== undefined ? input.directory : ((yield* InstanceRef)?.directory ?? null)
+        const root = input.root ?? workspaceRoot(env)
+        const identity = resolveIdentity({ user, directory, root, env })
+        if (identity === null) return undefined
+
+        const projectId = identity.projectId
+        let projectArchived: boolean | undefined = input.projectArchived
+        if (projectArchived === undefined) {
+          projectArchived = false
+          if (projectId !== null) {
+            const pg = scenarioPg(env)
+            if (pg !== undefined) {
+              try {
+                const states = yield* Effect.promise(() => archiveStatesOf(pg, [projectId]))
+                projectArchived = states.get(projectId)?.archived === true
+              } catch (error) {
+                const code = errorCodeOf(error) ?? "unexpected"
+                const log = input.log ?? ((message, details) => (details ? console.warn(message, details) : console.warn(message)))
+                log("[personal-memory] 项目归档状态读取失败，按未归档处理", {
+                  user_id: identity.userId,
+                  session_id: input.sessionID,
+                  project_id: projectId,
+                  error_code: code,
+                })
+                projectArchived = false
+              }
+            }
+          }
+        }
+        const scenarioTags =
+          input.scenarioTags !== undefined
+            ? input.scenarioTags
+            : projectId !== null
+              ? yield* Effect.promise(() => scenarioTagsOf(projectId, { env }))
+              : []
+
+        const result = yield* Effect.promise(() =>
+          getPersonalMemoryInjection(root, identity.userId, {
+            sessionID: input.sessionID,
+            ...(input.config !== undefined ? { config: input.config } : {}),
+            env,
+            ...(input.deps !== undefined ? { deps: input.deps } : {}),
+            ...(input.log !== undefined ? { log: input.log } : {}),
+            ...(input.now !== undefined ? { now: input.now } : {}),
+            ...(input.cache !== undefined ? { cache: input.cache } : {}),
+            projectId,
+            scenarioTags,
+            projectArchived,
+          }),
+        )
+
+        const hints = (input.hintLines ?? []).filter((line) => typeof line === "string" && line.length > 0)
+        const hintBlock = hints.length > 0 ? hints.join("\n\n") : undefined
+        const rules = result.rendered
+        if (rules === undefined) return hintBlock
+        if (hintBlock === undefined) return rules
+        return `${rules}\n\n${hintBlock}`
       }),
     })
   }),
