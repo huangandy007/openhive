@@ -306,7 +306,7 @@ describe("FR-014 / C-TOOL-3 提议落盘 schema 与 fingerprint 去重", () => {
 })
 
 describe("FR-016 / FR-017 / FR-020 确认、拒绝、只留本项目、延后与首次说明", () => {
-  test("FR-016 确认 CREATE 落盘条目，首次确认返回 one_time_note，第二次确认不再返回", async () => {
+  test("FR-016 / FR-043 确认 CREATE 落盘条目，首次确认返回 one_time_note，第二次确认不再返回", async () => {
     const root = await tempDir()
     const ctx = auditContext()
     const first = await createProposal(root, USER_ID, proposalInput({ id: "pr_aaaaaaaaaaaa" }), {

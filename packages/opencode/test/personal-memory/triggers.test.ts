@@ -66,7 +66,7 @@ async function captureConsoleWarn<T>(
   }
 }
 
-describe("T012 记住短语表（固定短语逐条覆盖）", () => {
+describe("FR-015 T012 记住短语表（固定短语逐条覆盖）", () => {
   test("固定短语逐条命中：记住 / 记住： / 记住: / 沉淀一下 / 记一下", () => {
     const positives = [
       "记住",
@@ -89,7 +89,7 @@ describe("T012 记住短语表（固定短语逐条覆盖）", () => {
   })
 })
 
-describe("T012 回合触发纯函数", () => {
+describe("FR-015 T012 回合触发纯函数", () => {
   test("命中记住短语：置 rememberActive=true 并追加记住提示行", () => {
     const decision = evaluateTurnTriggers(defaultPersonalMemorySessionState(), "记住：以后先给结论", 10)
     expect(decision.rememberMatched).toBe(true)
@@ -133,7 +133,7 @@ describe("T012 回合触发纯函数", () => {
   })
 })
 
-describe("T012 prepareTurnTriggers 会话状态与去重", () => {
+describe("FR-015 T012 prepareTurnTriggers 会话状态与去重", () => {
   test("写回会话元数据；同一 userMessageID 只评估一次", async () => {
     let metadata: Record<string, unknown> | undefined
     const store = {
@@ -187,7 +187,7 @@ describe("T012 prepareTurnTriggers 会话状态与去重", () => {
   })
 })
 
-describe("T012 有界检查点（单次、超时、失败不重试、无变化零文件）", () => {
+describe("FR-015 T012 有界检查点（单次、超时、失败不重试、无变化零文件）", () => {
   test("worker 成功只调用一次；无变化 noop 零消息零文件", async () => {
     const dir = await mkdtemp(join(tmpdir(), "oh-pm-t012-trig-"))
     tempDirs.push(dir)
@@ -329,7 +329,7 @@ describe("T012 有界检查点（单次、超时、失败不重试、无变化�
   })
 })
 
-describe("T012 Idle 事件 → 单次有界 BackgroundJob", () => {
+describe("FR-015 T012 Idle 事件 → 单次有界 BackgroundJob", () => {
   test("每条 Idle 事件投递一次任务，任务类型/标题/metadata 固定且 run 只执行一次", async () => {
     const starts: BackgroundJob.StartInput[] = []
     const background: Pick<BackgroundJob.Interface, "start"> = {

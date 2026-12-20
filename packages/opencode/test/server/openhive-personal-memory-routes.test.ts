@@ -216,7 +216,7 @@ describe("027 · 个人记忆 HTTP 出口", () => {
     }),
   )
 
-  it("overview：有数据时口径 = 全量 active 常驻条目（作用域分布 / 到期复核 / 重复标题 / 待确认与延后 / 首次说明推导）", () =>
+  it("FR-050 overview：有数据时口径 = 全量 active 常驻条目（作用域分布 / 到期复核 / 重复标题 / 待确认与延后 / 首次说明推导）", () =>
     Effect.gen(function* () {
       const userId = 别人.id
       // 3 条 active 规则（global ×2 + project:p-dup ×1，其中 project 那条已过复核期），

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect } from "bun:test"
 import { Database } from "bun:sqlite"
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { sql } from "drizzle-orm"
@@ -1193,17 +1193,50 @@ describe("FR-046 / FR-047 / FR-048 / FR-049 · T016 US10 整理 / 体检 / 工�
     }),
   )
 
-  it("第二期预留端点不在 MVP 注册（未挂 API 处理器，不返回 JSON 成功）", () =>
+  it("FR-054 FR-055 FR-056 FR-057 FR-058 FR-059 第二期能力 v1 不提供：route not registered（提升/批量/备份/提醒/管理审计），no _promotions.json write", () =>
     Effect.gen(function* () {
+      const promosPath = personalMemoryPaths(根, 整理用户.id).promotions
+      const promosBefore = existsSync(promosPath) ? readFileSync(promosPath, "utf8") : null
+
+      // 第二期端点（提升 / 批量确认 / 备份 / 冲突批量 / 主动提醒 / 管理员元数据与正文查看）一律未注册
       for (const path of [
         "/openhive/personal-memory/promote",
         "/openhive/personal-memory/pending/batch-confirm",
+        "/openhive/personal-memory/backup",
+        "/openhive/personal-memory/backups",
+        "/openhive/personal-memory/conflicts/batch",
+        "/openhive/personal-memory/review-reminders",
+        "/openhive/personal-memory/reminders",
+        "/openhive/personal-memory/admin/overview",
+        "/openhive/personal-memory/admin/entries",
+        "/openhive/personal-memory/users/u-pm-us10-tidy/memory",
       ]) {
         const res = yield* 发JSON(整理用户, path, "POST", {})
         expect(res.status).toBeGreaterThanOrEqual(400)
         expect(res.headers.get("content-type") ?? "").not.toContain("application/json")
         const text = yield* Effect.promise(() => res.text())
         expect(text.includes('"ok":true')).toBe(false)
+      }
+
+      // 第二期占位文件在普通读写与待确认读取后保持零写入
+      for (const path of [
+        "/openhive/personal-memory/overview",
+        "/openhive/personal-memory/entries",
+        "/openhive/personal-memory/pending",
+        "/openhive/personal-memory/conflicts",
+      ]) {
+        const res = yield* 发JSON(整理用户, path, "GET", undefined)
+        expect(res.status).toBe(200)
+        const text = yield* Effect.promise(() => res.text())
+        expect(text.includes('"ok":true')).toBe(true)
+      }
+      const promosAfter = existsSync(promosPath) ? readFileSync(promosPath, "utf8") : null
+      expect(promosAfter).toBe(promosBefore)
+      if (promosAfter !== null) {
+        const parsed = JSON.parse(promosAfter) as { version?: unknown; promotions?: unknown }
+        expect(parsed.version).toBe(1)
+        expect(Array.isArray(parsed.promotions)).toBe(true)
+        expect((parsed.promotions as unknown[]).length).toBe(0)
       }
     }),
   )

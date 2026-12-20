@@ -146,7 +146,7 @@ async function makeHarness(overrides: Partial<SearchOptions> = {}): Promise<Harn
   return { root, fake, capture, sessionID, options }
 }
 
-describe("T013 search 数据来源：仅资料 4 类 active 兼容条目", () => {
+describe("FR-030 T013 search 数据来源：仅资料 4 类 active 兼容条目", () => {
   test("只返回 memory/ 下 4 类 active；排除 rules/、停用、被替代、归档、待确认、其他用户", async () => {
     const h = await makeHarness()
     const keyword = "星河检索"
@@ -271,7 +271,7 @@ describe("T013 search 数据来源：仅资料 4 类 active 兼容条目", () =>
   })
 })
 
-describe("T013 search 匹配与排序", () => {
+describe("FR-030 T013 search 匹配与排序", () => {
   test("关键词不区分大小写包含匹配；多词任一命中；命中数与标题命中优先排序", () => {
     const entries: Entry[] = [
       entry({ id: pm(1), title: "SQL 优化心法", body: "用 EXPLAIN 看计划" }),
@@ -489,7 +489,7 @@ describe("T013 search 匹配与排序", () => {
   })
 })
 
-describe("T013 search 返回总长 ≤1000 与空结果", () => {
+describe("FR-030 T013 search 返回总长 ≤1000 与空结果", () => {
   test("超出 1000 字从尾部整条截断：保持排序前缀、每条完整、附 total/truncated", async () => {
     const h = await makeHarness()
     const keyword = "长摘要检索"
@@ -563,7 +563,7 @@ describe("T013 search 返回总长 ≤1000 与空结果", () => {
   })
 })
 
-describe("T013 search 同会话未变检测与索引版本", () => {
+describe("FR-030 T013 search 同会话未变检测与索引版本", () => {
   test("同会话同 query/kind/scope 且版本未变 → 结果未变，见前次 + ids；变体/换会话重新返回", async () => {
     const h = await makeHarness()
     const keyword = "差异缓存词"
@@ -671,7 +671,7 @@ describe("T013 search 同会话未变检测与索引版本", () => {
   })
 })
 
-describe("T013 search 预算截断与耗尽", () => {
+describe("FR-030 T013 search 预算截断与耗尽", () => {
   test("预算剩余不足整份响应时按整条收缩、拼预算说明≤remaining、截断即耗尽", async () => {
     const budget = 400
     const h = await makeHarness({ env: { [ENV.SESSION_SEARCH_BUDGET]: String(budget) } })

@@ -174,7 +174,7 @@ const prettyResponse = (response: unknown): Record<string, unknown> => {
   return response as Record<string, unknown>
 }
 
-describe("T013 get 可见性与统一 not_found", () => {
+describe("FR-031 T013 get 可见性与统一 not_found", () => {
   test("可读条目输出且仅含固定字段：id/title/kind/scope/body/updated_at，不含 source/ref/confidence", async () => {
     const h = await makeHarness()
     const id = pm(1)
@@ -386,7 +386,7 @@ describe("T013 get 可见性与统一 not_found", () => {
   })
 })
 
-describe("T013 get 总长 ≤2000 与未变短语", () => {
+describe("FR-031 T013 get 总长 ≤2000 与未变短语", () => {
   test("正文超长时保持字段完整、按码点安全截断 body、置 truncated:true 且总长≤2000", async () => {
     const h = await makeHarness()
     const chineseId = pm(1)
@@ -525,7 +525,7 @@ describe("T013 get 总长 ≤2000 与未变短语", () => {
   })
 })
 
-describe("T013 get 预算与日志", () => {
+describe("FR-031 T013 get 预算与日志", () => {
   test("余量不足时按保持字段完整截断 body + 预算说明≤remaining 并耗尽，之后 get/search 都 budget_exhausted", async () => {
     const budget = 300
     const h = await makeHarness({ env: { [ENV.SESSION_SEARCH_BUDGET]: String(budget) } })

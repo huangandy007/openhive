@@ -183,7 +183,7 @@ afterEach(async () => {
   }
 })
 
-describe("FR-016 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () => {
+describe("FR-016 / FR-019 四动作落盘：CREATE / CORROBORATE / REFINE / CORRECT", () => {
   test("CREATE 提议确认后落盘为 CONFIRMED 条目，来源与确认人来自提议/操作人", async () => {
     const root = await tempDir()
     const ctx = auditContext()

@@ -91,6 +91,8 @@
 
 ## 4. 真栈与真实模型人工冒烟（实现期执行，plan 阶段不跑）
 
+> **T018 状态（2026-12-21）：未跑。** T018 在离线/无真实模型凭证的 worktree 内完成确定性自动化验证（`stubs`、脱敏夹具、无网络、不调用真实模型）；本节 9 步需要真栈 + 真实模型 + 浏览器，留作实现期人工冒烟缺口，不谎称通过（证据见 §6）。
+
 > 真栈按既有纪律起（`REAL_STACK_STATE_DIR` 固定状态目录；跑 real-stack/e2e 前确认不会影响他人会话；截图/断言用真浏览器）。测试数据用脱敏样例。
 
 1. 部署系统 skill：把 `skills/personal-memory/` 复制到 `OPENHIVE_SYSTEM_SKILLS_ROOT/personal-memory`（或部署脚本负责）；在项目 `.opencode/skill/` 放一个同名假 skill，确认会话中加载的仍是系统版（无遮蔽）。
@@ -115,3 +117,42 @@
 - `review_at` 主动到期提醒。
 
 以上在契约中均标注「预留 / 不实现」，本期不跑对应验证。
+
+---
+
+## 6. 实现期证据 / 缺口（2026-12-21 T018 收尾）
+
+### 6.1 自动化命令与实得输出（均在本 worktree 执行）
+
+| 命令 | 实得输出 |
+|---|---|
+| `cd packages/opencode && timeout 300 bun test test/session/personal-memory-long-session.test.ts test/server/openhive-personal-memory-traceability.test.ts` | `4 pass / 0 fail / 7282 expect() calls / Ran 4 tests across 2 files. [3.19s]`（长会话 1 + 追溯性 3） |
+| `cd packages/opencode && timeout 180 bun test test/personal-memory/acceptance.test.ts test/server/openhive-personal-memory-traceability.test.ts` | `23 pass / 0 fail / 3567 expect() calls / Ran 23 tests across 2 files. [2.36s]` |
+| `cd packages/opencode && timeout 180 bun test test/personal-memory` | `463 pass / 0 fail / 7757 expect() calls / Ran 463 tests across 28 files. [12.32s]` |
+| `cd packages/opencode && timeout 240 bun test test/session/personal-memory-inject.test.ts test/session/personal-memory-long-session.test.ts test/session/personal-memory-processor.test.ts test/session/personal-memory-prompt.test.ts test/skill/personal-memory.test.ts test/server/openhive-personal-memory-export-import.test.ts test/server/openhive-personal-memory-routes.test.ts test/server/openhive-personal-memory-skill.test.ts test/server/openhive-personal-memory-traceability.test.ts test/server/openhive-personal-memory-us10.test.ts` | `80 pass / 0 fail / 8506 expect() calls / Ran 80 tests across 10 files. [27.71s]` |
+| `timeout 600 bun run typecheck`（worktree 根） | `Tasks: 32 successful, 32 total / Cached: 31 cached, 32 total / Time: 10.874s` |
+| `timeout 600 bun run lint`（worktree 根） | **exit 1**：`Found 8201 warnings and 1 error.` 唯一 error 为既有无关文件 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179:19` 的八进制转义告警（`\200B`）；T018 改动文件定向 `bunx oxlint` 为 `Found 81 warnings and 0 errors`（其中 `acceptance.test.ts` 0 warnings / 0 errors） |
+| `git diff --stat bun.lock` | 空（未跑 `bun install`，未改锁文件） |
+
+### 6.2 追溯性与第二期负向断言
+
+- 追溯性扫描（未放松 T001 扫描逻辑）：`FR-001..060` 共 60 条，未覆盖 `[]`，覆盖 60/60；测试标题按 `FR-NNN` 逐条命中。
+- FR-054..059 由 `packages/opencode/test/personal-memory/acceptance.test.ts` 与 `packages/opencode/test/server/openhive-personal-memory-us10.test.ts` 以负向断言覆盖：v1 route not registered（10 条二期路径 POST 不返回 `ok:true`，现有 4 条 GET 正常）、无 `_promotions.json` 写入（字节不变/空占位）、无管理审计入口与 `admin_view` 动作。
+- FR-052 三条隐私承诺逐字断言（说明 + 空状态）；FR-060 静态扫描 `packages/opencode/src/personal-memory/**`、工具与路由：除路由内本地 `http://localhost` 构造外无外发网络/遥测符号；模型调用仅经显式注入的工厂，默认 `() => undefined` 不创建真实模型；审计闭集 7 个动作且 detail 白名单不含正文。
+
+### 6.3 关键契约变异验证（拆修复 → 红 → 还原，全部写盘已还原）
+
+| 变异点 | 实得红用例 |
+|---|---|
+| `budget.ts` 去掉截断说明字数扣减 | `budget.test.ts` 5 pass / 4 fail（超 remaining 截断、代理对切片、放不下预算说明、shrink 整条收缩） |
+| `marker.ts` 不切片正文（保留标记） | `marker.test.ts` 8 pass / 4 fail（C-INJ-7 四种标记场景） |
+| `gates.ts` 关闭确定性非事实 blocked 短路 | `gates.test.ts` 24 pass / 1 fail（`FR-012 确定性命中直接 blocked 且不调用模型判定`） |
+| `skill/index.ts` 关闭保留名防遮蔽 | `test/skill/personal-memory.test.ts` 4 pass / 1 fail（`FR-010 ... 低档来源被丢弃并告警`） |
+| `inject-cache.ts` 命中路径改写返回字节 | `inject-cache.test.ts` 9 pass / 3 fail（C-INJ-3 命中字节一致、改 rules 失效重建、TOCTOU 不缓存） |
+| `export-import.ts` 跳过失败恢复 | `export-import.test.ts` 27 pass / 2 fail（换入 rename 失败恢复旧目录、恢复失败不谎称已恢复） |
+
+### 6.4 缺口（不谎称已覆盖）
+
+- §4 真栈与真实模型人工冒烟 9 步：**未跑**（需真栈 + 真实模型 + 浏览器；T018 只跑离线确定性测试，不调用真实模型/不联网）。
+- 根目录 `bun run lint`：**exit 1**，因既有无关 `packages/session-ui/src/v2/components/prompt-input/index.tsx` 的八进制转义 error；按最小改动原则未修，T018 改动文件定向 oxlint 为 0 error（81 warnings，含既有测试文件的告警）。
+- 视觉真机壳层（实际像素/主题切换/截图）：未跑浏览器截图，仅以源码/主题令牌断言覆盖。
