@@ -2,6 +2,8 @@ import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { AccessSession } from "@opencode-ai/core/access/session"
 import { User } from "@opencode-ai/core/user"
 import { OpenhiveAccess } from "@/server/openhive/access"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：会话删除时清理注入 entryIds 旁路缓存。
+import { deleteSessionInjectedEntryIds } from "@/personal-memory/inject-cache"
 import { Agent } from "@/agent/agent"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { EventV2Bridge } from "@/event-v2-bridge"
@@ -198,6 +200,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const remove = Effect.fn("SessionHttpApi.remove")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* SessionError.mapStorageNotFound(session.remove(ctx.params.sessionID))
+      // 【保留的定制 · 同步上游时不要丢】027：会话结束后清理个人记忆注入旁路缓存。
+      deleteSessionInjectedEntryIds(ctx.params.sessionID)
       return true
     })
 

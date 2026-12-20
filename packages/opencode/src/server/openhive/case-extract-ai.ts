@@ -78,7 +78,10 @@ function 详细失败(error: unknown): Error {
   return 新
 }
 
-/** 合并单片超时与调用方取消信号（任一触发即取消；无外部信号时保持原超时行为）。 */
+/**
+ * 【保留的定制 · 同步上游时不要丢】合并单片超时与调用方取消信号（任一触发即取消；
+ * 无外部信号时保持原超时行为）。027 个人记忆判定用它把取消/超时透传到 `abortSignal`。
+ */
 function 合并信号(超时: AbortSignal, 外部?: AbortSignal): AbortSignal {
   if (外部 === undefined) return 超时
   if (超时.aborted) return 超时
@@ -110,6 +113,7 @@ function 数字(值: unknown): number | undefined {
  *
  * 不传 `选项` 时行为与此前**一字不差**（抽取结构 + 结构化要求）。
  */
+/** 【保留的定制 · 同步上游时不要丢】027 扩展：可传自定义结构/系统后缀与取消信号 `signal`。 */
 export function 建调用模型(模型: LanguageModel): 模型调用
 export function 建调用模型<T>(
   模型: LanguageModel,
@@ -135,6 +139,7 @@ export function 建调用模型<T>(
         system: 输入.系统 + 后缀,
         prompt: 输入.用户,
         temperature: 0.1,
+        // 【保留的定制 · 同步上游时不要丢】透传取消/合并超时信号（027 个人记忆取消/超时即中止）。
         abortSignal: 合并信号(AbortSignal.timeout(单片超时ms), 输入.signal),
       })
       return 结果.object
