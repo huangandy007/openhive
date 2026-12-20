@@ -42,6 +42,7 @@ import {
   updateEntry,
 } from "@/personal-memory/entries"
 import { charLength, isValidScope } from "@/personal-memory/frontmatter"
+import { IMPORT_UPLOAD_HARD_CAP_BYTES, commitImport, exportPersonalMemory, validateImport } from "@/personal-memory/export-import"
 import { projectIdOfDirectory } from "@/personal-memory/identity"
 import { readIndex } from "@/personal-memory/index-store"
 import { isEntryId, isSafePathSegment } from "@/personal-memory/paths"
@@ -86,6 +87,9 @@ export const PATH = {
   pendingDefer: `${PREFIX}/pending/:proposalId/defer`,
   conflicts: `${PREFIX}/conflicts`,
   conflictResolve: `${PREFIX}/conflicts/:id/resolve`,
+  export: `${PREFIX}/export`,
+  importValidate: `${PREFIX}/import/validate`,
+  importCommit: `${PREFIX}/import/commit`,
 } as const
 
 interface Deps {
@@ -117,6 +121,9 @@ export const routes = HttpRouter.use((router) =>
     yield* router.add("GET", PATH.pendingDetail, (request) => handleGetPending(request))
     yield* router.add("GET", PATH.conflicts, () => handleListConflicts())
     yield* router.add("POST", PATH.conflictResolve, (request) => handleResolveConflict(request, deps))
+    yield* router.add("GET", PATH.export, (request) => handleExport(request))
+    yield* router.add("POST", PATH.importValidate, (request) => handleImportValidate(request))
+    yield* router.add("POST", PATH.importCommit, (request) => handleImportCommit(request, deps))
   }),
 )
 
@@ -1031,6 +1038,178 @@ function handleResolveConflict(request: HttpServerRequest.HttpServerRequest, dep
       ...(result.archived_entry_id !== undefined ? { archived_entry_id: result.archived_entry_id } : {}),
       ...(result.warning !== undefined ? { warning: result.warning } : {}),
     })
+  })
+}
+
+// ── C-API-5 导出 / 导入（FR-051） ────────────────────────────────────
+
+function disposition(name: string) {
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_")
+  const utf8 = encodeURIComponent(name).replace(
+    /[!'()*]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
+  )
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${utf8}`
+}
+
+function handleExport(request: HttpServerRequest.HttpServerRequest) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const params = new URL(request.url, "http://localhost").searchParams
+    const format = params.get("format")
+    const result = yield* Effect.promise(() =>
+      exportPersonalMemory({
+        root: 根目录(),
+        userId: user.id,
+        ...(format !== null ? { format } : {}),
+        env: process.env,
+      }),
+    )
+    if (!result.ok) {
+      if (result.code === "bad_request") return fail(400, "bad_request", result.message)
+      return fail(500, "read_failed", "读取失败")
+    }
+    return HttpServerResponse.uint8Array(result.bytes, {
+      contentType: result.contentType,
+      headers: { "content-disposition": disposition(result.filename) },
+    })
+  })
+}
+
+type UploadReadResult =
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  | { readonly ok: false; readonly response: HttpServerResponse.HttpServerResponse }
+
+function 导出包过大() {
+  return fail(413, "too_large", "导出包过大")
+}
+
+function 读上传导出包(request: HttpServerRequest.HttpServerRequest): Effect.Effect<UploadReadResult> {
+  return Effect.gen(function* () {
+    const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orElseSucceed(() => undefined))
+    if (web === undefined) {
+      return { ok: false as const, response: fail(400, "bad_request", "请求体读不出来") }
+    }
+    const contentType = (web.headers.get("content-type") ?? "").toLowerCase()
+    if (contentType.startsWith("multipart/form-data")) {
+      const form = yield* Effect.promise(() => web.formData().catch(() => undefined))
+      if (form === undefined) {
+        return { ok: false as const, response: fail(400, "bad_request", "请求体不是合法的 multipart/form-data") }
+      }
+      const part = form.get("file")
+      if (!(part instanceof File)) {
+        return { ok: false as const, response: fail(400, "bad_request", "表单里缺少名为 file 的导出包文件") }
+      }
+      if (part.size > IMPORT_UPLOAD_HARD_CAP_BYTES) {
+        return { ok: false as const, response: 导出包过大() }
+      }
+      const buffer = yield* Effect.promise(() => part.arrayBuffer().catch(() => undefined))
+      if (buffer === undefined) {
+        return { ok: false as const, response: fail(400, "bad_request", "读取上传文件失败") }
+      }
+      const bytes = new Uint8Array(buffer)
+      if (bytes.length > IMPORT_UPLOAD_HARD_CAP_BYTES) {
+        return { ok: false as const, response: 导出包过大() }
+      }
+      return { ok: true as const, bytes }
+    }
+    if (contentType.startsWith("application/octet-stream")) {
+      const declared = Number(web.headers.get("content-length") ?? "")
+      if (Number.isFinite(declared) && declared > IMPORT_UPLOAD_HARD_CAP_BYTES) {
+        return { ok: false as const, response: 导出包过大() }
+      }
+      const buffer = yield* Effect.promise(() => web.arrayBuffer().catch(() => undefined))
+      if (buffer === undefined) {
+        return { ok: false as const, response: fail(400, "bad_request", "读取请求体失败") }
+      }
+      const bytes = new Uint8Array(buffer)
+      if (bytes.length > IMPORT_UPLOAD_HARD_CAP_BYTES) {
+        return { ok: false as const, response: 导出包过大() }
+      }
+      return { ok: true as const, bytes }
+    }
+    return {
+      ok: false as const,
+      response: fail(400, "bad_request", "请使用 multipart/form-data 或 application/octet-stream 上传导出包"),
+    }
+  })
+}
+
+function handleImportValidate(request: HttpServerRequest.HttpServerRequest) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const upload = yield* 读上传导出包(request)
+    if (!upload.ok) return upload.response
+    const result = yield* Effect.promise(() =>
+      validateImport({
+        root: 根目录(),
+        userId: user.id,
+        bytes: upload.bytes,
+        env: process.env,
+      }),
+    )
+    if (result.ok) {
+      return ok({
+        importId: result.importId,
+        summary: result.summary,
+        warnings: [...result.warnings],
+        expiresAt: result.expiresAt,
+      })
+    }
+    switch (result.code) {
+      case "too_large":
+        return fail(413, "too_large", result.message)
+      case "invalid_export":
+        return fail(400, "invalid_export", "导出包校验失败", { errors: result.errors })
+      case "write_failed":
+        return fail(500, "write_failed", result.message)
+      default:
+        return fail(500, "write_failed", "导入失败")
+    }
+  })
+}
+
+function handleImportCommit(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 当前用户()
+    if (user === null) return 未登录()
+    const body = yield* parseBody(request)
+    if (!isRecord(body)) return fail(400, "bad_request", "请求体不是 JSON 对象")
+    const importId = body["importId"]
+    if (typeof importId !== "string" || importId.trim() === "") {
+      return fail(400, "bad_request", "缺少导入批次编号")
+    }
+    const result = yield* Effect.promise(() =>
+      commitImport({
+        root: 根目录(),
+        userId: user.id,
+        importId,
+        confirm: body["confirm"] === true,
+        env: process.env,
+        audit: 审计选项(user, deps),
+      }),
+    )
+    if (result.ok) {
+      return ok({
+        importId: result.importId,
+        rollbackId: result.rollbackId,
+        summary: result.summary,
+      })
+    }
+    switch (result.code) {
+      case "confirm_required":
+        return fail(400, "confirm_required", result.message)
+      case "invalid_export":
+        return fail(400, "invalid_export", "导出包校验失败", { errors: result.errors })
+      case "import_expired":
+        return fail(409, "import_expired", result.message)
+      case "write_failed":
+        return fail(500, "write_failed", result.message)
+      default:
+        return fail(500, "write_failed", "导入失败")
+    }
   })
 }
 

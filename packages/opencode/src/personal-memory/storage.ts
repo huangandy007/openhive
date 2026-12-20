@@ -187,17 +187,12 @@ export type RootProbeResult =
   | { readonly status: "ok" }
   | { readonly status: "read_failed"; readonly reason: ReadFailureReason; readonly message: string }
 
-/** 探测个人记忆根：目录缺失 ⇒ `empty`；存在且可读 ⇒ `ok`；不可读/不是目录 ⇒ `read_failed`。 */
-export async function probePersonalMemoryRoot(
-  root: string,
-  userId: string,
-  deps?: StorageDeps,
-): Promise<RootProbeResult> {
+/** 探测指定个人记忆目录：目录缺失 ⇒ `empty`；存在且可读 ⇒ `ok`；不可读/不是目录 ⇒ `read_failed`。 */
+export async function probeDirectory(directory: string, deps?: StorageDeps): Promise<RootProbeResult> {
   const d = merged(deps)
-  const paths = personalMemoryPaths(root, userId)
   let info: StatLike
   try {
-    info = await d.statPath(paths.root)
+    info = await d.statPath(directory)
   } catch (error) {
     const code = errorCodeOf(error)
     if (code === "ENOENT") return { status: "empty" }
@@ -214,7 +209,7 @@ export async function probePersonalMemoryRoot(
     return { status: "read_failed", reason: "corrupt", message: "个人记忆目录不可用" }
   }
   try {
-    await d.readDir(paths.root)
+    await d.readDir(directory)
   } catch (error) {
     if (isPermissionError(error)) {
       return { status: "read_failed", reason: "permission", message: "无权读取个人记忆目录" }
@@ -227,6 +222,15 @@ export async function probePersonalMemoryRoot(
     }
   }
   return { status: "ok" }
+}
+
+/** 探测个人记忆根：目录缺失 ⇒ `empty`；存在且可读 ⇒ `ok`；不可读/不是目录 ⇒ `read_failed`。 */
+export async function probePersonalMemoryRoot(
+  root: string,
+  userId: string,
+  deps?: StorageDeps,
+): Promise<RootProbeResult> {
+  return probeDirectory(personalMemoryPaths(root, userId).root, deps)
 }
 
 export interface ReadEntryOptions {
@@ -351,6 +355,8 @@ const ARCHIVE_SCAN_DIRS = [
 export interface ScanEntriesOptions {
   readonly deps?: StorageDeps
   readonly log?: LogFn
+  /** 扫描指定目录（供导入提交在临时目录重建索引）；缺省用当前用户个人记忆根。 */
+  readonly baseDir?: string
 }
 
 /**
@@ -365,13 +371,16 @@ export async function scanEntries(
 ): Promise<ScanResult> {
   const d = merged(options.deps)
   const log = options.log ?? d.log
-  const probe = await probePersonalMemoryRoot(root, userId, options.deps)
+  const probe =
+    options.baseDir !== undefined
+      ? await probeDirectory(options.baseDir, options.deps)
+      : await probePersonalMemoryRoot(root, userId, options.deps)
   if (probe.status === "empty") return { status: "empty" }
   if (probe.status === "read_failed") {
     return { status: "read_failed", reason: probe.reason, message: probe.message }
   }
 
-  const base = personalMemoryPaths(root, userId).root
+  const base = options.baseDir ?? personalMemoryPaths(root, userId).root
   const entries: ScannedEntry[] = []
   const skipped: SkippedEntry[] = []
 

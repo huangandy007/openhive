@@ -255,6 +255,11 @@ export function validateProposalContent(input: ProposalContentInput): ProposalCo
   }
 }
 
+/** 提议文件形状单一出处（供读取与导入校验共用）。 */
+export function isValidProposalRecord(value: unknown): value is Proposal {
+  return isValidProposalShape(value)
+}
+
 function isValidProposalShape(value: unknown): value is Proposal {
   if (!isPlainRecord(value)) return false
   if (typeof value.id !== "string" || !isProposalId(value.id)) return false

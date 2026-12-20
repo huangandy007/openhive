@@ -127,6 +127,11 @@ function isConflictState(value: string): value is ConflictState {
   )
 }
 
+/** 冲突记录形状单一出处（供读取与导入校验共用）。 */
+export function isValidConflictRecord(value: unknown): value is Conflict {
+  return isValidConflictShape(value)
+}
+
 function isValidConflictShape(value: unknown): value is Conflict {
   if (!isPlainRecord(value)) return false
   if (typeof value.id !== "string" || !isConflictId(value.id)) return false

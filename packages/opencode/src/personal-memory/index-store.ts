@@ -37,6 +37,7 @@ import { computeResidentUsage } from "./resident-usage"
 import {
   atomicWriteFile,
   errorCodeOf,
+  probeDirectory,
   probePersonalMemoryRoot,
   resolveStorageDeps,
   scanEntries,
@@ -54,6 +55,8 @@ export interface IndexStoreOptions {
   readonly env?: Record<string, string | undefined>
   readonly config?: PersonalMemoryConfig
   readonly log?: LogFn
+  /** 指定目录（供导入提交在临时目录重建索引）；缺省用当前用户个人记忆根。 */
+  readonly baseDir?: string
 }
 
 export function emptyEntryStats(): EntryStats {
@@ -271,8 +274,12 @@ export type RebuildIndexResult =
   | RebuildIndexSuccess
   | { readonly ok: false; readonly code: "read_failed"; readonly message: string }
 
-function indexLockKey(root: string, userId: string): string {
-  return resolve(personalMemoryPaths(root, userId).index)
+function indexFileOf(root: string, userId: string, baseDir?: string): string {
+  return baseDir !== undefined ? join(baseDir, FILE_NAMES.index) : personalMemoryPaths(root, userId).index
+}
+
+function indexLockKey(root: string, userId: string, baseDir?: string): string {
+  return resolve(indexFileOf(root, userId, baseDir))
 }
 
 async function rebuildIndexUnlocked(
@@ -284,9 +291,13 @@ async function rebuildIndexUnlocked(
   const log = options.log ?? d.log
   const config = options.config ?? personalMemoryConfig(options.env ?? process.env)
   const now = options.now ?? (() => new Date())
-  const paths = personalMemoryPaths(root, userId)
+  const indexFile = indexFileOf(root, userId, options.baseDir)
 
-  const scan = await scanEntries(root, userId, { deps: options.deps, log })
+  const scan = await scanEntries(root, userId, {
+    deps: options.deps,
+    log,
+    ...(options.baseDir !== undefined ? { baseDir: options.baseDir } : {}),
+  })
   if (scan.status === "read_failed") {
     return { ok: false, code: "read_failed", message: scan.message }
   }
@@ -296,7 +307,7 @@ async function rebuildIndexUnlocked(
   let previous: IndexFile | null = null
   let salvaged: number | null = null
   try {
-    const oldText = await d.readText(paths.index)
+    const oldText = await d.readText(indexFile)
     const parsed = parseIndexText(oldText)
     if (parsed !== null) {
       previous = parsed
@@ -333,7 +344,7 @@ async function rebuildIndexUnlocked(
     usage: computeUsage(scanned, config),
   }
 
-  const written = await atomicWriteFile(paths.index, `${JSON.stringify(index, null, 2)}\n`, options.deps)
+  const written = await atomicWriteFile(indexFile, `${JSON.stringify(index, null, 2)}\n`, options.deps)
   if (!written.ok) {
     log(`[personal-memory] 索引写入失败，标记索引待重建：${written.message}`)
     return { ok: true, index, index_stale: true, warning: written.message, skipped }
@@ -351,7 +362,7 @@ export async function rebuildIndex(
   userId: string,
   options: IndexStoreOptions = {},
 ): Promise<RebuildIndexResult> {
-  return withPathLock(indexLockKey(root, userId), () =>
+  return withPathLock(indexLockKey(root, userId, options.baseDir), () =>
     rebuildIndexUnlocked(root, userId, options),
   )
 }
@@ -375,7 +386,10 @@ async function readIndexUnlocked(
   const d = resolveStorageDeps(options.deps)
   const config = options.config ?? personalMemoryConfig(options.env ?? process.env)
   const now = options.now ?? (() => new Date())
-  const probe = await probePersonalMemoryRoot(root, userId, options.deps)
+  const probe =
+    options.baseDir !== undefined
+      ? await probeDirectory(options.baseDir, options.deps)
+      : await probePersonalMemoryRoot(root, userId, options.deps)
   if (probe.status === "empty") {
     return {
       ok: true,
@@ -390,9 +404,9 @@ async function readIndexUnlocked(
     return { ok: false, code: "read_failed", message: probe.message }
   }
 
-  const paths = personalMemoryPaths(root, userId)
+  const indexFile = indexFileOf(root, userId, options.baseDir)
   try {
-    const text = await d.readText(paths.index)
+    const text = await d.readText(indexFile)
     const parsed = parseIndexText(text)
     if (parsed !== null) {
       return {
@@ -429,7 +443,9 @@ export async function readIndex(
   userId: string,
   options: IndexStoreOptions = {},
 ): Promise<ReadIndexResult> {
-  return withPathLock(indexLockKey(root, userId), () => readIndexUnlocked(root, userId, options))
+  return withPathLock(indexLockKey(root, userId, options.baseDir), () =>
+    readIndexUnlocked(root, userId, options),
+  )
 }
 
 export type MergeIndexStatsResult =
@@ -486,8 +502,8 @@ async function mergeIndexStatsUnlocked(
   const sortedStats: Record<string, EntryStats> = {}
   for (const id of Object.keys(stats).sort()) sortedStats[id] = stats[id]!
   const index: IndexFile = { ...read.index, stats: sortedStats }
-  const paths = personalMemoryPaths(root, userId)
-  const written = await atomicWriteFile(paths.index, `${JSON.stringify(index, null, 2)}\n`, options.deps)
+  const indexFile = indexFileOf(root, userId, options.baseDir)
+  const written = await atomicWriteFile(indexFile, `${JSON.stringify(index, null, 2)}\n`, options.deps)
   if (!written.ok) {
     log(`[personal-memory] 索引统计写入失败，标记索引待重建：${written.message}`)
     return {
@@ -517,7 +533,7 @@ export async function mergeIndexStats(
   updates: Readonly<Record<string, Partial<EntryStats>>>,
   options: IndexStoreOptions = {},
 ): Promise<MergeIndexStatsResult> {
-  return withPathLock(indexLockKey(root, userId), () =>
+  return withPathLock(indexLockKey(root, userId, options.baseDir), () =>
     mergeIndexStatsUnlocked(root, userId, updates, options),
   )
 }
@@ -571,8 +587,8 @@ async function removeIndexStatsUnlocked(
   }
 
   const index: IndexFile = { ...read.index, stats }
-  const paths = personalMemoryPaths(root, userId)
-  const written = await atomicWriteFile(paths.index, `${JSON.stringify(index, null, 2)}\n`, options.deps)
+  const indexFile = indexFileOf(root, userId, options.baseDir)
+  const written = await atomicWriteFile(indexFile, `${JSON.stringify(index, null, 2)}\n`, options.deps)
   if (!written.ok) {
     log(`[personal-memory] 清理索引统计失败，标记索引待重建：${written.message}`)
     return {
@@ -603,7 +619,7 @@ export async function removeIndexStats(
   ids: readonly string[],
   options: IndexStoreOptions = {},
 ): Promise<RemoveIndexStatsResult> {
-  return withPathLock(indexLockKey(root, userId), () =>
+  return withPathLock(indexLockKey(root, userId, options.baseDir), () =>
     removeIndexStatsUnlocked(root, userId, ids, options),
   )
 }

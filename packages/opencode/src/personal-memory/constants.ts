@@ -170,6 +170,40 @@ function 正整数(value: string | undefined, fallback: number): number {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback
 }
 
+/** 导入包限额环境变量（C-STORAGE-7；单独导出，不改变既有 `ENV` 键集合）。 */
+export const IMPORT_ENV = {
+  MAX_TOTAL_BYTES: "OPENHIVE_PERSONAL_MEMORY_IMPORT_MAX_TOTAL_BYTES",
+  MAX_FILE_BYTES: "OPENHIVE_PERSONAL_MEMORY_IMPORT_MAX_FILE_BYTES",
+  MAX_FILES: "OPENHIVE_PERSONAL_MEMORY_IMPORT_MAX_FILES",
+  MAX_ENTRIES: "OPENHIVE_PERSONAL_MEMORY_IMPORT_MAX_ENTRIES",
+} as const
+
+export interface PersonalMemoryImportLimits {
+  readonly maxTotalBytes: number
+  readonly maxFileBytes: number
+  readonly maxFiles: number
+  readonly maxEntries: number
+}
+
+export const DEFAULT_IMPORT_LIMITS: PersonalMemoryImportLimits = {
+  maxTotalBytes: 50 * 1024 * 1024,
+  maxFileBytes: 2 * 1024 * 1024,
+  maxFiles: 5000,
+  maxEntries: 5000,
+}
+
+/** 解析导入包限额（解压总大小 / 单文件 / 文件数 / 条目数）。 */
+export function personalMemoryImportLimits(
+  env: Record<string, string | undefined> = process.env,
+): PersonalMemoryImportLimits {
+  return {
+    maxTotalBytes: 正整数(env[IMPORT_ENV.MAX_TOTAL_BYTES], DEFAULT_IMPORT_LIMITS.maxTotalBytes),
+    maxFileBytes: 正整数(env[IMPORT_ENV.MAX_FILE_BYTES], DEFAULT_IMPORT_LIMITS.maxFileBytes),
+    maxFiles: 正整数(env[IMPORT_ENV.MAX_FILES], DEFAULT_IMPORT_LIMITS.maxFiles),
+    maxEntries: 正整数(env[IMPORT_ENV.MAX_ENTRIES], DEFAULT_IMPORT_LIMITS.maxEntries),
+  }
+}
+
 /** 解析全部可配上限（测试可注入 env 对象，不依赖真实环境）。 */
 export function personalMemoryConfig(
   env: Record<string, string | undefined> = process.env,
