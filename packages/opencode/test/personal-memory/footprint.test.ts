@@ -376,4 +376,70 @@ describe("FR-047 · 工作足迹（footprint.ts）", () => {
     expect(text.includes("星河专案")).toBe(false)
     expect(text.includes("敏感正文")).toBe(false)
   })
+
+  it("未注入 log 时读取失败走默认固定字段日志（不泄露异常正文）", async () => {
+    const originalWarn = console.warn
+    const calls: unknown[][] = []
+    console.warn = (...args: unknown[]) => {
+      calls.push(args)
+    }
+    try {
+      const view = await getWorkFootprintView({
+        root: "D:/sandbox/test-root",
+        userId: USER_ID,
+        env: {},
+        now: () => NOW,
+        readPreference: ON,
+        source: async () => {
+          const error = new Error("星河专案敏感默认日志正文") as Error & { code?: string }
+          error.code = "EACCES"
+          throw error
+        },
+      })
+      expect(view).toEqual({
+        ok: false,
+        code: WORK_FOOTPRINT_READ_FAILED_CODE,
+        message: WORK_FOOTPRINT_READ_FAILED_MESSAGE,
+      })
+    } finally {
+      console.warn = originalWarn
+    }
+    const failureCalls = calls.filter(
+      (args) => typeof args[0] === "string" && args[0].includes("工作足迹读取失败"),
+    )
+    expect(failureCalls.length).toBeGreaterThan(0)
+    const text = JSON.stringify(failureCalls)
+    expect(text.includes("星河专案")).toBe(false)
+    expect(text.includes("敏感默认日志正文")).toBe(false)
+    for (const args of failureCalls) {
+      expect(args[1]).toEqual({ error_code: "EACCES" })
+    }
+  })
+
+  it("now() 抛出异常时回退当前时间并记固定字段日志（不泄露异常正文）", async () => {
+    const logs: Array<{ message: string; details?: Record<string, unknown> }> = []
+    const result = await getWorkFootprintSummary({
+      root: "D:/sandbox/test-root",
+      userId: USER_ID,
+      env: {},
+      readPreference: ON,
+      now: () => {
+        const error = new Error("时钟敏感正文") as Error & { code?: string }
+        error.code = "E_CLOCK"
+        throw error
+      },
+      log: (message: string, details?: Record<string, unknown>) => {
+        logs.push(details === undefined ? { message } : { message, details })
+      },
+      source: async () => ({ projects: [], sessions: [], documents: [] }),
+    })
+    expect(result).toEqual({ ok: true, summary: WORK_FOOTPRINT_EMPTY_SUMMARY })
+    expect(logs.length).toBeGreaterThan(0)
+    const text = JSON.stringify(logs)
+    expect(text.includes("时钟敏感正文")).toBe(false)
+    expect(logs.some((entry) => entry.details?.["error_code"] === "E_CLOCK")).toBe(true)
+    for (const entry of logs) {
+      expect(entry.details?.["error_code"]).toBe("E_CLOCK")
+    }
+  })
 })

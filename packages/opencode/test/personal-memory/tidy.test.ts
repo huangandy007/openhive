@@ -344,4 +344,196 @@ describe("FR-048 · 整理建议（tidy.ts）", () => {
     })
     expect(result).toEqual({ ok: true, suggestions: [] })
   })
+
+  it("now() 抛出异常时回退当前时间并记固定字段日志（不泄露异常正文）", async () => {
+    const root = await tempRoot()
+    await writeEntries(root, [baseEntry(901, { title: "普通条目", body: "普通正文。" })])
+    const originalWarn = console.warn
+    const calls: unknown[][] = []
+    console.warn = (...args: unknown[]) => {
+      calls.push(args)
+    }
+    try {
+      const result = await suggestTidy({
+        root,
+        userId: USER_ID,
+        env: {},
+        now: () => {
+          const error = new Error("整理时钟敏感正文") as Error & { code?: string }
+          error.code = "E_CLOCK"
+          throw error
+        },
+      })
+      expect(result).toEqual({ ok: true, suggestions: [] })
+    } finally {
+      console.warn = originalWarn
+    }
+    const nowCalls = calls.filter((args) => typeof args[0] === "string" && args[0].includes("时间"))
+    expect(nowCalls.length).toBeGreaterThan(0)
+    const text = JSON.stringify(nowCalls)
+    expect(text.includes("整理时钟敏感正文")).toBe(false)
+    expect(
+      nowCalls.some((args) => {
+        const details = args[1]
+        return (
+          typeof details === "object" &&
+          details !== null &&
+          "error_code" in details &&
+          details.error_code === "E_CLOCK"
+        )
+      }),
+    ).toBe(true)
+  })
+
+  it("否定词「别」有界匹配：特别/个别/分别/别的 不误判为矛盾", async () => {
+    const root = await tempRoot()
+    await writeEntries(root, [
+      baseEntry(301, { title: "报告格式", body: "特别关注重点章节。" }),
+      baseEntry(302, { title: "报告格式说明", body: "关注重点章节。" }),
+      baseEntry(303, { title: "上报要求", body: "个别情况要上报。" }),
+      baseEntry(304, { title: "上报要求说明", body: "情况要上报。" }),
+      baseEntry(305, { title: "台账处理", body: "分别处理两个台账。" }),
+      baseEntry(306, { title: "台账处理方式", body: "处理两个台账。" }),
+      baseEntry(307, { title: "复核要求", body: "别的项目先复核。" }),
+      baseEntry(308, { title: "复核要求说明", body: "项目先复核。" }),
+    ])
+
+    const result = await suggestTidy({ root, userId: USER_ID, env: {}, now: () => NOW })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.suggestions.some((s) => s.type === "fix_contradiction")).toBe(false)
+    const mergedIds = result.suggestions
+      .filter((s) => s.type === "merge_similar")
+      .map((s) => s.entry_ids.slice().sort().join(","))
+      .sort()
+    expect(mergedIds).toEqual(
+      [
+        [id(301), id(302)].sort().join(","),
+        [id(303), id(304)].sort().join(","),
+        [id(305), id(306)].sort().join(","),
+        [id(307), id(308)].sort().join(","),
+      ].sort(),
+    )
+  })
+
+  it("含 特别 等词的真正否定仍识别为矛盾，且词内的别不被当作否定剥离", async () => {
+    const root = await tempRoot()
+    await writeEntries(root, [
+      baseEntry(311, { title: "报告关注", body: "特别关注重点章节。" }),
+      baseEntry(312, { title: "报告关注", body: "不要特别关注重点章节。" }),
+    ])
+    const result = await suggestTidy({ root, userId: USER_ID, env: {}, now: () => NOW })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const contradiction = result.suggestions.find((s) => s.type === "fix_contradiction")
+    expect(contradiction?.entry_ids.slice().sort()).toEqual([id(311), id(312)].sort())
+  })
+
+  it("铁律与人设也不进入停用归档建议（长期未更新也不建议停用）", async () => {
+    const root = await tempRoot()
+    await writeEntries(root, [
+      baseEntry(401, {
+        kind: "iron_rule",
+        title: "不得编造事实",
+        body: "不得编造任何事实。",
+        created_at: STALE,
+        updated_at: STALE,
+        confirmed_at: STALE,
+      }),
+      baseEntry(402, {
+        kind: "persona",
+        title: "表达简洁",
+        body: "回答保持简洁。",
+        created_at: STALE,
+        updated_at: STALE,
+        confirmed_at: STALE,
+      }),
+      baseEntry(403, {
+        kind: "habit",
+        title: "旧习惯",
+        body: "以前的工作习惯。",
+        created_at: STALE,
+        updated_at: STALE,
+        confirmed_at: STALE,
+      }),
+    ])
+    const result = await suggestTidy({ root, userId: USER_ID, env: {}, now: () => NOW })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const archive = result.suggestions.filter((s) => s.type === "archive_disable")
+    expect(archive.length).toBe(1)
+    expect(archive[0]?.entry_ids).toEqual([id(403)])
+    for (const suggestion of result.suggestions) {
+      expect(suggestion.entry_ids.includes(id(401))).toBe(false)
+      expect(suggestion.entry_ids.includes(id(402))).toBe(false)
+    }
+  })
+
+  it("archive_disable 理由按 review_at 到期与长期未更新区分，review_at 未到期时回退 updated_at", async () => {
+    const root = await tempRoot()
+    await writeEntries(root, [
+      baseEntry(501, {
+        kind: "habit",
+        title: "到期复查习惯",
+        body: "按复查时间提醒。",
+        updated_at: RECENT,
+        confirmed_at: STALE,
+        created_at: STALE,
+        review_at: "2026-12-10T00:00:00Z",
+      }),
+      baseEntry(502, {
+        kind: "habit",
+        title: "未来复查旧习惯",
+        body: "复查时间还没到。",
+        created_at: STALE,
+        updated_at: STALE,
+        confirmed_at: STALE,
+        review_at: "2027-01-01T00:00:00Z",
+      }),
+      baseEntry(503, {
+        kind: "habit",
+        title: "长期未更新习惯",
+        body: "很久没有更新了。",
+        created_at: STALE,
+        updated_at: STALE,
+        confirmed_at: STALE,
+        review_at: null,
+      }),
+    ])
+    const result = await suggestTidy({ root, userId: USER_ID, env: {}, now: () => NOW })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const byId = (entryId: string) =>
+      result.suggestions.find(
+        (s) => s.type === "archive_disable" && s.entry_ids.includes(entryId),
+      )
+    const due = byId(id(501))
+    const futureReview = byId(id(502))
+    const stale = byId(id(503))
+    expect(due).toBeDefined()
+    expect(futureReview).toBeDefined()
+    expect(stale).toBeDefined()
+    expect(due?.reason.includes("复查")).toBe(true)
+    expect(due?.reason).not.toBe(stale?.reason)
+    expect(futureReview?.reason).toBe(stale?.reason)
+    for (const suggestion of [due, futureReview, stale]) {
+      expect(charLength(suggestion?.reason ?? "")).toBeGreaterThan(0)
+      expect(charLength(suggestion?.reason ?? "")).toBeLessThanOrEqual(100)
+    }
+  })
+
+  it("focus 可选字段不改变离线确定性建议结果", async () => {
+    const root = await tempRoot()
+    await writeEntries(root, allFourKindsFixture())
+    const plain = await suggestTidy({ root, userId: USER_ID, env: {}, now: () => NOW })
+    const focused = await suggestTidy({
+      root,
+      userId: USER_ID,
+      env: {},
+      now: () => NOW,
+      focus: "merge_similar",
+    })
+    expect(plain.ok).toBe(true)
+    expect(focused).toEqual(plain)
+  })
 })

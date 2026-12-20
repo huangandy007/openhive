@@ -12,7 +12,7 @@ import { createHash } from "node:crypto"
 import type { PersonalMemoryConfig } from "./constants"
 import { charLength } from "./frontmatter"
 import { isSafePathSegment } from "./paths"
-import { scanEntries, type LogFn, type StorageDeps } from "./storage"
+import { scanEntries, errorCodeOf, type LogFn, type StorageDeps } from "./storage"
 import type { Entry } from "./types"
 
 export const TIDY_SUGGESTION_TYPES = [
@@ -26,6 +26,8 @@ export type TidySuggestionType = (typeof TIDY_SUGGESTION_TYPES)[number]
 
 export const TIDY_MAX_SUGGESTIONS = 5
 export const TIDY_REASON_MAX_CHARS = 100
+export const TIDY_NOW_READ_FAILED_LOG_MESSAGE =
+  "[personal-memory] 整理建议时间获取失败，按当前时间处理"
 
 export interface TidyProposedChanges {
   readonly action: "edit" | "disable" | "correct"
@@ -69,7 +71,14 @@ const REASON_TEXT: Record<TidySuggestionType, string> = {
   fix_contradiction: "这两条说法互相冲突，请确认保留哪一条",
 }
 
-const NEGATION_TOKENS = ["不要", "不得", "不能", "禁止", "避免", "无需", "不用", "不必", "没有", "勿", "别"] as const
+const ARCHIVE_REVIEW_REASON_TEXT = "这条记录已到复查时间，建议复核后决定是否继续保留"
+
+const NEGATION_TOKENS = ["不要", "不得", "不能", "禁止", "避免", "无需", "不用", "不必", "没有", "勿"] as const
+
+// 单字「别」有界匹配：排除常见词义中的「特别/区别/个别/分别/类别/级别/性别/差别/辨别/识别/告别/离别/道别」
+// 以及「别的/别人/别处/别名/别样/别致/别扭/别离/别墅/别称/别字/别号」等非否定用法。
+const BI_NEGATION_TEST = /(?<![特区个分类级性差辨识告离道])别(?![的人处名样致扭离墅称字号])/
+const BI_NEGATION_GLOBAL = /(?<![特区个分类级性差辨识告离道])别(?![的人处名样致扭离墅称字号])/g
 
 const PUNCTUATION = /[\s，。、；：！？,.!?;:'"“”‘’（）()【】[]\]<>《》—_~`·-]/g
 
@@ -78,13 +87,14 @@ function normalizeText(value: string): string {
 }
 
 function stripNegation(value: string): string {
-  let output = value
+  let output = value.replace(BI_NEGATION_GLOBAL, "")
   for (const token of NEGATION_TOKENS) output = output.split(token).join("")
   return output
 }
 
 function hasNegation(value: string): boolean {
   const normalized = normalizeText(value)
+  if (BI_NEGATION_TEST.test(normalized)) return true
   return NEGATION_TOKENS.some((token) => normalized.includes(token))
 }
 
@@ -143,35 +153,46 @@ function isMergePair(left: Entry, right: Entry): boolean {
   return titlesSimilar(left.title, right.title)
 }
 
+/** 铁律与人设受保护：既不进入降级建议，也不进入停用归档建议（data-model §2.4 / §11.1）。 */
+function isProtectedKind(kind: Entry["kind"]): boolean {
+  return kind === "iron_rule" || kind === "persona"
+}
+
 /** 可降级条目：全局、非铁律、非人设、来源为项目且 ref 可作为安全路径段。 */
 function downgradeTargetOf(entry: Entry): string | undefined {
   if (entry.scope !== "global") return undefined
-  if (entry.kind === "iron_rule" || entry.kind === "persona") return undefined
+  if (isProtectedKind(entry.kind)) return undefined
   if (entry.source.type !== "project") return undefined
   const ref = entry.source.ref.trim()
   if (!isSafePathSegment(ref)) return undefined
   return `project:${ref}`
 }
 
-function isStale(entry: Entry, now: Date): boolean {
+type StaleReason = "review_due" | "stale"
+
+/** review_at 到期优先标记为复查到期；否则回退按 updated_at 判断长期未更新。 */
+function staleReasonOf(entry: Entry, now: Date): StaleReason | undefined {
   const nowMs = now.getTime()
   if (entry.review_at !== null) {
     const reviewMs = Date.parse(entry.review_at)
-    if (Number.isFinite(reviewMs) && reviewMs <= nowMs) return true
+    if (Number.isFinite(reviewMs) && reviewMs <= nowMs) return "review_due"
   }
   const updatedMs = Date.parse(entry.updated_at)
-  if (!Number.isFinite(updatedMs)) return false
-  return nowMs - updatedMs >= STALE_AFTER_DAYS * DAY_MS
+  if (Number.isFinite(updatedMs) && nowMs - updatedMs >= STALE_AFTER_DAYS * DAY_MS) return "stale"
+  return undefined
 }
 
 function suggestionId(type: TidySuggestionType, entryIds: readonly string[]): string {
   return `tg_${createHash("sha256").update(`${type}:${entryIds.join(",")}`).digest("hex").slice(0, 12)}`
 }
 
-function reasonOf(type: TidySuggestionType): string {
-  const text = REASON_TEXT[type]
+function boundedReason(text: string): string {
   if (charLength(text) <= TIDY_REASON_MAX_CHARS) return text
   return Array.from(text).slice(0, TIDY_REASON_MAX_CHARS).join("")
+}
+
+function reasonOf(type: TidySuggestionType): string {
+  return boundedReason(REASON_TEXT[type])
 }
 
 function mergeBody(left: Entry, right: Entry): string {
@@ -179,11 +200,19 @@ function mergeBody(left: Entry, right: Entry): string {
   return `${left.body}\n${right.body}`
 }
 
-function resolveNow(input: TidySuggestInput): Date {
+const defaultLog: LogFn = (message, details) => {
+  if (details === undefined) console.warn(message)
+  else console.warn(message, details)
+}
+
+function resolveNow(input: TidySuggestInput, log: LogFn): Date {
   try {
     const value = input.now?.() ?? new Date()
     return value instanceof Date && Number.isFinite(value.getTime()) ? value : new Date()
-  } catch {
+  } catch (error) {
+    log(TIDY_NOW_READ_FAILED_LOG_MESSAGE, {
+      error_code: errorCodeOf(error) ?? "unexpected",
+    })
     return new Date()
   }
 }
@@ -280,15 +309,20 @@ function buildCandidates(activeEntries: readonly Entry[], now: Date): Categorize
     claimed.add(entry.id)
   }
 
-  // 4) 停用/归档：长期未更新或 review_at 已到期
+  // 4) 停用/归档：长期未更新或 review_at 已到期；铁律/人设受保护永不参与
   for (const entry of entries) {
     if (claimed.has(entry.id)) continue
-    if (!isStale(entry, now)) continue
+    if (isProtectedKind(entry.kind)) continue
+    const staleReason = staleReasonOf(entry, now)
+    if (staleReason === undefined) continue
     archive_disable.push({
       id: suggestionId("archive_disable", [entry.id]),
       type: "archive_disable",
       entry_ids: [entry.id],
-      reason: reasonOf("archive_disable"),
+      reason:
+        staleReason === "review_due"
+          ? boundedReason(ARCHIVE_REVIEW_REASON_TEXT)
+          : reasonOf("archive_disable"),
       proposed_changes: {
         action: "disable",
         target_entry_id: entry.id,
@@ -330,9 +364,10 @@ function interleave(candidates: Categorized): TidySuggestion[] {
  * 生成整理建议（最多 5 条、四类闭集、每条带理由，只读不改盘）。
  */
 export async function suggestTidy(input: TidySuggestInput): Promise<TidySuggestResult> {
+  const log = input.log ?? input.deps?.log ?? defaultLog
   const scan = await scanEntries(input.root, input.userId, {
     ...(input.deps !== undefined ? { deps: input.deps } : {}),
-    ...(input.log !== undefined ? { log: input.log } : {}),
+    log,
   })
   if (scan.status === "read_failed") {
     return { ok: false, code: "read_failed", message: "读取失败" }
@@ -343,7 +378,7 @@ export async function suggestTidy(input: TidySuggestInput): Promise<TidySuggestR
   const activeEntries = scan.entries
     .filter((scanned) => !scanned.archived && scanned.entry.status === "active")
     .map((scanned) => scanned.entry)
-  const now = resolveNow(input)
+  const now = resolveNow(input, log)
   const suggestions = interleave(buildCandidates(activeEntries, now))
   return { ok: true, suggestions }
 }

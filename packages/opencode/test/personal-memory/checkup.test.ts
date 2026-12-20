@@ -345,4 +345,173 @@ describe("FR-049 · 记忆体检（checkup.ts）", () => {
       message: "没有发现问题",
     })
   })
+
+  it("项目状态读源失败时即使未注入 log 也记固定字段默认日志（不泄露异常正文）", async () => {
+    const root = await tempRoot()
+    await writeEntries(root, [
+      baseEntry(32, { kind: "knowledge", scope: "project:proj_x", title: "项目知识" }),
+    ])
+    const originalWarn = console.warn
+    const calls: unknown[][] = []
+    console.warn = (...args: unknown[]) => {
+      calls.push(args)
+    }
+    try {
+      const result = await runCheckup({
+        root,
+        userId: USER_ID,
+        env: {},
+        now: () => NOW,
+        projectReader: async () => {
+          const error = new Error("体检状态敏感读取失败") as Error & { code?: string }
+          error.code = "ECONNRESET"
+          throw error
+        },
+      })
+      expect(result).toEqual({ ok: false, code: "read_failed", message: "读取失败" })
+    } finally {
+      console.warn = originalWarn
+    }
+    const failureCalls = calls.filter(
+      (args) => typeof args[0] === "string" && args[0].includes("体检项目状态读取失败"),
+    )
+    expect(failureCalls.length).toBeGreaterThan(0)
+    const text = JSON.stringify(failureCalls)
+    expect(text.includes("敏感读取失败")).toBe(false)
+    for (const args of failureCalls) {
+      expect(args[1]).toEqual({ error_code: "ECONNRESET" })
+    }
+  })
+
+  it("损坏条目二次读取失败按 fail-closed 返回 read_failed 并记固定字段日志", async () => {
+    const root = await tempRoot()
+    await writeEntries(root, [baseEntry(33, { title: "合法条目" })])
+    await writeRaw(
+      root,
+      "preference",
+      INVALID_SCOPE_ID,
+      rawEntry(INVALID_SCOPE_ID, "scenario:unknown_tag", "source:\n  type: conversation\n  ref: ses_bad_scope"),
+    )
+    let rawReads = 0
+    const logs: Array<{ message: string; details?: Record<string, unknown> }> = []
+    const deps: StorageDeps = {
+      readText: async (path) => {
+        if (path.endsWith(`${INVALID_SCOPE_ID}.md`)) {
+          rawReads += 1
+          if (rawReads > 1) {
+            const error = new Error("损坏条目敏感错误正文") as Error & { code?: string }
+            error.code = "EACCES"
+            throw error
+          }
+        }
+        return readFile(path, "utf8")
+      },
+    }
+    const result = await runCheckup({
+      root,
+      userId: USER_ID,
+      env: {},
+      now: () => NOW,
+      deps,
+      log: (message: string, details?: Record<string, unknown>) => {
+        logs.push(details === undefined ? { message } : { message, details })
+      },
+    })
+    expect(result).toEqual({ ok: false, code: "read_failed", message: "读取失败" })
+    const text = JSON.stringify(logs)
+    expect(text.includes("损坏条目敏感错误正文")).toBe(false)
+    expect(logs.some((entry) => entry.details?.["error_code"] === "EACCES")).toBe(true)
+  })
+
+  it("over_budget_rules 按真实生效上下文计算：全局 + 项目 + 派生场景标签合并超限时报告", async () => {
+    const root = await tempRoot()
+    const entries: Entry[] = [
+      baseEntry(100, { kind: "conduct", scope: "global", title: "全局规则" }),
+    ]
+    for (let i = 0; i < 16; i++) {
+      entries.push(
+        baseEntry(101 + i, {
+          kind: "conduct",
+          scope: "project:proj_shared_ctx",
+          title: `项目规则${i}`,
+        }),
+      )
+    }
+    for (let i = 0; i < 14; i++) {
+      entries.push(
+        baseEntry(117 + i, {
+          kind: "conduct",
+          scope: "scenario:shared",
+          title: `场景规则${i}`,
+        }),
+      )
+    }
+    await writeEntries(root, entries)
+
+    const result = await runCheckup({
+      root,
+      userId: USER_ID,
+      env: { [ENV.RULES_MAX_ENTRIES]: "30" },
+      now: () => NOW,
+      projectReader: async () =>
+        new Map([["proj_shared_ctx", { archived: false, exists: true, type: "shared" }]]),
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const over = result.issues.filter((issue) => issue.type === "over_budget_rules")
+    expect(over.length).toBeGreaterThan(0)
+    expect(over.flatMap((issue) => issue.entry_ids).sort()).toEqual(
+      entries.map((entry) => entry.id).sort(),
+    )
+    expect(over.some((issue) => issue.message.includes("31 条"))).toBe(true)
+  })
+
+  it("over_budget_rules 排除已归档项目的 project 条目（注入时不加载，不得计入超预算）", async () => {
+    const root = await tempRoot()
+    await writeEntries(root, [
+      baseEntry(140, { kind: "conduct", scope: "global", title: "全局规则归档场景" }),
+      baseEntry(141, { kind: "conduct", scope: "project:proj_arch_ctx", title: "归档项目规则" }),
+    ])
+
+    const result = await runCheckup({
+      root,
+      userId: USER_ID,
+      env: { [ENV.RULES_MAX_ENTRIES]: "1" },
+      now: () => NOW,
+      projectReader: async () =>
+        new Map([["proj_arch_ctx", { archived: true, exists: true, type: "private" }]]),
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.issues.some((issue) => issue.type === "over_budget_rules")).toBe(false)
+    expect(result.issues.some((issue) => issue.type === "archived_project_ref")).toBe(true)
+  })
+
+  it("over_budget_rules 按 1500 字预算报告超限（条数未超也检出）", async () => {
+    const root = await tempRoot()
+    const longBody = "规".repeat(140)
+    const entries: Entry[] = []
+    for (let i = 0; i < 12; i++) {
+      entries.push(
+        baseEntry(150 + i, { kind: "conduct", title: `字数预算规则${i}`, body: longBody }),
+      )
+    }
+    await writeEntries(root, entries)
+
+    const result = await runCheckup({
+      root,
+      userId: USER_ID,
+      env: {},
+      now: () => NOW,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const over = result.issues.filter((issue) => issue.type === "over_budget_rules")
+    expect(over.length).toBeGreaterThan(0)
+    const issue = over[0]
+    expect(issue.entry_ids.slice().sort()).toEqual(entries.map((entry) => entry.id).sort())
+    const match = /^常驻规则超出上限（12 条、(\d+) 字）/.exec(issue.message)
+    expect(match !== null).toBe(true)
+    if (match !== null) expect(Number(match[1])).toBeGreaterThan(1500)
+  })
 })

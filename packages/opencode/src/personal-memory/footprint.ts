@@ -13,7 +13,9 @@
  */
 
 import {
+  archiveStatesOf,
   membershipsOf,
+  ownersOf,
   projectMetaOf,
   type ProjectMemberTarget,
 } from "@opencode-ai/auth/project-member"
@@ -21,11 +23,12 @@ import { readPreferences, type PreferenceTarget } from "@opencode-ai/auth/prefer
 import { projectDirectory } from "@opencode-ai/auth/workspace"
 import { dataRoot, userDatabasePath } from "@opencode-ai/core/database/router"
 import { Database } from "bun:sqlite"
-import { existsSync, type Dirent, type Stats } from "node:fs"
-import { readdir, stat } from "node:fs/promises"
-import { extname, join } from "node:path"
+import { existsSync, type Dir, type Stats } from "node:fs"
+import { opendir, realpath, stat } from "node:fs/promises"
+import { extname, join, relative } from "node:path"
 import type { PersonalMemoryConfig } from "./constants"
 import { charLength } from "./frontmatter"
+import { isSafePathSegment } from "./paths"
 import { scenarioPg } from "./scenario"
 import { errorCodeOf, type LogFn, type StorageDeps } from "./storage"
 
@@ -37,9 +40,33 @@ export const WORK_FOOTPRINT_READ_FAILED_MESSAGE = "读取工作足迹失败，�
 export const WORK_FOOTPRINT_PREFERENCE_READ_FAILED_LOG_MESSAGE =
   "[personal-memory] 工作足迹偏好读取失败，按开启处理"
 export const WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE = "[personal-memory] 工作足迹读取失败"
+export const WORK_FOOTPRINT_NOW_READ_FAILED_LOG_MESSAGE =
+  "[personal-memory] 工作足迹时间获取失败，按当前时间处理"
+export const WORK_FOOTPRINT_UNSAFE_PROJECT_LOG_MESSAGE =
+  "[personal-memory] 工作足迹项目路径不安全，已跳过"
+
+/**
+ * 文档扫描边界（防止超大/超深目录拖挂请求）：
+ * - 深度：项目目录为 0；深度 8 的目录内文件仍计入，深度 9 起不再进入；
+ * - 条目：单次派生跨所有项目最多检查 1000 个目录项（隐藏项/目录也占额度），达到即停止。
+ */
+export const WORK_FOOTPRINT_MAX_DOCUMENT_DEPTH = 8
+export const WORK_FOOTPRINT_MAX_DOCUMENT_ENTRIES = 1000
 
 /** 含外层 JSON 的输出上限（C-TOOL-4）。 */
 export const WORK_FOOTPRINT_MAX_CHARS = 300
+
+const defaultLog: LogFn = (message, details) => {
+  if (details === undefined) console.warn(message)
+  else console.warn(message, details)
+}
+
+function logOf(input: {
+  readonly log?: LogFn
+  readonly deps?: StorageDeps
+}): LogFn {
+  return input.log ?? input.deps?.log ?? defaultLog
+}
 
 export const WORK_FOOTPRINT_EMPTY_SUMMARY = "近 12 个月暂无工作足迹。"
 
@@ -115,6 +142,7 @@ export interface WorkFootprintSourceContext {
   readonly now: Date
   readonly config?: PersonalMemoryConfig
   readonly deps?: StorageDeps
+  readonly log?: LogFn
 }
 
 export type WorkFootprintSource = (
@@ -189,24 +217,37 @@ function loadUserSessionRecords(
   }
 }
 
+interface DocumentScanBudget {
+  remaining: number
+}
+
+interface ProjectDocumentTarget {
+  readonly projectId: string
+  readonly ownerId: string
+}
+
 async function walkProjectDocuments(
   directory: string,
   projectId: string,
   output: WorkFootprintDocumentRecord[],
+  budget: DocumentScanBudget,
+  depth: number,
 ): Promise<void> {
-  let entries: Dirent[]
-  try {
-    entries = await readdir(directory, { withFileTypes: true })
-  } catch (error) {
-    if (errorCodeOf(error) === "ENOENT") return
+  const directoryHandle: Dir | undefined = await opendir(directory).catch((error: unknown) => {
+    if (errorCodeOf(error) === "ENOENT") return undefined
     throw error
-  }
-  for (const entry of entries) {
+  })
+  if (directoryHandle === undefined) return
+  for await (const entry of directoryHandle) {
+    if (budget.remaining <= 0) return
+    budget.remaining -= 1
     // 跳过隐藏目录/文件与依赖目录：只统计项目产出文档，不把仓库内部文件算进来
     if (entry.name.startsWith(".") || entry.name === "node_modules") continue
     const full = join(directory, entry.name)
     if (entry.isDirectory()) {
-      await walkProjectDocuments(full, projectId, output)
+      if (depth < WORK_FOOTPRINT_MAX_DOCUMENT_DEPTH) {
+        await walkProjectDocuments(full, projectId, output, budget, depth + 1)
+      }
       continue
     }
     if (!entry.isFile()) continue
@@ -224,15 +265,60 @@ async function walkProjectDocuments(
   }
 }
 
-/** 读用户项目目录里的产出文档类型与数量（只留 projectId / mtime / extension）。 */
+/**
+ * 解析项目目录归属（`#009-03`）：先按安全路径段守卫，再用 realpath 确认解析结果
+ * 恰好落在 `<root>/<ownerId>/<projectId>` 两层内（防穿越与符号链接/junction 越界）。
+ */
+async function resolveProjectDirectory(
+  log: LogFn,
+  root: string,
+  rootReal: string,
+  target: ProjectDocumentTarget,
+): Promise<string | undefined> {
+  if (!isSafePathSegment(target.ownerId) || !isSafePathSegment(target.projectId)) {
+    log(WORK_FOOTPRINT_UNSAFE_PROJECT_LOG_MESSAGE, { error_code: "invalid_path_segment" })
+    return undefined
+  }
+  let resolved: string
+  try {
+    resolved = await realpath(projectDirectory(root, target.ownerId, target.projectId))
+  } catch (error) {
+    if (errorCodeOf(error) === "ENOENT") return undefined
+    throw error
+  }
+  const segments = relative(rootReal, resolved).split(/[\\/]+/)
+  if (
+    segments.length !== 2 ||
+    segments[0] !== target.ownerId ||
+    segments[1] !== target.projectId
+  ) {
+    log(WORK_FOOTPRINT_UNSAFE_PROJECT_LOG_MESSAGE, { error_code: "unsafe_project_directory" })
+    return undefined
+  }
+  return resolved
+}
+
+/** 读项目目录里的产出文档类型与数量（只留 projectId / mtime / extension）。 */
 async function loadProjectDocumentRecords(
   context: WorkFootprintSourceContext,
-  userId: string,
-  projectIds: readonly string[],
+  log: LogFn,
+  targets: readonly ProjectDocumentTarget[],
 ): Promise<WorkFootprintDocumentRecord[]> {
+  if (targets.length === 0) return []
+  let rootReal: string
+  try {
+    rootReal = await realpath(context.root)
+  } catch (error) {
+    if (errorCodeOf(error) === "ENOENT") return []
+    throw error
+  }
   const output: WorkFootprintDocumentRecord[] = []
-  for (const projectId of projectIds) {
-    await walkProjectDocuments(projectDirectory(context.root, userId, projectId), projectId, output)
+  const budget: DocumentScanBudget = { remaining: WORK_FOOTPRINT_MAX_DOCUMENT_ENTRIES }
+  for (const target of targets) {
+    if (budget.remaining <= 0) break
+    const directory = await resolveProjectDirectory(log, context.root, rootReal, target)
+    if (directory === undefined) continue
+    await walkProjectDocuments(directory, target.projectId, output, budget, 0)
   }
   return output
 }
@@ -242,10 +328,18 @@ async function loadPgWorkFootprintSource(
   userId: string,
   context: WorkFootprintSourceContext,
 ): Promise<WorkFootprintSourceData> {
+  const log = logOf(context)
   const memberships = await membershipsOf(db, userId)
   const projectIds = memberships.map((membership) => membership.projectId)
   const meta = await projectMetaOf(db, projectIds)
+  const owners = await ownersOf(db, projectIds)
+  const archives = await archiveStatesOf(db, projectIds)
   const projectIdSet = new Set(projectIds)
+  // 共享项目文档在属主沙箱中（与 project.ts 同口径：无 owner 行回退调用者本人）。
+  // 已归档项目：沙箱随归档清理，不再扫描文档；项目元数据仍参与月份/年度聚合。
+  const documentTargets: ProjectDocumentTarget[] = projectIds
+    .filter((projectId) => archives.get(projectId)?.archived !== true)
+    .map((projectId) => ({ projectId, ownerId: owners.get(projectId) ?? userId }))
   return {
     projects: memberships.map((membership) => ({
       projectId: membership.projectId,
@@ -253,7 +347,7 @@ async function loadPgWorkFootprintSource(
       joinedAt: membership.timeCreated,
     })),
     sessions: loadUserSessionRecords(context, userId, projectIdSet),
-    documents: await loadProjectDocumentRecords(context, userId, projectIds),
+    documents: await loadProjectDocumentRecords(context, log, documentTargets),
   }
 }
 
@@ -611,31 +705,27 @@ function buildSummaryText(aggregate: ReturnType<typeof aggregateWorkFootprint>):
   )
 }
 
-function logOf(input: {
-  readonly log?: LogFn
-  readonly deps?: StorageDeps
-}): LogFn | undefined {
-  return input.log ?? input.deps?.log
-}
-
-async function resolvePreferenceOff(input: WorkFootprintSummaryInput, log: LogFn | undefined): Promise<boolean> {
+async function resolvePreferenceOff(input: WorkFootprintSummaryInput, log: LogFn): Promise<boolean> {
   const reader = input.readPreference ?? readWorkFootprintPreference
   try {
     const value = await reader({ root: input.root, userId: input.userId, env: input.env })
     return isWorkFootprintPreferenceOff(value)
   } catch (error) {
-    log?.(WORK_FOOTPRINT_PREFERENCE_READ_FAILED_LOG_MESSAGE, {
+    log(WORK_FOOTPRINT_PREFERENCE_READ_FAILED_LOG_MESSAGE, {
       error_code: errorCodeOf(error) ?? WORK_FOOTPRINT_READ_FAILED_CODE,
     })
     return false
   }
 }
 
-function nowDateOf(input: WorkFootprintSummaryInput): Date {
+function nowDateOf(input: WorkFootprintSummaryInput, log: LogFn): Date {
   try {
     const value = input.now?.() ?? new Date()
     return value instanceof Date && Number.isFinite(value.getTime()) ? value : new Date()
-  } catch {
+  } catch (error) {
+    log(WORK_FOOTPRINT_NOW_READ_FAILED_LOG_MESSAGE, {
+      error_code: errorCodeOf(error) ?? "unexpected",
+    })
     return new Date()
   }
 }
@@ -650,7 +740,7 @@ export async function getWorkFootprintView(input: WorkFootprintSummaryInput): Pr
   if (off) {
     return { ok: true, enabled: false, months: [], yearly_rollup: [] }
   }
-  const now = nowDateOf(input)
+  const now = nowDateOf(input, log)
   const source = input.source ?? defaultWorkFootprintSource
   try {
     const data = await source({
@@ -658,6 +748,7 @@ export async function getWorkFootprintView(input: WorkFootprintSummaryInput): Pr
       userId: input.userId,
       env: input.env,
       now,
+      log,
       ...(input.config !== undefined ? { config: input.config } : {}),
       ...(input.deps !== undefined ? { deps: input.deps } : {}),
     })
@@ -670,7 +761,7 @@ export async function getWorkFootprintView(input: WorkFootprintSummaryInput): Pr
       yearly_rollup: aggregate.yearly_rollup,
     }
   } catch (error) {
-    log?.(WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE, {
+    log(WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE, {
       error_code: errorCodeOf(error) ?? WORK_FOOTPRINT_READ_FAILED_CODE,
     })
     return {
@@ -695,7 +786,7 @@ export const getWorkFootprintSummary: WorkFootprintSummaryReader = async (input)
       message: WORK_FOOTPRINT_DISABLED_MESSAGE,
     }
   }
-  const now = nowDateOf(input)
+  const now = nowDateOf(input, log)
   const source = input.source ?? defaultWorkFootprintSource
   try {
     const data = await source({
@@ -703,13 +794,14 @@ export const getWorkFootprintSummary: WorkFootprintSummaryReader = async (input)
       userId: input.userId,
       env: input.env,
       now,
+      log,
       ...(input.config !== undefined ? { config: input.config } : {}),
       ...(input.deps !== undefined ? { deps: input.deps } : {}),
     })
     const aggregate = aggregateWorkFootprint(data, now)
     return { ok: true, summary: buildSummaryText(aggregate) }
   } catch (error) {
-    log?.(WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE, {
+    log(WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE, {
       error_code: errorCodeOf(error) ?? WORK_FOOTPRINT_READ_FAILED_CODE,
     })
     return {

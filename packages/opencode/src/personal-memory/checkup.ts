@@ -12,7 +12,7 @@
  * 只报告、不修复、不写盘；无问题时明确返回 `issues: []` 与「没有发现问题」。
  */
 
-import { archiveStatesOf, type ProjectMemberTarget } from "@opencode-ai/auth/project-member"
+import { archiveStatesOf, projectMetaOf, type ProjectMemberTarget } from "@opencode-ai/auth/project-member"
 import { readFile } from "node:fs/promises"
 import {
   SCENARIO_TAGS,
@@ -22,8 +22,13 @@ import {
 } from "./constants"
 import { isEntrySourceType } from "./frontmatter"
 import { isEntryId } from "./paths"
-import { normalizeResidentTitle, computeResidentUsage } from "./resident-usage"
-import { scenarioPg } from "./scenario"
+import {
+  normalizeResidentTitle,
+  computeResidentUsage,
+  residentEntryMatchesContext,
+  type ResidentContext,
+} from "./resident-usage"
+import { scenarioPg, scenarioTagsForType } from "./scenario"
 import { errorCodeOf, scanEntries, type LogFn, type StorageDeps } from "./storage"
 import type { Entry, EntryStatus } from "./types"
 
@@ -39,6 +44,10 @@ export const CHECKUP_ISSUE_TYPES = [
 export type CheckupIssueType = (typeof CHECKUP_ISSUE_TYPES)[number]
 
 export const CHECKUP_NO_ISSUES_MESSAGE = "没有发现问题"
+export const CHECKUP_PROJECT_STATE_READ_FAILED_LOG_MESSAGE =
+  "[personal-memory] 体检项目状态读取失败"
+export const CHECKUP_SKIPPED_ENTRY_READ_FAILED_LOG_MESSAGE =
+  "[personal-memory] 体检损坏条目读取失败"
 
 export interface CheckupIssue {
   readonly type: CheckupIssueType
@@ -49,6 +58,8 @@ export interface CheckupIssue {
 export interface CheckupProjectState {
   readonly archived?: boolean
   readonly exists?: boolean
+  /** `auth.project_meta.type`（`private` / `shared`）；用于派生真实注入上下文的场景标签。 */
+  readonly type?: string | null
 }
 
 export type CheckupProjectReader = (
@@ -76,13 +87,23 @@ export type CheckupResult =
     }
   | { readonly ok: false; readonly code: "read_failed"; readonly message: string }
 
-/** 用调用方已有的 PG 句柄构造项目状态读源（归档态；存在性未提供的不猜）。 */
+/** 用调用方已有的 PG 句柄构造项目状态读源（归档态 + 项目类型；存在性未提供的不猜）。 */
 export function createPgCheckupProjectReader(db: ProjectMemberTarget): CheckupProjectReader {
   return async (projectIds) => {
-    const states = await archiveStatesOf(db, projectIds)
+    const archives = await archiveStatesOf(db, projectIds)
+    const meta = await projectMetaOf(db, projectIds)
     const map = new Map<string, CheckupProjectState>()
-    for (const [projectId, state] of states) {
-      map.set(projectId, { archived: state.archived, exists: true })
+    for (const [projectId, state] of archives) {
+      const projectMeta = meta.get(projectId)
+      map.set(projectId, {
+        archived: state.archived,
+        exists: true,
+        ...(projectMeta !== undefined ? { type: projectMeta.type } : {}),
+      })
+    }
+    for (const [projectId, projectMeta] of meta) {
+      if (map.has(projectId)) continue
+      map.set(projectId, { type: projectMeta.type })
     }
     return map
   }
@@ -231,44 +252,54 @@ interface OverBudgetFinding {
   readonly maxChars: number
 }
 
-function findOverBudget(activeRules: readonly Entry[], config: PersonalMemoryConfig): OverBudgetFinding[] {
+const SCENARIO_ONLY_CONTEXT_PROJECT_ID = "\u0000scenario-only-context"
+
+function findOverBudget(
+  activeRules: readonly Entry[],
+  config: PersonalMemoryConfig,
+  projectStates: ReadonlyMap<string, CheckupProjectState>,
+): OverBudgetFinding[] {
   if (activeRules.length === 0) return []
-  const scopes = Array.from(new Set(activeRules.map((entry) => entry.scope))).sort()
-  const subsets: Array<readonly Entry[]> = []
+  const projectIds = new Set<string>()
+  const scenarioTags = new Set<string>()
+  for (const entry of activeRules) {
+    const projectId = projectIdOfScope(entry.scope)
+    if (projectId !== undefined) projectIds.add(projectId)
+    const tag = scenarioTagOfScope(entry.scope)
+    if (tag !== undefined && isScenarioTagValid(tag)) scenarioTags.add(tag)
+  }
+
+  // 真实注入上下文：无项目（仅全局）、每个项目（全局 + 该项目 + 其类型派生的场景标签），
+  // 以及无项目引用时仍可能生效的场景标签上下文；判定一律复用 residentEntryMatchesContext。
+  const contexts: ResidentContext[] = [{}]
+  for (const projectId of Array.from(projectIds).sort()) {
+    const state = projectStates.get(projectId)
+    contexts.push({
+      projectId,
+      scenarioTags: scenarioTagsForType(state?.type),
+      ...(state?.archived === true ? { projectArchived: true } : {}),
+    })
+  }
+  for (const tag of Array.from(scenarioTags).sort()) {
+    contexts.push({ projectId: SCENARIO_ONLY_CONTEXT_PROJECT_ID, scenarioTags: [tag] })
+  }
+
   const seen = new Set<string>()
-
-  const consider = (label: string, subset: readonly Entry[]): void => {
-    if (subset.length === 0) return
-    const key = `${label}\u0000${subset.map((entry) => entry.id).sort().join(",")}`
-    if (seen.has(key)) return
-    const normalizedKey = subset
-      .map((entry) => entry.id)
-      .sort()
-      .join(",")
-    if (seen.has(normalizedKey)) return
-    seen.add(key)
-    seen.add(normalizedKey)
-    subsets.push(subset)
-  }
-
-  consider("global", activeRules.filter((entry) => entry.scope === "global"))
-  for (const scope of scopes) {
-    if (scope.startsWith("scenario:")) {
-      consider(scope, activeRules.filter((entry) => entry.scope === "global" || entry.scope === scope))
-    } else if (scope.startsWith("project:")) {
-      consider(scope, activeRules.filter((entry) => entry.scope === "global" || entry.scope === scope))
-    }
-  }
-
   const findings: OverBudgetFinding[] = []
-  for (const subset of subsets) {
+  for (const context of contexts) {
+    const subset = activeRules.filter((entry) => residentEntryMatchesContext(entry, context))
+    if (subset.length === 0) continue
+    const ids = subset.map((entry) => entry.id).sort()
+    const key = ids.join(",")
+    if (seen.has(key)) continue
+    seen.add(key)
     const usage = computeResidentUsage(subset, config)
     if (
       usage.rules_count > usage.rules_budget_count ||
       usage.rules_chars > usage.rules_budget_chars
     ) {
       findings.push({
-        ids: subset.map((entry) => entry.id).sort(),
+        ids,
         rulesCount: usage.rules_count,
         rulesChars: usage.rules_chars,
         maxCount: usage.rules_budget_count,
@@ -279,23 +310,17 @@ function findOverBudget(activeRules: readonly Entry[], config: PersonalMemoryCon
   return findings
 }
 
-async function readSkippedText(
-  path: string,
-  deps: StorageDeps | undefined,
-): Promise<string | undefined> {
-  try {
-    if (deps?.readText !== undefined) return await deps.readText(path)
-    return await readFile(path, "utf8")
-  } catch {
-    return undefined
-  }
+const defaultLog: LogFn = (message, details) => {
+  if (details === undefined) console.warn(message)
+  else console.warn(message, details)
 }
 
 export async function runCheckup(input: CheckupInput): Promise<CheckupResult> {
   const env = input.env ?? process.env
+  const log = input.log ?? input.deps?.log ?? defaultLog
   const scan = await scanEntries(input.root, input.userId, {
     ...(input.deps !== undefined ? { deps: input.deps } : {}),
-    ...(input.log !== undefined ? { log: input.log } : {}),
+    log,
   })
   if (scan.status === "read_failed") {
     return { ok: false, code: "read_failed", message: "读取失败" }
@@ -310,8 +335,18 @@ export async function runCheckup(input: CheckupInput): Promise<CheckupResult> {
     const fallbackId = skipped.relativePath
       .slice(skipped.relativePath.lastIndexOf("/") + 1)
       .replace(/\.md$/, "")
-    const text = await readSkippedText(skipped.absolutePath, input.deps)
-    if (text === undefined) continue
+    let text: string
+    try {
+      text =
+        input.deps?.readText !== undefined
+          ? await input.deps.readText(skipped.absolutePath)
+          : await readFile(skipped.absolutePath, "utf8")
+    } catch (error) {
+      log(CHECKUP_SKIPPED_ENTRY_READ_FAILED_LOG_MESSAGE, {
+        error_code: errorCodeOf(error) ?? "read_failed",
+      })
+      return { ok: false, code: "read_failed", message: "读取失败" }
+    }
     looseEntries.push(parseLooseEntry(text, isEntryId(fallbackId) ? fallbackId : skipped.relativePath))
   }
 
@@ -387,6 +422,7 @@ export async function runCheckup(input: CheckupInput): Promise<CheckupResult> {
     const projectId = projectIdOfScope(loose.scope)
     if (projectId !== undefined) addProjectRef(projectId, loose.id)
   }
+  let projectStates = new Map<string, CheckupProjectState>()
   if (projectRefs.size > 0) {
     const projectIds = Array.from(projectRefs.keys()).sort()
     let states: Map<string, CheckupProjectState>
@@ -398,12 +434,12 @@ export async function runCheckup(input: CheckupInput): Promise<CheckupResult> {
         states = db === undefined ? new Map() : await createPgCheckupProjectReader(db)(projectIds)
       }
     } catch (error) {
-      const log = input.log ?? input.deps?.log
-      log?.("[personal-memory] 体检项目状态读取失败", {
+      log(CHECKUP_PROJECT_STATE_READ_FAILED_LOG_MESSAGE, {
         error_code: errorCodeOf(error) ?? "read_failed",
       })
       return { ok: false, code: "read_failed", message: "读取失败" }
     }
+    projectStates = states
     for (const projectId of projectIds) {
       const state = states.get(projectId)
       if (state === undefined) continue
@@ -443,7 +479,7 @@ export async function runCheckup(input: CheckupInput): Promise<CheckupResult> {
         !scanned.archived && scanned.entry.status === "active" && isRuleKind(scanned.entry.kind),
     )
     .map((scanned) => scanned.entry)
-  for (const finding of findOverBudget(activeRules, config)) {
+  for (const finding of findOverBudget(activeRules, config, projectStates)) {
     issues.push({
       type: "over_budget_rules",
       entry_ids: finding.ids,

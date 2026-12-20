@@ -60,6 +60,11 @@ function 是场景标签(value: string): value is ScenarioTag {
   return (SCENARIO_TAGS as readonly string[]).includes(value)
 }
 
+/** 由项目类型派生场景标签（唯一来源：`auth.project_meta.type`；未知/缺省为空集）。 */
+export function scenarioTagsForType(type: string | null | undefined): readonly ScenarioTag[] {
+  return type && 是场景标签(type) ? [type] : []
+}
+
 /**
  * 当前项目的场景标签集合（`private` / `shared`）。
  *
@@ -89,7 +94,7 @@ export async function scenarioTagsOf(
     return []
   }
 
-  const tags: readonly ScenarioTag[] = type && 是场景标签(type) ? [type] : []
+  const tags: readonly ScenarioTag[] = scenarioTagsForType(type)
   cache.set(projectId, tags)
   return tags
 }

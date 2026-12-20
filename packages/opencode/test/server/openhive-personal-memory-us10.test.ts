@@ -43,6 +43,42 @@ const 足迹来源用户: TokenSubject = {
   name: "足迹来源民警",
   isAdmin: false,
 }
+const 足迹共享属主: TokenSubject = {
+  id: "u-pm-us10-foot-owner",
+  policeNo: "971009",
+  name: "共享属主民警",
+  isAdmin: false,
+}
+const 足迹共享成员: TokenSubject = {
+  id: "u-pm-us10-foot-member",
+  policeNo: "971010",
+  name: "共享成员民警",
+  isAdmin: false,
+}
+const 足迹路径用户: TokenSubject = {
+  id: "u-pm-us10-foot-trav",
+  policeNo: "971011",
+  name: "路径民警",
+  isAdmin: false,
+}
+const 足迹归档用户: TokenSubject = {
+  id: "u-pm-us10-foot-arch",
+  policeNo: "971012",
+  name: "归档足迹民警",
+  isAdmin: false,
+}
+const 足迹边界数量用户: TokenSubject = {
+  id: "u-pm-us10-foot-count",
+  policeNo: "971013",
+  name: "边界数量民警",
+  isAdmin: false,
+}
+const 足迹边界深度用户: TokenSubject = {
+  id: "u-pm-us10-foot-depth",
+  policeNo: "971014",
+  name: "边界深度民警",
+  isAdmin: false,
+}
 
 const 路径 = {
   tidy: "/openhive/personal-memory/tidy/suggest",
@@ -364,18 +400,81 @@ function footprintSourceSeed() {
 
 const 足迹来源时间 = footprintSourceSeed()
 
+const 足迹共享项目 = {
+  id: "p-us10-team-shared",
+  name: "协作共享专案名称",
+} as const
+const 足迹路径项目ID = "../escape"
+const 足迹归档项目ID = "p-us10-arch-foot"
+const 足迹边界数量项目ID = "p-us10-bound-count"
+const 足迹边界深度项目ID = "p-us10-bound-depth"
+
+function edgeTiming(joinedDay: number, docDay: number) {
+  const now = new Date()
+  const year = now.getUTCFullYear()
+  const month = now.getUTCMonth()
+  const monthText = `${year}-${pad2(month + 1)}`
+  return {
+    joined: Date.UTC(year, month, joinedDay, 4, 0, 0),
+    docAt: Date.UTC(year, month, docDay, 5, 0, 0),
+    month: monthText,
+    rangeStart: `${monthText}-${pad2(joinedDay)}`,
+    rangeEnd: `${monthText}-${pad2(docDay)}`,
+  }
+}
+
+const 足迹边界时间 = edgeTiming(1, 2)
+const 足迹边界单日时间 = edgeTiming(1, 1)
+
 async function seedFootprintPg(): Promise<void> {
-  const memberships: Array<{ projectId: string; userId: string; joinedMs: number }> = [
+  const memberships: Array<{
+    projectId: string
+    userId: string
+    joinedMs: number
+    role?: "owner" | "member"
+  }> = [
     { projectId: 足迹项目.priv, userId: 足迹用户.id, joinedMs: 足迹种子时间.privJoined },
     { projectId: 足迹项目.shared, userId: 足迹用户.id, joinedMs: 足迹种子时间.sharedJoined },
     { projectId: 足迹项目.old, userId: 足迹用户.id, joinedMs: 足迹种子时间.oldJoined },
     { projectId: 足迹项目.other, userId: 足迹他人.id, joinedMs: 足迹种子时间.otherJoined },
     { projectId: 足迹来源项目.id, userId: 足迹来源用户.id, joinedMs: 足迹来源时间.joined },
+    {
+      projectId: 足迹共享项目.id,
+      userId: 足迹共享属主.id,
+      joinedMs: 足迹边界时间.joined,
+      role: "owner",
+    },
+    {
+      projectId: 足迹共享项目.id,
+      userId: 足迹共享成员.id,
+      joinedMs: 足迹边界时间.joined,
+      role: "member",
+    },
+    {
+      projectId: 足迹路径项目ID,
+      userId: 足迹路径用户.id,
+      joinedMs: 足迹边界时间.joined,
+    },
+    {
+      projectId: 足迹归档项目ID,
+      userId: 足迹归档用户.id,
+      joinedMs: 足迹边界时间.joined,
+    },
+    {
+      projectId: 足迹边界数量项目ID,
+      userId: 足迹边界数量用户.id,
+      joinedMs: 足迹边界时间.joined,
+    },
+    {
+      projectId: 足迹边界深度项目ID,
+      userId: 足迹边界深度用户.id,
+      joinedMs: 足迹边界时间.joined,
+    },
   ]
   for (const item of memberships) {
     await pg!.db.execute(sql`
       insert into auth.project_member (project_id, user_id, role, time_created)
-      values (${item.projectId}, ${item.userId}, 'owner', ${Math.floor(item.joinedMs / 1000)})
+      values (${item.projectId}, ${item.userId}, ${item.role ?? "owner"}, ${Math.floor(item.joinedMs / 1000)})
     `)
   }
   const metas: Array<{ projectId: string; name: string; type: "private" | "shared" }> = [
@@ -384,6 +483,11 @@ async function seedFootprintPg(): Promise<void> {
     { projectId: 足迹项目.old, name: "陈年专案", type: "shared" },
     { projectId: 足迹项目.other, name: "他人专案名称", type: "private" },
     { projectId: 足迹来源项目.id, name: 足迹来源项目.name, type: "private" },
+    { projectId: 足迹共享项目.id, name: 足迹共享项目.name, type: "shared" },
+    { projectId: 足迹路径项目ID, name: "路径专案名称", type: "private" },
+    { projectId: 足迹归档项目ID, name: "归档足迹专案", type: "shared" },
+    { projectId: 足迹边界数量项目ID, name: "边界数量专案", type: "private" },
+    { projectId: 足迹边界深度项目ID, name: "边界深度专案", type: "private" },
   ]
   for (const meta of metas) {
     await pg!.db.execute(sql`
@@ -394,6 +498,10 @@ async function seedFootprintPg(): Promise<void> {
   await pg!.db.execute(sql`
     insert into auth.project_archive (project_id, archived, archived_at)
     values (${归档项目ID}, true, 1700000000)
+  `)
+  await pg!.db.execute(sql`
+    insert into auth.project_archive (project_id, archived, archived_at)
+    values (${足迹归档项目ID}, true, 1700000000)
   `)
 }
 
@@ -426,10 +534,59 @@ function seedFootprintSourceFiles(): void {
   }
 }
 
+function writeDatedFile(fullPath: string, content: string, at: Date): void {
+  mkdirSync(dirname(fullPath), { recursive: true })
+  writeFileSync(fullPath, content, "utf8")
+  utimesSync(fullPath, at, at)
+}
+
+/** 共享项目文档在属主沙箱、路径穿越诱饵、归档遗留文档、扫描边界夹具。 */
+function seedFootprintEdgeFiles(): void {
+  const at = new Date(足迹边界时间.docAt)
+  const sharedOwnerDir = projectDirectory(沙箱根, 足迹共享属主.id, 足迹共享项目.id)
+  writeDatedFile(join(sharedOwnerDir, "reports", "协作表.xlsx"), "xlsx", at)
+
+  // 旧实现按调用者自己的目录拼接 `../escape` 会落到沙箱根部 escape 目录；修复后应跳过
+  writeDatedFile(join(沙箱根, "escape", "leak.xlsx"), "xlsx", at)
+
+  const archivedDir = projectDirectory(沙箱根, 足迹归档用户.id, 足迹归档项目ID)
+  writeDatedFile(join(archivedDir, "reports", "归档遗留.xlsx"), "xlsx", at)
+
+  const countDir = projectDirectory(沙箱根, 足迹边界数量用户.id, 足迹边界数量项目ID)
+  mkdirSync(countDir, { recursive: true })
+  for (let i = 0; i < 1005; i++) {
+    const full = join(countDir, `doc-${String(i).padStart(4, "0")}.xlsx`)
+    writeFileSync(full, "xlsx", "utf8")
+    utimesSync(full, at, at)
+  }
+
+  const depthDir = projectDirectory(沙箱根, 足迹边界深度用户.id, 足迹边界深度项目ID)
+  writeDatedFile(join(depthDir, "top.xlsx"), "xlsx", at)
+  const deep8 = join(depthDir, ...Array.from({ length: 8 }, (_, i) => `a${i + 1}`))
+  writeDatedFile(join(deep8, "deep8.docx"), "docx", at)
+  const deep9 = join(depthDir, ...Array.from({ length: 9 }, (_, i) => `b${i + 1}`))
+  writeDatedFile(join(deep9, "deep9.pdf"), "pdf", at)
+}
+
 beforeAll(async () => {
   pg = await startProductionDb()
   await migrate(pg.db)
-  for (const subject of [整理用户, 检查用户, 干净用户, 空用户, 损坏用户, 足迹用户, 足迹他人, 足迹来源用户]) {
+  for (const subject of [
+    整理用户,
+    检查用户,
+    干净用户,
+    空用户,
+    损坏用户,
+    足迹用户,
+    足迹他人,
+    足迹来源用户,
+    足迹共享属主,
+    足迹共享成员,
+    足迹路径用户,
+    足迹归档用户,
+    足迹边界数量用户,
+    足迹边界深度用户,
+  ]) {
     await pg.db.execute(sql`
       insert into auth.user (id, police_no, name, id_card, phone, org, dept, section, status, is_admin, password_hash, created_at)
       values (${subject.id}, ${subject.policeNo}, ${subject.name}, 'x', 'x', '基座单位', '经侦支队', '基座科室', 1, 0, 'h', 0)
@@ -437,6 +594,7 @@ beforeAll(async () => {
   }
   await seedFootprintPg()
   seedFootprintSourceFiles()
+  seedFootprintEdgeFiles()
   setupTidyFixture()
   setupCheckupFixture()
   setupCleanFixture()
@@ -884,6 +1042,121 @@ describe("FR-046 / FR-047 / FR-048 / FR-049 · T016 US10 整理 / 体检 / 工�
       }
 
       expect(yield* 审计数(足迹来源用户.id)).toBe(0)
+    }),
+  )
+
+  it("GET /footprint：共享项目文档按属主沙箱归属统计（受邀成员与属主都计入）", () =>
+    Effect.gen(function* () {
+      const expected: 足迹体 = {
+        ok: true,
+        enabled: true,
+        summary_line: "1 个项目 · 0 次会话 · 1 份成果",
+        months: [
+          {
+            month: 足迹边界时间.month,
+            project_type: "shared",
+            range: `${足迹边界时间.rangeStart} ~ ${足迹边界时间.rangeEnd}`,
+            docs: [{ type: "表格", count: 1 }],
+          },
+        ],
+        yearly_rollup: [],
+      }
+
+      const memberRes = yield* 发(足迹共享成员, 路径.footprint)
+      expect(memberRes.status).toBe(200)
+      const memberBody = yield* 读回<足迹体>(memberRes)
+      expect(memberBody).toEqual(expected)
+
+      const ownerRes = yield* 发(足迹共享属主, 路径.footprint)
+      expect(ownerRes.status).toBe(200)
+      expect(yield* 读回<足迹体>(ownerRes)).toEqual(expected)
+
+      const rawText = JSON.stringify(memberBody)
+      for (const sentinel of [
+        足迹共享项目.id,
+        足迹共享项目.name,
+        足迹共享属主.id,
+        足迹共享成员.id,
+        "协作表.xlsx",
+      ]) {
+        expect(rawText.includes(sentinel)).toBe(false)
+      }
+    }),
+  )
+
+  it("GET /footprint：不安全的项目 id 路径段不越出调用者沙箱统计文档", () =>
+    Effect.gen(function* () {
+      const res = yield* 发(足迹路径用户, 路径.footprint)
+      expect(res.status).toBe(200)
+      const body = yield* 读回<足迹体>(res)
+      expect(body).toEqual({
+        ok: true,
+        enabled: true,
+        summary_line: "1 个项目 · 0 次会话 · 0 份成果",
+        months: [
+          {
+            month: 足迹边界时间.month,
+            project_type: "private",
+            range: `${足迹边界单日时间.rangeStart} ~ ${足迹边界单日时间.rangeEnd}`,
+            docs: [],
+          },
+        ],
+        yearly_rollup: [],
+      })
+      const rawText = JSON.stringify(body)
+      expect(rawText.includes("leak.xlsx")).toBe(false)
+      expect(rawText.includes("escape")).toBe(false)
+    }),
+  )
+
+  it("GET /footprint：已归档项目不扫描文档但保留项目月份元数据", () =>
+    Effect.gen(function* () {
+      const res = yield* 发(足迹归档用户, 路径.footprint)
+      expect(res.status).toBe(200)
+      const body = yield* 读回<足迹体>(res)
+      expect(body).toEqual({
+        ok: true,
+        enabled: true,
+        summary_line: "1 个项目 · 0 次会话 · 0 份成果",
+        months: [
+          {
+            month: 足迹边界时间.month,
+            project_type: "shared",
+            range: `${足迹边界单日时间.rangeStart} ~ ${足迹边界单日时间.rangeEnd}`,
+            docs: [],
+          },
+        ],
+        yearly_rollup: [],
+      })
+      const rawText = JSON.stringify(body)
+      expect(rawText.includes("归档遗留.xlsx")).toBe(false)
+    }),
+  )
+
+  it("GET /footprint：文档扫描有条目上限（单次派生最多检查 1000 个目录项）", () =>
+    Effect.gen(function* () {
+      const res = yield* 发(足迹边界数量用户, 路径.footprint)
+      expect(res.status).toBe(200)
+      const body = yield* 读回<足迹体>(res)
+      expect(body.summary_line).toBe("1 个项目 · 0 次会话 · 1000 份成果")
+      expect(body.months.length).toBe(1)
+      expect(body.months[0]?.docs).toEqual([{ type: "表格", count: 1000 }])
+      expect(body.yearly_rollup).toEqual([])
+    }),
+  )
+
+  it("GET /footprint：文档扫描有目录深度上限（深度 8 内计入，深度 9 不计入）", () =>
+    Effect.gen(function* () {
+      const res = yield* 发(足迹边界深度用户, 路径.footprint)
+      expect(res.status).toBe(200)
+      const body = yield* 读回<足迹体>(res)
+      expect(body.summary_line).toBe("1 个项目 · 0 次会话 · 2 份成果")
+      expect(body.months.length).toBe(1)
+      expect(body.months[0]?.docs).toEqual([
+        { type: "表格", count: 1 },
+        { type: "文档", count: 1 },
+      ])
+      expect(body.yearly_rollup).toEqual([])
     }),
   )
 
