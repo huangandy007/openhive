@@ -25,19 +25,23 @@ import {
 import { isValidConflictRecord } from "./conflicts"
 import {
   ARCHIVE_DIRECTORIES,
+  IMPORT_UPLOAD_HARD_CAP_BYTES,
   KIND_DIRECTORIES,
   KIND_LABELS,
   FILE_NAMES,
   isRuleKind,
   personalMemoryImportLimits,
+  personalMemoryRollbackKeep,
   type PersonalMemoryKind,
 } from "./constants"
+import { withEntriesMutationLock } from "./entries"
 import { parseEntry, formatUtcTimestamp } from "./frontmatter"
-import { rebuildIndex } from "./index-store"
+import { isValidIndexFileShape, rebuildIndex } from "./index-store"
 import { isAllowedPersonalMemoryRelativePath, personalMemoryPaths } from "./paths"
 import { isValidProposalRecord, validateProposalContent } from "./proposal-store"
 import {
   probePersonalMemoryRoot,
+  withPathLock,
   type AtomicFileHandle,
   type DirEntryLike,
   type LogFn,
@@ -304,6 +308,19 @@ type CollectResult =
   | { readonly ok: true; readonly data: CollectedMemory }
   | { readonly ok: false; readonly message: string }
 
+function isEntryMarkdownPath(relativePath: string): boolean {
+  if (!relativePath.endsWith(".md")) return false
+  if (relativePath.startsWith("rules/") || relativePath.startsWith("memory/")) return true
+  return relativePath.startsWith("_archive/") && !relativePath.startsWith("_archive/_inbox/")
+}
+
+function logFixed(deps: ResolvedDeps, message: string, fields: Record<string, string>): void {
+  const suffix = Object.entries(fields)
+    .map(([key, value]) => `${key}=${value}`)
+    .join(", ")
+  deps.log(suffix === "" ? `[personal-memory] ${message}` : `[personal-memory] ${message} (${suffix})`)
+}
+
 async function collectMemoryFiles(
   root: string,
   userId: string,
@@ -330,6 +347,10 @@ async function collectMemoryFiles(
     } catch (error) {
       const code = errorCodeOf(error)
       if (code === "ENOENT") return true
+      logFixed(deps, "读取导出目录失败", {
+        path: prefix === "" ? "." : prefix,
+        error_code: code ?? "unknown",
+      })
       return false
     }
     const sorted = [...children].sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
@@ -346,7 +367,11 @@ async function collectMemoryFiles(
       try {
         const bytes = await deps.readBytes(join(directory, child.name))
         collected.push({ relativePath, bytes })
-      } catch {
+      } catch (error) {
+        logFixed(deps, "读取导出文件失败", {
+          path: relativePath,
+          error_code: errorCodeOf(error) ?? "unknown",
+        })
         return false
       }
     }
@@ -357,6 +382,24 @@ async function collectMemoryFiles(
     left.relativePath < right.relativePath ? -1 : left.relativePath > right.relativePath ? 1 : 0,
   )
 
+  // C-STORAGE-2：单条条目 frontmatter 损坏时跳过该条目并记日志，不阻断其余内容导出；
+  // zip 与 markdown 共用同一份过滤结果，保证两种导出件一致。
+  const exported: CollectedFile[] = []
+  for (const file of collected) {
+    if (!isEntryMarkdownPath(file.relativePath)) {
+      exported.push(file)
+      continue
+    }
+    const fileName = file.relativePath.slice(file.relativePath.lastIndexOf("/") + 1)
+    const expectedId = fileName.slice(0, -3)
+    const parsed = parseEntry(Buffer.from(file.bytes).toString("utf8"), { expectedId })
+    if (!parsed.ok) {
+      logFixed(deps, "导出跳过损坏条目", { path: file.relativePath, error_code: "bad_frontmatter" })
+      continue
+    }
+    exported.push(file)
+  }
+
   const counts = {
     entries: 0,
     rules: 0,
@@ -366,7 +409,11 @@ async function collectMemoryFiles(
     conflicts: 0,
     promotions: 0,
   }
-  for (const file of collected) {
+  const jsonParseFailed = (path: string, error: unknown): CollectResult => {
+    logFixed(deps, "导出解析 JSON 失败", { path, error_code: errorCodeOf(error) ?? "json_parse_failed" })
+    return { ok: false, message: "读取失败" }
+  }
+  for (const file of exported) {
     const path = file.relativePath
     if (path.startsWith("rules/")) {
       counts.rules += 1
@@ -378,8 +425,8 @@ async function collectMemoryFiles(
       let parsed: unknown
       try {
         parsed = JSON.parse(Buffer.from(file.bytes).toString("utf8"))
-      } catch {
-        return { ok: false, message: "读取失败" }
+      } catch (error) {
+        return jsonParseFailed(path, error)
       }
       if (!isRecord(parsed)) return { ok: false, message: "读取失败" }
       if (parsed.state === "pending") counts.pending += 1
@@ -387,8 +434,8 @@ async function collectMemoryFiles(
       let parsed: unknown
       try {
         parsed = JSON.parse(Buffer.from(file.bytes).toString("utf8"))
-      } catch {
-        return { ok: false, message: "读取失败" }
+      } catch (error) {
+        return jsonParseFailed(path, error)
       }
       if (!isRecord(parsed) || !Array.isArray(parsed.conflicts)) return { ok: false, message: "读取失败" }
       counts.conflicts = parsed.conflicts.length
@@ -396,15 +443,15 @@ async function collectMemoryFiles(
       let parsed: unknown
       try {
         parsed = JSON.parse(Buffer.from(file.bytes).toString("utf8"))
-      } catch {
-        return { ok: false, message: "读取失败" }
+      } catch (error) {
+        return jsonParseFailed(path, error)
       }
       if (!isRecord(parsed) || !Array.isArray(parsed.promotions)) return { ok: false, message: "读取失败" }
       counts.promotions = parsed.promotions.length
     }
   }
   counts.entries = counts.rules + counts.memories
-  return { ok: true, data: { files: collected, counts } }
+  return { ok: true, data: { files: exported, counts } }
 }
 
 function buildExportZip(
@@ -497,7 +544,8 @@ export async function exportPersonalMemory(
         contentType: "text/markdown; charset=utf-8",
         filename: `personal-memory-${input.userId}-${compact}.md`,
       }
-    } catch {
+    } catch (error) {
+      logFixed(deps, "导出生成 markdown 失败", { error_code: errorCodeOf(error) ?? "markdown_failed" })
       return { ok: false, code: "read_failed", message: "读取失败" }
     }
   }
@@ -513,15 +561,13 @@ export async function exportPersonalMemory(
       manifest: built.manifest,
     }
   } catch (error) {
-    deps.log(`[personal-memory] 导出打包失败：${error instanceof Error ? error.message : "unknown"}`)
+    logFixed(deps, "导出打包失败", { error_code: errorCodeOf(error) ?? "pack_failed" })
     return { ok: false, code: "read_failed", message: "读取失败" }
   }
 }
 
 // ── 导入校验（validate） ────────────────────────────────────────────
 
-/** 上传 zip 硬上限（C-STORAGE-7：字段/正文 ≤50MB）。 */
-export const IMPORT_UPLOAD_HARD_CAP_BYTES = 50 * 1024 * 1024
 /** 校验通过后的暂存有效期（毫秒）。 */
 export const IMPORT_TOKEN_TTL_MS = 60 * 60 * 1000
 
@@ -646,18 +692,20 @@ function readCentralDirectory(bytes: Uint8Array): CentralParseResult {
 }
 
 function isSafeZipEntryName(name: string): boolean {
-  if (name.length === 0 || name.endsWith("/")) return false
-  if (name.startsWith("/") || name.includes("\\") || name.includes("\0")) return false
-  if (/^[A-Za-z]:/.test(name)) return false
-  if (/[\u0000-\u001f\u007f]/.test(name)) return false
-  const segments = name.split("/")
+  const check = name.endsWith("/") ? name.slice(0, -1) : name
+  if (check.length === 0 || check.endsWith("/")) return false
+  if (check.startsWith("/") || check.includes("\\") || check.includes("\0")) return false
+  if (/^[A-Za-z]:/.test(check)) return false
+  if (/[\u0000-\u001f\u007f]/.test(check)) return false
+  const segments = check.split("/")
   return segments.every((segment) => segment !== "" && segment !== "." && segment !== ".." && !segment.includes(":"))
 }
 
-function isSymlinkEntry(externalAttrs: number): boolean {
+function isUnsupportedZipEntryType(externalAttrs: number, isDirectory: boolean): boolean {
   const mode = (externalAttrs >>> 16) & 0xffff
   const fileType = mode & 0o170000
-  return fileType === 0o120000 || (fileType !== 0 && fileType !== 0o100000)
+  if (fileType === 0) return false
+  return isDirectory ? fileType !== 0o040000 : fileType !== 0o100000
 }
 
 type ExtractResult =
@@ -674,7 +722,9 @@ function extractZipEntry(buffer: Buffer, entry: ZipCentralEntry): ExtractResult 
   if (entry.localOffset + 30 > buffer.length) return { ok: false, message: "本地文件头越界" }
   if (buffer.readUInt32LE(entry.localOffset) !== 0x04034b50) return { ok: false, message: "本地文件头签名错误" }
   const localFlags = buffer.readUInt16LE(entry.localOffset + 6)
-  if ((localFlags & 0x0001) !== 0) return { ok: false, message: "不支持加密条目" }
+  if ((localFlags & 0x0001) !== 0 || (localFlags & 0x0040) !== 0) {
+    return { ok: false, message: "不支持加密条目" }
+  }
   const localMethod = buffer.readUInt16LE(entry.localOffset + 8)
   if (localMethod !== entry.method) return { ok: false, message: "本地头压缩方式与中央目录不一致" }
   const localNameLength = buffer.readUInt16LE(entry.localOffset + 26)
@@ -817,7 +867,14 @@ function addContentErrors(
       })
       return
     }
-    if (!isRecord(parsed) || !Array.isArray(parsed.promotions) || !parsed.promotions.every((item) => isRecord(item))) {
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.version !== "number" ||
+      !Number.isSafeInteger(parsed.version) ||
+      parsed.version < 1 ||
+      !Array.isArray(parsed.promotions) ||
+      !parsed.promotions.every((item) => isRecord(item))
+    ) {
       errors.push({ path: relativePath, code: "bad_frontmatter", message: "提升记录结构不合法" })
     }
     return
@@ -835,13 +892,13 @@ function addContentErrors(
       })
       return
     }
-    if (!isRecord(parsed)) {
+    if (!isValidIndexFileShape(parsed)) {
       errors.push({ path: relativePath, code: "bad_frontmatter", message: "索引文件结构不合法" })
     }
   }
 }
 
-function countFromFiles(files: ReadonlyMap<string, Uint8Array>): ExportManifestCounts {
+function countFromFiles(files: ReadonlyMap<string, Uint8Array>, log: LogFn): ExportManifestCounts {
   const counts = {
     entries: 0,
     rules: 0,
@@ -850,6 +907,11 @@ function countFromFiles(files: ReadonlyMap<string, Uint8Array>): ExportManifestC
     archived: 0,
     conflicts: 0,
     promotions: 0,
+  }
+  const logParseFailure = (path: string, error: unknown) => {
+    log(
+      `[personal-memory] 导入统计解析 JSON 失败 (path=${path}, error_code=${errorCodeOf(error) ?? "json_parse_failed"})`,
+    )
   }
   for (const [path, bytes] of files) {
     if (path.startsWith("rules/")) {
@@ -862,22 +924,23 @@ function countFromFiles(files: ReadonlyMap<string, Uint8Array>): ExportManifestC
       try {
         const parsed: unknown = JSON.parse(Buffer.from(bytes).toString("utf8"))
         if (isRecord(parsed) && parsed.state === "pending") counts.pending += 1
-      } catch {
-        // 内容错误已由 addContentErrors 报告；计数按未匹配处理
+      } catch (error) {
+        // 内容错误已由 addContentErrors 报告；计数按未匹配处理，但保留固定字段日志
+        logParseFailure(path, error)
       }
     } else if (path === FILE_NAMES.conflicts) {
       try {
         const parsed: unknown = JSON.parse(Buffer.from(bytes).toString("utf8"))
         if (isRecord(parsed) && Array.isArray(parsed.conflicts)) counts.conflicts = parsed.conflicts.length
-      } catch {
-        // 同上
+      } catch (error) {
+        logParseFailure(path, error)
       }
     } else if (path === FILE_NAMES.promotions) {
       try {
         const parsed: unknown = JSON.parse(Buffer.from(bytes).toString("utf8"))
         if (isRecord(parsed) && Array.isArray(parsed.promotions)) counts.promotions = parsed.promotions.length
-      } catch {
-        // 同上
+      } catch (error) {
+        logParseFailure(path, error)
       }
     }
   }
@@ -1000,7 +1063,9 @@ function validateArchive(input: {
   readonly userId: string
   readonly bytes: Uint8Array
   readonly env?: Record<string, string | undefined>
+  readonly log?: LogFn
 }): ValidateArchiveResult {
+  const log: LogFn = input.log ?? ((message) => console.warn(message))
   if (input.bytes.length > IMPORT_UPLOAD_HARD_CAP_BYTES) {
     return { ok: false, code: "too_large", message: "导出包过大" }
   }
@@ -1019,20 +1084,32 @@ function validateArchive(input: {
   const buffer = asBuffer(input.bytes)
 
   let manifestEntry: ZipCentralEntry | undefined
-  let rootPrefix: string | undefined
+  let manifestPrefix: string | undefined
   let manifestCandidates = 0
-  const contentEntries: { entry: ZipCentralEntry; relativePath: string }[] = []
-  const contentRelativePaths = new Map<string, ZipCentralEntry>()
+  const validatedEntries: ZipCentralEntry[] = []
+  const contentDescriptors: ZipCentralEntry[] = []
 
+  // 第一遍：只校验路径与条目类型，定位 manifest 并确定唯一根前缀；
+  // 不依赖条目顺序（manifest 可以出现在任意位置），目录条目按安全路径零字节跳过。
   for (const entry of entries) {
     if (!isSafeZipEntryName(entry.name)) {
       errors.push({ path: entry.name, code: "bad_path", message: "导出包包含非法路径" })
       continue
     }
-    if (isSymlinkEntry(entry.externalAttrs)) {
+    const isDirectory = entry.name.endsWith("/")
+    if (isUnsupportedZipEntryType(entry.externalAttrs, isDirectory)) {
       errors.push({ path: entry.name, code: "bad_path", message: "导出包包含符号链接或不支持的条目类型" })
       continue
     }
+    if (isDirectory) {
+      if (entry.uncompressedSize !== 0 || entry.compressedSize !== 0) {
+        errors.push({ path: entry.name, code: "bad_path", message: "目录条目大小必须为零" })
+        continue
+      }
+      validatedEntries.push(entry)
+      continue
+    }
+    validatedEntries.push(entry)
     const segments = entry.name.split("/")
     if (entry.name === "manifest.json") {
       manifestCandidates += 1
@@ -1043,12 +1120,27 @@ function validateArchive(input: {
       manifestCandidates += 1
       manifestEntry = entry
       const prefix = `${segments[0]}/`
-      if (rootPrefix === undefined) rootPrefix = prefix
-      else if (rootPrefix !== prefix) {
+      if (manifestPrefix === undefined) manifestPrefix = prefix
+      else if (manifestPrefix !== prefix) {
         errors.push({ path: entry.name, code: "bad_path", message: "导出包包含多个根目录" })
       }
       continue
     }
+    contentDescriptors.push(entry)
+  }
+
+  const rootPrefix = manifestPrefix
+  if (rootPrefix !== undefined) {
+    for (const entry of validatedEntries) {
+      if (entry.name === rootPrefix || entry.name.startsWith(rootPrefix)) continue
+      errors.push({ path: entry.name, code: "bad_path", message: "导出包包含多个根目录" })
+    }
+  }
+
+  // 第二遍：所有条目统一按根前缀归一化到个人记忆相对路径
+  const contentEntries: { entry: ZipCentralEntry; relativePath: string }[] = []
+  const contentRelativePaths = new Map<string, ZipCentralEntry>()
+  for (const entry of contentDescriptors) {
     const relativePath = normalizeContentName(entry.name, rootPrefix)
     if (relativePath === null) {
       errors.push({ path: entry.name, code: "bad_path", message: "路径不在个人记忆白名单内" })
@@ -1202,7 +1294,7 @@ function validateArchive(input: {
   }
   if (contentErrors.length > 0) return { ok: false, code: "invalid_export", errors: contentErrors }
 
-  const computedCounts = countFromFiles(filesByPath)
+  const computedCounts = countFromFiles(filesByPath, log)
   const manifestCounts = manifestRaw.counts
   const countKeys = ["entries", "rules", "memories", "pending", "archived", "conflicts", "promotions"] as const
   let countsValid = isRecord(manifestCounts)
@@ -1242,14 +1334,15 @@ function validateArchive(input: {
  * 导入第一步：全量校验上传 zip，通过后把原始字节暂存到用户级 token 目录（不动现有目录）。
  */
 export async function validateImport(input: ValidateImportInput): Promise<ValidateImportResult> {
+  const deps = resolveDeps(input.deps)
   const validated = validateArchive({
     userId: input.userId,
     bytes: input.bytes,
     ...(input.env !== undefined ? { env: input.env } : {}),
+    log: deps.log,
   })
   if (!validated.ok) return validated
 
-  const deps = resolveDeps(input.deps)
   const now = input.now ?? new Date()
   const nowIso = formatUtcTimestamp(now)
   const expiresAt = formatUtcTimestamp(new Date(now.getTime() + IMPORT_TOKEN_TTL_MS))
@@ -1353,6 +1446,7 @@ async function copyDirectory(from: string, to: string, deps: ResolvedDeps): Prom
 async function pruneRollbackPoints(
   rollbackRoot: string,
   keepId: string,
+  keep: number,
   deps: ResolvedDeps,
 ): Promise<void> {
   let children: readonly DirEntryLike[]
@@ -1360,22 +1454,20 @@ async function pruneRollbackPoints(
     children = await deps.readDir(rollbackRoot)
   } catch (error) {
     if (errorCodeOf(error) === "ENOENT") return
-    deps.log(`[personal-memory] 读取回滚点目录失败：${error instanceof Error ? error.message : "unknown"}`)
+    logFixed(deps, "读取回滚点目录失败", { error_code: errorCodeOf(error) ?? "unknown" })
     return
   }
   const others = children
     .filter((child) => child.isDirectory() && /^\d{8}-\d{6}$/.test(child.name) && child.name !== keepId)
     .map((child) => child.name)
     .sort()
-  while (others.length + 1 > 3) {
+  while (others.length + 1 > keep) {
     const oldest = others.shift()
     if (oldest === undefined) break
     try {
       await deps.remove(join(rollbackRoot, oldest))
     } catch (error) {
-      deps.log(
-        `[personal-memory] 清理旧回滚点失败（${oldest}）：${error instanceof Error ? error.message : "unknown"}`,
-      )
+      logFixed(deps, "清理旧回滚点失败", { rollback_id: oldest, error_code: errorCodeOf(error) ?? "unknown" })
     }
   }
 }
@@ -1385,9 +1477,37 @@ async function bestEffortRemove(path: string, label: string, deps: ResolvedDeps)
     await deps.remove(path)
   } catch (error) {
     if (errorCodeOf(error) !== "ENOENT") {
-      deps.log(`[personal-memory] 清理${label}失败：${error instanceof Error ? error.message : "unknown"}`)
+      logFixed(deps, `清理${label}失败`, { error_code: errorCodeOf(error) ?? "unknown" })
     }
   }
+}
+
+async function removeEmptyDirIfEmpty(path: string, deps: ResolvedDeps): Promise<void> {
+  let children: readonly DirEntryLike[]
+  try {
+    children = await deps.readDir(path)
+  } catch (error) {
+    if (errorCodeOf(error) !== "ENOENT") {
+      logFixed(deps, "检查空目录失败", { error_code: errorCodeOf(error) ?? "unknown" })
+    }
+    return
+  }
+  if (children.length > 0) return
+  try {
+    await deps.remove(path)
+  } catch (error) {
+    if (errorCodeOf(error) !== "ENOENT") {
+      logFixed(deps, "删除空回滚根目录失败", { error_code: errorCodeOf(error) ?? "unknown" })
+    }
+  }
+}
+
+let commitAttemptSequence = 0
+
+function commitAttemptSuffix(deps: ResolvedDeps): string {
+  commitAttemptSequence += 1
+  const token = deps.randomToken().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12) || "token"
+  return `${token}-${commitAttemptSequence}`
 }
 
 /**
@@ -1396,14 +1516,24 @@ async function bestEffortRemove(path: string, label: string, deps: ResolvedDeps)
  * 任一步失败恢复旧目录并清理临时目录/本次回滚点，返回 `write_failed`，不留半换状态。
  */
 export async function commitImport(input: CommitImportInput): Promise<CommitImportResult> {
-  const now = input.now ?? new Date()
-  const nowIso = formatUtcTimestamp(now)
-  const deps = resolveDeps(input.deps)
   const importId = input.importId
-
   if (typeof importId !== "string" || !IMPORT_ID_PATTERN.test(importId)) {
     return { ok: false, code: "import_expired", message: "导入批次不存在或已过期，请重新上传导出包" }
   }
+  const deps = resolveDeps(input.deps)
+  const paths = personalMemoryPaths(input.root, input.userId)
+  return withPathLock(resolve(paths.root), () =>
+    withEntriesMutationLock(input.root, input.userId, () => commitImportLocked(input, importId, deps)),
+  )
+}
+
+async function commitImportLocked(
+  input: CommitImportInput,
+  importId: string,
+  deps: ResolvedDeps,
+): Promise<CommitImportResult> {
+  const now = input.now ?? new Date()
+  const nowIso = formatUtcTimestamp(now)
   const storeDir = importStoreDirectory(input.root, input.userId)
   const metaPath = join(storeDir, `${importId}.meta.json`)
   const zipPath = join(storeDir, `${importId}.zip`)
@@ -1416,14 +1546,14 @@ export async function commitImport(input: CommitImportInput): Promise<CommitImpo
     if (code === "ENOENT") {
       return { ok: false, code: "import_expired", message: "导入批次不存在或已过期，请重新上传导出包" }
     }
-    deps.log(`[personal-memory] 读取导入暂存元数据失败：${error instanceof Error ? error.message : "unknown"}`)
+    logFixed(deps, "读取导入暂存元数据失败", { error_code: code ?? "unknown" })
     return { ok: false, code: "write_failed", message: "读取导入暂存文件失败" }
   }
   let metaRaw: unknown
   try {
     metaRaw = JSON.parse(metaText)
   } catch (error) {
-    deps.log(`[personal-memory] 导入暂存元数据损坏：${error instanceof Error ? error.message : "unknown"}`)
+    logFixed(deps, "导入暂存元数据损坏", { error_code: errorCodeOf(error) ?? "json_parse_failed" })
     return { ok: false, code: "import_expired", message: "导入批次不存在或已过期，请重新上传导出包" }
   }
   if (!isRecord(metaRaw) || metaRaw.importId !== importId || typeof metaRaw.expiresAt !== "string") {
@@ -1444,13 +1574,14 @@ export async function commitImport(input: CommitImportInput): Promise<CommitImpo
     if (code === "ENOENT") {
       return { ok: false, code: "import_expired", message: "导入批次不存在或已过期，请重新上传导出包" }
     }
-    deps.log(`[personal-memory] 读取导入暂存包失败：${error instanceof Error ? error.message : "unknown"}`)
+    logFixed(deps, "读取导入暂存包失败", { error_code: code ?? "unknown" })
     return { ok: false, code: "write_failed", message: "读取导入暂存文件失败" }
   }
   const validated = validateArchive({
     userId: input.userId,
     bytes: zipBytes,
     ...(input.env !== undefined ? { env: input.env } : {}),
+    log: deps.log,
   })
   if (!validated.ok) {
     if (validated.code === "too_large") {
@@ -1467,14 +1598,15 @@ export async function commitImport(input: CommitImportInput): Promise<CommitImpo
   const liveDir = paths.root
   const parent = dirname(liveDir)
   const rollbackRoot = join(parent, "personal-memory-rollback")
-  const tempNewDir = join(parent, `.personal-memory-import-${importId}-new`)
-  const tempBackupDir = join(parent, `.personal-memory-import-${importId}-old`)
+  const attemptSuffix = commitAttemptSuffix(deps)
+  const tempNewDir = join(parent, `.personal-memory-import-${importId}-${attemptSuffix}-new`)
+  const tempBackupDir = join(parent, `.personal-memory-import-${importId}-${attemptSuffix}-old`)
 
   let rollbackId = compactTimestamp(now)
-  let rollbackCreated = false
+  let rollbackRootCreated = false
+  let rollbackPointCreated = false
   let oldMoved = false
   let newMoved = false
-  let succeeded = false
 
   try {
     // 回滚点目录名冲突时按秒顺延，保持 <YYYYMMDD-HHmmss> 形状
@@ -1497,10 +1629,11 @@ export async function commitImport(input: CommitImportInput): Promise<CommitImpo
     await deps.remove(tempBackupDir)
 
     // 1) 复制现有目录到回滚点（现有目录不存在时创建空回滚点）
+    const rollbackRootExisted = await pathExists(rollbackRoot, deps)
     await deps.mkdir(rollbackRoot)
-    rollbackCreated = true
+    if (!rollbackRootExisted) rollbackRootCreated = true
+    rollbackPointCreated = true
     await copyDirectory(liveDir, rollbackDir, deps)
-    await pruneRollbackPoints(rollbackRoot, rollbackId, deps)
 
     // 2) 新内容解压到 personalMemoryDir 同父临时目录
     await deps.mkdir(tempNewDir)
@@ -1541,46 +1674,77 @@ export async function commitImport(input: CommitImportInput): Promise<CommitImpo
       await deps.remove(tempBackupDir)
       oldMoved = false
     }
-    succeeded = true
   } catch (error) {
-    deps.log(
-      `[personal-memory] 导入提交失败，恢复旧目录：${error instanceof Error ? error.message : "unknown"}`,
-    )
-    let restored = false
+    logFixed(deps, "导入提交失败，尝试恢复旧目录", { error_code: errorCodeOf(error) ?? "unknown" })
+    let restored = true
     if (newMoved) {
       try {
         await deps.remove(liveDir)
       } catch (cleanupError) {
-        deps.log(
-          `[personal-memory] 移除未完成的新目录失败：${cleanupError instanceof Error ? cleanupError.message : "unknown"}`,
-        )
+        logFixed(deps, "移除未完成的新目录失败", { error_code: errorCodeOf(cleanupError) ?? "unknown" })
       }
     }
     if (oldMoved) {
+      restored = false
       try {
         await deps.rename(tempBackupDir, liveDir)
         restored = true
       } catch (restoreError) {
-        deps.log(
-          `[personal-memory] 恢复旧目录失败：${restoreError instanceof Error ? restoreError.message : "unknown"}`,
-        )
+        logFixed(deps, "恢复旧目录失败", {
+          error_code: errorCodeOf(restoreError) ?? "unknown",
+          backup_dir: tempBackupDir,
+          live_dir: liveDir,
+        })
+        // 尽力恢复：若 liveDir 仍有半成品/残留，先移开再重试一次 rename
+        let liveStillExists = false
+        try {
+          liveStillExists = await pathExists(liveDir, deps)
+        } catch (probeError) {
+          logFixed(deps, "检查 live 目录状态失败", { error_code: errorCodeOf(probeError) ?? "unknown" })
+        }
+        if (liveStillExists) {
+          try {
+            await deps.rename(liveDir, tempNewDir)
+            await deps.rename(tempBackupDir, liveDir)
+            restored = true
+          } catch (retryError) {
+            logFixed(deps, "再次恢复旧目录失败", {
+              error_code: errorCodeOf(retryError) ?? "unknown",
+              backup_dir: tempBackupDir,
+              live_dir: liveDir,
+            })
+          }
+        }
       }
-    } else {
-      restored = true
     }
-    await bestEffortRemove(tempNewDir, "临时解压目录", deps)
-    if (oldMoved && restored) {
-      await bestEffortRemove(tempBackupDir, "临时备份目录", deps)
+    if (restored) {
+      await bestEffortRemove(tempNewDir, "临时解压目录", deps)
+      if (oldMoved) {
+        await bestEffortRemove(tempBackupDir, "临时备份目录", deps)
+      }
+      if (rollbackPointCreated) {
+        await bestEffortRemove(join(rollbackRoot, rollbackId), "本次回滚点", deps)
+      }
+      if (rollbackRootCreated) {
+        await removeEmptyDirIfEmpty(rollbackRoot, deps)
+      }
+      return { ok: false, code: "write_failed", message: "导入写入失败，已恢复原个人记忆目录" }
     }
-    if (rollbackCreated && restored) {
-      await bestEffortRemove(join(rollbackRoot, rollbackId), "本次回滚点", deps)
+    logFixed(deps, "旧目录恢复失败，保留备份与回滚点待人工恢复", {
+      backup_dir: tempBackupDir,
+      live_dir: liveDir,
+      rollback_id: rollbackId,
+      temp_dir: tempNewDir,
+    })
+    return {
+      ok: false,
+      code: "write_failed",
+      message: "导入写入失败，自动恢复旧目录失败，请保留回滚点并联系管理员人工恢复",
     }
-    return { ok: false, code: "write_failed", message: "导入写入失败，已恢复原个人记忆目录" }
   }
 
-  if (!succeeded) {
-    return { ok: false, code: "write_failed", message: "导入写入失败，已恢复原个人记忆目录" }
-  }
+  // 仅在提交成功后裁剪旧回滚点，失败路径不得删掉既有回滚点
+  await pruneRollbackPoints(rollbackRoot, rollbackId, personalMemoryRollbackKeep(input.env), deps)
 
   // 成功后清理本次上传 token（失败只记日志，不影响已完成的导入）
   await bestEffortRemove(zipPath, "导入暂存包", deps)
@@ -1602,9 +1766,9 @@ export async function commitImport(input: CommitImportInput): Promise<CommitImpo
         ...(audit.record !== undefined ? { record: audit.record } : {}),
       })
     } catch (error) {
-      deps.log(
-        `[personal-memory] 导入提交审计写入失败，已忽略（不阻断业务）：${error instanceof Error ? error.message : "unknown"}`,
-      )
+      logFixed(deps, "导入提交审计写入失败，已忽略（不阻断业务）", {
+        error_code: errorCodeOf(error) ?? "unknown",
+      })
     }
   }
 

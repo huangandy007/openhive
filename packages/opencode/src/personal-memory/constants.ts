@@ -176,7 +176,18 @@ export const IMPORT_ENV = {
   MAX_FILE_BYTES: "OPENHIVE_PERSONAL_MEMORY_IMPORT_MAX_FILE_BYTES",
   MAX_FILES: "OPENHIVE_PERSONAL_MEMORY_IMPORT_MAX_FILES",
   MAX_ENTRIES: "OPENHIVE_PERSONAL_MEMORY_IMPORT_MAX_ENTRIES",
+  ROLLBACK_KEEP: "OPENHIVE_PERSONAL_MEMORY_ROLLBACK_KEEP",
 } as const
+
+/** 导入上传硬上限（C-STORAGE-7）：路由与领域共用同一常量。 */
+export const IMPORT_UPLOAD_HARD_CAP_BYTES = 50 * 1024 * 1024
+
+/** 回滚点默认保留份数（data-model §10：最近 3 份，可配）。 */
+export const DEFAULT_ROLLBACK_KEEP = 3
+
+export function personalMemoryRollbackKeep(env: Record<string, string | undefined> = process.env): number {
+  return 正整数(env[IMPORT_ENV.ROLLBACK_KEEP], DEFAULT_ROLLBACK_KEEP)
+}
 
 export interface PersonalMemoryImportLimits {
   readonly maxTotalBytes: number

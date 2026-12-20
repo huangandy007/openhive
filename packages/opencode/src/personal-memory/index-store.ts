@@ -168,6 +168,11 @@ function isIndexFileShape(value: unknown): value is IndexFile {
   return true
 }
 
+/** 供导入校验复用同一份索引结构判定（单一出处，避免两处各写一套形状检查）。 */
+export function isValidIndexFileShape(value: unknown): value is IndexFile {
+  return isIndexFileShape(value)
+}
+
 function parseIndexText(text: string): IndexFile | null {
   let parsed: unknown
   try {

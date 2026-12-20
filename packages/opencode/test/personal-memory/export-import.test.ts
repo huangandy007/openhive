@@ -10,13 +10,14 @@ import { createHash } from "node:crypto"
 import { mkdir, mkdtemp, readFile, readdir, rename as fsRename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { IMPORT_ENV, personalMemoryImportLimits } from "../../src/personal-memory/constants"
 import {
+  IMPORT_ENV,
   IMPORT_UPLOAD_HARD_CAP_BYTES,
-  commitImport,
-  exportPersonalMemory,
-  validateImport,
-} from "../../src/personal-memory/export-import"
+  personalMemoryImportLimits,
+  personalMemoryRollbackKeep,
+} from "../../src/personal-memory/constants"
+import { createEntry } from "../../src/personal-memory/entries"
+import { commitImport, exportPersonalMemory, validateImport } from "../../src/personal-memory/export-import"
 import { serializeEntry } from "../../src/personal-memory/frontmatter"
 import {
   ARCHIVED_ID,
@@ -247,6 +248,50 @@ describe("微步骤 1 · 导出读失败", () => {
     expect(markdown.ok).toBe(false)
     if (!markdown.ok) expect(markdown.code).toBe("read_failed")
   })
+
+  test("单条损坏条目按 C-STORAGE-2 跳过：markdown 与 zip 均导出其余内容，zip 可再次校验，日志不含正文", async () => {
+    const root = await tempDir()
+    const seeded = await seedMemory(root, USER_ID)
+    const corruptId = "pm_deadbeef0001"
+    const corruptBody = "损坏条目正文不应出现"
+    await writeFile(join(seeded.dir, "rules", `${corruptId}.md`), `没有 frontmatter：${corruptBody}`)
+    const logs: string[] = []
+
+    const markdown = await exportPersonalMemory({
+      root,
+      userId: USER_ID,
+      format: "markdown",
+      now: NOW,
+      deps: { log: (line) => logs.push(line) },
+    })
+    expect(markdown.ok).toBe(true)
+    if (markdown.ok) {
+      const text = Buffer.from(markdown.bytes).toString("utf8")
+      expect(text.includes("先核实再下结论")).toBe(true)
+      expect(text.includes("查账先看流水")).toBe(true)
+      expect(text.includes(corruptId)).toBe(false)
+      expect(text.includes(corruptBody)).toBe(false)
+    }
+    expect(logs.some((line) => line.includes(corruptId) && line.includes("error_code="))).toBe(true)
+    expect(logs.every((line) => !line.includes(corruptBody) && !line.includes("损坏条目正文"))).toBe(true)
+
+    const zip = await exportPersonalMemory({
+      root,
+      userId: USER_ID,
+      format: "zip",
+      now: NOW,
+      deps: { log: (line) => logs.push(line) },
+    })
+    expect(zip.ok).toBe(true)
+    if (zip.ok) {
+      const entries = readZipIndependently(zip.bytes)
+      expect(entries.has(`personal-memory/rules/${corruptId}.md`)).toBe(false)
+      expect(entries.has(`personal-memory/rules/${RULE_ID}.md`)).toBe(true)
+      expect(zip.manifest?.counts.entries).toBe(seeded.counts.entries)
+      const validated = await validateImport({ root, userId: USER_ID, bytes: zip.bytes, now: NOW })
+      expect(validated.ok).toBe(true)
+    }
+  })
 })
 
 // ── 微步骤 2 · validate ─────────────────────────────────────────────
@@ -434,6 +479,51 @@ describe("微步骤 2 · 导入校验（validate）", () => {
     expect(result.summary).toEqual({ entries: 1, rules: 1, memories: 0, pending: 0, archived: 0, conflicts: 0 })
   })
 
+  test("单根目录布局与条目顺序无关：manifest 在后、目录条目按安全路径零字节跳过，坏目录路径仍拒绝", async () => {
+    const root = await tempDir()
+    const prefix = "personal-memory-export/"
+    const ruleBytes = bytesOf(serializeEntry(sampleEntry()))
+    const manifest = {
+      format: "openhive-personal-memory",
+      version: 1,
+      exported_at: "2026-12-21T10:00:00Z",
+      userId: "hash",
+      counts: { entries: 1, rules: 1, memories: 0, pending: 0, archived: 0, conflicts: 0, promotions: 0 },
+      files: [{ path: `rules/${RULE_ID}.md`, sha256: sha256Hex(ruleBytes), bytes: ruleBytes.length }],
+    }
+    const dirAttrs = (0o040755 << 16) >>> 0
+    const zip = makeZip([
+      { name: prefix, data: "", externalAttrs: dirAttrs },
+      { name: `${prefix}rules/`, data: "", externalAttrs: dirAttrs },
+      { name: `${prefix}rules/${RULE_ID}.md`, data: ruleBytes },
+      { name: `${prefix}manifest.json`, data: JSON.stringify(manifest), method: 8 },
+    ])
+    const result = await validateImport({ root, userId: USER_ID, bytes: zip, now: VALID_NOW })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.summary).toEqual({
+        entries: 1,
+        rules: 1,
+        memories: 0,
+        pending: 0,
+        archived: 0,
+        conflicts: 0,
+      })
+    }
+
+    const badDirZip = makeZip([
+      { name: `${prefix}manifest.json`, data: JSON.stringify(manifest), method: 8 },
+      { name: `${prefix}rules/${RULE_ID}.md`, data: ruleBytes },
+      { name: `${prefix}../evil/`, data: "", externalAttrs: dirAttrs },
+    ])
+    const badDir = await validateImport({ root, userId: USER_ID, bytes: badDirZip, now: VALID_NOW })
+    expect(badDir.ok).toBe(false)
+    if (!badDir.ok && badDir.code === "invalid_export") {
+      expect(badDir.errors.some((error) => error.code === "bad_path")).toBe(true)
+      expect(badDir.errors.some((error) => error.message === "导出包包含非法路径")).toBe(true)
+    }
+  })
+
   test("非法路径：zip slip（..）、绝对路径、反斜杠、盘符、符号链接、白名单外文件一律拒绝", async () => {
     const root = await tempDir()
     const cases: {
@@ -497,6 +587,20 @@ describe("微步骤 2 · 导入校验（validate）", () => {
       expect(errorsOf(encryptedResult).length > 0).toBe(true)
     }
     expect(base.byteLength > 0).toBe(true)
+
+    const localEncrypted = buildPackage(files, {
+      extraEntries: [{ name: "personal-memory/AGENTS.md", data: "加密内容", flags: 0, localFlags: 0x40 }],
+    })
+    const localEncryptedResult = await validateImport({
+      root,
+      userId: USER_ID,
+      bytes: localEncrypted,
+      now: VALID_NOW,
+    })
+    expect(localEncryptedResult.ok).toBe(false)
+    if (!localEncryptedResult.ok && localEncryptedResult.code === "invalid_export") {
+      expect(localEncryptedResult.errors.some((error) => error.message.includes("不支持加密条目"))).toBe(true)
+    }
 
     const unsupported = buildPackage(files, {
       extraEntries: [{ name: "personal-memory/AGENTS.md", data: "内容", method: 99 }],
@@ -593,6 +697,9 @@ describe("微步骤 2 · 导入校验（validate）", () => {
         [IMPORT_ENV.MAX_ENTRIES]: "3",
       }),
     ).toEqual({ maxTotalBytes: 12345, maxFileBytes: 678, maxFiles: 9, maxEntries: 3 })
+    expect(personalMemoryRollbackKeep({})).toBe(3)
+    expect(personalMemoryRollbackKeep({ [IMPORT_ENV.ROLLBACK_KEEP]: "5" })).toBe(5)
+    expect(personalMemoryRollbackKeep({ [IMPORT_ENV.ROLLBACK_KEEP]: "0" })).toBe(3)
   })
 
   test("manifest 不匹配：sha256/大小、缺文件、多文件、计数、版本均返回 invalid_export", async () => {
@@ -731,6 +838,14 @@ describe("微步骤 2 · 导入校验（validate）", () => {
     const badConflict = new Map<string, string | Uint8Array>()
     badConflict.set("_conflicts.json", JSON.stringify({ version: 1, conflicts: [{ id: "broken" }] }))
     cases.push({ name: "冲突记录不合法", files: badConflict })
+
+    const badPromotions = new Map<string, string | Uint8Array>()
+    badPromotions.set("_promotions.json", JSON.stringify({ version: "1", promotions: [] }))
+    cases.push({ name: "提升记录版本不合法", files: badPromotions })
+
+    const badIndex = new Map<string, string | Uint8Array>()
+    badIndex.set("_index.json", JSON.stringify({ version: 1, entries: [] }))
+    cases.push({ name: "索引结构不合法", files: badIndex })
 
     for (const item of cases) {
       const zip = buildPackage(item.files)
@@ -1098,7 +1213,7 @@ describe("微步骤 3 · 提交导入（commit）", () => {
   test("故障注入：换入 rename 失败 → 旧目录恢复、临时目录与本次回滚点清理、无半成品", async () => {
     const c = await prepareCommitCase()
     const capture = captureAudit()
-    const newTempPath = join(dirname(c.seeded.dir), `.personal-memory-import-${c.importId}-new`)
+    const parent = dirname(c.seeded.dir)
     let injected = false
     const result = await commitImport({
       root: c.root,
@@ -1108,7 +1223,12 @@ describe("微步骤 3 · 提交导入（commit）", () => {
       now: COMMIT_NOW,
       deps: {
         rename: async (from, to) => {
-          if (!injected && from === newTempPath) {
+          if (
+            !injected &&
+            to === c.seeded.dir &&
+            from.startsWith(join(parent, ".personal-memory-import")) &&
+            from.endsWith("-new")
+          ) {
             injected = true
             throw Object.assign(new Error("mock rename failure"), { code: "EIO" })
           }
@@ -1202,6 +1322,283 @@ describe("微步骤 3 · 提交导入（commit）", () => {
     expect(capture.events.length).toBe(0)
     const listing = await readdir(c.storeDir)
     expect(listing.includes(`${c.importId}.zip`)).toBe(true)
+  })
+
+  test("故障注入：已有 3 份回滚点时失败不裁剪旧回滚点，也不保留本次新回滚点", async () => {
+    const c = await prepareCommitCase()
+    for (const name of ["20261218-100000", "20261219-100000"]) {
+      await mkdir(join(c.rollbackRoot, name), { recursive: true })
+      await writeFile(join(c.rollbackRoot, name, "marker.txt"), name)
+    }
+    const beforeNames = (await readdir(c.rollbackRoot)).filter((name) => /^\d{8}-\d{6}$/.test(name)).sort()
+    expect(beforeNames.length).toBe(3)
+    const capture = captureAudit()
+    const result = await commitImport({
+      root: c.root,
+      userId: USER_ID,
+      importId: c.importId,
+      confirm: true,
+      now: COMMIT_NOW,
+      deps: {
+        openFile: async () => {
+          throw Object.assign(new Error("mock index write failure"), { code: "ENOSPC" })
+        },
+      },
+      audit: capture.audit,
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe("write_failed")
+      if (result.code === "write_failed") expect(result.message).toBe("导入写入失败，已恢复原个人记忆目录")
+    }
+    const afterNames = (await readdir(c.rollbackRoot)).filter((name) => /^\d{8}-\d{6}$/.test(name)).sort()
+    expect(afterNames).toEqual(beforeNames)
+    expect(afterNames.includes("20261221-103000")).toBe(false)
+    expect(capture.events.length).toBe(0)
+  })
+
+  test("回滚点保留份数可通过环境变量配置（默认 3）", async () => {
+    const c = await prepareCommitCase()
+    for (const name of ["20261217-100000", "20261218-100000", "20261219-100000"]) {
+      await mkdir(join(c.rollbackRoot, name), { recursive: true })
+    }
+    const capture = captureAudit()
+    const result = await commitImport({
+      root: c.root,
+      userId: USER_ID,
+      importId: c.importId,
+      confirm: true,
+      now: COMMIT_NOW,
+      env: { [IMPORT_ENV.ROLLBACK_KEEP]: "2" },
+      audit: capture.audit,
+    })
+    expect(result.ok).toBe(true)
+    const afterNames = (await readdir(c.rollbackRoot)).filter((name) => /^\d{8}-\d{6}$/.test(name)).sort()
+    expect(afterNames).toEqual(["20261220-100000", "20261221-103000"])
+  })
+
+  test("故障注入：换入后删备份失败且恢复 rename 失败 → 不谎称已恢复，保留备份与回滚点并记录固定字段", async () => {
+    const c = await prepareCommitCase()
+    const capture = captureAudit()
+    const logs: string[] = []
+    let backupPath: string | undefined
+    let restoreRenameAttempts = 0
+    const result = await commitImport({
+      root: c.root,
+      userId: USER_ID,
+      importId: c.importId,
+      confirm: true,
+      now: COMMIT_NOW,
+      deps: {
+        log: (line) => logs.push(line),
+        rename: async (from, to) => {
+          if (from === c.seeded.dir) {
+            await fsRename(from, to)
+            backupPath = to
+            return
+          }
+          if (backupPath !== undefined && from === backupPath && to === c.seeded.dir) {
+            restoreRenameAttempts += 1
+            throw Object.assign(new Error("mock restore failure"), { code: "EIO" })
+          }
+          await fsRename(from, to)
+        },
+        remove: async (path) => {
+          if (backupPath !== undefined && path === backupPath) {
+            throw Object.assign(new Error("mock backup cleanup failure"), { code: "EIO" })
+          }
+          await rm(path, { recursive: true, force: true })
+        },
+      },
+      audit: capture.audit,
+    })
+    expect(backupPath !== undefined).toBe(true)
+    expect(restoreRenameAttempts > 0).toBe(true)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe("write_failed")
+      if (result.code === "write_failed") {
+        expect(result.message.includes("已恢复原个人记忆目录")).toBe(false)
+        expect(result.message.includes("自动恢复旧目录失败")).toBe(true)
+        expect(result.message.includes("人工恢复")).toBe(true)
+      }
+    }
+    const liveInfo = await stat(c.seeded.dir).catch(() => undefined)
+    expect(liveInfo === undefined).toBe(true)
+    expect(backupPath !== undefined && (await stat(backupPath)).isDirectory()).toBe(true)
+    if (backupPath !== undefined) {
+      expect(await snapshotTree(backupPath)).toEqual(c.beforeLive)
+    }
+    const rollbackPoint = join(c.rollbackRoot, "20261221-103000")
+    expect((await stat(rollbackPoint)).isDirectory()).toBe(true)
+    expect(logs.some((line) => line.includes(`backup_dir=${backupPath}`) && line.includes("error_code=EIO"))).toBe(true)
+    expect(
+      logs.every(
+        (line) => !line.includes("NEW_BODY_SENTINEL") && !line.includes("导入后的规则") && !line.includes("先核实再下结论"),
+      ),
+    ).toBe(true)
+    expect(capture.events.length).toBe(0)
+  })
+
+  test("故障注入：本次新建回滚根目录且恢复成功后，不留空回滚根目录", async () => {
+    const root = await tempDir()
+    const userId = "u_t015_rollback_root"
+    const zip = buildImportZip(newMemoryFiles())
+    const validated = await validateImport({ root, userId, bytes: zip, now: COMMIT_NOW })
+    expect(validated.ok).toBe(true)
+    if (!validated.ok) return
+    const result = await commitImport({
+      root,
+      userId,
+      importId: validated.importId,
+      confirm: true,
+      now: COMMIT_NOW,
+      deps: {
+        openFile: async () => {
+          throw Object.assign(new Error("mock index write failure"), { code: "ENOSPC" })
+        },
+      },
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe("write_failed")
+      if (result.code === "write_failed") expect(result.message).toBe("导入写入失败，已恢复原个人记忆目录")
+    }
+    const rollbackRootInfo = await stat(join(root, userId, ".openhive", "personal-memory-rollback")).catch(() => undefined)
+    expect(rollbackRootInfo === undefined).toBe(true)
+  })
+
+  test("并发提交互斥：同一 importId 只成功一次、并发条目写不丢、无临时目录残留", async () => {
+    const c = await prepareCommitCase()
+    const capture = captureAudit()
+    let releasePause: (() => void) | undefined
+    const pause = new Promise<void>((resolve) => {
+      releasePause = resolve
+    })
+    let resolvePaused: (() => void) | undefined
+    const paused = new Promise<void>((resolve) => {
+      resolvePaused = resolve
+    })
+    let pausedStarted = false
+    const commit1 = commitImport({
+      root: c.root,
+      userId: USER_ID,
+      importId: c.importId,
+      confirm: true,
+      now: COMMIT_NOW,
+      deps: {
+        rename: async (from, to) => {
+          if (!pausedStarted && from === c.seeded.dir) {
+            pausedStarted = true
+            resolvePaused?.()
+            await pause
+          }
+          await fsRename(from, to)
+        },
+      },
+      audit: capture.audit,
+    })
+    await paused
+    let secondEntered = false
+    const commit2 = commitImport({
+      root: c.root,
+      userId: USER_ID,
+      importId: c.importId,
+      confirm: true,
+      now: COMMIT_NOW,
+      deps: {
+        writeBytes: async (path, data) => {
+          secondEntered = true
+          await writeFile(path, data)
+        },
+      },
+      audit: capture.audit,
+    })
+    let entryEntered = false
+    const entryPromise = createEntry(
+      c.root,
+      USER_ID,
+      { kind: "preference", scope: "global", title: "并发新增", body: "并发写入正文" },
+      {
+        now: () => COMMIT_NOW,
+        deps: {
+          renameFile: async (from, to) => {
+            entryEntered = true
+            await fsRename(from, to)
+          },
+        },
+      },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    expect(secondEntered).toBe(false)
+    expect(entryEntered).toBe(false)
+    releasePause?.()
+    const [r1, r2, entry] = await Promise.all([commit1, commit2, entryPromise])
+    expect(r1.ok).toBe(true)
+    expect(r2.ok).toBe(false)
+    if (!r2.ok && r2.code === "import_expired") {
+      expect(r2.message).toBe("导入批次不存在或已过期，请重新上传导出包")
+    } else {
+      expect(r2.ok).toBe(false)
+    }
+    expect(entry.ok).toBe(true)
+    if (entry.ok) {
+      const entryFile = join(c.seeded.dir, "rules", `${entry.entry.id}.md`)
+      expect(await readFile(entryFile, "utf8")).toContain("并发新增")
+    }
+    expect(await readFile(join(c.seeded.dir, "rules", `${RULE_ID}.md`), "utf8")).toContain("导入后的规则")
+    const parsedIndex: unknown = JSON.parse(await readFile(join(c.seeded.dir, "_index.json"), "utf8"))
+    const indexEntries =
+      typeof parsedIndex === "object" && parsedIndex !== null && "entries" in parsedIndex
+        ? (parsedIndex as { entries?: unknown }).entries
+        : undefined
+    const indexKeys = typeof indexEntries === "object" && indexEntries !== null ? Object.keys(indexEntries) : []
+    expect(indexKeys.includes(RULE_ID)).toBe(true)
+    if (entry.ok) expect(indexKeys.includes(entry.entry.id)).toBe(true)
+    const parentListing = await readdir(dirname(c.seeded.dir))
+    expect(parentListing.some((name) => name.startsWith(".personal-memory-import"))).toBe(false)
+    expect(capture.events.length).toBe(1)
+  })
+
+  test("每次提交尝试的临时目录名唯一（同 importId 两次提交不复用目录）", async () => {
+    const root = await tempDir()
+    const seeded = await seedMemory(root, USER_ID)
+    const zip = buildImportZip(newMemoryFiles())
+    const fixedToken = () => "same"
+    const oldTempPaths: string[] = []
+    const newTempPaths: string[] = []
+    for (let round = 0; round < 2; round++) {
+      const validated = await validateImport({
+        root,
+        userId: USER_ID,
+        bytes: zip,
+        now: COMMIT_NOW,
+        deps: { randomToken: fixedToken },
+      })
+      expect(validated.ok).toBe(true)
+      if (!validated.ok) return
+      expect(validated.importId).toBe("im_same00000000")
+      const committed = await commitImport({
+        root,
+        userId: USER_ID,
+        importId: validated.importId,
+        confirm: true,
+        now: COMMIT_NOW,
+        deps: {
+          randomToken: fixedToken,
+          rename: async (from, to) => {
+            if (from === seeded.dir && to.includes(".personal-memory-import")) oldTempPaths.push(to)
+            if (to === seeded.dir && from.includes(".personal-memory-import")) newTempPaths.push(from)
+            await fsRename(from, to)
+          },
+        },
+      })
+      expect(committed.ok).toBe(true)
+    }
+    expect(oldTempPaths.length).toBe(2)
+    expect(newTempPaths.length).toBe(2)
+    expect(oldTempPaths[0] === oldTempPaths[1]).toBe(false)
+    expect(newTempPaths[0] === newTempPaths[1]).toBe(false)
   })
 
   test("提交前再次校验失败（暂存包被篡改）→ invalid_export、零改动、不写审计", async () => {

@@ -11,7 +11,7 @@ import { DEPLOYED_DEFAULT_PASSWORD, restorePoint, startProductionDb } from "@ope
 import { signToken, type TokenSubject } from "@opencode-ai/auth/token"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { UserIdentity } from "../../src/server/user-identity"
-import { IMPORT_UPLOAD_HARD_CAP_BYTES } from "../../src/personal-memory/export-import"
+import { IMPORT_UPLOAD_HARD_CAP_BYTES } from "../../src/personal-memory/constants"
 import {
   ARCHIVED_ID,
   MEMORY_ID,
@@ -498,6 +498,105 @@ describe("027 · 个人记忆导出/导入 HTTP 出口", () => {
         code: "too_large",
         error: "导出包过大",
       })
+    }),
+  )
+
+  it("分块且无 content-length 的超大上传：流式计数超过硬上限立即 413，不读完整个请求体", () =>
+    Effect.gen(function* () {
+      const chunk = new Uint8Array(4 * 1024 * 1024)
+      let pulls = 0
+      const totalChunks = 15
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1
+          if (pulls > totalChunks) {
+            controller.close()
+            return
+          }
+          controller.enqueue(chunk)
+        },
+      })
+      const res = yield* 发(导入户, 校验路径, {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: stream,
+        duplex: "half",
+      } as RequestInit)
+      expect(res.status).toBe(413)
+      expect(yield* 读回<Record<string, unknown>>(res)).toEqual({
+        ok: false,
+        code: "too_large",
+        error: "导出包过大",
+      })
+      expect(pulls > 0).toBe(true)
+      expect(pulls < totalChunks).toBe(true)
+    }),
+  )
+
+  it("multipart 上传声明 content-length 超上限：未读取请求体即 413", () =>
+    Effect.gen(function* () {
+      let pulls = 0
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            pulls += 1
+            if (pulls > 1) {
+              controller.close()
+              return
+            }
+            controller.enqueue(new Uint8Array([1, 2, 3]))
+          },
+        },
+        { highWaterMark: 0 },
+      )
+      const res = yield* 发(导入户, 校验路径, {
+        method: "POST",
+        headers: {
+          "content-type": "multipart/form-data; boundary=----testboundary",
+          "content-length": String(IMPORT_UPLOAD_HARD_CAP_BYTES + 1),
+        },
+        body: stream,
+        duplex: "half",
+      } as RequestInit)
+      expect(res.status).toBe(413)
+      expect(yield* 读回<Record<string, unknown>>(res)).toEqual({
+        ok: false,
+        code: "too_large",
+        error: "导出包过大",
+      })
+      expect(pulls).toBe(0)
+    }),
+  )
+
+  it("分块且无 content-length 的超大 multipart 上传：流式计数超过硬上限立即 413", () =>
+    Effect.gen(function* () {
+      const chunk = new Uint8Array(4 * 1024 * 1024)
+      let pulls = 0
+      const totalChunks = 15
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulls += 1
+          if (pulls > totalChunks) {
+            controller.close()
+            return
+          }
+          controller.enqueue(chunk)
+        },
+      })
+      const res = yield* 发(导入户, 校验路径, {
+        method: "POST",
+        headers: { "content-type": "multipart/form-data; boundary=----testboundary" },
+        body: stream,
+        duplex: "half",
+      } as RequestInit)
+      expect(res.status).toBe(413)
+      expect(yield* 读回<Record<string, unknown>>(res)).toEqual({
+        ok: false,
+        code: "too_large",
+        error: "导出包过大",
+      })
+      expect(pulls > 0).toBe(true)
+      expect(pulls < totalChunks).toBe(true)
     }),
   )
 

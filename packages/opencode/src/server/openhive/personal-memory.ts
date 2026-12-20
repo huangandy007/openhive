@@ -31,7 +31,13 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstab
 import { Session } from "@/session/session"
 import { SessionID } from "@/session/schema"
 import type { PersonalMemoryAuditOptions } from "@/personal-memory/audit-adapter"
-import { KIND_LABELS, isPersonalMemoryKind, isRuleKind, personalMemoryConfig } from "@/personal-memory/constants"
+import {
+  IMPORT_UPLOAD_HARD_CAP_BYTES,
+  KIND_LABELS,
+  isPersonalMemoryKind,
+  isRuleKind,
+  personalMemoryConfig,
+} from "@/personal-memory/constants"
 import {
   correctEntry,
   createEntry,
@@ -42,7 +48,7 @@ import {
   updateEntry,
 } from "@/personal-memory/entries"
 import { charLength, isValidScope } from "@/personal-memory/frontmatter"
-import { IMPORT_UPLOAD_HARD_CAP_BYTES, commitImport, exportPersonalMemory, validateImport } from "@/personal-memory/export-import"
+import { commitImport, exportPersonalMemory, validateImport } from "@/personal-memory/export-import"
 import { projectIdOfDirectory } from "@/personal-memory/identity"
 import { readIndex } from "@/personal-memory/index-store"
 import { isEntryId, isSafePathSegment } from "@/personal-memory/paths"
@@ -1085,54 +1091,136 @@ function 导出包过大() {
   return fail(413, "too_large", "导出包过大")
 }
 
+function 上传日志(message: string, fields: Record<string, string>): void {
+  const suffix = Object.entries(fields)
+    .map(([key, value]) => `${key}=${value}`)
+    .join(", ")
+  console.warn(suffix === "" ? `[personal-memory] ${message}` : `[personal-memory] ${message} (${suffix})`)
+}
+
+type CappedBodyResult =
+  | { readonly ok: true; readonly bytes: Uint8Array }
+  | { readonly ok: false; readonly reason: "too_large" }
+  | { readonly ok: false; readonly reason: "read_failed" }
+
+async function readBodyCapped(body: ReadableStream<Uint8Array> | null): Promise<CappedBodyResult> {
+  if (body === null) return { ok: true, bytes: new Uint8Array(0) }
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const step = await reader.read()
+      if (step.done) break
+      total += step.value.byteLength
+      if (total > IMPORT_UPLOAD_HARD_CAP_BYTES) {
+        try {
+          await reader.cancel()
+        } catch {
+          上传日志("取消上传流失败", { error_code: "cancel_failed" })
+        }
+        return { ok: false, reason: "too_large" }
+      }
+      chunks.push(step.value)
+    }
+  } catch {
+    上传日志("读取上传流失败", { error_code: "read_failed" })
+    return { ok: false, reason: "read_failed" }
+  }
+  const bytes = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return { ok: true, bytes }
+}
+
 function 读上传导出包(request: HttpServerRequest.HttpServerRequest): Effect.Effect<UploadReadResult> {
   return Effect.gen(function* () {
-    const web = yield* HttpServerRequest.toWeb(request).pipe(Effect.orElseSucceed(() => undefined))
+    const web = yield* HttpServerRequest.toWeb(request).pipe(
+      Effect.catchCause(() =>
+        Effect.sync(() => {
+          上传日志("转换上传请求失败", { error_code: "to_web_failed" })
+          return undefined
+        }),
+      ),
+    )
     if (web === undefined) {
       return { ok: false as const, response: fail(400, "bad_request", "请求体读不出来") }
     }
-    const contentType = (web.headers.get("content-type") ?? "").toLowerCase()
-    if (contentType.startsWith("multipart/form-data")) {
-      const form = yield* Effect.promise(() => web.formData().catch(() => undefined))
-      if (form === undefined) {
-        return { ok: false as const, response: fail(400, "bad_request", "请求体不是合法的 multipart/form-data") }
+    const rawContentType = web.headers.get("content-type") ?? ""
+    const contentType = rawContentType.toLowerCase()
+    const isMultipart = contentType.startsWith("multipart/form-data")
+    const isOctetStream = contentType.startsWith("application/octet-stream")
+    if (!isMultipart && !isOctetStream) {
+      return {
+        ok: false as const,
+        response: fail(400, "bad_request", "请使用 multipart/form-data 或 application/octet-stream 上传导出包"),
       }
-      const part = form.get("file")
-      if (!(part instanceof File)) {
-        return { ok: false as const, response: fail(400, "bad_request", "表单里缺少名为 file 的导出包文件") }
-      }
-      if (part.size > IMPORT_UPLOAD_HARD_CAP_BYTES) {
-        return { ok: false as const, response: 导出包过大() }
-      }
-      const buffer = yield* Effect.promise(() => part.arrayBuffer().catch(() => undefined))
-      if (buffer === undefined) {
-        return { ok: false as const, response: fail(400, "bad_request", "读取上传文件失败") }
-      }
-      const bytes = new Uint8Array(buffer)
-      if (bytes.length > IMPORT_UPLOAD_HARD_CAP_BYTES) {
-        return { ok: false as const, response: 导出包过大() }
-      }
-      return { ok: true as const, bytes }
     }
-    if (contentType.startsWith("application/octet-stream")) {
-      const declared = Number(web.headers.get("content-length") ?? "")
+    // content-length 同时覆盖 multipart 与 octet-stream：声明超限即拒绝，不读请求体
+    const declaredRaw = web.headers.get("content-length")
+    if (declaredRaw !== null) {
+      const declared = Number(declaredRaw)
       if (Number.isFinite(declared) && declared > IMPORT_UPLOAD_HARD_CAP_BYTES) {
         return { ok: false as const, response: 导出包过大() }
       }
-      const buffer = yield* Effect.promise(() => web.arrayBuffer().catch(() => undefined))
-      if (buffer === undefined) {
-        return { ok: false as const, response: fail(400, "bad_request", "读取请求体失败") }
-      }
-      const bytes = new Uint8Array(buffer)
-      if (bytes.length > IMPORT_UPLOAD_HARD_CAP_BYTES) {
-        return { ok: false as const, response: 导出包过大() }
-      }
-      return { ok: true as const, bytes }
     }
-    return {
-      ok: false as const,
-      response: fail(400, "bad_request", "请使用 multipart/form-data 或 application/octet-stream 上传导出包"),
+    // 计数流式读取：无 content-length / chunked 时一旦累计超限立即中止并 413，内存有界
+    const capped = yield* Effect.promise(() => readBodyCapped(web.body))
+    if (!capped.ok) {
+      if (capped.reason === "too_large") return { ok: false as const, response: 导出包过大() }
+      return {
+        ok: false as const,
+        response: fail(400, "bad_request", isMultipart ? "读取上传文件失败" : "读取请求体失败"),
+      }
     }
+    if (isOctetStream) return { ok: true as const, bytes: capped.bytes }
+
+    const formBody = capped.bytes.slice().buffer
+    const form = yield* Effect.promise(() =>
+      new Request("http://localhost/", {
+        method: "POST",
+        headers: { "content-type": rawContentType },
+        body: formBody,
+      })
+        .formData()
+        .then(
+          (value) => value,
+          () => {
+            上传日志("解析 multipart 请求失败", { error_code: "multipart_parse_failed" })
+            return undefined
+          },
+        ),
+    )
+    if (form === undefined) {
+      return { ok: false as const, response: fail(400, "bad_request", "请求体不是合法的 multipart/form-data") }
+    }
+    const part = form.get("file")
+    if (!(part instanceof File)) {
+      return { ok: false as const, response: fail(400, "bad_request", "表单里缺少名为 file 的导出包文件") }
+    }
+    if (part.size > IMPORT_UPLOAD_HARD_CAP_BYTES) {
+      return { ok: false as const, response: 导出包过大() }
+    }
+    let buffer: ArrayBuffer | undefined
+    buffer = yield* Effect.promise(() => part.arrayBuffer()).pipe(
+      Effect.catchCause(() =>
+        Effect.sync(() => {
+          上传日志("读取上传文件失败", { error_code: "file_read_failed" })
+          return undefined
+        }),
+      ),
+    )
+    if (buffer === undefined) {
+      return { ok: false as const, response: fail(400, "bad_request", "读取上传文件失败") }
+    }
+    const bytes = new Uint8Array(buffer)
+    if (bytes.length > IMPORT_UPLOAD_HARD_CAP_BYTES) {
+      return { ok: false as const, response: 导出包过大() }
+    }
+    return { ok: true as const, bytes }
   })
 }
 

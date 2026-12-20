@@ -36,6 +36,7 @@ export interface ZipFixtureEntry {
   readonly data: Uint8Array | string
   readonly method?: number
   readonly flags?: number
+  readonly localFlags?: number
   readonly externalAttrs?: number
   readonly declaredUncompressed?: number
   readonly declaredCrc?: number
@@ -57,13 +58,14 @@ export function makeZip(entries: readonly ZipFixtureEntry[]): Uint8Array {
     const name = Buffer.from(entry.name, "utf8")
     const localName = entry.localName !== undefined ? Buffer.from(entry.localName, "utf8") : name
     const flags = 0x0800 | (entry.flags ?? 0)
+    const localFlags = 0x0800 | (entry.localFlags ?? entry.flags ?? 0)
     const crc = entry.declaredCrc ?? crc32(raw)
     const uncompressed = entry.declaredUncompressed ?? raw.length
 
     const local = Buffer.alloc(30)
     local.writeUInt32LE(0x04034b50, 0)
     local.writeUInt16LE(20, 4)
-    local.writeUInt16LE(flags, 6)
+    local.writeUInt16LE(localFlags, 6)
     local.writeUInt16LE(method, 8)
     local.writeUInt16LE(0, 10)
     local.writeUInt16LE(0x21, 12)
@@ -296,7 +298,26 @@ export async function seedMemory(root: string, userId: string): Promise<SeedResu
     "_promotions.json",
     `${JSON.stringify({ version: 1, promotions: [{ id: "promo_fixture", state: "draft" }] }, null, 2)}\n`,
   )
-  files.set("_index.json", `${JSON.stringify({ version: 7, entries: {} }, null, 2)}\n`)
+  files.set(
+    "_index.json",
+    `${JSON.stringify(
+      {
+        version: 7,
+        generated_at: "2026-12-20T10:00:00Z",
+        entries: {},
+        stats: {},
+        usage: {
+          rules_chars: 0,
+          rules_count: 0,
+          rules_budget_chars: 1500,
+          rules_budget_count: 30,
+          rules_truncated_count: 0,
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  )
   // 白名单外的文件不应被导出；同级回滚点也不应进入导出件。
   files.set("notes.txt", "不应导出")
 
