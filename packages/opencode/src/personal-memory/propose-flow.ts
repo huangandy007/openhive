@@ -14,6 +14,7 @@
  */
 
 import { Effect } from "effect"
+import type { DatabaseConnectionRouting } from "@opencode-ai/core/database/connection-routing"
 import type { PersonalMemoryAuditOptions } from "./audit-adapter"
 import type { PersonalMemoryConfig } from "./constants"
 import { evaluateNonFactGate, validateProposalGateFields } from "./gates"
@@ -34,6 +35,7 @@ import { decideProposeCard } from "./propose-policy"
 import {
   readPersonalMemorySessionState,
   updatePersonalMemorySessionState,
+  type PersonalMemorySessionState,
   type SessionStateStore,
 } from "./session-state"
 import type { LogFn, StorageDeps } from "./storage"
@@ -41,6 +43,7 @@ import type {
   CheckResult,
   Confidence,
   PersonalMemoryJudge,
+  ProposalAction,
   ProposalSource,
   ProposalState,
 } from "./types"
@@ -71,6 +74,8 @@ export interface ProposeFlowOptions {
   readonly now?: () => Date
   readonly log?: LogFn
   readonly sessions?: SessionStateStore
+  /** 构造期捕获的取连接钩子（后台路径用来把会话状态读写路由到 `userId` 的库）。 */
+  readonly routing?: DatabaseConnectionRouting.Interface
   /** 通过全部闸后才解析审计配置（无服务/无 PG 时返回 undefined）。 */
   readonly loadAudit?: () => Promise<PersonalMemoryAuditOptions | undefined>
   /** 通过字段校验后才收集已知专名与判定器（失败/拦截路径不产生额外副作用）。 */
@@ -81,6 +86,22 @@ export interface ProposeFlowOptions {
   readonly dedupeStates?: readonly ProposalState[]
   /** read_failed 时的固定文案（工具与 worker 共用默认值）。 */
   readonly readFailedMessage?: string
+  /** worker 路径：先做字段校验再自增 `proposeCalls`，畸形模型输出不消耗会话上限。 */
+  readonly validateBeforeCount?: boolean
+  /** 超时/取消检查：返回 true 时在副作用前安全退出。 */
+  readonly isCancelled?: () => boolean
+}
+
+type GateFields = Extract<ReturnType<typeof validateProposalGateFields>, { readonly ok: true }>
+type ContentFields = Extract<ReturnType<typeof validateProposalContent>, { readonly ok: true }>
+
+interface ValidatedInput {
+  readonly action: ProposalAction
+  readonly gateFields: GateFields
+  readonly content: ContentFields
+  readonly source: ProposalSource
+  readonly confidence: Confidence
+  readonly targetId: string | null
 }
 
 export type ProposeFlowResult =
@@ -93,9 +114,20 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
   const sessionOptions = {
     ...(options.sessions !== undefined ? { sessions: options.sessions } : {}),
     ...(options.log !== undefined ? { log: options.log } : {}),
+    ...(options.routing !== undefined ? { routing: options.routing } : {}),
+    userId: options.userId,
   }
   const readFailedMessage = options.readFailedMessage ?? READ_FAILED_MESSAGE
   const reject = (code: string, message: string): ProposeFlowResult => ({ kind: "rejected", code, message })
+  const cancel = (): ProposeFlowResult => reject("cancelled", "已取消")
+  const cancelled = (): boolean => options.isCancelled?.() === true
+  const storeOptions = {
+    ...(options.deps !== undefined ? { deps: options.deps } : {}),
+    ...(options.log !== undefined ? { log: options.log } : {}),
+  }
+  const dedupeStates = options.dedupeStates ?? (["rejected", "confirmed"] as const)
+
+  if (cancelled()) return cancel()
 
   // ① 调用上限：达上限不接收、不写文件、不写元数据、不计次；通过后立即计次。
   const current = await Effect.runPromise(
@@ -104,29 +136,20 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
   if (current.proposeCalls >= options.config.proposeCallLimit) {
     return { kind: "limit_reached" }
   }
-  const stateAfter = await Effect.runPromise(
-    updatePersonalMemorySessionState(
-      options.sessionID,
-      (state) => ({ ...state, proposeCalls: state.proposeCalls + 1 }),
-      sessionOptions,
-    ),
-  )
+  if (cancelled()) return cancel()
 
   const record = isPlainRecord(options.input) ? options.input : null
-  const storeOptions = {
-    ...(options.deps !== undefined ? { deps: options.deps } : {}),
-    ...(options.log !== undefined ? { log: options.log } : {}),
-  }
-  const dedupeStates = options.dedupeStates ?? (["rejected", "confirmed"] as const)
 
-  // ② fingerprint 去重（本次调用次数已计入）。
-  if (
-    record !== null &&
-    typeof record.kind === "string" &&
-    typeof record.scope === "string" &&
-    typeof record.title === "string" &&
-    typeof record.body === "string"
-  ) {
+  const checkDedupe = async (): Promise<ProposeFlowResult | null> => {
+    if (
+      record === null ||
+      typeof record.kind !== "string" ||
+      typeof record.scope !== "string" ||
+      typeof record.title !== "string" ||
+      typeof record.body !== "string"
+    ) {
+      return null
+    }
     const fingerprint = computeProposalFingerprint({
       kind: record.kind,
       scope: record.scope,
@@ -141,82 +164,130 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
     if (duplicate !== undefined) {
       return { kind: "deduped", state: duplicate.state, message: DEDUPE_MESSAGE }
     }
+    return null
   }
 
-  // ③ 字段校验（全部在副作用前）。
-  if (record === null) return reject("bad_request", "缺少提议动作")
-  const rawAction = record.action
-  if (typeof rawAction !== "string") return reject("bad_request", "缺少提议动作")
-  const action = rawAction.trim().toLowerCase()
-  if (!isProposalAction(action)) return reject("bad_request", "提议动作不合法")
+  const validate = async (): Promise<
+    { readonly ok: true; readonly value: ValidatedInput } | { readonly ok: false; readonly result: ProposeFlowResult }
+  > => {
+    // ② 字段校验（全部在副作用前）。
+    if (record === null) return { ok: false, result: reject("bad_request", "缺少提议动作") }
+    const rawAction = record.action
+    if (typeof rawAction !== "string") return { ok: false, result: reject("bad_request", "缺少提议动作") }
+    const action = rawAction.trim().toLowerCase()
+    if (!isProposalAction(action)) return { ok: false, result: reject("bad_request", "提议动作不合法") }
 
-  const gateFields = validateProposalGateFields({
-    kind_reason: record.kind_reason,
-    applicable_when: record.applicable_when,
-    not_applicable_when: record.not_applicable_when,
-  })
-  if (!gateFields.ok) return reject(gateFields.code, gateFields.message)
+    const gateFields = validateProposalGateFields({
+      kind_reason: record.kind_reason,
+      applicable_when: record.applicable_when,
+      not_applicable_when: record.not_applicable_when,
+    })
+    if (!gateFields.ok) return { ok: false, result: reject(gateFields.code, gateFields.message) }
 
-  const sourceValue = record.source
-  if (!isStrictProposalSource(sourceValue)) {
-    return reject("invalid_source", "来源字段不合法")
-  }
-
-  const rawConfidence = record.confidence
-  if (rawConfidence === undefined || rawConfidence === null) {
-    return reject("bad_request", "缺少确认状态")
-  }
-  if (rawConfidence !== "CONFIRMED" && rawConfidence !== "INFERRED") {
-    return reject("invalid_confidence", "确认状态不合法")
-  }
-  const confidence: Confidence = rawConfidence
-
-  const content = validateProposalContent({
-    kind: record.kind,
-    scope: record.scope,
-    title: record.title,
-    body: record.body,
-    source: sourceValue,
-    confidence,
-  })
-  if (!content.ok) return reject(content.code, content.message)
-  const source: ProposalSource = { type: sourceValue.type, ref: sourceValue.ref }
-
-  const rawTarget = record.target_entry_id
-  let targetId: string | null = null
-  if (rawTarget !== undefined && rawTarget !== null) {
-    if (typeof rawTarget !== "string" || !isEntryId(rawTarget)) {
-      return reject("bad_request", "目标条目编号不合法")
+    const sourceValue = record.source
+    if (!isStrictProposalSource(sourceValue)) {
+      return { ok: false, result: reject("invalid_source", "来源字段不合法") }
     }
-    targetId = rawTarget
-  }
-  if (action !== "create" && targetId === null) {
-    return reject("bad_request", "缺少目标条目")
-  }
-  if (targetId !== null) {
-    const located = await locateActiveEntry(
-      options.root,
-      options.userId,
-      targetId,
-      options.deps !== undefined ? { deps: options.deps } : {},
-      {
-        unknownId: "bad_request",
-        unknownIdMessage: "目标条目编号不合法",
-        inactiveMessage: "未找到相关内容",
-        notFoundMessage: "未找到相关内容",
-      },
-    )
-    if (!located.ok) {
-      if (located.code === "invalid_state" || located.code === "not_found") {
-        return reject("not_found", "未找到相关内容")
+
+    const rawConfidence = record.confidence
+    if (rawConfidence === undefined || rawConfidence === null) {
+      return { ok: false, result: reject("bad_request", "缺少确认状态") }
+    }
+    if (rawConfidence !== "CONFIRMED" && rawConfidence !== "INFERRED") {
+      return { ok: false, result: reject("invalid_confidence", "确认状态不合法") }
+    }
+    const confidence: Confidence = rawConfidence
+
+    const content = validateProposalContent({
+      kind: record.kind,
+      scope: record.scope,
+      title: record.title,
+      body: record.body,
+      source: sourceValue,
+      confidence,
+    })
+    if (!content.ok) return { ok: false, result: reject(content.code, content.message) }
+    const source: ProposalSource = { type: sourceValue.type, ref: sourceValue.ref }
+
+    const rawTarget = record.target_entry_id
+    let targetId: string | null = null
+    if (rawTarget !== undefined && rawTarget !== null) {
+      if (typeof rawTarget !== "string" || !isEntryId(rawTarget)) {
+        return { ok: false, result: reject("bad_request", "目标条目编号不合法") }
       }
-      if (located.code === "read_failed") return reject("read_failed", readFailedMessage)
-      return reject(located.code, located.message)
+      targetId = rawTarget
+    }
+    if (action !== "create" && targetId === null) {
+      return { ok: false, result: reject("bad_request", "缺少目标条目") }
+    }
+    if (targetId !== null) {
+      const located = await locateActiveEntry(
+        options.root,
+        options.userId,
+        targetId,
+        options.deps !== undefined ? { deps: options.deps } : {},
+        {
+          unknownId: "bad_request",
+          unknownIdMessage: "目标条目编号不合法",
+          inactiveMessage: "未找到相关内容",
+          notFoundMessage: "未找到相关内容",
+        },
+      )
+      if (!located.ok) {
+        if (located.code === "invalid_state" || located.code === "not_found") {
+          return { ok: false, result: reject("not_found", "未找到相关内容") }
+        }
+        if (located.code === "read_failed") {
+          return { ok: false, result: reject("read_failed", readFailedMessage) }
+        }
+        return { ok: false, result: reject(located.code, located.message) }
+      }
+    }
+    return {
+      ok: true,
+      value: { action, gateFields, content, source, confidence, targetId },
     }
   }
+
+  let stateAfter: PersonalMemorySessionState
+  let validated: ValidatedInput
+  if (options.validateBeforeCount === true) {
+    const checked = await validate()
+    if (!checked.ok) return checked.result
+    if (cancelled()) return cancel()
+    stateAfter = await Effect.runPromise(
+      updatePersonalMemorySessionState(
+        options.sessionID,
+        (state) => ({ ...state, proposeCalls: state.proposeCalls + 1 }),
+        sessionOptions,
+      ),
+    )
+    if (cancelled()) return cancel()
+    const deduped = await checkDedupe()
+    if (deduped !== null) return deduped
+    validated = checked.value
+  } else {
+    stateAfter = await Effect.runPromise(
+      updatePersonalMemorySessionState(
+        options.sessionID,
+        (state) => ({ ...state, proposeCalls: state.proposeCalls + 1 }),
+        sessionOptions,
+      ),
+    )
+    if (cancelled()) return cancel()
+    // ② fingerprint 去重（本次调用次数已计入）。
+    const deduped = await checkDedupe()
+    if (deduped !== null) return deduped
+    const checked = await validate()
+    if (!checked.ok) return checked.result
+    validated = checked.value
+  }
+
+  const { action, gateFields, content, source, confidence, targetId } = validated
 
   // ④ 非事实闸：确定性事实命中直接拒绝（不调 judge）；模型判定异常/不合法 fail-closed。
   const gateContext = await options.loadGateContext()
+  if (cancelled()) return cancel()
   const checkResult: CheckResult = await evaluateNonFactGate(
     {
       title: content.title,
@@ -229,6 +300,7 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
     },
     gateContext.judge,
   )
+  if (cancelled()) return cancel()
   if (checkResult.nonFact === "blocked") {
     return reject("non_fact_blocked", NON_FACT_BLOCKED_MESSAGE)
   }
@@ -237,6 +309,7 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
   //    一律由平台补齐，忽略输入同名字段。
   const preApproved = options.preApproved ?? stateAfter.rememberActive === true
   const audit = options.loadAudit !== undefined ? await options.loadAudit() : undefined
+  if (cancelled()) return cancel()
   const created = await createProposal(
     options.root,
     options.userId,
@@ -265,6 +338,7 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
       ...(options.deps !== undefined ? { deps: options.deps } : {}),
       ...(options.log !== undefined ? { log: options.log } : {}),
       ...(audit !== undefined ? { audit } : {}),
+      dedupeStates,
     },
   )
   if (!created.ok) {
@@ -287,7 +361,7 @@ export async function runProposeFlow(options: ProposeFlowOptions): Promise<Propo
     rejectStreak: stateAfter.rejectStreak,
     cardsPerSession: options.config.cardsPerSession,
   })
-  if (decision.cardsShownAfter > stateAfter.cardsShown) {
+  if (!cancelled() && decision.cardsShownAfter > stateAfter.cardsShown) {
     await Effect.runPromise(
       updatePersonalMemorySessionState(
         options.sessionID,

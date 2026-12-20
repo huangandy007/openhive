@@ -78,6 +78,18 @@ function 详细失败(error: unknown): Error {
   return 新
 }
 
+/** 合并单片超时与调用方取消信号（任一触发即取消；无外部信号时保持原超时行为）。 */
+function 合并信号(超时: AbortSignal, 外部?: AbortSignal): AbortSignal {
+  if (外部 === undefined) return 超时
+  if (超时.aborted) return 超时
+  if (外部.aborted) return 外部
+  const 控制 = new AbortController()
+  const 取消 = () => 控制.abort()
+  超时.addEventListener("abort", 取消, { once: true })
+  外部.addEventListener("abort", 取消, { once: true })
+  return 控制.signal
+}
+
 /** 不带类型断言的字段读：`error` 的形状由 AI SDK 决定，`unknown` 上直接取属性不可靠。 */
 function 读字段(对象: unknown, 键: string): unknown {
   if (typeof 对象 !== "object" || 对象 === null) return undefined
@@ -102,11 +114,11 @@ export function 建调用模型(模型: LanguageModel): 模型调用
 export function 建调用模型<T>(
   模型: LanguageModel,
   选项: { 结构: Schema.Decoder<T>; 系统后缀?: string },
-): (输入: { 系统: string; 用户: string }) => Promise<T>
+): (输入: { 系统: string; 用户: string; signal?: AbortSignal }) => Promise<T>
 export function 建调用模型<T>(
   模型: LanguageModel,
   选项?: { 结构?: Schema.Decoder<T>; 系统后缀?: string },
-): (输入: { 系统: string; 用户: string }) => Promise<unknown> {
+): (输入: { 系统: string; 用户: string; signal?: AbortSignal }) => Promise<unknown> {
   const 结构 = 选项?.结构 ?? 抽取结构
   // 自定义 schema 没带后缀 ⇒ 用通用要求；只有完全不给选项时才用抽取口径的要求。
   const 后缀 = 选项?.系统后缀 ?? (选项?.结构 === undefined ? 结构化要求 : 通用结构要求)
@@ -123,7 +135,7 @@ export function 建调用模型<T>(
         system: 输入.系统 + 后缀,
         prompt: 输入.用户,
         temperature: 0.1,
-        abortSignal: AbortSignal.timeout(单片超时ms),
+        abortSignal: 合并信号(AbortSignal.timeout(单片超时ms), 输入.signal),
       })
       return 结果.object
     } catch (error) {

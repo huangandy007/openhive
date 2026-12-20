@@ -13,7 +13,9 @@ import type { BackgroundJob } from "@/background/job"
 import { InstanceRef } from "@/effect/instance-ref"
 import { Session } from "@/session/session"
 import { SessionStatus } from "@/session/status"
+import { DatabaseConnectionRouting } from "@opencode-ai/core/database/connection-routing"
 import { workspaceRoot } from "@opencode-ai/auth/workspace"
+import { OpenhivePg } from "@/server/openhive/pg"
 import { createCheckpointWorker } from "./checkpoint-worker"
 import {
   DEFAULT_LIMITS,
@@ -22,6 +24,7 @@ import {
   type PersonalMemoryConfig,
 } from "./constants"
 import { resolveOwnerFromDirectory } from "./identity"
+import type { KnownNamesPg } from "./known-names"
 import { resolveTaskModelFactory, type PersonalMemoryModelFactory } from "./model"
 import {
   readPersonalMemorySessionState,
@@ -50,6 +53,8 @@ export const IDLE_CHECKPOINT_JOB_TYPE = "personal-memory.idle-checkpoint"
 export const IDLE_CHECKPOINT_JOB_TITLE = "个人记忆检查点"
 export const ARCHIVE_CHECKPOINT_JOB_TYPE = "personal-memory.archive-checkpoint"
 export const ARCHIVE_CHECKPOINT_JOB_TITLE = "个人记忆归档前检查点"
+export const ARCHIVE_CHECKPOINT_UNAVAILABLE_MESSAGE =
+  "[personal-memory] 归档前检查点缺少可用的会话状态服务，已跳过"
 
 /** 最后一条用户消息是否命中记住短语表（固定短语表只在 constants.ts 维护）。 */
 export function matchesRememberPhrase(text: string | null | undefined): boolean {
@@ -174,7 +179,14 @@ export interface CheckpointWorkerInput {
   readonly reason: CheckpointReason
 }
 
-export type CheckpointWorker = (input: CheckpointWorkerInput) => Effect.Effect<string, unknown>
+export interface CheckpointWorkerRuntime {
+  readonly signal?: AbortSignal
+}
+
+export type CheckpointWorker = (
+  input: CheckpointWorkerInput,
+  runtime?: CheckpointWorkerRuntime,
+) => Effect.Effect<string, unknown>
 
 /**
  * 无副作用 noop 桩（保留给测试与对照；T014b 起默认 worker 已换成真实
@@ -212,16 +224,25 @@ export const runBoundedCheckpoint = (
     const log = options.log ?? defaultLog
     const timeout = options.timeout ?? CHECKPOINT_TIMEOUT_DEFAULT
     let timedOut = false
-    const run = options.worker(options.input).pipe(
+    const controller = new AbortController()
+    const abort = (): void => {
+      if (!controller.signal.aborted) controller.abort()
+    }
+    const run = Effect.suspend(() =>
+      options.worker(options.input, { signal: controller.signal }),
+    ).pipe(
       Effect.as("completed" as const),
+      Effect.onInterrupt(() => Effect.sync(abort)),
       Effect.timeoutOrElse({
         duration: timeout,
         orElse: () => {
           timedOut = true
+          abort()
           return Effect.fail("checkpoint_timeout" as const)
         },
       }),
       Effect.catchCause((cause) => {
+        abort()
         const fields = {
           reason: options.input.reason,
           ...(options.input.sessionID !== undefined ? { session_id: options.input.sessionID } : {}),
@@ -248,10 +269,26 @@ export interface IdleCheckpointJobOptions {
   readonly root?: string
   /** 同一会话的 job id（默认按 session 固定，重复 Idle 并发时由 BackgroundJob 去重）。 */
   readonly jobID?: (sessionID: string) => string
+  /** 业务 PG 句柄 getter（已知专名/审计与工具同一来源）；缺省按 env 或上下文服务。 */
+  readonly pg?: () => KnownNamesPg | undefined
+  /** 构造期捕获的取连接钩子；缺省尝试从当前 Effect 上下文解析。 */
+  readonly routing?: DatabaseConnectionRouting.Interface
 }
 
 function resolveOptionalSessions(): Effect.Effect<SessionStateStore | undefined> {
   return Effect.serviceOption(Session.Service).pipe(
+    Effect.map((option) => (Option.isSome(option) ? option.value : undefined)),
+  )
+}
+
+function resolveOptionalPg(): Effect.Effect<(() => KnownNamesPg | undefined) | undefined> {
+  return Effect.serviceOption(OpenhivePg.Service).pipe(
+    Effect.map((option) => (Option.isSome(option) ? () => option.value.pg() : undefined)),
+  )
+}
+
+function resolveOptionalRouting(): Effect.Effect<DatabaseConnectionRouting.Interface | undefined> {
+  return Effect.serviceOption(DatabaseConnectionRouting.Hook).pipe(
     Effect.map((option) => (Option.isSome(option) ? option.value : undefined)),
   )
 }
@@ -277,6 +314,8 @@ export const startIdleCheckpointJob = (
       const root = options.root ?? workspaceRoot(env)
       const modelFactory = yield* resolveTaskModelFactory()
       const sessions = yield* resolveOptionalSessions()
+      const pg = options.pg ?? (yield* resolveOptionalPg())
+      const routing = options.routing ?? (yield* resolveOptionalRouting())
       const instance = yield* InstanceRef
       let directory: string | null = instance?.directory ?? null
       const sessionOption = yield* Effect.serviceOption(Session.Service)
@@ -307,6 +346,8 @@ export const startIdleCheckpointJob = (
         log,
         ...(sessions !== undefined ? { sessions } : {}),
         ...(modelFactory !== undefined ? { modelFactory } : {}),
+        ...(pg !== undefined ? { pg } : {}),
+        ...(routing !== undefined ? { routing } : {}),
       })
     } else {
       input = { sessionID, reason: "idle" }
@@ -390,12 +431,43 @@ export interface ArchiveCheckpointOptions {
   readonly env?: Record<string, string | undefined>
   readonly modelFactory?: PersonalMemoryModelFactory
   readonly sessions?: SessionStateStore
+  readonly pg?: () => KnownNamesPg | undefined
+  readonly routing?: DatabaseConnectionRouting.Interface
 }
 
-export type ArchiveCheckpointInput = Omit<
-  ArchiveCheckpointOptions,
-  "worker" | "timeout" | "log" | "env" | "modelFactory" | "sessions"
->
+export interface ArchiveCheckpointInput {
+  readonly projectId: string
+  readonly members: readonly { readonly userId: string }[]
+  readonly root: string
+  readonly sessions?: SessionStateStore
+  readonly pg?: () => KnownNamesPg | undefined
+  readonly routing?: DatabaseConnectionRouting.Interface
+}
+
+function archiveInputOf(
+  options: Pick<
+    ArchiveCheckpointOptions,
+    "projectId" | "members" | "root" | "sessions" | "pg" | "routing"
+  >,
+  input?: ArchiveCheckpointInput,
+): CheckpointWorkerInput & {
+  readonly sessions?: SessionStateStore
+  readonly pg?: () => KnownNamesPg | undefined
+  readonly routing?: DatabaseConnectionRouting.Interface
+} {
+  const sessions = input?.sessions ?? options.sessions
+  const pg = input?.pg ?? options.pg
+  const routing = input?.routing ?? options.routing
+  return {
+    projectId: options.projectId,
+    members: options.members,
+    root: options.root,
+    reason: "archive",
+    ...(sessions !== undefined ? { sessions } : {}),
+    ...(pg !== undefined ? { pg } : {}),
+    ...(routing !== undefined ? { routing } : {}),
+  }
+}
 
 /** 归档前单次有界检查点（默认 worker 无变化零消息零文件；失败/超时只记日志，不抛出）。 */
 export const runArchiveCheckpoint = (
@@ -404,12 +476,7 @@ export const runArchiveCheckpoint = (
   if (options.worker !== undefined) {
     return runBoundedCheckpoint({
       worker: options.worker,
-      input: {
-        projectId: options.projectId,
-        members: options.members,
-        root: options.root,
-        reason: "archive",
-      },
+      input: archiveInputOf(options),
       ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
       ...(options.log !== undefined ? { log: options.log } : {}),
     })
@@ -420,21 +487,20 @@ export const runArchiveCheckpoint = (
     let modelFactory = options.modelFactory
     if (modelFactory === undefined) modelFactory = yield* resolveTaskModelFactory()
     const sessions = options.sessions ?? (yield* resolveOptionalSessions())
+    const pg = options.pg ?? (yield* resolveOptionalPg())
+    const routing = options.routing ?? (yield* resolveOptionalRouting())
     const worker = createCheckpointWorker({
       env,
       root: options.root,
       log,
       ...(sessions !== undefined ? { sessions } : {}),
       ...(modelFactory !== undefined ? { modelFactory } : {}),
+      ...(pg !== undefined ? { pg } : {}),
+      ...(routing !== undefined ? { routing } : {}),
     })
     return yield* runBoundedCheckpoint({
       worker,
-      input: {
-        projectId: options.projectId,
-        members: options.members,
-        root: options.root,
-        reason: "archive",
-      },
+      input: archiveInputOf({ ...options, sessions, pg, routing }),
       ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
       log,
     })
@@ -449,6 +515,9 @@ export function createPreArchiveCheckpoint(
   options: {
     readonly env?: Record<string, string | undefined>
     readonly modelFactory?: PersonalMemoryModelFactory
+    readonly sessions?: SessionStateStore
+    readonly pg?: () => KnownNamesPg | undefined
+    readonly routing?: DatabaseConnectionRouting.Interface
     readonly log?: LogFn
   } = {},
 ): PreArchiveCheckpoint {
@@ -456,6 +525,13 @@ export function createPreArchiveCheckpoint(
     Effect.runPromise(
       runArchiveCheckpoint({
         ...input,
+        ...(input.sessions === undefined && options.sessions !== undefined
+          ? { sessions: options.sessions }
+          : {}),
+        ...(input.pg === undefined && options.pg !== undefined ? { pg: options.pg } : {}),
+        ...(input.routing === undefined && options.routing !== undefined
+          ? { routing: options.routing }
+          : {}),
         ...(options.env !== undefined ? { env: options.env } : {}),
         ...(options.modelFactory !== undefined ? { modelFactory: options.modelFactory } : {}),
         log: options.log ?? defaultLog,
@@ -463,8 +539,14 @@ export function createPreArchiveCheckpoint(
     ).then(() => undefined)
 }
 
-/** 归档前检查点入口（archive.ts 默认接缝）：不抛错，失败/超时通过默认固定字段日志记录，只返回有界结果。 */
-export const defaultPreArchiveCheckpoint: PreArchiveCheckpoint = createPreArchiveCheckpoint()
+/** 归档前检查点默认接缝：无显式上下文时不创建空 context worker，安全 noop 并记固定字段日志。 */
+export const defaultPreArchiveCheckpoint: PreArchiveCheckpoint = (input) => {
+  defaultLog(ARCHIVE_CHECKPOINT_UNAVAILABLE_MESSAGE, {
+    reason: "archive",
+    project_id: input.projectId,
+    error_code: "checkpoint_unavailable",
+  })
+}
 
 /** 归档前有界任务可注入 runner（测试 / 调用方替换 worker）。 */
 export type PreArchiveCheckpoint = (input: ArchiveCheckpointInput) => Promise<void> | void

@@ -265,7 +265,7 @@ function runArchive(
 }
 
 describe("T014b 检查点 worker · 单会话（微步骤 1）", () => {
-  test("无候选/无变化 → noop，零文件、零审计、不写会话状态、不置 rememberActive", async () => {
+  test("无候选/无变化 → noop，零文件、零审计、零提议计数，仅持久化检查点 cursor 且不置 rememberActive", async () => {
     const root = await tempDir()
     const sessions = makeSessionStore()
     const messages: CheckpointMessage[] = [{ id: "msg_cp_1", role: "user", text: "帮我分析材料" }]
@@ -290,7 +290,9 @@ describe("T014b 检查点 worker · 单会话（微步骤 1）", () => {
     expect((await inboxFiles(root)).length).toBe(0)
     expect(audit.events.length).toBe(0)
     expect(judge.calls.length).toBe(0)
-    expect(sessions.writes.length).toBe(0)
+    expect(sessions.writes.length).toBe(1)
+    expect(sessions.stateOf(SESSION_ID).checkpointMessageCount).toBe(1)
+    expect(sessions.stateOf(SESSION_ID).checkpointLastMessageID).toBe("msg_cp_1")
     expect(sessions.stateOf(SESSION_ID).rememberActive).toBe(false)
     expect(sessions.stateOf(SESSION_ID).proposeCalls).toBe(0)
     expect(messages.length).toBe(1)
@@ -403,10 +405,13 @@ describe("T014b 检查点 worker · 单会话（微步骤 1）", () => {
   test("同一候选第二次扫描按 fingerprint/created 去重：不再新增文件/审计/不调 judge", async () => {
     const root = await tempDir()
     const sessions = makeSessionStore()
+    const messages: CheckpointMessage[] = [
+      { id: "msg_cp_1", role: "user", text: "以后先列清单" },
+    ]
     const source = memorySessionSource([
       {
         ref: { sessionID: SESSION_ID, userId: USER_ID, projectId: PROJECT_ID },
-        messages: [{ id: "msg_cp_1", role: "user", text: "以后先列清单" }],
+        messages,
       },
     ])
     const { worker, judge, audit } = makeWorker({
@@ -422,6 +427,7 @@ describe("T014b 检查点 worker · 单会话（微步骤 1）", () => {
     expect(audit.events.length).toBe(1)
     expect(judge.calls.length).toBe(1)
 
+    messages.push({ id: "msg_cp_2", role: "user", text: "再补充一条方法" })
     const second = await runIdle(worker, { root })
     expect(second).toBe("noop")
     expect((await inboxFiles(root)).length).toBe(1)

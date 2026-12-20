@@ -61,6 +61,8 @@ export const ONE_TIME_NOTE =
 
 export interface ProposalServiceOptions extends PersonalMemoryMutationOptions {
   readonly origin?: "user" | "system"
+  /** 锁内 fingerprint 去重抑制的状态集；缺省 `rejected/confirmed`（工具口径）。 */
+  readonly dedupeStates?: readonly ProposalState[]
 }
 
 export interface CreateProposalInput {
@@ -333,10 +335,9 @@ export async function createProposal(
 
     const listed = await listProposalRecords(root, userId, storeOptionsFrom(options))
     if (!listed.ok) return domainFailure("read_failed", listed.message)
+    const dedupeStates = options.dedupeStates ?? (["rejected", "confirmed"] as const)
     const duplicate = listed.proposals.find(
-      (item) =>
-        item.fingerprint === proposal.fingerprint &&
-        (item.state === "rejected" || item.state === "confirmed"),
+      (item) => item.fingerprint === proposal.fingerprint && dedupeStates.includes(item.state),
     )
     if (duplicate !== undefined) {
       return {

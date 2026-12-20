@@ -9,7 +9,9 @@
  * - 所有读写失败只记固定字段日志（`session_id / error_code`，绝不含正文/标题/来源）并 fail-open。
  */
 
+import { DatabaseConnectionRouting } from "@opencode-ai/core/database/connection-routing"
 import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
+import { User } from "@opencode-ai/core/user"
 import { Cause, Effect, Exit, Option } from "effect"
 import { Session } from "@/session/session"
 import type { SessionID } from "@/session/schema"
@@ -51,6 +53,10 @@ export interface PersonalMemorySessionState {
   readonly lastCheckpointTurn: number
   readonly applyHintsShown: number
   readonly applyHintByEntry: Readonly<Record<string, string>>
+  /** 后台检查点上次成功处理到的消息数（宽容读，旧元数据缺失按 0）。 */
+  readonly checkpointMessageCount: number
+  /** 后台检查点上次处理到的最后一条用户消息 id（无用户消息时为 null）。 */
+  readonly checkpointLastMessageID: string | null
 }
 
 /** C-META-1 消息级 applyHints 单项。 */
@@ -79,6 +85,8 @@ export function defaultPersonalMemorySessionState(): PersonalMemorySessionState 
     lastCheckpointTurn: 0,
     applyHintsShown: 0,
     applyHintByEntry: {},
+    checkpointMessageCount: 0,
+    checkpointLastMessageID: null,
   }
 }
 
@@ -154,6 +162,8 @@ export function parsePersonalMemorySessionState(block: unknown): PersonalMemoryS
     lastCheckpointTurn: countOf(block["lastCheckpointTurn"]),
     applyHintsShown: countOf(block["applyHintsShown"]),
     applyHintByEntry: parseApplyHintByEntry(block["applyHintByEntry"]),
+    checkpointMessageCount: countOf(block["checkpointMessageCount"]),
+    checkpointLastMessageID: nonEmptyString(block["checkpointLastMessageID"]) ?? null,
   }
 }
 
@@ -197,9 +207,16 @@ export function mergePersonalMemorySessionStates(
 ): PersonalMemorySessionState {
   const max = (field: keyof Pick<
     PersonalMemorySessionState,
-    "searchBudgetChars" | "proposeCalls" | "cardsShown" | "rejectStreak" | "turnCount" | "lastCheckpointTurn" | "applyHintsShown"
+    "searchBudgetChars" | "proposeCalls" | "cardsShown" | "rejectStreak" | "turnCount" | "lastCheckpointTurn" | "applyHintsShown" | "checkpointMessageCount"
   >) => Math.max(persisted[field], mirror?.[field] ?? 0)
   const persistedPresent = options.persistedPresent ?? true
+  const mirrorCount = mirror?.checkpointMessageCount ?? 0
+  const checkpointLastMessageID =
+    persisted.checkpointMessageCount > mirrorCount
+      ? persisted.checkpointLastMessageID
+      : usableCheckpointCursor(mirror?.checkpointLastMessageID, mirrorCount)
+        ? (mirror?.checkpointLastMessageID ?? null)
+        : persisted.checkpointLastMessageID
   return {
     searchBudgetChars: max("searchBudgetChars"),
     lastSearchCache: persisted.lastSearchCache ?? mirror?.lastSearchCache ?? null,
@@ -212,7 +229,13 @@ export function mergePersonalMemorySessionStates(
     lastCheckpointTurn: max("lastCheckpointTurn"),
     applyHintsShown: max("applyHintsShown"),
     applyHintByEntry: mergeDates(mirror?.applyHintByEntry, persisted.applyHintByEntry),
+    checkpointMessageCount: max("checkpointMessageCount"),
+    checkpointLastMessageID,
   }
+}
+
+function usableCheckpointCursor(value: unknown, count: number): boolean {
+  return count > 0 && typeof value === "string" && value.length > 0
 }
 
 /** 转换为可写回 `session.metadata` 的纯 JSON 对象。 */
@@ -247,6 +270,8 @@ export function serializePersonalMemorySessionState(state: PersonalMemorySession
     lastCheckpointTurn: state.lastCheckpointTurn,
     applyHintsShown: state.applyHintsShown,
     applyHintByEntry: { ...state.applyHintByEntry },
+    checkpointMessageCount: state.checkpointMessageCount,
+    checkpointLastMessageID: state.checkpointLastMessageID,
   }
 }
 
@@ -280,6 +305,10 @@ export interface SessionStateOptions {
   readonly log?: LogFn
   /** 测试 / 调用方显式传入的 Session 服务；省略时从 Effect 上下文取 `Session.Service`。 */
   readonly sessions?: SessionStateStore
+  /** 后台 worker 的会话归属用户；提供后 Session 查询 fiber 带 `User.Service` 以便按用户路由 DB。 */
+  readonly userId?: string
+  /** 构造期捕获的取连接钩子；与 `userId` 同源注入，确保 Session 查询真正路由到该用户库。 */
+  readonly routing?: DatabaseConnectionRouting.Interface
 }
 
 const resolveSessions = (options: SessionStateOptions): Effect.Effect<SessionStateStore | undefined> => {
@@ -294,6 +323,27 @@ function logFailure(log: LogFn, message: string, sessionID: string, errorCode: s
 }
 
 /**
+ * 为 Session 查询补上用户路由上下文（缺 userId 时保持原行为；无 Hook 时由数据库层回退）。
+ * 供本模块与 `known-names.ts` 共用，避免两处各自拼一套 `User.Service`（`#002-06`）。
+ */
+export function withSessionRouting<A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  options: Pick<SessionStateOptions, "userId" | "routing">,
+): Effect.Effect<A, E, R> {
+  const userId = options.userId
+  if (typeof userId !== "string" || !User.isSafePathSegment(userId)) return effect
+  const withUser = Effect.provideService(effect, User.Service, {
+    id: userId,
+    policeNo: "",
+    name: "",
+    isAdmin: false,
+  })
+  return options.routing === undefined
+    ? withUser
+    : Effect.provideService(withUser, DatabaseConnectionRouting.Hook, options.routing)
+}
+
+/**
  * 读取会话状态（元数据 + 镜像护栏合并）。会话不存在或读取失败 ⇒ 记固定日志并回落镜像/默认值，
  * 绝不抛出、不阻塞会话。
  */
@@ -301,7 +351,7 @@ export const readPersonalMemorySessionState = (
   sessionID: SessionID | string,
   options: SessionStateOptions = {},
 ): Effect.Effect<PersonalMemorySessionState> =>
-  Effect.gen(function* () {
+  withSessionRouting(Effect.gen(function* () {
     const key = String(sessionID)
     const log = options.log ?? defaultLog
     const mirrored = mirrorStates.get(key)
@@ -317,7 +367,7 @@ export const readPersonalMemorySessionState = (
     const merged = mergePersonalMemorySessionStates(parsed.state, mirrored, { persistedPresent: parsed.present })
     mirrorStates.set(key, merged)
     return merged
-  })
+  }), options)
 
 /**
  * 读-合并-写会话状态（同一会话进程内串行）：
@@ -331,7 +381,7 @@ export const updatePersonalMemorySessionState = (
   updater: (state: PersonalMemorySessionState) => PersonalMemorySessionState,
   options: SessionStateOptions = {},
 ): Effect.Effect<PersonalMemorySessionState> =>
-  sessionStateMutex.withLock(String(sessionID))(
+  withSessionRouting(sessionStateMutex.withLock(String(sessionID))(
     Effect.gen(function* () {
       const key = String(sessionID)
       const log = options.log ?? defaultLog
@@ -376,7 +426,7 @@ export const updatePersonalMemorySessionState = (
       }
       return next
     }),
-  )
+  ), options)
 
 // ---------------------------------------------------------------------------
 // 消息级元数据（仅 assistant 消息；applyHints）

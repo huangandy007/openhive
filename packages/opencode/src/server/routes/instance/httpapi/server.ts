@@ -409,6 +409,9 @@ export function createRoutes(
       // 自己层内），所以这里**必须**单独供一层——不供就是层构造期 `Service not found`。
       // 【保留的定制 · 同步上游时不要丢】—— openhive 项目管理（006 删除）。
       Layer.provide(AppNodeBuilderV1.build(ProjectDirectories.node)),
+      // 027 个人记忆：归档前检查点通过取连接钩子把会话状态读写路由到成员自己的库。
+      // 【保留的定制 · 同步上游时不要丢】—— 027 个人记忆（T014b）。
+      Layer.provide(DatabaseRouter.layer()),
     ),
     // openhive 文件级备份快照（2026-10-18）：备份 / 恢复点 / 预览 / 恢复 / 任务。
     // 配置与归档那条**共用两份服务**（`MinioConfig` / `AnchorWorkspace.Config`），另加
@@ -534,6 +537,9 @@ export function createRoutes(
       Layer.provide(AnchorWorkspace.Config.layer),
       Layer.provide(OpenhiveArchive.MinioConfig.layer),
       Layer.provide(OpenhivePg.layer),
+      // 027 个人记忆：治理兜底归档同样经取连接钩子把会话状态路由到成员库。
+      // 【保留的定制 · 同步上游时不要丢】—— 027 个人记忆（T014b）。
+      Layer.provide(DatabaseRouter.layer()),
     ),
     // openhive 用量/成本看板出口（010 T009）：一条只读报表（FR-008）。
     // 数据来自 T004 的分析库；本模块**不取** `AnchorWorkspace.Config`——分析库与每用户 SQLite

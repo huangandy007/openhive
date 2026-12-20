@@ -13,9 +13,10 @@
 import { Cause, Effect, Exit, Option, Schema } from "effect"
 import type { JSONSchema7 } from "@ai-sdk/provider"
 import type { Audit } from "@opencode-ai/auth/audit"
-import { archiveStatesOf, projectMetaOf } from "@opencode-ai/auth/project-member"
+import { archiveStatesOf } from "@opencode-ai/auth/project-member"
 import { workspaceRoot } from "@opencode-ai/auth/workspace"
 import { User } from "@opencode-ai/core/user"
+import { DatabaseConnectionRouting } from "@opencode-ai/core/database/connection-routing"
 import { InstanceRef } from "@/effect/instance-ref"
 import { Session } from "@/session/session"
 import { OpenhivePg } from "@/server/openhive/pg"
@@ -48,6 +49,7 @@ import { charLength } from "../personal-memory/frontmatter"
 import { getMemory, type MemoryGetResult } from "../personal-memory/get"
 import { resolveIdentity, type PersonalMemoryIdentity } from "../personal-memory/identity"
 import { createAiJudgeFromModel } from "../personal-memory/judge-ai"
+import { collectPersonalMemoryKnownNames } from "../personal-memory/known-names"
 import { resolveTaskModelFactory } from "../personal-memory/model"
 import { NON_FACT_BLOCKED_MESSAGE } from "../personal-memory/proposal-store"
 import { runProposeFlow } from "../personal-memory/propose-flow"
@@ -68,7 +70,6 @@ export const TOOL_WRITE_FAILED_MESSAGE = "处理个人记忆提议失败，请�
 
 const ARCHIVE_STATE_READ_FAILED_LOG_MESSAGE = "[personal-memory] 项目归档状态读取失败，按未归档处理"
 const TOOL_EXECUTION_FAILED_LOG_MESSAGE = "[personal-memory] 工具执行失败"
-const PROJECT_NAME_READ_FAILED_LOG_MESSAGE = "[personal-memory] 项目名称读取失败，已跳过"
 const WORK_FOOTPRINT_COMPLETED_LOG_MESSAGE = "[personal-memory] 工作足迹查询完成"
 const WORK_FOOTPRINT_READ_FAILED_LOG_MESSAGE = "[personal-memory] 工作足迹聚合读取失败"
 const SESSION_LIMIT_REACHED_CODE = "session_limit_reached" as const
@@ -350,53 +351,6 @@ function resolveToolSessions(options: PersonalMemoryToolOptions): Effect.Effect<
   )
 }
 
-function collectKnownNames(
-  options: PersonalMemoryToolOptions,
-  execution: PersonalMemoryToolExecution,
-  sessionID: string,
-  sessions: SessionStateStore | undefined,
-): Effect.Effect<readonly string[]> {
-  return Effect.gen(function* () {
-    const names = new Set<string>()
-    const add = (value: unknown): void => {
-      if (typeof value !== "string") return
-      const trimmed = value.trim()
-      if (trimmed.length > 0) names.add(trimmed)
-    }
-    for (const name of options.knownNames ?? []) add(name)
-
-    if (sessions !== undefined) {
-      const sessionExit = yield* sessions.get(sessionID as any).pipe(Effect.exit)
-      if (Exit.isSuccess(sessionExit)) {
-        const title = (sessionExit.value as { readonly title?: unknown }).title
-        if (typeof title === "string" && !Session.isDefaultTitle(title)) add(title)
-      }
-    }
-
-    const projectId = execution.identity.projectId
-    if (projectId !== null) {
-      const read = Effect.promise(async () => {
-        const pg = scenarioPg(execution.env)
-        if (pg === undefined) return null
-        const meta = await projectMetaOf(pg, [projectId])
-        return meta.get(projectId)?.name ?? null
-      })
-      const projectExit = yield* read.pipe(Effect.exit)
-      if (Exit.isSuccess(projectExit)) {
-        add(projectExit.value)
-      } else if (options.log !== undefined) {
-        options.log(PROJECT_NAME_READ_FAILED_LOG_MESSAGE, {
-          user_id: execution.identity.userId,
-          session_id: sessionID,
-          project_id: projectId,
-          error_code: errorCodeOf(Cause.squash(projectExit.cause)) ?? "unexpected",
-        })
-      }
-    }
-    return [...names]
-  })
-}
-
 /**
  * 在工具 Effect 内先捕获 `OpenhivePg.Service`；通过全部闸后由共享流程延迟调用本函数，
  * 避免校验前副作用（#004-09）以及异步闭包里丢服务上下文（#010-07）。
@@ -598,6 +552,8 @@ export function createPersonalMemoryTools(options: PersonalMemoryToolOptions = {
             const sessions = yield* resolveToolSessions(options)
             const pgOption = yield* Effect.serviceOption(OpenhivePg.Service)
             const pgService = Option.isSome(pgOption) ? pgOption.value : undefined
+            const routingOption = yield* Effect.serviceOption(DatabaseConnectionRouting.Hook)
+            const routing = Option.isSome(routingOption) ? routingOption.value : undefined
             const judge = yield* resolveJudge(options)
 
             // 共享提议流程（`propose-flow.ts`，与后台检查点 worker 单一出处 `#002-06`）：
@@ -616,9 +572,20 @@ export function createPersonalMemoryTools(options: PersonalMemoryToolOptions = {
                 ...(options.now !== undefined ? { now: options.now } : {}),
                 ...(options.log !== undefined ? { log: options.log } : {}),
                 ...(sessions !== undefined ? { sessions } : {}),
+                ...(routing !== undefined ? { routing } : {}),
                 loadGateContext: async () => {
                   const knownNames = await Effect.runPromise(
-                    collectKnownNames(options, execution, sessionID, sessions),
+                    collectPersonalMemoryKnownNames({
+                      baseNames: options.knownNames ?? [],
+                      sessionID,
+                      userId: execution.identity.userId,
+                      projectId: execution.identity.projectId,
+                      ...(sessions !== undefined ? { sessions } : {}),
+                      ...(routing !== undefined ? { routing } : {}),
+                      ...(pgService !== undefined ? { pg: () => pgService.pg() } : {}),
+                      env: execution.env,
+                      ...(options.log !== undefined ? { log: options.log } : {}),
+                    }),
                   )
                   return { knownNames, judge }
                 },

@@ -49,12 +49,15 @@ import { archiveStatesOf, membersOf, projectMetaOf, projectOverviews, removeMemb
 import { rowsOf } from "@opencode-ai/auth/migrate"
 import { usersByIds } from "@opencode-ai/auth/user"
 import { User } from "@opencode-ai/core/user"
+import { DatabaseConnectionRouting } from "@opencode-ai/core/database/connection-routing"
+import { Session } from "@/session/session"
 import { sql } from "drizzle-orm"
 import { Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { AnchorWorkspace } from "../routes/instance/httpapi/middleware/anchor-workspace"
 // 【保留的定制 · 同步上游时不要丢】027 个人记忆：治理兜底归档同样非阻塞投递归档前检查点。
 import { resolveTaskModelFactory } from "@/personal-memory/model"
+import type { SessionStateStore } from "@/personal-memory/session-state"
 import { createPreArchiveCheckpoint, type PreArchiveCheckpoint } from "@/personal-memory/triggers"
 import { archiveProject, MinioConfig, type MinioSettings } from "./archive"
 import { OpenhiveAudit } from "./audit"
@@ -90,6 +93,8 @@ interface Deps {
   /** `Option`：没配 MinIO 的应用照常起得来，只是归档回 503（同 `archive.ts` 文件头）。 */
   readonly minio: Option.Option<MinioSettings>
   readonly preArchiveCheckpoint?: PreArchiveCheckpoint
+  readonly sessions?: SessionStateStore
+  readonly routing?: DatabaseConnectionRouting.Interface
 }
 
 export const routes = HttpRouter.use((router) =>
@@ -98,11 +103,18 @@ export const routes = HttpRouter.use((router) =>
     const openhivePg = yield* OpenhivePg.Service
     const minio = yield* MinioConfig
     const personalMemoryModelFactory = yield* resolveTaskModelFactory()
-    const preArchiveCheckpoint = createPreArchiveCheckpoint(
-      personalMemoryModelFactory !== undefined
+    const sessionOption = yield* Effect.serviceOption(Session.Service)
+    const personalMemorySessions = Option.isSome(sessionOption) ? sessionOption.value : undefined
+    const routingOption = yield* Effect.serviceOption(DatabaseConnectionRouting.Hook)
+    const personalMemoryRouting = Option.isSome(routingOption) ? routingOption.value : undefined
+    const preArchiveCheckpoint = createPreArchiveCheckpoint({
+      ...(personalMemoryModelFactory !== undefined
         ? { modelFactory: personalMemoryModelFactory }
-        : {},
-    )
+        : {}),
+      ...(personalMemorySessions !== undefined ? { sessions: personalMemorySessions } : {}),
+      ...(personalMemoryRouting !== undefined ? { routing: personalMemoryRouting } : {}),
+      pg: openhivePg.pg,
+    })
     // 全在层构造期取、请求期用闭包——理由见 `project.ts` 的 `routes` 注释（请求 fiber 的
     // context 里没有 app 层服务）。身份是唯一例外，请求期 `Effect.serviceOption`。
     const deps: Deps = {
@@ -110,6 +122,8 @@ export const routes = HttpRouter.use((router) =>
       pg: openhivePg.pg,
       minio: minio.connection,
       preArchiveCheckpoint,
+      ...(personalMemorySessions !== undefined ? { sessions: personalMemorySessions } : {}),
+      ...(personalMemoryRouting !== undefined ? { routing: personalMemoryRouting } : {}),
     }
 
     yield* router.add("GET", PATH.list, () => handleList(deps))
@@ -332,6 +346,8 @@ function handleArchive(request: HttpServerRequest.HttpServerRequest, deps: Deps)
           ...(deps.preArchiveCheckpoint !== undefined
             ? { preArchiveCheckpoint: deps.preArchiveCheckpoint }
             : {}),
+          ...(deps.sessions !== undefined ? { sessions: deps.sessions } : {}),
+          ...(deps.routing !== undefined ? { routing: deps.routing } : {}),
         },
         projectId,
       ),
