@@ -6,6 +6,9 @@ import type { McpCapability } from "@/ai-assets/mcp-capability"
 import type { AssetCategories } from "@/ai-assets/categories"
 import { AssetNav } from "@/ai-assets/asset-nav"
 import { createAssetFilter } from "@/ai-assets/filter"
+// 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-2）个人记忆视图（T008 组件，最小接线）。
+import { MemoryNav, type MemoryNavSegment } from "@/personal-memory/memory-nav"
+import { PersonalMemoryCenter } from "@/personal-memory/memory-center"
 import { ProjectionModuleProvider } from "@/ai-session/projection-module"
 import { useBigFileAsk } from "@/center/big-file-dialog"
 import { 案件伪路径 } from "@/center/case-route"
@@ -70,7 +73,7 @@ import { 清单含 } from "@/center/open-relative"
 import { CaseOverview, 是案件项目, 索引路径 } from "./case-overview"
 import { currentUser } from "./current-user"
 import { ThreePane } from "./three-pane"
-import { workspaceView } from "./workspace-view"
+import { PERSONAL_MEMORY_MODULE, workspaceView } from "./workspace-view"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { DialogV2, DialogBody, DialogFooter, DialogHeader, DialogTitle } from "@opencode-ai/ui/v2/dialog-v2"
@@ -294,6 +297,15 @@ export interface WorkspaceEntryProps {
    */
   projects?: readonly { readonly id: string; readonly name: string }[]
   currentProjectId?: string
+  /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）「我的记忆」入口信号，由入口层
+   * `pages/layout-new.tsx` 持有。顶栏在 `CenterTabsProvider` 之外，只能先把信号置真传进来；
+   * 本组件在 provider 之内调 `center.switchModule("personal-memory")` 后回调 `onMemoryOpened` 清信号。
+   * 一次性动作：不占模块轴，也不新增图标栏入口。
+   */
+  openMemory?: boolean
+  /** 见 `openMemory`：切完模块后通知入口层把信号清回 false。 */
+  onMemoryOpened?: () => void
 }
 
 /**
@@ -497,6 +509,29 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
     props.onAssetsOpen?.()
   })
   /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）个人记忆左栏分段（T008 组件必需 props）。
+   * 仅接 UI 信号；取数/增删改等 API 装配不在 T009 最小接线内（见报告 handoff）。
+   */
+  const [记忆分段, 设记忆分段] = createSignal<MemoryNavSegment>("rules")
+  /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）入口信号 → 切到个人记忆模块。
+   *
+   * 顶栏在 `CenterTabsProvider` 之外，故由入口层持信号、这里在 provider 之内消费。
+   * `switchModule` 会读写中心状态，effect 读它即订阅它；不清信号/不加局部守卫的话，
+   * 用户随后切到别的模块时 effect 会重跑并把界面拽回 `personal-memory`（`#006-16`）。
+   */
+  let 记忆入口已处理 = false
+  createEffect(() => {
+    if (props.openMemory !== true) {
+      记忆入口已处理 = false
+      return
+    }
+    if (记忆入口已处理) return
+    记忆入口已处理 = true
+    center.switchModule(PERSONAL_MEMORY_MODULE)
+    props.onMemoryOpened?.()
+  })
+  /**
    * 「项目管理那颗图标亮不亮」——**开关轴与模块轴的合取**（两轴各自的理由见上面那段）。
    *
    * ⚠️ 它只代表**项目视图的左栏**：AI 资产进来后左栏同样露着，但那颗图标**不该亮**
@@ -510,7 +545,8 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
    * 两处读它、必须同取一个值：`ThreePane` 的 `leftCollapsed`（真的收不收）与它自己的
    * `left` 槽（放什么）。各算一遍就是「亮着却收着」那类不一致的温床（`#002-06`）。
    */
-  const 左栏可见 = () => 视图() === "ai-assets" || 项目左栏开着()
+  // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-2）个人记忆左栏常显（不受项目开关支配）。
+  const 左栏可见 = () => 视图() === "ai-assets" || 视图() === "personal-memory" || 项目左栏开着()
   /**
    * 「项目管理」那一颗的动作（2026-10-11 用户下达）。
    *
@@ -1967,6 +2003,13 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                 categories={props.categories?.rows}
                 categoriesError={props.categories?.error}
               />
+            ) : 视图() === "personal-memory" ? (
+              // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-2）左栏换成个人记忆导航。
+              <MemoryNav
+                userName={会话?.identity?.name ?? currentUser()?.name ?? ""}
+                segment={记忆分段()}
+                onSegmentChange={设记忆分段}
+              />
             ) : 视图() === "project" ? (
               // 这一层 `relative` 是给面板当定位祖先的：面板按设计 §3 是**滑出**的浮层
               // （「点项目名 ▾ 滑出」），不能挤掉下面 §2 的 ②tab / ③文件树。
@@ -2631,6 +2674,9 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
               projects={props.projects}
               currentProjectId={props.currentProjectId}
             />
+          ) : 视图() === "personal-memory" ? (
+            // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-2）中栏换成个人记忆页面（T008 组件，默认空态）。
+            <PersonalMemoryCenter />
           ) : (
             <CenterSplit
               registry={viewRegistry}

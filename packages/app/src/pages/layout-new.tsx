@@ -113,6 +113,9 @@ export default function NewLayout(props: ParentProps) {
   // ⚠️ openhive 定制（010 T001）：这是要保留的定制。开合状态放在外壳这一层，
   // 顶栏只负责喊「打开」，覆盖层只负责画与关（`@/governance/console-host`）。
   const [治理后台, 设治理后台] = createSignal(false)
+  // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）「我的记忆」入口信号。
+  // 顶栏在 `CenterTabsProvider` 之外，只把信号置真往下传；`WorkspaceEntry` 切完模块回调清回 false。
+  const [我的记忆, 设我的记忆] = createSignal(false)
   // ⚠️ openhive 定制（T017 / 需求 6）：这是要保留的定制 —— 合并上游时两侧都留着。
   // AI 资产使用面的数据源在**这一层**建：拉取要走同源 HTTP（`@/ai-assets/asset-catalog-api`），
   // 而 `WorkspaceEntry` 被组件测试裸挂，不能自己 import 生产实现（见它 `catalog` prop 的注释）。
@@ -216,6 +219,8 @@ export default function NewLayout(props: ParentProps) {
         onOpenHome={() => command.trigger("home.toggle")}
         // ⚠️ openhive 定制（010 T001）：用户下拉「用户管理」⇒ 打开治理后台。
         onOpenGovernance={() => 设治理后台(true)}
+        // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）用户下拉「我的记忆」。
+        onOpenMemory={() => 设我的记忆(true)}
       />
       <main class="flex-1 min-h-0 min-w-0 overflow-x-hidden flex flex-col items-start contain-strict">
         {/* ⚠️ openhive 定制（010 T001 / T003）：这是要保留的定制 —— 合并上游时两侧都留着。
@@ -290,6 +295,9 @@ export default function NewLayout(props: ParentProps) {
               // 切回来就得看见；`reload` 自己守住「没选项目就不发请求」。
               启用状态.reload()
             }}
+            // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）「我的记忆」入口信号与清信号回调。
+            openMemory={我的记忆()}
+            onMemoryOpened={() => 设我的记忆(false)}
           >
             <Suspense>{props.children}</Suspense>
           </WorkspaceEntry>

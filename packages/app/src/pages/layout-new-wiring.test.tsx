@@ -23,6 +23,8 @@ let 导航实现: (路径: string) => void = (路径) => {
 }
 const 监听调用: Array<Record<string, unknown>> = []
 let 捕获: ParentProps<WorkspaceEntryProps> | undefined
+/** 027 T009：顶栏「我的记忆」入口的接线捕获（mock 不渲染真实顶栏）。 */
+let 顶栏捕获: { onOpenMemory?: () => void } | undefined
 let NewLayout: Component<ParentProps>
 
 beforeAll(async () => {
@@ -77,7 +79,12 @@ beforeAll(async () => {
   }))
   mock.module("@/center/case-detail-api", () => ({ createCaseDetailApi: () => ({}) }))
   mock.module("@/project/project-data", () => ({ PROJECT_DATA: { list: () => [] } }))
-  mock.module("@/topbar/topbar-connected", () => ({ TopbarConnected: () => null }))
+  mock.module("@/topbar/topbar-connected", () => ({
+    TopbarConnected: (props: { onOpenMemory?: () => void }) => {
+      顶栏捕获 = props
+      return null
+    },
+  }))
   mock.module("@/topbar/titlebar-host", () => ({ useTitlebarHostMount: () => () => null }))
   mock.module("@/utils/toast", () => ({
     setV2Toast: () => {},
@@ -108,6 +115,7 @@ afterEach(() => {
     当前路径 = 路径
   }
   捕获 = undefined
+  顶栏捕获 = undefined
   监听调用.length = 0
 })
 
@@ -151,5 +159,19 @@ describe("NewLayout 生产装配 · 冲突接线（FR-034、FR-045、FR-047）",
       文本: "冲突 cf-2：请回复选择（① 以新为准 / ② 以旧为准 / ③ 暂存待核实 / ④ 非冲突）",
       方式: "替换",
     })
+  })
+
+  test("「我的记忆」装配（027 T009）：顶栏 onOpenMemory 把信号置真传进 WorkspaceEntry，onMemoryOpened 清回 false", () => {
+    挂布局()
+    expect(捕获?.openMemory).toBe(false)
+
+    const 打开记忆 = 顶栏捕获?.onOpenMemory
+    expect(typeof 打开记忆).toBe("function")
+    打开记忆!()
+    // 经 props getter 读到的是入口层信号的最新值（不是一次性的快照）。
+    expect(捕获?.openMemory).toBe(true)
+
+    捕获?.onMemoryOpened?.()
+    expect(捕获?.openMemory).toBe(false)
   })
 })

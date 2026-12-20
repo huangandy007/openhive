@@ -6596,6 +6596,109 @@ describe("AI 资产工作台（009 T005）", () => {
 })
 
 /**
+ * 个人记忆工作台（027 T009 / C-UI-1 / C-UI-2）。
+ *
+ * 入口信号由入口层（layout-new.tsx）持有：置真 → 经 prop 传进 `WorkspaceEntry`
+ * → `WorkspaceBody` 的 `createEffect` 调 `center.switchModule("personal-memory")` 并回调清信号。
+ * 这里用同一个契约的宿主替身驱动，钉住「只切一次 + 清信号 + 三段式分派 + 左栏常显」。
+ */
+function 记忆宿主(props: { right?: () => JSX.Element }) {
+  const [打开, set打开] = createSignal(false)
+  const [清除次数, set清除次数] = createSignal(0)
+  return (
+    <>
+      <button type="button" data-slot="open-memory" onClick={() => set打开(true)}>
+        打开记忆
+      </button>
+      <div data-slot="memory-open-state">{打开() ? "true" : "false"}</div>
+      <div data-slot="memory-clear-count">{清除次数()}</div>
+      <WorkspaceEntry
+        right={props.right}
+        openMemory={打开()}
+        onMemoryOpened={() => {
+          set清除次数((n) => n + 1)
+          set打开(false)
+        }}
+      >
+        <div data-slot="center-content">中栏内容</div>
+      </WorkspaceEntry>
+    </>
+  )
+}
+
+describe("个人记忆工作台（027 T009）", () => {
+  beforeEach(() => setCurrentUser({ name: "张三", policeId: "020601" }))
+  afterEach(() => setCurrentUser(undefined))
+
+  const 点开记忆 = (host: HTMLElement) => {
+    const 按钮 = host.querySelector<HTMLElement>("[data-slot='open-memory']")
+    if (!按钮) throw new Error("测试宿主少了「打开记忆」按钮")
+    按钮.click()
+  }
+
+  test("信号置真 ⇒ 切到 personal-memory 并清信号；左 MemoryNav / 中 PersonalMemoryCenter / 右 props.right 原样；左栏常显", () => {
+    const host = mount(() => (
+      <记忆宿主 right={() => <div data-slot="session-right">右栏会话</div>} />
+    ))
+
+    // 进门停在项目管理：左栏是项目侧栏，记忆视图还没出现。
+    expect(左栏开着(host)).toBe(true)
+    expect(不存在(host, "[data-slot='memory-nav']")).toBe(true)
+
+    点开记忆(host)
+
+    // 清信号：只触发一次，宿主收到的状态已复位。
+    expect(text(host, "memory-open-state")).toBe("false")
+    expect(text(host, "memory-clear-count")).toBe("1")
+
+    // 三段式：左栏 MemoryNav、中栏 PersonalMemoryCenter、右栏 props.right?.() 原样。
+    expect(host.querySelector("[data-slot='memory-nav']") !== null).toBe(true)
+    expect(host.querySelector("[data-slot='memory-center']") !== null).toBe(true)
+    expect(text(host, "memory-center-title")).toBe("我的记忆")
+    expect(text(host, "session-right")).toBe("右栏会话")
+    expect(不存在(host, "[data-component='project-sidebar']")).toBe(true)
+    expect(不存在(host, "[data-slot='center-content']")).toBe(true)
+
+    // 左栏在该视图常显；「项目管理」开关不高亮（那颗只代表项目左栏）。
+    expect(host.querySelector("[data-slot='three-pane-left']") !== null).toBe(true)
+    expect(左栏开着(host)).toBe(false)
+
+    // 左栏必需 props 已接：本人姓名副标题、分段可切换。
+    expect(text(host, "memory-nav-subtitle")).toBe("跨项目 · 仅张三自己可见")
+    const 资料段 = [...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']")].find(
+      (el) => el.getAttribute("data-segment") === "memory",
+    )
+    expect(资料段?.getAttribute("aria-pressed")).toBe("false")
+    资料段!.click()
+    expect(资料段?.getAttribute("aria-pressed")).toBe("true")
+
+    // 切回项目管理：中栏注入页面照旧可用（分派不破坏原有视图）。
+    入口(host, "项目管理").click()
+    expect(text(host, "center-content")).toBe("中栏内容")
+  })
+
+  test("只触发一次 switchModule：清信号后再切别的模块不会被拽回记忆视图；再次置真可重新进入", () => {
+    const host = mount(() => <记忆宿主 />)
+
+    点开记忆(host)
+    expect(text(host, "memory-clear-count")).toBe("1")
+
+    // 手动切到业务模块：若 effect 没有真的清信号/挡住重跑，这里会被再切回 personal-memory。
+    入口(host, "资金分析").click()
+
+    expect(currentModule(host)).toBe("资金分析")
+    expect(不存在(host, "[data-slot='memory-center']")).toBe(true)
+    expect(text(host, "memory-clear-count")).toBe("1")
+
+    // 再次点「我的记忆」入口：开关可重复用，第二次也能进入、也只清一次。
+    点开记忆(host)
+    expect(host.querySelector("[data-slot='memory-center']") !== null).toBe(true)
+    expect(text(host, "memory-clear-count")).toBe("2")
+    expect(text(host, "memory-open-state")).toBe("false")
+  })
+})
+
+/**
  * T017 接线：**进入** AI 资产视图才通知外面拉取，且每次进入都通知。
  *
  * 为什么不是「挂载时拉一次」：用户刚发布完就切过来，挂载时拉的清单里没有它——

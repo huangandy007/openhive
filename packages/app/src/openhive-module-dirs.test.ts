@@ -10,8 +10,9 @@ import { join } from "node:path"
 // `ai-session` 是 006 T002 加的（skill 能力清单旁路清单 `capabilities.ts`；随后 T003–T008 在此落指令卡与右栏会话）。
 // `ai-assets` 是 009 T005 加的（AI 资产左栏导航与筛选状态，`workspace-entry.tsx` 直接 import）。
 // `governance` 是 010 T001 加的（治理后台全屏视图，`layout-new.tsx` 直接 import）。
+// `personal-memory` 是 027 T009 加的（个人记忆左栏/中栏，`workspace-entry.tsx` 直接 import）。
 // 测试名刻意不带数目——数目是「会随编辑而变的值」，加一个目录就得回头改名字。
-const moduleDirs = ["rail", "center", "topbar", "workspace", "project", "auth", "ai-session", "ai-assets", "governance"]
+const moduleDirs = ["rail", "center", "topbar", "workspace", "project", "auth", "ai-session", "ai-assets", "governance", "personal-memory"]
 
 describe("openhive 模块目录骨架", () => {
   test("模块目录均已就位", () => {

@@ -48,10 +48,13 @@ const menuItemElements = (host: HTMLElement) => [
   ...host.querySelectorAll<HTMLElement>("[data-slot='topbar-menu-item']"),
 ]
 
-const menuItems = (host: HTMLElement) => menuItemElements(host).map((el) => el.textContent?.trim())
+const menuItemLabel = (el: HTMLElement) =>
+  el.querySelector("[data-slot='topbar-menu-item-label']")?.textContent?.trim() ?? el.textContent?.trim()
+
+const menuItems = (host: HTMLElement) => menuItemElements(host).map(menuItemLabel)
 
 const 菜单项 = (host: HTMLElement, label: string) => {
-  const found = menuItemElements(host).find((el) => el.textContent?.trim() === label)
+  const found = menuItemElements(host).find((el) => menuItemLabel(el) === label)
   if (!found) throw new Error(`下拉里没有「${label}」`)
   return found
 }
@@ -168,7 +171,7 @@ describe("Topbar 顶栏", () => {
 
     触发.click()
 
-    expect(menuItems(host)).toEqual(["个人信息", "修改密码", "退出登录"])
+    expect(menuItems(host)).toEqual(["我的记忆", "个人信息", "修改密码", "退出登录"])
     expect(触发.getAttribute("aria-expanded")).toBe("true")
   })
 
@@ -177,7 +180,21 @@ describe("Topbar 顶栏", () => {
 
     host.querySelector<HTMLElement>("[data-slot='topbar-user']")!.click()
 
-    expect(menuItems(host)).toEqual(["个人信息", "修改密码", "用户管理", "退出登录"])
+    expect(menuItems(host)).toEqual(["我的记忆", "个人信息", "修改密码", "用户管理", "退出登录"])
+  })
+
+  test("「我的记忆」带「新」徽标；无 badge 的菜单项不渲染徽标节点（027 T009 / C-UI-1）", () => {
+    const host = mount(() => <Topbar user={张三} onSelect={() => {}} />)
+    host.querySelector<HTMLElement>("[data-slot='topbar-user']")!.click()
+
+    const 记忆项 = 菜单项(host, "我的记忆")
+    const 徽标 = 记忆项.querySelector("[data-slot='topbar-menu-item-badge']")
+    expect(徽标?.textContent?.trim()).toBe("新")
+
+    for (const label of ["个人信息", "修改密码", "退出登录"]) {
+      const 项 = 菜单项(host, label)
+      expect(项.querySelector("[data-slot='topbar-menu-item-badge']") === null).toBe(true)
+    }
   })
 
   test("点下拉项：回调带出该项 id（不是显示名）", () => {

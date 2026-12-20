@@ -331,7 +331,16 @@ function UserMenu(props: { user: TopbarUser; onSelect?: (id: string) => void }) 
                   "text-v2-text-text-base": item.danger !== true,
                 }}
               >
-                {item.label}
+                <span data-slot="topbar-menu-item-label">{item.label}</span>
+                {/* 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）条件徽标：仅有 badge 的项渲染。 */}
+                <Show when={item.badge}>
+                  <span
+                    data-slot="topbar-menu-item-badge"
+                    class="ml-1.5 rounded-full bg-v2-background-bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-[var(--v2-brand-gold-deep)]"
+                  >
+                    {item.badge}
+                  </span>
+                </Show>
               </button>
             )}
           </For>

@@ -44,6 +44,12 @@ export interface TopbarConnectedProps {
   onOpenHome?: () => void
   /** 「用户管理」⇒ 打开治理后台。省略 = 裸挂场景，点了只关菜单。 */
   onOpenGovernance?: () => void
+  /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）「我的记忆」⇒ 打开个人记忆视图。
+   * 本层在 `CenterTabsProvider` 之外，只负责喊一声；真正切模块在 `WorkspaceEntry` 内。
+   * 省略 = 裸挂场景，点了只关菜单。
+   */
+  onOpenMemory?: () => void
   /** 测试注入用；省略 = 真 `fetch`。只影响改密弹窗。 */
   send?: AuthFetch
 }
@@ -61,6 +67,10 @@ export function TopbarConnected(props: TopbarConnectedProps): JSX.Element {
 
   const 处理 = (id: string) => {
     switch (用户菜单动作(id)) {
+      // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）顶部「我的记忆」入口。
+      case "打开我的记忆":
+        props.onOpenMemory?.()
+        return
       case "打开个人信息": {
         const identity = session?.identity
         if (!identity) return

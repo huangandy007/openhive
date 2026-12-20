@@ -12,12 +12,16 @@
  * `module === "..."` 就是同一个判断的第二套读法（`LEARNINGS #002-06`）。
  */
 export const AI_ASSETS_MODULE = "ai-assets"
+// 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1 / C-UI-2）个人记忆模块的工作台视图。
+export const PERSONAL_MEMORY_MODULE = "personal-memory"
 
-export type WorkspaceView = "project" | typeof AI_ASSETS_MODULE
+export type WorkspaceView = "project" | typeof AI_ASSETS_MODULE | typeof PERSONAL_MEMORY_MODULE
 
 export function workspaceView(module: string | undefined): WorkspaceView | undefined {
   if (module === "project") return "project"
   if (module === AI_ASSETS_MODULE) return "ai-assets"
+  // 【保留的定制 · 同步上游时不要丢】（027 T009）个人记忆：左栏 MemoryNav，中栏 PersonalMemoryCenter。
+  if (module === PERSONAL_MEMORY_MODULE) return PERSONAL_MEMORY_MODULE
   return undefined
 }
 
