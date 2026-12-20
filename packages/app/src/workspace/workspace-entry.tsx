@@ -6,9 +6,12 @@ import type { McpCapability } from "@/ai-assets/mcp-capability"
 import type { AssetCategories } from "@/ai-assets/categories"
 import { AssetNav } from "@/ai-assets/asset-nav"
 import { createAssetFilter } from "@/ai-assets/filter"
-// 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-2）个人记忆视图（T008 组件，最小接线）。
-import { MemoryNav, type MemoryNavSegment } from "@/personal-memory/memory-nav"
+// 【保留的定制 · 同步上游时不要丢】（027 T009 / T009b / C-UI-2）个人记忆视图：左栏导航、中栏页面、控制器与独立编辑表单。
+import { MemoryNav } from "@/personal-memory/memory-nav"
 import { PersonalMemoryCenter } from "@/personal-memory/memory-center"
+import { MemoryForm } from "@/personal-memory/memory-form"
+import { createMemoryController } from "@/personal-memory/memory-controller"
+import type { MemoryApi } from "@/personal-memory/memory-api"
 import { ProjectionModuleProvider } from "@/ai-session/projection-module"
 import { useBigFileAsk } from "@/center/big-file-dialog"
 import { 案件伪路径 } from "@/center/case-route"
@@ -87,6 +90,17 @@ import { useAuthSession } from "@/auth/session-context"
 import { createHgraphApi, 没项目 } from "@/project/hgraph-api"
 import { 解析图 } from "@/center/case-views/hgraph/file"
 import { 导出PNG, 默认导出选项 } from "@/center/case-views/hgraph/export"
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】（027 T009b）个人记忆左栏的辅助视图入口（导出/导入/体检/整理）。
+ * T017 接手这些辅助视图；在接入前保持省略 ⇒ 按钮照常渲染但不动作。
+ */
+export interface WorkspaceMemoryActions {
+  readonly onExport?: () => void
+  readonly onImport?: () => void
+  readonly onCheckup?: () => void
+  readonly onTidy?: () => void
+}
 
 export interface WorkspaceEntryProps {
   /** 会话能力位；省略 = 尚未接签发方，图标栏不设限（语义见 `rail/entries.ts`）。 */
@@ -306,6 +320,14 @@ export interface WorkspaceEntryProps {
   openMemory?: boolean
   /** 见 `openMemory`：切完模块后通知入口层把信号清回 false。 */
   onMemoryOpened?: () => void
+  /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆 API 注入缝。
+   * 生产由 `pages/layout-new.tsx` 注入 `createMemoryApi()`；省略 = 不取数、不发请求
+   * （组件测试保持离线，页面回到 T008 默认空态）。与 `caseDetailApi` 同一条注入纪律。
+   */
+  memoryApi?: MemoryApi
+  /** 【保留的定制 · 同步上游时不要丢】（027 T009b）个人记忆辅助视图回调（T017 接入）。 */
+  memoryActions?: WorkspaceMemoryActions
 }
 
 /**
@@ -509,10 +531,21 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
     props.onAssetsOpen?.()
   })
   /**
-   * 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）个人记忆左栏分段（T008 组件必需 props）。
-   * 仅接 UI 信号；取数/增删改等 API 装配不在 T009 最小接线内（见报告 handoff）。
+   * 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆控制器：T008 组件 ↔ `createMemoryApi`。
+   * 注入纪律同 `caseDetailApi`：未注入 `memoryApi` 时不发任何请求，页面保持默认空态。
+   * 每次进入个人记忆视图刷新一次（离开后切回来能看到最新数据）；`load()` 只写加载态、
+   * 不同步读控制器信号，effect 不会因自己的写入重跑（`#006-16`）。
    */
-  const [记忆分段, 设记忆分段] = createSignal<MemoryNavSegment>("rules")
+  const 记忆已接入 = () => props.memoryApi !== undefined
+  const 记忆 = createMemoryController({
+    api: props.memoryApi,
+    project: () => currentProject()?.id,
+  })
+  createEffect(() => {
+    if (视图() !== "personal-memory") return
+    if (!记忆已接入()) return
+    void 记忆.load()
+  })
   /**
    * 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）入口信号 → 切到个人记忆模块。
    *
@@ -2004,11 +2037,24 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                 categoriesError={props.categories?.error}
               />
             ) : 视图() === "personal-memory" ? (
-              // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-2）左栏换成个人记忆导航。
+              // 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）左栏换成个人记忆导航（真实数据由控制器提供）。
               <MemoryNav
                 userName={会话?.identity?.name ?? currentUser()?.name ?? ""}
-                segment={记忆分段()}
-                onSegmentChange={设记忆分段}
+                segment={记忆.segment()}
+                onSegmentChange={记忆.setSegment}
+                activeSection={记忆.activeSection()}
+                onSelectSection={记忆.selectSection}
+                counts={记忆已接入() ? 记忆.counts() : undefined}
+                usage={记忆已接入() ? 记忆.usage() : undefined}
+                mergeSuggestionCount={
+                  记忆已接入() ? 记忆.mergeSuggestionCount() : undefined
+                }
+                readFailed={记忆已接入() && 记忆.readFailed()}
+                onAdd={记忆已接入() ? 记忆.requestAdd : undefined}
+                onExport={props.memoryActions?.onExport}
+                onImport={props.memoryActions?.onImport}
+                onCheckup={props.memoryActions?.onCheckup}
+                onTidy={props.memoryActions?.onTidy}
               />
             ) : 视图() === "project" ? (
               // 这一层 `relative` 是给面板当定位祖先的：面板按设计 §3 是**滑出**的浮层
@@ -2675,8 +2721,91 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
               currentProjectId={props.currentProjectId}
             />
           ) : 视图() === "personal-memory" ? (
-            // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-2）中栏换成个人记忆页面（T008 组件，默认空态）。
-            <PersonalMemoryCenter />
+            // 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）中栏：个人记忆页面 ＋ 独立编辑/更正/改作用域表单。
+            <div data-slot="memory-view" class="flex h-full min-h-0 flex-col">
+              <Show when={记忆已接入() && 记忆.actionError() !== null}>
+                <div class="px-4 pt-4">
+                  <p
+                    data-slot="memory-action-error"
+                    role="alert"
+                    class="rounded-md bg-v2-background-bg-accent-soft px-3 py-2 text-[12px] text-[var(--v2-brand-gold-deep)]"
+                  >
+                    {记忆.actionError()}
+                  </p>
+                </div>
+              </Show>
+              <Show keyed when={记忆.form()}>
+                {(state) => (
+                  <div data-slot="memory-edit-panel" class="px-4 pt-4">
+                    <MemoryForm
+                      mode={state.mode}
+                      initial={{
+                        kind: state.entry.kind,
+                        scope: state.entry.scope,
+                        title: state.entry.title,
+                        body: state.entry.body,
+                        reviewAt: state.entry.reviewAt,
+                      }}
+                      scopeOptions={记忆.scopeOptions()}
+                      busy={记忆.formBusy()}
+                      error={记忆.formError()}
+                      onSubmit={(values) => void 记忆.submitForm(values)}
+                      onCancel={记忆.cancelForm}
+                    />
+                  </div>
+                )}
+              </Show>
+              <div class="min-h-0 flex-1">
+                <Show keyed when={记忆.centerKey()}>
+                  {(_key) => (
+                    <PersonalMemoryCenter
+                      loadState={记忆已接入() ? 记忆.loadState() : "ok"}
+                      overview={记忆已接入() ? 记忆.overview() : undefined}
+                      entries={记忆已接入() ? 记忆.visibleEntries() : []}
+                      scopeOptions={记忆.scopeOptions()}
+                      addRequest={记忆.addRequest()}
+                      onAdd={记忆.clearSaveError}
+                      onExport={props.memoryActions?.onExport}
+                      onEdit={
+                        记忆已接入()
+                          ? (entry) => void 记忆.openForm(entry, "edit")
+                          : undefined
+                      }
+                      onDisable={
+                        记忆已接入() ? (entry) => void 记忆.disable(entry) : undefined
+                      }
+                      onEnable={
+                        记忆已接入() ? (entry) => void 记忆.enable(entry) : undefined
+                      }
+                      onCorrect={
+                        记忆已接入()
+                          ? (entry) => void 记忆.openForm(entry, "correct")
+                          : undefined
+                      }
+                      onDelete={
+                        记忆已接入() ? (entry) => void 记忆.remove(entry) : undefined
+                      }
+                      onRescope={
+                        记忆已接入()
+                          ? (entry) => void 记忆.openForm(entry, "rescope")
+                          : undefined
+                      }
+                      onSave={
+                        记忆已接入()
+                          ? (values, context) => {
+                              if (context.mode === "add") void 记忆.saveAdd(values)
+                            }
+                          : undefined
+                      }
+                      saving={记忆.saving()}
+                      saveError={记忆.saveError()}
+                      onPrefillExample={记忆.clearSaveError}
+                      onCancelForm={记忆.clearSaveError}
+                    />
+                  )}
+                </Show>
+              </div>
+            </div>
           ) : (
             <CenterSplit
               registry={viewRegistry}

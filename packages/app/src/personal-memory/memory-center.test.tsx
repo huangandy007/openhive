@@ -6,6 +6,7 @@
  */
 
 import { describe, expect, test } from "bun:test"
+import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import type { MemoryEntryCard, MemoryOverview, MemoryUsage } from "./memory-api"
 import {
@@ -490,5 +491,41 @@ describe("PersonalMemoryCenter 读取失败与加载态（C-UI-9）", () => {
     expect(取(host, "memory-center-read-failed") === null).toBe(true)
     expect(取(host, "memory-center-empty") === null).toBe(true)
     dispose()
+  })
+})
+
+/**
+ * 左栏「＋」唤起新增表单（027 T009b）。
+ *
+ * 左栏与中栏是两个组件：中栏自己的新增按钮在内部开表单；左栏那颗要让中栏开同一张新增表单，
+ * 只能由父级递增 `addRequest` 通知中栏。初值不自动开表单（避免一进页面就弹表单）。
+ */
+describe("PersonalMemoryCenter 外部唤起新增（027 T009b）", () => {
+  test("addRequest 初值不开表单；递增后打开新增表单（标题逐字「新增记忆」）", async () => {
+    const [请求, set请求] = createSignal(0)
+    const host = document.createElement("div")
+    document.body.append(host)
+    const dispose = render(
+      () => (
+        <>
+          <button type="button" data-slot="外部新增" onClick={() => set请求((n) => n + 1)}>
+            ＋
+          </button>
+          <PersonalMemoryCenter overview={概览()} entries={[条目()]} addRequest={请求()} />
+        </>
+      ),
+      host,
+    )
+
+    expect(取(host, "memory-form") === null).toBe(true)
+
+    host.querySelector<HTMLButtonElement>('[data-slot="外部新增"]')!.click()
+    await Promise.resolve()
+
+    expect(取(host, "memory-form") === null).toBe(false)
+    expect(取(host, "memory-form-title-heading")?.textContent?.trim()).toBe("新增记忆")
+
+    dispose()
+    host.remove()
   })
 })

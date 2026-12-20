@@ -65,6 +65,8 @@ import { createCaseMaterials } from "@/project/case-materials-state"
 // 【保留的定制 · 同步上游时不要丢】（计划 7，2026-11-06）：中栏案件视图（`case://`）的取数客户端。
 // 模块级建一次，整份交给 `WorkspaceEntry`（本层只建、不读）。
 import { createCaseDetailApi } from "@/center/case-detail-api"
+// 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆 API 客户端。
+import { createMemoryApi } from "@/personal-memory/memory-api"
 // ⚠️ openhive 定制（2026-10-08 顶栏改造）：这三行是要保留的定制 —— 合并上游时两侧都留着。
 // 顶栏（含品牌组 / 主页 / 站内信 / 全屏 / 用户区）从 `workspace-entry.tsx` 挪到这里挂：
 // 它现在顶掉的是上游那条带子，必须跟 `Titlebar` 同一层（理由见 `@/topbar/titlebar-host`）。
@@ -75,6 +77,8 @@ import { setV2Toast, ToastRegion } from "@/utils/toast"
 
 /** 案件视图的取数客户端（计划 7）。无状态，模块级一份即可。 */
 const CASE_DETAIL_API = createCaseDetailApi()
+/** 【保留的定制 · 同步上游时不要丢】（027 T009b）个人记忆取数客户端。无状态，模块级一份即可。 */
+const 记忆API = createMemoryApi()
 
 // ⚠️ openhive 定制（计划 7）：这是要保留的定制 —— 合并上游时两侧都留着。
 // 存盘后再登记产物引用（`[[fact:…]]`）；不带标记的文件一行请求都不发。
@@ -298,6 +302,8 @@ export default function NewLayout(props: ParentProps) {
             // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）「我的记忆」入口信号与清信号回调。
             openMemory={我的记忆()}
             onMemoryOpened={() => 设我的记忆(false)}
+            // 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆 API 注入缝。
+            memoryApi={记忆API}
           >
             <Suspense>{props.children}</Suspense>
           </WorkspaceEntry>

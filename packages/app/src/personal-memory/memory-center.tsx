@@ -7,7 +7,7 @@
  * - 读取失败只渲染「读取失败」，不渲染空状态 / 0 条 / 用量 / 统计（与 0 条记忆明确区分）。
  */
 
-import { For, Show, createMemo, createSignal } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal } from "solid-js"
 import type { MemoryEntryCard, MemoryKind, MemoryOverview } from "./memory-api"
 import { isResidentKind } from "./memory-api"
 import {
@@ -64,6 +64,11 @@ export interface PersonalMemoryCenterProps {
   readonly onPrefillExample?: (prefill: MemoryExamplePrefill) => void
   readonly onSkipExample?: (exampleKey: string) => void
   readonly onCancelForm?: () => void
+  /**
+   * 027 T009b：父级递增此值 ⇒ 打开新增表单（左栏「＋」与中栏按钮开同一张表单）。
+   * 初值不触发；仅变化时打开。
+   */
+  readonly addRequest?: number
 }
 
 interface 表单状态 {
@@ -133,6 +138,15 @@ export function PersonalMemoryCenter(props: PersonalMemoryCenterProps) {
     set表单({ mode: "add", entryId: null, exampleKey: null, initial: {} })
     props.onAdd?.()
   }
+
+  // 027 T009b：外部（左栏「＋」）经 addRequest 递增唤起新增表单；只订阅该 prop，不形成循环。
+  let 上次新增请求 = props.addRequest ?? 0
+  createEffect(() => {
+    const 请求 = props.addRequest ?? 0
+    if (请求 === 上次新增请求) return
+    上次新增请求 = 请求
+    set表单({ mode: "add", entryId: null, exampleKey: null, initial: {} })
+  })
 
   const 用示例 = (example: (typeof EMPTY_EXAMPLES)[number]) => {
     const prefill: MemoryExamplePrefill = {

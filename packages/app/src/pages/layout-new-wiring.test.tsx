@@ -174,4 +174,13 @@ describe("NewLayout 生产装配 · 冲突接线（FR-034、FR-045、FR-047）",
     捕获?.onMemoryOpened?.()
     expect(捕获?.openMemory).toBe(false)
   })
+
+  test("「我的记忆」装配（027 T009b）：生产注入 memoryApi（createMemoryApi 实例，读写方法齐全）", () => {
+    挂布局()
+    expect(捕获?.memoryApi !== undefined).toBe(true)
+    expect(typeof 捕获?.memoryApi?.overview).toBe("function")
+    expect(typeof 捕获?.memoryApi?.listEntries).toBe("function")
+    expect(typeof 捕获?.memoryApi?.createEntry).toBe("function")
+    expect(typeof 捕获?.memoryApi?.updateEntry).toBe("function")
+  })
 })
