@@ -14,6 +14,11 @@
  *   输出只含 proposal_id/state/card 不回显标题正文，_inbox 只新增 3 条；
  * - 生效提示 ≤2 次/会话、同条目当天一次，只落 UI 元数据数组，不写历史；
  * - 所有捕获日志与审计事件不含任何条目正文 / 标题 / 待确认正文令牌。
+ *
+ * 覆盖边界：本文件的 100 回合消息历史 / 系统提示数组由测试按真实契约组装（非真实
+ * SessionPrompt/SessionProcessor 装配管线）；真实管线的无回流、标记剥离与 applyHints
+ * 元数据隔离由 T012 `personal-memory-processor.test.ts`（约 L255 起）与
+ * `personal-memory-prompt.test.ts` 守护。
  */
 
 import { afterEach, describe, expect } from "bun:test"

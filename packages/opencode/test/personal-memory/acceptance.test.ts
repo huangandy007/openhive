@@ -55,6 +55,68 @@ async function repoFile(relativePath: string): Promise<string> {
   return readFile(join(REPO_ROOT, relativePath), "utf8")
 }
 
+function errorCodeOf(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined
+  const code = Reflect.get(error, "code")
+  return typeof code === "string" ? code : undefined
+}
+
+/** 存在性检查：仅把 ENOENT 归为不存在，其余错误原样抛出（不静默吞错）。 */
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await stat(target)
+    return true
+  } catch (error) {
+    if (errorCodeOf(error) === "ENOENT") return false
+    throw error
+  }
+}
+
+/** 去掉 JS/TS 行注释与块注释，保留字符串字面量内容；用于避免断言只命中注释。 */
+function stripSourceComments(source: string): string {
+  let out = ""
+  let quote: string | null = null
+  let index = 0
+  while (index < source.length) {
+    const char = source[index]
+    const next = source[index + 1]
+    if (quote !== null) {
+      out += char
+      if (char === "\\") {
+        if (next !== undefined) {
+          out += next
+          index += 2
+          continue
+        }
+      } else if (char === quote) {
+        quote = null
+      }
+      index += 1
+      continue
+    }
+    if (char === "\"" || char === "'" || char === "`") {
+      quote = char
+      out += char
+      index += 1
+      continue
+    }
+    if (char === "/" && next === "/") {
+      index += 2
+      while (index < source.length && source[index] !== "\n") index += 1
+      continue
+    }
+    if (char === "/" && next === "*") {
+      index += 2
+      while (index < source.length && !(source[index] === "*" && source[index + 1] === "/")) index += 1
+      index += 2
+      continue
+    }
+    out += char
+    index += 1
+  }
+  return out
+}
+
 type AuditContext = {
   events: Audit.AuditEventInput[]
   warnings: string[]
@@ -303,8 +365,7 @@ test("FR-005 类别判定文档与跨边界改类重校验：预算不通过不�
     expect(moved.entry.kind).toBe("iron_rule")
     expect(moved.entry.updated_at).toBe(T1)
   }
-  const oldPath = await stat(entryPath(root, USER_A, "knowledge", "pm_bbbbbbbbbbbb")).catch(() => undefined)
-  expect(oldPath === undefined).toBe(true)
+  expect(await pathExists(entryPath(root, USER_A, "knowledge", "pm_bbbbbbbbbbbb"))).toBe(false)
   const ruleFile = await readFile(entryPath(root, USER_A, "iron_rule", "pm_bbbbbbbbbbbb"), "utf8")
   expect(ruleFile.includes("kind: iron_rule")).toBe(true)
   const updateEvents = ctx.events.filter((event) => event.action === "personal_memory.update")
@@ -378,8 +439,9 @@ test("FR-011 三条写入通道均留审计：显式新建 / 记住确认 / AI �
   const beforeConfirm = await scanEntries(root, USER_A)
   expect(beforeConfirm.status).toBe("ok")
   if (beforeConfirm.status === "ok") expect(beforeConfirm.entries.length).toBe(1)
-  const inbox = await readFile(personalMemoryPaths(root, USER_A).inbox, "utf8").catch(() => "")
-  expect(typeof inbox).toBe("string")
+  const paths = personalMemoryPaths(root, USER_A)
+  expect(await pathExists(join(paths.inbox, "pr_bbbbbbbbbbbb.json"))).toBe(true)
+  expect(await pathExists(join(paths.rules, "pr_bbbbbbbbbbbb.md"))).toBe(false)
   expect(ctx.events.some((event) => event.action === "personal_memory.propose")).toBe(true)
   expect(ctx.events.some((event) => event.action === "personal_memory.confirm")).toBe(false)
 
@@ -532,13 +594,13 @@ test("FR-036 头像菜单顶部入口「我的记忆」+「新」标，三栏工
   }
 })
 
-test("FR-037 右栏提醒行三态：有提议 / 没有新提醒 / 读取失败不显示 0 且异常按失败兜底", async () => {
+test("FR-037 右栏提醒行文案与三态源码接线（静态；运行态行为见 packages/app/src/personal-memory/memory-alert-entry.test.tsx）", async () => {
   expect(MEMORY_COPY.ALERT_COPY.pending(2)).toBe("● 记忆提议 2")
   expect(MEMORY_COPY.ALERT_COPY.view).toBe("查看 ▸")
   expect(MEMORY_COPY.ALERT_COPY.none).toBe("没有新提醒")
   expect(MEMORY_COPY.ALERT_COPY.readFailed).toBe("读取失败")
 
-  const entry = await repoFile("packages/app/src/personal-memory/memory-alert-entry.tsx")
+  const entry = stripSourceComments(await repoFile("packages/app/src/personal-memory/memory-alert-entry.tsx"))
   expect(entry.includes("ALERT_COPY.pending")).toBe(true)
   expect(entry.includes("ALERT_COPY.view")).toBe(true)
   expect(entry.includes("ALERT_COPY.none")).toBe(true)
@@ -546,19 +608,21 @@ test("FR-037 右栏提醒行三态：有提议 / 没有新提醒 / 读取失败�
   expect(entry.includes("role=\"alert\"")).toBe(true)
   expect(entry.includes("!计数合法")).toBe(true)
 
-  const connected = await repoFile("packages/app/src/personal-memory/memory-alert-entry-connected.tsx")
+  const connected = stripSourceComments(
+    await repoFile("packages/app/src/personal-memory/memory-alert-entry-connected.tsx"),
+  )
   expect(connected.includes(".alerts()")).toBe(true)
   expect(connected.includes("kind: \"failed\"")).toBe(true)
   expect(connected.includes("onCleanup")).toBe(true)
 
-  const band = await repoFile("packages/app/src/personal-memory/memory-alert-band.tsx")
+  const band = stripSourceComments(await repoFile("packages/app/src/personal-memory/memory-alert-band.tsx"))
   expect(band.includes("MemoryAlertEntryConnected")).toBe(true)
-  const slot = await repoFile("packages/app/src/ai-session/ai-session-slot.tsx")
+  const slot = stripSourceComments(await repoFile("packages/app/src/ai-session/ai-session-slot.tsx"))
   expect(slot.includes("MemoryAlertBand")).toBe(true)
   expect(slot.includes("memoryApi")).toBe(true)
 })
 
-test("FR-038 左栏导航文案与部件：标题、副标题、分段、分组、用量、待确认徽标与底部按钮", async () => {
+test("FR-038 左栏导航文案与部件源码接线（静态；运行态行为见 packages/app/src/personal-memory/memory-nav.test.tsx）", async () => {
   expect(MEMORY_COPY.NAV_COPY.title).toBe("我的记忆")
   expect(MEMORY_COPY.NAV_COPY.subtitle("张三")).toBe("跨项目 · 仅张三自己可见")
   expect(MEMORY_COPY.NAV_COPY.addGlyph).toBe("＋")
@@ -588,7 +652,7 @@ test("FR-038 左栏导航文案与部件：标题、副标题、分段、分组�
   ])
   expect(MEMORY_COPY.KIND_COPY.habit.mnemonic).toBe("AI 观察到的重复行为，确认后才生效")
 
-  const nav = await repoFile("packages/app/src/personal-memory/memory-nav.tsx")
+  const nav = stripSourceComments(await repoFile("packages/app/src/personal-memory/memory-nav.tsx"))
   for (const token of [
     "data-slot=\"memory-nav\"",
     "NAV_COPY.title",
@@ -610,7 +674,7 @@ test("FR-038 左栏导航文案与部件：标题、副标题、分段、分组�
   }
 })
 
-test("FR-039 中栏：胶囊/搜索/用量卡/统计/规矩资料分区与待确认独立视图，v1 无提升按钮", async () => {
+test("FR-039 中栏胶囊/搜索/用量卡/统计/分区与待确认视图源码接线（静态；运行态行为见 packages/app/src/personal-memory/memory-center.test.tsx、memory-pending.test.tsx、packages/app/src/workspace/workspace-entry.test.tsx）", async () => {
   expect(MEMORY_COPY.CENTER_COPY.title).toBe("我的记忆")
   expect(MEMORY_COPY.CENTER_COPY.privacyPill).toBe("仅自己可见 · 跨项目")
   expect(MEMORY_COPY.CENTER_COPY.addMemory).toBe("＋ 新增记忆")
@@ -626,7 +690,7 @@ test("FR-039 中栏：胶囊/搜索/用量卡/统计/规矩资料分区与待确
   expect(MEMORY_COPY.CENTER_COPY.sectionLibraryHint).toBe("不常驻，AI 需要时按需检索取用")
   expect(MEMORY_COPY.PENDING_COPY.title).toBe("待确认的提议")
 
-  const center = await repoFile("packages/app/src/personal-memory/memory-center.tsx")
+  const center = stripSourceComments(await repoFile("packages/app/src/personal-memory/memory-center.tsx"))
   for (const token of [
     "data-slot=\"memory-center-privacy-pill\"",
     "CENTER_COPY.privacyPill",
@@ -646,10 +710,10 @@ test("FR-039 中栏：胶囊/搜索/用量卡/统计/规矩资料分区与待确
   ]) {
     expect(center.includes(token)).toBe(true)
   }
-  const workspace = await repoFile("packages/app/src/workspace/workspace-entry.tsx")
+  const workspace = stripSourceComments(await repoFile("packages/app/src/workspace/workspace-entry.tsx"))
   expect(workspace.includes("<MemoryPending")).toBe(true)
   expect(workspace.includes("显示待确认()")).toBe(true)
-  const pending = await repoFile("packages/app/src/personal-memory/memory-pending.tsx")
+  const pending = stripSourceComments(await repoFile("packages/app/src/personal-memory/memory-pending.tsx"))
   expect(pending.includes("PENDING_COPY.title")).toBe(true)
   expect(pending.includes("PENDING_COPY.empty")).toBe(true)
 
@@ -661,7 +725,7 @@ test("FR-039 中栏：胶囊/搜索/用量卡/统计/规矩资料分区与待确
   }
 })
 
-test("FR-040 新增记忆表单：定位语/四字段/九类口诀/占位/指针提示，保存落盘写审计", async () => {
+test("FR-040 新增记忆表单文案与字段源码接线（静态；运行态行为见 packages/app/src/personal-memory/memory-form.test.tsx；保存落盘写审计）", async () => {
   expect(MEMORY_COPY.FORM_COPY.positioning).toBe(MEMORY_COPY.POSITIONING_LINE)
   expect(MEMORY_COPY.FORM_COPY.modes.add).toEqual({ title: "新增记忆", submit: "保存" })
   expect(MEMORY_COPY.FORM_COPY.titleLabel).toBe("标题")
@@ -673,7 +737,7 @@ test("FR-040 新增记忆表单：定位语/四字段/九类口诀/占位/指针
   expect(MEMORY_COPY.FORM_COPY.globalScope).toBe("全局（所有项目）")
   expect(Object.keys(MEMORY_COPY.KIND_COPY).length).toBe(9)
 
-  const form = await repoFile("packages/app/src/personal-memory/memory-form.tsx")
+  const form = stripSourceComments(await repoFile("packages/app/src/personal-memory/memory-form.tsx"))
   for (const token of [
     "FORM_COPY.positioning",
     "data-slot=\"memory-form-kind\"",
@@ -710,14 +774,14 @@ test("FR-040 新增记忆表单：定位语/四字段/九类口诀/占位/指针
   expect(ctx.events.map((event) => event.action)).toEqual(["personal_memory.create"])
 })
 
-test("FR-041 生效提示 UI 文案与接线：标记剥离不回流正文，四动作回调齐全", async () => {
+test("FR-041 生效提示文案与接线（静态；运行态行为见 packages/app/src/personal-memory/memory-apply-hint.test.tsx、packages/app/src/ai-session/session-panel.test.tsx）", async () => {
   expect(MEMORY_COPY.APPLY_HINT_COPY.line("preference", "结论先行")).toBe("已按你的偏好：结论先行")
   expect(MEMORY_COPY.APPLY_HINT_COPY.view).toBe("查看")
   expect(MEMORY_COPY.APPLY_HINT_COPY.disable).toBe("停用")
   expect(MEMORY_COPY.APPLY_HINT_COPY.mute).toBe("不再提示")
   expect(Object.keys(MEMORY_COPY.APPLY_HINT_COPY.kindWords).length).toBe(9)
 
-  const hint = await repoFile("packages/app/src/personal-memory/memory-apply-hint.tsx")
+  const hint = stripSourceComments(await repoFile("packages/app/src/personal-memory/memory-apply-hint.tsx"))
   expect(hint.includes("APPLY_HINT_PREFERENCE_KEY = \"personalMemory.applyHint\"")).toBe(true)
   expect(hint.includes("oh_personal_memory")).toBe(true)
   expect(hint.includes("APPLY_HINT_COPY.line")).toBe(true)
@@ -725,7 +789,7 @@ test("FR-041 生效提示 UI 文案与接线：标记剥离不回流正文，四
   expect(hint.includes("APPLY_HINT_COPY.disable")).toBe(true)
   expect(hint.includes("APPLY_HINT_COPY.mute")).toBe(true)
 
-  const session = await repoFile("packages/app/src/ai-session/session-panel.tsx")
+  const session = stripSourceComments(await repoFile("packages/app/src/ai-session/session-panel.tsx"))
   expect(session.includes("MemoryApplyHint")).toBe(true)
   expect(session.includes("parseMemoryApplyHints")).toBe(true)
   expect(session.includes("<MemoryApplyHint")).toBe(true)
@@ -737,7 +801,7 @@ test("FR-041 生效提示 UI 文案与接线：标记剥离不回流正文，四
   expect(stripped.text.includes("oh-pm")).toBe(false)
 })
 
-test("FR-042 空状态三部分与三条示例：文案内置脱敏、点「用这个」只预填不自动写入，冷启动零条目", async () => {
+test("FR-042 空状态文案与示例预填源码接线（静态；运行态行为见 packages/app/src/personal-memory/memory-center.test.tsx）", async () => {
   expect(MEMORY_COPY.EMPTY_COPY.guidance).toBe("在任意项目里对 AI 说『记住：……』，或点下面的示例，或点『＋ 新增记忆』")
   expect(MEMORY_COPY.EMPTY_COPY.use).toBe("用这个")
   expect(MEMORY_COPY.EMPTY_COPY.skip).toBe("不用")
@@ -751,14 +815,19 @@ test("FR-042 空状态三部分与三条示例：文案内置脱敏、点「用�
     expect(examplesText.includes(sentinel)).toBe(false)
   }
 
-  const center = await repoFile("packages/app/src/personal-memory/memory-center.tsx")
+  const center = stripSourceComments(await repoFile("packages/app/src/personal-memory/memory-center.tsx"))
   expect(center.includes("data-slot=\"memory-center-empty\"")).toBe(true)
   expect(center.includes("EMPTY_COPY.guidance")).toBe(true)
   expect(center.includes("EMPTY_EXAMPLES")).toBe(true)
   expect(center.includes("EMPTY_COPY.use")).toBe(true)
   expect(center.includes("EMPTY_COPY.examplesNote")).toBe(true)
-  expect(center.includes("onPrefillExample")).toBe(true)
-  expect(center.includes("不调用 onSave")).toBe(true)
+  const handlerStart = center.indexOf("const 用示例 =")
+  const handlerEnd = center.indexOf("const 不用示例 =", handlerStart)
+  expect(handlerStart >= 0 && handlerEnd > handlerStart).toBe(true)
+  const useExampleHandler = center.slice(handlerStart, handlerEnd)
+  expect(useExampleHandler.includes("props.onPrefillExample?.(prefill)")).toBe(true)
+  expect(useExampleHandler.includes("set表单(")).toBe(true)
+  expect(useExampleHandler.includes("onSave")).toBe(false)
 
   const root = await tempDir()
   const paths = await init(root, USER_A)

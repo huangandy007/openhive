@@ -126,12 +126,12 @@
 
 | 命令 | 实得输出 |
 |---|---|
-| `cd packages/opencode && timeout 300 bun test test/session/personal-memory-long-session.test.ts test/server/openhive-personal-memory-traceability.test.ts` | `4 pass / 0 fail / 7282 expect() calls / Ran 4 tests across 2 files. [3.19s]`（长会话 1 + 追溯性 3） |
-| `cd packages/opencode && timeout 180 bun test test/personal-memory/acceptance.test.ts test/server/openhive-personal-memory-traceability.test.ts` | `23 pass / 0 fail / 3567 expect() calls / Ran 23 tests across 2 files. [2.36s]` |
+| `cd packages/opencode && timeout 300 bun test test/session/personal-memory-long-session.test.ts test/server/openhive-personal-memory-traceability.test.ts` | `4 pass / 0 fail / 7282 expect() calls / Ran 4 tests across 2 files. [2.99s]`（长会话 1 + 追溯性 3） |
+| `cd packages/opencode && timeout 180 bun test test/personal-memory/acceptance.test.ts test/server/openhive-personal-memory-traceability.test.ts` | `23 pass / 0 fail / 3570 expect() calls / Ran 23 tests across 2 files. [2.48s]` |
 | `cd packages/opencode && timeout 180 bun test test/personal-memory` | `463 pass / 0 fail / 7757 expect() calls / Ran 463 tests across 28 files. [12.32s]` |
 | `cd packages/opencode && timeout 240 bun test test/session/personal-memory-inject.test.ts test/session/personal-memory-long-session.test.ts test/session/personal-memory-processor.test.ts test/session/personal-memory-prompt.test.ts test/skill/personal-memory.test.ts test/server/openhive-personal-memory-export-import.test.ts test/server/openhive-personal-memory-routes.test.ts test/server/openhive-personal-memory-skill.test.ts test/server/openhive-personal-memory-traceability.test.ts test/server/openhive-personal-memory-us10.test.ts` | `80 pass / 0 fail / 8506 expect() calls / Ran 80 tests across 10 files. [27.71s]` |
-| `timeout 600 bun run typecheck`（worktree 根） | `Tasks: 32 successful, 32 total / Cached: 31 cached, 32 total / Time: 10.874s` |
-| `timeout 600 bun run lint`（worktree 根） | **exit 1**：`Found 8201 warnings and 1 error.` 唯一 error 为既有无关文件 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179:19` 的八进制转义告警（`\200B`）；T018 改动文件定向 `bunx oxlint` 为 `Found 81 warnings and 0 errors`（其中 `acceptance.test.ts` 0 warnings / 0 errors） |
+| `timeout 600 bun run typecheck`（worktree 根） | `Tasks: 32 successful, 32 total / Cached: 31 cached, 32 total / Time: 10.898s` |
+| `timeout 600 bun run lint`（worktree 根） | **exit 1**：1 个既有无关 error，位于 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179:19`（八进制转义 `\200B`）；warning 数随运行波动（未钉死/省略）。T018 改动文件定向 `bunx oxlint` 为 0 errors（warning 数同随运行波动，不钉死） |
 | `git diff --stat bun.lock` | 空（未跑 `bun install`，未改锁文件） |
 
 ### 6.2 追溯性与第二期负向断言
@@ -154,5 +154,7 @@
 ### 6.4 缺口（不谎称已覆盖）
 
 - §4 真栈与真实模型人工冒烟 9 步：**未跑**（需真栈 + 真实模型 + 浏览器；T018 只跑离线确定性测试，不调用真实模型/不联网）。
-- 根目录 `bun run lint`：**exit 1**，因既有无关 `packages/session-ui/src/v2/components/prompt-input/index.tsx` 的八进制转义 error；按最小改动原则未修，T018 改动文件定向 oxlint 为 0 error（81 warnings，含既有测试文件的告警）。
+- 根目录 `bun run lint`：**exit 1**，因既有无关 `packages/session-ui/src/v2/components/prompt-input/index.tsx` 的八进制转义 error；按最小改动原则未修，T018 改动文件定向 oxlint 为 0 errors（warning 数随运行波动，未钉死）。
 - 视觉真机壳层（实际像素/主题切换/截图）：未跑浏览器截图，仅以源码/主题令牌断言覆盖。
+- **长会话仿真覆盖边界（T018 Fix round 1）**：`personal-memory-long-session.test.ts` 的 100 回合消息历史/系统提示数组由测试按真实契约组装，不启动真实 SessionPrompt/SessionProcessor 装配管线；真实管线的无回流、标记剥离与 applyHints 元数据隔离由 T012 `packages/opencode/test/session/personal-memory-processor.test.ts`（约 L255 起）与 `packages/opencode/test/session/personal-memory-prompt.test.ts` 守护。
+- FR-037..042 的 `acceptance.test.ts` 验收标题已改为「源码接线（静态）」，并分别引用真实 app 组件运行态测试：FR-037 `memory-alert-entry.test.tsx`；FR-038 `memory-nav.test.tsx`；FR-039 `memory-center.test.tsx` / `memory-pending.test.tsx` / `workspace-entry.test.tsx`；FR-040 `memory-form.test.tsx`；FR-041 `memory-apply-hint.test.tsx` / `session-panel.test.tsx`；FR-042 `memory-center.test.tsx`（文件均已核实存在）。
