@@ -7,21 +7,26 @@ import { BackgroundJob } from "../../src/background/job"
 import {
   CHECKPOINT_FAILED_MESSAGE,
   CHECKPOINT_HINT_LINE,
+  CHECKPOINT_START_FAILED_MESSAGE,
   CHECKPOINT_TIMEOUT_MESSAGE,
   IDLE_CHECKPOINT_JOB_TITLE,
   IDLE_CHECKPOINT_JOB_TYPE,
+  IDLE_LISTENER_FAILED_MESSAGE,
   REMEMBER_HINT_LINE,
   evaluateTurnTriggers,
   listenIdleCheckpoints,
   matchesRememberPhrase,
   noopCheckpointWorker,
   prepareTurnTriggers,
+  runArchiveCheckpoint,
   runBoundedCheckpoint,
   startIdleCheckpointJob,
+  type CheckpointWorkerInput,
 } from "../../src/personal-memory/triggers"
 import {
   clearPersonalMemorySessionMirror,
   defaultPersonalMemorySessionState,
+  getPersonalMemorySessionMirror,
   readPersonalMemorySessionMetadata,
   type SessionStateStore,
 } from "../../src/personal-memory/session-state"
@@ -43,6 +48,22 @@ function captureLog(): { calls: Array<{ message: string; details?: Record<string
     calls.push(details === undefined ? { message } : { message, details })
   }
   return { calls, log }
+}
+
+async function captureConsoleWarn<T>(
+  run: () => Promise<T>,
+): Promise<{ result: T; calls: Array<{ message: unknown; details?: unknown }> }> {
+  const calls: Array<{ message: unknown; details?: unknown }> = []
+  const original = console.warn
+  console.warn = (message: unknown, ...rest: unknown[]) => {
+    calls.push(rest.length > 0 ? { message, details: rest[0] } : { message })
+  }
+  try {
+    const result = await run()
+    return { result, calls }
+  } finally {
+    console.warn = original
+  }
 }
 
 describe("T012 记住短语表（固定短语逐条覆盖）", () => {
@@ -184,17 +205,26 @@ describe("T012 有界检查点（单次、超时、失败不重试、无变化�
     expect(result).toBe("completed")
     expect(calls).toBe(1)
 
+    const mirrorBefore = getPersonalMemorySessionMirror("ses_noop_2")
+    expect(mirrorBefore === undefined).toBe(true)
+    let noopCalls = 0
+    const observedInputs: CheckpointWorkerInput[] = []
     const noopResult = await Effect.runPromise(
       runBoundedCheckpoint({
-        worker: noopCheckpointWorker,
+        worker: (input) => {
+          noopCalls += 1
+          observedInputs.push(input)
+          return noopCheckpointWorker(input)
+        },
         input: { sessionID: "ses_noop_2", reason: "idle", root: dir },
       }),
     )
     expect(noopResult).toBe("completed")
+    expect(noopCalls).toBe(1)
+    expect(observedInputs).toEqual([{ sessionID: "ses_noop_2", reason: "idle", root: dir }])
     expect(await readdir(dir)).toEqual([])
-
-    const messages: unknown[] = []
-    expect(messages.length).toBe(0)
+    expect(getPersonalMemorySessionMirror("ses_noop_2") === mirrorBefore).toBe(true)
+    expect(getPersonalMemorySessionMirror("ses_noop_2") === undefined).toBe(true)
   })
 
   test("worker 超时：返回 timeout、只调用一次、不重试，日志只含固定字段", async () => {
@@ -242,6 +272,60 @@ describe("T012 有界检查点（单次、超时、失败不重试、无变化�
     expect(failedLog?.details?.["project_id"]).toBe("proj_1")
     const serialized = JSON.stringify(capture.calls)
     expect(serialized.includes("secret-error-text")).toBe(false)
+  })
+
+  test("未传 log 时默认 logger 仍记录失败/超时固定字段", async () => {
+    const failed = await captureConsoleWarn(() =>
+      Effect.runPromise(
+        runBoundedCheckpoint({
+          worker: () => Effect.fail(new Error("secret-default-fail")),
+          input: { sessionID: "ses_default_fail", reason: "idle" },
+        }),
+      ),
+    )
+    expect(failed.result).toBe("failed")
+    const failedLog = failed.calls.find((call) => call.message === CHECKPOINT_FAILED_MESSAGE)
+    expect(failedLog !== undefined).toBe(true)
+    expect((failedLog?.details as Record<string, unknown> | undefined)?.["error_code"]).toBe("failed")
+    expect((failedLog?.details as Record<string, unknown> | undefined)?.["session_id"]).toBe("ses_default_fail")
+    expect(JSON.stringify(failed.calls).includes("secret-default-fail")).toBe(false)
+
+    const timedOut = await captureConsoleWarn(() =>
+      Effect.runPromise(
+        runBoundedCheckpoint({
+          worker: () => Effect.sleep("500 millis").pipe(Effect.as("secret-default-timeout")),
+          input: { sessionID: "ses_default_timeout", reason: "idle" },
+          timeout: "20 millis",
+        }),
+      ),
+    )
+    expect(timedOut.result).toBe("timeout")
+    const timeoutLog = timedOut.calls.find((call) => call.message === CHECKPOINT_TIMEOUT_MESSAGE)
+    expect(timeoutLog !== undefined).toBe(true)
+    expect((timeoutLog?.details as Record<string, unknown> | undefined)?.["error_code"]).toBe("timeout")
+    expect((timeoutLog?.details as Record<string, unknown> | undefined)?.["session_id"]).toBe("ses_default_timeout")
+    expect(JSON.stringify(timedOut.calls).includes("secret-default-timeout")).toBe(false)
+  })
+
+  test("归档检查点未传 log 时默认 logger 记固定字段", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "oh-pm-t012-archive-log-"))
+    tempDirs.push(dir)
+    const archived = await captureConsoleWarn(() =>
+      Effect.runPromise(
+        runArchiveCheckpoint({
+          projectId: "proj_archive_default",
+          members: [{ userId: "u_archive" }],
+          root: dir,
+          worker: () => Effect.fail(new Error("secret-archive-default-fail")),
+        }),
+      ),
+    )
+    expect(archived.result).toBe("failed")
+    const log = archived.calls.find((call) => call.message === CHECKPOINT_FAILED_MESSAGE)
+    expect(log !== undefined).toBe(true)
+    expect((log?.details as Record<string, unknown> | undefined)?.["project_id"]).toBe("proj_archive_default")
+    expect((log?.details as Record<string, unknown> | undefined)?.["error_code"]).toBe("failed")
+    expect(JSON.stringify(archived.calls).includes("secret-archive-default-fail")).toBe(false)
   })
 })
 
@@ -304,5 +388,55 @@ describe("T012 Idle 事件 → 单次有界 BackgroundJob", () => {
     const serialized = JSON.stringify(capture.calls)
     expect(serialized.includes("secret-start-failure")).toBe(false)
     expect(serialized.includes("ses_start_fail")).toBe(true)
+  })
+
+  test("投递失败未传 log 时默认 logger 仍记固定字段", async () => {
+    const background: Pick<BackgroundJob.Interface, "start"> = {
+      start: () => Effect.die(new Error("secret-default-start-failure")),
+    }
+    const captured = await captureConsoleWarn(() =>
+      Effect.runPromise(startIdleCheckpointJob("ses_default_start_fail", { background })),
+    )
+    expect(captured.result === undefined).toBe(true)
+    const log = captured.calls.find((call) => call.message === CHECKPOINT_START_FAILED_MESSAGE)
+    expect(log !== undefined).toBe(true)
+    expect((log?.details as Record<string, unknown> | undefined)?.["error_code"]).toBe("start_failed")
+    expect((log?.details as Record<string, unknown> | undefined)?.["session_id"]).toBe("ses_default_start_fail")
+    expect(JSON.stringify(captured.calls).includes("secret-default-start-failure")).toBe(false)
+  })
+
+  test("Idle 监听流错误：默认 logger 记固定字段并仍调用 onError", async () => {
+    const events = {
+      subscribe: () =>
+        Stream.concat(
+          Stream.make({ data: { sessionID: "ses_stream_1" } }),
+          Stream.fromEffect(Effect.die(new Error("secret-stream-error"))),
+        ),
+    }
+    const background: Pick<BackgroundJob.Interface, "start"> = {
+      start: (input) =>
+        Effect.succeed({
+          id: input.id ?? "job",
+          type: input.type,
+          status: "running" as const,
+          started_at: 1,
+        }),
+    }
+    const errors: unknown[] = []
+    const captured = await captureConsoleWarn(() =>
+      Effect.runPromise(
+        listenIdleCheckpoints(events, {
+          background,
+          onError: (error) => errors.push(error),
+        }),
+      ),
+    )
+    expect(errors.length).toBe(1)
+    const log = captured.calls.find(
+      (call) => call.message === IDLE_LISTENER_FAILED_MESSAGE,
+    )
+    expect(log !== undefined).toBe(true)
+    expect(typeof (log?.details as Record<string, unknown> | undefined)?.["error_code"] === "string").toBe(true)
+    expect(JSON.stringify(captured.calls).includes("secret-stream-error")).toBe(false)
   })
 })

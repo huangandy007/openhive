@@ -29,7 +29,7 @@ import {
   readPersonalMemoryApplyHints,
   readPersonalMemorySessionMetadata,
 } from "../../src/personal-memory/session-state"
-import { writeEntry } from "../../src/personal-memory/storage"
+import { writeEntry, type LogFn } from "../../src/personal-memory/storage"
 import type { Entry } from "../../src/personal-memory/types"
 
 const USER_ID = "u_t012_proc"
@@ -42,6 +42,14 @@ const T0 = "2026-12-20T10:00:00Z"
 function assistantMetadata(info: SessionV1.Info): Record<string, unknown> | undefined {
   if (info.role !== "assistant") throw new Error("expected assistant message info")
   return info.metadata
+}
+
+function captureLog(): { calls: Array<{ message: string; details?: Record<string, unknown> }>; log: LogFn } {
+  const calls: Array<{ message: string; details?: Record<string, unknown> }> = []
+  const log: LogFn = (message, details) => {
+    calls.push(details === undefined ? { message } : { message, details })
+  }
+  return { calls, log }
 }
 
 afterEach(() => {
@@ -343,7 +351,7 @@ describe("T012 processor 生效提示处理", () => {
     ),
   )
 
-  it.live("每会话 applyHints 上限为 2：第三个条目被过滤", () =>
+  it.live("每会话 applyHints 上限为 1（env 覆盖默认 2）：后续条目被过滤", () =>
     provideTmpdirServer(
       ({ dir, llm }) =>
         Effect.gen(function* () {
@@ -369,7 +377,7 @@ describe("T012 processor 生效提示处理", () => {
             personalMemory: {
               userId: USER_ID,
               root: dir,
-              env: { OPENHIVE_PERSONAL_MEMORY_APPLY_HINTS_PER_SESSION: "2" },
+              env: { OPENHIVE_PERSONAL_MEMORY_APPLY_HINTS_PER_SESSION: "1" },
               now: () => NOW,
               applyHint: "on",
             },
@@ -381,13 +389,13 @@ describe("T012 processor 生效提示处理", () => {
           const textPart = stored.parts.find((part): part is SessionV1.TextPart => part.type === "text")
           expect(textPart?.text).toBe("三条结论。")
           const hints = readPersonalMemoryApplyHints(assistantMetadata(stored.info))
-          expect(hints.map((item) => item.entryId)).toStrictEqual([ENTRY_A, ENTRY_B])
+          expect(hints.map((item) => item.entryId)).toStrictEqual([ENTRY_A])
 
           const sessionInfo = yield* session.get(chat.id)
           const state = readPersonalMemorySessionMetadata(sessionInfo.metadata).state
-          expect(state.applyHintsShown).toBe(2)
+          expect(state.applyHintsShown).toBe(1)
           expect(state.applyHintByEntry[ENTRY_A]).toBe("2026-12-21")
-          expect(state.applyHintByEntry[ENTRY_B]).toBe("2026-12-21")
+          expect(state.applyHintByEntry[ENTRY_B] === undefined).toBe(true)
           expect(state.applyHintByEntry[ENTRY_C] === undefined).toBe(true)
         }),
       { config: (url) => providerCfg(url) },
@@ -479,6 +487,62 @@ describe("T012 processor 生效提示处理", () => {
           const textPart = stored.parts.find((part): part is SessionV1.TextPart => part.type === "text")
           expect(textPart?.text).toBe("未注入。")
           expect(readPersonalMemoryApplyHints(assistantMetadata(stored.info)).length).toBe(0)
+        }),
+      { config: (url) => providerCfg(url) },
+    ),
+  )
+
+  it.live("偏好库构造抛错（非法 PG_POOL_MAX）：text-end 仍剥离标记并落盘、不失败、记固定字段日志", () =>
+    provideTmpdirServer(
+      ({ dir, llm }) =>
+        Effect.gen(function* () {
+          const { processors, session, provider } = yield* boot()
+          yield* Effect.promise(() => writeFixtures(dir, [entry({ id: ENTRY_A })]))
+          yield* llm.text(`结论。<!--oh-pm:used=${ENTRY_A}-->`)
+
+          const chat = yield* session.create({})
+          const parent = yield* user(chat.id, "hi")
+          recordSessionInjectedEntryIds(chat.id, [ENTRY_A])
+          const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+          const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+          const capture = captureLog()
+          const handle = yield* processors.create({
+            assistantMessage: msg,
+            sessionID: chat.id,
+            model: mdl,
+            personalMemory: {
+              userId: USER_ID,
+              root: dir,
+              env: {
+                PG_HOST: "127.0.0.1",
+                PG_PORT: "5432",
+                PG_USER: "u_t012_proc",
+                PG_PASSWORD: "secret-pg-password",
+                PG_DATABASE: "db_t012",
+                PG_POOL_MAX: "abc",
+              },
+              now: () => NOW,
+              log: capture.log,
+            },
+          })
+
+          yield* handle.process(streamInput(chat.id, parent, mdl, "hi"))
+
+          const stored = yield* MessageV2.get({ sessionID: chat.id, messageID: msg.id })
+          const textPart = stored.parts.find((part): part is SessionV1.TextPart => part.type === "text")
+          expect(textPart !== undefined).toBe(true)
+          expect(textPart?.text).toBe("结论。")
+          expect(textPart?.text.includes("oh-pm")).toBe(false)
+
+          const failure = capture.calls.find((call) => call.details?.["error_code"] === "read_failed")
+          expect(failure !== undefined).toBe(true)
+          expect(failure?.details?.["session_id"]).toBe(chat.id)
+          expect(failure?.details?.["user_id"]).toBe(USER_ID)
+          const serialized = JSON.stringify(capture.calls)
+          expect(serialized.includes("secret-pg-password")).toBe(false)
+          expect(serialized.includes("先查后改")).toBe(false)
+          expect(serialized.includes("改文件前先查清依赖")).toBe(false)
+          expect(serialized.includes("ses_secret_ref_001")).toBe(false)
         }),
       { config: (url) => providerCfg(url) },
     ),

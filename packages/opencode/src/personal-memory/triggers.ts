@@ -23,7 +23,7 @@ import {
   type PersonalMemorySessionState,
   type SessionStateOptions,
 } from "./session-state"
-import type { LogFn } from "./storage"
+import { errorCodeOf, type LogFn } from "./storage"
 
 /** 记住提示固定行（C-INJ-6，逐字）。 */
 export const REMEMBER_HINT_LINE =
@@ -37,6 +37,8 @@ export const CHECKPOINT_TIMEOUT_DEFAULT = "120 seconds" as const
 export const CHECKPOINT_FAILED_MESSAGE = "[personal-memory] 检查点任务失败"
 export const CHECKPOINT_TIMEOUT_MESSAGE = "[personal-memory] 检查点任务超时"
 export const CHECKPOINT_START_FAILED_MESSAGE = "[personal-memory] 检查点任务投递失败"
+export const IDLE_LISTENER_FAILED_MESSAGE = "[personal-memory] Idle 检查点监听失败"
+export const IDLE_EVENT_FAILED_MESSAGE = "[personal-memory] Idle 检查点事件处理失败"
 export const IDLE_CHECKPOINT_JOB_TYPE = "personal-memory.idle-checkpoint"
 export const IDLE_CHECKPOINT_JOB_TITLE = "个人记忆检查点"
 export const ARCHIVE_CHECKPOINT_JOB_TYPE = "personal-memory.archive-checkpoint"
@@ -168,8 +170,8 @@ export interface CheckpointWorkerInput {
 export type CheckpointWorker = (input: CheckpointWorkerInput) => Effect.Effect<string, unknown>
 
 /**
- * 默认 worker：无变化 ⇒ 零消息零文件，只返回固定字符串 `"noop"`。
- * 接入真实「读会话 → 判定 → memory_propose」流程时由调用方注入 worker（见 task-012-report handoff）。
+ * 默认 noop 占位，T014 替换为真实 worker（读会话 → 判定 → memory_propose）。
+ * 当前只返回固定字符串 `"noop"`，无变化 ⇒ 零消息零文件。
  */
 export const noopCheckpointWorker: CheckpointWorker = () => Effect.succeed("noop")
 
@@ -182,6 +184,11 @@ export interface RunBoundedCheckpointOptions {
   readonly log?: LogFn
 }
 
+const defaultLog: LogFn = (message, details) => {
+  if (details === undefined) console.warn(message)
+  else console.warn(message, details)
+}
+
 function checkpointLog(log: LogFn, message: string, fields: Record<string, unknown>): void {
   log(message, fields)
 }
@@ -189,12 +196,13 @@ function checkpointLog(log: LogFn, message: string, fields: Record<string, unkno
 /**
  * 单次有界执行：worker 只调用一次；超时或失败记固定字段日志并返回 `"failed"/"timeout"`，
  * **不重试**（Effect 只跑一次，不使用 retry/repeat/schedule）。
+ * 未传 `log` 时使用默认 logger（console.warn），保证失败/超时永远留下固定字段记录。
  */
 export const runBoundedCheckpoint = (
   options: RunBoundedCheckpointOptions,
 ): Effect.Effect<BoundedCheckpointResult, never> =>
   Effect.gen(function* () {
-    const log = options.log
+    const log = options.log ?? defaultLog
     const timeout = options.timeout ?? CHECKPOINT_TIMEOUT_DEFAULT
     let timedOut = false
     const run = options.worker(options.input).pipe(
@@ -213,9 +221,7 @@ export const runBoundedCheckpoint = (
           ...(options.input.projectId !== undefined ? { project_id: options.input.projectId } : {}),
           error_code: timedOut ? "timeout" : "failed",
         }
-        if (log !== undefined) {
-          checkpointLog(log, timedOut ? CHECKPOINT_TIMEOUT_MESSAGE : CHECKPOINT_FAILED_MESSAGE, fields)
-        }
+        checkpointLog(log, timedOut ? CHECKPOINT_TIMEOUT_MESSAGE : CHECKPOINT_FAILED_MESSAGE, fields)
         const squashed = Cause.squash(cause)
         return Effect.succeed(
           timedOut || squashed === "checkpoint_timeout" ? ("timeout" as const) : ("failed" as const),
@@ -246,12 +252,13 @@ export const startIdleCheckpointJob = (
 ): Effect.Effect<BackgroundJob.Info | undefined> =>
   Effect.gen(function* () {
     const worker = options.worker ?? noopCheckpointWorker
+    const log = options.log ?? defaultLog
     const input: CheckpointWorkerInput = { sessionID, reason: "idle" }
     const run = runBoundedCheckpoint({
       worker,
       input,
       ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
-      ...(options.log !== undefined ? { log: options.log } : {}),
+      log,
     })
     const started = yield* options.background
       .start({
@@ -263,12 +270,10 @@ export const startIdleCheckpointJob = (
       })
       .pipe(
         Effect.catchCause((cause) => {
-          if (options.log !== undefined) {
-            checkpointLog(options.log, CHECKPOINT_START_FAILED_MESSAGE, {
-              session_id: sessionID,
-              error_code: "start_failed",
-            })
-          }
+          checkpointLog(log, CHECKPOINT_START_FAILED_MESSAGE, {
+            session_id: sessionID,
+            error_code: "start_failed",
+          })
           void cause
           return Effect.succeed(undefined)
         }),
@@ -287,24 +292,35 @@ export interface IdleListenerOptions extends IdleCheckpointJobOptions {
 export const listenIdleCheckpoints = (
   events: { readonly subscribe: (definition: typeof SessionStatus.Event.Idle) => Stream.Stream<{ readonly data: { readonly sessionID: string } }> },
   options: IdleListenerOptions,
-): Effect.Effect<void, never> =>
-  events
+): Effect.Effect<void, never> => {
+  const log = options.log ?? defaultLog
+  return events
     .subscribe(SessionStatus.Event.Idle)
     .pipe(
       Stream.runForEach((event) =>
         startIdleCheckpointJob(event.data.sessionID, options).pipe(
           Effect.asVoid,
           Effect.catchCause((cause) => {
-            options.onError?.(Cause.squash(cause))
+            const error = Cause.squash(cause)
+            checkpointLog(log, IDLE_EVENT_FAILED_MESSAGE, {
+              session_id: event.data.sessionID,
+              error_code: errorCodeOf(error) ?? "event_handler_failed",
+            })
+            options.onError?.(error)
             return Effect.void
           }),
         ),
       ),
       Effect.catchCause((cause) => {
-        options.onError?.(Cause.squash(cause))
+        const error = Cause.squash(cause)
+        checkpointLog(log, IDLE_LISTENER_FAILED_MESSAGE, {
+          error_code: errorCodeOf(error) ?? "listener_failed",
+        })
+        options.onError?.(error)
         return Effect.void
       }),
     )
+}
 
 export interface ArchiveCheckpointOptions {
   readonly projectId: string
@@ -333,16 +349,15 @@ export const runArchiveCheckpoint = (
     ...(options.log !== undefined ? { log: options.log } : {}),
   })
 
-/** 归档前检查点入口（archive.ts 默认接缝）：不抛错，只返回有界结果。 */
+/** 归档前检查点入口（archive.ts 默认接缝）：不抛错，失败/超时通过默认固定字段日志记录，只返回有界结果。 */
 export const defaultPreArchiveCheckpoint = (input: ArchiveCheckpointInput): Promise<void> =>
   Effect.runPromise(
     runArchiveCheckpoint({
       ...input,
       worker: noopCheckpointWorker,
+      log: defaultLog,
     }),
-  ).then((result) => {
-    void result
-  })
+  ).then(() => undefined)
 
 /** 归档前有界任务可注入 runner（测试 / 调用方替换 worker）。 */
 export type PreArchiveCheckpoint = (input: ArchiveCheckpointInput) => Promise<void> | void

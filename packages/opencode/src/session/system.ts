@@ -1,6 +1,6 @@
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 // 【保留的定制 · 同步上游时不要丢】027 个人记忆：Option 用于可选读取 User.Service。
-import { Context, Effect, Layer, Option } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option } from "effect"
 
 import { InstanceState } from "@/effect/instance-state"
 
@@ -81,6 +81,18 @@ export interface PersonalMemorySystemOptions {
   readonly hintLines?: readonly string[]
   readonly projectArchived?: boolean
   readonly scenarioTags?: readonly ScenarioTag[]
+  /** 测试/调用方可注入归档状态读取（缺省从 PG 读）；reject 时按未归档处理（fail-open）。 */
+  readonly readProjectArchived?: (projectId: string) => Promise<boolean>
+  /** 测试/调用方可注入场景标签读取（缺省从 PG 读）；reject 时按空集处理（fail-open）。 */
+  readonly readScenarioTags?: (projectId: string) => Promise<readonly ScenarioTag[]>
+}
+
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：归档态/场景标签读取失败时的默认固定字段日志。
+const ARCHIVE_STATE_READ_FAILED_MESSAGE = "[personal-memory] 项目归档状态读取失败，按未归档处理"
+const SCENARIO_TAGS_READ_FAILED_MESSAGE = "[personal-memory] 场景标签读取失败，按空集处理"
+const defaultLog: LogFn = (message, details) => {
+  if (details === undefined) console.warn(message)
+  else console.warn(message, details)
 }
 
 export interface Interface {
@@ -210,35 +222,53 @@ const layer = Layer.effect(
         if (identity === null) return undefined
 
         const projectId = identity.projectId
+        const log = input.log ?? defaultLog
         let projectArchived: boolean | undefined = input.projectArchived
         if (projectArchived === undefined) {
           projectArchived = false
           if (projectId !== null) {
-            const pg = scenarioPg(env)
-            if (pg !== undefined) {
-              try {
-                const states = yield* Effect.promise(() => archiveStatesOf(pg, [projectId]))
-                projectArchived = states.get(projectId)?.archived === true
-              } catch (error) {
-                const code = errorCodeOf(error) ?? "unexpected"
-                const log = input.log ?? ((message, details) => (details ? console.warn(message, details) : console.warn(message)))
-                log("[personal-memory] 项目归档状态读取失败，按未归档处理", {
-                  user_id: identity.userId,
-                  session_id: input.sessionID,
-                  project_id: projectId,
-                  error_code: code,
-                })
-                projectArchived = false
-              }
+            const readArchive =
+              input.readProjectArchived ??
+              (async (pid: string) => {
+                const pg = scenarioPg(env)
+                if (pg === undefined) return false
+                const states = await archiveStatesOf(pg, [pid])
+                return states.get(pid)?.archived === true
+              })
+            const archiveExit = yield* Effect.promise(async () => readArchive(projectId)).pipe(Effect.exit)
+            if (Exit.isSuccess(archiveExit)) {
+              projectArchived = archiveExit.value
+            } else {
+              log(ARCHIVE_STATE_READ_FAILED_MESSAGE, {
+                user_id: identity.userId,
+                session_id: input.sessionID,
+                project_id: projectId,
+                error_code: errorCodeOf(Cause.squash(archiveExit.cause)) ?? "unexpected",
+              })
+              projectArchived = false
             }
           }
         }
-        const scenarioTags =
-          input.scenarioTags !== undefined
-            ? input.scenarioTags
-            : projectId !== null
-              ? yield* Effect.promise(() => scenarioTagsOf(projectId, { env }))
-              : []
+        let scenarioTags: readonly ScenarioTag[]
+        if (input.scenarioTags !== undefined) {
+          scenarioTags = input.scenarioTags
+        } else if (projectId === null) {
+          scenarioTags = []
+        } else {
+          const readTags = input.readScenarioTags ?? ((pid: string) => scenarioTagsOf(pid, { env }))
+          const tagsExit = yield* Effect.promise(async () => readTags(projectId)).pipe(Effect.exit)
+          if (Exit.isSuccess(tagsExit)) {
+            scenarioTags = tagsExit.value
+          } else {
+            log(SCENARIO_TAGS_READ_FAILED_MESSAGE, {
+              user_id: identity.userId,
+              session_id: input.sessionID,
+              project_id: projectId,
+              error_code: errorCodeOf(Cause.squash(tagsExit.cause)) ?? "unexpected",
+            })
+            scenarioTags = []
+          }
+        }
 
         const result = yield* Effect.promise(() =>
           getPersonalMemoryInjection(root, identity.userId, {

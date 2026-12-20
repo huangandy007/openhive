@@ -209,20 +209,34 @@ const layer = Layer.effect(
               applyHint = null
             }
           } else {
-            const pg = scenarioPg(env)
-            if (pg === undefined) {
+            let pg: ReturnType<typeof scenarioPg> = undefined
+            let pgFailed = false
+            try {
+              pg = scenarioPg(env)
+            } catch (error) {
+              pgFailed = true
+              log(PM_PREFERENCE_READ_FAILED_MESSAGE, {
+                session_id: ctx.sessionID,
+                user_id: identity.userId,
+                error_code: errorCodeOf(error) ?? "read_failed",
+              })
               applyHint = null
-            } else {
-              const readExit = yield* Effect.promise(() => readPreferences(pg, identity.userId)).pipe(Effect.exit)
-              if (Exit.isSuccess(readExit)) {
-                applyHint = readExit.value[APPLY_HINT_PREFERENCE_KEY] ?? null
-              } else {
-                log(PM_PREFERENCE_READ_FAILED_MESSAGE, {
-                  session_id: ctx.sessionID,
-                  user_id: identity.userId,
-                  error_code: errorCodeOf(Cause.squash(readExit.cause)) ?? "read_failed",
-                })
+            }
+            if (!pgFailed) {
+              if (pg === undefined) {
                 applyHint = null
+              } else {
+                const readExit = yield* Effect.promise(() => readPreferences(pg, identity.userId)).pipe(Effect.exit)
+                if (Exit.isSuccess(readExit)) {
+                  applyHint = readExit.value[APPLY_HINT_PREFERENCE_KEY] ?? null
+                } else {
+                  log(PM_PREFERENCE_READ_FAILED_MESSAGE, {
+                    session_id: ctx.sessionID,
+                    user_id: identity.userId,
+                    error_code: errorCodeOf(Cause.squash(readExit.cause)) ?? "read_failed",
+                  })
+                  applyHint = null
+                }
               }
             }
           }
@@ -747,7 +761,17 @@ const layer = Layer.effect(
               const stripped = stripApplyHintMarker(ctx.currentText.text)
               ctx.currentText.text = stripped.text
               if (stripped.matched && stripped.ids.length > 0) {
-                yield* applyPersonalMemoryHints(stripped.ids)
+                yield* applyPersonalMemoryHints(stripped.ids).pipe(
+                  Effect.catchCause((cause) => {
+                    const log = input.personalMemory?.log ?? personalMemoryLog
+                    log("[personal-memory] 生效提示处理失败", {
+                      session_id: ctx.sessionID,
+                      message_id: ctx.assistantMessage.id,
+                      error_code: errorCodeOf(Cause.squash(cause)) ?? "failed",
+                    })
+                    return Effect.void
+                  }),
+                )
               }
             }
             {
