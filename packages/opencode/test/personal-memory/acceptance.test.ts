@@ -19,6 +19,7 @@ import { entryPath, personalMemoryPaths } from "../../src/personal-memory/paths"
 import { confirmProposal, createProposal, ONE_TIME_NOTE } from "../../src/personal-memory/proposals"
 import { scanEntries } from "../../src/personal-memory/storage"
 import { validateProposalGateFields } from "../../src/personal-memory/gates"
+import { createStubJudge } from "../../src/personal-memory/judge"
 import { getWorkFootprintView } from "../../src/personal-memory/footprint"
 import { PERSONAL_MEMORY_AUDIT_ACTIONS } from "../../src/personal-memory/audit-adapter"
 import type { StorageDeps } from "../../src/personal-memory/storage"
@@ -48,7 +49,7 @@ async function tempDir(prefix = "oh-pm-t018-"): Promise<string> {
 }
 
 function options(now = T0, extra: Record<string, unknown> = {}) {
-  return { now: () => new Date(now), ...extra }
+  return { now: () => new Date(now), judge: createStubJudge(), ...extra }
 }
 
 async function repoFile(relativePath: string): Promise<string> {

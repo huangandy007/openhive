@@ -16,6 +16,7 @@ import {
   rejectProposal,
 } from "../../src/personal-memory/proposals"
 import { KIND_IDS } from "../../src/personal-memory/constants"
+import { createStubJudge } from "../../src/personal-memory/judge"
 import { isPlainRecord } from "../../src/personal-memory/proposal-store"
 import { readEntry } from "../../src/personal-memory/storage"
 import { entryPath, personalMemoryPaths, proposalPath } from "../../src/personal-memory/paths"
@@ -56,7 +57,7 @@ async function readJsonRecord(path: string): Promise<Record<string, unknown>> {
 }
 
 function options(now = T0, extra: Record<string, unknown> = {}) {
-  return { now: () => new Date(now), ...extra }
+  return { now: () => new Date(now), judge: createStubJudge(), ...extra }
 }
 
 type AuditContext = {

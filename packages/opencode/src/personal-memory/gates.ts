@@ -17,6 +17,7 @@ import { charLength } from "./frontmatter"
 import {
   JUDGE_INVALID_OUTPUT_REASON,
   JUDGE_REASON_REDACTED_REASON,
+  JUDGE_UNAVAILABLE_REASON,
   judgeFailureReason,
   normalizeJudgeVerdict,
 } from "./judge"
@@ -210,6 +211,16 @@ export interface NonFactGateInput extends DeterministicScanInput {
   readonly kind?: JudgeInput["kind"]
 }
 
+export interface WriteNonFactGateInput extends NonFactGateInput {
+  /** 提供且 `requireFullGate === true` 时执行语义判定；缺省按模型不可用 fail-closed。 */
+  readonly judge?: PersonalMemoryJudge
+  /**
+   * `false`（缺省）：只做本地确定性扫描（手动写入的最小闸）；
+   * `true`：确定性通过后继续完整判定（确认卡改稿/改作用域，无模型时 fail-closed）。
+   */
+  readonly requireFullGate?: boolean
+}
+
 /** 模型 reason 复扫：命中任何确定性敏感类型则替换为固定原因，绝不带原文。 */
 export function sanitizeJudgeReason(
   reason: string,
@@ -223,15 +234,24 @@ export function sanitizeJudgeReason(
 }
 
 /**
- * 非事实前置闸编排：先确定性扫描（命中即拦，不再花模型调用），再调模型判定；
- * 判定异常/输出不合法一律 fail-closed blocked，固定原因不泄漏正文。
+ * 写入前非事实校验唯一入口（手动 create/update/correct 与确认卡改稿共用，#002-06）：
+ * 先确定性扫描（命中即拦，不花模型调用）；`requireFullGate` 时再调模型判定，
+ * 判定器缺失/异常/输出不合法一律 fail-closed blocked，固定原因不泄漏正文。
  */
-export async function evaluateNonFactGate(
-  input: NonFactGateInput,
-  judge: PersonalMemoryJudge,
+export async function checkWriteNonFactGate(
+  input: WriteNonFactGateInput,
 ): Promise<CheckResult> {
   const deterministic = scanDeterministicFacts(input)
   if (deterministic.nonFact === "blocked") return deterministic
+  if (input.requireFullGate !== true) return deterministic
+  const judge = input.judge
+  if (judge === undefined) {
+    return {
+      nonFact: "blocked",
+      deterministicHits: [],
+      reason: JUDGE_UNAVAILABLE_REASON,
+    }
+  }
 
   let rawVerdict: unknown
   try {
@@ -268,4 +288,18 @@ export async function evaluateNonFactGate(
     ...(verdict.threeQuestions !== undefined ? { threeQuestions: verdict.threeQuestions } : {}),
     ...(reason !== undefined ? { reason } : {}),
   }
+}
+
+/**
+ * 非事实前置闸编排：确定性扫描 + 模型判定；无判定器时 fail-closed。
+ */
+export async function evaluateNonFactGate(
+  input: NonFactGateInput,
+  judge?: PersonalMemoryJudge,
+): Promise<CheckResult> {
+  return checkWriteNonFactGate({
+    ...input,
+    ...(judge !== undefined ? { judge } : {}),
+    requireFullGate: true,
+  })
 }

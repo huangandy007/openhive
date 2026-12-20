@@ -34,6 +34,8 @@ import {
   validateEntry,
   type FrontmatterErrorCode,
 } from "./frontmatter"
+import { checkWriteNonFactGate } from "./gates"
+import { NON_FACT_BLOCKED_MESSAGE } from "./proposal-store"
 import { rebuildIndex, removeIndexStats, type IndexStoreOptions } from "./index-store"
 import {
   archiveEntryPath,
@@ -68,6 +70,7 @@ export { computeResidentUsage, renderResidentSection } from "./resident-usage"
 
 export type EntryErrorCode =
   | FrontmatterErrorCode
+  | "non_fact_blocked"
   | "conflict"
   | "not_found"
   | "invalid_state"
@@ -106,6 +109,8 @@ export interface EntryServiceOptions {
   readonly origin?: "user" | "system"
   /** 可选审计挂接：写入成功后尽力记审计，失败 catch + warn 不阻断业务。 */
   readonly audit?: PersonalMemoryAuditOptions
+  /** 当前项目/会话已知专名（只做本地确定性比对，不入库、不回显）。 */
+  readonly knownNames?: readonly string[]
 }
 
 export interface CreateEntryInput {
@@ -351,6 +356,20 @@ function fromValidationError(
   return failure(error.code, error.message, error.field !== undefined ? { field: error.field } : {})
 }
 
+/** 手动写入（create/update/correct）的统一写入前非事实确定性扫描（#004-09 副作用之前）。 */
+async function checkEntryWriteGate(
+  candidate: Entry,
+  options: EntryServiceOptions,
+): Promise<EntryMutationFailure | null> {
+  const result = await checkWriteNonFactGate({
+    title: candidate.title,
+    body: candidate.body,
+    ...(options.knownNames !== undefined ? { knownNames: options.knownNames } : {}),
+  })
+  if (result.nonFact !== "blocked") return null
+  return failure("non_fact_blocked", NON_FACT_BLOCKED_MESSAGE)
+}
+
 function fromWriteFailure(result: Extract<WriteEntryResult, { ok: false }>): EntryMutationFailure {
   if (result.code === "conflict") {
     return failure("conflict", result.message, { current_updated_at: result.currentUpdatedAt })
@@ -552,6 +571,8 @@ export async function createEntry(
     })
     const validation = validateEntry(candidate)
     if (validation !== null) return fromValidationError(validation)
+    const gateFailure = await checkEntryWriteGate(candidate, options)
+    if (gateFailure !== null) return gateFailure
 
     if (candidate.status === "active" && isRuleKind(candidate.kind)) {
       const loaded = await loadActiveEntries(root, userId, options)
@@ -645,6 +666,8 @@ export async function updateEntry(
     })
     const validation = validateEntry(candidate)
     if (validation !== null) return fromValidationError(validation)
+    const gateFailure = await checkEntryWriteGate(candidate, options)
+    if (gateFailure !== null) return gateFailure
 
     if (isRuleKind(existing.entry.kind) || isRuleKind(candidate.kind)) {
       const loaded = await loadActiveEntries(root, userId, options)
@@ -1177,6 +1200,8 @@ export async function correctEntry(
     })
     const validation = validateEntry(candidate)
     if (validation !== null) return fromValidationError(validation)
+    const gateFailure = await checkEntryWriteGate(candidate, options)
+    if (gateFailure !== null) return gateFailure
 
     if (isRuleKind(existing.entry.kind) || isRuleKind(candidate.kind)) {
       const loaded = await loadActiveEntries(root, userId, options)

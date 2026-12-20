@@ -18,7 +18,7 @@ import {
 } from "./audit-adapter"
 import { applyProposalAction, type ActionServiceOptions } from "./actions"
 import { isEntryConfidence, isValidScope } from "./frontmatter"
-import { validateProposalGateFields } from "./gates"
+import { checkWriteNonFactGate, validateProposalGateFields } from "./gates"
 import { isEntryId, isProposalId, isSafePathSegment } from "./paths"
 import {
   computeProposalFingerprint,
@@ -52,7 +52,7 @@ import {
   generateId,
   withProposalMutationLock,
 } from "./transaction"
-import type { Proposal, ProposalAction, ProposalState } from "./types"
+import type { PersonalMemoryJudge, Proposal, ProposalAction, ProposalState } from "./types"
 
 export { computeProposalFingerprint } from "./proposal-store"
 
@@ -63,6 +63,10 @@ export interface ProposalServiceOptions extends PersonalMemoryMutationOptions {
   readonly origin?: "user" | "system"
   /** 锁内 fingerprint 去重抑制的状态集；缺省 `rejected/confirmed`（工具口径）。 */
   readonly dedupeStates?: readonly ProposalState[]
+  /** 确认卡改稿/改作用域时重新执行完整非事实闸；缺省按模型不可用 fail-closed。 */
+  readonly judge?: PersonalMemoryJudge
+  /** 当前项目/会话已知专名（只做本地确定性比对，不入库、不回显）。 */
+  readonly knownNames?: readonly string[]
 }
 
 export interface CreateProposalInput {
@@ -438,7 +442,7 @@ function resolveEditedProposal(
   let changed = false
   if (forcedScope !== undefined) {
     scope = forcedScope
-    changed = true
+    if (forcedScope !== proposal.scope) changed = true
   }
   if (edits !== undefined) {
     if (!isPlainRecord(edits)) {
@@ -519,6 +523,22 @@ async function confirmUnlocked(
   const effectiveResult = resolveEditedProposal(original, input.edits, overrides.forcedScope)
   if (!effectiveResult.ok) return effectiveResult
   const effective = effectiveResult.proposal
+  // 写入/确认前重新执行非事实硬边界：始终做确定性扫描；有改稿或作用域变化时
+  // 重新走完整语义闸（无模型 fail-closed）。必须在任何文件/审计副作用之前（#004-09）。
+  const writeGate = await checkWriteNonFactGate({
+    title: effective.title,
+    body: effective.body,
+    kind: effective.kind,
+    kind_reason: effective.kind_reason,
+    applicable_when: effective.applicable_when,
+    not_applicable_when: effective.not_applicable_when,
+    ...(options.knownNames !== undefined ? { knownNames: options.knownNames } : {}),
+    ...(options.judge !== undefined ? { judge: options.judge } : {}),
+    requireFullGate: input.edits !== undefined || effectiveResult.changed,
+  })
+  if (writeGate.nonFact === "blocked") {
+    return domainFailure("non_fact_blocked", NON_FACT_BLOCKED_MESSAGE)
+  }
   const nowTs = timestampOf(options)
   const by = confirmedByOf(options, userId)
   const paths = personalMemoryPaths(root, userId)
