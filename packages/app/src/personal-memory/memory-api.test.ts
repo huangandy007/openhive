@@ -1,0 +1,602 @@
+/**
+ * 个人记忆 HTTP 客户端（T008 / C-API-1..3）：三态、严格解析、可注入 `send`、10 秒超时。
+ *
+ * 路径与方法一律写**字面量**（`#003-05`：不引实现的 `PATH` 常量，避免自己比自己）。
+ * 所有用例用替身 `send`，不碰真实网络。
+ */
+
+import { describe, expect, test } from "bun:test"
+import { createMemoryApi, KIND_IDS, KIND_LIMITS, TIMEOUT_MS, type MemoryFetch } from "./memory-api"
+
+function 替身(应答: (call: { input: string; init?: RequestInit }) => Response | Promise<Response>): {
+  send: MemoryFetch
+  calls: Array<{ readonly input: string; readonly init?: RequestInit }>
+} {
+  const calls: Array<{ readonly input: string; readonly init?: RequestInit }> = []
+  const send: MemoryFetch = async (input, init) => {
+    calls.push({ input, init })
+    return 应答({ input, init })
+  }
+  return { send, calls }
+}
+
+const json = (value: unknown, status = 200) =>
+  new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } })
+
+const 概览 = (overrides: Record<string, unknown> = {}) => ({
+  ok: true,
+  state: "ok",
+  usage: {
+    rules_chars: 1200,
+    rules_count: 12,
+    rules_budget_chars: 1500,
+    rules_budget_count: 30,
+    truncated_count: 2,
+    scope_distribution: { global: 8, scenario: 3, project: 1 },
+  },
+  pending_count: 3,
+  deferred_count: 1,
+  conflict_open_count: 1,
+  duplicate_title_count: 2,
+  overdue_review_count: 1,
+  first_remember_explained: false,
+  search_budget: { limit: 6000 },
+  ...overrides,
+})
+
+const 条目卡片 = (overrides: Record<string, unknown> = {}) => ({
+  id: "pm_abc123def456",
+  kind: "iron_rule",
+  kind_label: "铁律",
+  scope: "global",
+  status: "active",
+  title: "数字必须标注来源",
+  excerpt: "引用金额时写明来源文件与页码。",
+  updated_at: "2026-12-20T10:00:00.000Z",
+  review_at: null,
+  overdue: true,
+  source_type: "conversation",
+  source_label: "来自会话『周例会记录』· 2026-12-20",
+  usage_count: 3,
+  loaded: false,
+  supersedes: null,
+  superseded_by: null,
+  ...overrides,
+})
+
+const 条目详情 = (overrides: Record<string, unknown> = {}) => ({
+  id: "pm_abc123def456",
+  kind: "iron_rule",
+  kind_label: "铁律",
+  scope: "global",
+  status: "active",
+  title: "数字必须标注来源",
+  body: "引用金额时写明来源文件与页码。",
+  source: { type: "conversation", label: "来自会话『周例会记录』· 2026-12-20" },
+  confirmed_at: "2026-12-20T10:00:00.000Z",
+  created_at: "2026-12-20T09:00:00.000Z",
+  updated_at: "2026-12-20T10:00:00.000Z",
+  review_at: null,
+  supersedes: null,
+  superseded_by: null,
+  confidence: "CONFIRMED",
+  usage_count: 3,
+  archive_meta: null,
+  ...overrides,
+})
+
+const 提议 = (overrides: Record<string, unknown> = {}) => ({
+  id: "pr_abc123def456",
+  action: "create",
+  kind: "preference",
+  kind_label: "偏好",
+  kind_reason: "用户表达了固定输出偏好",
+  scope: "global",
+  title: "结论先行",
+  body: "先给结论，再给依据。",
+  body_excerpt: "先给结论，再给依据。",
+  body_truncated: false,
+  source_label: "来自会话『周例会记录』· 2026-12-20",
+  applicable_when: "写材料时",
+  not_applicable_when: "闲聊时",
+  confidence: "INFERRED",
+  target_entry_id: null,
+  created_at: "2026-12-20T10:00:00.000Z",
+  state: "pending",
+  message_id: "msg_1",
+  session_id: "ses_1",
+  card_available: true,
+  ...overrides,
+})
+
+const 冲突 = (overrides: Record<string, unknown> = {}) => ({
+  id: "cf_abc123def456",
+  proposal_id: "pr_abc123def456",
+  target_entry_id: "pm_abc123def456",
+  new: {
+    title: "新版标题",
+    body: "新版正文",
+    kind: "experience",
+    scope: "global",
+    confirmed_at: null,
+  },
+  old: {
+    title: "旧版标题",
+    body: "旧版正文",
+    kind: "experience",
+    scope: "global",
+    confirmed_at: "2026-12-01T00:00:00.000Z",
+    usage_count: 2,
+  },
+  created_at: "2026-12-20T10:00:00.000Z",
+  ...overrides,
+})
+
+describe("memory-api 基本约定", () => {
+  test("超时常量是 10 秒", () => {
+    expect(TIMEOUT_MS).toBe(10_000)
+  })
+
+  test("九类闭集与长度上限与 data-model §2.2 一致", () => {
+    expect([...KIND_IDS]).toEqual([
+      "persona",
+      "conduct",
+      "iron_rule",
+      "preference",
+      "habit",
+      "experience",
+      "procedure",
+      "knowledge",
+      "method",
+    ])
+    for (const kind of ["iron_rule", "conduct", "persona", "preference", "habit"] as const) {
+      expect(KIND_LIMITS[kind]).toEqual({ title: 30, body: 150 })
+    }
+    for (const kind of ["experience", "procedure", "knowledge", "method"] as const) {
+      expect(KIND_LIMITS[kind]).toEqual({ title: 50, body: 2000 })
+    }
+  })
+
+  test("注入 send 时不触真实网络（fetch 被篡改成抛错也照常工作）", async () => {
+    const 原 = globalThis.fetch
+    globalThis.fetch = (() => {
+      throw new Error("不应触网")
+    }) as unknown as typeof fetch
+    try {
+      const { send, calls } = 替身(() => json({ ok: true, state: "ok", pending_count: 3 }))
+      const out = await createMemoryApi(send).alerts()
+      expect(out.kind).toBe("ok")
+      expect(calls[0]?.input).toBe("/openhive/personal-memory/alerts")
+    } finally {
+      globalThis.fetch = 原
+    }
+  })
+})
+
+describe("memory-api 总览与提醒（C-API-1）", () => {
+  test("overview 解析整份响应并映射为 camelCase", async () => {
+    const { send, calls } = 替身(() => json(概览()))
+    const out = await createMemoryApi(send).overview()
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/overview")
+    expect(out.kind).toBe("ok")
+    if (out.kind !== "ok") return
+    expect(out.value.state).toBe("ok")
+    expect(out.value.usage).toEqual({
+      rulesChars: 1200,
+      rulesCount: 12,
+      rulesBudgetChars: 1500,
+      rulesBudgetCount: 30,
+      truncatedCount: 2,
+      scopeDistribution: { global: 8, scenario: 3, project: 1 },
+    })
+    expect(out.value.pendingCount).toBe(3)
+    expect(out.value.conflictOpenCount).toBe(1)
+    expect(out.value.duplicateTitleCount).toBe(2)
+    expect(out.value.overdueReviewCount).toBe(1)
+    expect(out.value.firstRememberExplained).toBe(false)
+    expect(out.value.searchBudget).toEqual({ limit: 6000 })
+  })
+
+  test("overview 带 project 参数进查询串", async () => {
+    const { send, calls } = 替身(() => json(概览()))
+    await createMemoryApi(send).overview("p-1")
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/overview?project=p-1")
+  })
+
+  test("overview 形状不对（缺 usage 字段 / state 非法）⇒ failed，不猜默认值", async () => {
+    const 缺字段 = 概览()
+    delete (缺字段.usage as Record<string, unknown>).truncated_count
+    const { send } = 替身(() => json(缺字段))
+    const out1 = await createMemoryApi(send).overview()
+    expect(out1.kind).toBe("failed")
+
+    const { send: send2 } = 替身(() => json(概览({ state: "weird" })))
+    const out2 = await createMemoryApi(send2).overview()
+    expect(out2.kind).toBe("failed")
+  })
+
+  test("alerts 成功与形状不对", async () => {
+    const { send, calls } = 替身(() => json({ ok: true, state: "ok", pending_count: 3 }))
+    const out = await createMemoryApi(send).alerts()
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/alerts")
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok") expect(out.value.pendingCount).toBe(3)
+
+    const { send: bad } = 替身(() => json({ ok: true, state: "ok" }))
+    expect((await createMemoryApi(bad).alerts()).kind).toBe("failed")
+  })
+
+  test("500 read_failed ⇒ failed 且保留 code 与中文 error（页面显示读取失败）", async () => {
+    const { send } = 替身(() => json({ ok: false, code: "read_failed", error: "读取失败" }, 500))
+    const out = await createMemoryApi(send).overview()
+    expect(out.kind).toBe("failed")
+    if (out.kind === "failed") {
+      expect(out.code).toBe("read_failed")
+      expect(out.message).toBe("读取失败")
+    }
+  })
+})
+
+describe("memory-api 条目（C-API-2）", () => {
+  test("GET entries 查询串与严格解析", async () => {
+    const { send, calls } = 替身(() => json({ ok: true, entries: [条目卡片()], total: 1 }))
+    const out = await createMemoryApi(send).listEntries({
+      group: "rules",
+      kind: "iron_rule",
+      scope: "global",
+      status: "active",
+      q: "  来源  ",
+      includeTruncated: true,
+    })
+    expect(calls[0]?.input).toBe(
+      "/openhive/personal-memory/entries?group=rules&kind=iron_rule&scope=global&status=active&q=%E6%9D%A5%E6%BA%90&include_truncated=true",
+    )
+    expect(out.kind).toBe("ok")
+    if (out.kind !== "ok") return
+    expect(out.value.total).toBe(1)
+    expect(out.value.entries[0]).toEqual({
+      id: "pm_abc123def456",
+      kind: "iron_rule",
+      kindLabel: "铁律",
+      scope: "global",
+      status: "active",
+      title: "数字必须标注来源",
+      excerpt: "引用金额时写明来源文件与页码。",
+      updatedAt: "2026-12-20T10:00:00.000Z",
+      reviewAt: null,
+      overdue: true,
+      sourceType: "conversation",
+      sourceLabel: "来自会话『周例会记录』· 2026-12-20",
+      usageCount: 3,
+      loaded: false,
+      supersedes: null,
+      supersededBy: null,
+    })
+  })
+
+  test("GET entries 无参数只发裸路径", async () => {
+    const { send, calls } = 替身(() => json({ ok: true, entries: [], total: 0 }))
+    await createMemoryApi(send).listEntries()
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/entries")
+  })
+
+  test("条目行坏掉任一列 ⇒ 整份 failed（不静默当成空列表或缺列）", async () => {
+    for (const 坏行 of [
+      条目卡片({ kind: "unknown_kind" }),
+      条目卡片({ kind_label: undefined }),
+      条目卡片({ scope: "everywhere" }),
+      条目卡片({ loaded: "true" }),
+      条目卡片({ usage_count: null }),
+    ]) {
+      const { send } = 替身(() => json({ ok: true, entries: [坏行], total: 1 }))
+      expect((await createMemoryApi(send).listEntries()).kind).toBe("failed")
+    }
+  })
+
+  test("createEntry：POST JSON 用 snake_case，201 解析返回条目", async () => {
+    const { send, calls } = 替身(() => json({ ok: true, entry: 条目详情() }, 201))
+    const out = await createMemoryApi(send).createEntry({
+      kind: "iron_rule",
+      scope: "global",
+      title: "数字必须标注来源",
+      body: "引用金额时写明来源文件与页码。",
+      reviewAt: null,
+    })
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/entries")
+    expect(calls[0]?.init?.method).toBe("POST")
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      kind: "iron_rule",
+      scope: "global",
+      title: "数字必须标注来源",
+      body: "引用金额时写明来源文件与页码。",
+      review_at: null,
+    })
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok") {
+      expect(out.value.id).toBe("pm_abc123def456")
+      expect(out.value.body).toBe("引用金额时写明来源文件与页码。")
+      expect(out.value.source.label).toBe("来自会话『周例会记录』· 2026-12-20")
+    }
+  })
+
+  test("400 title_too_long ⇒ rejected 带 code/error；409 预算超限保留 usage", async () => {
+    const { send } = 替身(() =>
+      json({ ok: false, code: "title_too_long", error: "标题过长：最多 30 字" }, 400),
+    )
+    const out = await createMemoryApi(send).createEntry({
+      kind: "iron_rule",
+      scope: "global",
+      title: "x".repeat(31),
+      body: "正文",
+    })
+    expect(out.kind).toBe("rejected")
+    if (out.kind === "rejected") {
+      expect(out.code).toBe("title_too_long")
+      expect(out.error).toBe("标题过长：最多 30 字")
+    }
+
+    const { send: budget } = 替身(() =>
+      json(
+        {
+          ok: false,
+          code: "rules_budget_exceeded",
+          error: "常驻规矩已达上限",
+          usage: 概览().usage,
+        },
+        409,
+      ),
+    )
+    const out2 = await createMemoryApi(budget).createEntry({
+      kind: "preference",
+      scope: "global",
+      title: "标题",
+      body: "正文",
+    })
+    expect(out2.kind).toBe("rejected")
+    if (out2.kind === "rejected") {
+      expect(out2.code).toBe("rules_budget_exceeded")
+      expect(out2.usage?.rulesChars).toBe(1200)
+    }
+  })
+
+  test("401 ⇒ rejected unauthenticated（无 body 也能给中文提示）", async () => {
+    const { send } = 替身(() => new Response("", { status: 401 }))
+    const out = await createMemoryApi(send).overview()
+    expect(out.kind).toBe("rejected")
+    if (out.kind === "rejected") {
+      expect(out.code).toBe("unauthenticated")
+      expect(out.error).toBe("登录状态已失效，请重新登录")
+    }
+  })
+
+  test("非 JSON 响应 / 缺字段的 ok:true ⇒ failed", async () => {
+    const { send } = 替身(() => new Response("<html>502</html>", { status: 200 }))
+    const out = await createMemoryApi(send).overview()
+    expect(out.kind).toBe("failed")
+    if (out.kind === "failed") expect(out.message).toBe("服务返回的数据格式不对")
+
+    const { send: 缺字段 } = 替身(() => json({ ok: true }))
+    expect((await createMemoryApi(缺字段).overview()).kind).toBe("failed")
+  })
+
+  test("网络异常 ⇒ failed 中文提示", async () => {
+    const send: MemoryFetch = async () => {
+      throw new Error("ECONNREFUSED")
+    }
+    const out = await createMemoryApi(send).overview()
+    expect(out.kind).toBe("failed")
+    if (out.kind === "failed") expect(out.message).toBe("连接服务失败，请检查网络后重试")
+  })
+
+  test("默认 send 给 fetch 传 AbortSignal（10 秒超时载体）", async () => {
+    const 调用: Array<{ url: string; signal: unknown }> = []
+    const 原 = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      调用.push({ url: String(input), signal: init?.signal })
+      return json({ ok: true, state: "ok", pending_count: 0 })
+    }) as unknown as typeof fetch
+    try {
+      const out = await createMemoryApi().alerts()
+      expect(out.kind).toBe("ok")
+      expect(调用[0]?.url).toBe("/openhive/personal-memory/alerts")
+      expect(调用[0]?.signal instanceof AbortSignal).toBe(true)
+    } finally {
+      globalThis.fetch = 原
+    }
+  })
+
+  test("默认 send 遇 AbortError ⇒ failed", async () => {
+    const 原 = globalThis.fetch
+    globalThis.fetch = (async () => {
+      const 错 = new Error("aborted")
+      错.name = "AbortError"
+      throw 错
+    }) as unknown as typeof fetch
+    try {
+      const out = await createMemoryApi().alerts()
+      expect(out.kind).toBe("failed")
+    } finally {
+      globalThis.fetch = 原
+    }
+  })
+
+  test("详情 / 编辑 / 更正 / 停用 / 启用 / 删除 / 找回的路径、方法与请求体", async () => {
+    const { send, calls } = 替身(({ input }) => {
+      if (input.endsWith("/correct")) {
+        return json({ ok: true, entry: 条目详情({ id: "pm_new" }), superseded_entry_id: "pm_old" })
+      }
+      return json({ ok: true, entry: 条目详情() })
+    })
+    const api = createMemoryApi(send)
+
+    const 详情 = await api.getEntry("pm_abc123def456")
+    expect(详情.kind).toBe("ok")
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/entries/pm_abc123def456")
+
+    await api.updateEntry("pm_abc123def456", {
+      title: "新标题",
+      expectedUpdatedAt: "2026-12-20T10:00:00.000Z",
+    })
+    expect(calls[1]?.input).toBe("/openhive/personal-memory/entries/pm_abc123def456")
+    expect(calls[1]?.init?.method).toBe("PATCH")
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({
+      title: "新标题",
+      expected_updated_at: "2026-12-20T10:00:00.000Z",
+    })
+
+    const 更正 = await api.correctEntry("pm_abc123def456", {
+      title: "更正后",
+      body: "正文",
+      expectedUpdatedAt: "2026-12-20T10:00:00.000Z",
+    })
+    expect(calls[2]?.input).toBe("/openhive/personal-memory/entries/pm_abc123def456/correct")
+    expect(calls[2]?.init?.method).toBe("POST")
+    expect(JSON.parse(String(calls[2]?.init?.body))).toEqual({
+      title: "更正后",
+      body: "正文",
+      expected_updated_at: "2026-12-20T10:00:00.000Z",
+    })
+    expect(更正.kind).toBe("ok")
+    if (更正.kind === "ok") {
+      expect(更正.value.entry.id).toBe("pm_new")
+      expect(更正.value.supersededEntryId).toBe("pm_old")
+    }
+
+    await api.disableEntry("pm_abc123def456")
+    expect(calls[3]?.input).toBe("/openhive/personal-memory/entries/pm_abc123def456/disable")
+    expect(calls[3]?.init?.method).toBe("POST")
+
+    await api.enableEntry("pm_abc123def456")
+    expect(calls[4]?.input).toBe("/openhive/personal-memory/entries/pm_abc123def456/enable")
+    expect(calls[4]?.init?.method).toBe("POST")
+
+    await api.deleteEntry("pm_abc123def456", { hard: true, confirm: true })
+    expect(calls[5]?.input).toBe("/openhive/personal-memory/entries/pm_abc123def456/delete")
+    expect(calls[5]?.init?.method).toBe("POST")
+    expect(JSON.parse(String(calls[5]?.init?.body))).toEqual({ hard: true, confirm: true })
+
+    await api.restoreEntry("pm_abc123def456")
+    expect(calls[6]?.input).toBe("/openhive/personal-memory/entries/pm_abc123def456/restore")
+    expect(calls[6]?.init?.method).toBe("POST")
+  })
+})
+
+describe("memory-api 待确认与冲突（C-API-3）", () => {
+  test("pending 列表与详情解析", async () => {
+    const { send, calls } = 替身(({ input }) => {
+      if (input.endsWith("/pending/pr_abc123def456")) {
+        return json({ ok: true, proposal: 提议() })
+      }
+      return json({ ok: true, pending: [提议()], pending_count: 1, tidy_hint: false })
+    })
+    const api = createMemoryApi(send)
+    const 列表 = await api.listPending()
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/pending")
+    expect(列表.kind).toBe("ok")
+    if (列表.kind === "ok") {
+      expect(列表.value.pendingCount).toBe(1)
+      expect(列表.value.tidyHint).toBe(false)
+      expect(列表.value.pending[0]?.kindLabel).toBe("偏好")
+      expect(列表.value.pending[0]?.bodyExcerpt).toBe("先给结论，再给依据。")
+      expect(列表.value.pending[0]?.messageId).toBe("msg_1")
+    }
+    const 详情 = await api.getPending("pr_abc123def456")
+    expect(calls[1]?.input).toBe("/openhive/personal-memory/pending/pr_abc123def456")
+    expect(详情.kind).toBe("ok")
+  })
+
+  test("pending 形状漂移 ⇒ failed", async () => {
+    const { send } = 替身(() => json({ ok: true, pending: [提议({ action: "mystery" })], pending_count: 1, tidy_hint: false }))
+    expect((await createMemoryApi(send).listPending()).kind).toBe("failed")
+  })
+
+  test("confirm / reject / keep-in-project / defer 路径与响应解析", async () => {
+    const { send, calls } = 替身(({ input }) => {
+      if (input.endsWith("/confirm") || input.endsWith("/keep-in-project")) {
+        return json({ ok: true, state: "confirmed", entry_id: "pm_abc123def456", one_time_note: "只出现一次" })
+      }
+      if (input.endsWith("/reject")) return json({ ok: true, state: "rejected" })
+      return json({ ok: true, state: "deferred" })
+    })
+    const api = createMemoryApi(send)
+    const 确认 = await api.confirmPending("pr_abc123def456")
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/pending/pr_abc123def456/confirm")
+    expect(calls[0]?.init?.method).toBe("POST")
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({})
+    expect(确认.kind).toBe("ok")
+    if (确认.kind === "ok") {
+      expect(确认.value.state).toBe("confirmed")
+      if (确认.value.state === "confirmed") {
+        expect(确认.value.entryId).toBe("pm_abc123def456")
+        expect(确认.value.oneTimeNote).toBe("只出现一次")
+      }
+    }
+
+    await api.confirmPending("pr_abc123def456", {
+      title: "改后标题",
+      body: "改后正文",
+      kind: "iron_rule",
+      scope: "project:p1",
+    })
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({
+      edits: { title: "改后标题", body: "改后正文", kind: "iron_rule", scope: "project:p1" },
+    })
+
+    const 不留 = await api.keepInProject("pr_abc123def456")
+    expect(calls[2]?.input).toBe("/openhive/personal-memory/pending/pr_abc123def456/keep-in-project")
+    expect(不留.kind).toBe("ok")
+
+    const 拒绝 = await api.rejectPending("pr_abc123def456")
+    expect(calls[3]?.input).toBe("/openhive/personal-memory/pending/pr_abc123def456/reject")
+    expect(拒绝.kind).toBe("ok")
+    if (拒绝.kind === "ok") expect(拒绝.value.state).toBe("rejected")
+
+    const 待定 = await api.deferPending("pr_abc123def456")
+    expect(calls[4]?.input).toBe("/openhive/personal-memory/pending/pr_abc123def456/defer")
+    expect(待定.kind).toBe("ok")
+    if (待定.kind === "ok") expect(待定.value.state).toBe("deferred")
+  })
+
+  test("confirm 返回冲突态（state=pending）解析出 conflictId", async () => {
+    const { send } = 替身(() => json({ ok: true, state: "pending", conflict_id: "cf_abc123def456" }))
+    const out = await createMemoryApi(send).confirmPending("pr_abc123def456")
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok" && out.value.state === "pending") {
+      expect(out.value.conflictId).toBe("cf_abc123def456")
+    } else {
+      throw new Error("应解析为 pending 冲突态")
+    }
+  })
+
+  test("conflicts 列表与 resolve 解析", async () => {
+    const { send, calls } = 替身(({ input }) => {
+      if (input.endsWith("/resolve")) {
+        return json({ ok: true, conflict_id: "cf_abc123def456", state: "new_replaces_old", entry_id: "pm_new" })
+      }
+      return json({ ok: true, conflicts: [冲突()] })
+    })
+    const api = createMemoryApi(send)
+    const 列表 = await api.listConflicts()
+    expect(calls[0]?.input).toBe("/openhive/personal-memory/conflicts")
+    expect(列表.kind).toBe("ok")
+    if (列表.kind === "ok") {
+      expect(列表.value.conflicts[0]?.old.usageCount).toBe(2)
+      expect(列表.value.conflicts[0]?.new.confirmedAt === null).toBe(true)
+    }
+
+    const 解决 = await api.resolveConflict("cf_abc123def456", { choice: "new_replaces_old" })
+    expect(calls[1]?.input).toBe("/openhive/personal-memory/conflicts/cf_abc123def456/resolve")
+    expect(calls[1]?.init?.method).toBe("POST")
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({ choice: "new_replaces_old" })
+    expect(解决.kind).toBe("ok")
+    if (解决.kind === "ok") {
+      expect(解决.value.state).toBe("new_replaces_old")
+      expect(解决.value.entryId).toBe("pm_new")
+    }
+  })
+
+  test("conflict 形状漂移 ⇒ failed", async () => {
+    const { send } = 替身(() => json({ ok: true, conflicts: [冲突({ id: 123 })] }))
+    expect((await createMemoryApi(send).listConflicts()).kind).toBe("failed")
+  })
+})
