@@ -13,6 +13,9 @@ import { useServerSync, type ServerSync } from "@/context/server-sync"
 import { useSettings } from "@/context/settings"
 import { useTabs } from "@/context/tabs"
 import { CaseAlertEntryConnected } from "@/project/case-alert-entry-connected"
+// 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3 / C-INJ-7）个人记忆提醒入口与接口注入缝。
+import { MemoryAlertEntryConnected } from "@/personal-memory/memory-alert-entry-connected"
+import type { MemoryApi } from "@/personal-memory/memory-api"
 import { 案件动作列表 } from "@/project/case-actions"
 import { projectFiles } from "@/project/project-files"
 import { 是案件项目 } from "@/workspace/case-overview"
@@ -174,7 +177,17 @@ type 右栏源 = RightPaneSource<ReturnType<ServerSync["ensureDirSyncContext"]>[
  * @param props.enablement 021：当前项目的技能启用状态（`layout-new.tsx` 建、这里只读）。
  * 省略 = 不画技能快捷按钮（组件测试裸挂时不受影响）。
  */
-export function AiSessionSlot(props: { enablement?: ProjectEnablement } = {}): JSX.Element {
+export function AiSessionSlot(
+  props: {
+    enablement?: ProjectEnablement
+    /** 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4）个人记忆接口注入缝。 */
+    memoryApi?: MemoryApi
+    /** 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口 → 「我的记忆 · 待确认」。 */
+    onOpenMemoryPending?: () => void
+    /** 【保留的定制 · 同步上游时不要丢】（027 T010 / FR-041）生效提示「查看」→ 记忆条目。 */
+    onOpenMemoryEntry?: (entryId: string) => void
+  } = {},
+): JSX.Element {
   const location = useLocation()
   const serverSync = useServerSync()
   const server = useServer()
@@ -228,7 +241,13 @@ export function AiSessionSlot(props: { enablement?: ProjectEnablement } = {}): J
         {(目录) => (
           <SDKProvider directory={目录}>
             <LocalProvider>
-              <右栏主体 源={源} enablement={props.enablement} />
+              <右栏主体
+                源={源}
+                enablement={props.enablement}
+                memoryApi={props.memoryApi}
+                onOpenMemoryPending={props.onOpenMemoryPending}
+                onOpenMemoryEntry={props.onOpenMemoryEntry}
+              />
             </LocalProvider>
           </SDKProvider>
         )}
@@ -244,7 +263,16 @@ export function AiSessionSlot(props: { enablement?: ProjectEnablement } = {}): J
  * `源` 由外面建好传进来（它只依赖 `location` 与 `serverSync()`，两样在 provider 内外都取得到；
  * 建在外面是为了让 provider 那一层能用 `源.ready()?.directory` 当挂载判据）。
  */
-function 右栏主体(props: { 源: 右栏源; enablement?: ProjectEnablement }): JSX.Element {
+function 右栏主体(props: {
+  源: 右栏源
+  enablement?: ProjectEnablement
+  /** 【保留的定制 · 同步上游时不要丢】（027 T010）个人记忆接口注入缝。 */
+  memoryApi?: MemoryApi
+  /** 【保留的定制 · 同步上游时不要丢】（027 T010）提醒入口 → 待确认区。 */
+  onOpenMemoryPending?: () => void
+  /** 【保留的定制 · 同步上游时不要丢】（027 T010）生效提示「查看」→ 记忆条目。 */
+  onOpenMemoryEntry?: (entryId: string) => void
+}): JSX.Element {
   const location = useLocation()
   const navigate = useNavigate()
   const serverSync = useServerSync()
@@ -421,7 +449,19 @@ function 右栏主体(props: { 源: 右栏源; enablement?: ProjectEnablement })
               <右栏上下文用量 模型={() => local.model.current()} />
             </>
           }
-          提醒入口={<CaseAlertEntryConnected enablement={props.enablement} />}
+          提醒入口={
+            <>
+              <CaseAlertEntryConnected enablement={props.enablement} />
+              {/* 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3 / FR-037）并列记忆提议提醒行。 */}
+              <MemoryAlertEntryConnected
+                api={props.memoryApi}
+                onOpen={props.onOpenMemoryPending}
+              />
+            </>
+          }
+          // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4 / C-INJ-7）会话内记忆 UI 数据与回调。
+          记忆接口={props.memoryApi}
+          onOpenMemoryEntry={props.onOpenMemoryEntry}
           // 案件快捷动作（2026-11-30 用户裁定：坐在输入框上方、替代「更多 skill」）。
           // 判据复用 `是案件项目`（唯一判据），清单走模块级信号——`undefined`（还没回来）⇒ 不给，
           // 右栏保持「▸ 更多 skill」。清单什么时候拨由 `WorkspaceEntry` 的 `会话可见` 闸负责。

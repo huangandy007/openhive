@@ -321,6 +321,13 @@ export interface WorkspaceEntryProps {
   /** 见 `openMemory`：切完模块后通知入口层把信号清回 false。 */
   onMemoryOpened?: () => void
   /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）从提醒入口进入「我的记忆 · 待确认」区。
+   * 与 `openMemory` 同一次动作：置真后切模块并把左栏选中「待确认」，清信号的约定相同。
+   */
+  openMemoryPending?: boolean
+  /** 见 `openMemoryPending`：切完模块并选中待确认区后通知入口层清回 false。 */
+  onMemoryPendingOpened?: () => void
+  /**
    * 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆 API 注入缝。
    * 生产由 `pages/layout-new.tsx` 注入 `createMemoryApi()`；省略 = 不取数、不发请求
    * （组件测试保持离线，页面回到 T008 默认空态）。与 `caseDetailApi` 同一条注入纪律。
@@ -562,6 +569,11 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
     if (记忆入口已处理) return
     记忆入口已处理 = true
     center.switchModule(PERSONAL_MEMORY_MODULE)
+    // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口进入待确认区。
+    if (props.openMemoryPending === true) {
+      记忆.selectSection("pending")
+      props.onMemoryPendingOpened?.()
+    }
     props.onMemoryOpened?.()
   })
   /**

@@ -25,6 +25,13 @@ const 监听调用: Array<Record<string, unknown>> = []
 let 捕获: ParentProps<WorkspaceEntryProps> | undefined
 /** 027 T009：顶栏「我的记忆」入口的接线捕获（mock 不渲染真实顶栏）。 */
 let 顶栏捕获: { onOpenMemory?: () => void } | undefined
+/** 027 T010：右栏 `AiSessionSlot` 的接线捕获（mock 不渲染真实右栏）。 */
+let 右栏捕获:
+  | {
+      onOpenMemoryPending?: () => void
+      memoryApi?: unknown
+    }
+  | undefined
 let NewLayout: Component<ParentProps>
 
 beforeAll(async () => {
@@ -52,7 +59,12 @@ beforeAll(async () => {
     PAGE_SIZE_KEY: "pageSize",
     createPreferencesApi: () => ({ read: async () => ({}), write: () => {} }),
   }))
-  mock.module("@/ai-session/ai-session-slot", () => ({ AiSessionSlot: () => null }))
+  mock.module("@/ai-session/ai-session-slot", () => ({
+    AiSessionSlot: (props: { onOpenMemoryPending?: () => void; memoryApi?: unknown }) => {
+      右栏捕获 = props
+      return null
+    },
+  }))
   mock.module("@/ai-session/sidebar-sessions", () => ({ SidebarSessions: () => null }))
   mock.module("@/components/debug-bar", () => ({ DebugBar: () => null }))
   mock.module("@/components/help-button", () => ({ TabsInfoPopup: () => null }))
@@ -116,6 +128,7 @@ afterEach(() => {
   }
   捕获 = undefined
   顶栏捕获 = undefined
+  右栏捕获 = undefined
   监听调用.length = 0
 })
 
@@ -171,6 +184,24 @@ describe("NewLayout 生产装配 · 冲突接线（FR-034、FR-045、FR-047）",
     // 经 props getter 读到的是入口层信号的最新值（不是一次性的快照）。
     expect(捕获?.openMemory).toBe(true)
 
+    捕获?.onMemoryOpened?.()
+    expect(捕获?.openMemory).toBe(false)
+  })
+
+  test("「记忆提醒」装配（027 T010）：右栏点击提醒 → 同时置「我的记忆」与待确认信号；清信号复位", () => {
+    挂布局()
+    expect(捕获?.openMemoryPending).toBe(false)
+    // 右栏访问器在生产由 ThreePane 惰性调用；这里手动调一次以捕获 AiSessionSlot 收到的 props。
+    捕获?.right?.()
+    expect(typeof 右栏捕获?.onOpenMemoryPending).toBe("function")
+    expect(右栏捕获?.memoryApi !== undefined).toBe(true)
+
+    右栏捕获!.onOpenMemoryPending!()
+    expect(捕获?.openMemory).toBe(true)
+    expect(捕获?.openMemoryPending).toBe(true)
+
+    捕获?.onMemoryPendingOpened?.()
+    expect(捕获?.openMemoryPending).toBe(false)
     捕获?.onMemoryOpened?.()
     expect(捕获?.openMemory).toBe(false)
   })

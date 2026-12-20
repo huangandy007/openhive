@@ -6605,18 +6605,33 @@ describe("AI 资产工作台（009 T005）", () => {
  */
 function 记忆宿主(props: { right?: () => JSX.Element; memoryApi?: MemoryApi }) {
   const [打开, set打开] = createSignal(false)
+  const [待确认, set待确认] = createSignal(false)
   const [清除次数, set清除次数] = createSignal(0)
   return (
     <>
       <button type="button" data-slot="open-memory" onClick={() => set打开(true)}>
         打开记忆
       </button>
+      <button
+        type="button"
+        data-slot="open-memory-pending"
+        onClick={() => {
+          // 先置目标区再打开：Solid 的 effect 同步跑，顺序反了会先消费「打开」那一下。
+          set待确认(true)
+          set打开(true)
+        }}
+      >
+        打开记忆待确认
+      </button>
       <div data-slot="memory-open-state">{打开() ? "true" : "false"}</div>
+      <div data-slot="memory-pending-state">{待确认() ? "true" : "false"}</div>
       <div data-slot="memory-clear-count">{清除次数()}</div>
       <WorkspaceEntry
         right={props.right}
         memoryApi={props.memoryApi}
         openMemory={打开()}
+        openMemoryPending={待确认()}
+        onMemoryPendingOpened={() => set待确认(false)}
         onMemoryOpened={() => {
           set清除次数((n) => n + 1)
           set打开(false)
@@ -6697,6 +6712,27 @@ describe("个人记忆工作台（027 T009）", () => {
     expect(host.querySelector("[data-slot='memory-center']") !== null).toBe(true)
     expect(text(host, "memory-clear-count")).toBe("2")
     expect(text(host, "memory-open-state")).toBe("false")
+  })
+
+  test("提醒入口跳「待确认」：openMemoryPending 触发切模块并选中待确认区，清信号后不重复触发", () => {
+    const host = mount(() => <记忆宿主 />)
+    const 待确认按钮 = () =>
+      host.querySelector<HTMLElement>("[data-slot='open-memory-pending']")
+    expect(待确认按钮() !== null).toBe(true)
+    expect(text(host, "memory-pending-state")).toBe("false")
+
+    待确认按钮()!.click()
+
+    expect(host.querySelector("[data-slot='memory-center']") !== null).toBe(true)
+    expect(text(host, "memory-pending-state")).toBe("false")
+    const 待确认区 = host.querySelector<HTMLElement>("[data-slot='memory-nav-pending']")
+    expect(待确认区 !== null).toBe(true)
+    expect(待确认区!.getAttribute("aria-current")).toBe("true")
+
+    // 用户随后切到别的模块：不得被一次性信号拽回个人记忆。
+    入口(host, "资金分析").click()
+    expect(text(host, "memory-clear-count")).toBe("1")
+    expect(不存在(host, "[data-slot='memory-center']")).toBe(true)
   })
 })
 

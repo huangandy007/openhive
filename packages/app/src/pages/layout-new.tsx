@@ -120,6 +120,8 @@ export default function NewLayout(props: ParentProps) {
   // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）「我的记忆」入口信号。
   // 顶栏在 `CenterTabsProvider` 之外，只把信号置真往下传；`WorkspaceEntry` 切完模块回调清回 false。
   const [我的记忆, 设我的记忆] = createSignal(false)
+  // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口进入「我的记忆 · 待确认」区。
+  const [我的记忆待确认, 设我的记忆待确认] = createSignal(false)
   // ⚠️ openhive 定制（T017 / 需求 6）：这是要保留的定制 —— 合并上游时两侧都留着。
   // AI 资产使用面的数据源在**这一层**建：拉取要走同源 HTTP（`@/ai-assets/asset-catalog-api`），
   // 而 `WorkspaceEntry` 被组件测试裸挂，不能自己 import 生产实现（见它 `catalog` prop 的注释）。
@@ -243,7 +245,20 @@ export default function NewLayout(props: ParentProps) {
             // **传访问器、不传元素**：内容要读的时候才创建、且创建在 `WorkspaceEntry` 自己建的
             // `CenterTabsProvider` 之内（`AiSessionSlot` 要按当前模块算投影）。理由与注意事项见
             // `workspace-entry.tsx` 的 `right` prop 上那段注释。
-            right={() => <AiSessionSlot enablement={启用状态} />}
+            right={() => (
+              <AiSessionSlot
+                enablement={启用状态}
+                memoryApi={记忆API}
+                // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口 → 待确认区。
+                onOpenMemoryPending={() => {
+                  // Solid 的 effect 同步执行：先置目标区，再打开模块，否则 effect 先消费「打开」那一下。
+                  设我的记忆待确认(true)
+                  设我的记忆(true)
+                }}
+                // 【保留的定制 · 同步上游时不要丢】（027 T010 / FR-041）生效提示「查看」→ 我的记忆。
+                onOpenMemoryEntry={() => 设我的记忆(true)}
+              />
+            )}
             // ⚠️ openhive 定制（2026-10-08）：这是要保留的定制 —— 合并上游时两侧都留着。
             // 左栏「会话」tab 在这里挂进 `SidebarTabs` 的会话 pane：列出**当前项目目录**下的会话，
             // 与右栏**共用同一份目录缓存槽**（两边都走 `ensureDirSyncContext(目录)`）。
@@ -302,6 +317,9 @@ export default function NewLayout(props: ParentProps) {
             // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-1）「我的记忆」入口信号与清信号回调。
             openMemory={我的记忆()}
             onMemoryOpened={() => 设我的记忆(false)}
+            // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口的「待确认」目标区。
+            openMemoryPending={我的记忆待确认()}
+            onMemoryPendingOpened={() => 设我的记忆待确认(false)}
             // 【保留的定制 · 同步上游时不要丢】（027 T009b / C-UI-2）个人记忆 API 注入缝。
             memoryApi={记忆API}
           >

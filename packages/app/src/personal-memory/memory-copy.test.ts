@@ -9,6 +9,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   ALERT_COPY,
+  APPLY_HINT_COPY,
   API_COPY,
   CARD_COPY,
   CENTER_COPY,
@@ -198,6 +199,50 @@ describe("memory-copy 提醒/确认/冲突/客户端错误文案（C-UI-3 / C-UI
     expect(CONFLICT_COPY.footer).toBe("不设默认；不选就保持原样")
   })
 
+  test("确认卡动作标签、展开与状态文案逐字（027 T010）", () => {
+    expect(CONFIRM_COPY.actionLabels.create).toBe("新增")
+    expect(CONFIRM_COPY.actionLabels.corroborate).toBe("补充来源")
+    expect(CONFIRM_COPY.actionLabels.refine).toBe("更新")
+    expect(CONFIRM_COPY.actionLabels.correct).toBe("更正")
+    expect(CONFIRM_COPY.applicableLabel).toBe("适用：")
+    expect(CONFIRM_COPY.expandFull).toBe("展开全文")
+    expect(CONFIRM_COPY.collapse).toBe("收起")
+    expect(CONFIRM_COPY.savedStatus).toBe("已保存到我的记忆")
+    expect(CONFIRM_COPY.savedStatus.length <= 20).toBe(true)
+    expect(CONFIRM_COPY.rejectedStatus).toBe("已忽略这条提议")
+    expect(CONFIRM_COPY.rejectedStatus.length <= 20).toBe(true)
+    expect(CONFIRM_COPY.actionFailed).toBe("操作失败，请稍后重试")
+  })
+
+  test("冲突卡两栏标题、日期、引用与状态文案逐字（027 T010）", () => {
+    expect(CONFLICT_COPY.existingColumn("铁律")).toBe("已有 · 铁律")
+    expect(CONFLICT_COPY.proposedColumn).toBe("本次提议 · 修正")
+    expect(CONFLICT_COPY.confirmedLabel("2026-12-18")).toBe("已确认 2026-12-18")
+    expect(CONFLICT_COPY.usageCount(5)).toBe("引用 5 次")
+    expect(CONFLICT_COPY.proposedAtLabel("2026-12-21")).toBe("提议于 2026-12-21")
+    expect(CONFLICT_COPY.resolvedStatus).toBe("已处理")
+    expect(CONFLICT_COPY.resolvedStatus.length <= 20).toBe(true)
+    expect(CONFLICT_COPY.actionFailed).toBe("操作失败，请稍后重试")
+  })
+
+  test("生效提示行与类别词逐字（C-INJ-7 / FR-041）", () => {
+    expect(APPLY_HINT_COPY.kindWords.preference).toBe("偏好")
+    expect(APPLY_HINT_COPY.kindWords.iron_rule).toBe("铁律")
+    expect(APPLY_HINT_COPY.kindWords.conduct).toBe("行为准则")
+    expect(APPLY_HINT_COPY.kindWords.persona).toBe("人设")
+    expect(APPLY_HINT_COPY.kindWords.habit).toBe("习惯")
+    expect(APPLY_HINT_COPY.line("preference", "结论先行")).toBe("已按你的偏好：结论先行")
+    expect(APPLY_HINT_COPY.line("iron_rule", "数字必须标注来源")).toBe("已按你的铁律：数字必须标注来源")
+    expect(APPLY_HINT_COPY.line("conduct", "先说明风险")).toBe("已按你的行为准则：先说明风险")
+    expect(APPLY_HINT_COPY.line("persona", "叫我会长")).toBe("已按你的人设：叫我会长")
+    expect(APPLY_HINT_COPY.line("habit", "先列表再展开")).toBe("已按你的习惯：先列表再展开")
+    expect(APPLY_HINT_COPY.view).toBe("查看")
+    expect(APPLY_HINT_COPY.disable).toBe("停用")
+    expect(APPLY_HINT_COPY.mute).toBe("不再提示")
+    expect(APPLY_HINT_COPY.disabled).toBe("已停用")
+    expect(APPLY_HINT_COPY.actionFailed).toBe("操作失败，请稍后重试")
+  })
+
   test("客户端错误文案逐字且纯中文", () => {
     expect(API_COPY.networkFailed).toBe("连接服务失败，请检查网络后重试")
     expect(API_COPY.badResponse).toBe("服务返回的数据格式不对")
@@ -239,6 +284,7 @@ describe("memory-copy 无内部术语、仅中文（FR-044 / controller ruling�
       ALERT_COPY,
       CONFIRM_COPY,
       CONFLICT_COPY,
+      APPLY_HINT_COPY,
       API_COPY,
     ]) {
       收集(组, 字符串)
@@ -267,6 +313,15 @@ describe("memory-copy 无内部术语、仅中文（FR-044 / controller ruling�
       FORM_COPY.bodyTooLong(150),
       FORM_COPY.charCount(3, 30),
       ALERT_COPY.pending(3),
+      CONFLICT_COPY.existingColumn("铁律"),
+      CONFLICT_COPY.confirmedLabel("2026-12-18"),
+      CONFLICT_COPY.usageCount(5),
+      CONFLICT_COPY.proposedAtLabel("2026-12-21"),
+      APPLY_HINT_COPY.line("preference", "结论先行"),
+      APPLY_HINT_COPY.line("iron_rule", "数字必须标注来源"),
+      APPLY_HINT_COPY.line("conduct", "先说明风险"),
+      APPLY_HINT_COPY.line("persona", "叫我会长"),
+      APPLY_HINT_COPY.line("habit", "先列表再展开"),
       scopeLabel("global"),
       scopeLabel("scenario:private"),
       scopeLabel("project:p1"),

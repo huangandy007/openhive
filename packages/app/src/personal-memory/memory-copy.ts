@@ -195,6 +195,17 @@ export const CONFIRM_COPY = {
   footer:
     "只存入『我的记忆』，仅你本人可见，不写入项目文件；确认后下一条消息生效。不点就一直留作待确认，不设默认选项",
   savedStatus: "已保存到我的记忆",
+  rejectedStatus: "已忽略这条提议",
+  actionLabels: {
+    create: "新增",
+    corroborate: "补充来源",
+    refine: "更新",
+    correct: "更正",
+  },
+  applicableLabel: "适用：",
+  expandFull: "展开全文",
+  collapse: "收起",
+  actionFailed: "操作失败，请稍后重试",
 } as const
 
 /** C-UI-4 / FR-020：冲突四选一固定短语。 */
@@ -207,6 +218,34 @@ export const CONFLICT_COPY = {
     defer: "先不改，记为待定",
   },
   footer: "不设默认；不选就保持原样",
+  existingColumn: (kindLabel: string) => `已有 · ${kindLabel}`,
+  proposedColumn: "本次提议 · 修正",
+  confirmedLabel: (date: string) => `已确认 ${date}`,
+  usageCount: (count: number) => `引用 ${count} 次`,
+  proposedAtLabel: (date: string) => `提议于 ${date}`,
+  resolvedStatus: "已处理",
+  actionFailed: "操作失败，请稍后重试",
+} as const
+
+/** C-INJ-7 / FR-041：回复下方轻量生效提示的类别词与动作文案。 */
+export const APPLY_HINT_COPY = {
+  kindWords: {
+    persona: "人设",
+    conduct: "行为准则",
+    iron_rule: "铁律",
+    preference: "偏好",
+    habit: "习惯",
+    experience: "经验",
+    procedure: "做事流程",
+    knowledge: "知识",
+    method: "方法",
+  },
+  line: (kind: MemoryKind, title: string) => `已按你的${APPLY_HINT_COPY.kindWords[kind]}：${title}`,
+  view: "查看",
+  disable: "停用",
+  mute: "不再提示",
+  disabled: "已停用",
+  actionFailed: "操作失败，请稍后重试",
 } as const
 
 /** 客户端三态错误的兜底中文文案（服务端 `{ok:false,error}` 优先，用其原文）。 */
