@@ -11,19 +11,19 @@
 
 import { Schema } from "effect"
 import type { LanguageModel } from "ai"
-import { 建调用模型 } from "../server/openhive/case-extract-ai"
+import { 建调用模型, 单片超时ms } from "../server/openhive/case-extract-ai"
 import { isPersonalMemoryKind, KIND_LABELS } from "./constants"
+import { sanitizeJudgeReason } from "./gates"
 import {
-  JUDGE_ERROR_REASON,
   JUDGE_INVALID_OUTPUT_REASON,
-  JUDGE_TIMEOUT_REASON,
   JUDGE_UNAVAILABLE_REASON,
+  judgeFailureReason,
   normalizeJudgeVerdict,
 } from "./judge"
 import type { JudgeInput, JudgeVerdict, PersonalMemoryJudge } from "./types"
 
-/** 判定模型调用上限：与既有材料抽取共用 120s 口径。 */
-export const JUDGE_TIMEOUT_MS = 120_000
+/** 判定模型调用上限：直接复用既有材料抽取的 120s 常量，避免两处漂移（`#002-06`）。 */
+export const JUDGE_TIMEOUT_MS = 单片超时ms
 
 export type JudgeModelCall = (input: {
   readonly 系统: string
@@ -53,9 +53,16 @@ export class JudgeTimeoutError extends Error {
   }
 }
 
+const 判定三问 = Schema.Struct({
+  notFact: Schema.Boolean,
+  notStated: Schema.Boolean,
+  longLived: Schema.Boolean,
+})
+
 const 判定输出 = Schema.Struct({
   nonFact: Schema.Literals(["pass", "blocked"]),
   modelFact: Schema.optional(Schema.Boolean),
+  threeQuestions: 判定三问,
   reason: Schema.optional(Schema.String),
 })
 
@@ -64,10 +71,14 @@ const 判定系统提示 =
 
 /** 必须含「json」字样（DeepSeek json_object 硬要求）并逐字给出字段名（provider 不传 schema）。 */
 const 判定要求 = `
-只输出一个 JSON 对象，键名逐字为 "nonFact"、"modelFact"、"reason"，不要改名、不要加别名或解释：
-{"nonFact":"pass"|"blocked","modelFact":true|false,"reason":"一句话判断依据（50 字内，不要复述标题或正文原文）"}
+只输出一个 JSON 对象，键名逐字为 "nonFact"、"modelFact"、"threeQuestions"、"reason"，不要改名、不要加别名或解释：
+{"nonFact":"pass"|"blocked","modelFact":true|false,"threeQuestions":{"notFact":true|false,"notStated":true|false,"longLived":true|false},"reason":"一句话判断依据（50 字内，不要复述标题或正文原文）"}
 - nonFact：内容不含具体案件事实、证据、业务数据（证件号、手机号、银行卡号、金额、具体项目/会话专名等）时为 "pass"，否则为 "blocked"。
 - modelFact：是否判为具体事实（true 表示事实，false 表示通用方法或偏好）。
+- threeQuestions（三项都必须给出布尔值，任一为 false 都不会保存为个人记忆）：
+  - notFact：不是具体案件事实、证据或业务数据为 true，否则 false。
+  - notStated：平台规则、项目文档或已有个人记忆没有写明该方法/偏好为 true，否则 false。
+  - longLived：长期有效、下次还会用到为 true，仅本次临时有效为 false。
 - reason：简短理由，不得包含任何号码、金额或专名原文。`
 
 function buildUserPrompt(input: JudgeInput): string {
@@ -97,21 +108,11 @@ function blockedVerdict(reason: string): JudgeVerdict {
   return { nonFact: "blocked", reason }
 }
 
-function errorNameOf(error: unknown): string | undefined {
-  if (typeof error !== "object" || error === null) return undefined
-  const name = Reflect.get(error, "name")
-  return typeof name === "string" ? name : undefined
+function failureVerdict(error: unknown): JudgeVerdict {
+  return blockedVerdict(judgeFailureReason(error))
 }
 
-function failureVerdict(error: unknown): JudgeVerdict {
-  if (error instanceof JudgeTimeoutError) return blockedVerdict(JUDGE_TIMEOUT_REASON)
-  const name = errorNameOf(error)
-  if (name === "TimeoutError") return blockedVerdict(JUDGE_TIMEOUT_REASON)
-  if (name === "AI_NoObjectGeneratedError" || name === "AI_TypeValidationError") {
-    return blockedVerdict(JUDGE_INVALID_OUTPUT_REASON)
-  }
-  return blockedVerdict(JUDGE_ERROR_REASON)
-}
+const NO_MODEL = Symbol("personal-memory-judge-no-model")
 
 /**
  * 注入模型调用工厂的真实判定实现。
@@ -139,17 +140,26 @@ export function createAiJudge(
         })
         const work = (async (): Promise<unknown> => {
           const call = await factory()
-          if (call === undefined) return undefined
+          if (call === undefined) return NO_MODEL
           return await call({
             系统: 判定系统提示,
             用户: buildUserPrompt(input),
           })
         })()
         const raw: unknown = await Promise.race([work, timeoutPromise])
-        if (raw === undefined) return blockedVerdict(JUDGE_UNAVAILABLE_REASON)
+        if (raw === NO_MODEL) return blockedVerdict(JUDGE_UNAVAILABLE_REASON)
         const normalized = normalizeJudgeVerdict(raw)
-        if (normalized === null) return blockedVerdict(JUDGE_INVALID_OUTPUT_REASON)
-        return normalized
+        if (normalized === null || normalized.threeQuestions === undefined) {
+          return blockedVerdict(JUDGE_INVALID_OUTPUT_REASON)
+        }
+        const reason =
+          normalized.reason !== undefined
+            ? sanitizeJudgeReason(normalized.reason, input.knownNames)
+            : undefined
+        return {
+          ...normalized,
+          ...(reason !== undefined ? { reason } : {}),
+        }
       } catch (error) {
         return failureVerdict(error)
       } finally {

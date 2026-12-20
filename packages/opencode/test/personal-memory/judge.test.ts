@@ -25,6 +25,9 @@ const INPUT: JudgeInput = {
   knownNames: ["合成项目甲", "合成会话标题"],
 }
 
+const THREE_ALL_TRUE = { notFact: true, notStated: true, longLived: true } as const
+const REDACTED_REASON = "模型判定理由含敏感信息，已替换为固定原因"
+
 function makeModel(text: string) {
   const seen: string[] = []
   const result: LanguageModelV3GenerateResult = {
@@ -143,6 +146,10 @@ describe("judge · 确定性桩（FR-012）", () => {
       modelFact: false,
       reason: "方法",
     })
+    expect(
+      normalizeJudgeVerdict({ nonFact: "pass", reason: "字".repeat(100) })?.reason?.length,
+    ).toBe(100)
+    expect(normalizeJudgeVerdict({ nonFact: "pass", reason: "字".repeat(101) })).toBe(null)
     expect(normalizeJudgeVerdict({ nonFact: "blocked", modelFact: true })).toEqual({
       nonFact: "blocked",
       modelFact: true,
@@ -170,10 +177,20 @@ describe("judge-ai · 模型判定适配器（FR-012）", () => {
     const received: { 系统: string; 用户: string }[] = []
     const judge = createAiJudge(() => async (input) => {
       received.push(input)
-      return { nonFact: "pass", modelFact: false, reason: "合成模型结论" }
+      return {
+        nonFact: "pass",
+        modelFact: false,
+        threeQuestions: THREE_ALL_TRUE,
+        reason: "合成模型结论",
+      }
     })
     const verdict = await judge.classify(INPUT)
-    expect(verdict).toEqual({ nonFact: "pass", modelFact: false, reason: "合成模型结论" })
+    expect(verdict).toEqual({
+      nonFact: "pass",
+      modelFact: false,
+      threeQuestions: THREE_ALL_TRUE,
+      reason: "合成模型结论",
+    })
     expect(received.length).toBe(1)
     expect(received[0]?.系统.length > 0).toBe(true)
     expect(received[0]?.用户).toContain(JSON.stringify(INPUT.title))
@@ -188,6 +205,7 @@ describe("judge-ai · 模型判定适配器（FR-012）", () => {
       JSON.stringify({
         nonFact: "pass",
         modelFact: false,
+        threeQuestions: THREE_ALL_TRUE,
         reason: "通用方法偏好，不含事实",
       }),
     )
@@ -196,11 +214,20 @@ describe("judge-ai · 模型判定适配器（FR-012）", () => {
     expect(raw).toEqual({
       nonFact: "pass",
       modelFact: false,
+      threeQuestions: THREE_ALL_TRUE,
       reason: "通用方法偏好，不含事实",
     })
     const prompt = seen[0] ?? ""
     expect(prompt.toLowerCase()).toContain("json")
-    for (const key of ['\\"nonFact\\"', '\\"modelFact\\"', '\\"reason\\"']) {
+    for (const key of [
+      '\\"nonFact\\"',
+      '\\"modelFact\\"',
+      '\\"threeQuestions\\"',
+      '\\"notFact\\"',
+      '\\"notStated\\"',
+      '\\"longLived\\"',
+      '\\"reason\\"',
+    ]) {
       expect(prompt).toContain(key)
     }
     expect(prompt).toContain("系统提示")
@@ -212,6 +239,7 @@ describe("judge-ai · 模型判定适配器（FR-012）", () => {
       JSON.stringify({
         nonFact: "blocked",
         modelFact: true,
+        threeQuestions: { notFact: false, notStated: true, longLived: true },
         reason: "涉及具体案件事实",
       }),
     )
@@ -220,6 +248,7 @@ describe("judge-ai · 模型判定适配器（FR-012）", () => {
     expect(verdict).toEqual({
       nonFact: "blocked",
       modelFact: true,
+      threeQuestions: { notFact: false, notStated: true, longLived: true },
       reason: "涉及具体案件事实",
     })
     const prompt = seen[0] ?? ""
@@ -240,11 +269,99 @@ describe("judge-ai · 模型判定适配器（FR-012）", () => {
     expect(JSON.stringify(verdict).includes(secret)).toBe(false)
   })
 
-  test("FR-012 模型输出自相矛盾（pass + modelFact true）⇒ 保守 blocked", async () => {
-    const { model } = makeModel(JSON.stringify({ nonFact: "pass", modelFact: true }))
+  test("FR-013 模型返回 threeQuestions 任一 false ⇒ blocked 且保留三问", async () => {
+    const threeQuestions = { notFact: true, notStated: false, longLived: true }
+    const { model } = makeModel(
+      JSON.stringify({
+        nonFact: "pass",
+        modelFact: false,
+        threeQuestions,
+        reason: "合成原因：平台已写明",
+      }),
+    )
     const judge = createAiJudgeFromModel(() => model)
     const verdict = await judge.classify(INPUT)
-    expect(verdict).toEqual({ nonFact: "blocked", modelFact: true })
+    expect(verdict).toEqual({
+      nonFact: "blocked",
+      modelFact: false,
+      threeQuestions,
+      reason: "合成原因：平台已写明",
+    })
+  })
+
+  test("FR-013 模型输出缺 threeQuestions ⇒ fail-closed blocked（非法结构）", async () => {
+    const { model } = makeModel(
+      JSON.stringify({ nonFact: "pass", modelFact: false, reason: "合成原因" }),
+    )
+    const judge = createAiJudgeFromModel(() => model)
+    const verdict = await judge.classify(INPUT)
+    expect(verdict).toEqual({
+      nonFact: "blocked",
+      reason: JUDGE_INVALID_OUTPUT_REASON,
+    })
+  })
+
+  test("FR-012 模型 reason 超 100 码点 ⇒ fail-closed blocked（非法结构）", async () => {
+    const { model } = makeModel(
+      JSON.stringify({
+        nonFact: "pass",
+        modelFact: false,
+        threeQuestions: THREE_ALL_TRUE,
+        reason: "字".repeat(101),
+      }),
+    )
+    const judge = createAiJudgeFromModel(() => model)
+    const verdict = await judge.classify(INPUT)
+    expect(verdict).toEqual({
+      nonFact: "blocked",
+      reason: JUDGE_INVALID_OUTPUT_REASON,
+    })
+  })
+
+  test("FR-012 模型 reason 含敏感号码 ⇒ 固定原因替换且不泄漏原值", async () => {
+    const phone = "13912345678"
+    const { model } = makeModel(
+      JSON.stringify({
+        nonFact: "pass",
+        modelFact: false,
+        threeQuestions: THREE_ALL_TRUE,
+        reason: `可参考联系人 ${phone}`,
+      }),
+    )
+    const judge = createAiJudgeFromModel(() => model)
+    const verdict = await judge.classify({ title: "标题", body: "先给结论，再列依据。" })
+    expect(verdict).toEqual({
+      nonFact: "pass",
+      modelFact: false,
+      threeQuestions: THREE_ALL_TRUE,
+      reason: REDACTED_REASON,
+    })
+    expect(JSON.stringify(verdict).includes(phone)).toBe(false)
+  })
+
+  test("FR-012 模型调用返回 undefined ⇒ 非法输出固定原因（区别于未配置模型）", async () => {
+    const judge = createAiJudge(() => async () => undefined)
+    expect(await judge.classify(INPUT)).toEqual({
+      nonFact: "blocked",
+      reason: JUDGE_INVALID_OUTPUT_REASON,
+    })
+  })
+
+  test("FR-012 模型输出自相矛盾（pass + modelFact true）⇒ 保守 blocked", async () => {
+    const { model } = makeModel(
+      JSON.stringify({
+        nonFact: "pass",
+        modelFact: true,
+        threeQuestions: THREE_ALL_TRUE,
+      }),
+    )
+    const judge = createAiJudgeFromModel(() => model)
+    const verdict = await judge.classify(INPUT)
+    expect(verdict).toEqual({
+      nonFact: "blocked",
+      modelFact: true,
+      threeQuestions: THREE_ALL_TRUE,
+    })
   })
 
   test("FR-012 模型工厂返回 undefined（未配置模型）⇒ fail-closed blocked", async () => {
@@ -314,7 +431,11 @@ describe("judge-ai · 模型判定适配器（FR-012）", () => {
     let delay = -1
     let cancelled = false
     const judge = createAiJudge(
-      () => async () => ({ nonFact: "pass", modelFact: false }),
+      () => async () => ({
+        nonFact: "pass",
+        modelFact: false,
+        threeQuestions: THREE_ALL_TRUE,
+      }),
       {
         timeoutMs: 500,
         scheduleTimeout: (_callback, delayMs) => {
@@ -325,7 +446,11 @@ describe("judge-ai · 模型判定适配器（FR-012）", () => {
         },
       },
     )
-    expect(await judge.classify(INPUT)).toEqual({ nonFact: "pass", modelFact: false })
+    expect(await judge.classify(INPUT)).toEqual({
+      nonFact: "pass",
+      modelFact: false,
+      threeQuestions: THREE_ALL_TRUE,
+    })
     expect(delay).toBe(500)
     expect(cancelled).toBe(true)
   })

@@ -18,6 +18,7 @@ import {
 } from "./audit-adapter"
 import { applyProposalAction, type ActionServiceOptions } from "./actions"
 import { isEntryConfidence, isValidScope } from "./frontmatter"
+import { validateProposalGateFields } from "./gates"
 import { isEntryId, isProposalId, isSafePathSegment } from "./paths"
 import {
   computeProposalFingerprint,
@@ -204,17 +205,9 @@ function parseProposalFields(
   if (!isProposalAction(action)) {
     return domainFailure("bad_request", "提议动作不合法", { field: "action" })
   }
-  if (typeof input.kind_reason !== "string" || input.kind_reason.trim().length === 0) {
-    return domainFailure("bad_request", "缺少类别依据", { field: "kind_reason" })
-  }
-  if (typeof input.applicable_when !== "string" || input.applicable_when.trim().length === 0) {
-    return domainFailure("bad_request", "缺少适用情形", { field: "applicable_when" })
-  }
-  if (
-    typeof input.not_applicable_when !== "string" ||
-    input.not_applicable_when.trim().length === 0
-  ) {
-    return domainFailure("bad_request", "缺少不适用情形", { field: "not_applicable_when" })
+  const gateFields = validateProposalGateFields(input)
+  if (!gateFields.ok) {
+    return domainFailure(gateFields.code, gateFields.message, { field: gateFields.field })
   }
   if (!validateProposalSource(input.source)) {
     return domainFailure("invalid_source", "来源字段不合法", { field: "source" })
@@ -305,14 +298,14 @@ function parseProposalFields(
     fingerprint,
     action: action as ProposalAction,
     kind: content.kind,
-    kind_reason: input.kind_reason.trim(),
+    kind_reason: gateFields.kind_reason,
     scope: content.scope,
     title: content.title,
     body: content.body,
     source: { type: input.source.type, ref: input.source.ref },
     confidence,
-    applicable_when: input.applicable_when.trim(),
-    not_applicable_when: input.not_applicable_when.trim(),
+    applicable_when: gateFields.applicable_when,
+    not_applicable_when: gateFields.not_applicable_when,
     target_entry_id: targetEntryId,
     check_result: checkResult,
     created_at: timestampOf(options),

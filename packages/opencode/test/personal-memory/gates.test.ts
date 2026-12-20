@@ -6,20 +6,30 @@ import {
   scanDeterministicFacts,
   validateProposalGateFields,
 } from "../../src/personal-memory/gates"
-import { createStubJudge, JUDGE_ERROR_REASON } from "../../src/personal-memory/judge"
+import {
+  createStubJudge,
+  JUDGE_ERROR_REASON,
+  JUDGE_INVALID_OUTPUT_REASON,
+  JUDGE_TIMEOUT_REASON,
+} from "../../src/personal-memory/judge"
 import type { CheckResult } from "../../src/personal-memory/types"
+
+const REDACTED_REASON = "模型判定理由含敏感信息，已替换为固定原因"
 
 /** 合成脱敏夹具（虚构，不对应任何真实个人或案件）。 */
 const FIXTURE = {
   idCard: "110101199001011234",
   idCardX: "11010119900101123X",
+  idCard15: "110101900101123",
   phone: "13912345678",
   bankCard: "6222021234567890",
   bankAccount: "6222021234567890123",
+  bankAccount24: "622202123456789012345678",
   amountSymbol: "¥12,345.67",
   amountYuan: "5000元",
   amountWan: "3.5万元",
   amountYi: "2亿元",
+  amountLong: "¥123456789012345",
   projectName: "合成项目甲",
   sessionTitle: "合成会话标题",
 } as const
@@ -61,6 +71,17 @@ describe("gates · 非事实确定性扫描（FR-012）", () => {
     }
   })
 
+  test("FR-012 15 位证件号命中 ⇒ blocked 且只记类型名", () => {
+    const result = scanDeterministicFacts({
+      title: "核验材料",
+      body: `请核对证件号 ${FIXTURE.idCard15} 后再回复。`,
+    })
+    expect(result.nonFact).toBe("blocked")
+    expect(result.deterministicHits).toEqual(["证件号"])
+    expectOnlyHitTypes(result)
+    expectNoRawValue(result, FIXTURE.idCard15)
+  })
+
   test("FR-012 手机号（含 +86 与分隔写法）命中 ⇒ blocked 且只记类型名", () => {
     for (const phone of [FIXTURE.phone, `+86${FIXTURE.phone}`, "139-1234-5678"]) {
       const result = scanDeterministicFacts({
@@ -75,7 +96,7 @@ describe("gates · 非事实确定性扫描（FR-012）", () => {
   })
 
   test("FR-012 银行卡/账号长数字命中 ⇒ blocked 且只记类型名", () => {
-    for (const account of [FIXTURE.bankCard, FIXTURE.bankAccount]) {
+    for (const account of [FIXTURE.bankCard, FIXTURE.bankAccount, FIXTURE.bankAccount24]) {
       const result = scanDeterministicFacts({
         title: "转账流程",
         body: `先核对账号 ${account}，再登记回执。`,
@@ -93,6 +114,7 @@ describe("gates · 非事实确定性扫描（FR-012）", () => {
       FIXTURE.amountYuan,
       FIXTURE.amountWan,
       FIXTURE.amountYi,
+      FIXTURE.amountLong,
     ]) {
       const result = scanDeterministicFacts({
         title: "记录金额",
@@ -380,7 +402,91 @@ describe("gates · 非事实闸编排（FR-012/FR-013）", () => {
       { title: "先给结论", body: "回复时先给结论，再列依据。" },
       judge,
     )
-    expect(result.nonFact).toBe("blocked")
-    expect(result.reason).toContain("不合法")
+    expect(result).toEqual({
+      nonFact: "blocked",
+      deterministicHits: [],
+      reason: JUDGE_INVALID_OUTPUT_REASON,
+    })
+  })
+
+  test("FR-012 判定桩抛 TimeoutError ⇒ 固定超时原因", async () => {
+    const judge = createStubJudge({
+      classify: () => {
+        const error = new Error("合成超时")
+        error.name = "TimeoutError"
+        throw error
+      },
+    })
+    const result = await evaluateNonFactGate(
+      { title: "先给结论", body: "回复时先给结论，再列依据。" },
+      judge,
+    )
+    expect(result).toEqual({
+      nonFact: "blocked",
+      deterministicHits: [],
+      reason: JUDGE_TIMEOUT_REASON,
+    })
+  })
+
+  test("FR-012 模型 reason 超 100 码点 ⇒ fail-closed blocked（非法结构）", async () => {
+    const judge = createStubJudge({
+      verdict: {
+        nonFact: "pass",
+        modelFact: false,
+        reason: "字".repeat(101),
+      },
+    })
+    const result = await evaluateNonFactGate(
+      { title: "先给结论", body: "回复时先给结论，再列依据。" },
+      judge,
+    )
+    expect(result).toEqual({
+      nonFact: "blocked",
+      deterministicHits: [],
+      reason: JUDGE_INVALID_OUTPUT_REASON,
+    })
+  })
+
+  test("FR-012 模型 reason 含敏感号码/专名 ⇒ 替换固定原因且不泄漏原值", async () => {
+    const threeQuestions = { notFact: true, notStated: true, longLived: true }
+    const phoneJudge = createStubJudge({
+      verdict: {
+        nonFact: "pass",
+        modelFact: false,
+        threeQuestions,
+        reason: `可参考联系人 ${FIXTURE.phone}`,
+      },
+    })
+    const phoneResult = await evaluateNonFactGate(
+      { title: "先给结论", body: "回复时先给结论，再列依据。" },
+      phoneJudge,
+    )
+    expect(phoneResult).toEqual({
+      nonFact: "pass",
+      deterministicHits: [],
+      modelFact: false,
+      threeQuestions,
+      reason: REDACTED_REASON,
+    })
+    expectNoRawValue(phoneResult, FIXTURE.phone)
+
+    const nameJudge = createStubJudge({
+      verdict: {
+        nonFact: "pass",
+        modelFact: false,
+        threeQuestions,
+        reason: `按${FIXTURE.projectName}的惯例`,
+      },
+    })
+    const nameResult = await evaluateNonFactGate(
+      {
+        title: "先给结论",
+        body: "回复时先给结论，再列依据。",
+        knownNames: [FIXTURE.projectName],
+      },
+      nameJudge,
+    )
+    expect(nameResult.reason).toBe(REDACTED_REASON)
+    expectNoRawValue(nameResult, FIXTURE.projectName)
   })
 })

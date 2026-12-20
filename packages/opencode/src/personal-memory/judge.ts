@@ -8,6 +8,7 @@
  *   宁可多拦一条，也不让事实进个人层（FR-012/FR-013）。
  */
 
+import { charLength } from "./frontmatter"
 import { isPlainRecord } from "./proposal-store"
 import type { JudgeInput, JudgeVerdict, PersonalMemoryJudge, ThreeQuestions } from "./types"
 
@@ -21,6 +22,27 @@ export const JUDGE_TIMEOUT_REASON = "模型判定超时，已按事实拦截"
 export const JUDGE_ERROR_REASON = "模型判定异常，已按事实拦截"
 /** 模型输出不合形状时的固定原因。 */
 export const JUDGE_INVALID_OUTPUT_REASON = "模型判定结果不合法，已按事实拦截"
+/** 模型 reason 复扫命中敏感信息时的固定替换文案（绝不带原文）。 */
+export const JUDGE_REASON_REDACTED_REASON = "模型判定理由含敏感信息，已替换为固定原因"
+
+/** 模型 reason 最多保留 100 个 Unicode 码点（超限按非法结构 fail-closed）。 */
+export const MAX_JUDGE_REASON_CHARS = 100
+
+function errorNameOf(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined
+  const name = Reflect.get(error, "name")
+  return typeof name === "string" ? name : undefined
+}
+
+/** 判定异常名 → 固定原因的唯一映射（gates 与 judge-ai 共用，`#002-06`）。 */
+export function judgeFailureReason(error: unknown): string {
+  const name = errorNameOf(error)
+  if (name === "TimeoutError" || name === "JudgeTimeoutError") return JUDGE_TIMEOUT_REASON
+  if (name === "AI_NoObjectGeneratedError" || name === "AI_TypeValidationError") {
+    return JUDGE_INVALID_OUTPUT_REASON
+  }
+  return JUDGE_ERROR_REASON
+}
 
 /** 测试桩默认结论：通用方法/偏好，不含事实。 */
 export const STUB_DEFAULT_VERDICT: JudgeVerdict = Object.freeze({
@@ -89,6 +111,7 @@ export function normalizeJudgeVerdict(value: unknown): JudgeVerdict | null {
   let reason: string | undefined
   if (value.reason !== undefined) {
     if (typeof value.reason !== "string") return null
+    if (charLength(value.reason) > MAX_JUDGE_REASON_CHARS) return null
     reason = value.reason
   }
 

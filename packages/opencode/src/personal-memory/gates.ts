@@ -15,9 +15,9 @@
 
 import { charLength } from "./frontmatter"
 import {
-  JUDGE_ERROR_REASON,
   JUDGE_INVALID_OUTPUT_REASON,
-  JUDGE_TIMEOUT_REASON,
+  JUDGE_REASON_REDACTED_REASON,
+  judgeFailureReason,
   normalizeJudgeVerdict,
 } from "./judge"
 import { NON_FACT_BLOCKED_MESSAGE } from "./proposal-store"
@@ -56,9 +56,11 @@ export interface DeterministicScanInput {
   readonly knownNames?: readonly string[]
 }
 
-const ID_CARD_PATTERN = /(?<![\dA-Za-z])\d{17}[\dXx](?![\dA-Za-z])/
+const ID_CARD_18_PATTERN = /(?<![\dA-Za-z])\d{17}[\dXx](?![\dA-Za-z])/
+const ID_CARD_15_PATTERN =
+  /(?<![\dA-Za-z])\d{6}\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}(?![\dA-Za-z])/
 const PHONE_PATTERN = /(?<![\dA-Za-z])(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d{4}){2}(?!\d)/
-const BANK_ACCOUNT_PATTERN = /(?<![\dA-Za-z])\d{12,23}(?![\dA-Za-z])/
+const BANK_ACCOUNT_PATTERN = /(?<![\dA-Za-z])\d{12,}(?![\dA-Za-z])/
 const AMOUNT_PATTERN =
   /(?:(?:[¥￥$€£]|人民币|美元|港币|港元|欧元|日元|RMB|CNY|USD|HKD|EUR|JPY)\s*(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?))|(?:(?<![\d.])(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:万元|亿元|千元|元|万|亿|块钱|块))/
 
@@ -90,15 +92,18 @@ export function scanDeterministicFacts(input: DeterministicScanInput): CheckResu
   const joined = parts.join("\n")
 
   const found = new Set<DeterministicHitType>()
-  if (ID_CARD_PATTERN.test(joined)) found.add(DETERMINISTIC_HIT_TYPES.idCard)
+  if (ID_CARD_18_PATTERN.test(joined) || ID_CARD_15_PATTERN.test(joined)) {
+    found.add(DETERMINISTIC_HIT_TYPES.idCard)
+  }
   if (PHONE_PATTERN.test(joined)) found.add(DETERMINISTIC_HIT_TYPES.phone)
 
-  // 银行卡号/金额在遮掉证件号与手机号后的文本上判定，避免同一串数字被重复归类。
-  let masked = maskMatches(joined, ID_CARD_PATTERN)
+  // 先遮掉证件号与手机号；金额在长数字遮罩/匹配之前判定，避免带币种的长金额被误标成账号。
+  let masked = maskMatches(joined, ID_CARD_18_PATTERN)
+  masked = maskMatches(masked, ID_CARD_15_PATTERN)
   masked = maskMatches(masked, PHONE_PATTERN)
-  if (BANK_ACCOUNT_PATTERN.test(masked)) found.add(DETERMINISTIC_HIT_TYPES.bankAccount)
-  masked = maskMatches(masked, BANK_ACCOUNT_PATTERN)
   if (AMOUNT_PATTERN.test(masked)) found.add(DETERMINISTIC_HIT_TYPES.amount)
+  masked = maskMatches(masked, AMOUNT_PATTERN)
+  if (BANK_ACCOUNT_PATTERN.test(masked)) found.add(DETERMINISTIC_HIT_TYPES.bankAccount)
 
   const knownNames = input.knownNames ?? []
   if (joined.length > 0 && knownNames.length > 0) {
@@ -205,11 +210,16 @@ export interface NonFactGateInput extends DeterministicScanInput {
   readonly kind?: JudgeInput["kind"]
 }
 
-function judgeFailureReason(error: unknown): string {
-  const name =
-    typeof error === "object" && error !== null ? Reflect.get(error, "name") : undefined
-  if (name === "TimeoutError" || name === "JudgeTimeoutError") return JUDGE_TIMEOUT_REASON
-  return JUDGE_ERROR_REASON
+/** 模型 reason 复扫：命中任何确定性敏感类型则替换为固定原因，绝不带原文。 */
+export function sanitizeJudgeReason(
+  reason: string,
+  knownNames?: readonly string[],
+): string {
+  const scan = scanDeterministicFacts({
+    body: reason,
+    ...(knownNames !== undefined ? { knownNames } : {}),
+  })
+  return scan.nonFact === "blocked" ? JUDGE_REASON_REDACTED_REASON : reason
 }
 
 /**
@@ -247,11 +257,15 @@ export async function evaluateNonFactGate(
       reason: JUDGE_INVALID_OUTPUT_REASON,
     }
   }
+  const reason =
+    verdict.reason !== undefined
+      ? sanitizeJudgeReason(verdict.reason, input.knownNames)
+      : undefined
   return {
     nonFact: verdict.nonFact,
     deterministicHits: [],
     ...(verdict.modelFact !== undefined ? { modelFact: verdict.modelFact } : {}),
     ...(verdict.threeQuestions !== undefined ? { threeQuestions: verdict.threeQuestions } : {}),
-    ...(verdict.reason !== undefined ? { reason: verdict.reason } : {}),
+    ...(reason !== undefined ? { reason } : {}),
   }
 }

@@ -283,6 +283,26 @@ describe("FR-014 / C-TOOL-3 提议落盘 schema 与 fingerprint 去重", () => {
     expect(listed.ok).toBe(true)
     if (listed.ok) expect(listed.proposals.length).toBe(0)
   })
+
+  test("FR-013 三问必填字段超过 100 字 ⇒ bad_request 且不落盘（委托 gates 校验）", async () => {
+    const root = await tempDir()
+    for (const field of ["kind_reason", "applicable_when", "not_applicable_when"] as const) {
+      const created = await createProposal(
+        root,
+        USER_ID,
+        proposalInput({ [field]: "字".repeat(101) }),
+        options(T0),
+      )
+      expect(created.ok).toBe(false)
+      if (!created.ok) {
+        expect(created.code).toBe("bad_request")
+        expect(created.field).toBe(field)
+      }
+    }
+    const listed = await listProposals(root, USER_ID, options(T0))
+    expect(listed.ok).toBe(true)
+    if (listed.ok) expect(listed.proposals.length).toBe(0)
+  })
 })
 
 describe("FR-016 / FR-017 / FR-020 确认、拒绝、只留本项目、延后与首次说明", () => {
