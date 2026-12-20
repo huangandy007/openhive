@@ -116,7 +116,7 @@ export async function computeInjectionFingerprint(
     if (indexText !== null) {
       const version = parseIndexVersion(indexText)
       if (version === null) return failure("corrupt", "索引内容损坏，无法计算指纹")
-      let indexStat: StatLike
+      let indexStat: StatLike | null = null
       try {
         indexStat = await d.statPath(paths.index)
       } catch (error) {
@@ -124,9 +124,8 @@ export async function computeInjectionFingerprint(
         if (code !== "ENOENT") {
           return failure("read_failed", `读取索引 stat 失败${code ? `（${code}）` : ""}`)
         }
-        indexStat = { isDirectory: () => false, isFile: () => false, mtimeMs: 0, size: 0 }
       }
-      if (indexStat.isFile() || indexStat.mtimeMs !== undefined || indexStat.size !== undefined) {
+      if (indexStat !== null) {
         indexPart = {
           version,
           mtimeMs: statTimestamp(indexStat),
@@ -173,6 +172,25 @@ export async function computeInjectionFingerprint(
   return { ok: true, fingerprint, index: indexPart, rules }
 }
 
+type OkInjectionFingerprint = Extract<InjectionFingerprintResult, { readonly ok: true }>
+
+/** 渲染结果只依赖 rules/* 与索引 version；统计合并导致索引 mtime/size 变化不算源变化。 */
+function sameRenderSource(before: OkInjectionFingerprint, after: OkInjectionFingerprint): boolean {
+  if ((before.index === null) !== (after.index === null)) return false
+  if (before.index !== null && after.index !== null && before.index.version !== after.index.version) {
+    return false
+  }
+  if (before.rules.length !== after.rules.length) return false
+  for (let index = 0; index < before.rules.length; index++) {
+    const left = before.rules[index]
+    const right = after.rules[index]
+    if (left.name !== right.name || left.mtimeMs !== right.mtimeMs || left.size !== right.size) {
+      return false
+    }
+  }
+  return true
+}
+
 /** 缓存值（C-INJ-3 契约形状）。 */
 export interface CachedInjection {
   readonly fingerprint: string
@@ -183,50 +201,49 @@ export interface CachedInjection {
 }
 
 export interface InjectionCache {
-  get(userId: string, fingerprint: string, scopeKey: string): CachedInjection | undefined
-  set(userId: string, fingerprint: string, scopeKey: string, value: CachedInjection): void
+  get(userId: string, scopeKey: string): CachedInjection | undefined
+  set(userId: string, scopeKey: string, value: CachedInjection): void
   clear(): void
   size(): number
   recordSessionEntryIds(sessionID: string, entryIds: readonly string[]): void
   getSessionEntryIds(sessionID: string): readonly string[]
+  deleteSessionEntryIds(sessionID: string): void
   clearSessionEntryIds(): void
 }
 
-/** 契约缓存键：userId + 指纹。上下文作用域作为同键下的子桶，避免同盘不同项目串缓存。 */
-export function injectionCacheKey(userId: string, fingerprint: string): string {
-  return `${userId}\u0000${fingerprint}`
+/** 外层键：userId + scopeKey；指纹保存在缓存值内，用新指纹覆盖旧值回收旧渲染。 */
+export function injectionCacheKey(userId: string, scopeKey: string): string {
+  return `${userId}\u0000${scopeKey}`
 }
 
 export function createInjectionCache(): InjectionCache {
-  const buckets = new Map<string, Map<string, CachedInjection>>()
+  const entries = new Map<string, CachedInjection>()
   const sessionEntries = new Map<string, readonly string[]>()
   return {
-    get(userId, fingerprint, scopeKey) {
-      return buckets.get(injectionCacheKey(userId, fingerprint))?.get(scopeKey)
+    get(userId, scopeKey) {
+      return entries.get(injectionCacheKey(userId, scopeKey))
     },
-    set(userId, fingerprint, scopeKey, value) {
-      const key = injectionCacheKey(userId, fingerprint)
-      let bucket = buckets.get(key)
-      if (bucket === undefined) {
-        bucket = new Map<string, CachedInjection>()
-        buckets.set(key, bucket)
-      }
-      bucket.set(scopeKey, { ...value, entryIds: [...value.entryIds] })
+    set(userId, scopeKey, value) {
+      entries.set(injectionCacheKey(userId, scopeKey), {
+        ...value,
+        entryIds: [...value.entryIds],
+      })
     },
     clear() {
-      buckets.clear()
+      entries.clear()
       sessionEntries.clear()
     },
     size() {
-      let total = 0
-      for (const bucket of buckets.values()) total += bucket.size
-      return total
+      return entries.size
     },
     recordSessionEntryIds(sessionID, entryIds) {
       sessionEntries.set(sessionID, [...entryIds])
     },
     getSessionEntryIds(sessionID) {
       return sessionEntries.get(sessionID) ?? []
+    },
+    deleteSessionEntryIds(sessionID) {
+      sessionEntries.delete(sessionID)
     },
     clearSessionEntryIds() {
       sessionEntries.clear()
@@ -253,6 +270,14 @@ export function getSessionInjectedEntryIds(
 ): readonly string[] {
   if (typeof sessionID !== "string" || sessionID.length === 0) return []
   return cache.getSessionEntryIds(sessionID)
+}
+
+export function deleteSessionInjectedEntryIds(
+  sessionID: string | null | undefined,
+  cache: InjectionCache = defaultInjectionCache,
+): void {
+  if (typeof sessionID !== "string" || sessionID.length === 0) return
+  cache.deleteSessionEntryIds(sessionID)
 }
 
 export function clearSessionInjectedEntryIds(cache: InjectionCache = defaultInjectionCache): void {
@@ -298,8 +323,8 @@ async function getPersonalMemoryInjectionInner(
     return result
   }
 
-  const cached = cache.get(userId, fingerprint.fingerprint, scopeKey)
-  if (cached !== undefined) {
+  const cached = cache.get(userId, scopeKey)
+  if (cached !== undefined && cached.fingerprint === fingerprint.fingerprint) {
     const injectedChars = charLength(cached.rendered)
     logInjectionEvent(log, {
       userId,
@@ -327,9 +352,10 @@ async function getPersonalMemoryInjectionInner(
   recordSessionInjectedEntryIds(options.sessionID, result.entryIds, cache)
   if (result.rendered !== undefined && result.errorCode === undefined) {
     // 渲染时旁路合并统计会重写 `_index.json`；按写后指纹入缓存，保证下一回合命中原样字节。
+    // 若渲染期间 rules 或索引 version 被并发改动（TOCTOU），本次旧渲染不入缓存。
     const after = await computeInjectionFingerprint(root, userId, depsOption)
-    if (after.ok) {
-      cache.set(userId, after.fingerprint, scopeKey, {
+    if (after.ok && sameRenderSource(fingerprint, after)) {
+      cache.set(userId, scopeKey, {
         fingerprint: after.fingerprint,
         rendered: result.rendered,
         injectedCount: result.injectedCount,

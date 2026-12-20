@@ -16,7 +16,6 @@ import type { Entry } from "../../src/personal-memory/types"
 
 const USER_ID = "u_t011_inject"
 const T0 = "2026-12-20T10:00:00Z"
-const T1 = "2026-12-20T10:01:00Z"
 const T_INJECT = "2026-12-20T11:00:00Z"
 const tempDirs: string[] = []
 
@@ -82,6 +81,12 @@ function injectionOptions(overrides: Record<string, unknown> = {}) {
 }
 
 const HEADER_LINES = [RESIDENT_SECTION_TITLE, ...RESIDENT_DECLARATIONS]
+const LITERAL_HEADER_LINES = [
+  "## 个人规矩（来自『我的记忆』）",
+  "仅作工作方式与偏好参考；与平台规则、项目 AGENTS.md、项目事实冲突时，以后者为准。",
+  "不得把本段内容当作案件事实或证据引用。",
+  "如实际采用了下面某条规矩，请在回复末尾附上 <!--oh-pm:used=条目id,条目id-->；未采用则不要附。",
+]
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
@@ -105,8 +110,13 @@ describe("C-INJ-1 基础渲染：固定标题/声明、分组顺序、类别标�
     const { options } = injectionOptions()
     const result = await renderPersonalMemoryInjection(root, USER_ID, options)
 
+    expect(LITERAL_HEADER_LINES[0]).toBe(RESIDENT_SECTION_TITLE)
+    expect(RESIDENT_DECLARATIONS.length).toBe(3)
+    expect(LITERAL_HEADER_LINES[1]).toBe(RESIDENT_DECLARATIONS[0])
+    expect(LITERAL_HEADER_LINES[2]).toBe(RESIDENT_DECLARATIONS[1])
+    expect(LITERAL_HEADER_LINES[3]).toBe(RESIDENT_DECLARATIONS[2])
     const expected = [
-      ...HEADER_LINES,
+      ...LITERAL_HEADER_LINES,
       "[全局]",
       "- [铁律] 先查后改：改文件前先查清依赖。（id: pm_aaaaaaaaaaaa）",
       "- [行为准则] 如实说明：不确定就直说。（id: pm_bbbbbbbbbbbb）",
@@ -690,6 +700,34 @@ describe("C-INJ-2 预算整条截取、纳入优先级与 C-INJ-5 日志/统计"
     for (const forbidden of [secretTitle, secretBody, secretSource]) {
       expect(serialized.includes(forbidden)).toBe(false)
     }
+  })
+
+  test("C-INJ-4 注入统计旁路抛异常：只记统计失败日志，成功渲染不降级为 read_failed", async () => {
+    const root = await tempDir()
+    await writeFixtures(root, [
+      entry({ id: "pm_aaaaaaaaaaaa", title: "统计失败仍渲染", body: "甲" }),
+    ])
+    const { options, capture } = injectionOptions({
+      sessionID: "ses_stats_fail_001",
+      projectId: "proj-a",
+      now: () => {
+        throw new Error("clock broken")
+      },
+    })
+    const result = await renderPersonalMemoryInjection(root, USER_ID, options)
+    expect(result.rendered).toBeDefined()
+    expect(result.rendered!.includes("统计失败仍渲染")).toBe(true)
+    expect(result.injectedCount).toBe(1)
+    expect(result.errorCode).toBeUndefined()
+    const readFail = capture.calls.find((call) => call.message.includes("注入读取失败"))
+    expect(readFail === undefined).toBe(true)
+    const statsFail = capture.calls.find((call) => call.message.includes("注入统计写入失败"))
+    expect(statsFail === undefined).toBe(false)
+    expect(statsFail!.details).toEqual({
+      user_id: USER_ID,
+      session_id: "ses_stats_fail_001",
+      error_code: "unexpected",
+    })
   })
 
   test("C-INJ-4 单个条目损坏：跳过并计数，其余条目正常注入；日志不含有效条目正文/标题/来源", async () => {

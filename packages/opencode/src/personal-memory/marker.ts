@@ -11,7 +11,7 @@ import { isEntryId } from "./paths"
 export const APPLY_HINT_PREFERENCE_KEY = "personalMemory.applyHint"
 export const APPLY_HINT_MARKER_MAX_IDS = 5
 
-const TAIL_USED_MARKER = /<!--oh-pm:used=([^\r\n<>]*)-->\s*$/
+const TAIL_USED_MARKER = /<!--oh-pm:used=((?:(?!-->)[\s\S])*)-->\s*$/
 
 export interface StripApplyHintMarkerResult {
   /** 剥离标记后的回复文本；未命中时与输入逐字节一致。 */
@@ -110,14 +110,14 @@ export function filterApplyHints(input: ApplyHintFilterInput): ApplyHintFilterRe
   const now = input.now ?? new Date()
   const today = localDateStamp(now)
   const injected = new Set(input.injectedEntryIds ?? [])
-  const preferenceOff = input.applyHint === "off"
+  const preferenceOff = isApplyHintPreferenceOff(input.applyHint)
   const limit = input.limit ?? personalMemoryConfig(input.env ?? process.env).applyHintsPerSession
   const initialShown = input.applyHintsShown
   let shown =
     typeof initialShown === "number" && Number.isFinite(initialShown) && initialShown > 0
       ? Math.floor(initialShown)
       : 0
-  const byEntry: Record<string, string> = { ...(input.applyHintByEntry ?? {}) }
+  const byEntry: Record<string, string> = { ...input.applyHintByEntry }
   const acceptedEntryIds: string[] = []
   const decisions: ApplyHintDecision[] = []
   const seen = new Set<string>()

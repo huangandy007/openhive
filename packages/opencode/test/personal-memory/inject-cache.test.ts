@@ -5,9 +5,13 @@ import { join } from "node:path"
 import {
   createInjectionCache,
   computeInjectionFingerprint,
+  deleteSessionInjectedEntryIds,
   getPersonalMemoryInjection,
   getSessionInjectedEntryIds,
   clearSessionInjectedEntryIds,
+  recordSessionInjectedEntryIds,
+  type CachedInjection,
+  type InjectionCache,
 } from "../../src/personal-memory/inject-cache"
 import { readIndex, rebuildIndex } from "../../src/personal-memory/index-store"
 import { personalMemoryPaths } from "../../src/personal-memory/paths"
@@ -163,6 +167,7 @@ describe("C-INJ-3 注入缓存：指纹、命中不重渲染、失效重建、�
     const first = await getPersonalMemoryInjection(root, USER_ID, { ...options, log: capture.log, cache })
     expect(first.cache).toBe("miss")
     expect(first.rendered!.includes("旧标题")).toBe(true)
+    expect(cache.size()).toBe(1)
 
     const hit = await getPersonalMemoryInjection(root, USER_ID, { ...options, log: capture.log, cache })
     expect(hit.cache).toBe("hit")
@@ -188,6 +193,7 @@ describe("C-INJ-3 注入缓存：指纹、命中不重渲染、失效重建、�
     expect(afterRuleChange.cache).toBe("miss")
     expect(afterRuleChange.rendered!.includes("新标题")).toBe(true)
     expect(afterRuleChange.rendered!.includes("旧标题")).toBe(false)
+    expect(cache.size()).toBe(1)
 
     const afterChangeHit = await getPersonalMemoryInjection(root, USER_ID, {
       ...options,
@@ -206,12 +212,96 @@ describe("C-INJ-3 注入缓存：指纹、命中不重渲染、失效重建、�
     })
     expect(afterRebuild.cache).toBe("miss")
     expect(afterRebuild.rendered).toBe(afterRuleChange.rendered)
+    expect(cache.size()).toBe(1)
     const afterRebuildHit = await getPersonalMemoryInjection(root, USER_ID, {
       ...options,
       log: capture.log,
       cache,
     })
     expect(afterRebuildHit.cache).toBe("hit")
+  })
+
+  test("C-INJ-3 渲染期间 rules 变更（TOCTOU）：不把旧渲染缓存到写后指纹下，下一回合重新渲染新内容", async () => {
+    const root = await tempDir()
+    await writeFixtures(root, [entry({ id: "pm_aaaaaaaaaaaa", title: "旧标题", body: "旧正文" })])
+    const base = resolveStorageDeps()
+    let indexReads = 0
+    let mutated = false
+    const deps: StorageDeps = {
+      ...base,
+      readText: async (path: string) => {
+        const text = await base.readText(path)
+        if (path.endsWith("_index.json")) {
+          indexReads += 1
+          if (indexReads === 2 && !mutated) {
+            mutated = true
+            const written = await writeEntry(
+              root,
+              USER_ID,
+              entry({
+                id: "pm_aaaaaaaaaaaa",
+                title: "并发新标题",
+                body: "并发后新正文",
+                updated_at: T1,
+              }),
+              { expectedUpdatedAt: T0 },
+            )
+            expect(written.ok).toBe(true)
+          }
+        }
+        return text
+      },
+    }
+    const cache = createInjectionCache()
+    const capture = captureLog()
+    const options = {
+      ...baseOptions({ projectId: null, scenarioTags: [] }),
+      deps,
+      log: capture.log,
+      cache,
+    }
+
+    const first = await getPersonalMemoryInjection(root, USER_ID, options)
+    expect(mutated).toBe(true)
+    expect(first.cache).toBe("miss")
+    expect(first.rendered!.includes("旧标题")).toBe(true)
+    expect(cache.size()).toBe(0)
+
+    const second = await getPersonalMemoryInjection(root, USER_ID, options)
+    expect(second.cache).toBe("miss")
+    expect(second.rendered!.includes("并发新标题")).toBe(true)
+    expect(second.rendered!.includes("旧标题")).toBe(false)
+    expect(cache.size()).toBe(1)
+
+    const third = await getPersonalMemoryInjection(root, USER_ID, options)
+    expect(third.cache).toBe("hit")
+    expect(third.rendered).toBe(second.rendered)
+  })
+
+  test("C-INJ-3 索引第二次 stat 遇 ENOENT：index 部分保持 null（不伪造 {version,0,0}）", async () => {
+    const root = await tempDir()
+    await writeFixtures(root, [entry({ id: "pm_aaaaaaaaaaaa", title: "索引消失", body: "甲" })])
+    const base = resolveStorageDeps()
+    let indexStats = 0
+    const deps: StorageDeps = {
+      ...base,
+      statPath: async (path: string) => {
+        if (path.endsWith("_index.json")) {
+          indexStats += 1
+          if (indexStats === 2) {
+            const error = new Error("gone") as Error & { code: string }
+            error.code = "ENOENT"
+            throw error
+          }
+        }
+        return base.statPath(path)
+      },
+    }
+    const fp = await computeInjectionFingerprint(root, USER_ID, { deps })
+    expect(indexStats).toBe(2)
+    expect(fp.ok).toBe(true)
+    if (!fp.ok) throw new Error("fingerprint failed")
+    expect(fp.index === null).toBe(true)
   })
 
   test("C-INJ-3 指纹由 _index.json（version+mtimeMs+size）与 rules/* 排序 stat 摘要组成：同盘稳定，改 rules 或索引即变", async () => {
@@ -256,7 +346,7 @@ describe("C-INJ-3 注入缓存：指纹、命中不重渲染、失效重建、�
     expect(afterIndexChange.index?.version).toBe(2)
   })
 
-  test("C-INJ-3 同盘不同项目/场景上下文不串缓存（缓存键含 userId+指纹+上下文）", async () => {
+  test("C-INJ-3 同盘不同项目/场景上下文不串缓存（userId+scopeKey 桶）；统计重写索引导致交替访问指纹抖动为 miss 且桶不增长", async () => {
     const root = await tempDir()
     await writeFixtures(root, [
       entry({ id: "pm_111111111111", scope: "project:proj-a", title: "A 项目规矩", body: "甲" }),
@@ -288,8 +378,86 @@ describe("C-INJ-3 注入缓存：指纹、命中不重渲染、失效重建、�
       log: capture.log,
       cache,
     })
+    expect(aAgain.cache).toBe("miss")
     expect(aAgain.rendered).toBe(a.rendered)
     expect(aAgain.entryIds).toEqual(["pm_111111111111", "pm_333333333333"])
+    expect(cache.size()).toBe(2)
+
+    const bAgain = await getPersonalMemoryInjection(root, USER_ID, {
+      ...baseOptions({ projectId: "proj-b", scenarioTags: [] }),
+      log: capture.log,
+      cache,
+    })
+    expect(bAgain.cache).toBe("miss")
+    expect(bAgain.rendered).toBe(b.rendered)
+    expect(bAgain.entryIds).toEqual(["pm_222222222222", "pm_333333333333"])
+    expect(cache.size()).toBe(2)
+  })
+
+  test("C-INJ-3 缓存值严格符合契约形状；同 userId+scopeKey 新指纹覆盖旧值且不增长", async () => {
+    const cache = createInjectionCache()
+    const firstValue: CachedInjection = {
+      fingerprint: "fp-1",
+      rendered: "甲",
+      injectedCount: 1,
+      truncatedCount: 0,
+      entryIds: ["pm_aaaaaaaaaaaa"],
+    }
+    cache.set(USER_ID, "scope-test", firstValue)
+    expect(cache.size()).toBe(1)
+    expect(cache.get(USER_ID, "scope-test")).toEqual(firstValue)
+    expect(Object.keys(cache.get(USER_ID, "scope-test")!).sort()).toEqual([
+      "entryIds",
+      "fingerprint",
+      "injectedCount",
+      "rendered",
+      "truncatedCount",
+    ])
+
+    const secondValue: CachedInjection = {
+      ...firstValue,
+      fingerprint: "fp-2",
+      rendered: "乙",
+      entryIds: ["pm_bbbbbbbbbbbb"],
+    }
+    cache.set(USER_ID, "scope-test", secondValue)
+    expect(cache.size()).toBe(1)
+    expect(cache.get(USER_ID, "scope-test")).toEqual(secondValue)
+    expect(cache.get(USER_ID, "scope-test")!.fingerprint).toBe("fp-2")
+  })
+
+  test("C-INJ-3 注入入口写入缓存的值形状符合契约", async () => {
+    const root = await tempDir()
+    await writeFixtures(root, [entry({ id: "pm_aaaaaaaaaaaa", title: "形状规矩", body: "甲" })])
+    const real = createInjectionCache()
+    const cachedValues: CachedInjection[] = []
+    const cache: InjectionCache = {
+      ...real,
+      set(userId, scopeKey, value) {
+        cachedValues.push({ ...value, entryIds: [...value.entryIds] })
+        real.set(userId, scopeKey, value)
+      },
+    }
+    const capture = captureLog()
+    const options = {
+      ...baseOptions({ projectId: null, scenarioTags: [] }),
+      log: capture.log,
+      cache,
+    }
+    await getPersonalMemoryInjection(root, USER_ID, options)
+    expect(cachedValues.length).toBe(1)
+    const stored = cachedValues[0]
+    expect(Object.keys(stored).sort()).toEqual([
+      "entryIds",
+      "fingerprint",
+      "injectedCount",
+      "rendered",
+      "truncatedCount",
+    ])
+    expect(stored.rendered.includes("形状规矩")).toBe(true)
+    expect(stored.entryIds).toEqual(["pm_aaaaaaaaaaaa"])
+    expect(stored.fingerprint.length).toBeGreaterThan(0)
+    expect(real.size()).toBe(1)
   })
 
   test("C-INJ-3 按 sessionID 进程内旁路记录最近一次注入 entryIds：命中/重建更新，读取失败/无条目视为空集", async () => {
@@ -316,6 +484,12 @@ describe("C-INJ-3 注入缓存：指纹、命中不重渲染、失效重建、�
       cache,
     })
     expect(cache.getSessionEntryIds("ses_2")).toEqual(["pm_222222222222", "pm_333333333333"])
+    expect(cache.getSessionEntryIds("ses_1")).toEqual(["pm_111111111111", "pm_333333333333"])
+
+    cache.recordSessionEntryIds("ses_temp", ["pm_aaaaaaaaaaaa"])
+    expect(cache.getSessionEntryIds("ses_temp")).toEqual(["pm_aaaaaaaaaaaa"])
+    cache.deleteSessionEntryIds("ses_temp")
+    expect(cache.getSessionEntryIds("ses_temp")).toEqual([])
     expect(cache.getSessionEntryIds("ses_1")).toEqual(["pm_111111111111", "pm_333333333333"])
 
     // 同会话切换上下文（命中 proj-b 缓存）⇒ 记录替换为本次注入集合
@@ -379,6 +553,10 @@ describe("C-INJ-3 注入缓存：指纹、命中不重渲染、失效重建、�
     })
     expect(result.entryIds).toEqual(["pm_aaaaaaaaaaaa"])
     expect(getSessionInjectedEntryIds(sessionID)).toEqual(["pm_aaaaaaaaaaaa"])
+    recordSessionInjectedEntryIds("ses_module_delete_001", ["pm_bbbbbbbbbbbb"])
+    expect(getSessionInjectedEntryIds("ses_module_delete_001")).toEqual(["pm_bbbbbbbbbbbb"])
+    deleteSessionInjectedEntryIds("ses_module_delete_001")
+    expect(getSessionInjectedEntryIds("ses_module_delete_001")).toEqual([])
     clearSessionInjectedEntryIds()
     expect(getSessionInjectedEntryIds(sessionID)).toEqual([])
   })

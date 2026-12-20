@@ -83,7 +83,8 @@ export interface InjectionLogInput {
  * cache → project_id（有则记）→ scenario_tags。
  */
 export function buildInjectionLogFields(input: InjectionLogInput): InjectionLogFields {
-  const hasProjectId = typeof input.projectId === "string" && input.projectId.length > 0
+  const projectId =
+    typeof input.projectId === "string" && input.projectId.length > 0 ? input.projectId : undefined
   return {
     user_id: input.userId,
     session_id: input.sessionID ?? null,
@@ -91,7 +92,7 @@ export function buildInjectionLogFields(input: InjectionLogInput): InjectionLogF
     injected_count: input.injectedCount,
     truncated_count: input.truncatedCount,
     cache: input.cache,
-    ...(hasProjectId ? { project_id: input.projectId as string } : {}),
+    ...(projectId !== undefined ? { project_id: projectId } : {}),
     scenario_tags: [...(input.scenarioTags ?? [])],
   }
 }
@@ -274,8 +275,13 @@ export async function renderPersonalMemoryInjection(
       projectId: options.projectId,
       scenarioTags,
     })
-    const now = options.now ?? (() => new Date())
-    await recordInjectionStats(root, userId, render.entryIds, options, log, formatUtcTimestamp(now()))
+    try {
+      const now = options.now ?? (() => new Date())
+      await recordInjectionStats(root, userId, render.entryIds, options, log, formatUtcTimestamp(now()))
+    } catch (error) {
+      const code = errorCodeOf(error) ?? "unexpected"
+      logStatsFailure(log, { userId, sessionID: options.sessionID, errorCode: code })
+    }
     return { ...render, cache: "miss", skippedCount: scan.skipped.length }
   } catch (error) {
     const code = errorCodeOf(error) ?? "unexpected"

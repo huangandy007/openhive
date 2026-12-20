@@ -72,6 +72,44 @@ describe("C-INJ-7 stripApplyHintMarker 尾部标记解析与剥离", () => {
     }
   })
 
+  test("C-INJ-7 文末损坏标记（含换行或 < >）仍剥离且不提示；更早的非文末示例保留", () => {
+    const newline = stripApplyHintMarker(`正文<!--oh-pm:used=${ID1}\n${ID2}-->`)
+    expect(newline.matched).toBe(true)
+    expect(newline.text).toBe("正文")
+    expect(newline.ids).toEqual([])
+
+    const angle = stripApplyHintMarker("正文<!--oh-pm:used=<pm_bad>-->")
+    expect(angle.matched).toBe(true)
+    expect(angle.text).toBe("正文")
+    expect(angle.ids).toEqual([])
+
+    const earlierExample = `示例 <!--oh-pm:used=bad--> 说明\n正文<!--oh-pm:used=${ID1}-->`
+    const last = stripApplyHintMarker(earlierExample)
+    expect(last.matched).toBe(true)
+    expect(last.text).toBe("示例 <!--oh-pm:used=bad--> 说明\n正文")
+    expect(last.ids).toEqual([ID1])
+  })
+
+  test("C-INJ-7 恰好 5 个合法 id 不触发超限丢弃（上限含 5）", () => {
+    const five = [ID1, ID2, ID3, ID4, ID5]
+    const stripped = stripApplyHintMarker(`正文<!--oh-pm:used=${five.join(",")}-->`)
+    expect(stripped.matched).toBe(true)
+    expect(stripped.text).toBe("正文")
+    expect(stripped.ids).toEqual(five)
+
+    const filtered = filterApplyHints({
+      ids: stripped.ids,
+      injectedEntryIds: five,
+      applyHintsShown: 0,
+      applyHintByEntry: {},
+      limit: 5,
+      now: new Date(2026, 11, 21, 10, 0, 0),
+      env: {},
+    })
+    expect(filtered.acceptedEntryIds).toEqual(five)
+    expect(filtered.applyHintsShown).toBe(5)
+  })
+
   test("C-INJ-7 没有标记时原文逐字节不变", () => {
     const raw = "  普通回复\n\n"
     const result = stripApplyHintMarker(raw)
