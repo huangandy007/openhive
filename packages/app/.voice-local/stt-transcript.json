@@ -1,0 +1,550 @@
+{
+ "finals": [
+  "加州大学。",
+  "欧文分校的格洛丽亚马克的研究表明。",
+  "现代工作的特点是肌肤持续不断的上下文切换。",
+  "员工平均每次只在屏幕上停留47秒，然后就不得不转移注意力。",
+  "这会造成专注力、生产力的认知，能量方面的隐性损失。",
+  "据1份报告显示。",
+  "每次被打断后，人们可能需要长达23分钟，甚至更久，才能完全重新集中注意力。",
+  "人工智能速度很快，但要充分发挥其潜力，人类需要不受干扰的时间来评估其成果。例如，对于1个旨在利用人工智能加速化合物筛选的制药团队来说，如果因为没完没了的电子邮件往来而导致工作效率下降，那将是多么巨大的浪费。"
+ ],
+ "events": [
+  {
+   "t": 5018,
+   "type": "speech_start"
+  },
+  {
+   "t": 6417,
+   "type": "partial"
+  },
+  {
+   "t": 7040,
+   "type": "speech_end"
+  },
+  {
+   "t": 7041,
+   "type": "partial"
+  },
+  {
+   "t": 8341,
+   "type": "final"
+  },
+  {
+   "t": 8341,
+   "type": "speech_start"
+  },
+  {
+   "t": 9268,
+   "type": "partial"
+  },
+  {
+   "t": 9679,
+   "type": "partial"
+  },
+  {
+   "t": 10577,
+   "type": "partial"
+  },
+  {
+   "t": 11049,
+   "type": "partial"
+  },
+  {
+   "t": 11597,
+   "type": "partial"
+  },
+  {
+   "t": 12250,
+   "type": "partial"
+  },
+  {
+   "t": 12859,
+   "type": "speech_end"
+  },
+  {
+   "t": 12860,
+   "type": "partial"
+  },
+  {
+   "t": 14389,
+   "type": "final"
+  },
+  {
+   "t": 14421,
+   "type": "speech_start"
+  },
+  {
+   "t": 14818,
+   "type": "partial"
+  },
+  {
+   "t": 15295,
+   "type": "partial"
+  },
+  {
+   "t": 15737,
+   "type": "partial"
+  },
+  {
+   "t": 16197,
+   "type": "partial"
+  },
+  {
+   "t": 16634,
+   "type": "partial"
+  },
+  {
+   "t": 17099,
+   "type": "partial"
+  },
+  {
+   "t": 17572,
+   "type": "partial"
+  },
+  {
+   "t": 18101,
+   "type": "partial"
+  },
+  {
+   "t": 18686,
+   "type": "speech_end"
+  },
+  {
+   "t": 18687,
+   "type": "partial"
+  },
+  {
+   "t": 20101,
+   "type": "final"
+  },
+  {
+   "t": 20130,
+   "type": "speech_start"
+  },
+  {
+   "t": 21003,
+   "type": "partial"
+  },
+  {
+   "t": 21495,
+   "type": "partial"
+  },
+  {
+   "t": 21934,
+   "type": "partial"
+  },
+  {
+   "t": 22881,
+   "type": "partial"
+  },
+  {
+   "t": 23490,
+   "type": "partial"
+  },
+  {
+   "t": 24132,
+   "type": "partial"
+  },
+  {
+   "t": 24715,
+   "type": "partial"
+  },
+  {
+   "t": 25372,
+   "type": "partial"
+  },
+  {
+   "t": 25980,
+   "type": "partial"
+  },
+  {
+   "t": 26610,
+   "type": "partial"
+  },
+  {
+   "t": 27228,
+   "type": "partial"
+  },
+  {
+   "t": 27806,
+   "type": "partial"
+  },
+  {
+   "t": 28446,
+   "type": "partial"
+  },
+  {
+   "t": 29062,
+   "type": "partial"
+  },
+  {
+   "t": 29150,
+   "type": "speech_end"
+  },
+  {
+   "t": 30682,
+   "type": "final"
+  },
+  {
+   "t": 30683,
+   "type": "speech_start"
+  },
+  {
+   "t": 31177,
+   "type": "partial"
+  },
+  {
+   "t": 31631,
+   "type": "partial"
+  },
+  {
+   "t": 32096,
+   "type": "partial"
+  },
+  {
+   "t": 32555,
+   "type": "partial"
+  },
+  {
+   "t": 33036,
+   "type": "partial"
+  },
+  {
+   "t": 33474,
+   "type": "partial"
+  },
+  {
+   "t": 33919,
+   "type": "partial"
+  },
+  {
+   "t": 34529,
+   "type": "partial"
+  },
+  {
+   "t": 35192,
+   "type": "partial"
+  },
+  {
+   "t": 35758,
+   "type": "partial"
+  },
+  {
+   "t": 36407,
+   "type": "partial"
+  },
+  {
+   "t": 37010,
+   "type": "speech_end"
+  },
+  {
+   "t": 37026,
+   "type": "partial"
+  },
+  {
+   "t": 38491,
+   "type": "final"
+  },
+  {
+   "t": 38491,
+   "type": "speech_start"
+  },
+  {
+   "t": 38935,
+   "type": "partial"
+  },
+  {
+   "t": 39405,
+   "type": "partial"
+  },
+  {
+   "t": 39852,
+   "type": "partial"
+  },
+  {
+   "t": 40344,
+   "type": "speech_end"
+  },
+  {
+   "t": 40361,
+   "type": "partial"
+  },
+  {
+   "t": 41617,
+   "type": "final"
+  },
+  {
+   "t": 41617,
+   "type": "speech_start"
+  },
+  {
+   "t": 42504,
+   "type": "partial"
+  },
+  {
+   "t": 42962,
+   "type": "partial"
+  },
+  {
+   "t": 43862,
+   "type": "partial"
+  },
+  {
+   "t": 44369,
+   "type": "partial"
+  },
+  {
+   "t": 44813,
+   "type": "partial"
+  },
+  {
+   "t": 45303,
+   "type": "partial"
+  },
+  {
+   "t": 45742,
+   "type": "partial"
+  },
+  {
+   "t": 46238,
+   "type": "partial"
+  },
+  {
+   "t": 46659,
+   "type": "partial"
+  },
+  {
+   "t": 47262,
+   "type": "partial"
+  },
+  {
+   "t": 47864,
+   "type": "partial"
+  },
+  {
+   "t": 48502,
+   "type": "partial"
+  },
+  {
+   "t": 49121,
+   "type": "partial"
+  },
+  {
+   "t": 49727,
+   "type": "partial"
+  },
+  {
+   "t": 50378,
+   "type": "partial"
+  },
+  {
+   "t": 50386,
+   "type": "speech_end"
+  },
+  {
+   "t": 51939,
+   "type": "final"
+  },
+  {
+   "t": 51968,
+   "type": "speech_start"
+  },
+  {
+   "t": 52865,
+   "type": "partial"
+  },
+  {
+   "t": 53377,
+   "type": "partial"
+  },
+  {
+   "t": 53845,
+   "type": "partial"
+  },
+  {
+   "t": 54309,
+   "type": "partial"
+  },
+  {
+   "t": 54757,
+   "type": "partial"
+  },
+  {
+   "t": 55230,
+   "type": "partial"
+  },
+  {
+   "t": 55774,
+   "type": "partial"
+  },
+  {
+   "t": 56405,
+   "type": "partial"
+  },
+  {
+   "t": 57018,
+   "type": "partial"
+  },
+  {
+   "t": 57644,
+   "type": "partial"
+  },
+  {
+   "t": 58282,
+   "type": "partial"
+  },
+  {
+   "t": 58847,
+   "type": "partial"
+  },
+  {
+   "t": 59496,
+   "type": "partial"
+  },
+  {
+   "t": 60137,
+   "type": "partial"
+  },
+  {
+   "t": 60706,
+   "type": "partial"
+  },
+  {
+   "t": 61349,
+   "type": "partial"
+  },
+  {
+   "t": 61986,
+   "type": "partial"
+  },
+  {
+   "t": 63207,
+   "type": "partial"
+  },
+  {
+   "t": 63803,
+   "type": "partial"
+  },
+  {
+   "t": 64435,
+   "type": "partial"
+  },
+  {
+   "t": 65054,
+   "type": "partial"
+  },
+  {
+   "t": 65652,
+   "type": "partial"
+  },
+  {
+   "t": 66305,
+   "type": "partial"
+  },
+  {
+   "t": 66897,
+   "type": "partial"
+  },
+  {
+   "t": 67520,
+   "type": "partial"
+  },
+  {
+   "t": 68178,
+   "type": "partial"
+  },
+  {
+   "t": 68744,
+   "type": "partial"
+  },
+  {
+   "t": 69384,
+   "type": "partial"
+  },
+  {
+   "t": 70010,
+   "type": "partial"
+  },
+  {
+   "t": 70632,
+   "type": "partial"
+  },
+  {
+   "t": 71836,
+   "type": "partial"
+  },
+  {
+   "t": 72479,
+   "type": "partial"
+  },
+  {
+   "t": 73109,
+   "type": "partial"
+  },
+  {
+   "t": 73697,
+   "type": "partial"
+  },
+  {
+   "t": 74351,
+   "type": "partial"
+  },
+  {
+   "t": 74949,
+   "type": "partial"
+  },
+  {
+   "t": 75586,
+   "type": "partial"
+  },
+  {
+   "t": 76206,
+   "type": "partial"
+  },
+  {
+   "t": 76792,
+   "type": "partial"
+  },
+  {
+   "t": 77427,
+   "type": "partial"
+  },
+  {
+   "t": 78053,
+   "type": "partial"
+  },
+  {
+   "t": 78664,
+   "type": "partial"
+  },
+  {
+   "t": 79297,
+   "type": "partial"
+  },
+  {
+   "t": 79876,
+   "type": "partial"
+  },
+  {
+   "t": 80527,
+   "type": "partial"
+  },
+  {
+   "t": 106,
+   "type": "speech_end"
+  },
+  {
+   "t": 106,
+   "type": "partial"
+  },
+  {
+   "t": 2653,
+   "type": "final"
+  },
+  {
+   "t": 2653,
+   "type": "session.closed"
+  }
+ ]
+}
