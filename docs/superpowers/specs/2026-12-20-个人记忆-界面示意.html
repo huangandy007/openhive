@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>个人记忆 · 界面示意（按真实 openhive 界面）</title>
+<style>body{margin:0;background:#f6f6f7;padding:24px;} .pm2-wrap{max-width:1240px;margin:0 auto;}</style>
+</head>
+<body>
+<div class="pm2-wrap">
+<style>
+  .pm2-wrap { --bg:#f3f3f4; --panel:#ffffff; --line:#ececed; --line2:#e1e1e3; --text:#1b1b1c; --sub:#666; --mute:#9a9aa0;
+    --amber:#e8972a; --amber-d:#b8740f; --amber-bg:#fdf4e4; --amber-line:#f0cd93; --amber-soft:#fbf7ee;
+    --green:#2f9e63; --green-bg:#eaf6ee; --red:#d64545; --blue:#3b73d9; --blue-bg:#eef3fd;
+    color:var(--text); font-size:12px; line-height:1.5; font-family:"PingFang SC","Microsoft YaHei","Segoe UI",system-ui,sans-serif; }
+  .pm2-wrap * { box-sizing:border-box; }
+  .pm2-wrap h2 { margin:0 0 .35rem; }
+  .pm2-wrap button { font-family:inherit; cursor:pointer; }
+
+  .pm2-legend { display:flex; flex-wrap:wrap; gap:.45rem 1rem; margin:.5rem 0 1rem; font-size:.78rem; color:var(--sub); }
+  .pm2-sw { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:4px; vertical-align:-1px; }
+  .pm2-sw-real { background:#fff; border:1px solid #cfcfd2; }
+  .pm2-sw-new { background:var(--amber); }
+  .pm2-num { display:inline-flex; align-items:center; justify-content:center; min-width:16px; height:16px; padding:0 4px; border-radius:999px; background:var(--amber); color:#fff; font-size:10px; font-weight:700; margin-left:4px; vertical-align:middle; line-height:1; }
+
+  .pm2-tabs input { position:absolute; opacity:0; pointer-events:none; }
+  .pm2-tabs > label { display:inline-block; padding:6px 13px; margin:0 6px 6px 0; border-radius:999px; border:1px solid var(--line2); background:#fff; color:var(--sub); cursor:pointer; user-select:none; font-size:.82rem; }
+  .pm2-tabs > input:checked + label { background:var(--amber-bg); border-color:var(--amber-line); color:var(--amber-d); font-weight:600; }
+  .pm2-panel { display:none; margin-top:10px; }
+  #pm2t1:checked ~ .pm2-panel-1,
+  #pm2t2:checked ~ .pm2-panel-2,
+  #pm2t3:checked ~ .pm2-panel-3,
+  #pm2t4:checked ~ .pm2-panel-4 { display:block; }
+  .pm2-scroll { overflow-x:auto; padding-bottom:6px; }
+
+  /* ===== real openhive shell ===== */
+  .pm2-app { position:relative; width:1200px; background:var(--bg); border:1px solid var(--line2); border-radius:12px; overflow:hidden; box-shadow:0 10px 28px rgba(0,0,0,.08); }
+  .pm2-top { height:46px; background:#fff; border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; padding:0 14px; }
+  .pm2-brand { display:flex; align-items:center; gap:7px; }
+  .pm2-brand-name { font-size:14.5px; font-weight:700; letter-spacing:.2px; }
+  .pm2-brand-tag { font-size:10px; background:#2b2b2e; color:#fff; border-radius:4px; padding:1px 5px; }
+  .pm2-top-r { display:flex; align-items:center; gap:14px; }
+  .pm2-ticon { width:18px; height:18px; color:#8a8a90; display:inline-flex; }
+  .pm2-ticon svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+  .pm2-user { display:flex; align-items:center; gap:6px; }
+  .pm2-avatar { width:26px; height:26px; border-radius:50%; background:#f4c569; color:#7a4a0a; font-weight:700; font-size:12px; display:flex; align-items:center; justify-content:center; }
+  .pm2-uname { font-size:12.5px; font-weight:600; }
+  .pm2-uid { font-size:11px; color:var(--mute); }
+
+  .pm2-body { display:grid; grid-template-columns:46px 238px minmax(0,1fr) 314px; gap:8px; padding:8px; height:706px; }
+
+  /* left icon rail */
+  .pm2-rail { background:#fff; border:1px solid var(--line); border-radius:10px; display:flex; flex-direction:column; align-items:center; padding:8px 0; gap:5px; }
+  .pm2-rbtn { position:relative; width:34px; height:34px; border-radius:8px; display:flex; align-items:center; justify-content:center; color:#8f8f95; }
+  .pm2-rbtn svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+  .pm2-rbtn.active { background:var(--amber-bg); color:var(--amber); }
+  .pm2-rbtn.active::before { content:""; position:absolute; left:-6px; top:7px; bottom:7px; width:3px; border-radius:3px; background:var(--amber); }
+  .pm2-rsp { flex:1; }
+
+  /* second column */
+  .pm2-side { background:#fff; border:1px solid var(--line); border-radius:10px; padding:10px; display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+  .pm2-side-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+  .pm2-side-title { font-size:13.5px; font-weight:700; }
+  .pm2-icon-btn { width:22px; height:22px; border-radius:6px; border:1px solid var(--line2); background:#fff; color:var(--sub); display:inline-flex; align-items:center; justify-content:center; font-size:13px; line-height:1; padding:0; }
+  .pm2-side-sub { font-size:10.5px; color:var(--mute); margin-top:2px; }
+  .pm2-side-tabs { display:flex; gap:5px; margin:9px 0 8px; }
+  .pm2-st { flex:1; text-align:center; padding:5px 0; border-radius:6px; font-size:11.5px; color:var(--sub); background:#f6f6f7; border:1px solid transparent; }
+  .pm2-st.active { background:var(--amber-bg); color:var(--amber-d); border-color:var(--amber-line); font-weight:600; }
+  .pm2-st2-row { display:flex; gap:14px; border-bottom:1px solid var(--line); padding:0 2px; margin-top:6px; }
+  .pm2-st2 { padding:5px 2px 6px; font-size:12px; color:var(--sub); border-bottom:2px solid transparent; margin-bottom:-1px; }
+  .pm2-st2.active { color:var(--text); font-weight:600; border-bottom-color:var(--amber); }
+  .pm2-st2 i { font-style:normal; font-size:10px; color:var(--mute); }
+  .pm2-cate-head { font-size:10px; color:var(--mute); padding:8px 6px 3px; letter-spacing:.03em; }
+  .pm2-cate { display:flex; align-items:center; justify-content:space-between; padding:5px 7px; border-radius:6px; font-size:11.5px; color:#444; }
+  .pm2-cate.active { background:var(--amber-bg); color:var(--amber-d); font-weight:600; }
+  .pm2-cc { font-size:10px; color:var(--mute); }
+  .pm2-cbadge { background:var(--amber); color:#fff; border-radius:99px; font-size:10px; padding:0 6px; font-weight:700; }
+  .pm2-side-foot { margin-top:auto; padding-top:8px; border-top:1px solid var(--line); }
+  .pm2-mini-row { display:flex; justify-content:space-between; gap:6px; font-size:10.5px; color:var(--sub); margin-top:4px; }
+  .pm2-mini-row b { color:var(--text); font-weight:600; }
+  .pm2-warn-text { color:var(--amber-d); }
+  .pm2-side-actions { display:flex; gap:6px; margin-top:7px; }
+  .pm2-side-actions .pm2-btn { flex:1; text-align:center; padding:5px 4px; }
+  .pm2-proj-row { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:2px 2px 4px; }
+  .pm2-proj-name { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pm2-new-sess { display:flex; align-items:center; justify-content:flex-end; gap:4px; font-size:11.5px; color:var(--sub); padding:6px 4px; }
+  .pm2-sess { padding:7px 8px; border-radius:7px; font-size:11.5px; color:#444; margin-bottom:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pm2-sess.active { background:#f3f3f4; color:var(--text); font-weight:600; }
+  .pm2-side-bottom { margin-top:auto; border-top:1px solid var(--line); padding:8px 4px 0; font-size:10.5px; color:var(--sub); display:flex; align-items:center; justify-content:space-between; }
+
+  /* center */
+  .pm2-main { background:#fff; border:1px solid var(--line); border-radius:10px; padding:12px 14px; overflow-y:auto; min-height:0; }
+  .pm2-main::-webkit-scrollbar { width:6px; }
+  .pm2-main::-webkit-scrollbar-thumb { background:#e3e3e5; border-radius:3px; }
+  .pm2-empty { height:100%; display:flex; align-items:center; justify-content:center; color:var(--mute); font-size:12.5px; }
+  .pm2-main-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .pm2-h { font-size:15.5px; font-weight:700; }
+  .pm2-pill { display:inline-block; font-size:10px; color:var(--amber-d); background:var(--amber-bg); border:1px solid var(--amber-line); border-radius:999px; padding:1px 7px; margin-left:6px; vertical-align:2px; }
+  .pm2-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .pm2-btn { font-size:11px; color:#333; background:#fff; border:1px solid var(--line2); border-radius:6px; padding:4px 9px; line-height:1.4; white-space:nowrap; }
+  .pm2-btn-primary { background:var(--amber-bg); border-color:var(--amber-line); color:var(--amber-d); font-weight:600; }
+  .pm2-btn-amber { background:#fff; border-color:var(--amber-line); color:var(--amber-d); }
+  .pm2-btn-ghost { background:transparent; border-color:transparent; color:var(--mute); }
+  .pm2-search { display:flex; align-items:center; gap:6px; border:1px solid var(--line2); border-radius:8px; padding:6px 10px; color:var(--mute); font-size:11.5px; margin-top:9px; background:#fff; }
+  .pm2-search svg { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.7; }
+  .pm2-usage-card { border:1px solid var(--line); border-radius:9px; padding:8px 10px; margin-top:9px; background:#fcfcfc; }
+  .pm2-usage-row { display:flex; justify-content:space-between; gap:8px; font-size:11px; color:var(--sub); flex-wrap:wrap; }
+  .pm2-usage-row b { color:var(--text); }
+  .pm2-bar { height:5px; background:#ececee; border-radius:99px; overflow:hidden; margin-top:5px; }
+  .pm2-bar > div { height:100%; background:linear-gradient(90deg,#e8972a,#f3bb63); border-radius:99px; }
+  .pm2-bar.big { height:6px; }
+  .pm2-warn { margin-top:6px; font-size:10.5px; color:var(--amber-d); background:var(--amber-bg); border:1px solid var(--amber-line); border-radius:6px; padding:4px 8px; }
+  .pm2-sec { display:flex; align-items:center; gap:6px; margin:12px 0 6px; flex-wrap:wrap; }
+  .pm2-sec-t { font-size:12.5px; font-weight:700; }
+  .pm2-count { background:var(--amber-bg); color:var(--amber-d); border:1px solid var(--amber-line); border-radius:99px; font-size:10px; padding:0 6px; font-weight:600; }
+  .pm2-sec-hint { font-size:10.5px; color:var(--mute); }
+  .pm2-card { border:1px solid var(--line); border-radius:9px; padding:8px 10px; margin-bottom:7px; background:#fff; }
+  .pm2-card-pending { border-color:var(--amber-line); background:var(--amber-soft); }
+  .pm2-card-top { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
+  .pm2-card-title { font-size:12px; font-weight:600; margin-left:3px; }
+  .pm2-tag { font-size:9.5px; border-radius:4px; padding:1px 5px; border:1px solid var(--line2); color:var(--sub); background:#f6f6f7; white-space:nowrap; }
+  .pm2-tag-new { color:var(--green); border-color:#bfe2cd; background:var(--green-bg); }
+  .pm2-tag-refine { color:var(--blue); border-color:#c4d5f7; background:var(--blue-bg); }
+  .pm2-tag-iron { color:var(--red); border-color:#f0c4c4; background:#fdefef; }
+  .pm2-tag-method { color:#8a5cc7; border-color:#dccbf0; background:#f5effc; }
+  .pm2-tag-know { color:#b06a10; border-color:var(--amber-line); background:var(--amber-bg); }
+  .pm2-card-body { font-size:11.5px; color:#3a3a3a; margin-top:4px; line-height:1.55; }
+  .pm2-card-src { font-size:10.5px; color:var(--mute); margin-top:4px; line-height:1.5; }
+  .pm2-card-foot { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:7px; flex-wrap:wrap; }
+  .pm2-card-btns { display:flex; gap:5px; flex-wrap:wrap; }
+  .pm2-muted { font-size:10.5px; color:var(--mute); }
+  .pm2-grid { display:grid; grid-template-columns:1fr 1fr; gap:7px; }
+  .pm2-entry { border:1px solid var(--line); border-radius:9px; padding:8px 9px; background:#fff; }
+  .pm2-entry-title { font-size:12px; font-weight:600; margin-top:4px; }
+  .pm2-entry-body { font-size:11px; color:#444; margin-top:3px; line-height:1.5; }
+  .pm2-entry-foot { display:flex; justify-content:space-between; gap:6px; margin-top:6px; font-size:10px; color:var(--mute); }
+  .pm2-links { color:var(--amber-d); white-space:nowrap; }
+  .pm2-footprint { margin-top:10px; border:1px dashed var(--line2); border-radius:8px; padding:7px 10px; font-size:11px; color:var(--sub); display:flex; justify-content:space-between; gap:8px; align-items:center; }
+  .pm2-footprint b { color:var(--text); }
+
+  /* right session panel */
+  .pm2-chat { background:#fff; border:1px solid var(--line); border-radius:10px; display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+  .pm2-chat-head { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:9px 10px 6px; }
+  .pm2-chat-title { font-size:12px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pm2-chat-acts { display:flex; gap:7px; font-size:10px; color:var(--sub); white-space:nowrap; flex-shrink:0; }
+  .pm2-chat-acts span { color:var(--amber-d); }
+  .pm2-statusrow { display:flex; align-items:center; justify-content:space-between; padding:4px 10px 7px; border-bottom:1px solid var(--line); font-size:10.5px; }
+  .pm2-status-l { color:var(--mute); display:flex; align-items:center; gap:5px; }
+  .pm2-status-l.is-new { color:var(--amber-d); font-weight:600; }
+  .pm2-dot { width:6px; height:6px; border-radius:50%; background:var(--amber); display:inline-block; }
+  .pm2-status-r { color:var(--amber-d); }
+  .pm2-status-r.err { color:var(--red); }
+  .pm2-stream { flex:1; min-height:0; overflow-y:auto; padding:10px; display:flex; flex-direction:column; gap:8px; }
+  .pm2-stream::-webkit-scrollbar { width:6px; }
+  .pm2-stream::-webkit-scrollbar-thumb { background:#e3e3e5; border-radius:3px; }
+  .pm2-bubble { align-self:flex-end; max-width:86%; background:#f4f4f5; border-radius:10px 10px 4px 10px; padding:6px 9px; font-size:11.5px; color:#222; }
+  .pm2-ai { font-size:11.5px; color:#222; line-height:1.6; }
+  .pm2-ai .pm2-code { font-family:ui-monospace,Consolas,monospace; font-size:10.5px; background:#f3f3f4; border-radius:4px; padding:1px 4px; color:#444; }
+  .pm2-composer { border-top:1px solid var(--line); padding:7px 10px 9px; }
+  .pm2-chips { display:flex; align-items:center; gap:8px; font-size:10px; color:var(--sub); padding-bottom:6px; }
+  .pm2-chip { padding:2px 6px; border-radius:5px; background:#f5f5f6; border:1px solid var(--line); }
+  .pm2-inputbox { border:1px solid var(--line2); border-radius:10px; padding:7px 9px; }
+  .pm2-ph { color:var(--mute); font-size:11px; }
+  .pm2-inputrow { display:flex; align-items:center; gap:8px; margin-top:9px; font-size:10.5px; color:var(--sub); }
+  .pm2-model { color:var(--sub); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pm2-mic { width:18px; height:18px; border-radius:50%; border:1px solid var(--line2); display:inline-flex; align-items:center; justify-content:center; color:#888; }
+  .pm2-send { width:22px; height:22px; border-radius:50%; background:#6b6b70; color:#fff; display:inline-flex; align-items:center; justify-content:center; font-size:11px; }
+
+  /* account dropdown overlay */
+  .pm2-usermenu { position:absolute; right:12px; top:50px; width:158px; background:#fff; border:1px solid var(--line2); border-radius:10px; box-shadow:0 10px 26px rgba(0,0,0,.13); padding:5px; z-index:30; }
+  .pm2-mi { padding:7px 9px; border-radius:6px; font-size:11.5px; color:#333; display:flex; align-items:center; justify-content:space-between; gap:6px; }
+  .pm2-mi-new { background:var(--amber-bg); color:var(--amber-d); font-weight:600; box-shadow:inset 0 0 0 1px var(--amber-line); }
+  .pm2-mi-danger { color:var(--red); }
+  .pm2-newchip { font-size:9px; background:var(--amber); color:#fff; border-radius:4px; padding:0 4px; font-weight:700; }
+
+  /* confirm card (in session stream) */
+  .pm2-confirm { border:1px solid var(--amber-line); background:var(--amber-soft); border-radius:10px; padding:9px 10px; }
+  .pm2-confirm-head { display:flex; align-items:center; gap:6px; font-size:11px; font-weight:700; color:var(--amber-d); margin-bottom:5px; }
+  .pm2-confirm-title { font-size:12.5px; font-weight:700; margin-top:5px; }
+  .pm2-confirm-body { font-size:11.5px; color:#333; margin-top:3px; line-height:1.55; }
+  .pm2-confirm-meta { font-size:10px; color:var(--mute); margin-top:4px; }
+  .pm2-confirm-btns { display:flex; flex-wrap:wrap; gap:5px; margin-top:8px; }
+  .pm2-confirm-note { font-size:9.5px; color:var(--mute); margin-top:6px; line-height:1.45; }
+
+  /* tab 3 */
+  .pm2-two { display:grid; grid-template-columns:340px minmax(0,1fr); gap:10px; width:1200px; align-items:start; }
+  .pm2-box { background:#fff; border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .pm2-box-t { font-size:13px; font-weight:700; margin-bottom:2px; }
+  .pm2-box-s { font-size:10.5px; color:var(--mute); margin-bottom:8px; }
+  .pm2-vs { display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-top:6px; }
+  .pm2-vs-col { background:#fff; border:1px solid var(--line2); border-radius:8px; padding:7px; }
+  .pm2-vs-new { border-color:var(--amber-line); background:#fffaf0; }
+  .pm2-vs-tag { font-size:9.5px; color:var(--mute); }
+  .pm2-vs-title { font-size:11.5px; font-weight:600; margin-top:3px; line-height:1.4; }
+  .pm2-vs-meta { font-size:9.5px; color:var(--mute); margin-top:4px; }
+  .pm2-opts { display:flex; flex-direction:column; gap:5px; margin-top:8px; }
+  .pm2-opt { text-align:left; font-size:11px; padding:6px 8px; border-radius:7px; border:1px solid var(--line2); background:#fff; color:#333; }
+  .pm2-opt:hover { border-color:var(--amber-line); color:var(--amber-d); background:var(--amber-bg); }
+  .pm2-sug { display:flex; align-items:center; justify-content:space-between; gap:8px; border:1px solid var(--line); border-radius:8px; padding:7px 9px; margin-top:6px; font-size:11px; }
+  .pm2-steps { display:flex; align-items:center; gap:4px; flex-wrap:wrap; margin-top:8px; }
+  .pm2-step { font-size:10.5px; border:1px solid var(--line2); background:#fafafa; border-radius:7px; padding:5px 7px; color:#444; }
+  .pm2-step.amber { border-color:var(--amber-line); background:var(--amber-bg); color:var(--amber-d); font-weight:600; }
+  .pm2-arrow { color:var(--mute); font-size:11px; }
+  .pm2-table { width:100%; border-collapse:collapse; margin-top:7px; font-size:10.5px; }
+  .pm2-table th { text-align:left; font-weight:600; color:var(--sub); border-bottom:1px solid var(--line); padding:5px 6px; }
+  .pm2-table td { border-bottom:1px solid var(--line); padding:5px 6px; color:#333; vertical-align:top; }
+  .pm2-notes { margin-top:10px; font-size:.8rem; color:var(--sub); line-height:1.7; }
+  .pm2-notes b { color:var(--text); }
+
+  /* sync additions: 轻量生效提示 / 空状态 / 新增表单 */
+  .pm2-apply-hint { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:10px; color:var(--mute); margin-top:-3px; padding-left:2px; }
+  .pm2-apply-hint b { color:var(--sub); font-weight:600; }
+  .pm2-apply-hint .pm2-links { font-size:10px; }
+  .pm2-example { display:flex; align-items:flex-start; justify-content:space-between; gap:8px; border:1px solid var(--line); border-radius:8px; padding:8px 9px; margin-top:6px; background:#fff; }
+  .pm2-example-t { font-size:11px; color:#333; line-height:1.5; }
+  .pm2-example .pm2-card-btns { flex-wrap:nowrap; flex-shrink:0; }
+  .pm2-field { margin-top:9px; }
+  .pm2-field-l { font-size:10.5px; color:var(--sub); margin-bottom:3px; }
+  .pm2-input { border:1px solid var(--line2); border-radius:7px; padding:6px 8px; font-size:11px; color:#333; background:#fff; }
+  .pm2-pillrow { display:flex; gap:5px; flex-wrap:wrap; align-items:center; }
+  .pm2-pill-opt { font-size:10.5px; border:1px solid var(--line2); border-radius:99px; padding:2px 8px; color:var(--sub); background:#fff; }
+  .pm2-pill-opt.on { background:var(--amber-bg); border-color:var(--amber-line); color:var(--amber-d); font-weight:600; }
+  .pm2-seg { font-size:9.5px; color:var(--mute); margin-right:2px; }
+  .pm2-emptypos { font-size:11.5px; font-weight:600; color:#333; background:#fafafa; border:1px solid var(--line); border-radius:7px; padding:6px 8px; margin-top:4px; }
+  .pm2-footprint-r { display:flex; align-items:center; gap:8px; white-space:nowrap; }
+</style>
+
+<h2>个人记忆 · 按真实 openhive 界面重画</h2>
+<div class="pm2-legend">
+  <span><span class="pm2-sw pm2-sw-real"></span>灰白界面 = 当前真栈 openhive 的真实外观（2026-12-20 截图对齐）</span>
+  <span><span class="pm2-sw pm2-sw-new"></span>琥珀描边 / 底色 / 编号 = 个人记忆新增的入口、卡片、按钮</span>
+  <span>四页可切换：入口页 / 会话确认卡 / 冲突与第二期 / 空状态与新增表单</span>
+</div>
+
+<div class="pm2-tabs">
+  <input type="radio" name="pm2t" id="pm2t1" checked>
+  <label for="pm2t1">① 入口与「我的记忆」页</label>
+  <input type="radio" name="pm2t" id="pm2t2">
+  <label for="pm2t2">② 会话里的确认卡</label>
+  <input type="radio" name="pm2t" id="pm2t3">
+  <label for="pm2t3">③ 冲突四选一 &amp; 第二期</label>
+  <input type="radio" name="pm2t" id="pm2t4">
+  <label for="pm2t4">④ 空状态与新增表单</label>
+
+  <!-- ==================== TAB 1 ==================== -->
+  <div class="pm2-panel pm2-panel-1">
+    <div class="pm2-scroll">
+    <div class="pm2-app">
+      <header class="pm2-top">
+        <div class="pm2-brand">
+          <svg width="24" height="24" viewBox="0 0 24 24"><polygon points="12,1.5 21,6.75 21,17.25 12,22.5 3,17.25 3,6.75" fill="#e8972a"/><polygon points="12,6 17,9 17,15 12,18 7,15 7,9" fill="#fff" opacity=".92"/></svg>
+          <span class="pm2-brand-name">OpenHive</span>
+          <span class="pm2-brand-tag">蜂巢</span>
+        </div>
+        <div class="pm2-top-r">
+          <span class="pm2-ticon"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg></span>
+          <span class="pm2-ticon"><svg viewBox="0 0 24 24"><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6 2 6H4s2-1 2-6z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg></span>
+          <span class="pm2-ticon"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></span>
+          <div class="pm2-user"><span class="pm2-avatar">张</span><span class="pm2-uname">张三</span><span class="pm2-uid">警号: 020601</span></div>
+        </div>
+      </header>
+
+      <div class="pm2-usermenu">
+        <div class="pm2-mi pm2-mi-new"><span>我的记忆 <span class="pm2-num">①</span></span><span class="pm2-newchip">新</span></div>
+        <div class="pm2-mi"><span>个人信息</span></div>
+        <div class="pm2-mi"><span>修改密码</span></div>
+        <div class="pm2-mi"><span>用户管理</span></div>
+        <div class="pm2-mi pm2-mi-danger"><span>退出登录</span></div>
+      </div>
+
+      <div class="pm2-body">
+        <nav class="pm2-rail">
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></div>
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="4" rx="1"/><path d="M5 9v9a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg></div>
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4z"/></svg></div>
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg></div>
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M8 6h8M7 8l4 8M17 8l-4 8"/></svg></div>
+          <div class="pm2-rsp"></div>
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></div>
+        </nav>
+
+        <aside class="pm2-side">
+          <div class="pm2-side-head">
+            <div class="pm2-side-title">我的记忆 <span class="pm2-num">②</span></div>
+            <button class="pm2-icon-btn">＋</button>
+          </div>
+          <div class="pm2-side-sub">跨项目 · 仅张三自己可见</div>
+          <div class="pm2-side-tabs">
+            <span class="pm2-st active">规矩类</span><span class="pm2-st">资料类</span><span class="pm2-st">足迹</span>
+          </div>
+          <div class="pm2-cate active"><span>待确认 <span class="pm2-num">③</span></span><span class="pm2-cbadge">2</span></div>
+          <div class="pm2-cate-head">常驻 · 每次对话注入</div>
+          <div class="pm2-cate"><span>人设</span><span class="pm2-cc">1</span></div>
+          <div class="pm2-cate"><span>行为准则</span><span class="pm2-cc">3</span></div>
+          <div class="pm2-cate"><span>铁律</span><span class="pm2-cc">2</span></div>
+          <div class="pm2-cate"><span>我的偏好</span><span class="pm2-cc">4</span></div>
+          <div class="pm2-cate"><span>习惯</span><span class="pm2-cc">2</span></div>
+          <div class="pm2-cate-head">资料 · 按需检索</div>
+          <div class="pm2-cate"><span>经验</span><span class="pm2-cc">9</span></div>
+          <div class="pm2-cate"><span>做事流程</span><span class="pm2-cc">6</span></div>
+          <div class="pm2-cate"><span>知识</span><span class="pm2-cc">12</span></div>
+          <div class="pm2-cate"><span>方法</span><span class="pm2-cc">7</span></div>
+          <div class="pm2-cate-head">工作足迹</div>
+          <div class="pm2-cate"><span>项目与成果（12 个月）</span><span class="pm2-cc">›</span></div>
+          <div class="pm2-side-foot">
+            <div class="pm2-mini-row"><span>常驻用量</span><b>1200 / 1500 字</b></div>
+            <div class="pm2-bar"><div style="width:80%"></div></div>
+            <div class="pm2-mini-row"><span>12 / 30 条</span><span class="pm2-warn-text">建议合并 2 条</span></div>
+            <div class="pm2-side-actions"><button class="pm2-btn pm2-btn-amber">整理一下</button><button class="pm2-btn">检查记忆</button></div>
+          </div>
+        </aside>
+
+        <main class="pm2-main">
+          <div class="pm2-main-head">
+            <div><span class="pm2-h">我的记忆</span><span class="pm2-pill">仅自己可见 · 跨项目</span></div>
+            <div class="pm2-actions"><button class="pm2-btn pm2-btn-primary">＋ 新增记忆</button><button class="pm2-btn">导出</button></div>
+          </div>
+          <div class="pm2-search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>搜索记忆（标题 / 内容 / 标签）</div>
+
+          <div class="pm2-usage-card">
+            <div class="pm2-usage-row"><span>常驻规则用量（每次对话都会注入）</span><b>1200 / 1500 字 · 12 / 30 条</b></div>
+            <div class="pm2-bar big"><div style="width:80%"></div></div>
+            <div class="pm2-warn">接近上限：还剩 300 字。建议合并 2 条相近的偏好，或把 1 条改放到「资料类」。</div>
+          </div>
+
+          <div class="pm2-sec"><span class="pm2-sec-t">待确认</span><span class="pm2-count">2</span><span class="pm2-sec-hint">确认后才生效；不确认就一直停在这里</span></div>
+
+          <div class="pm2-card pm2-card-pending">
+            <div class="pm2-card-top"><span class="pm2-tag pm2-tag-new">新增</span><span class="pm2-tag">偏好</span><span class="pm2-tag">全局</span><span class="pm2-card-title">研判材料先列提纲再展开</span></div>
+            <div class="pm2-card-body">研判、汇报类材料先给 3–5 条要点提纲，我确认后再展开细节。</div>
+            <div class="pm2-card-src">依据：你在 3 个项目中都提过类似要求（12-14、12-16、12-18） · 置信度 中</div>
+            <div class="pm2-card-foot">
+              <span class="pm2-muted">提议于 12-20 10:42 · 来自会话「第二份文件内容解读」</span>
+              <span class="pm2-card-btns"><button class="pm2-btn pm2-btn-primary">确认</button><button class="pm2-btn">改一改</button><button class="pm2-btn">只留本项目</button><button class="pm2-btn pm2-btn-ghost">不要</button></span>
+            </div>
+          </div>
+
+          <div class="pm2-card pm2-card-pending">
+            <div class="pm2-card-top"><span class="pm2-tag pm2-tag-refine">修正</span><span class="pm2-tag">经验</span><span class="pm2-tag">专案管理</span><span class="pm2-card-title">资金分析报告日期口径</span></div>
+            <div class="pm2-card-body">报告日期一律写「数据截止日」，不写汇报当天日期。</div>
+            <div class="pm2-card-src">依据：与已有条目不一致，AI 提议改为你刚才用的口径 · 置信度 中</div>
+            <div class="pm2-card-foot">
+              <span class="pm2-muted">提议于 12-20 10:45 · 来自会话「第二份文件内容解读」</span>
+              <span class="pm2-card-btns"><button class="pm2-btn pm2-btn-primary">确认</button><button class="pm2-btn">改一改</button><button class="pm2-btn">看看原条目</button><button class="pm2-btn pm2-btn-ghost">不要</button></span>
+            </div>
+          </div>
+
+          <div class="pm2-sec"><span class="pm2-sec-t">规矩类 · 常驻</span><span class="pm2-count">12</span><span class="pm2-sec-hint">每次对话都注入：全局 + 当前场景 + 本项目</span></div>
+          <div class="pm2-grid">
+            <div class="pm2-entry">
+              <div class="pm2-card-top"><span class="pm2-tag pm2-tag-iron">铁律</span><span class="pm2-tag">全局</span></div>
+              <div class="pm2-entry-title">数字必须标注来源文件和页码</div>
+              <div class="pm2-entry-body">引用任何金额、数量，必须写明来源文件、表名或页码；没有出处宁可不写。</div>
+              <div class="pm2-entry-foot"><span>已确认 11-02 · 引用 23 次</span><span class="pm2-links">编辑 · 停用</span></div>
+            </div>
+            <div class="pm2-entry">
+              <div class="pm2-card-top"><span class="pm2-tag">偏好</span><span class="pm2-tag">全局</span></div>
+              <div class="pm2-entry-title">结论先行，少用套话</div>
+              <div class="pm2-entry-body">先给结论和依据，再给细节；不写空泛的客套话。</div>
+              <div class="pm2-entry-foot"><span>已确认 11-20 · 引用 9 次</span><span class="pm2-links">编辑 · 停用</span></div>
+            </div>
+          </div>
+
+          <div class="pm2-sec"><span class="pm2-sec-t">资料类 · 按需检索</span><span class="pm2-count">34</span><span class="pm2-sec-hint">不常驻，AI 需要时用 memory_search 取用</span></div>
+          <div class="pm2-grid">
+            <div class="pm2-entry">
+              <div class="pm2-card-top"><span class="pm2-tag pm2-tag-method">方法</span><span class="pm2-tag">资金分析</span></div>
+              <div class="pm2-entry-title">大额资金快筛三步法</div>
+              <div class="pm2-entry-body">先筛单笔 ≥ 5 万，再看 24 小时内对手方回流，最后核对余额差。</div>
+              <div class="pm2-entry-foot"><span>已确认 12-06 · 引用 4 次</span><span class="pm2-links">编辑 · 停用</span></div>
+            </div>
+            <div class="pm2-entry">
+              <div class="pm2-card-top"><span class="pm2-tag pm2-tag-know">知识</span><span class="pm2-tag">专案管理</span></div>
+              <div class="pm2-entry-title">湖州公安简报格式要点</div>
+              <div class="pm2-entry-body">标题、主送、正文三段式；日期写数据截止日；落款用单位全称。</div>
+              <div class="pm2-entry-foot"><span>已确认 11-15 · 引用 7 次</span><span class="pm2-links">编辑 · 停用</span></div>
+            </div>
+          </div>
+
+          <div class="pm2-footprint"><span><b>工作足迹（近 12 个月）</b> 4 个项目 · 37 次会话 · 12 份成果 · 自动汇总，不占字数</span><span class="pm2-footprint-r"><span class="pm2-muted" title="关闭后立即停止派生与展示，可随时重开；只记项目类型、时间范围和产出类型，不记案件名、人名、金额">关闭工作足迹</span><span class="pm2-links">展开 ▾</span></span></div>
+        </main>
+
+        <section class="pm2-chat">
+          <div class="pm2-chat-head">
+            <span class="pm2-chat-title">第二份文件内容解读… ▾</span>
+            <span class="pm2-chat-acts"><span>＋ 新会话</span><span>重命名</span><span>导出</span><span>删除</span></span>
+          </div>
+          <div class="pm2-statusrow">
+            <span class="pm2-status-l is-new"><span class="pm2-dot"></span>记忆提议 2 <span class="pm2-num">④</span></span>
+            <span class="pm2-status-r">查看 ▸</span>
+          </div>
+          <div class="pm2-stream">
+            <div class="pm2-bubble">判断技能是否已启用？请引用原文。</div>
+            <div class="pm2-ai">判断技能是否已启用用 <span class="pm2-code">ls .opencode/skill/</span>（bash），不要用 glob：glob 不跟随 junction。</div>
+            <div class="pm2-ai" style="color:var(--mute);font-size:10.5px">已探索 1 次读取、1 次搜索</div>
+            <div class="pm2-ai">首次读取技能包内 <span class="pm2-code">references/</span>、<span class="pm2-code">scripts/</span> 文件时，平台可能弹出「访问项目目录之外的文件」；点「始终允许」后继续，这不是错误。</div>
+          </div>
+          <div class="pm2-composer">
+            <div class="pm2-chips"><span class="pm2-chip">▸ 更多 skill</span><span class="pm2-chip">个人业务知识库</span><span>常用</span></div>
+            <div class="pm2-inputbox">
+              <div class="pm2-ph">随便问点什么，/ 可查看命令，@ 可添加上下文...</div>
+              <div class="pm2-inputrow">
+                <span>＋</span><span class="pm2-model">DeepSeek V4.1 ...</span><span style="flex:1"></span>
+                <span class="pm2-mic">🎙</span><span class="pm2-send">↑</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+    </div>
+    <div class="pm2-notes">
+      <b>① 入口：</b>右上角点「张三」展开的账户菜单里，最上面新增「我的记忆」（现有是 个人信息 / 修改密码 / 用户管理 / 退出登录）。<br>
+      <b>② 页面：</b>沿用「AI 资产」同款整页布局——左栏是记忆导航和常驻用量，中间是记忆卡片，右侧会话栏保留不收。<br>
+      <b>③ 待确认：</b>AI 提议先进这里，点「确认」才写入；四个按钮 确认 / 改一改 / 只留本项目 / 不要；不做红点、倒计时或逾期提醒，不确认就一直停在这里。<b>④ 提醒条：</b>复用右侧会话栏标题下现有的提醒行（真机那里现在显示「没有新提醒｜读取失败」），有待确认提议时变成可点的「记忆提议 N」。<br>
+      <b>工作足迹：</b>折叠条内带「关闭工作足迹」开关，关闭后立即停止派生与展示、可随时重开；旁注「只记项目类型、时间范围和产出类型，不记案件名、人名、金额」。
+    </div>
+  </div>
+
+  <!-- ==================== TAB 2 ==================== -->
+  <div class="pm2-panel pm2-panel-2">
+    <div class="pm2-scroll">
+    <div class="pm2-app">
+      <header class="pm2-top">
+        <div class="pm2-brand">
+          <svg width="24" height="24" viewBox="0 0 24 24"><polygon points="12,1.5 21,6.75 21,17.25 12,22.5 3,17.25 3,6.75" fill="#e8972a"/><polygon points="12,6 17,9 17,15 12,18 7,15 7,9" fill="#fff" opacity=".92"/></svg>
+          <span class="pm2-brand-name">OpenHive</span>
+          <span class="pm2-brand-tag">蜂巢</span>
+        </div>
+        <div class="pm2-top-r">
+          <span class="pm2-ticon"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></svg></span>
+          <span class="pm2-ticon"><svg viewBox="0 0 24 24"><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6 2 6H4s2-1 2-6z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg></span>
+          <span class="pm2-ticon"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></span>
+          <div class="pm2-user"><span class="pm2-avatar">张</span><span class="pm2-uname">张三</span><span class="pm2-uid">警号: 020601</span></div>
+        </div>
+      </header>
+
+      <div class="pm2-body">
+        <nav class="pm2-rail">
+          <div class="pm2-rbtn active"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></div>
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="4" rx="1"/><path d="M5 9v9a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg></div>
+          <div class="pm2-rbtn active"><svg viewBox="0 0 24 24"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4z"/></svg></div>
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg></div>
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M8 6h8M7 8l4 8M17 8l-4 8"/></svg></div>
+          <div class="pm2-rsp"></div>
+          <div class="pm2-rbtn"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></div>
+        </nav>
+
+        <aside class="pm2-side">
+          <div class="pm2-proj-row"><span class="pm2-proj-name">024真栈验收-1206 ▾</span><span class="pm2-icon-btn">＋</span></div>
+          <div class="pm2-st2-row"><span class="pm2-st2 active">会话</span><span class="pm2-st2">文件</span><span class="pm2-st2">能力 <i>1</i></span></div>
+          <div class="pm2-new-sess">✎ 新建会话</div>
+          <div class="pm2-sess active">第二份文件内容解读</div>
+          <div class="pm2-sess">项目技能列表查询</div>
+          <div class="pm2-side-bottom"><span>☁ MinIO 备份 · 3792 个文件</span><span>›</span></div>
+        </aside>
+
+        <main class="pm2-main">
+          <div class="pm2-empty">从左侧选择文件查看，或在右栏让 AI 生成成果</div>
+        </main>
+
+        <section class="pm2-chat">
+          <div class="pm2-chat-head">
+            <span class="pm2-chat-title">第二份文件内容解读… ▾</span>
+            <span class="pm2-chat-acts"><span>＋ 新会话</span><span>重命名</span><span>导出</span><span>删除</span></span>
+          </div>
+          <div class="pm2-statusrow">
+            <span class="pm2-status-l is-new"><span class="pm2-dot"></span>记忆提议 1</span>
+            <span class="pm2-status-r">查看 ▸</span>
+          </div>
+          <div class="pm2-stream">
+            <div class="pm2-bubble">以后写研判报告别一上来就长篇大论，先给我提纲。</div>
+            <div class="pm2-ai">好的，以后默认先列 3–5 条要点提纲，你确认后再展开细节。<br>要不要把这条存进「我的记忆」？</div>
+
+            <div class="pm2-confirm">
+              <div class="pm2-confirm-head">记忆提议 <span class="pm2-num">⑤</span><span class="pm2-muted" style="font-weight:400">AI 想记住</span></div>
+              <div class="pm2-card-top"><span class="pm2-tag pm2-tag-new">新增</span><span class="pm2-tag">偏好</span><span class="pm2-tag">全部项目</span></div>
+              <div class="pm2-confirm-title">先列提纲再展开</div>
+              <div class="pm2-confirm-body">研判、汇报类材料先给 3–5 条要点提纲，我确认后再展开细节。</div>
+              <div class="pm2-confirm-meta">适用：所有项目 · 来源：本次对话</div>
+              <div class="pm2-confirm-btns">
+                <button class="pm2-btn pm2-btn-primary">确认</button>
+                <button class="pm2-btn">改一改</button>
+                <button class="pm2-btn">只留本项目</button>
+                <button class="pm2-btn pm2-btn-ghost">不要</button>
+              </div>
+              <div class="pm2-confirm-note">只存入「我的记忆」，仅你本人可见，不写入项目文件；确认后下一条消息生效。不点就一直留作待确认，不设默认选项。<br>「只留本项目」：只在这个项目里生效，其他项目看不到。</div>
+            </div>
+
+            <div class="pm2-ai">好的，已按你的偏好处理：先列提纲，等你确认后再展开。</div>
+            <div class="pm2-apply-hint"><span><b>已按你的偏好</b>：结论先行 · 先列提纲再展开</span><span class="pm2-links">查看 · 停用</span></div>
+
+            <div class="pm2-ai" style="color:var(--mute);font-size:10.5px">同上一条偏好已合并提示：后续 10 轮内不再重复提议</div>
+          </div>
+          <div class="pm2-composer">
+            <div class="pm2-chips"><span class="pm2-chip">▸ 更多 skill</span><span class="pm2-chip">个人业务知识库</span><span>常用</span></div>
+            <div class="pm2-inputbox">
+              <div class="pm2-ph">随便问点什么，/ 可查看命令，@ 可添加上下文...</div>
+              <div class="pm2-inputrow">
+                <span>＋</span><span class="pm2-model">DeepSeek V4.1 ...</span><span style="flex:1"></span>
+                <span class="pm2-mic">🎙</span><span class="pm2-send">↑</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+    </div>
+    <div class="pm2-notes">
+      <b>⑤ 确认卡：</b>出现在会话流里、跟 AI 回复同一列，不弹全屏模态框。用户说「记住…」或 AI 在检查点提议时出现；四个按钮 确认 / 改一改 / 只留本项目 / 不要，选「只留本项目」就只写进当前项目的个人记忆作用域；底部固定写「仅你本人可见，不写入项目文件」。每会话最多弹 2 张确认卡（超出只进待确认列表）；同一会话累计点 2 次「不要」后本会话不再弹卡。<br>
+      <b>轻量生效提示：</b>回复下方一行浅灰小字「已按你的偏好… · 查看 / 停用」，不弹窗不打断；每会话最多 2 条、同条目当天只提示一次、可整体关闭；点「停用」直接停用并写审计。整块界面其余部分（左栏、会话列表、输入框、模型选择、语音输入）与真机完全一致，没有新增控件。
+    </div>
+  </div>
+
+  <!-- ==================== TAB 3 ==================== -->
+  <div class="pm2-panel pm2-panel-3">
+    <div class="pm2-scroll">
+    <div class="pm2-two">
+      <div class="pm2-box">
+        <div class="pm2-box-t">会话内冲突：四选一（复用 026 已有交互）</div>
+        <div class="pm2-box-s">与已有条目说法不一致时，不自动覆盖</div>
+        <div class="pm2-stream" style="padding:0;overflow:visible">
+          <div class="pm2-bubble">报告日期按数据截止日写。</div>
+          <div class="pm2-ai">这和你已有的经验条目不一致，你选一种处理方式：</div>
+          <div class="pm2-confirm" style="margin-top:2px">
+            <div class="pm2-confirm-head">记忆冲突 <span class="pm2-num">⑥</span><span class="pm2-muted" style="font-weight:400">与已有条目不一致</span></div>
+            <div class="pm2-vs">
+              <div class="pm2-vs-col">
+                <div class="pm2-vs-tag">已有 · 经验</div>
+                <div class="pm2-vs-title">报告日期写汇报当天</div>
+                <div class="pm2-vs-meta">已确认 11-15 · 引用 7 次</div>
+              </div>
+              <div class="pm2-vs-col pm2-vs-new">
+                <div class="pm2-vs-tag">本次提议 · 修正</div>
+                <div class="pm2-vs-title">报告日期写「数据截止日」</div>
+                <div class="pm2-vs-meta">来源：本次对话 12-20</div>
+              </div>
+            </div>
+            <div class="pm2-opts">
+              <button class="pm2-opt">1. 用新的替换旧的（旧条目归档，可回滚）</button>
+              <button class="pm2-opt">2. 保留旧的（不改）</button>
+              <button class="pm2-opt">3. 两条都留，按场景区分</button>
+              <button class="pm2-opt">4. 先不改，记为待定</button>
+            </div>
+            <div class="pm2-confirm-note">不设默认；不选就保持原样。</div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="pm2-box" style="margin-bottom:10px">
+          <div class="pm2-box-t">整理一下 · 每次最多 5 条建议</div>
+          <div class="pm2-box-s">手动点「整理一下」或触发阈值时出现；只建议，不自动改</div>
+          <div class="pm2-sug"><span>合并 2 条相近偏好：「结论先行」与「先给结论再展开」</span><span class="pm2-card-btns"><button class="pm2-btn pm2-btn-amber">合并</button><button class="pm2-btn pm2-btn-ghost">忽略</button></span></div>
+          <div class="pm2-sug"><span>1 条资料类知识 6 个月未被检索 → 建议归档</span><span class="pm2-card-btns"><button class="pm2-btn">归档</button><button class="pm2-btn pm2-btn-ghost">忽略</button></span></div>
+          <div class="pm2-sug"><span>1 条经验已被修正 → 建议停用旧条目</span><span class="pm2-card-btns"><button class="pm2-btn">停用</button><button class="pm2-btn pm2-btn-ghost">忽略</button></span></div>
+        </div>
+
+        <div class="pm2-box">
+          <div class="pm2-box-t">第二期 · 提升为单位共享 &amp; 管理员只读审计（v1 不做）</div>
+          <div class="pm2-box-s">个人记忆不被拷贝到别人目录；共享走 009 审核发布链路</div>
+          <div class="pm2-steps">
+            <span class="pm2-step">个人记忆卡片「提升为单位共享」</span><span class="pm2-arrow">→</span>
+            <span class="pm2-step amber">009 草稿（标记「来源：个人记忆提升」）</span><span class="pm2-arrow">→</span>
+            <span class="pm2-step">部门审核 ×2</span><span class="pm2-arrow">→</span>
+            <span class="pm2-step">发布</span><span class="pm2-arrow">→</span>
+            <span class="pm2-step">单位共享（各项目自动送达）</span>
+          </div>
+          <table class="pm2-table">
+            <tr><th>时间</th><th>用户</th><th>动作</th><th>对象</th><th>说明</th></tr>
+            <tr><td>12-20 10:42</td><td>张三</td><td>propose / confirm</td><td>偏好「先列提纲再展开」</td><td>来自会话</td></tr>
+            <tr><td>12-20 11:05</td><td>张三</td><td>update</td><td>经验「报告日期口径」</td><td>替换旧条目，旧条目归档</td></tr>
+            <tr><td>12-20 15:20</td><td>李四（管理员）</td><td>admin_view</td><td>张三 · 记忆只读元数据</td><td>理由：警务督察工单 #204；已二次确认</td></tr>
+          </table>
+          <div class="pm2-confirm-note">管理员默认只能看组织范围内的元数据（标题/类别/时间/用量）；「审计查看」正文必须填理由 + 二次确认并写审计日志；管理员不能改、不能删。用户可导出、可软删，硬删二次确认并留墓碑审计。查看记录（谁、何时、看了哪条、理由）向本人可查（第二期）。</div>
+        </div>
+      </div>
+    </div>
+    </div>
+    <div class="pm2-notes">
+      <b>⑥ 冲突：</b>会话里发现新说法和已有条目打架时，出现「已有 vs 本次提议」对比卡，四个选项，不设默认。<br>
+      <b>第二期范围：</b>右侧两块只在第二期接入 009 与管理员审计后出现，v1 的界面上不显示「提升」按钮。
+    </div>
+  </div>
+
+  <!-- ==================== TAB 4 ==================== -->
+  <div class="pm2-panel pm2-panel-4">
+    <div class="pm2-scroll">
+    <div class="pm2-two">
+      <div class="pm2-box">
+        <div class="pm2-box-t">空状态（冷启动）· 还没有任何记忆时 <span class="pm2-num">⑦</span></div>
+        <div class="pm2-box-s">不是一片空白：定位语 + 引导 + 3 条可一键采用的示例</div>
+        <div class="pm2-emptypos">项目知识库跟项目走 · 单位共享资产大家共用 · <span style="color:var(--amber-d)">我的记忆跟我走</span></div>
+        <div class="pm2-card-body">在任意项目里对 AI 说「记住：……」，或点下面的示例，或点右上角「＋ 新增记忆」。</div>
+        <div class="pm2-example">
+          <span><span class="pm2-tag">偏好</span> <span class="pm2-example-t">结论先行：先给结果，再给依据</span></span>
+          <span class="pm2-card-btns"><button class="pm2-btn pm2-btn-primary">用这个</button><button class="pm2-btn pm2-btn-ghost">不用</button></span>
+        </div>
+        <div class="pm2-example">
+          <span><span class="pm2-tag pm2-tag-iron">铁律</span> <span class="pm2-example-t">数字和结论必须标注来源文件和页码</span></span>
+          <span class="pm2-card-btns"><button class="pm2-btn pm2-btn-primary">用这个</button><button class="pm2-btn pm2-btn-ghost">不用</button></span>
+        </div>
+        <div class="pm2-example">
+          <span><span class="pm2-tag">偏好</span> <span class="pm2-example-t">金额统一折算为万元、保留两位小数</span></span>
+          <span class="pm2-card-btns"><button class="pm2-btn pm2-btn-primary">用这个</button><button class="pm2-btn pm2-btn-ghost">不用</button></span>
+        </div>
+        <div class="pm2-confirm-note">示例内置、部署可配、不含任何用户数据；点「用这个」打开预填好的新建表单（类别与内容可改），本人保存后才生效——示例绝不静默写入，冷启动不预置任何用户条目。</div>
+
+        <div class="pm2-box-t" style="margin-top:12px;font-size:12px">三条隐私承诺（空状态 / 使用说明）</div>
+        <div class="pm2-card-body">① 仅本人可见：管理员默认只看元数据，看正文须填理由 + 二次确认 + 留痕，且不能改删；<br>② 案件事实、证据、业务数据永不进入；<br>③ 随时可导出、停用、删除，彻底删除会清空文件、索引与检索缓存。</div>
+
+        <div class="pm2-box-t" style="margin-top:12px;font-size:12px">首次「记住」后的一次性说明</div>
+        <div class="pm2-card-body" style="color:var(--sub)">以后每个项目里的会话都会按这条来；可在头像菜单 → 我的记忆里改或停用。<span class="pm2-muted">（只出现一次）</span></div>
+      </div>
+
+      <div class="pm2-box">
+        <div class="pm2-box-t">新增记忆表单（点了「用这个」后的预填状态）</div>
+        <div class="pm2-box-s">保存即生效并写审计；示例占位降低表达门槛</div>
+        <div class="pm2-emptypos" style="font-weight:500;color:var(--mute)">项目知识库跟项目走 · 单位共享资产大家共用 · 我的记忆跟我走</div>
+
+        <div class="pm2-field">
+          <div class="pm2-field-l">标题</div>
+          <div class="pm2-input">结论先行，先给结果再给依据</div>
+        </div>
+        <div class="pm2-field">
+          <div class="pm2-field-l">类别（旁注判定口诀简写）</div>
+          <div class="pm2-pillrow">
+            <span class="pm2-seg">常驻</span>
+            <span class="pm2-pill-opt">人设</span>
+            <span class="pm2-pill-opt">行为准则</span>
+            <span class="pm2-pill-opt">铁律</span>
+            <span class="pm2-pill-opt on">偏好</span>
+            <span class="pm2-pill-opt">习惯</span>
+          </div>
+          <div class="pm2-pillrow" style="margin-top:5px">
+            <span class="pm2-seg">资料</span>
+            <span class="pm2-pill-opt">经验</span>
+            <span class="pm2-pill-opt">做事流程</span>
+            <span class="pm2-pill-opt">知识</span>
+            <span class="pm2-pill-opt">方法</span>
+          </div>
+          <div class="pm2-muted" style="margin-top:4px">偏好：对回答 / 成果的具体喜好（含文风、详略、是否用表格）</div>
+        </div>
+        <div class="pm2-field">
+          <div class="pm2-field-l">作用域</div>
+          <div class="pm2-pillrow">
+            <span class="pm2-pill-opt on">全局（所有项目）</span>
+            <span class="pm2-pill-opt">场景：资金分析</span>
+            <span class="pm2-pill-opt">本项目</span>
+          </div>
+        </div>
+        <div class="pm2-field">
+          <div class="pm2-field-l">正文</div>
+          <div class="pm2-input" style="min-height:46px">先给结论和依据，再给细节；不写空泛的客套话。</div>
+        </div>
+        <div class="pm2-warn" style="color:var(--sub);background:#fafafa;border-color:var(--line)">选「知识 / 方法」时浅灰提示：规范或模板只留平台 / 项目内已有内容的指针，不复述正文。</div>
+        <div class="pm2-field-l" style="margin-top:8px">空表单时标题 / 正文给示例占位，如「例：结论先行，先给结果再给依据」</div>
+        <div class="pm2-card-foot">
+          <span class="pm2-muted">保存即生效并写审计</span>
+          <span class="pm2-card-btns"><button class="pm2-btn pm2-btn-primary">保存</button><button class="pm2-btn">取消</button></span>
+        </div>
+      </div>
+    </div>
+    </div>
+    <div class="pm2-notes">
+      <b>⑦ 空状态：</b>把「冷启动」从空白页变成三个动作——说一句、点一条示例、或自己新建；示例只是快捷填充，不是预置数据。<br>
+      <b>建议与坑：</b>定位语只出现在空状态、新增表单顶部、使用说明里，不在会话区反复出现；界面与文案不出现 frontmatter / scope / proposal / fingerprint 等内部术语。
+    </div>
+  </div>
+</div>
+</div>
+
+</body>
+</html>
