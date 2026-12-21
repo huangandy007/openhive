@@ -126,7 +126,18 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstab
 import { lstatSync } from "node:fs"
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
+import { DatabaseConnectionRouting } from "@opencode-ai/core/database/connection-routing"
+import { Session } from "@/session/session"
 import { AnchorWorkspace } from "../routes/instance/httpapi/middleware/anchor-workspace"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆：项目归档前有界检查点（失败/超时只记固定字段日志，不阻断归档）。
+import {
+  createPreArchiveCheckpoint,
+  defaultPreArchiveCheckpoint,
+  type PreArchiveCheckpoint,
+} from "@/personal-memory/triggers"
+import { resolveTaskModelFactory } from "@/personal-memory/model"
+import type { SessionStateStore } from "@/personal-memory/session-state"
+import { errorCodeOf } from "@/personal-memory/storage"
 import { quiesceProject, sharedJobs, type JobRegistry } from "./backup-jobs"
 import { BACKUP_NAMESPACE } from "./backup-model"
 import { OpenhivePg } from "./pg"
@@ -227,6 +238,12 @@ interface Deps {
    * 各自建表会让删除看不见正在跑的备份（`backup-jobs.ts:130` 的注释就是这条约束）。
    */
   readonly jobs: JobRegistry
+  /** 027 个人记忆：层构造期捕获模型工厂后的归档前检查点（缺省回落 `defaultPreArchiveCheckpoint`）。 */
+  readonly preArchiveCheckpoint?: PreArchiveCheckpoint
+  /** 027 个人记忆：层构造期捕获的会话状态存储（传给归档前检查点）。 */
+  readonly sessions?: SessionStateStore
+  /** 027 个人记忆：层构造期捕获的取连接钩子（会话状态读写按成员路由）。 */
+  readonly routing?: DatabaseConnectionRouting.Interface
 }
 
 /**
@@ -251,6 +268,21 @@ export const routes = HttpRouter.use((router) =>
     const quiesceTimeoutMs = yield* EffectConfig.number("OPENHIVE_BACKUP_QUIESCE_TIMEOUT_MS").pipe(
       EffectConfig.withDefault(30_000),
     )
+    // 027 个人记忆：请求期拿不到 app 服务，层构造期捕获 `task` 模型工厂并交给检查点 worker；
+    // 缺模型/服务时工厂缺省 ⇒ worker 安全 noop（不抛错、不阻断归档）。
+    const personalMemoryModelFactory = yield* resolveTaskModelFactory()
+    const sessionOption = yield* Effect.serviceOption(Session.Service)
+    const personalMemorySessions = Option.isSome(sessionOption) ? sessionOption.value : undefined
+    const routingOption = yield* Effect.serviceOption(DatabaseConnectionRouting.Hook)
+    const personalMemoryRouting = Option.isSome(routingOption) ? routingOption.value : undefined
+    const preArchiveCheckpoint = createPreArchiveCheckpoint({
+      ...(personalMemoryModelFactory !== undefined
+        ? { modelFactory: personalMemoryModelFactory }
+        : {}),
+      ...(personalMemorySessions !== undefined ? { sessions: personalMemorySessions } : {}),
+      ...(personalMemoryRouting !== undefined ? { routing: personalMemoryRouting } : {}),
+      pg: openhivePg.pg,
+    })
 
     const deps: Deps = {
       root: config.root,
@@ -261,6 +293,9 @@ export const routes = HttpRouter.use((router) =>
       directories,
       quiesceTimeoutMs,
       jobs: sharedJobs,
+      preArchiveCheckpoint,
+      ...(personalMemorySessions !== undefined ? { sessions: personalMemorySessions } : {}),
+      ...(personalMemoryRouting !== undefined ? { routing: personalMemoryRouting } : {}),
     }
 
     yield* router.add("POST", PATH.archive, (request) => handleArchive(request, deps))
@@ -360,7 +395,21 @@ function handleArchive(request: HttpServerRequest.HttpServerRequest, deps: Deps)
     // 底层调用点，`backupAll` / `releaseAll` / `markArchived` 今天各有两个调用者）。
     // ⚠️ `archiveProject` 会**再读一次**成员名单——多一次查询换「管线自带前置」：治理后台那边
     // 不需要为了拿名单而先做一遍它并不关心的身份判读。
-    yield* Effect.promise(() => archiveProject({ root: deps.root, minio: settings, pg }, projectId))
+    yield* Effect.promise(() =>
+      archiveProject(
+        {
+          root: deps.root,
+          minio: settings,
+          pg,
+          ...(deps.preArchiveCheckpoint !== undefined
+            ? { preArchiveCheckpoint: deps.preArchiveCheckpoint }
+            : {}),
+          ...(deps.sessions !== undefined ? { sessions: deps.sessions } : {}),
+          ...(deps.routing !== undefined ? { routing: deps.routing } : {}),
+        },
+        projectId,
+      ),
+    )
 
     return HttpServerResponse.jsonUnsafe({ projectId, archived: true })
   })
@@ -374,6 +423,12 @@ export interface ArchiveProjectDeps {
   readonly minio: MinioSettings
   /** **已取出的**句柄（`Deps.pg()` 的返回值），不是那个闭包——本函数假定调用方已判完库配置。 */
   readonly pg: ReturnType<OpenhivePg.Interface["pg"]>
+  // 【保留的定制 · 同步上游时不要丢】027 个人记忆：可选归档前检查点接缝；缺省走 `defaultPreArchiveCheckpoint`。
+  readonly preArchiveCheckpoint?: PreArchiveCheckpoint
+  // 【保留的定制 · 同步上游时不要丢】027 个人记忆：会话状态存储句柄（灌给归档前检查点）。
+  readonly sessions?: SessionStateStore
+  // 【保留的定制 · 同步上游时不要丢】027 个人记忆：取连接钩子（会话状态按成员路由）。
+  readonly routing?: DatabaseConnectionRouting.Interface
 }
 
 /**
@@ -402,6 +457,44 @@ export async function archiveProject(deps: ArchiveProjectDeps, projectId: string
     if (!User.isSafePathSegment(member.userId)) {
       throw new Error(`项目 ${projectId} 的成员 id 不是合法路径段：${JSON.stringify(member.userId)}`)
     }
+  }
+
+  // 【保留的定制 · 同步上游时不要丢】027 个人记忆：归档前有界检查点非阻塞投递一次；
+  // 同步前缀立即执行（保序：members → checkpoint → upload/release/mark），返回 Promise 时不 await，
+  // 失败/超时（含异步拒绝）只记固定字段日志，绝不阻塞或阻断归档。
+  const checkpoint =
+    deps.preArchiveCheckpoint ??
+    (deps.sessions !== undefined
+      ? createPreArchiveCheckpoint({
+          sessions: deps.sessions,
+          ...(deps.routing !== undefined ? { routing: deps.routing } : {}),
+          pg: () => deps.pg,
+        })
+      : defaultPreArchiveCheckpoint)
+  const onCheckpointError = (error: unknown): void => {
+    console.warn("[personal-memory] 归档前检查点失败，继续归档", {
+      project_id: projectId,
+      error_code: errorCodeOf(error) ?? "failed",
+    })
+  }
+  try {
+    const result = checkpoint({
+      projectId,
+      members: members.map((member) => ({ userId: member.userId })),
+      root: deps.root,
+      ...(deps.sessions !== undefined ? { sessions: deps.sessions } : {}),
+      ...(deps.routing !== undefined ? { routing: deps.routing } : {}),
+      pg: () => deps.pg,
+    })
+    if (
+      typeof result === "object" &&
+      result !== null &&
+      typeof (result as { readonly then?: unknown }).then === "function"
+    ) {
+      void Promise.resolve(result).catch(onCheckpointError)
+    }
+  } catch (error) {
+    onCheckpointError(error)
   }
 
   const targets = members.map((member) => ({

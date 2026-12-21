@@ -11,7 +11,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { migrate } from "./migrate"
-import { listAuditEvents, recordAuditEvent, type AuditEventInput } from "./audit"
+import { AUDIT_ACTIONS, listAuditEvents, recordAuditEvent, type AuditEventInput } from "./audit"
 import { startProductionDb, type ProductionDb } from "./test-support"
 
 let pg: ProductionDb
@@ -36,6 +36,38 @@ const 一条 = (overrides: Partial<AuditEventInput> = {}): AuditEventInput => ({
   detail: { policeNo: "930012" },
   occurredAt: 1_700_000_000,
   ...overrides,
+})
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】027 · 个人记忆审计动作闭集（C-AUDIT-1 / FR-022）。
+ *
+ * 前端动作筛选下拉直接读 `AUDIT_ACTIONS`；MVP 只追加 7 个动作，第二期（管理员查看 / 提升）
+ * 只在源码注释中预留，**不得**进入闭集。
+ */
+describe("personal_memory 审计动作闭集", () => {
+  test("追加 C-AUDIT-1 的 7 个动作且顺序固定", () => {
+    const actions = (AUDIT_ACTIONS as readonly string[]).filter((action) => action.startsWith("personal_memory."))
+    expect(actions).toEqual([
+      "personal_memory.propose",
+      "personal_memory.confirm",
+      "personal_memory.reject",
+      "personal_memory.create",
+      "personal_memory.update",
+      "personal_memory.disable",
+      "personal_memory.delete",
+    ])
+  })
+
+  test("第二期预留动作不入闭集", () => {
+    for (const reserved of [
+      "personal_memory.admin_view",
+      "personal_memory.promote_request",
+      "personal_memory.promote_approved",
+      "personal_memory.promote_rejected",
+    ]) {
+      expect(AUDIT_ACTIONS as readonly string[]).not.toContain(reserved)
+    }
+  })
 })
 
 describe("写", () => {

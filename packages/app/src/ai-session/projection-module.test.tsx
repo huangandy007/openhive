@@ -31,7 +31,7 @@ const 场景 = () => {
   return (
     <>
       <div data-slot="projection-module">{投影() ?? "无"}</div>
-      <For each={["project", "fund-analysis", "ai-assets", "cdr-analysis"]}>
+      <For each={["project", "fund-analysis", "ai-assets", "cdr-analysis", "personal-memory"]}>
         {(module) => (
           <button data-slot="switch" data-module={module} onClick={() => center.switchModule(module)}>
             {module}
@@ -90,6 +90,24 @@ describe("右栏投影模块", () => {
     expect(投影(host)).toBe("fund-analysis")
 
     // 离开 AI 资产后照旧跟着业务模块走——「停住」不是「从此冻死」。
+    切换(host, "cdr-analysis")
+    expect(投影(host)).toBe("cdr-analysis")
+  })
+
+  test("进入个人记忆 ⇒ 投影停在进入前的业务模块，离开后恢复（027 T009）", () => {
+    const host = mount(() => (
+      <CenterTabsProvider initialModule="project">
+        <ProjectionModuleProvider>
+          <场景 />
+        </ProjectionModuleProvider>
+      </CenterTabsProvider>
+    ))
+
+    切换(host, "fund-analysis")
+    切换(host, "personal-memory")
+
+    expect(投影(host)).toBe("fund-analysis")
+
     切换(host, "cdr-analysis")
     expect(投影(host)).toBe("cdr-analysis")
   })

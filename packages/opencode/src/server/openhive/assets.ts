@@ -90,6 +90,7 @@ import { DIRECTORY_META_KEY, resolveSourceDirectory, sandboxDirectoryOf } from "
 import {
   MissingSourceDirectoryError,
   assetsRoot,
+  draftDirectory,
   iterationWorkspaceDirectory,
 } from "@opencode-ai/asset-service/storage"
 import { grantsFor } from "@opencode-ai/auth/rbac"
@@ -110,6 +111,8 @@ import { rowsOf } from "@opencode-ai/auth/migrate"
 import { nowSeconds } from "@opencode-ai/auth/time"
 import { dataRoot } from "@opencode-ai/core/database/router"
 import { User } from "@opencode-ai/core/user"
+import { RESERVED_SKILL_NAMES } from "@opencode-ai/core/skill/reserved"
+import { ConfigMarkdown } from "@/config/markdown"
 import { sql } from "drizzle-orm"
 import { Effect, Option, Result } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
@@ -181,8 +184,9 @@ function ok(value: unknown, status = 200) {
   return HttpServerResponse.jsonUnsafe(value, { status })
 }
 
-function fail(status: number, message: string) {
-  return HttpServerResponse.jsonUnsafe({ error: message }, { status })
+function fail(status: number, message: string, code?: string) {
+  // 【保留的定制 · 同步上游时不要丢】027 · 可选业务错误码（如 `reserved_name`，C-SKILL-1）。
+  return HttpServerResponse.jsonUnsafe({ error: message, ...(code === undefined ? {} : { code }) }, { status })
 }
 
 function unauthorized() {
@@ -321,6 +325,23 @@ function handleList(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】027 · 保留名检查（C-SKILL-1 / FR-010）。
+ *
+ * 草稿创建与提交审核**共用这一份**（`#002-06`）：读目录里 SKILL.md frontmatter 的 `name`，
+ * 命中系统保留名（`RESERVED_SKILL_NAMES`）就返回 `400 reserved_name`；调用方必须在复制 /
+ * 状态流转之前调用，且拿到返回值就短路。读不到 / 解析失败返回 `undefined`，保持既有路径，
+ * 不在这里新增误拒。
+ */
+function 保留名拒绝(目录: string) {
+  return Effect.promise(async () => {
+    const md = await ConfigMarkdown.parse(join(目录, "SKILL.md")).catch(() => undefined)
+    const name: unknown = md?.data["name"]
+    if (typeof name !== "string" || !RESERVED_SKILL_NAMES.includes(name)) return undefined
+    return fail(BAD_REQUEST, "该名称为系统保留，不能作为资产", "reserved_name")
+  })
 }
 
 function 读取体(request: HttpServerRequest.HttpServerRequest) {
@@ -510,6 +531,11 @@ function handleCreateDraft(request: HttpServerRequest.HttpServerRequest, deps: D
     if (!(yield* 真身在目录内(项目目录, 源))) {
       return fail(FORBIDDEN, "源目录必须在项目目录之内")
     }
+
+    // 【保留的定制 · 同步上游时不要丢】027 · 保留名拦截（C-SKILL-1 / FR-010）：
+    // 排在复制之前——拒绝时 `<资产根>/draft` 与资产表都零新增。
+    const 保留 = yield* 保留名拒绝(源)
+    if (保留 !== undefined) return 保留
 
     const 部门 = yield* 取部门(deps, userId)
     const 结果 = yield* Effect.result(
@@ -944,12 +970,18 @@ function handleSubmit(deps: Deps) {
       return 失败(new AssetTransitionError("unsupported_asset_type", `该接口只提交 skill / mcp：${assetId}`))
     }
 
+    // 【保留的定制 · 同步上游时不要丢】027 · 保留名拦截（C-SKILL-1 / FR-010）：
+    // 提交只认 `<资产根>/draft/<id>`；排在流转之前——拒绝时库内状态/版本与 pending 都不动。
+    const root = assetsRoot(process.env)
+    const 保留 = yield* 保留名拒绝(draftDirectory(root, assetId))
+    if (保留 !== undefined) return 保留
+
     const 结果 = yield* Effect.result(
       Effect.tryPromise({
         try: () =>
           transitionAsset({
             db: deps.pg(),
-            root: assetsRoot(process.env),
+            root,
             assetId,
             action: "submit_review",
             viewer,

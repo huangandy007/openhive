@@ -16,6 +16,13 @@ import { WebFetchTool } from "./webfetch"
 import { WriteTool } from "./write"
 import { InvalidTool } from "./invalid"
 import { SkillTool } from "./skill"
+// 【保留的定制 · 同步上游时不要丢】027 个人记忆四个内置工具（C-TOOL-0..5 / FR-030..034、FR-047）
+import {
+  MemoryGetTool,
+  MemoryProposeTool,
+  MemorySearchTool,
+  WorkFootprintSummaryTool,
+} from "./personal-memory"
 import * as Tool from "./tool"
 import { Config } from "@/config/config"
 import { type ToolContext as PluginToolContext, type ToolDefinition } from "@opencode-ai/plugin"
@@ -114,6 +121,11 @@ const layer = Layer.effect(
     const greptool = yield* GrepTool
     const patchtool = yield* ApplyPatchTool
     const skilltool = yield* SkillTool
+    // 【保留的定制 · 同步上游时不要丢】027 个人记忆四个内置工具
+    const memorySearch = yield* MemorySearchTool
+    const memoryGet = yield* MemoryGetTool
+    const memoryPropose = yield* MemoryProposeTool
+    const workFootprintSummary = yield* WorkFootprintSummaryTool
     const agent = yield* Agent.Service
     const codeMode = flags.experimentalCodeMode ? yield* Effect.promise(() => import("./code-mode")) : undefined
     const codeModeTool = codeMode ? yield* codeMode.CodeModeTool : undefined
@@ -223,6 +235,11 @@ const layer = Layer.effect(
           question: Tool.init(question),
           lsp: Tool.init(lsptool),
           plan: Tool.init(plan),
+          // 【保留的定制 · 同步上游时不要丢】027 个人记忆四个内置工具
+          memorySearch: Tool.init(memorySearch),
+          memoryGet: Tool.init(memoryGet),
+          memoryPropose: Tool.init(memoryPropose),
+          workFootprintSummary: Tool.init(workFootprintSummary),
           ...(codeModeTool ? { execute: Tool.init(codeModeTool) } : {}),
         })
 
@@ -243,6 +260,11 @@ const layer = Layer.effect(
             tool.search,
             tool.skill,
             tool.patch,
+            // 【保留的定制 · 同步上游时不要丢】027 个人记忆四个内置工具：本人自助、默认可见，不新增 RBAC 资源
+            tool.memorySearch,
+            tool.memoryGet,
+            tool.memoryPropose,
+            tool.workFootprintSummary,
             ...(tool.execute ? [tool.execute] : []),
             ...(flags.experimentalLspTool ? [tool.lsp] : []),
             ...(flags.experimentalPlanMode && flags.client === "cli" ? [tool.plan] : []),

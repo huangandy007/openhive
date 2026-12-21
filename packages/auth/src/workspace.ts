@@ -108,3 +108,18 @@ export async function createWorkspace(root: string, userId: string): Promise<str
 export function projectDirectory(root: string, userId: string, projectId: string): string {
   return join(root, userId, projectId)
 }
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】027 · 个人记忆目录的唯一出处（C-STORAGE-1 / data-model §1）。
+ *
+ * 布局是 `{root}/{userId}/.openhive/personal-memory`：与项目目录并列、不归属任何项目，
+ * 因此不随项目归档移动；账号整用户归档移动 `{root}/{userId}` 时它自然跟着走。
+ *
+ * `userId` 是隔离边界，先过与 `createWorkspace` 同一份判据（`assertSafeUserId`）再拼路径：
+ * 所有平台入口（工具、注入、HTTP、导入导出）都只经此函数取目录，抄第二份拼法就会漂，
+ * 而 `../` 拼进路径会越出用户沙箱。
+ */
+export function personalMemoryDirectory(root: string, userId: string): string {
+  assertSafeUserId(userId, "读写个人记忆")
+  return join(root, userId, ".openhive", "personal-memory")
+}

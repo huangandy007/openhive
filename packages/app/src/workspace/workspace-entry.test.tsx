@@ -43,7 +43,9 @@ import { setProjectMembers } from "@/project/project-members"
 import { type NewProjectInput, type ProjectEntry } from "@/project/project-panel"
 import { ToastRegion } from "@/utils/toast"
 import { setCurrentUser } from "./current-user"
-import { WorkspaceEntry } from "./workspace-entry"
+import { WorkspaceEntry, type WorkspaceMemoryActions } from "./workspace-entry"
+import { createMemoryApi, type MemoryApi, type MemoryFetch } from "@/personal-memory/memory-api"
+import type { PreferencesApi } from "@/ai-assets/preferences-api"
 
 /**
  * **夹具：把文档挂到一个 http 源上。** 本文件只有末尾那一节（cookie）需要它。
@@ -6596,6 +6598,604 @@ describe("AI 资产工作台（009 T005）", () => {
 })
 
 /**
+ * 个人记忆工作台（027 T009 / C-UI-1 / C-UI-2）。
+ *
+ * 入口信号由入口层（layout-new.tsx）持有：置真 → 经 prop 传进 `WorkspaceEntry`
+ * → `WorkspaceBody` 的 `createEffect` 调 `center.switchModule("personal-memory")` 并回调清信号。
+ * 这里用同一个契约的宿主替身驱动，钉住「只切一次 + 清信号 + 三段式分派 + 左栏常显」。
+ */
+function 记忆宿主(props: { right?: () => JSX.Element; memoryApi?: MemoryApi }) {
+  const [打开, set打开] = createSignal(false)
+  const [待确认, set待确认] = createSignal(false)
+  const [清除次数, set清除次数] = createSignal(0)
+  const [定位条目, set定位条目] = createSignal<string | null>(null)
+  return (
+    <>
+      <button type="button" data-slot="open-memory" onClick={() => set打开(true)}>
+        打开记忆
+      </button>
+      <button
+        type="button"
+        data-slot="open-memory-pending"
+        onClick={() => {
+          // 先置目标区再打开：Solid 的 effect 同步跑，顺序反了会先消费「打开」那一下。
+          set待确认(true)
+          set打开(true)
+        }}
+      >
+        打开记忆待确认
+      </button>
+      <button
+        type="button"
+        data-slot="open-memory-entry"
+        onClick={() => {
+          set定位条目("pm_exp_focus")
+          set打开(true)
+        }}
+      >
+        查看记忆条目
+      </button>
+      <div data-slot="memory-open-state">{打开() ? "true" : "false"}</div>
+      <div data-slot="memory-pending-state">{待确认() ? "true" : "false"}</div>
+      <div data-slot="memory-clear-count">{清除次数()}</div>
+      <div data-slot="memory-entry-state">{定位条目() ?? "none"}</div>
+      <WorkspaceEntry
+        right={props.right}
+        memoryApi={props.memoryApi}
+        openMemory={打开()}
+        openMemoryPending={待确认()}
+        openMemoryEntry={定位条目()}
+        onMemoryPendingOpened={() => set待确认(false)}
+        onMemoryEntryOpened={() => set定位条目(null)}
+        onMemoryOpened={() => {
+          set清除次数((n) => n + 1)
+          set打开(false)
+        }}
+      >
+        <div data-slot="center-content">中栏内容</div>
+      </WorkspaceEntry>
+    </>
+  )
+}
+
+describe("个人记忆工作台（027 T009）", () => {
+  beforeEach(() => setCurrentUser({ name: "张三", policeId: "020601" }))
+  afterEach(() => setCurrentUser(undefined))
+
+  const 点开记忆 = (host: HTMLElement) => {
+    const 按钮 = host.querySelector<HTMLElement>("[data-slot='open-memory']")
+    if (!按钮) throw new Error("测试宿主少了「打开记忆」按钮")
+    按钮.click()
+  }
+
+  test("信号置真 ⇒ 切到 personal-memory 并清信号；左 MemoryNav / 中 PersonalMemoryCenter / 右 props.right 原样；左栏常显", () => {
+    const host = mount(() => (
+      <记忆宿主 right={() => <div data-slot="session-right">右栏会话</div>} />
+    ))
+
+    // 进门停在项目管理：左栏是项目侧栏，记忆视图还没出现。
+    expect(左栏开着(host)).toBe(true)
+    expect(不存在(host, "[data-slot='memory-nav']")).toBe(true)
+
+    点开记忆(host)
+
+    // 清信号：只触发一次，宿主收到的状态已复位。
+    expect(text(host, "memory-open-state")).toBe("false")
+    expect(text(host, "memory-clear-count")).toBe("1")
+
+    // 三段式：左栏 MemoryNav、中栏 PersonalMemoryCenter、右栏 props.right?.() 原样。
+    expect(host.querySelector("[data-slot='memory-nav']") !== null).toBe(true)
+    expect(host.querySelector("[data-slot='memory-center']") !== null).toBe(true)
+    expect(text(host, "memory-center-title")).toBe("我的记忆")
+    expect(text(host, "session-right")).toBe("右栏会话")
+    expect(不存在(host, "[data-component='project-sidebar']")).toBe(true)
+    expect(不存在(host, "[data-slot='center-content']")).toBe(true)
+
+    // 左栏在该视图常显；「项目管理」开关不高亮（那颗只代表项目左栏）。
+    expect(host.querySelector("[data-slot='three-pane-left']") !== null).toBe(true)
+    expect(左栏开着(host)).toBe(false)
+
+    // 左栏必需 props 已接：本人姓名副标题、分段可切换。
+    expect(text(host, "memory-nav-subtitle")).toBe("跨项目 · 仅张三自己可见")
+    const 资料段 = [...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']")].find(
+      (el) => el.getAttribute("data-segment") === "memory",
+    )
+    expect(资料段?.getAttribute("aria-pressed")).toBe("false")
+    资料段!.click()
+    expect(资料段?.getAttribute("aria-pressed")).toBe("true")
+
+    // 切回项目管理：中栏注入页面照旧可用（分派不破坏原有视图）。
+    入口(host, "项目管理").click()
+    expect(text(host, "center-content")).toBe("中栏内容")
+  })
+
+  test("只触发一次 switchModule：清信号后再切别的模块不会被拽回记忆视图；再次置真可重新进入", () => {
+    const host = mount(() => <记忆宿主 />)
+
+    点开记忆(host)
+    expect(text(host, "memory-clear-count")).toBe("1")
+
+    // 手动切到业务模块：若 effect 没有真的清信号/挡住重跑，这里会被再切回 personal-memory。
+    入口(host, "资金分析").click()
+
+    expect(currentModule(host)).toBe("资金分析")
+    expect(不存在(host, "[data-slot='memory-center']")).toBe(true)
+    expect(text(host, "memory-clear-count")).toBe("1")
+
+    // 再次点「我的记忆」入口：开关可重复用，第二次也能进入、也只清一次。
+    点开记忆(host)
+    expect(host.querySelector("[data-slot='memory-center']") !== null).toBe(true)
+    expect(text(host, "memory-clear-count")).toBe("2")
+    expect(text(host, "memory-open-state")).toBe("false")
+  })
+
+  test("提醒入口跳「待确认」：openMemoryPending 触发切模块并选中待确认区，清信号后不重复触发", () => {
+    const host = mount(() => <记忆宿主 />)
+    const 待确认按钮 = () =>
+      host.querySelector<HTMLElement>("[data-slot='open-memory-pending']")
+    expect(待确认按钮() !== null).toBe(true)
+    expect(text(host, "memory-pending-state")).toBe("false")
+
+    待确认按钮()!.click()
+
+    expect(host.querySelector("[data-slot='memory-center']") !== null).toBe(true)
+    expect(text(host, "memory-pending-state")).toBe("false")
+    const 待确认区 = host.querySelector<HTMLElement>("[data-slot='memory-nav-pending']")
+    expect(待确认区 !== null).toBe(true)
+    expect(待确认区!.getAttribute("aria-current")).toBe("true")
+
+    // 用户随后切到别的模块：不得被一次性信号拽回个人记忆。
+    入口(host, "资金分析").click()
+    expect(text(host, "memory-clear-count")).toBe("1")
+    expect(不存在(host, "[data-slot='memory-center']")).toBe(true)
+  })
+})
+
+/**
+ * 个人记忆数据接线（027 T009b / C-UI-2 / C-UI-9）。
+ *
+ * 通过 `memoryApi` 注入缝传入 `createMemoryApi(替身 send)`：真实走客户端三态解析与控制器，
+ * 但不触网络。钉住「页面不再是默认空态」「读取失败不显示 0」「左栏＋与卡片操作接到控制器」。
+ */
+describe("个人记忆数据接线（027 T009b）", () => {
+  beforeEach(() => setCurrentUser({ name: "张三", policeId: "020601" }))
+  afterEach(() => setCurrentUser(undefined))
+
+  const 概览响应 = (over: Record<string, unknown> = {}) => ({
+    ok: true,
+    state: "ok",
+    usage: {
+      rules_chars: 1200,
+      rules_count: 12,
+      rules_budget_chars: 1500,
+      rules_budget_count: 30,
+      truncated_count: 2,
+      scope_distribution: { global: 8, scenario: 3, project: 1 },
+    },
+    pending_count: 5,
+    deferred_count: 1,
+    conflict_open_count: 2,
+    duplicate_title_count: 4,
+    overdue_review_count: 1,
+    first_remember_explained: false,
+    search_budget: { limit: 6000 },
+    ...over,
+  })
+
+  const 卡片响应 = (over: Record<string, unknown> = {}) => ({
+    id: "pm_1",
+    kind: "iron_rule",
+    kind_label: "铁律",
+    scope: "global",
+    status: "active",
+    title: "数字必须标注来源",
+    excerpt: "引用金额时写明来源文件与页码。",
+    updated_at: "2026-12-20T10:00:00.000Z",
+    review_at: null,
+    overdue: false,
+    source_type: "conversation",
+    source_label: "来自会话『周例会』· 2026-12-20",
+    usage_count: 3,
+    loaded: true,
+    supersedes: null,
+    superseded_by: null,
+    ...over,
+  })
+
+  const 详情响应 = (over: Record<string, unknown> = {}) => ({
+    id: "pm_1",
+    kind: "iron_rule",
+    kind_label: "铁律",
+    scope: "global",
+    status: "active",
+    title: "数字必须标注来源",
+    body: "引用金额时写明来源文件与页码。",
+    source: { type: "conversation", label: "来自会话『周例会』· 2026-12-20" },
+    confirmed_at: "2026-12-20T10:00:00.000Z",
+    created_at: "2026-12-20T09:00:00.000Z",
+    updated_at: "2026-12-20T10:00:00.000Z",
+    review_at: null,
+    supersedes: null,
+    superseded_by: null,
+    confidence: "CONFIRMED",
+    usage_count: 3,
+    archive_meta: null,
+    ...over,
+  })
+
+  const 列表响应 = (entries: readonly unknown[]) => ({ ok: true, entries, total: entries.length })
+
+  const json = (value: unknown, status = 200): Response =>
+    new Response(JSON.stringify(value), {
+      status,
+      headers: { "content-type": "application/json" },
+    })
+
+  interface 请求记录 {
+    readonly url: string
+    readonly method: string
+    readonly body: unknown
+  }
+
+  const 是记录 = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value)
+
+  function 造替身(应答: (记录: 请求记录) => Response) {
+    const calls: 请求记录[] = []
+    const send: MemoryFetch = async (input, init) => {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined
+      const 记录: 请求记录 = { url: input, method: init?.method ?? "GET", body }
+      calls.push(记录)
+      return 应答(记录)
+    }
+    return { send, calls }
+  }
+
+  const 点开记忆 = (host: HTMLElement) => {
+    const 按钮 = host.querySelector<HTMLButtonElement>("[data-slot='open-memory']")
+    if (!按钮) throw new Error("测试宿主少了「打开记忆」按钮")
+    按钮.click()
+  }
+
+  async function 等待(条件: () => boolean, 上限 = 200) {
+    for (let i = 0; i < 上限; i += 1) {
+      if (条件()) return
+      await Promise.resolve()
+    }
+    throw new Error("等待界面更新超时")
+  }
+
+  const 填输入 = (元素: HTMLInputElement | HTMLTextAreaElement, 值: string) => {
+    元素.value = 值
+    元素.dispatchEvent(new Event("input", { bubbles: true }))
+  }
+
+  test("首载后左栏计数/徽标/用量与中栏卡片/统计来自接口；切「资料类」筛选出对应条目", async () => {
+    const { send, calls } = 造替身(({ url }) => {
+      if (url === "/openhive/personal-memory/overview") return json(概览响应())
+      if (url === "/openhive/personal-memory/entries?include_truncated=true") {
+        return json(
+          列表响应([
+            卡片响应(),
+            卡片响应({
+              id: "pm_2",
+              kind: "experience",
+              kind_label: "经验",
+              title: "先列提纲后写报告",
+              excerpt: "写长文前先列提纲。",
+            }),
+          ]),
+        )
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${url}` }, 404)
+    })
+    const host = mount(() => <记忆宿主 memoryApi={createMemoryApi(send)} />)
+
+    点开记忆(host)
+    await 等待(() => text(host, "memory-center-usage-line") === "1200 / 1500 字 · 12 / 30 条")
+
+    // 左栏：待确认徽标、分类计数、常驻用量与合并提示
+    expect(text(host, "memory-nav-pending-badge")).toBe("5")
+    expect(text(host, "memory-nav-usage-chars")).toBe("1200 / 1500 字")
+    expect(text(host, "memory-nav-usage-count")).toBe("12 / 30 条")
+    expect(text(host, "memory-nav-merge-hint")).toBe("建议合并 4 条")
+    const 计数 = (kind: string) =>
+      host
+        .querySelector(`[data-slot='memory-nav-kind'][data-kind='${kind}'] [data-slot='memory-nav-kind-count']`)
+        ?.textContent?.trim()
+    expect(计数("iron_rule")).toBe("1")
+    expect(计数("experience")).toBe("1")
+    expect(计数("knowledge")).toBe("0")
+
+    // 中栏：默认规矩类只显示常驻条目；统计取概览
+    expect(text(host, "memory-center-stat-pending")).toBe("待确认 5")
+    expect(text(host, "memory-center-stat-conflict")).toBe("重复 / 冲突 6")
+    expect(text(host, "memory-center-stat-overdue")).toBe("超期未复核 1")
+    expect(text(host, "memory-center-stat-scope")).toBe("作用域分布：全局 8 · 场景 3 · 项目 1")
+    expect(text(host, "memory-center-section-rules-title")).toBe("规矩类 · 常驻 1")
+    expect(text(host, "memory-center-section-library-title")).toBe("资料类 · 按需检索 0")
+    expect(host.querySelectorAll("[data-slot='memory-card']").length).toBe(1)
+    expect(host.querySelector("[data-slot='memory-card-title']")?.textContent?.trim()).toBe(
+      "数字必须标注来源",
+    )
+    expect(不存在(host, "[data-slot='memory-center-empty']")).toBe(true)
+    // 首载并行请求概览与条目（带 include_truncated）
+    expect(calls.map((call) => call.url).sort()).toEqual([
+      "/openhive/personal-memory/entries?include_truncated=true",
+      "/openhive/personal-memory/overview",
+    ])
+
+    // 切到资料类：中栏改为只显示资料类条目
+    const 资料段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "memory")
+    expect(资料段 !== undefined).toBe(true)
+    资料段!.click()
+    await 等待(
+      () =>
+        host.querySelector("[data-slot='memory-card-title']")?.textContent?.trim() ===
+        "先列提纲后写报告",
+    )
+    expect(text(host, "memory-center-section-rules-title")).toBe("规矩类 · 常驻 0")
+    expect(text(host, "memory-center-section-library-title")).toBe("资料类 · 按需检索 1")
+  })
+
+  test("读取失败：左栏与中栏都显示「读取失败」，不出现 0 / 空状态 / 徽标 / 用量 / 卡片", async () => {
+    const { send, calls } = 造替身(({ url }) => {
+      if (url === "/openhive/personal-memory/overview") {
+        return json({ ok: false, code: "read_failed", error: "读取失败" }, 500)
+      }
+      if (url === "/openhive/personal-memory/entries?include_truncated=true") {
+        return json(列表响应([卡片响应()]))
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${url}` }, 404)
+    })
+    const host = mount(() => <记忆宿主 memoryApi={createMemoryApi(send)} />)
+
+    点开记忆(host)
+    await 等待(() => text(host, "memory-center-read-failed") === "读取失败")
+
+    expect(text(host, "memory-nav-read-failed")).toBe("读取失败")
+    expect(text(host, "memory-center-read-failed")).toBe("读取失败")
+    expect(不存在(host, "[data-slot='memory-center-loading']")).toBe(true)
+    // 失败即清空：不显示 0 计数、徽标、用量、空状态或卡片
+    expect(不存在(host, "[data-slot='memory-nav-pending-badge']")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-nav-kind-count']")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-nav-usage']")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-center-empty']")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-center-usage']")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-center-stats']")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-card']")).toBe(true)
+    expect((host.textContent ?? "").includes("0 /")).toBe(false)
+    expect((host.textContent ?? "").includes("待确认 0")).toBe(false)
+    expect((host.textContent ?? "").includes("0 条")).toBe(false)
+    // 读失败前仍并行发出了 entries 请求
+    expect(calls.length).toBe(2)
+  })
+
+  test("左栏「＋」打开中栏新增表单；填写保存走 POST 并刷新出卡片", async () => {
+    let 条目集 = [卡片响应()]
+    const { send, calls } = 造替身(({ url, method, body }) => {
+      if (url === "/openhive/personal-memory/overview") return json(概览响应())
+      if (url === "/openhive/personal-memory/entries?include_truncated=true") {
+        return json(列表响应(条目集))
+      }
+      if (url === "/openhive/personal-memory/entries" && method === "POST") {
+        if (!是记录(body)) throw new Error("新增请求体不是 JSON 对象")
+        const 输入 = body
+        条目集 = [
+          ...条目集,
+          卡片响应({
+            id: "pm_new",
+            kind: 输入.kind,
+            kind_label: "我的偏好",
+            title: 输入.title,
+            excerpt: 输入.body,
+          }),
+        ]
+        return json({ ok: true, entry: 详情响应({ id: "pm_new", kind: 输入.kind, title: 输入.title }) }, 201)
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${method} ${url}` }, 404)
+    })
+    const host = mount(() => <记忆宿主 memoryApi={createMemoryApi(send)} />)
+
+    点开记忆(host)
+    await 等待(
+      () =>
+        host.querySelector("[data-slot='memory-card-title']")?.textContent?.trim() ===
+        "数字必须标注来源",
+    )
+
+    const 新增 = host.querySelector<HTMLButtonElement>("[data-slot='memory-nav-add']")
+    expect(新增 !== null).toBe(true)
+    新增!.click()
+    await 等待(() => text(host, "memory-form-title-heading") === "新增记忆")
+
+    const 标题 = host.querySelector<HTMLInputElement>("[data-slot='memory-form-title']")
+    const 正文 = host.querySelector<HTMLTextAreaElement>("[data-slot='memory-form-body']")
+    expect(标题 !== null).toBe(true)
+    expect(正文 !== null).toBe(true)
+    填输入(标题!, "结论先行")
+    填输入(正文!, "先给结论，再给依据。")
+    const 提交按钮 = host.querySelector<HTMLButtonElement>("[data-slot='memory-form-submit']")!
+    提交按钮.click()
+
+    await 等待(() => {
+      const 标题们 = [...host.querySelectorAll("[data-slot='memory-card-title']")].map(
+        (el) => el.textContent?.trim() ?? "",
+      )
+      return 标题们.includes("结论先行") && text(host, "memory-form") === undefined
+    })
+
+    const 写请求 = calls.filter(
+      (call) => call.url === "/openhive/personal-memory/entries" && call.method === "POST",
+    )
+    expect(写请求.length).toBe(1)
+    expect(写请求[0]?.body).toEqual({
+      kind: "preference",
+      scope: "global",
+      title: "结论先行",
+      body: "先给结论，再给依据。",
+      review_at: null,
+    })
+  })
+
+  test("卡片「编辑」先取详情再开独立表单；保存带 expected_updated_at，成功后关闭并刷新", async () => {
+    let 条目集 = [卡片响应()]
+    const { send, calls } = 造替身(({ url, method, body }) => {
+      if (url === "/openhive/personal-memory/overview") return json(概览响应())
+      if (url === "/openhive/personal-memory/entries?include_truncated=true") {
+        return json(列表响应(条目集))
+      }
+      if (url === "/openhive/personal-memory/entries/pm_1" && method === "GET") {
+        return json({ ok: true, entry: 详情响应() })
+      }
+      if (url === "/openhive/personal-memory/entries/pm_1" && method === "PATCH") {
+        if (!是记录(body)) throw new Error("编辑请求体不是 JSON 对象")
+        const 输入 = body
+        条目集 = [卡片响应({ title: 输入.title, excerpt: 输入.body })]
+        return json({ ok: true, entry: 详情响应({ title: 输入.title, body: 输入.body }) })
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${method} ${url}` }, 404)
+    })
+    const host = mount(() => <记忆宿主 memoryApi={createMemoryApi(send)} />)
+
+    点开记忆(host)
+    await 等待(
+      () =>
+        host.querySelector("[data-slot='memory-card-title']")?.textContent?.trim() ===
+        "数字必须标注来源",
+    )
+
+    host.querySelector<HTMLButtonElement>("[data-slot='memory-card-menu-toggle']")!.click()
+    const 编辑 = [
+      ...host.querySelectorAll<HTMLButtonElement>("[data-slot='memory-card-action']"),
+    ].find((el) => el.getAttribute("data-action") === "edit")
+    expect(编辑 !== undefined).toBe(true)
+    编辑!.click()
+    await 等待(() => text(host, "memory-form-title-heading") === "编辑记忆")
+
+    // 独立编辑表单与中栏并存；初始值来自 getEntry 详情
+    expect(不存在(host, "[data-slot='memory-edit-panel']")).toBe(false)
+    expect(host.querySelector("[data-slot='memory-center']") !== null).toBe(true)
+    const 标题 = host.querySelector<HTMLInputElement>("[data-slot='memory-form-title']")
+    const 正文 = host.querySelector<HTMLTextAreaElement>("[data-slot='memory-form-body']")
+    expect(标题?.value).toBe("数字必须标注来源")
+    expect(正文?.value).toBe("引用金额时写明来源文件与页码。")
+    填输入(标题!, "改后标题")
+    host.querySelector<HTMLButtonElement>("[data-slot='memory-form-submit']")!.click()
+
+    await 等待(() => {
+      const 标题们 = [...host.querySelectorAll("[data-slot='memory-card-title']")].map(
+        (el) => el.textContent?.trim() ?? "",
+      )
+      return 标题们.includes("改后标题") && text(host, "memory-form") === undefined
+    })
+    expect(不存在(host, "[data-slot='memory-edit-panel']")).toBe(true)
+
+    const 写请求 = calls.filter(
+      (call) => call.url === "/openhive/personal-memory/entries/pm_1" && call.method === "PATCH",
+    )
+    expect(写请求.length).toBe(1)
+    expect(写请求[0]?.body).toEqual({
+      kind: "iron_rule",
+      scope: "global",
+      title: "改后标题",
+      body: "引用金额时写明来源文件与页码。",
+      review_at: null,
+      expected_updated_at: "2026-12-20T10:00:00.000Z",
+    })
+  })
+
+  test("取详情失败：不打开编辑表单，页面显示服务端错误", async () => {
+    const { send } = 造替身(({ url, method }) => {
+      if (url === "/openhive/personal-memory/overview") return json(概览响应())
+      if (url === "/openhive/personal-memory/entries?include_truncated=true") {
+        return json(列表响应([卡片响应()]))
+      }
+      if (url === "/openhive/personal-memory/entries/pm_1" && method === "GET") {
+        return json({ ok: false, code: "not_found", error: "未找到该记忆" }, 404)
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${method} ${url}` }, 404)
+    })
+    const host = mount(() => <记忆宿主 memoryApi={createMemoryApi(send)} />)
+
+    点开记忆(host)
+    await 等待(
+      () =>
+        host.querySelector("[data-slot='memory-card-title']")?.textContent?.trim() ===
+        "数字必须标注来源",
+    )
+
+    host.querySelector<HTMLButtonElement>("[data-slot='memory-card-menu-toggle']")!.click()
+    const 编辑 = [
+      ...host.querySelectorAll<HTMLButtonElement>("[data-slot='memory-card-action']"),
+    ].find((el) => el.getAttribute("data-action") === "edit")
+    编辑!.click()
+    await 等待(() => text(host, "memory-action-error") === "未找到该记忆")
+
+    expect(不存在(host, "[data-slot='memory-edit-panel']")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-form']")).toBe(true)
+  })
+
+  test("查看条目带 entryId：打开即切到目标分段/类别并高亮该卡片，消费后清信号；切类别清高亮，不泄露内部 id", async () => {
+    const { send } = 造替身(({ url }) => {
+      if (url === "/openhive/personal-memory/overview") return json(概览响应())
+      if (url === "/openhive/personal-memory/entries?include_truncated=true") {
+        return json(
+          列表响应([
+            卡片响应(),
+            卡片响应({
+              id: "pm_exp_focus",
+              kind: "experience",
+              kind_label: "经验",
+              title: "先列提纲后写报告",
+              excerpt: "写长文前先列提纲。",
+            }),
+          ]),
+        )
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${url}` }, 404)
+    })
+    const host = mount(() => <记忆宿主 memoryApi={createMemoryApi(send)} />)
+
+    expect(text(host, "memory-entry-state")).toBe("none")
+    host.querySelector<HTMLButtonElement>("[data-slot='open-memory-entry']")!.click()
+
+    await 等待(
+      () =>
+        host.querySelector<HTMLElement>("[data-slot='memory-card'][data-highlighted='true']") !== null,
+    )
+    // 一次性信号已被消费清掉。
+    expect(text(host, "memory-entry-state")).toBe("none")
+    const 卡片们 = [...host.querySelectorAll<HTMLElement>("[data-slot='memory-card']")]
+    expect(卡片们.length).toBe(1)
+    expect(卡片们[0]!.querySelector("[data-slot='memory-card-title']")?.textContent?.trim()).toBe(
+      "先列提纲后写报告",
+    )
+    expect(卡片们[0]!.getAttribute("data-highlighted")).toBe("true")
+    const 资料段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "memory")
+    expect(资料段?.getAttribute("aria-pressed")).toBe("true")
+    const 经验项 = host.querySelector<HTMLElement>(
+      "[data-slot='memory-nav-kind'][data-kind='experience']",
+    )
+    expect(经验项?.getAttribute("aria-current")).toBe("true")
+    expect((host.textContent ?? "").includes("pm_exp_focus")).toBe(false)
+
+    // 用户主动切类别：焦点/高亮清掉。
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-kind'][data-kind='iron_rule']")!.click()
+    await 等待(
+      () =>
+        host.querySelector("[data-slot='memory-card-title']")?.textContent?.trim() ===
+        "数字必须标注来源",
+    )
+    expect(host.querySelector("[data-slot='memory-card'][data-highlighted='true']") === null).toBe(true)
+  })
+})
+
+/**
  * T017 接线：**进入** AI 资产视图才通知外面拉取，且每次进入都通知。
  *
  * 为什么不是「挂载时拉一次」：用户刚发布完就切过来，挂载时拉的清单里没有它——
@@ -7505,5 +8105,528 @@ describe("首页槽接案件概览（019 T005）", () => {
     expect(currentProject()?.id).toBe("p1")
     expect(projectFiles()).toEqual(["案件信息.md"])
     expect(文件清单请求() - 之前).toBe(0)
+  })
+})
+
+/**
+ * 个人记忆辅助视图接线（027 T017 / C-UI-7/8/9）。
+ *
+ * 钉住「左栏入口 → 中栏挂载/弹窗」真的接进工作台：待确认、工作足迹、体检、整理、导入、导出
+ * 都在 `personal-memory` 视图按入口出现；关闭开关的偏好实例来自注入缝；显式 `memoryActions`
+ * 可覆盖内部动作。
+ */
+describe("个人记忆辅助视图接线（027 T017）", () => {
+  beforeEach(() => setCurrentUser({ name: "张三", policeId: "020601" }))
+  afterEach(() => setCurrentUser(undefined))
+
+  const json = (value: unknown, status = 200): Response =>
+    new Response(JSON.stringify(value), {
+      status,
+      headers: { "content-type": "application/json" },
+    })
+
+  const 辅助宿主 = (props: {
+    memoryApi?: MemoryApi
+    memoryPreferences?: PreferencesApi
+    memoryActions?: WorkspaceMemoryActions
+  }) => {
+    const [打开, set打开] = createSignal(true)
+    return (
+      <WorkspaceEntry
+        memoryApi={props.memoryApi}
+        memoryPreferences={props.memoryPreferences}
+        memoryActions={props.memoryActions}
+        openMemory={打开()}
+        onMemoryOpened={() => set打开(false)}
+      >
+        <div data-slot="center-content">中栏内容</div>
+      </WorkspaceEntry>
+    )
+  }
+
+  interface 记录 {
+    readonly url: string
+    readonly method: string
+    readonly body: unknown
+  }
+
+  function 造接口(覆盖: (记录: 记录) => Response | undefined = () => undefined) {
+    const records: 记录[] = []
+    const send: MemoryFetch = async (input, init) => {
+      const body =
+        typeof init?.body === "string" ? (JSON.parse(init.body) as unknown) : init?.body
+      const 记录: 记录 = { url: input, method: init?.method ?? "GET", body }
+      records.push(记录)
+      const 特殊 = 覆盖(记录)
+      if (特殊 !== undefined) return 特殊
+      if (input === "/openhive/personal-memory/overview") {
+        return json({
+          ok: true,
+          state: "ok",
+          usage: {
+            rules_chars: 1200,
+            rules_count: 12,
+            rules_budget_chars: 1500,
+            rules_budget_count: 30,
+            truncated_count: 0,
+            scope_distribution: { global: 8, scenario: 3, project: 1 },
+          },
+          pending_count: 1,
+          deferred_count: 0,
+          conflict_open_count: 0,
+          duplicate_title_count: 0,
+          overdue_review_count: 0,
+          first_remember_explained: false,
+          search_budget: { limit: 6000 },
+        })
+      }
+      if (input.startsWith("/openhive/personal-memory/entries?")) {
+        return json({ ok: true, entries: [], total: 0 })
+      }
+      if (input === "/openhive/personal-memory/pending") {
+        return json({ ok: true, pending: [], pending_count: 0, tidy_hint: false })
+      }
+      if (input === "/openhive/personal-memory/footprint") {
+        return json({
+          ok: true,
+          enabled: true,
+          summary_line: "4 个项目 · 37 次会话 · 12 份成果",
+          months: [],
+          yearly_rollup: [],
+        })
+      }
+      if (input === "/openhive/personal-memory/tidy/suggest") {
+        return json({ ok: true, suggestions: [] })
+      }
+      if (input === "/openhive/personal-memory/checkup") {
+        return json({ ok: true, checked_count: 3, issues: [] })
+      }
+      return json({ ok: false, code: "not_found", error: `意外请求 ${input}` }, 404)
+    }
+    return { api: createMemoryApi(send), records }
+  }
+
+  test("左栏待确认 / 足迹分段挂载对应辅助视图；足迹关闭开关写注入的偏好并停展示", async () => {
+    const { api, records } = 造接口()
+    const 写过的: string[] = []
+    const 偏好: PreferencesApi = {
+      read: async () => ({}),
+      write: async (key, value) => {
+        写过的.push(`${key}=${value}`)
+        return true
+      },
+    }
+    const host = mount(() => <辅助宿主 memoryApi={api} memoryPreferences={偏好} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-pending']")!.click()
+    await 等到(() => text(host, "memory-pending-empty") === "没有待确认的提议")
+    expect(records.some((r) => r.url === "/openhive/personal-memory/pending")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-center']")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-footprint']")).toBe(true)
+
+    const 足迹段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "footprint")
+    expect(足迹段 !== undefined).toBe(true)
+    足迹段!.click()
+    await 等到(() => text(host, "memory-footprint-summary") !== undefined)
+    expect(text(host, "memory-footprint-summary")).toContain(
+      "工作足迹（近 12 个月）· 4 个项目 · 37 次会话 · 12 份成果 · 自动汇总，不占字数",
+    )
+    expect(不存在(host, "[data-slot='memory-pending']")).toBe(true)
+    expect(records.some((r) => r.url === "/openhive/personal-memory/footprint")).toBe(true)
+
+    host.querySelector<HTMLButtonElement>("[data-slot='memory-footprint-toggle']")!.click()
+    await 等到(() => text(host, "memory-footprint-disabled") !== undefined)
+    expect(写过的).toEqual(["personalMemory.workFootprint=off"])
+    expect(不存在(host, "[data-slot='memory-footprint-bar']")).toBe(true)
+
+    const 规矩段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "rules")
+    expect(规矩段 !== undefined).toBe(true)
+    规矩段!.click()
+    await 等到(() => !不存在(host, "[data-slot='memory-center']"))
+    expect(不存在(host, "[data-slot='memory-footprint']")).toBe(true)
+  })
+
+  test("体检 / 整理入口在中栏挂载对应面板；整理「一键拒绝」收起回到中栏", async () => {
+    const { api, records } = 造接口((记录) => {
+      if (记录.url === "/openhive/personal-memory/tidy/suggest") {
+        return json({
+          ok: true,
+          suggestions: [
+            {
+              id: "tg_001",
+              type: "merge_similar",
+              entry_ids: ["pm_a", "pm_b"],
+              reason: "这两条说法相近，可以合并为一条",
+              proposed_changes: {
+                action: "edit",
+                target_entry_id: "pm_a",
+                title: "合并后的标题",
+                body: "合并后的正文",
+                scope: "global",
+              },
+            },
+          ],
+        })
+      }
+      return undefined
+    })
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-checkup']")!.click()
+    await 等到(() => text(host, "memory-checkup-clear") === "没有发现问题")
+    expect(records.some((r) => r.url === "/openhive/personal-memory/checkup")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-center']")).toBe(true)
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-tidy']")!.click()
+    await 等到(() => text(host, "memory-tidy-type") === "合并近似")
+    expect(records.some((r) => r.url === "/openhive/personal-memory/tidy/suggest")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-checkup']")).toBe(true)
+
+    host.querySelector<HTMLElement>("[data-slot='memory-tidy-reject-all']")!.click()
+    await 等到(() => !不存在(host, "[data-slot='memory-center']"))
+    expect(不存在(host, "[data-slot='memory-tidy-panel']")).toBe(true)
+  })
+
+  test("导入入口：弹窗走校验 → 二次确认 → 提交，成功后刷新概览与列表", async () => {
+    const 摘要 = { entries: 12, rules: 5, memories: 7, pending: 3, archived: 2, conflicts: 1 }
+    const { api, records } = 造接口((记录) => {
+      if (记录.url === "/openhive/personal-memory/import/validate") {
+        return json({
+          ok: true,
+          importId: "imp_batch_001",
+          summary: 摘要,
+          warnings: ["有 1 条旧版本记录会被归档"],
+          expiresAt: "2026-12-21T12:00:00.000Z",
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/import/commit") {
+        return json({
+          ok: true,
+          importId: "imp_batch_001",
+          rollbackId: "rb_20261220_0001",
+          summary: 摘要,
+        })
+      }
+      return undefined
+    })
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+    await 等到(() => records.filter((r) => r.url === "/openhive/personal-memory/overview").length >= 1)
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-import']")!.click()
+    await 等到(() => 页面槽("memory-import-dialog") !== null)
+    expect(文本在页("memory-import-title")).toBe("导入记忆")
+
+    const 输入 = document.body.querySelector<HTMLInputElement>("[data-slot='memory-import-file']")
+    expect(输入 !== null).toBe(true)
+    Object.defineProperty(输入!, "files", {
+      configurable: true,
+      value: [new File(["PK-导出包"], "记忆导出.zip", { type: "application/zip" })],
+    })
+    输入!.dispatchEvent(new Event("change", { bubbles: true }))
+    await 等到(() => 页面槽("memory-import-summary") !== null)
+    expect(文本在页("memory-import-summary")).toContain("条目 12 · 待确认 3 · 归档 2")
+    await 冲一遍()
+    expect(records.some((r) => r.url === "/openhive/personal-memory/import/commit")).toBe(false)
+
+    页面槽("memory-import-confirm")!.click()
+    await 等到(() => 页面槽("memory-import-done") !== null)
+    expect(文本在页("memory-import-rollback")).toBe("回滚点：rb_20261220_0001")
+    await 等到(
+      () => records.filter((r) => r.url === "/openhive/personal-memory/overview").length >= 2,
+    )
+    expect(
+      records.filter((r) => r.url === "/openhive/personal-memory/entries?include_truncated=true")
+        .length >= 2,
+    ).toBe(true)
+  })
+
+  test("导出入口：两个格式入口与说明，点击后取字节并按服务端文件名落盘", async () => {
+    const { api, records } = 造接口((记录) => {
+      if (记录.url === "/openhive/personal-memory/export?format=zip") {
+        return new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
+          status: 200,
+          headers: {
+            "content-type": "application/zip",
+            "content-disposition": 'attachment; filename="personal-memory-u1-20261221.zip"',
+          },
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/export?format=markdown") {
+        return new Response(new TextEncoder().encode("# 我的记忆"), {
+          status: 200,
+          headers: {
+            "content-type": "text/markdown; charset=utf-8",
+            "content-disposition": 'attachment; filename="personal-memory-u1-20261221.md"',
+          },
+        })
+      }
+      return undefined
+    })
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    const 存下来的: Array<{ download: string; href: string }> = []
+    // oxlint-disable-next-line typescript-eslint/unbound-method -- 存回去的就是同一个函数，这里只做替换与还原、不调用它。
+    const 原create = URL.createObjectURL
+    // oxlint-disable-next-line typescript-eslint/unbound-method -- 同上；`click` 靠 `this`，这里只替换。
+    const 原click = HTMLAnchorElement.prototype.click
+    URL.createObjectURL = () => "blob:openhive-test"
+    HTMLAnchorElement.prototype.click = function () {
+      存下来的.push({ href: this.href, download: this.download })
+    }
+    try {
+      host.querySelector<HTMLElement>("[data-slot='memory-nav-export']")!.click()
+      await 等到(() => 页面槽("memory-export-dialog") !== null)
+      expect(文本在页("memory-export-zip")).toBe("导出（压缩包）")
+      expect(文本在页("memory-export-zip-note")).toBe("完整导出包，可再次导入恢复")
+      expect(文本在页("memory-export-markdown")).toBe("导出（阅读版 Markdown）")
+      expect(文本在页("memory-export-markdown-note")).toBe("仅用于阅读，不能重新导入")
+
+      页面槽("memory-export-zip")!.click()
+      await 等到(() => 存下来的.length === 1)
+      expect(存下来的[0]?.download).toBe("personal-memory-u1-20261221.zip")
+      expect(存下来的[0]?.href).toBe("blob:openhive-test")
+
+      页面槽("memory-export-markdown")!.click()
+      await 等到(() => 存下来的.length === 2)
+      expect(存下来的[1]?.download).toBe("personal-memory-u1-20261221.md")
+      expect(records.filter((r) => r.url.startsWith("/openhive/personal-memory/export")).map((r) => r.url)).toEqual([
+        "/openhive/personal-memory/export?format=zip",
+        "/openhive/personal-memory/export?format=markdown",
+      ])
+    } finally {
+      URL.createObjectURL = 原create
+      HTMLAnchorElement.prototype.click = 原click
+    }
+  })
+
+  test("待确认分段下点左栏「＋」：回到中栏并打开新增表单", async () => {
+    const { api } = 造接口()
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-pending']")!.click()
+    await 等到(() => text(host, "memory-pending-empty") === "没有待确认的提议")
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-add']")!.click()
+    await 等到(() => text(host, "memory-form-title-heading") === "新增记忆")
+    expect(text(host, "memory-form-title-heading")).toBe("新增记忆")
+    expect(不存在(host, "[data-slot='memory-pending']")).toBe(true)
+    expect(!不存在(host, "[data-slot='memory-center']")).toBe(true)
+  })
+
+  test("足迹分段下点左栏「＋」：退出足迹并打开新增表单", async () => {
+    const { api } = 造接口()
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    const 足迹段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "footprint")
+    expect(足迹段 !== undefined).toBe(true)
+    足迹段!.click()
+    await 等到(() => text(host, "memory-footprint-summary") !== undefined)
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-add']")!.click()
+    await 等到(() => text(host, "memory-form-title-heading") === "新增记忆")
+    expect(text(host, "memory-form-title-heading")).toBe("新增记忆")
+    expect(不存在(host, "[data-slot='memory-footprint']")).toBe(true)
+    expect(!不存在(host, "[data-slot='memory-center']")).toBe(true)
+    const 规矩段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "rules")
+    expect(规矩段?.getAttribute("aria-pressed")).toBe("true")
+  })
+
+  test("导入提交后已挂载的待确认区重新读取并显示新提议", async () => {
+    const 摘要 = { entries: 12, rules: 5, memories: 7, pending: 3, archived: 2, conflicts: 1 }
+    let 待确认次数 = 0
+    const { api, records } = 造接口((记录) => {
+      if (记录.url === "/openhive/personal-memory/pending") {
+        待确认次数 += 1
+        if (待确认次数 === 1) {
+          return json({ ok: true, pending: [], pending_count: 0, tidy_hint: false })
+        }
+        return json({
+          ok: true,
+          pending: [
+            {
+              id: "pr_after_import_001",
+              action: "create",
+              kind: "preference",
+              kind_label: "我的偏好",
+              kind_reason: "导入后产生的新提议",
+              scope: "global",
+              title: "导入后出现的新提议",
+              body: "导入后的正文",
+              body_excerpt: "导入后的正文",
+              body_truncated: false,
+              source_label: "本人手动新增",
+              applicable_when: "写报告时",
+              not_applicable_when: "闲聊时",
+              confidence: "CONFIRMED",
+              target_entry_id: null,
+              created_at: "2026-12-21T10:00:00.000Z",
+              state: "pending",
+              message_id: null,
+              session_id: null,
+              card_available: true,
+            },
+          ],
+          pending_count: 1,
+          tidy_hint: false,
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/import/validate") {
+        return json({
+          ok: true,
+          importId: "imp_reload_001",
+          summary: 摘要,
+          warnings: [],
+          expiresAt: "2026-12-21T12:00:00.000Z",
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/import/commit") {
+        return json({
+          ok: true,
+          importId: "imp_reload_001",
+          rollbackId: "rb_reload_001",
+          summary: 摘要,
+        })
+      }
+      return undefined
+    })
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-pending']")!.click()
+    await 等到(() => text(host, "memory-pending-empty") === "没有待确认的提议")
+    expect(待确认次数).toBe(1)
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-import']")!.click()
+    await 等到(() => 页面槽("memory-import-dialog") !== null)
+    const 输入 = document.body.querySelector<HTMLInputElement>("[data-slot='memory-import-file']")
+    expect(输入 !== null).toBe(true)
+    Object.defineProperty(输入!, "files", {
+      configurable: true,
+      value: [new File(["PK-导出包"], "记忆导出.zip", { type: "application/zip" })],
+    })
+    输入!.dispatchEvent(new Event("change", { bubbles: true }))
+    await 等到(() => 页面槽("memory-import-summary") !== null)
+    页面槽("memory-import-confirm")!.click()
+    await 等到(() => 页面槽("memory-import-done") !== null)
+
+    await 等到(() => text(host, "memory-confirm-title") === "导入后出现的新提议")
+    expect(text(host, "memory-confirm-title")).toBe("导入后出现的新提议")
+    expect(待确认次数 >= 2).toBe(true)
+    expect(
+      records.filter((r) => r.url === "/openhive/personal-memory/pending").length >= 2,
+    ).toBe(true)
+    expect(!不存在(host, "[data-slot='memory-pending']")).toBe(true)
+  })
+
+  test("导入提交后已挂载的工作足迹重新读取", async () => {
+    const 摘要 = { entries: 12, rules: 5, memories: 7, pending: 3, archived: 2, conflicts: 1 }
+    let 足迹次数 = 0
+    const { api } = 造接口((记录) => {
+      if (记录.url === "/openhive/personal-memory/footprint") {
+        足迹次数 += 1
+        return json({
+          ok: true,
+          enabled: true,
+          summary_line:
+            足迹次数 === 1
+              ? "4 个项目 · 37 次会话 · 12 份成果"
+              : "5 个项目 · 41 次会话 · 15 份成果",
+          months: [],
+          yearly_rollup: [],
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/import/validate") {
+        return json({
+          ok: true,
+          importId: "imp_footprint_001",
+          summary: 摘要,
+          warnings: [],
+          expiresAt: "2026-12-21T12:00:00.000Z",
+        })
+      }
+      if (记录.url === "/openhive/personal-memory/import/commit") {
+        return json({
+          ok: true,
+          importId: "imp_footprint_001",
+          rollbackId: "rb_footprint_001",
+          summary: 摘要,
+        })
+      }
+      return undefined
+    })
+    const host = mount(() => <辅助宿主 memoryApi={api} />)
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    const 足迹段 = [
+      ...host.querySelectorAll<HTMLElement>("[data-slot='memory-nav-segment']"),
+    ].find((el) => el.getAttribute("data-segment") === "footprint")
+    expect(足迹段 !== undefined).toBe(true)
+    足迹段!.click()
+    await 等到(
+      () => text(host, "memory-footprint-summary")?.includes("4 个项目 · 37 次会话 · 12 份成果") === true,
+    )
+    expect(足迹次数).toBe(1)
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-import']")!.click()
+    await 等到(() => 页面槽("memory-import-dialog") !== null)
+    const 输入 = document.body.querySelector<HTMLInputElement>("[data-slot='memory-import-file']")
+    expect(输入 !== null).toBe(true)
+    Object.defineProperty(输入!, "files", {
+      configurable: true,
+      value: [new File(["PK-导出包"], "记忆导出.zip", { type: "application/zip" })],
+    })
+    输入!.dispatchEvent(new Event("change", { bubbles: true }))
+    await 等到(() => 页面槽("memory-import-summary") !== null)
+    页面槽("memory-import-confirm")!.click()
+    await 等到(() => 页面槽("memory-import-done") !== null)
+
+    await 等到(
+      () => text(host, "memory-footprint-summary")?.includes("5 个项目 · 41 次会话 · 15 份成果") === true,
+    )
+    expect(text(host, "memory-footprint-summary")?.includes("5 个项目 · 41 次会话 · 15 份成果")).toBe(true)
+    expect(足迹次数 >= 2).toBe(true)
+    expect(!不存在(host, "[data-slot='memory-footprint']")).toBe(true)
+  })
+
+  test("显式 memoryActions 覆盖内部挂载；未注入 memoryApi 时点击入口不发请求", async () => {
+    const 调用: string[] = []
+    const host = mount(() => (
+      <辅助宿主
+        memoryActions={{
+          onExport: () => 调用.push("export"),
+          onImport: () => 调用.push("import"),
+          onCheckup: () => 调用.push("checkup"),
+          onTidy: () => 调用.push("tidy"),
+        }}
+      />
+    ))
+    await 等到(() => !不存在(host, "[data-slot='memory-nav']"))
+
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-export']")!.click()
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-import']")!.click()
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-checkup']")!.click()
+    host.querySelector<HTMLElement>("[data-slot='memory-nav-tidy']")!.click()
+    await 冲一遍()
+
+    expect(调用).toEqual(["export", "import", "checkup", "tidy"])
+    expect(页面槽("memory-export-dialog") === null).toBe(true)
+    expect(页面槽("memory-import-dialog") === null).toBe(true)
+    expect(不存在(host, "[data-slot='memory-checkup']")).toBe(true)
+    expect(不存在(host, "[data-slot='memory-tidy-panel']")).toBe(true)
+    expect(!不存在(host, "[data-slot='memory-center']")).toBe(true)
   })
 })

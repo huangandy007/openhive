@@ -53,6 +53,7 @@ const 管理员: Identity = { ...民警, name: "李四", policeNo: "010001", isA
 async function 挂上(
   identity?: Identity,
   onOpenGovernance?: () => void,
+  onOpenMemory?: () => void,
 ): Promise<{ host: HTMLElement; 退出次数: () => number }> {
   let 次数 = 0
   const 会话: AuthSession = { identity, signOut: async () => void 次数++ }
@@ -64,7 +65,11 @@ async function 挂上(
       () => (
         <DialogProvider>
           <AuthSessionProvider value={会话}>
-            <TopbarConnected host={host} onOpenGovernance={onOpenGovernance} />
+            <TopbarConnected
+              host={host}
+              onOpenGovernance={onOpenGovernance}
+              onOpenMemory={onOpenMemory}
+            />
           </AuthSessionProvider>
         </DialogProvider>
       ),
@@ -82,13 +87,16 @@ function 展开下拉(host: HTMLElement) {
   用户区.click()
 }
 
+const 项标签 = (el: HTMLElement) =>
+  el.querySelector("[data-slot='topbar-menu-item-label']")?.textContent?.trim() ?? el.textContent?.trim()
+
 const 可见项 = (host: HTMLElement) =>
-  [...host.querySelectorAll<HTMLElement>("[data-slot='topbar-menu-item']")].map((el) => el.textContent?.trim())
+  [...host.querySelectorAll<HTMLElement>("[data-slot='topbar-menu-item']")].map(项标签)
 
 /** 点下拉里某一项（**要求菜单已经开着**）。 */
 function 点项(host: HTMLElement, label: string) {
   const 项 = [...host.querySelectorAll<HTMLElement>("[data-slot='topbar-menu-item']")].find(
-    (el) => el.textContent?.trim() === label,
+    (el) => 项标签(el) === label,
   )
   if (!项) throw new Error(`下拉里没有「${label}」`)
   项.click()
@@ -147,7 +155,7 @@ describe("顶栏接线 · 用户区下拉", () => {
     const { host, 退出次数 } = await 挂上(管理员, () => void 打开次数++)
 
     展开下拉(host)
-    expect(可见项(host)).toEqual(["个人信息", "修改密码", "用户管理", "退出登录"])
+    expect(可见项(host)).toEqual(["我的记忆", "个人信息", "修改密码", "用户管理", "退出登录"])
 
     点项(host, "用户管理")
     await flush()
@@ -163,7 +171,27 @@ describe("顶栏接线 · 用户区下拉", () => {
 
     展开下拉(host)
 
-    expect(可见项(host)).toEqual(["个人信息", "修改密码", "退出登录"])
+    expect(可见项(host)).toEqual(["我的记忆", "个人信息", "修改密码", "退出登录"])
+  })
+
+  test("点「我的记忆」⇒ 调 onOpenMemory，不开弹窗、不退出；顶部带「新」标且其余项无徽标", async () => {
+    let 打开次数 = 0
+    const { host, 退出次数 } = await 挂上(民警, undefined, () => void 打开次数++)
+
+    展开下拉(host)
+    const 项 = [...host.querySelectorAll<HTMLElement>("[data-slot='topbar-menu-item']")]
+    const 记忆项 = 项.find((el) => 项标签(el) === "我的记忆")
+    expect(记忆项?.querySelector("[data-slot='topbar-menu-item-badge']")?.textContent?.trim()).toBe("新")
+    expect(
+      项.filter((el) => el !== 记忆项).some((el) => el.querySelector("[data-slot='topbar-menu-item-badge']") !== null),
+    ).toBe(false)
+
+    点项(host, "我的记忆")
+    await flush()
+
+    expect(打开次数).toBe(1)
+    expect(有("[data-component='dialog']")).toBe(false)
+    expect(退出次数()).toBe(0)
   })
 
   /**

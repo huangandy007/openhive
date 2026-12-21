@@ -18,6 +18,11 @@ describe("工作台视图模块", () => {
     expect(isWorkspaceModule("ai-assets")).toBe(true)
   })
 
+  test("个人记忆是工作台视图（027 T009 / C-UI-2）", () => {
+    expect(workspaceView("personal-memory")).toBe("personal-memory")
+    expect(isWorkspaceModule("personal-memory")).toBe(true)
+  })
+
   test("业务模块与未知模块没有自己的左栏工作台视图", () => {
     for (const 模块 of ["fund-analysis", "cdr-analysis", "ai-session", "settings", "", undefined]) {
       expect(workspaceView(模块)).toBeUndefined()

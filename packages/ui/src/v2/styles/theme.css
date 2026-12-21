@@ -27,6 +27,13 @@
        它是个品牌槽位而不是语义槽位——语义的 `background-bg-inverse` 会随明暗方案漂，
        而这一块**刻意不跟着漂**（§6.2：暗色块不参与换皮，进主界面后固定暖白）。 */
     --v2-brand-login-surface: #0F172A;
+    /* 【保留的定制 · 同步上游时不要丢】── 琥珀色系（027 T009 / C-UI-2 / FR-036）── 个人记忆页新增元素统一用琥珀色。
+       优先复用既有语义槽：这里只立别名、不新造 hex，值指向品牌蜂蜜金与 accent-soft。
+       ⚠️ 与下方 `[data-color-scheme="light"]` 逐字同改，再由生成器写入 `themes/oc-2.json`。 */
+    --v2-brand-amber-light: var(--v2-brand-gold-light);
+    --v2-brand-amber: var(--v2-brand-gold);
+    --v2-brand-amber-deep: var(--v2-brand-gold-deep);
+    --v2-brand-amber-soft: var(--v2-background-bg-accent-soft);
 
     /* ── Background ── */
     --v2-background-bg-base: #FCFCFC;
@@ -286,6 +293,11 @@
     --v2-brand-gold: #D97706;
     --v2-brand-gold-deep: #B45309;
     --v2-brand-login-surface: #0F172A;
+    /* 【保留的定制 · 同步上游时不要丢】琥珀色系别名（027 T009 / C-UI-2）：与 `:root` 逐字相同，复用品牌蜂蜜金与 accent-soft。 */
+    --v2-brand-amber-light: var(--v2-brand-gold-light);
+    --v2-brand-amber: var(--v2-brand-gold);
+    --v2-brand-amber-deep: var(--v2-brand-gold-deep);
+    --v2-brand-amber-soft: var(--v2-background-bg-accent-soft);
 
     --v2-background-bg-base: #FCFCFC;
     --v2-background-bg-deep: var(--v2-grey-100);

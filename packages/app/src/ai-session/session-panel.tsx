@@ -38,6 +38,32 @@ import { SkillDrawer } from "./skill-drawer"
 import { useLanguage } from "@/context/language"
 import type { 案件动作定义 } from "@/project/case-actions"
 import { showToast } from "@/utils/toast"
+// 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4 / C-INJ-7）会话内记忆卡片、冲突卡、生效提示与表单。
+import {
+  APPLY_HINT_PREFERENCE_KEY,
+  MemoryApplyHint,
+  parseMemoryApplyHints,
+  type MemoryApplyHintItem,
+} from "@/personal-memory/memory-apply-hint"
+import { refreshMemoryAlerts } from "@/personal-memory/memory-alert-entry-connected"
+import { ALERT_COPY, CONFIRM_COPY, CONFLICT_COPY } from "@/personal-memory/memory-copy"
+import { MemoryConfirmCard, type MemoryConfirmOutcome } from "@/personal-memory/memory-confirm-card"
+import { MemoryConflictCard, type MemoryConflictOutcome } from "@/personal-memory/memory-conflict-card"
+import { MemoryForm, type MemoryFormScopeOption, type MemoryFormValues } from "@/personal-memory/memory-form"
+import type {
+  ConfirmResult,
+  ConflictChoice,
+  MemoryApi,
+  MemoryConflict,
+  MemoryProposal,
+} from "@/personal-memory/memory-api"
+import type { PreferencesApi } from "@/ai-assets/preferences-api"
+
+/** 【保留的定制 · 同步上游时不要丢】（027 T010）安全读运行时字段（SDK `Message` 未声明 `metadata` / `parentID`）。 */
+function 读记忆消息字段(值: unknown, 键: string): unknown {
+  if (typeof 值 !== "object" || 值 === null) return undefined
+  return Reflect.get(值, 键)
+}
 
 /**
  * 右栏会话槽收到的**会话数据**（计划 §「② 右栏会话的真实接入面」）。
@@ -272,6 +298,19 @@ export interface SessionPanelProps {
    * 组件测试注入假件，把 `checking` 停在屏幕上再手动落定结果。
    */
   校对接口?: ProofreadApi
+  /**
+   * 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4）个人记忆接口注入缝。
+   *
+   * 省略 = 不发清单请求（既有裸挂用例零网络），消息 UI 元数据里的生效提示仍照常渲染；
+   * 生产由 `ai-session-slot.tsx` 注入。读取失败一律显式显示「读取失败」，不阻塞会话。
+   */
+  记忆接口?: MemoryApi
+  /** 【保留的定制 · 同步上游时不要丢】（027 T010 / C-INJ-7）生效提示「查看」跳「我的记忆」条目。 */
+  onOpenMemoryEntry?: (entryId: string) => void
+  /** 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4）「改一改」表单的作用域可选项。 */
+  记忆作用域选项?: readonly MemoryFormScopeOption[]
+  /** 【保留的定制 · 同步上游时不要丢】（027 T010 / FR-041）「不再提示」写偏好的客户端注入缝。 */
+  记忆偏好接口?: Pick<PreferencesApi, "read" | "write">
 }
 
 /** 021：右栏技能快捷按钮的一条（只要有名字就能画）。 */
@@ -991,6 +1030,311 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     </TooltipV2>
   )
 
+  // ---------------------------------------------------------------------------
+  // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4 / C-INJ-7）
+  // 会话内记忆挂载：读待确认/冲突清单，按助手消息 parentID 归属到 user turn；卡片/提示只读
+  // 消息 UI 元数据与平台接口，绝不改写 `props.data.message` / `part`（不写会话历史）。
+  // ---------------------------------------------------------------------------
+  const [记忆待确认, set记忆待确认] = createSignal<readonly MemoryProposal[]>([])
+  const [记忆冲突项, set记忆冲突项] = createSignal<readonly MemoryConflict[]>([])
+  const [记忆读取失败, set记忆读取失败] = createSignal(false)
+  const [记忆刷新代, set记忆刷新代] = createSignal(0)
+  const [记忆回合状态, set记忆回合状态] = createSignal<Readonly<Record<string, string>>>({})
+  const [记忆编辑中, set记忆编辑中] = createSignal<string | null>(null)
+  const [记忆编辑错误, set记忆编辑错误] = createSignal<string | null>(null)
+  const [记忆保存中, set记忆保存中] = createSignal(false)
+  const [记忆提示已关闭, set记忆提示已关闭] = createSignal(false)
+
+  // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）挂载读取账号偏好 applyHint；读不到默认显示。
+  createEffect(() => {
+    const 偏好 = props.记忆偏好接口
+    let 作废 = false
+    onCleanup(() => {
+      作废 = true
+    })
+    if (偏好 === undefined) {
+      set记忆提示已关闭(false)
+      return
+    }
+    void Promise.resolve()
+      .then(() => 偏好.read())
+      .then(
+        (映射) => {
+          if (作废) return
+          set记忆提示已关闭(映射?.[APPLY_HINT_PREFERENCE_KEY] === "off")
+        },
+        () => {
+          if (作废) return
+          set记忆提示已关闭(false)
+        },
+      )
+  })
+
+  createEffect(() => {
+    const 客户端 = props.记忆接口
+    const 当前会话 = props.sessionID
+    void 记忆刷新代()
+    void 当前会话
+    if (客户端 === undefined) {
+      set记忆待确认([])
+      set记忆冲突项([])
+      set记忆读取失败(false)
+      return
+    }
+    let 作废 = false
+    onCleanup(() => {
+      作废 = true
+    })
+    void Promise.all([客户端.listPending(), 客户端.listConflicts()])
+      .then(([待回, 冲回]) => {
+        if (作废) return
+        if (待回.kind !== "ok" || 冲回.kind !== "ok") {
+          set记忆待确认([])
+          set记忆冲突项([])
+          set记忆读取失败(true)
+          return
+        }
+        set记忆待确认(待回.value.pending)
+        set记忆冲突项(冲回.value.conflicts)
+        set记忆读取失败(false)
+      })
+      .catch(() => {
+        if (作废) return
+        set记忆待确认([])
+        set记忆冲突项([])
+        set记忆读取失败(true)
+      })
+  })
+
+  const 记忆消息列表 = createMemo(() => props.data.message[props.sessionID] ?? [])
+
+  // 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）<For> 按对象身份复用 DOM：
+  // 刷新后内容未变的卡片/提示必须复用同一对象，否则整卡重建会丢本地展开态/停用态（#013-13）。
+  type 记忆卡片项 = { readonly proposal: MemoryProposal; readonly conflict?: MemoryConflict }
+  const 卡片缓存 = new Map<string, { readonly 签名: string; readonly 项: 记忆卡片项 }>()
+  const 提示缓存 = new Map<string, { readonly 签名: string; readonly 项: MemoryApplyHintItem }>()
+
+  const 记忆卡片归属 = createMemo(() => {
+    const 消息列表 = 记忆消息列表()
+    const 助手父 = new Map<string, string>()
+    const 用户ids = new Set<string>()
+    for (const 消息 of 消息列表) {
+      if (消息.role === "user") {
+        用户ids.add(消息.id)
+        continue
+      }
+      if (消息.role !== "assistant") continue
+      const 父 = 读记忆消息字段(消息, "parentID")
+      if (typeof 父 === "string" && 父.length > 0) 助手父.set(消息.id, 父)
+    }
+    const 归属 = new Map<string, 记忆卡片项[]>()
+    const 已用键 = new Set<string>()
+    for (const 提议 of 记忆待确认()) {
+      if (提议.state !== "pending" || !提议.cardAvailable) continue
+      if (提议.sessionId !== null && 提议.sessionId !== props.sessionID) continue
+      if (提议.messageId === null) continue
+      const 轮id = 助手父.get(提议.messageId)
+      if (轮id === undefined || !用户ids.has(轮id)) continue
+      const 冲突 = 记忆冲突项().find((项) => 项.proposalId === 提议.id)
+      const 键 = `${轮id}|${提议.id}`
+      已用键.add(键)
+      const 签名 = JSON.stringify([提议, 冲突 ?? null])
+      const 旧 = 卡片缓存.get(键)
+      const 项: 记忆卡片项 =
+        旧 !== undefined && 旧.签名 === 签名
+          ? 旧.项
+          : 冲突 === undefined
+            ? { proposal: 提议 }
+            : { proposal: 提议, conflict: 冲突 }
+      if (旧 === undefined || 旧.签名 !== 签名) 卡片缓存.set(键, { 签名, 项 })
+      const 列表 = 归属.get(轮id) ?? []
+      列表.push(项)
+      归属.set(轮id, 列表)
+    }
+    for (const 键 of [...卡片缓存.keys()]) {
+      if (!已用键.has(键)) 卡片缓存.delete(键)
+    }
+    return 归属
+  })
+
+  const 记忆提示归属 = createMemo(() => {
+    const 归属 = new Map<string, MemoryApplyHintItem[]>()
+    const 已用键 = new Set<string>()
+    for (const 消息 of 记忆消息列表()) {
+      if (消息.role !== "assistant") continue
+      const 父 = 读记忆消息字段(消息, "parentID")
+      if (typeof 父 !== "string" || 父.length === 0) continue
+      const 提示们 = parseMemoryApplyHints(消息)
+      if (提示们.length === 0) continue
+      const 列表 = 归属.get(父) ?? []
+      提示们.forEach((提示, 序) => {
+        const 键 = `${父}|${消息.id}|${序}|${提示.entryId}`
+        已用键.add(键)
+        const 签名 = JSON.stringify(提示)
+        const 旧 = 提示缓存.get(键)
+        const 项 = 旧 !== undefined && 旧.签名 === 签名 ? 旧.项 : 提示
+        if (旧 === undefined || 旧.签名 !== 签名) 提示缓存.set(键, { 签名, 项 })
+        列表.push(项)
+      })
+      归属.set(父, 列表)
+    }
+    for (const 键 of [...提示缓存.keys()]) {
+      if (!已用键.has(键)) 提示缓存.delete(键)
+    }
+    return 归属
+  })
+
+  const 记忆提示停用接口 = () => {
+    const 客户端 = props.记忆接口
+    return 客户端 === undefined
+      ? undefined
+      : { disableEntry: (id: string) => 客户端.disableEntry(id) }
+  }
+
+  const 记记忆回话 = (轮id: string, 文字: string) => {
+    set记忆回合状态((当前) => ({ ...当前, [轮id]: 文字 }))
+  }
+
+  const 记忆错误文字 = (
+    结果:
+      | { readonly kind: "rejected"; readonly error: string }
+      | { readonly kind: "failed"; readonly message: string },
+    兜底: string,
+  ) => {
+    const 文字 = 结果.kind === "rejected" ? 结果.error : 结果.message
+    return 文字.trim().length > 0 ? 文字 : 兜底
+  }
+
+  const 记忆确认完成 = (
+    提议: MemoryProposal,
+    轮id: string,
+    结果: ConfirmResult,
+  ): MemoryConfirmOutcome => {
+    if (结果.state === "confirmed") {
+      记记忆回话(轮id, CONFIRM_COPY.savedStatus)
+      set记忆待确认((当前) => 当前.filter((项) => 项.id !== 提议.id))
+      set记忆冲突项((当前) => 当前.filter((项) => 项.proposalId !== 提议.id))
+      refreshMemoryAlerts()
+      return { ok: true }
+    }
+    // 冲突已生成：保留提议并重拉清单，让确认卡换成冲突卡；不冒充「已保存」。
+    set记忆刷新代((代) => 代 + 1)
+    refreshMemoryAlerts()
+    return { ok: true, pending: true, conflictId: 结果.conflictId }
+  }
+
+  const 确认记忆提议 = async (提议: MemoryProposal, 轮id: string): Promise<MemoryConfirmOutcome> => {
+    const 客户端 = props.记忆接口
+    if (客户端 === undefined) return { ok: false, error: CONFIRM_COPY.actionFailed }
+    try {
+      const 回 = await 客户端.confirmPending(提议.id)
+      if (回.kind !== "ok") return { ok: false, error: 记忆错误文字(回, CONFIRM_COPY.actionFailed) }
+      return 记忆确认完成(提议, 轮id, 回.value)
+    } catch {
+      return { ok: false, error: CONFIRM_COPY.actionFailed }
+    }
+  }
+
+  const 留本项目记忆提议 = async (
+    提议: MemoryProposal,
+    轮id: string,
+  ): Promise<MemoryConfirmOutcome> => {
+    const 客户端 = props.记忆接口
+    if (客户端 === undefined) return { ok: false, error: CONFIRM_COPY.actionFailed }
+    try {
+      const 回 = await 客户端.keepInProject(提议.id)
+      if (回.kind !== "ok") return { ok: false, error: 记忆错误文字(回, CONFIRM_COPY.actionFailed) }
+      return 记忆确认完成(提议, 轮id, 回.value)
+    } catch {
+      return { ok: false, error: CONFIRM_COPY.actionFailed }
+    }
+  }
+
+  const 拒绝记忆提议 = async (提议: MemoryProposal, 轮id: string): Promise<MemoryConfirmOutcome> => {
+    const 客户端 = props.记忆接口
+    if (客户端 === undefined) return { ok: false, error: CONFIRM_COPY.actionFailed }
+    try {
+      const 回 = await 客户端.rejectPending(提议.id)
+      if (回.kind !== "ok") return { ok: false, error: 记忆错误文字(回, CONFIRM_COPY.actionFailed) }
+      记记忆回话(轮id, CONFIRM_COPY.rejectedStatus)
+      set记忆待确认((当前) => 当前.filter((项) => 项.id !== 提议.id))
+      set记忆冲突项((当前) => 当前.filter((项) => 项.proposalId !== 提议.id))
+      refreshMemoryAlerts()
+      return { ok: true }
+    } catch {
+      return { ok: false, error: CONFIRM_COPY.actionFailed }
+    }
+  }
+
+  const 打开记忆编辑 = (提议: MemoryProposal) => {
+    set记忆编辑错误(null)
+    set记忆保存中(false)
+    set记忆编辑中(提议.id)
+  }
+
+  const 取消记忆编辑 = () => {
+    if (记忆保存中()) return
+    set记忆编辑中(null)
+    set记忆编辑错误(null)
+  }
+
+  const 保存记忆编辑 = async (
+    提议: MemoryProposal,
+    轮id: string,
+    取值: MemoryFormValues,
+  ): Promise<void> => {
+    if (记忆保存中()) return
+    const 客户端 = props.记忆接口
+    if (客户端 === undefined) {
+      set记忆编辑错误(CONFIRM_COPY.actionFailed)
+      return
+    }
+    set记忆保存中(true)
+    set记忆编辑错误(null)
+    try {
+      const 回 = await 客户端.confirmPending(提议.id, {
+        title: 取值.title,
+        body: 取值.body,
+        kind: 取值.kind,
+        scope: 取值.scope,
+      })
+      if (回.kind !== "ok") {
+        set记忆编辑错误(记忆错误文字(回, CONFIRM_COPY.actionFailed))
+        return
+      }
+      记忆确认完成(提议, 轮id, 回.value)
+      set记忆编辑中(null)
+    } catch {
+      set记忆编辑错误(CONFIRM_COPY.actionFailed)
+    } finally {
+      set记忆保存中(false)
+    }
+  }
+
+  const 解决记忆冲突 = async (
+    冲突: MemoryConflict,
+    提议: MemoryProposal,
+    轮id: string,
+    选择: ConflictChoice,
+  ): Promise<MemoryConflictOutcome> => {
+    const 客户端 = props.记忆接口
+    if (客户端 === undefined) return { ok: false, error: CONFLICT_COPY.actionFailed }
+    try {
+      const 回 = await 客户端.resolveConflict(
+        冲突.id,
+        选择 === "keep_both" ? { choice: 选择, scope: 提议.scope } : { choice: 选择 },
+      )
+      if (回.kind !== "ok") return { ok: false, error: 记忆错误文字(回, CONFLICT_COPY.actionFailed) }
+      记记忆回话(轮id, CONFLICT_COPY.resolvedStatus)
+      set记忆冲突项((当前) => 当前.filter((项) => 项.id !== 冲突.id))
+      set记忆待确认((当前) => 当前.filter((项) => 项.id !== 提议.id))
+      refreshMemoryAlerts()
+      return { ok: true, warning: 回.value.warning ?? undefined }
+    } catch {
+      return { ok: false, error: CONFLICT_COPY.actionFailed }
+    }
+  }
+
   return (
     <DataProvider data={props.data} directory={props.directory} sessionID={props.sessionID}>
       {/* ⚠️ `relative` 不是装饰：`SkillDrawer` 是 `absolute inset-0`，它盖的是**右栏这个容器**
@@ -1243,6 +1587,17 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
               多引入一个 flex 格式化上下文，等于给下面那段注释里已经量过的几何再加一个变量。
               本层对版面无影响（`w-full` 的块级 div 在 `w-full` 的块级父层里，宽度与之前逐字相同）。 */}
             <div ref={自动跟随.contentRef} data-slot="session-turns-content" class="w-full shrink-0">
+              {/* 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-9）会话内记忆读取失败：
+                  显式提示「读取失败」，绝不显示 0 / 空清单；只是本地提示，不阻塞消息流与输入。 */}
+              <Show when={记忆读取失败()}>
+                <p
+                  data-slot="memory-session-read-failed"
+                  role="alert"
+                  class="mb-2 text-[12px] text-v2-state-fg-danger"
+                >
+                  {ALERT_COPY.readFailed}
+                </p>
+              </Show>
               <For each={轮次()}>
                 {(消息) => (
                   /* 这一层 `<div>` **不是装饰**，是修「没有垂直滚动」的那一半（2026-10-08 真栈肉眼报的）。
@@ -1295,7 +1650,88 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
                       messageID={消息.id}
                       showReasoningSummaries={props.showReasoningSummaries}
                       classes={{ content: "!overflow-visible" }}
-                    />
+                    >
+                      {/* 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4 / C-INJ-7）
+                          SessionTurn 的 children 槽：只挂本地 UI（卡片 / 表单 / 提示 / ≤20 字状态），
+                          不写入消息历史、不进入 system。 */}
+                      <Show
+                        when={
+                          记忆回合状态()[消息.id] !== undefined ||
+                          (记忆卡片归属().get(消息.id)?.length ?? 0) > 0 ||
+                          (记忆提示归属().get(消息.id)?.length ?? 0) > 0
+                        }
+                      >
+                        <div data-slot="memory-turn-attachments" class="flex flex-col gap-2 pt-2">
+                          <Show when={记忆回合状态()[消息.id]}>
+                            {(状态文字) => (
+                              <p
+                                data-slot="memory-session-status"
+                                class="text-[11px] text-v2-text-text-muted"
+                              >
+                                {状态文字()}
+                              </p>
+                            )}
+                          </Show>
+                          <For each={记忆卡片归属().get(消息.id) ?? []}>
+                            {(项) => (
+                              <Show
+                                when={项.conflict}
+                                fallback={
+                                  <Show
+                                    when={记忆编辑中() === 项.proposal.id}
+                                    fallback={
+                                      <MemoryConfirmCard
+                                        proposal={项.proposal}
+                                        onConfirm={() => 确认记忆提议(项.proposal, 消息.id)}
+                                        onEdit={() => 打开记忆编辑(项.proposal)}
+                                        onKeepInProject={() => 留本项目记忆提议(项.proposal, 消息.id)}
+                                        onReject={() => 拒绝记忆提议(项.proposal, 消息.id)}
+                                      />
+                                    }
+                                  >
+                                    <MemoryForm
+                                      mode="edit"
+                                      initial={{
+                                        kind: 项.proposal.kind,
+                                        scope: 项.proposal.scope,
+                                        title: 项.proposal.title,
+                                        body: 项.proposal.body,
+                                      }}
+                                      scopeOptions={props.记忆作用域选项}
+                                      busy={记忆保存中()}
+                                      error={记忆编辑错误()}
+                                      onSubmit={(取值) => void 保存记忆编辑(项.proposal, 消息.id, 取值)}
+                                      onCancel={取消记忆编辑}
+                                    />
+                                  </Show>
+                                }
+                              >
+                                {(冲突) => (
+                                  <MemoryConflictCard
+                                    conflict={冲突()}
+                                    onResolve={(选择) =>
+                                      解决记忆冲突(冲突(), 项.proposal, 消息.id, 选择)
+                                    }
+                                  />
+                                )}
+                              </Show>
+                            )}
+                          </For>
+                          <For each={记忆提示归属().get(消息.id) ?? []}>
+                            {(提示) => (
+                              <MemoryApplyHint
+                                hint={提示}
+                                preferenceOff={记忆提示已关闭()}
+                                onView={(entryId) => props.onOpenMemoryEntry?.(entryId)}
+                                onMute={() => set记忆提示已关闭(true)}
+                                api={记忆提示停用接口()}
+                                preferences={props.记忆偏好接口}
+                              />
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                    </SessionTurn>
                   </div>
                 )}
               </For>

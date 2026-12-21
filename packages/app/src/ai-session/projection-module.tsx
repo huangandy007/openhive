@@ -1,6 +1,6 @@
 import { createContext, createEffect, createSignal, useContext, type Accessor, type JSX, type ParentProps } from "solid-js"
 import { useCenterTabs } from "@/center/tab-context"
-import { AI_ASSETS_MODULE } from "@/workspace/workspace-view"
+import { AI_ASSETS_MODULE, PERSONAL_MEMORY_MODULE } from "@/workspace/workspace-view"
 
 /**
  * 右栏指令卡**按哪个模块投影**（009 T005 / D0-6 / design §1.5）。
@@ -19,14 +19,17 @@ const ProjectionModuleContext = createContext<Accessor<string | undefined>>()
 
 export function ProjectionModuleProvider(props: ParentProps): JSX.Element {
   const center = useCenterTabs()
-  // 初值：进门时停留的模块；若一进门就在 AI 资产，则没有「进入前的业务模块」可记。
+  // 【保留的定制 · 同步上游时不要丢】（027 T009 / C-UI-5）个人记忆与 AI 资产同列：非业务模块，不参与投影。
+  const 不参与投影 = (module: string | undefined) =>
+    module === AI_ASSETS_MODULE || module === PERSONAL_MEMORY_MODULE
+  // 初值：进门时停留的模块；若一进门就在 AI 资产/个人记忆，则没有「进入前的业务模块」可记。
   const 初值 = center.module()
-  const [module, setModule] = createSignal(初值 === AI_ASSETS_MODULE ? undefined : 初值)
+  const [module, setModule] = createSignal(不参与投影(初值) ? undefined : 初值)
 
   createEffect(() => {
     const 当前 = center.module()
-    // `ai-assets` 不参与投影，也不覆盖记忆里的业务模块。
-    if (当前 === AI_ASSETS_MODULE) return
+    // `ai-assets` / `personal-memory` 不参与投影，也不覆盖记忆里的业务模块。
+    if (不参与投影(当前)) return
     setModule(当前)
   })
 
