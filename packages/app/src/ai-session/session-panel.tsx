@@ -1032,7 +1032,7 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
 
   // ---------------------------------------------------------------------------
   // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4 / C-INJ-7）
-  // 会话内记忆挂载：读待确认/冲突清单，按助手消息 parentID 归属到 user turn；卡片/提示只读
+  // 会话内记忆挂载：读待确认/冲突记录，按助手消息 parentID 归属到 user turn；卡片/提示只读
   // 消息 UI 元数据与平台接口，绝不改写 `props.data.message` / `part`（不写会话历史）。
   // ---------------------------------------------------------------------------
   const [记忆待确认, set记忆待确认] = createSignal<readonly MemoryProposal[]>([])

@@ -173,7 +173,7 @@ memory_propose（过非事实闸 + 三问闸 + 长度校验）
 CORRECT 冲突卡选「先不改，记为待定」──▶ deferred（可在待确认区再处理）
 ```
 
-- `pending` 计数即右栏提醒行「记忆提议 N」与左栏徽标的来源；`confirmed/rejected/deferred` 不计入 N（`deferred` 在待确认区单独分组显示或标注「待定」）。
+- `pending` 计数即右栏提醒行「记忆提议：N」与左栏徽标的来源；`confirmed/rejected/deferred` 不计入 N（`deferred` 在待确认区单独分组显示或标注「待定」）。
 - 提议落盘后 `confirmed/rejected` 的文件可保留在 `_inbox/`（作为确认/拒绝记录与 fingerprint 抑制来源），不进入注入/检索；由导出件一并包含（FR-051 要求 `_inbox/` 按导出内容还原）。
 - 提议节制状态（会话级，不落 `_inbox`）：见 §6。
 

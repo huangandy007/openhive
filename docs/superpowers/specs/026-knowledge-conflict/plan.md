@@ -199,16 +199,16 @@ packages/app/src/
 
 ### 5. 平台展示：复用与最小适配
 
-#### 5.1 右栏横带「冲突提示 N」
+#### 5.1 右栏横带「冲突提示：N」
 
-- **复用**：现有 `case-alert-entry.tsx` 的横带位置与 Tailwind 语义样式类、`case-alert-entry-connected.tsx` 的 `currentProject()`/`useCenterTabs()` 接线、`session-panel.tsx` 的 `提醒入口` 注入点（**不改 `session-panel.tsx` 的 AI 交互**）、`ProjectEnablement.skills()` 作为技能启用门控（名称 `专案内勤` / `个人业务知识库`，与现有 `技能快捷` 同源，不新建启用 API）、`LoadFileContent`/`LOAD_PROJECT_FILE` 读 `.conflicts.json`（`GET /file/content?path=.conflicts.json` 带项目头，不新增接口）。
+- **复用**：现有 `case-alert-entry.tsx` 的横带位置与 Tailwind 语义样式类、`case-alert-entry-connected.tsx` 的 `currentProject()`/`useCenterTabs()` 接线、`session-panel.tsx` 的 `提醒入口` 注入点（**不改 `session-panel.tsx` 的 AI 交互**）、`ProjectEnablement.skills()` 作为技能启用门控（名称 `专案内勤` / `个人业务知识库`，与现有 `技能快捷` 同源，不新建启用 API）、`LoadFileContent`/`LOAD_PROJECT_FILE` 读 `.conflicts.json`（`GET /file/content?path=.conflicts.json` 带项目头，不新增接口）、现有 `TooltipV2`（`@opencode-ai/ui/v2/tooltip-v2`，不新增依赖）。
 - **最小适配**：
-  - `case-alert-entry.tsx` 增加可选 `并列?: boolean`（默认 `false`，默认 DOM/样式逐字不变）；为真时去掉自身外边框/内边距由外层横带统一，供两个入口并排。
-  - `case-alert-entry-connected.tsx` 接受 `{ enablement?, 读文件? }`，渲染同一横带容器：左「新提醒 N 条」（原 `CaseAlertEntry` 逻辑不变，独立取数/计数），右新增 `conflict-entry.tsx`（**仅当启用技能门控为真时渲染**；`enablement.skills() === undefined` 或未含两个技能名时不渲染冲突段，不猜测）。
-  - 冲突段独立读 `.conflicts.json`：文件缺失 / 读取失败 / JSON 损坏 / 版本不支持 ⇒ 显示固定短语 `读取失败`（不显示 0、不显示空态）；合法且无待处理须处理 ⇒ 不渲染「冲突提示 0」；合法且有 ⇒ 显示 `冲突提示 N`，N 只数 `status=待处理 && confidence=须处理`；建议复核/重复/待核实不混入。读请求用版本/作废守卫（`onCleanup` 标配，`LEARNINGS #005-03`、`#010-05`），不采用 `toBeNull()` 假绿写法（`#013-12`，用布尔或属性断言）。
-  - 点击冲突段：打开中栏 `冲突` 清单页，路径复用唯一构造器 `案件伪路径({projectId, view:"conflicts", arg:"all"})`；新增 `冲突路径(projectId)` helper（放在 `conflict-file.ts`），不手拼 `case://`。与「新提醒」点击互不影响、计数独立。
+  - `case-alert-entry.tsx` 增加可选 `并列?: boolean`（默认 `false`，默认 DOM/样式/文案逐字不变）；为真时去掉自身外边框/内边距由外层横带统一，文案改为紧凑三态（`案件提醒：N` / `案件提醒：0` / `案件提醒：失败`）并经 `TooltipV2` 提供悬停详情卡；`嵌入` 模式由 027 `MemoryAlertBand` 统一承载单行横带边框与内边距。
+  - `case-alert-entry-connected.tsx` 接受 `{ enablement?, 读文件? }`，渲染同一横带容器：左「案件提醒」（原 `CaseAlertEntry` 逻辑不变，独立取数/计数，并列态紧凑文案），右新增 `conflict-entry.tsx`（**仅当启用技能门控为真时渲染**；`enablement.skills() === undefined` 或未含两个技能名时不渲染冲突段，不猜测）。
+  - 冲突段独立读 `.conflicts.json`：文件缺失 / 读取失败 / JSON 损坏 / 版本不支持 ⇒ 横带紧凑显示 `冲突提示：失败`（不显示 0，悬停详情卡说明 `冲突记录读取失败：文件缺失或损坏` + `点击打开冲突清单查看`）；合法且无待处理须处理 ⇒ 不渲染冲突段（不显示「冲突提示：0」）；合法且有 ⇒ 显示 `冲突提示：N`（悬停详情卡 `待处理冲突 N 条（仅统计须处理）` + `点击打开冲突清单`），N 只数 `status=待处理 && confidence=须处理`；建议复核/重复/待核实不混入。中栏冲突清单页读取失败仍显示完整短语 `读取失败`。读请求用版本/作废守卫（`onCleanup` 标配，`LEARNINGS #005-03`、`#010-05`），不采用 `toBeNull()` 假绿写法（`#013-12`，用布尔或属性断言）。
+  - 点击冲突段：打开中栏 `冲突` 清单页，路径复用唯一构造器 `案件伪路径({projectId, view:"conflicts", arg:"all"})`；新增 `冲突路径(projectId)` helper（放在 `conflict-file.ts`），不手拼 `case://`。与「案件提醒」点击互不影响、计数独立。
   - `ai-session-slot.tsx` 的 `提醒入口` 注入处只把 `enablement`/读文件能力传给 connected 横带（改 fork 自有接线）；`session-panel.tsx` 不改。
-- **布局裁定**：同一横带内左右并排两个独立可点区域（`flex` 单行，均使用现有 12px 文本与相同语义 token；文字过长各自截断，不折叠成两行）；横带只在有任一内容时按现有行为显示，不新增常驻区域。
+- **布局裁定**：同一横带内左右并排两个独立可点区域（`flex` 单行、各自 `min-w-0 flex-1 basis-0` 等宽居中截断，均使用现有 12px 文本与相同语义 token；`TooltipV2` 触发器壳同样 `flex min-w-0 flex-1 basis-0`，详情卡纯展示不拦截点击、仅含状态 / 数量 / 点击提示、不放敏感正文）；横带只在有任一内容时按现有行为显示，不新增常驻区域。
 
 #### 5.2 中栏「冲突」清单页
 
@@ -235,7 +235,7 @@ packages/app/src/
    - 操作人：`--operator` > 环境变量 `OPENHIVE_OPERATOR` > 系统用户名（`getpass.getuser()` / `USERNAME`），取非空本地标识；仅作留痕标签，不做身份认证断言。空则回退 `unknown` 但测试通过参数注入固定值。
    - 项目标识：读取现有 `.conflicts.json` 顶层 `project` 为唯一权威；文件不存在时取 `--project`（若给）否则规范化 `basename(realpath(root))`，写入顶层；已有文件且传入 `--project` 与顶层不一致 ⇒ 业务拒绝（退出 1，零写入），避免编号漂移。ID 用该 `project` 字符串计算，URL/路径分隔统一 `/`、大小写按平台规范化后参与哈希。
 3. **横带两入口并列布局与点击区域**
-   - 采用同横带左右并排两个独立按钮/可点区域；左侧「新提醒 N 条」（现有 `CaseAlertEntry` 行为/API 不变），右侧「冲突提示 N」（仅启用 skill 项目显示）；各自独立点击，不嵌套交互元素；共享外框仅由适配后的横带容器画一次边框；窄栏文字截断不遮挡；两入口计数与刷新完全独立。
+   - 采用同横带左右并排两个独立按钮/可点区域；左侧「案件提醒：N / 0 / 失败」（现有 `CaseAlertEntry` 行为/API 不变，并列态紧凑文案 + `TooltipV2` 详情卡），右侧「冲突提示：N / 失败」（仅启用 skill 项目显示，合法 0 条不渲染，同样带 `TooltipV2` 详情卡）；各自独立点击，不嵌套交互元素；共享外框仅由适配后的横带容器画一次边框；窄栏等宽截断不遮挡；两入口计数与刷新完全独立。
 4. **处理后重读 `.conflicts.json` 的触发机制**
    - 复用现有文件变更事件接线（`layout-new.tsx` 对 `file.edited` / `message.part.updated patch` 的现有消费点）在命中 `.conflicts.json` 时递增模块级冲突变更信号；横带与清单订阅信号重读；加窗口 `focus`/可见性兜底；清单重新进入/切换项目必重读。不新增后端事件、不做定时轮询、不改「新提醒」刷新机制。
 5. **「不同说法」重编译触发时机**
@@ -254,7 +254,7 @@ packages/app/src/
 | 冲突脚本入口 | 两个 skill 各自 `scripts/` | 新建独立脚本 | 仅 `conflicts.py` + `conflict_store.py` + definition 副本；共用口径只有定义数据，无跨 skill 代码依赖 |
 | 横带 UI | `case-alert-entry.tsx`、`case-alert-entry-connected.tsx`、`session-panel.tsx` 提醒入口、`ai-session-slot.tsx:424` | 复用+最小适配 | 同位置同样式、同一注入点；`CaseAlertEntry` 默认输出不变；不改 `session-panel` AI 交互 |
 | 技能启用门控 | `ProjectEnablement.skills()`（`ai-assets/enable-state.ts`） | 复用 | 按技能名判定，不新建启用查询/接口 |
-| 读 `.conflicts.json` | `LoadFileContent`、`LOAD_PROJECT_FILE`、`readProjectFile`（`/file/content` 带 `x-openhive-project`） | 复用 | 不新增接口/账号/表；失败/缺失/非法一律 undefined/失败并显示「读取失败」 |
+| 读 `.conflicts.json` | `LoadFileContent`、`LOAD_PROJECT_FILE`、`readProjectFile`（`/file/content` 带 `x-openhive-project`） | 复用 | 不新增接口/账号/表；失败/缺失/非法一律 undefined/失败：横带显示「冲突提示：失败」、清单页显示「读取失败」 |
 | 中栏视图与路径 | `case-route.ts`、`case-view.tsx`、`case-views/alerts.tsx`、`center-content.tsx` | 复用+一个视图分支 | `视图表` 加 `conflicts`；新组件仿 `Alerts` 结构与样式，不碰 `CaseDetailApi` 写能力 |
 | 去会话预填 | `ask-ai.ts` `发到会话(...,"替换")`、`send-to-session.ts`、`route-session.ts`、`session-actions.ts` `会话路径`、`sidebar-sessions.tsx` 的 `sessionHref` 用法 | 复用+可选一次性待预填 | 不自动发送；不改变既有订阅/发送默认行为 |
 | 文件变更后重读 | `layout-new.tsx` 现有事件监听、`session-edits.ts` 模块级 signal 模式 | 复用模式+信号接入 | 不新增订阅通道/轮询/后端事件 |
@@ -272,13 +272,13 @@ packages/app/src/
 | 单元/脚本 | case `test_conflicts.py`、KB `test_conflicts.py` | 实体抽取与候选对（双方原文+出处、零 LLM）；硬冲突直接定级；固定结构校验与缺原文/出处丢弃；置信三档映射；确定性编号幂等；`--dry-run` 零写；原子写/失败回滚；损坏 JSON 拒绝覆盖；非冲突指纹抑制；待核实复现闭环；四选项迁移与状态；日志同步（`.conflicts.json` + 日志同事务/成对提交）；判定不生成真伪/结论改写（FR-014–021、FR-029–041） |
 | 节点夹具（case） | `test_conflicts.py` 固定专案夹具 | 五个确认节点（oral_entry/z_d/person_report/closeout_plan/stage_board）逐一以固定夹具按 operation 调 `conflicts.py check` 验证（节点脚本不改、文档步骤另断言；真实 LLM / 会话执行属缺口）；会话确认清单的冲突结构由 `data.session_block` 确定性字段断言（编号/类型/置信/本次/已有/依据/四选项），无冲突精确回执、脚本失败精确回执且原流程继续；口供经 Z 节点；已签发/发放只读识别；选项①原路径更新/已签发只标注、选项②新产出带「与已有知识不一致，待澄清」且不落定论、选项③只待核实不造草稿、选项④不写结论；批量「全部选①」逐条留痕且无默认选中（FR-005–009、FR-022–023、FR-029–033、FR-049，TDD-006） |
 | 节点夹具（KB） | KB `test_conflicts.py` | 候选来源 `台账.tsv` live 行 / `wiki/` 摘要主题实体页 / `raw/`；权威序；`register_docs`/`create_page` 两 operation 固定夹具调 `conflicts.py check`（`register_docs.py`/`create_page.py` 不改；真实会话执行属缺口）；无冲突与脚本失败回执固定短语；`不同说法` 写入与「以旧为准/待核实」不定论；既有 `catalog_query.py --keyword 张三` 命中摘要/主题页，页面「不同说法」可追曾被列为嫌疑人、因何排除、依据材料（FR-010–013、FR-029–033、FR-042–044、FR-049，TDD-006） |
-| 组件 | `packages/app/src/project/conflict-file.test.ts`、`conflict-entry.test.tsx` | 解析/计数只数待处理且须处理；建议复核/重复/待核实不混入；0 不渲染；缺失/损坏/读取失败显示「读取失败」；普通项目不渲染；启用门控来自 `enablement.skills()`；与提醒独立；点击路径为 `case://.../conflicts/all`；竞态作废（FR-024–026、FR-045–048，TDD-006 组件；注意 `#013-12` 不用 `toBeNull()`） |
+| 组件 | `packages/app/src/project/conflict-file.test.ts`、`conflict-entry.test.tsx` | 解析/计数只数待处理且须处理；建议复核/重复/待核实不混入；0 不渲染；紧凑文案「冲突提示：N」「冲突提示：失败」；悬停 `TooltipV2` 详情卡与文案；缺失/损坏/读取失败横带显示「冲突提示：失败」（清单页「读取失败」）；普通项目不渲染；启用门控来自 `enablement.skills()`；与案件提醒独立；点击路径为 `case://.../conflicts/all`；竞态作废（FR-024–026、FR-045–048，TDD-006 组件；注意 `#013-12` 不用 `toBeNull()`） |
 | 组件 | `center/case-views/conflicts.test.tsx`、`case-view.test.tsx` 增补 | 三组、四要素、选项文案、建议复核归待处理并标记、重复低优先、读取失败、空态、待处理/待核实行任何选项无默认选中、批量「全部选①」入口文案、去会话处理预填不自动发送（含记录 session 与会话导航/待预填一次性消费）、与提醒页独立（FR-025–027、FR-045–048，TDD-006） |
-| 真栈 | 现有 real-stack e2e 新增/人工验收 | 启用 skill 项目经 `/file/content` 读取 `.conflicts.json`；横带数字、点击打开中栏冲突页；裁决后重读更新；文件不存在/损坏显示「读取失败」；普通项目不渲染；无新增 DB 表、右栏 AI 既有用例零回归（TDD-006 真栈；能自动化的跑，真栈模型语义人工冒烟单列缺口） |
+| 真栈 | 现有 real-stack e2e 新增/人工验收 | 启用 skill 项目经 `/file/content` 读取 `.conflicts.json`；横带「冲突提示：N」与悬停详情卡、点击打开中栏冲突页；裁决后重读更新；文件不存在/损坏横带显示「冲突提示：失败」（清单页「读取失败」）；普通项目不渲染；无新增 DB 表、右栏 AI 既有用例零回归（TDD-006 真栈；能自动化的跑，真栈模型语义人工冒烟单列缺口） |
 | 零 LLM/断网 | 脚本测试 + 静态扫描 | 候选生成与硬冲突定级在无网络、无模型出口条件下可确定性复现（同一输入同一输出）；扫描脚本无网络/模型/外部命令 import（沿用 KB `test_package.py` 禁网扫描）与未调用 LLM；语义判断仅依赖输入 `--judgments`；故障注入覆盖脚本失败、损坏 JSON、无网络执行（FR-015–016、FR-050，TDD-006/TDD-008） |
 | 安全/改动面 | 静态扫描 + diff 检查 | Skill 脚本 import 禁网（沿用 KB `test_package.py` 网络模块扫描）；无平台表/后端路由/`packages/opencode` 改动；右栏 AI 既有测试回归（FR-050–051、SC-008，TDD-008） |
 
-**变异验证清单**（至少覆盖）：拆共用定义同步测试 ⇒ 副本变异红；拆双方原文/出处校验 ⇒ 缺出处不报冲突红；拆确定性编号 ⇒ 重跑幂等红；拆指纹抑制 ⇒ 非冲突再出现红；拆「读取失败 ≠ 0」⇒ 横带读取失败红；拆置信映射 ⇒ 分级红；拆四选项留痕/日志同步 ⇒ 裁决红；拆选项②待澄清标记/不落定论 ⇒ 夹具红；拆脚本失败回执 ⇒「本次未完成冲突比对」红；拆批量「全部选①」逐条留痕或无默认选中 ⇒ 夹具/组件红；拆零 LLM 静态扫描或引入网络调用 ⇒ 安全测试红；拆损坏拒绝覆盖 ⇒ 损坏保护红；拆待核实不混入计数、拆建议复核/重复不计入计数 ⇒ 横带计数红。
+**变异验证清单**（至少覆盖）：拆共用定义同步测试 ⇒ 副本变异红；拆双方原文/出处校验 ⇒ 缺出处不报冲突红；拆确定性编号 ⇒ 重跑幂等红；拆指纹抑制 ⇒ 非冲突再出现红；拆「失败 ≠ 0」⇒ 横带「冲突提示：失败」红；拆紧凑文案或悬停详情卡 ⇒ 横带文案 / 详情卡红；拆置信映射 ⇒ 分级红；拆四选项留痕/日志同步 ⇒ 裁决红；拆选项②待澄清标记/不落定论 ⇒ 夹具红；拆脚本失败回执 ⇒「本次未完成冲突比对」红；拆批量「全部选①」逐条留痕或无默认选中 ⇒ 夹具/组件红；拆零 LLM 静态扫描或引入网络调用 ⇒ 安全测试红；拆损坏拒绝覆盖 ⇒ 损坏保护红；拆待核实不混入计数、拆建议复核/重复不计入计数 ⇒ 横带计数红。
 
 **缺口表（预登记，实施后按实填写）**：真实会话模型对语义候选的判定质量（用真实模型人工冒烟，不由桩测试冒充）；真栈完整浏览器交互与真实项目 `.conflicts.json` 经 `/file/content` 的端到端（若环境限制则如实记未跑）；P3 置信阈值与文案校正属试用后事项，本期不锁定非固定文案。
 

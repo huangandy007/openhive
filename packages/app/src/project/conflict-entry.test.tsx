@@ -112,6 +112,15 @@ async function 等(条件: () => boolean) {
   throw new Error("等超时：条件始终没成立")
 }
 
+async function 悬停详情(host: HTMLElement) {
+  const 触发器 = host.querySelector('[data-component="tooltip-v2-trigger"]')
+  expect(触发器 === null).toBe(false)
+  触发器!.dispatchEvent(new PointerEvent("pointerenter", { bubbles: false, pointerType: "mouse" }))
+  // TooltipV2 的 openDelay 是 400ms。
+  await new Promise<void>((resolve) => setTimeout(resolve, 500))
+  return document.querySelector<HTMLElement>('[data-component="tooltip-v2"]')
+}
+
 const 类集 = (元素: Element | null | undefined): string[] => {
   const 类串 = 元素?.getAttribute("class") ?? ""
   return 类串.split(/\s+/).filter(Boolean)
@@ -238,7 +247,7 @@ describe("ConflictEntry · 门控与无项目（FR-045）", () => {
     set启用(true)
     await 等(() => host.querySelector("[data-slot='case-conflict-entry']") !== null)
     expect(读次数).toBe(1)
-    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示 1")
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示：1")
   })
 })
 
@@ -300,7 +309,7 @@ describe("ConflictEntry · 四态与计数（FR-025、FR-046）", () => {
     expect(host.textContent?.includes("读取失败")).toBe(false)
   })
 
-  test("FR-025：3 条待处理+须处理 计入，待核实/建议复核/重复不混入 ⇒ 冲突提示 3", async () => {
+  test("FR-025：3 条待处理+须处理 计入，待核实/建议复核/重复不混入 ⇒ 冲突提示：3", async () => {
     let 回包: ((内容: string) => void) | undefined
     const 读文件: LoadFileContent = () =>
       new Promise((resolve) => {
@@ -324,13 +333,41 @@ describe("ConflictEntry · 四态与计数（FR-025、FR-046）", () => {
     const 入口 = host.querySelector<HTMLButtonElement>("[data-slot='case-conflict-entry']")!
     expect(入口.tagName).toBe("BUTTON")
     expect(入口.getAttribute("data-conflict-count")).toBe("3")
-    expect(入口.textContent).toBe("冲突提示 3")
+    expect(入口.textContent).toBe("冲突提示：3")
     expect(类集(入口)).toContain("text-[12px]")
     expect(类集(入口)).toContain("min-w-0")
     expect(类集(入口)).toContain("flex-1")
+    expect(类集(入口)).toContain("basis-0")
+    expect(类集(入口)).toContain("justify-center")
     expect(类集(入口)).toContain("hover:bg-v2-overlay-simple-overlay-hover")
     expect(host.querySelector("[data-slot='case-conflict-error']") === null).toBe(true)
     expect(host.textContent?.includes("读取失败")).toBe(false)
+  })
+
+  test("悬停详情卡：有冲突时显示待处理数量与「仅统计须处理」说明", async () => {
+    const host = 挂冲突({
+      读文件: 文本读(冲突文件([记录({ id: 编号(1) }), 记录({ id: 编号(2) })])),
+    })
+    await 等(() => host.querySelector("[data-slot='case-conflict-entry']") !== null)
+    const 卡 = await 悬停详情(host)
+    expect(卡 !== null).toBe(true)
+    const 文案 = (卡!.textContent ?? "").replace(/\s+/g, " ").trim()
+    expect(文案.includes("待处理冲突 2 条（仅统计须处理）")).toBe(true)
+    expect(文案.includes("点击打开冲突清单")).toBe(true)
+  })
+
+  test("键盘聚焦详情卡：焦点进入按钮同样显示待处理数量与点击提示", async () => {
+    const host = 挂冲突({
+      读文件: 文本读(冲突文件([记录({ id: 编号(1) }), 记录({ id: 编号(2) })])),
+    })
+    await 等(() => host.querySelector("[data-slot='case-conflict-entry']") !== null)
+    const 按钮 = host.querySelector<HTMLElement>("[data-slot='case-conflict-entry']")!
+    按钮.focus()
+    await new Promise<void>((resolve) => setTimeout(resolve, 500))
+    const 卡 = document.querySelector<HTMLElement>('[data-component="tooltip-v2"]')
+    expect(卡 !== null).toBe(true)
+    const 文案 = (卡!.textContent ?? "").replace(/\s+/g, " ").trim()
+    expect(文案.includes("待处理冲突 2 条（仅统计须处理）")).toBe(true)
   })
 })
 
@@ -340,13 +377,17 @@ describe("ConflictEntry · 读取失败态（FR-046）", () => {
     await 等(() => host.querySelector("[data-slot='case-conflict-error']") !== null)
     expect(document.body.contains(host)).toBe(true)
     const 错误 = host.querySelector("[data-slot='case-conflict-error']")!
-    expect(错误.textContent).toBe("读取失败")
-    expect(错误.tagName).toBe("SPAN")
+    expect(错误.textContent).toBe("冲突提示：失败")
+    expect(错误.tagName).toBe("BUTTON")
     expect(类集(错误)).toContain("text-v2-state-fg-danger")
     expect(类集(错误)).toContain("text-[12px]")
     expect(类集(错误)).toContain("min-w-0")
+    expect(类集(错误)).toContain("flex-1")
+    expect(类集(错误)).toContain("basis-0")
+    expect(类集(错误)).toContain("justify-center")
+    expect(类集(错误)).toContain("cursor-pointer")
     expect(host.querySelector("[data-slot='case-conflict-entry']") === null).toBe(true)
-    expect(host.textContent?.includes("冲突提示")).toBe(false)
+    expect(/\b0\b/.test(host.textContent ?? "")).toBe(false)
     return host
   }
 
@@ -377,14 +418,24 @@ describe("ConflictEntry · 读取失败态（FR-046）", () => {
     })
   })
 
-  test("FR-046：错误态不可点击（点击不触发 onOpen）", async () => {
+  test("FR-046：错误态仍可点击进入冲突区（点击触发一次 onOpen）", async () => {
     let 点击 = 0
     const host = 挂冲突({ 读文件: 文本读(undefined), onOpen: () => (点击 += 1) })
     await 等(() => host.querySelector("[data-slot='case-conflict-error']") !== null)
     const 错误 = host.querySelector<HTMLElement>("[data-slot='case-conflict-error']")!
-    expect(错误.tagName).toBe("SPAN")
+    expect(错误.tagName).toBe("BUTTON")
     错误.click()
-    expect(点击).toBe(0)
+    expect(点击).toBe(1)
+  })
+
+  test("悬停详情卡：读取失败时说明文件缺失或损坏，并提示可打开冲突清单", async () => {
+    const host = 挂冲突({ 读文件: 文本读(undefined) })
+    await 等(() => host.querySelector("[data-slot='case-conflict-error']") !== null)
+    const 卡 = await 悬停详情(host)
+    expect(卡 !== null).toBe(true)
+    const 文案 = (卡!.textContent ?? "").replace(/\s+/g, " ").trim()
+    expect(文案.includes("冲突记录读取失败：文件缺失或损坏")).toBe(true)
+    expect(文案.includes("点击打开冲突清单查看")).toBe(true)
   })
 })
 
@@ -397,7 +448,7 @@ describe("ConflictEntry · 点击与竞态（FR-026、FR-045）", () => {
     })
     await 等(() => host.querySelector("[data-slot='case-conflict-entry']") !== null)
     const 入口 = host.querySelector<HTMLElement>("[data-slot='case-conflict-entry']")!
-    expect(入口.textContent).toBe("冲突提示 2")
+    expect(入口.textContent).toBe("冲突提示：2")
     入口.click()
     expect(次数).toBe(1)
   })
@@ -462,7 +513,7 @@ describe("ConflictEntry · 变化重读、焦点兜底与竞态作废（FR-045�
     await 等(() => host.querySelector("[data-slot='case-conflict-entry']")?.getAttribute("data-conflict-count") === "3")
     expect(读文件 !== undefined).toBe(true)
     expect(状态.次数).toBe(2)
-    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示 3")
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示：3")
   })
 
   test("FR-047：模拟裁决写盘（待处理→已处理、计数变化）后信号触发 ⇒ 横带数字随之更新", async () => {
@@ -482,7 +533,7 @@ describe("ConflictEntry · 变化重读、焦点兜底与竞态作废（FR-045�
     记冲突文件变化(".conflicts.json")
     await 等(() => host.querySelector("[data-slot='case-conflict-entry']")?.getAttribute("data-conflict-count") === "1")
     expect(状态.次数).toBe(2)
-    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示 1")
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示：1")
   })
 
   test("FR-047：窗口 focus 触发重读，横带数字更新", async () => {
@@ -601,16 +652,27 @@ describe("横带冲突提示段（FR-024）", () => {
     const 冲突 = host.querySelector<HTMLElement>("[data-slot='case-conflict-entry']")!
     expect(提醒.tagName).toBe("BUTTON")
     expect(冲突.tagName).toBe("BUTTON")
-    expect(提醒.textContent).toBe("新提醒 1 条")
-    expect(冲突.textContent).toBe("冲突提示 2")
-    expect(提醒.parentElement !== null).toBe(true)
-    expect(提醒.parentElement === 冲突.parentElement).toBe(true)
-    const 容器 = 提醒.parentElement!
+    expect(提醒.textContent).toBe("案件提醒：1")
+    expect(冲突.textContent).toBe("冲突提示：2")
+    const 提醒壳 = 提醒.closest<HTMLElement>('[data-component="tooltip-v2-trigger"]')
+    const 冲突壳 = 冲突.closest<HTMLElement>('[data-component="tooltip-v2-trigger"]')
+    expect(提醒壳 !== null).toBe(true)
+    expect(冲突壳 !== null).toBe(true)
+    expect(提醒壳!.parentElement === 冲突壳!.parentElement).toBe(true)
+    const 容器 = 提醒壳!.parentElement!
     expect(类集(容器).includes("flex")).toBe(true)
     expect(类集(容器).includes("border-b")).toBe(true)
     expect(类集(容器).includes("px-3")).toBe(true)
     expect(类集(容器).includes("py-1")).toBe(true)
     expect(类集(提醒).includes("border-b")).toBe(false)
     expect(类集(冲突).includes("border-b")).toBe(false)
+    expect(类集(提醒壳).includes("flex-1")).toBe(true)
+    expect(类集(提醒壳).includes("basis-0")).toBe(true)
+    expect(类集(冲突壳).includes("flex-1")).toBe(true)
+    expect(类集(冲突壳).includes("basis-0")).toBe(true)
+    expect(类集(提醒).includes("flex-1")).toBe(true)
+    expect(类集(提醒).includes("basis-0")).toBe(true)
+    expect(类集(冲突).includes("flex-1")).toBe(true)
+    expect(类集(冲突).includes("basis-0")).toBe(true)
   })
 })

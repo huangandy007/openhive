@@ -176,12 +176,22 @@ export const FORM_COPY = {
   saveFailed: "保存失败，请稍后重试",
 } as const
 
-/** C-UI-3 / FR-037：右栏提醒行三态。 */
+/** C-UI-3 / FR-037：右栏提醒行三态紧凑文案与悬停详情卡。 */
 export const ALERT_COPY = {
-  pending: (count: number) => `● 记忆提议 ${count}`,
-  view: "查看 ▸",
-  none: "没有新提醒",
+  /** 单行多段提醒时用于与「案件提醒」区分。 */
+  label: "记忆提议",
+  pending: (count: number) => `记忆提议：${count}`,
+  none: "记忆提议：0",
+  failed: "记忆提议：失败",
+  /** 会话内页面级读取失败提示仍使用「读取失败」完整口径。 */
   readFailed: "读取失败",
+  detailTitle: "记忆提议",
+  detailPending: (count: number) => `待确认提议 ${count} 条`,
+  detailNone: "暂无待确认提议",
+  detailFailed: "记忆提议读取失败",
+  detailPendingHint: "仅本人可见 · 点击进入「我的记忆」待确认区",
+  detailNoneHint: "点击进入「我的记忆」待确认区",
+  detailFailedHint: "点击进入「我的记忆」",
 } as const
 
 /** C-UI-4 / FR-016：会话内确认卡固定短语。 */

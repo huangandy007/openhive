@@ -181,11 +181,19 @@ describe("memory-copy 卡片与表单文案（C-UI-2 / C-UI-6）", () => {
 })
 
 describe("memory-copy 提醒/确认/冲突/客户端错误文案（C-UI-3 / C-UI-4 / C-UI-9）", () => {
-  test("提醒行三态文案逐字", () => {
-    expect(ALERT_COPY.pending(3)).toBe("● 记忆提议 3")
-    expect(ALERT_COPY.view).toBe("查看 ▸")
-    expect(ALERT_COPY.none).toBe("没有新提醒")
-    expect(ALERT_COPY.readFailed).toBe("读取失败")
+  test("提醒行三态紧凑文案与悬停详情文案逐字（类别：数量 / 失败）", () => {
+    expect(ALERT_COPY.label).toBe("记忆提议")
+    expect(ALERT_COPY.pending(3)).toBe("记忆提议：3")
+    expect(ALERT_COPY.pending(0)).toBe("记忆提议：0")
+    expect(ALERT_COPY.none).toBe("记忆提议：0")
+    expect(ALERT_COPY.failed).toBe("记忆提议：失败")
+    expect(ALERT_COPY.detailTitle).toBe("记忆提议")
+    expect(ALERT_COPY.detailPending(3)).toBe("待确认提议 3 条")
+    expect(ALERT_COPY.detailNone).toBe("暂无待确认提议")
+    expect(ALERT_COPY.detailFailed).toBe("记忆提议读取失败")
+    expect(ALERT_COPY.detailPendingHint).toBe("仅本人可见 · 点击进入「我的记忆」待确认区")
+    expect(ALERT_COPY.detailNoneHint).toBe("点击进入「我的记忆」待确认区")
+    expect(ALERT_COPY.detailFailedHint).toBe("点击进入「我的记忆」")
   })
 
   test("确认卡与冲突卡固定短语逐字", () => {
@@ -416,6 +424,7 @@ describe("memory-copy 无内部术语、仅中文（FR-044 / controller ruling�
       FORM_COPY.bodyTooLong(150),
       FORM_COPY.charCount(3, 30),
       ALERT_COPY.pending(3),
+      ALERT_COPY.detailPending(3),
       CONFLICT_COPY.existingColumn("铁律"),
       CONFLICT_COPY.confirmedLabel("2026-12-18"),
       CONFLICT_COPY.usageCount(5),

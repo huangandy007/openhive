@@ -45,7 +45,7 @@
 ## 5. 平台展示复用与最小适配
 
 - **Decision**:
-  - 横带：复用 `case-alert-entry.tsx` 所在位置、样式 token 与 `session-panel.tsx` `提醒入口` 注入点；`CaseAlertEntry` 增可选 `并列` 样式 prop（默认输出不变）；`case-alert-entry-connected.tsx` 接受 `ai-session-slot.tsx` 传入的 `enablement`，在同一横带并排渲染原提醒与新增 `conflict-entry.tsx`；冲突段用 `LoadFileContent`/`LOAD_PROJECT_FILE`（`/file/content` 带项目头）读根 `.conflicts.json`；只数 `待处理 && 须处理`；缺失/损坏/失败显示「读取失败」，不显示 0；门控复用 `ProjectEnablement.skills()` 按技能名匹配，未加载/未读完不渲染。
+  - 横带：复用 `case-alert-entry.tsx` 所在位置、样式 token 与 `session-panel.tsx` `提醒入口` 注入点；`CaseAlertEntry` 增可选 `并列` 样式 prop（默认输出不变；并列态紧凑文案「案件提醒：N / 0 / 失败」+ `TooltipV2` 详情卡）；`case-alert-entry-connected.tsx` 接受 `ai-session-slot.tsx` 传入的 `enablement`，在同一单行统一横带等宽并排渲染案件提醒与新增 `conflict-entry.tsx`；冲突段用 `LoadFileContent`/`LOAD_PROJECT_FILE`（`/file/content` 带项目头）读根 `.conflicts.json`；只数 `待处理 && 须处理`；合法 0 条不渲染；缺失/损坏/失败横带显示「冲突提示：失败」（`TooltipV2` 详情卡说明读取失败，不显示 0），清单页显示「读取失败」；门控复用 `ProjectEnablement.skills()` 按技能名匹配，未加载/未读完不渲染。
   - 中栏：`case-route.ts` 视图表增加 `"conflicts"`；`case-view.tsx` 在 `Show when={props.api}` 之前处理 `conflicts` 分支，新增 `center/case-views/conflicts.tsx`（仿 `alerts.tsx` 的风格、版本守卫、`onCleanup`），不要求 `CaseDetailApi`。
   - 去会话处理：复用 `发到会话(文本, "替换")`/`send-to-session.ts` 的收件口机制与 `会话路径`/`sessionHref` 路由方式；新增可选一次性待预填槽以覆盖跨会话导航后右栏重挂；不自动发送。
   - 重读：复用 `layout-new.tsx` 现有文件事件接线识别 `.conflicts.json` → 模块级冲突变更信号；横带/清单订阅重读，加窗口 focus/可见性兜底；不新增后端事件或轮询；`onCleanup` 版本守卫防迟到覆盖。
@@ -64,7 +64,7 @@
 |---|---|---|
 | 已定稿 / 已签发 / 已发放文档机械识别 | case 已签发/发放 = `文书/00-文书登记表.md` 对应路径行状态 ∈ `{已签发, 已发放}`（既有 `D_STATUSES`）或文件名匹配既有发放版正则 `^\d{4}-\d{2}-\d{2}-.+-发放版\.md$`；已定稿结论 = `研判/` 文档 frontmatter `status` 或研判索引 A 行状态 ∈ `{已证实, 已排除}`；KB 用 `台账.tsv` live 行 + 既有 `DOC_STATUSES` 与权威序，草稿/已删除不当作既定知识。D 表不可解析则本次比对失败回执，不猜测。 | 复用现有受控状态与命名规则，不新造标记；不靠 AI 猜「是否定稿」。否决「按修改时间/目录猜」。 |
 | 操作人身份与项目标识 | 操作人 `--operator` > `OPENHIVE_OPERATOR` > 系统用户名，仅留痕标签；项目标识取已有 `.conflicts.json` 顶层 `project`，首次取 `--project` 或 `basename(realpath(root))`，与已有不一致拒绝写入。 | 防编号漂移与项目串档；不新建账号体系，不做认证断言。否决「每次用路径全名/随机 UUID」。 |
-| 横带并列布局与点击区域 | 同横带左右并排两个独立可点区域（左「新提醒 N 条」，右「冲突提示 N」），共享外框只画一次；计数、刷新、点击互不影响；门控未确认不渲染冲突段。 | 位置与样式沿用现有横带；不嵌套按钮避免事件冲突；否决「上下两行」「合并成一个入口」。 |
+| 横带并列布局与点击区域 | 单行统一横带等宽并排两个独立可点区域（左「案件提醒：N / 0 / 失败」，右「冲突提示：N / 失败」），各经 `TooltipV2` 提供悬停详情卡，共享外框只画一次；计数、刷新、点击互不影响；门控未确认或合法 0 条不渲染冲突段。 | 位置与样式沿用现有横带；不嵌套按钮避免事件冲突；否决「上下两行」「合并成一个入口」。 |
 | 处理后重读触发 | 复用现有文件事件接线（命中 `.conflicts.json`）+ 模块级版本信号；加窗口 focus/可见性兜底；进入清单/切项目必重读；版本守卫防迟到回包。 | 不新增后端推送或轮询；覆盖会话脚本经 bash 写盘无事件与中栏操作两类来源。否决「定时刷新」「只靠手动刷新」。 |
 | 「不同说法」重编译时机 | `create_page.py` 编译/更新页面时由会话 AI 把已裁决冲突写入 `不同说法`（source/topic 模板补该节，entity 已有）；①以新为准时 `resolve` 在同一次 journal 事务内更新旧 wiki 页 `不同说法` 并标已被取代；②/③ 不写定论，仅待核/矛盾标记。 | 随页面编译与裁决同步完成，无后台重编译任务；选项②/③ 不污染定论；否决「单独定时任务重编译全部页」。 |
 

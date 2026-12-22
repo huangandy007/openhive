@@ -138,11 +138,11 @@
 
 ---
 
-## Phase 7: User Story 5 - 右栏横带「冲突提示 N」 (Priority: P2)
+## Phase 7: User Story 5 - 右栏横带「冲突提示：N」 (Priority: P2)
 
-**Goal**: 复用现有提醒横带与项目读文件链路，显示冲突计数、读取失败态并门控启用的项目。
+**Goal**: 复用现有提醒横带与项目读文件链路，紧凑显示冲突计数、失败态与悬停详情卡，并门控启用的项目。
 
-**Independent Test**: 组件测试与真栈：合法 3 条待处理+须处理显示「冲突提示 3」；建议复核/重复/待核实不计入；0 不显示；缺失/损坏显示「读取失败」；普通项目不渲染；既有「新提醒 N 条」零回归。
+**Independent Test**: 组件测试与真栈：合法 3 条待处理+须处理显示「冲突提示：3」并悬停显示详情卡；建议复核/重复/待核实不计入；0 不渲染；缺失/损坏横带显示「冲突提示：失败」（清单页显示「读取失败」）；普通项目不渲染；与「案件提醒：N / 0 / 失败」等宽并列且零回归。
 
 - [x] T013 [P] [US5] 实现 `conflict-file.ts` 解析、计数、路径构造与变更信号，文件：`packages/app/src/project/conflict-file.ts`、`packages/app/src/project/conflict-file.test.ts`
   - 入参：从项目根读取的 `.conflicts.json` 原始内容/加载结果（`undefined` 表示缺失/失败）
@@ -151,7 +151,7 @@
 
 - [x] T014 [US5] 适配横带并实现冲突入口组件与启用门控，文件：`packages/app/src/project/conflict-entry.tsx`、`packages/app/src/project/conflict-entry.test.tsx`、`packages/app/src/project/case-alert-entry.tsx`、`packages/app/src/project/case-alert-entry-connected.tsx`、`packages/app/src/project/case-alert-entry.test.tsx`、`packages/app/src/ai-session/ai-session-slot.tsx`
   - 入参：`ProjectEnablement`（`skills()`，未加载/未含 `专案内勤` 或 `个人业务知识库` fail-closed）、`LoadFileContent`/项目文件读取能力、现有 `CaseAlertEntry` props
-  - 出参：同横带左右并排的「新提醒 N 条」 + 「冲突提示 N」；`CaseAlertEntry` 新增可选 `并列` prop 默认输出不变；读取失败/缺失/损坏显示「读取失败」，0 不渲染；点击跳 `case://<projectId>/conflicts/all`；`session-panel.tsx` 不改
+  - 出参：同横带等宽并排的「案件提醒：N / 0 / 失败」 + 「冲突提示：N / 失败」（均经 `TooltipV2` 悬停详情卡）；`CaseAlertEntry` 新增可选 `并列` prop 默认输出不变；读取失败/缺失/损坏横带显示「冲突提示：失败」，0 不渲染，清单页显示「读取失败」；点击跳 `case://<projectId>/conflicts/all`；`session-panel.tsx` 不改
   - 验证：`cd packages/app && timeout 300 bun test src/project/conflict-entry.test.tsx src/project/case-alert-entry.test.tsx`（覆盖并列布局、门控、四态、独立点击/计数、既有提醒零回归）
 
 **Checkpoint**: US5 横带可独立测试与真栈验收。

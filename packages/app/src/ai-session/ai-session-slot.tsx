@@ -462,14 +462,12 @@ function 右栏主体(props: {
             </>
           }
           提醒入口={
-            <>
-              <CaseAlertEntryConnected enablement={props.enablement} />
-              {/* 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）记忆提议提醒独立 shrink-0 横带。 */}
-              <MemoryAlertBand
-                api={props.memoryApi}
-                onOpen={props.onOpenMemoryPending}
-              />
-            </>
+            /* 【保留的定制 · 同步上游时不要丢】（027 T010 修复轮 1）统一单行提醒横带：案件提醒嵌入同一横带等宽并排。 */
+            <MemoryAlertBand
+              api={props.memoryApi}
+              onOpen={props.onOpenMemoryPending}
+              前置={<CaseAlertEntryConnected 嵌入 enablement={props.enablement} />}
+            />
           }
           // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4 / C-INJ-7）会话内记忆 UI 数据与回调。
           记忆接口={props.memoryApi}

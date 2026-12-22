@@ -17,6 +17,15 @@ async function 等(条件: () => boolean) {
   }
   throw new Error("等超时：条件始终没成立")
 }
+
+async function 悬停详情(宿主: HTMLElement) {
+  const 触发器 = 宿主.querySelector('[data-component="tooltip-v2-trigger"]')
+  expect(触发器 === null).toBe(false)
+  触发器!.dispatchEvent(new PointerEvent("pointerenter", { bubbles: false, pointerType: "mouse" }))
+  // TooltipV2 的 openDelay 是 400ms。
+  await new Promise<void>((resolve) => setTimeout(resolve, 500))
+  return document.querySelector<HTMLElement>('[data-component="tooltip-v2"]')
+}
 const 挂载清理: Array<() => void> = []
 function mount(element: () => JSX.Element) {
   const host = document.createElement("div")
@@ -70,6 +79,7 @@ function 挂横带(输入: {
   api?: CaseAlertsApi
   读文件?: LoadFileContent
   enablement?: Pick<ProjectEnablement, "skills">
+  嵌入?: boolean
 }): { host: HTMLElement; 取tabs: () => CenterTabs } {
   setCurrentProject({ id: 输入.项目, name: "组合测试项目" })
   const host = document.createElement("div")
@@ -82,7 +92,12 @@ function 挂横带(输入: {
   const dispose = render(
     () => (
       <CenterTabsProvider initialModule="project">
-        <CaseAlertEntryConnected api={输入.api ?? 假api()} 读文件={输入.读文件} enablement={输入.enablement} />
+        <CaseAlertEntryConnected
+          api={输入.api ?? 假api()}
+          读文件={输入.读文件}
+          enablement={输入.enablement}
+          嵌入={输入.嵌入}
+        />
         <探针 />
       </CenterTabsProvider>
     ),
@@ -296,7 +311,7 @@ describe("CaseAlertEntry · 并列适配（FR-024）", () => {
     expect(钮.textContent).toBe("新提醒 1 条")
   })
 
-  test("FR-024：并列 为真时去掉自身边框与内边距、占满剩余宽度，点击仍回调", async () => {
+  test("FR-024：并列 为真时去掉自身边框与内边距、占满剩余宽度并等宽居中，文案带「案件提醒：」类别前缀，点击仍回调", async () => {
     let 点击 = 0
     const host = mount(() => (
       <CaseAlertEntry 并列 projectId={() => "提醒-并列态"} api={假api()} onOpen={() => (点击 += 1)} />
@@ -312,14 +327,118 @@ describe("CaseAlertEntry · 并列适配（FR-024）", () => {
     expect(类.includes("w-full")).toBe(false)
     expect(类.includes("min-w-0")).toBe(true)
     expect(类.includes("flex-1")).toBe(true)
+    expect(类.includes("basis-0")).toBe(true)
+    expect(类.includes("justify-center")).toBe(true)
     expect(类.includes("text-[12px]")).toBe(true)
     expect(类.includes("text-v2-text-text-muted")).toBe(true)
     expect(类.includes("hover:bg-v2-overlay-simple-overlay-hover")).toBe(true)
     expect(类.includes("flex")).toBe(true)
     expect(类.includes("cursor-pointer")).toBe(true)
-    expect(钮.textContent).toBe("新提醒 1 条")
+    const 触发壳 = 钮.closest<HTMLElement>('[data-component="tooltip-v2-trigger"]')
+    expect(触发壳 !== null).toBe(true)
+    expect(类集(触发壳).includes("flex-1")).toBe(true)
+    expect(类集(触发壳).includes("basis-0")).toBe(true)
+    expect(钮.textContent).toBe("案件提醒：1")
     钮.click()
     expect(点击).toBe(1)
+  })
+
+  test("FR-024：并列 为真且全部已读 ⇒ 紧凑显示「案件提醒：0」", async () => {
+    let 回包: (() => void) | undefined
+    const api = 假api({
+      refresh: () =>
+        new Promise((resolve) => {
+          回包 = () => resolve({ kind: "ok", value: { 新建: 0, 提醒: [{ ...未读, read_at: 2 }] } })
+        }),
+    })
+    const host = mount(() => (
+      <CaseAlertEntry 并列 projectId={() => "提醒-并列零"} api={api} onOpen={() => {}} />
+    ))
+    await 等(() => 回包 !== undefined)
+    回包!()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(document.body.contains(host)).toBe(true)
+    const 钮 = host.querySelector<HTMLButtonElement>("[data-slot='case-alert-entry']")!
+    expect(钮.textContent).toBe("案件提醒：0")
+    expect(host.querySelector("[data-slot='case-alert-count']") === null).toBe(true)
+  })
+
+  test("FR-024：并列 为真且读取失败 ⇒ 紧凑显示「案件提醒：失败」，不显示 0", async () => {
+    const host = mount(() => (
+      <CaseAlertEntry
+        并列
+        projectId={() => "提醒-并列失败"}
+        api={假api({ refresh: async () => ({ kind: "error", message: "挂了" }) })}
+        onOpen={() => {}}
+      />
+    ))
+    await 等(() => host.querySelector("[data-slot='case-alert-error']") !== null)
+    expect(document.body.contains(host)).toBe(true)
+    expect(host.querySelector("[data-slot='case-alert-error']")!.textContent).toBe("案件提醒：失败")
+    expect(/\b0\b/.test(host.textContent ?? "")).toBe(false)
+  })
+
+  test("悬停详情卡：并列态有提醒时显示未读数量与打开提醒列表提示", async () => {
+    const host = mount(() => (
+      <CaseAlertEntry 并列 projectId={() => "提醒-详情有"} api={假api()} onOpen={() => {}} />
+    ))
+    await 等(() => host.querySelector("[data-slot='case-alert-count']") !== null)
+    const 卡 = await 悬停详情(host)
+    expect(卡 !== null).toBe(true)
+    const 文案 = (卡!.textContent ?? "").replace(/\s+/g, " ").trim()
+    expect(文案.includes("未读新提醒 1 条")).toBe(true)
+    expect(文案.includes("点击打开提醒列表")).toBe(true)
+  })
+
+  test("悬停详情卡：并列态读取失败时说明读取失败，并提示可打开提醒列表", async () => {
+    const host = mount(() => (
+      <CaseAlertEntry
+        并列
+        projectId={() => "提醒-详情失败"}
+        api={假api({ refresh: async () => ({ kind: "error", message: "挂了" }) })}
+        onOpen={() => {}}
+      />
+    ))
+    await 等(() => host.querySelector("[data-slot='case-alert-error']") !== null)
+    const 卡 = await 悬停详情(host)
+    expect(卡 !== null).toBe(true)
+    const 文案 = (卡!.textContent ?? "").replace(/\s+/g, " ").trim()
+    expect(文案.includes("提醒读取失败，暂时无法获取新提醒")).toBe(true)
+    expect(文案.includes("点击打开提醒列表查看")).toBe(true)
+  })
+
+  test("键盘聚焦详情卡：并列态焦点进入按钮同样显示未读数量与提示", async () => {
+    const host = mount(() => (
+      <CaseAlertEntry 并列 projectId={() => "提醒-聚焦有"} api={假api()} onOpen={() => {}} />
+    ))
+    await 等(() => host.querySelector("[data-slot='case-alert-count']") !== null)
+    const 钮 = host.querySelector<HTMLElement>("[data-slot='case-alert-entry']")!
+    钮.focus()
+    await new Promise<void>((resolve) => setTimeout(resolve, 500))
+    const 卡 = document.querySelector<HTMLElement>('[data-component="tooltip-v2"]')
+    expect(卡 !== null).toBe(true)
+    const 文案 = (卡!.textContent ?? "").replace(/\s+/g, " ").trim()
+    expect(文案.includes("未读新提醒 1 条")).toBe(true)
+    expect(文案.includes("点击打开提醒列表")).toBe(true)
+  })
+
+  test("键盘聚焦详情卡：并列态读取失败时焦点进入按钮同样说明读取失败", async () => {
+    const host = mount(() => (
+      <CaseAlertEntry
+        并列
+        projectId={() => "提醒-聚焦失败"}
+        api={假api({ refresh: async () => ({ kind: "error", message: "挂了" }) })}
+        onOpen={() => {}}
+      />
+    ))
+    await 等(() => host.querySelector("[data-slot='case-alert-error']") !== null)
+    const 钮 = host.querySelector<HTMLElement>("[data-slot='case-alert-entry']")!
+    钮.focus()
+    await new Promise<void>((resolve) => setTimeout(resolve, 500))
+    const 卡 = document.querySelector<HTMLElement>('[data-component="tooltip-v2"]')
+    expect(卡 !== null).toBe(true)
+    const 文案 = (卡!.textContent ?? "").replace(/\s+/g, " ").trim()
+    expect(文案.includes("提醒读取失败，暂时无法获取新提醒")).toBe(true)
   })
 
   test("FR-024：并列 为真时无项目占位不重复内边距，文案仍「未选择项目」", () => {
@@ -334,6 +453,8 @@ describe("CaseAlertEntry · 并列适配（FR-024）", () => {
     expect(类.includes("py-1")).toBe(false)
     expect(类.includes("min-w-0")).toBe(true)
     expect(类.includes("flex-1")).toBe(true)
+    expect(类.includes("basis-0")).toBe(true)
+    expect(类.includes("justify-center")).toBe(true)
     expect(类.includes("text-[12px]")).toBe(true)
   })
 })
@@ -353,14 +474,21 @@ describe("横带并列组合（FR-024、FR-025、FR-026、FR-045、FR-046、FR-0
     const 冲突 = host.querySelector<HTMLElement>("[data-slot='case-conflict-entry']")!
     expect(提醒.tagName).toBe("BUTTON")
     expect(冲突.tagName).toBe("BUTTON")
-    expect(提醒.textContent).toBe("新提醒 1 条")
-    expect(冲突.textContent).toBe("冲突提示 2")
+    expect(提醒.textContent).toBe("案件提醒：1")
+    expect(冲突.textContent).toBe("冲突提示：2")
     expect(冲突.getAttribute("data-conflict-count")).toBe("2")
-    expect(提醒.parentElement !== null).toBe(true)
-    expect(提醒.parentElement === 冲突.parentElement).toBe(true)
+    const 提醒壳 = 提醒.closest<HTMLElement>('[data-component="tooltip-v2-trigger"]')
+    const 冲突壳 = 冲突.closest<HTMLElement>('[data-component="tooltip-v2-trigger"]')
+    expect(提醒壳 !== null).toBe(true)
+    expect(冲突壳 !== null).toBe(true)
+    expect(提醒壳!.parentElement === 冲突壳!.parentElement).toBe(true)
     expect(提醒.contains(冲突)).toBe(false)
     expect(冲突.contains(提醒)).toBe(false)
-    const 容器 = 提醒.parentElement!
+    const 容器 = 提醒壳!.parentElement!
+    expect(类集(提醒壳).includes("flex-1")).toBe(true)
+    expect(类集(提醒壳).includes("basis-0")).toBe(true)
+    expect(类集(冲突壳).includes("flex-1")).toBe(true)
+    expect(类集(冲突壳).includes("basis-0")).toBe(true)
     expect(类集(容器).includes("flex")).toBe(true)
     expect(类集(容器).includes("border-b")).toBe(true)
     expect(类集(容器).includes("px-3")).toBe(true)
@@ -370,9 +498,42 @@ describe("横带并列组合（FR-024、FR-025、FR-026、FR-045、FR-046、FR-0
     expect(类集(提醒).includes("min-w-0")).toBe(true)
     expect(类集(冲突).includes("min-w-0")).toBe(true)
     expect(类集(提醒).includes("flex-1")).toBe(true)
+    expect(类集(提醒).includes("basis-0")).toBe(true)
+    expect(类集(提醒).includes("justify-center")).toBe(true)
     expect(类集(冲突).includes("flex-1")).toBe(true)
+    expect(类集(冲突).includes("basis-0")).toBe(true)
+    expect(类集(冲突).includes("justify-center")).toBe(true)
     expect(host.querySelectorAll("[data-slot='case-alert-entry']").length).toBe(1)
     expect(host.querySelectorAll("[data-slot='case-conflict-entry']").length).toBe(1)
+  })
+
+  test("嵌入模式：不渲染自己的 case-alert-band，两个入口直接落在宿主同一横带里并可点", async () => {
+    const 项目 = "组合-嵌入-1"
+    const { host, 取tabs } = 挂横带({
+      项目,
+      读文件: 文本读(冲突内容(项目, [冲突记录行(1)])),
+      enablement: 启用([技能("专案内勤")]),
+      嵌入: true,
+    })
+    await 等(
+      () =>
+        host.querySelector("[data-slot='case-alert-count']") !== null &&
+        host.querySelector("[data-slot='case-conflict-entry']") !== null,
+    )
+    expect(host.querySelector("[data-slot='case-alert-band']") === null).toBe(true)
+    const 提醒 = host.querySelector<HTMLElement>("[data-slot='case-alert-entry']")!
+    const 冲突 = host.querySelector<HTMLElement>("[data-slot='case-conflict-entry']")!
+    const 提醒壳 = 提醒.closest<HTMLElement>('[data-component="tooltip-v2-trigger"]')
+    const 冲突壳 = 冲突.closest<HTMLElement>('[data-component="tooltip-v2-trigger"]')
+    expect(提醒壳 !== null).toBe(true)
+    expect(冲突壳 !== null).toBe(true)
+    expect(提醒壳!.parentElement === 冲突壳!.parentElement).toBe(true)
+    expect(提醒.tagName).toBe("BUTTON")
+    expect(冲突.tagName).toBe("BUTTON")
+    expect(提醒.textContent).toBe("案件提醒：1")
+    提醒.click()
+    冲突.click()
+    expect(取tabs().pane(0).tabs.length).toBe(2)
   })
 
   test("FR-024/FR-026/FR-048：两个区域各自点击互不影响，冲突打开 conflicts/all", async () => {
@@ -411,8 +572,8 @@ describe("横带并列组合（FR-024、FR-025、FR-026、FR-045、FR-046、FR-0
         host.querySelector("[data-slot='case-alert-count']") !== null,
     )
     expect(document.body.contains(host)).toBe(true)
-    expect(host.querySelector("[data-slot='case-conflict-error']")!.textContent).toBe("读取失败")
-    expect(host.querySelector("[data-slot='case-alert-entry']")!.textContent).toBe("新提醒 1 条")
+    expect(host.querySelector("[data-slot='case-conflict-error']")!.textContent).toBe("冲突提示：失败")
+    expect(host.querySelector("[data-slot='case-alert-entry']")!.textContent).toBe("案件提醒：1")
     expect(host.querySelector("[data-slot='case-conflict-entry']") === null).toBe(true)
   })
 
@@ -433,8 +594,8 @@ describe("横带并列组合（FR-024、FR-025、FR-026、FR-045、FR-046、FR-0
         host.querySelector("[data-slot='case-conflict-entry']") !== null,
     )
     expect(document.body.contains(host)).toBe(true)
-    expect(host.querySelector("[data-slot='case-alert-error']")!.textContent).toBe("读取失败")
-    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示 1")
+    expect(host.querySelector("[data-slot='case-alert-error']")!.textContent).toBe("案件提醒：失败")
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示：1")
   })
 
   const 门控情形: Array<{ 名: string; 状态?: Pick<ProjectEnablement, "skills"> }> = [
@@ -476,7 +637,7 @@ describe("横带并列组合（FR-024、FR-025、FR-026、FR-045、FR-046、FR-0
           host.querySelector("[data-slot='case-conflict-entry']") !== null,
       )
       expect(读次数).toBe(1)
-      expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示 1")
+      expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示：1")
     })
   }
 
@@ -497,6 +658,6 @@ describe("横带并列组合（FR-024、FR-025、FR-026、FR-045、FR-046、FR-0
     置技能们([技能("专案内勤")])
     await 等(() => host.querySelector("[data-slot='case-conflict-entry']") !== null)
     expect(读次数).toBe(1)
-    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示 1")
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示：1")
   })
 })

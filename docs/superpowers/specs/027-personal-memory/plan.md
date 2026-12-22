@@ -391,7 +391,7 @@ server/openhive/personal-memory.ts  ──▶  src/personal-memory/*（领域库
 
 ### 7.11 会话内 UI
 
-- 右栏提醒行：`ai-session/ai-session-slot.tsx` 的提醒入口并列挂 `<MemoryAlertEntryConnected/>`，保留 `CaseAlertEntryConnected`；三态严格按 `GET /alerts`（`pending_count > 0` →「● 记忆提议 N」+「查看 ▸」；0 →「没有新提醒」；失败/不合法 →「读取失败」，不显示 0）。
+- 右栏提醒行：`ai-session/ai-session-slot.tsx` 的提醒入口只挂一条统一 `MemoryAlertBand`，通过 `前置` 嵌入 `CaseAlertEntryConnected`（单行横带、各段等宽可点）；三态严格按 `GET /alerts`（`pending_count > 0` →「记忆提议：N」；0 →「记忆提议：0」；失败/不合法 →「记忆提议：失败」，不显示 0），各段经 `TooltipV2` 提供只含状态 / 数量 / 点击提示的悬停详情卡。
 - `session-panel.tsx`：`SessionTurn` 的 `messageID` 是 **user 消息 id**，assistant 消息以 `parentID === userMsg.id` 归属该 turn；据此按提议/冲突记录的 assistant `message_id` 找到其 `parentID`，在对应 user turn 的 `SessionTurn children` 槽位挂载 `MemoryConfirmCard` / `MemoryConflictCard` / `MemoryApplyHint`（生效提示直接取该 assistant 消息的 `info.metadata["oh_personal_memory"].applyHints`）；卡片数据来自接口与消息 UI 元数据，不写消息历史；操作后最多显示一行 ≤20 字本地状态（如「已保存到我的记忆」）。
 - 确认卡：头部「记忆提议 · AI 想记住」、四按钮「确认 / 改一改 / 只留本项目 / 不要」无默认选中、底部固定说明文字、无倒计时催办。冲突卡：头部「记忆冲突 · 与已有条目不一致」、左右并排、四选项文案按 spec FR-020（不使用 026 旧文案）、无默认、底部「不设默认；不选就保持原样」。
 

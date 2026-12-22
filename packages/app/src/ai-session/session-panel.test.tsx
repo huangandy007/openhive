@@ -4903,7 +4903,7 @@ describe("SessionPanel 轻量生效提示挂载（T010 / C-INJ-7 / FR-041）", (
     宿主.querySelector<HTMLButtonElement>('[data-slot="memory-confirm-confirm"]')!.click()
     await 等到(() => 宿主.querySelector('[data-slot="memory-session-status"]') !== null)
     await 等到(() => 告警次数 > 初次告警)
-    await 等到(() => 取文本(告警宿主.querySelector('[data-slot="memory-alert-entry"]')) === "没有新提醒")
+    await 等到(() => 取文本(告警宿主.querySelector('[data-slot="memory-alert-entry"]')) === "记忆提议：0")
     expect(告警次数).toBe(初次告警 + 1)
   })
 })

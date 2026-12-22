@@ -26,7 +26,7 @@ ConflictRecord (0..n) ── referenced by ──> wiki 摘要页 / 主题页「
 
 - 文件编码 UTF-8（无 BOM 输出），顶层不得为数组/null/带未知字段的对象。
 - 初始化（`init_case.py` / `init_kb.py`）与首次成功 `check`（即使 0 冲突）写入规范空文件：`{"version": 1, "project": "...", "records": []}`；`--dry-run` 不写也不创建。
-- 读取时文件不存在、零字节、非法 JSON、`version` 不支持、字段缺失/类型错/未知枚举/重复 `id`/`id` 与重算不符、状态与 `resolution` 不一致，均视为不可用：脚本 fail-closed 拒绝覆盖并提示修复/备份；界面显示「读取失败」。
+- 读取时文件不存在、零字节、非法 JSON、`version` 不支持、字段缺失/类型错/未知枚举/重复 `id`/`id` 与重算不符、状态与 `resolution` 不一致，均视为不可用：脚本 fail-closed 拒绝覆盖并提示修复/备份；界面横带显示「冲突提示：失败」、中栏清单页显示「读取失败」。
 
 ## 3. ConflictRecord
 

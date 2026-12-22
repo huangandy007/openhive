@@ -48,7 +48,7 @@
 ```json
 { "ok": true, "state": "ok", "pending_count": 3 }
 ```
-- `state="ok"` 且 `pending_count > 0` ⇒ 前端显示「● 记忆提议 N」+「查看 ▸」；`pending_count === 0` ⇒ 「没有新提醒」；读取失败 ⇒ 路由返回 `500 { code:"read_failed" }`，前端显示「读取失败」（不显示 0）。前端 fail-closed：拿不到 `ok:true` 一律按读取失败处理。
+- `state="ok"` 且 `pending_count > 0` ⇒ 前端横带紧凑显示「记忆提议：N」（悬停详情卡显示待确认数量与进入提示）；`pending_count === 0` ⇒ 「记忆提议：0」；读取失败 ⇒ 路由返回 `500 { code:"read_failed" }`，前端横带显示「记忆提议：失败」并在悬停详情卡说明读取失败（不显示 0；页面级读取失败仍显示「读取失败」）。前端 fail-closed：拿不到 `ok:true` 一律按失败处理。
 - 仅返回计数，不返回提议内容。
 
 ---

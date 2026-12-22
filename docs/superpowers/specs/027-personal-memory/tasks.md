@@ -234,13 +234,13 @@ description: "个人记忆（用户级 · 跨项目）的实现任务清单（TD
 
 **Goal**: 会话内出现 AI 确认卡/冲突卡/轻量生效提示，右栏提醒行三态；卡片不写入消息历史、四按钮/四选项无默认、不由系统替用户选择。
 
-**Independent Test**: 组件夹具断言确认卡/冲突卡固定文案与无默认选中、固定底部说明；生效提示行「查看/停用/不再提示」且偏好 off 不显示；提醒行三态（待确认 N / 没有新提醒 / 读取失败 fail-closed）；session-panel 按 assistant `message_id` 找 `parentID` 挂到 user turn 的 `SessionTurn children`。
+**Independent Test**: 组件夹具断言确认卡/冲突卡固定文案与无默认选中、固定底部说明；生效提示行「查看/停用/不再提示」且偏好 off 不显示；提醒行三态紧凑文案（记忆提议：N / 记忆提议：0 / 记忆提议：失败 fail-closed）与悬停详情卡；session-panel 按 assistant `message_id` 找 `parentID` 挂到 user turn 的 `SessionTurn children`。
 
 ### T010 [US2] 会话内确认卡/冲突卡/生效提示/提醒行与 SessionTurn 挂载
 
 - [ ] T010 [US2] 实现会话内交互组件与右栏提醒行并挂载到 SessionTurn 槽位，文件：`packages/app/src/personal-memory/{memory-confirm-card,memory-conflict-card,memory-apply-hint,memory-alert-entry,memory-alert-entry-connected}.tsx`、`packages/app/src/ai-session/{session-panel,ai-session-slot}.tsx`、`packages/app/src/personal-memory/{memory-confirm-card,memory-conflict-card,memory-apply-hint,memory-alert-entry}.test.tsx`、`packages/app/src/ai-session/session-panel.test.tsx`
   - **入参**：`contracts/ui.md` C-UI-3/4、`contracts/injection.md` C-INJ-7、`contracts/http-api.md` C-API-3/4、FR-011..020/022/029/041、T008 的 `memory-copy.ts`/`memory-api.ts`、T009 的视图接线、现有 `SessionTurn`（只用 `children` 槽、不改核心）与 `ai-session-slot.tsx` 的 `CaseAlertEntryConnected`
-  - **出参**：`MemoryConfirmCard` 头部「记忆提议 · AI 想记住」、四按钮「确认 / 改一改 / 只留本项目 / 不要」无默认选中、底部固定说明、无倒计时催办、操作后最多一行 ≤20 字本地状态；`MemoryConflictCard` 头部「记忆冲突 · 与已有条目不一致」、左右并排、四选项文案按 FR-020、无默认、底部「不设默认；不选就保持原样」；`MemoryApplyHint` 浅灰行「已按你的偏好：{title} · 查看 / 停用」+「不再提示」（写偏好 `personalMemory.applyHint=off`，停用调接口并写审计）；`MemoryAlertEntry` 三态（`pending_count>0` →「● 记忆提议 N」+「查看 ▸」；0 →「没有新提醒」；失败/不合法 →「读取失败」，不显示 0），`MemoryAlertEntryConnected` 接线 `GET /alerts` 且 fail-closed；`session-panel.tsx` 按 assistant `message_id` 找 `parentID` 定位 user turn，在 `SessionTurn children` 挂载确认卡/冲突卡/生效提示，卡片数据来自接口与消息 UI 元数据，不写消息历史；`ai-session-slot.tsx` 并列挂 `<MemoryAlertEntryConnected/>` 并保留 `CaseAlertEntryConnected`
+  - **出参**：`MemoryConfirmCard` 头部「记忆提议 · AI 想记住」、四按钮「确认 / 改一改 / 只留本项目 / 不要」无默认选中、底部固定说明、无倒计时催办、操作后最多一行 ≤20 字本地状态；`MemoryConflictCard` 头部「记忆冲突 · 与已有条目不一致」、左右并排、四选项文案按 FR-020、无默认、底部「不设默认；不选就保持原样」；`MemoryApplyHint` 浅灰行「已按你的偏好：{title} · 查看 / 停用」+「不再提示」（写偏好 `personalMemory.applyHint=off`，停用调接口并写审计）；`MemoryAlertEntry` 三态紧凑文案（`pending_count>0` →「记忆提议：N」；0 →「记忆提议：0」；失败/不合法 →「记忆提议：失败」，不显示 0）+ `TooltipV2` 悬停详情卡（只含状态 / 数量 / 点击提示），`MemoryAlertEntryConnected` 接线 `GET /alerts` 且 fail-closed；`session-panel.tsx` 按 assistant `message_id` 找 `parentID` 定位 user turn，在 `SessionTurn children` 挂载确认卡/冲突卡/生效提示，卡片数据来自接口与消息 UI 元数据，不写消息历史；`ai-session-slot.tsx` 并列挂 `<MemoryAlertEntryConnected/>` 并保留 `CaseAlertEntryConnected`
   - **微步骤（每条 2–5 分钟）**：
     1. 写红：`memory-confirm-card.test.tsx` 断言固定文案、四按钮无默认、底部说明、提交只调一次接口并显示 ≤20 字状态；实现确认卡跑绿。
     2. 写红：`memory-conflict-card.test.tsx` 断言双方并排、四选项按 FR-020、无默认、底部固定说明、不自动覆盖；实现冲突卡跑绿。
