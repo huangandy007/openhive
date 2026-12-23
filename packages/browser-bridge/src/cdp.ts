@@ -939,6 +939,30 @@ export interface CreateBrowserDriverOptions {
   readonly owned?: BrowserLaunchOptions
 }
 
+/** Bridge-side runtime overrides for the browser driver (M0 可切换 attach/owned 与调试端口，无需改源码)。 */
+export const DRIVER_ENV = "OPENHIVE_BRIDGE_DRIVER"
+export const CDP_PORT_ENV = "OPENHIVE_BRIDGE_CDP_PORT"
+export const BROWSER_EXEC_ENV = "OPENHIVE_BRIDGE_BROWSER_EXEC"
+
+function portFromEnv(env: Env): number {
+  const raw = (env[CDP_PORT_ENV] ?? "").trim()
+  if (!/^\d+$/.test(raw)) return DEFAULT_CDP_PORT
+  const value = Number(raw)
+  return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : DEFAULT_CDP_PORT
+}
+
+export function browserDriverOptionsFromEnv(env: Env = process.env): CreateBrowserDriverOptions {
+  const mode: BrowserDriverKind = (env[DRIVER_ENV] ?? "").trim().toLowerCase() === "owned" ? "owned" : "attach"
+  const port = portFromEnv(env)
+  const executableRaw = (env[BROWSER_EXEC_ENV] ?? "").trim()
+  const executable = executableRaw === "" ? undefined : executableRaw
+  return {
+    mode,
+    attach: { port, ...(executable === undefined ? {} : { executable }) },
+    owned: { port, env, ...(executable === undefined ? {} : { executable }) },
+  }
+}
+
 /**
  * 按模式构造驱动；上层只拿 `BrowserDriver` 接口，切换 Attach/Owned 不改变工具/快照/协议契约。
  * 缺省 Attach（复用用户已登录浏览器）；M0 判定不可用时切 `"owned"`。

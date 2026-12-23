@@ -23,6 +23,7 @@
 | `--server <url>` | 无 | 显式指定 openhive 服务端基地址（http/https）；优先级高于环境变量与文件名内嵌 origin |
 | `OPENHIVE_BRIDGE_SERVER_URL` | 无 | 服务端基地址覆盖；未设时用下载文件名内嵌 origin，最后兜底 `http://127.0.0.1:4096` |
 | `OPENHIVE_BRIDGE_PAIR_CODE` | 无 | 配对码覆盖（优先级低于 `--pair`） |
+| `OPENHIVE_BRIDGE_DRIVER` / `OPENHIVE_BRIDGE_CDP_PORT` / `OPENHIVE_BRIDGE_BROWSER_EXEC` | `attach` / `9222` / 自动查找 | 本机助手浏览器驱动模式（`attach` 复用已有调试端口浏览器；`owned` 用专用 profile 拉起独立窗口）、CDP 端口与浏览器可执行文件；9222 被非调试浏览器占用或端口冲突时改 `owned` + 空闲端口（如 `9333`） |
 | `--no-autostart` / `OPENHIVE_BRIDGE_NO_AUTOSTART=1` | 无 | 关闭 Windows 开机自启（HKCU Run）并清理已有启动项；亦支持 `OPENHIVE_BRIDGE_AUTOSTART=0`；非 Windows 记录不支持。**仅编译后的单文件助手启用自启**：源码/开发运行（`bun src/index.ts`）记录 skipped 且不写注册表（绝不注册 bun.exe）；升级/重装后首次以新编译 exe 启动 best-effort 覆盖 HKCU Run 指向新 exe 路径 |
 
 ## 1. 自动化测试（TDD：先红后绿，命令在受影响 package 内跑）

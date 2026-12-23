@@ -21,7 +21,7 @@ import {
   type AutostartOutcome,
   type AutostartOptions,
 } from "./autostart"
-import { createBrowserDriver, type BrowserDriver } from "./cdp"
+import { browserDriverOptionsFromEnv, createBrowserDriver, type BrowserDriver } from "./cdp"
 import {
   loadBridgeConfig,
   pairOnStartup,
@@ -70,7 +70,7 @@ export interface BridgeRuntime {
  */
 export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): BridgeRuntime {
   const env = options.env ?? process.env
-  const driver = options.driver ?? createBrowserDriver()
+  const driver = options.driver ?? createBrowserDriver(browserDriverOptionsFromEnv(env))
   const siteSkillProvider: SiteSkillProvider =
     options.siteSkillProvider ?? ((system: string): SiteSkillInfo | null => loadLocalSiteSkill(system, env))
   const tools = createBridgeTools({

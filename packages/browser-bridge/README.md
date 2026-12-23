@@ -19,6 +19,10 @@ bun run build   # bun build ./src/index.ts --compile --outfile dist/openhive-bro
   已有 `bridge.json` 的 origin → 缺省 `http://127.0.0.1:4096`；
 - 重装/换服务端：文件名 `-s-` origin 与旧 `bridge.json` 不同时优先用新配对码；旧绑定 4401
   自动清理陈旧 `bridge.json`，若文件名仍带配对码则即时重配一次；
+- 浏览器驱动/调试端口（M0 可切换，避免占用/非调试浏览器冲突）：
+  - `OPENHIVE_BRIDGE_DRIVER=attach|owned`（缺省 `attach`：复用本机已开调试端口的浏览器；`owned`：用助手专用 user-data-dir 拉起独立浏览器窗口）；
+  - `OPENHIVE_BRIDGE_CDP_PORT=<1-65535>`（缺省 `9222`；最终探测地址 `http://127.0.0.1:<port>`）；
+  - `OPENHIVE_BRIDGE_BROWSER_EXEC=<可执行文件路径>`（可选，显式指定 Edge/Chrome）。
 - 开机自启：Windows 普通用户 best-effort 写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
   （值名 `OpenHiveBrowserBridge`）；**仅编译后的单文件 exe 启用**——源码/开发运行（`bun src/index.ts`）
   跳过且不碰注册表（不会注册 bun.exe）；`--no-autostart` / `OPENHIVE_BRIDGE_NO_AUTOSTART=1` /
