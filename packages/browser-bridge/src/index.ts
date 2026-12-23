@@ -1,5 +1,7 @@
 /**
- * 028 本机助手入口（T015 骨架；T016/T017 在此接入 CDP 驱动、快照与工具执行面）。
+ * 028 本机助手入口（T015 骨架；T017 在此接入 CDP 驱动、页面工具执行面与 RelayClient handler）。
+ *
+ * `createBridgeRuntime` 暴露可注入的运行时工厂（桩驱动/站点技能/时钟），只构造对象不连浏览器/WS。
  *
  * 启动顺序（contracts/bridge-protocol.md §7）：
  * 1. 已有有效 bridge.json 且未显式给 `--pair`/环境变量配对码 → 复用 token 重连（下载文件名里残留的
@@ -13,10 +15,63 @@
  */
 
 import { BRIDGE_VERSION } from "./constants"
+import { createBrowserDriver, type BrowserDriver } from "./cdp"
 import { loadBridgeConfig, pairOnStartup, removeBridgeConfig, resolvePairingCode, type BridgeConfig } from "./pair"
-import { RelayClient } from "./relay-client"
+import { RelayClient, type ToolHandlerRegistry } from "./relay-client"
+import { loadLocalSiteSkill, type SiteSkillInfo } from "./site-skill"
+import {
+  createBridgeTools,
+  type BridgeTools,
+  type BridgeToolsOptions,
+  type SiteSkillProvider,
+  type UserActivityProvider,
+} from "./tools"
 
-async function startRelay(config: BridgeConfig): Promise<number> {
+/** 可注入的桥运行时参数（单测传桩驱动/站点技能/时钟，不启动真实浏览器或 WebSocket）。 */
+export interface BridgeRuntimeOptions {
+  readonly driver?: BrowserDriver
+  readonly env?: Record<string, string | undefined>
+  readonly siteSkillProvider?: SiteSkillProvider
+  readonly userActivity?: UserActivityProvider
+  readonly writeSettleTimeoutMs?: number
+  readonly writePollIntervalMs?: number
+  readonly sleep?: BridgeToolsOptions["sleep"]
+  readonly now?: BridgeToolsOptions["now"]
+  readonly screenshotMaxBytes?: number
+  readonly generateSnapshotId?: BridgeToolsOptions["generateSnapshotId"]
+}
+
+export interface BridgeRuntime {
+  readonly driver: BrowserDriver
+  readonly tools: BridgeTools
+  readonly handlers: ToolHandlerRegistry
+}
+
+/**
+ * 构造桥运行时（驱动 + 工具执行面 + RelayClient handler 表）。
+ * 只创建对象，不调用 `driver.connect()`、不建 WebSocket；首次工具调用才连浏览器。
+ */
+export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): BridgeRuntime {
+  const env = options.env ?? process.env
+  const driver = options.driver ?? createBrowserDriver()
+  const siteSkillProvider: SiteSkillProvider =
+    options.siteSkillProvider ?? ((system: string): SiteSkillInfo | null => loadLocalSiteSkill(system, env))
+  const tools = createBridgeTools({
+    driver,
+    env,
+    siteSkillProvider,
+    ...(options.userActivity === undefined ? {} : { userActivity: options.userActivity }),
+    ...(options.writeSettleTimeoutMs === undefined ? {} : { writeSettleTimeoutMs: options.writeSettleTimeoutMs }),
+    ...(options.writePollIntervalMs === undefined ? {} : { writePollIntervalMs: options.writePollIntervalMs }),
+    ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.screenshotMaxBytes === undefined ? {} : { screenshotMaxBytes: options.screenshotMaxBytes }),
+    ...(options.generateSnapshotId === undefined ? {} : { generateSnapshotId: options.generateSnapshotId }),
+  })
+  return { driver, tools, handlers: tools.handlers() }
+}
+
+async function startRelay(config: BridgeConfig, runtime: BridgeRuntime = createBridgeRuntime()): Promise<number> {
   return await new Promise<number>((resolve) => {
     let settled = false
     const finish = (code: number) => {
@@ -34,9 +89,9 @@ async function startRelay(config: BridgeConfig): Promise<number> {
       token: config.token,
       terminalName: config.terminalName,
       version: BRIDGE_VERSION,
-      // T016/T017：在此注册页面工具 handler（setHandler / options.handlers）；
-      // 未注册的工具由 RelayClient 统一回 `{ ok:false, error:{ code:"unknown_tool" } }`。
-      handlers: {},
+      // T017：桥执行面 handler 由 createBridgeRuntime 统一注册（页面读/填/写工具）；
+      // list_systems / get_site_skill 由中继本地读取站点技能，不在此注册。
+      handlers: runtime.handlers,
       onReplaced: (info) => {
         // 4001 = 同账号新连接上线替换本终端：RelayClient 已终止重连，输出固定中文文案后干净退出。
         console.error(info.message)
