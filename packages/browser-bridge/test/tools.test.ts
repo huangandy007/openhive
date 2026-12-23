@@ -110,6 +110,7 @@ interface StubErrors {
 
 class StubDriver implements BrowserDriver {
   readonly kind = "owned" as const
+  connected = true
   readonly connects: number[] = []
   readonly closes: number[] = []
   readonly evaluateExpressions: string[] = []
@@ -143,6 +144,11 @@ class StubDriver implements BrowserDriver {
   async connect(): Promise<void> {
     this.connects.push(this.connects.length)
     if (this.errors.connect !== undefined) throw this.errors.connect
+    this.connected = true
+  }
+
+  isConnected(): boolean {
+    return this.connected
   }
 
   async close(): Promise<void> {
@@ -399,6 +405,18 @@ describe("T017 tools · FR-007/FR-009 只读与可逆填写", () => {
     await expectToolError(tools.execute("open_page", {}), "bad_input")
     await expectToolError(tools.execute("open_page", { url: "file:///C:/Windows/win.ini" }), "bad_input")
     expect(driver.navigates).toEqual([article.url])
+  })
+
+  test("浏览器连接断开后下一次工具调用自动重连", async () => {
+    const driver = new StubDriver([recordsPage(), recordsPage()])
+    const tools = makeTools(driver)
+    await tools.execute("read_page", {})
+    expect(driver.connects.length).toBe(1)
+
+    driver.connected = false
+    const snapshot = pageSnapshotOf(await tools.execute("read_page", {}))
+    expect(snapshot.title).toBe("记录查询")
+    expect(driver.connects.length).toBe(2)
   })
 
   test("FR-007 open_page 缺 url 且无 site skill 入口 → bad_input，不调用驱动", async () => {

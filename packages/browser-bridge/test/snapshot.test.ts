@@ -427,10 +427,10 @@ function errorMessageOf(error: unknown): string | null {
 
 function createFakeCdp(options: FakeCdpOptions = {}) {
   const sent: Array<Record<string, unknown>> = []
-  const sockets: Array<{ url: string; closed: boolean }> = []
+  const sockets: Array<{ url: string; closed: boolean; drop: () => void }> = []
 
   const socketFactory = (url: string): CdpSocket => {
-    const entry = { url, closed: false }
+    const entry = { url, closed: false, drop: () => {} }
     sockets.push(entry)
     const socket: CdpSocket = {
       send: (data: string) => {
@@ -460,6 +460,7 @@ function createFakeCdp(options: FakeCdpOptions = {}) {
         socket.onClose?.(1000, "closed")
       },
     }
+    entry.drop = () => socket.onClose?.(1006, "connection lost")
     queueMicrotask(() => socket.onOpen?.())
     return socket
   }
@@ -701,6 +702,34 @@ describe("T016 cdp · 驱动接口切换与门控", () => {
     expect(await driver.currentPage()).toEqual({ url: "https://example.test/", title: "示例" })
     await driver.close()
     expect(cdp.sockets.every((socket) => socket.closed)).toBe(true)
+  })
+
+  test("FR-006 Owned 浏览器连接断开后 isConnected=false，重连会重新拉起浏览器", async () => {
+    const cdp = createFakeCdp()
+    let spawns = 0
+    const driver = new OwnedBrowserDriver({
+      finder: () => "C:/Chrome/chrome.exe",
+      spawn: () => {
+        spawns += 1
+        return { pid: spawns, kill: () => {} }
+      },
+      fetch: okFetch,
+      socketFactory: cdp.socketFactory,
+      profileDir: "C:/tmp/openhive-profile",
+      now: () => 0,
+      sleep: async () => {},
+    })
+    await driver.connect()
+    expect(driver.isConnected()).toBe(true)
+    expect(spawns).toBe(1)
+
+    cdp.sockets[0]!.drop()
+    expect(driver.isConnected()).toBe(false)
+
+    await driver.connect()
+    expect(driver.isConnected()).toBe(true)
+    expect(spawns).toBe(2)
+    await driver.close()
   })
 
   test("FR-006 驱动按 ref 执行 click/fill（只派发 input/change，不含提交/Enter）与 screenshot", async () => {

@@ -1349,7 +1349,8 @@ export class BridgeTools {
   private async ensureConnected(): Promise<void> {
     if (this.driverReady !== undefined) {
       await this.driverReady
-      return
+      if (this.driver.isConnected === undefined || this.driver.isConnected()) return
+      this.driverReady = undefined
     }
     let connectPromise: Promise<void>
     try {

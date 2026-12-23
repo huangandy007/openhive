@@ -76,6 +76,8 @@ export interface ScreenshotResult {
 /** 上层（T017 工具执行面）唯一依赖的驱动接口；Attach/Owned 可替换。 */
 export interface BrowserDriver {
   readonly kind: BrowserDriverKind
+  /** 当前连接是否仍存活（供上层在浏览器窗口被关闭后触发重连）。 */
+  isConnected?(): boolean
   connect(): Promise<void>
   close(): Promise<void>
   /** 内部页面脚本求值（只由桥自身调用，不暴露为通用工具）。 */
@@ -331,6 +333,10 @@ export class CdpClient {
     this.socketFactory = options.socketFactory ?? defaultCdpSocketFactory
     this.commandTimeoutMs = positiveIntOr(options.commandTimeoutMs, DEFAULT_COMMAND_TIMEOUT_MS)
     this.connectTimeoutMs = positiveIntOr(options.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS)
+  }
+
+  isConnected(): boolean {
+    return this.connected
   }
 
   connect(): Promise<void> {
@@ -624,8 +630,13 @@ abstract class CdpDriverBase implements BrowserDriver {
 
   abstract connect(): Promise<void>
 
+  isConnected(): boolean {
+    return this.session !== null && this.session.client.isConnected()
+  }
+
   diagnostics(): BridgeDiagnostics {
-    return { browser: this.session !== null ? "available" : "unknown" }
+    if (this.session !== null) return { browser: this.isConnected() ? "available" : "unavailable" }
+    return { browser: "unknown" }
   }
 
   protected requireSession(): { readonly client: CdpClient; readonly sessionId: string } {
@@ -817,7 +828,10 @@ export class AttachCdpDriver extends CdpDriverBase {
   }
 
   async connect(): Promise<void> {
-    if (this.session !== null) return
+    if (this.session !== null) {
+      if (this.isConnected()) return
+      await this.close()
+    }
     const port = resolvePort(this.options.port)
     const host = resolveHost(this.options.host)
     const baseUrl = `http://${host}:${port}`
@@ -887,7 +901,10 @@ export class OwnedBrowserDriver extends CdpDriverBase {
   }
 
   async connect(): Promise<void> {
-    if (this.session !== null) return
+    if (this.session !== null) {
+      if (this.isConnected()) return
+      await this.close()
+    }
     const port = resolvePort(this.options.port)
     const host = resolveHost(this.options.host)
     const executable = this.options.executable?.trim() || resolveBrowserExecutable(this.options.finder)
@@ -957,8 +974,16 @@ export class AutoBrowserDriver implements BrowserDriver {
     return this.active?.kind ?? "auto"
   }
 
+  isConnected(): boolean {
+    return this.active?.isConnected?.() === true
+  }
+
   async connect(): Promise<void> {
-    if (this.active !== null) return
+    if (this.active !== null) {
+      if (this.active.isConnected?.() !== false) return
+      await this.active.close().catch(() => {})
+      this.active = null
+    }
     try {
       await this.attach.connect()
       this.active = this.attach
@@ -1014,6 +1039,7 @@ export class AutoBrowserDriver implements BrowserDriver {
 
   diagnostics(): BridgeDiagnostics {
     const active = this.active
+    if (active !== null && active.isConnected?.() === false) return { browser: "unavailable" }
     return active?.diagnostics?.() ?? { browser: "unknown" }
   }
 }
