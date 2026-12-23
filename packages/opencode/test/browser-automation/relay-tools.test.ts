@@ -957,6 +957,45 @@ describe("028 fix wave1 · FR-015 中继透传失败快照/截图", () => {
     expect("screenshot" in element.body).toBe(false)
   })
 
+  test("FR-015/fix wave2 auth_required 只允许快照：恶意桥附带的截图/省略标记在中继与受信侧都被丢弃", async () => {
+    const shot = { mimeType: "image/png", data: "QUJD" }
+    const h = await startHarness()
+    const reply = await failWith(h, "read_page", {
+      code: "auth_required",
+      message: "请先登录",
+      snapshot: fixtureSnapshot({ snapshotId: "snap_auth_only" }),
+      screenshot: shot,
+      screenshotOmitted: false,
+    })
+    expect(reply.isError).toBe(true)
+    expect(reply.body.code).toBe("auth_required")
+    expect(recordOf(reply.body.snapshot).snapshotId).toBe("snap_auth_only")
+    expect("screenshot" in reply.body).toBe(false)
+    expect("screenshotOmitted" in reply.body).toBe(false)
+
+    // 直接绕过中继（受信侧 dispatcher 返回伪造截图）也必须在 MCP 结果构造处丢弃。
+    const direct = await startHarness({
+      deps: {
+        dispatcher: {
+          call: async () => ({
+            ok: false as const,
+            code: "auth_required" as const,
+            message: "请先登录",
+            snapshot: fixtureSnapshot({ snapshotId: "snap_auth_direct" }),
+            screenshot: shot,
+            screenshotOmitted: true,
+          }),
+        } as unknown as BrowserMcpDeps["dispatcher"],
+      },
+    })
+    const directReply = await callTool(direct.client, "read_page", {}, metaFor())
+    expect(directReply.isError).toBe(true)
+    expect(directReply.body.code).toBe("auth_required")
+    expect(recordOf(directReply.body.snapshot).snapshotId).toBe("snap_auth_direct")
+    expect("screenshot" in directReply.body).toBe(false)
+    expect("screenshotOmitted" in directReply.body).toBe(false)
+  })
+
   test("FR-015 截图超上限被省略并标记；快照二次裁剪不超上限；无关错误不透传伪造附件", async () => {
     const limit = 600
     const h = await startHarness({

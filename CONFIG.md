@@ -312,4 +312,4 @@ bun run --cwd packages/opencode _pgprobe.ts
 
 *最后更新：2026-10-11。本文结论全部由当场实测得出；改动内核配置读取逻辑时请一并对账。*
 
-> 本机助手（独立 exe，非内核 env）：`--no-autostart` 或 `OPENHIVE_BRIDGE_NO_AUTOSTART=1`（亦支持 `OPENHIVE_BRIDGE_AUTOSTART=0`）关闭开机自启并清理已注册的 HKCU Run 启动项；`--server <url>` / `OPENHIVE_BRIDGE_SERVER_URL` 覆盖服务端基地址；`OPENHIVE_BRIDGE_PAIR_CODE` 覆盖配对码。重装换服务端（文件名 `-s-<origin>` 与旧 `bridge.json` 不同）会优先新配对码；旧绑定 4401 时自动清理陈旧 `bridge.json` 并在文件名有码时即时重配。详见 `docs/superpowers/specs/028-browser-automation/quickstart.md`。
+> 本机助手（独立 exe，非内核 env）：`--no-autostart` 或 `OPENHIVE_BRIDGE_NO_AUTOSTART=1`（亦支持 `OPENHIVE_BRIDGE_AUTOSTART=0`）关闭开机自启并清理已注册的 HKCU Run 启动项；`--server <url>` / `OPENHIVE_BRIDGE_SERVER_URL` 覆盖服务端基地址；`OPENHIVE_BRIDGE_PAIR_CODE` 覆盖配对码。重装换服务端（文件名 `-s-<origin>` 与旧 `bridge.json` 不同）会优先新配对码；旧绑定 4401 时自动清理陈旧 `bridge.json` 并在文件名有码时即时重配；开机自启仅编译后的单文件 exe 启用（源码/开发运行跳过不写 bun.exe），升级首启会刷新 HKCU Run 指向新 exe。详见 `docs/superpowers/specs/028-browser-automation/quickstart.md`。

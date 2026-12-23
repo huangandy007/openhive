@@ -150,7 +150,7 @@
 | 正文 | 字段语义对照表 + 常见操作流程 + 结构变化降级策略 |
 
 - M1 只交付试点系统一份；`list_systems` 列出可用 site skill，`get_site_skill(system)` 返回原文（只读工具）。
-- 远端桥终端可能没有本地站点技能文件：中继在派发 `open_page` / 写工具以及带可选 `system` 参数的 `read_page` / `read_table` / `fill_field` / `click_navigation` 时把 `{ entry_urls, page_fingerprint, auth_signals, forbidden, writes }` 作为内部参数 `_site_skill` 下发，桥与本地技能合并缓存后用于入口指纹/认证信号/禁止项硬拦（不进入用户入参/审计 detail）；服务端技能缺失或非法时显式告警并按无技能继续派发（桥退回本地技能/通用启发式）。`forbidden` 匹配形状见 bridge-protocol §5；命中即 `forbidden_action` 且不执行动作。
+- 远端桥终端可能没有本地站点技能文件：中继在派发 `open_page` / 写工具以及带可选 `system` 参数的 `read_page` / `read_table` / `fill_field` / `click_navigation` 时把 `{ entry_urls, page_fingerprint, auth_signals, forbidden, writes }` 作为内部参数 `_site_skill` 下发，桥与本地技能合并缓存后用于入口指纹/认证信号/禁止项硬拦（不进入用户入参/审计 detail）；服务端技能缺失或非法时显式告警并按无技能继续派发（桥退回本地技能/通用启发式）。`forbidden` 匹配形状见 bridge-protocol §5；命中即 `forbidden_action` 且不执行动作。无前缀 forbidden 规则仅匹配本次操作目标（按钮/字段/target ref），不匹配整页正文；页面级禁止须显式 `page:`/`title:`/`url:`/`text:` 前缀。
 
 ## 5. 操作日志（复用 `auth.audit_event`）
 

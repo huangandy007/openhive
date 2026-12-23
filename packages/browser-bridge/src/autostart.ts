@@ -33,11 +33,32 @@ export interface AutostartOptions {
   readonly argv?: readonly string[]
   readonly env?: Env
   readonly exec?: AutostartExec
+  /** 是否编译后的单文件助手程序；缺省按 moduleDir/executablePath 推断（fix wave2）。 */
+  readonly compiled?: boolean
+  /** 运行时模块目录（编译后为 Bun 虚拟根如 `B:/~BUN/root` / `/$bunfs/root`；源码运行是真实路径）。 */
+  readonly moduleDir?: string
 }
 
 export interface AutostartOutcome {
-  readonly status: "enabled" | "disabled" | "opted_out" | "unsupported" | "failed"
+  readonly status: "enabled" | "disabled" | "opted_out" | "unsupported" | "failed" | "skipped"
   readonly message?: string
+}
+
+/**
+ * 是否运行在 Bun 编译出的单文件可执行程序里（fix wave2）。
+ *
+ * 源码/开发运行（`bun src/index.ts`）时 `process.execPath` 是 `bun.exe`，若直接注册
+ * HKCU Run 会把 bun.exe 写进开机自启；因此只允许编译二进制启用（`import.meta.dir` 落
+ * Bun 虚拟根 `~BUN`/`$bunfs`）。显式 `moduleDir` 为真实路径时判否；未提供 moduleDir 的
+ * 旧调用/测试按 executablePath 非 bun 兜底。
+ */
+export function isCompiledBridgeRuntime(input: { readonly executablePath?: string; readonly moduleDir?: string }): boolean {
+  const dir = (input.moduleDir ?? "").split("\\").join("/")
+  if (dir !== "") return dir.includes("~BUN") || dir.includes("$bunfs")
+  const exe = (input.executablePath ?? "").split("\\").join("/").toLowerCase()
+  if (exe === "") return false
+  const base = exe.split("/").pop() ?? ""
+  return base !== "bun" && base !== "bun.exe"
 }
 
 function defaultExec(command: string, args: readonly string[]): AutostartExecResult {
@@ -132,6 +153,17 @@ export async function disableAutostart(options: AutostartOptions = {}): Promise<
  */
 export async function ensureAutostartAfterPairing(options: AutostartOptions = {}): Promise<AutostartOutcome> {
   try {
+    const compiled =
+      options.compiled ??
+      (options.moduleDir === undefined
+        ? true
+        : isCompiledBridgeRuntime({ executablePath: options.executablePath, moduleDir: options.moduleDir }))
+    if (!compiled) {
+      return {
+        status: "skipped",
+        message: "当前为源码/开发运行模式，已跳过开机自启（仅编译后的本机助手程序启用）",
+      }
+    }
     if (isAutostartOptedOut({ argv: options.argv, env: options.env })) {
       await disableAutostart(options)
       return { status: "opted_out" }

@@ -20,8 +20,11 @@ bun run build   # bun build ./src/index.ts --compile --outfile dist/openhive-bro
 - 重装/换服务端：文件名 `-s-` origin 与旧 `bridge.json` 不同时优先用新配对码；旧绑定 4401
   自动清理陈旧 `bridge.json`，若文件名仍带配对码则即时重配一次；
 - 开机自启：Windows 普通用户 best-effort 写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-  （值名 `OpenHiveBrowserBridge`）；`--no-autostart` / `OPENHIVE_BRIDGE_NO_AUTOSTART=1` /
+  （值名 `OpenHiveBrowserBridge`）；**仅编译后的单文件 exe 启用**——源码/开发运行（`bun src/index.ts`）
+  跳过且不碰注册表（不会注册 bun.exe）；`--no-autostart` / `OPENHIVE_BRIDGE_NO_AUTOSTART=1` /
   `OPENHIVE_BRIDGE_AUTOSTART=0` 关闭并清理启动项；非 Windows 记录不支持。
+- 升级/重装行为：新 exe 首次启动（包括复用已有 `bridge.json`）会 best-effort 覆盖 HKCU Run 值指向
+  新 exe 路径（替换旧的 bun.exe/旧路径条目）；若旧绑定已失效（4401）则清理旧配置并按文件名配对码重配。
 
 ## 服务端部署要点
 

@@ -13,6 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
+import { Window } from "happy-dom"
 import { BrowserDriverError, type BrowserDriver, type PageInfo, type ScreenshotResult } from "../src/cdp"
 import { createBridgeRuntime } from "../src/index"
 import { PAGE_SNAPSHOT_SCRIPT, buildPageSnapshot, type PageSnapshot, type RawPageSnapshot } from "../src/snapshot"
@@ -1709,6 +1710,29 @@ describe("028 fix wave1 · 站点技能 forbidden/writes 硬拦与 system 直达
   const repoSkillsRoot = () => resolve(import.meta.dir, "../../../skills")
   const pilotSkill = () => loadLocalSiteSkill("pilot-system", { OPENHIVE_SYSTEM_SKILLS_ROOT: repoSkillsRoot() })
 
+  test("FR-018/fix wave2 短语安全：与/和不拆出单字词（「参与」不拦目标「参」）；引号单字仍按显式禁止词拦", async () => {
+    const page = recordsPage({
+      buttons: [
+        { ref: "btn_shen", label: "参", tag: "a", href: "https://pilot.example/detail/2" },
+        { ref: "btn_del", label: "删", tag: "a", href: "https://pilot.example/detail/3" },
+      ],
+    })
+    const allowedDriver = new StubDriver([page, page])
+    const allowedTools = makeTools(allowedDriver, { siteSkillProvider: () => ({ forbidden: ["参与"] }) })
+    await recordOf(await allowedTools.execute("click_navigation", { ref: "btn_shen", system: "pilot-system" }))
+    expect(allowedDriver.clicks).toEqual(["btn_shen"])
+
+    const quotedDriver = new StubDriver([page])
+    await expectToolError(
+      makeTools(quotedDriver, { siteSkillProvider: () => ({ forbidden: ["「删」"] }) }).execute("click_navigation", {
+        ref: "btn_del",
+        system: "pilot-system",
+      }),
+      "forbidden_action",
+    )
+    expect(quotedDriver.clicks).toEqual([])
+  })
+
   test("FR-017 本地站点技能解析 forbidden/writes 字段并保留", () => {
     const skill = pilotSkill()
     expect(skill !== null).toBe(true)
@@ -1766,10 +1790,12 @@ describe("028 fix wave1 · 站点技能 forbidden/writes 硬拦与 system 直达
     expect(urlDriver.navigates).toEqual([])
     expect(urlDriver.connects).toEqual([])
 
-    // open_page 页面内容命中页面级禁止词（权限管理）。
+    // open_page 页面内容命中页面级禁止词需要显式 page: 前缀（无前缀默认只匹配操作目标）。
     const pageDriver = new StubDriver([recordsPage({ title: "权限管理", text: "权限管理 用户列表" })])
     await expectToolError(
-      makeTools(pageDriver, { siteSkillProvider: () => pilotSkill() }).execute("open_page", {
+      makeTools(pageDriver, {
+        siteSkillProvider: () => ({ forbidden: ["page:权限管理、用户管理与系统配置页面"] }),
+      }).execute("open_page", {
         system: "pilot-system",
         url: "https://pilot.example/records",
       }),
@@ -1852,6 +1878,146 @@ describe("028 fix wave1 · 站点技能 forbidden/writes 硬拦与 system 直达
       "bad_input",
     )
     expect(badDriver.connects).toEqual([])
+  })
+
+  test("FR-018/fix wave2 真实 PAGE_SNAPSHOT_SCRIPT DOM：页面正文含禁止按钮/导航文案时，默认只拦目标，允许操作不被误杀；显式 page 规则才拦页", async () => {
+    const html = `<!doctype html><html><head><title>记录查询</title></head><body>
+      <h1>记录查询</h1>
+      <nav>
+        <a href="https://pilot.example/permissions">权限管理</a>
+        <a href="https://pilot.example/users">用户管理</a>
+        <a href="https://pilot.example/config">系统配置</a>
+      </nav>
+      <form name="记录表单">
+        <label for="remark">备注</label>
+        <input id="remark" name="remark" type="text" value="旧备注">
+      </form>
+      <table>
+        <tr><th>编号</th><th>名称</th></tr>
+        <tr><td>1</td><td>甲</td></tr>
+      </table>
+      <a href="https://pilot.example/detail/1">查看详情</a>
+      <button type="button">保存</button>
+      <button type="button">批量删除</button>
+    </body></html>`
+    const window = new Window({ url: "https://pilot.example/records" })
+    let raw: RawPage
+    try {
+      window.document.write(html)
+      window.document.close()
+      const evaluated = window.eval(PAGE_SNAPSHOT_SCRIPT) as RawPageSnapshot
+      raw = {
+        ...evaluated,
+        url: "https://pilot.example/records",
+        title: evaluated.title ?? "记录查询",
+        text: evaluated.text ?? "",
+      }
+    } finally {
+      await window.happyDOM.close()
+    }
+    // 真 DOM 抽出的页面正文确实同时含禁止按钮与禁止导航文案（独立评审回归根因）。
+    expect(raw.text).toContain("批量删除")
+    expect(raw.text).toContain("权限管理")
+    expect(raw.text).toContain("用户管理")
+    expect(raw.text).toContain("系统配置")
+
+    const skill = pilotSkill()
+    expect(skill !== null).toBe(true)
+    expect(skill?.forbidden?.length ?? 0).toBeGreaterThan(0)
+    const pageInfo = { url: "https://pilot.example/records", title: "记录查询" }
+
+    // 1) open_page 允许：默认无前缀规则不匹配整页正文（即便正文含「批量删除」「权限管理」）。
+    const openDriver = new StubDriver([structuredClone(raw)], { pageInfo })
+    const opened = recordOf(
+      await makeTools(openDriver, { siteSkillProvider: () => skill }).execute("open_page", { system: "pilot-system" }),
+    )
+    const snapshot = pageSnapshotOf(opened.snapshot)
+    const buttonLabel = (label: string) => {
+      const button = snapshot.buttons.find((item) => item.label === label)
+      if (button === undefined) throw new Error(`页面缺少按钮：${label}`)
+      return button
+    }
+    const remark = snapshot.forms.flatMap((form) => form.fields).find((field) => field.label === "备注")
+    if (remark === undefined) throw new Error("页面缺少字段：备注")
+    const save = buttonLabel("保存")
+    const bulk = buttonLabel("批量删除")
+    const detail = buttonLabel("查看详情")
+    const permissions = buttonLabel("权限管理")
+
+    // 2) 允许的 click_navigation（查看详情）成功；点禁止导航（权限管理）被 forbidden_action 拦。
+    const clickDriver = new StubDriver([structuredClone(raw), structuredClone(raw)])
+    await recordOf(
+      await makeTools(clickDriver, { siteSkillProvider: () => skill }).execute("click_navigation", {
+        ref: detail.ref,
+        system: "pilot-system",
+      }),
+    )
+    expect(clickDriver.clicks).toEqual([detail.ref])
+
+    const forbiddenNavDriver = new StubDriver([structuredClone(raw)])
+    await expectToolError(
+      makeTools(forbiddenNavDriver, { siteSkillProvider: () => skill }).execute("click_navigation", {
+        ref: permissions.ref,
+        system: "pilot-system",
+      }),
+      "forbidden_action",
+    )
+    expect(forbiddenNavDriver.clicks).toEqual([])
+
+    // 3) 允许的 fill_field（备注）成功。
+    const fillDriver = new StubDriver([structuredClone(raw)])
+    await recordOf(
+      await makeTools(fillDriver, { siteSkillProvider: () => skill }).execute("fill_field", {
+        ref: remark.ref,
+        value: "新备注",
+        system: "pilot-system",
+      }),
+    )
+    expect(fillDriver.fills).toEqual([{ ref: remark.ref, value: "新备注" }])
+
+    // 4) 允许的 save_record（target=保存）成功回读；写禁止目标（批量删除）被 forbidden_action 拦且 0 fill/click。
+    const saveDriver = new StatefulPageDriver(structuredClone(raw), (page) => {
+      const mutable = page as unknown as { notices?: string[]; text?: string }
+      mutable.notices = [...(mutable.notices ?? []), "保存成功"]
+      mutable.text = `${mutable.text ?? ""} 保存成功`
+    })
+    const saved = recordOf(
+      await makeTools(saveDriver, { siteSkillProvider: () => skill }).execute("save_record", {
+        ...WRITE_PAYLOAD,
+        object: "表单：修改记录",
+        operation: "update",
+        target: save.ref,
+        changes: [{ field: "备注", before: "旧备注", after: "新备注" }],
+      }),
+    )
+    expect(saved.ok).toBe(true)
+    expect(saveDriver.clicks).toEqual([save.ref])
+
+    const bulkDriver = new StatefulPageDriver(structuredClone(raw))
+    await expectToolError(
+      makeTools(bulkDriver, { siteSkillProvider: () => skill }).execute("delete_record", {
+        ...WRITE_PAYLOAD,
+        operation: "delete",
+        target: bulk.ref,
+        changes: [{ field: "编号", before: "1", after: null }],
+      }),
+      "forbidden_action",
+    )
+    expect(bulkDriver.fills).toEqual([])
+    expect(bulkDriver.clicks).toEqual([])
+
+    // 5) 显式 page: 规则才拦整页（同一真实 DOM：正文含权限管理/用户管理/系统配置）。
+    const pageRuleSkill = {
+      ...skill,
+      forbidden: [...(skill?.forbidden ?? []), "page:权限管理、用户管理与系统配置页面"],
+    }
+    const explicitDriver = new StubDriver([structuredClone(raw)], { pageInfo })
+    await expectToolError(
+      makeTools(explicitDriver, { siteSkillProvider: () => pageRuleSkill }).execute("open_page", {
+        system: "pilot-system",
+      }),
+      "forbidden_action",
+    )
   })
 })
 

@@ -1,7 +1,7 @@
 # 交付说明 / 运行报告 · 内网系统浏览器自动化（028）
 
 - 分支：`028-browser-automation`
-- 状态：T001–T018 全部完成；最终全分支评审修复（§4.1）、独立评审 fix wave1（C1–C4 / I1–I7，§4.2）与 fix wave2（W2-1–W2-9 + minors，§4.3）已落地；自动化测试、受影响包类型检查、FR 覆盖校验绿；根 lint 存在 1 条与本 feature 无关的既有 error（见 §3）
+- 状态：T001–T018 全部完成；最终全分支评审修复（§4.1）、独立评审 fix wave1（C1–C4 / I1–I7，§4.2）、fix wave2（W2-1–W2-9 + minors，§4.3）与独立验证回归修复（§4.4）已落地；自动化测试、受影响包类型检查、FR 覆盖校验绿；根 lint 存在 1 条与本 feature 无关的既有 error（见 §3）
 - 日期：2026-12-23
 
 ## 1. 任务范围与提交
@@ -45,14 +45,14 @@
 |---|---|---|
 | auth 受影响 | `cd packages/auth && timeout 240 bun test src/browser-automation.test.ts src/browser-bridge.test.ts src/audit.test.ts` | `42 pass / 0 fail / 240 expect()`（3 files，13.75s）EXIT=0 |
 | core 受影响 | `cd packages/core && timeout 180 bun test test/access-session.test.ts test/skill/reserved.test.ts` | `15 pass / 0 fail / 21 expect()`（2 files，14ms）EXIT=0 |
-| opencode 全部 browser-automation | `cd packages/opencode && timeout 300 bun test test/browser-automation` | `132 pass / 0 fail / 1409 expect()`（10 files，13.46s）EXIT=0 |
+| opencode 全部 browser-automation | `cd packages/opencode && timeout 300 bun test test/browser-automation` | `133 pass / 0 fail / 1419 expect()`（10 files，13.82s）EXIT=0 |
 | opencode 相关回归 | `cd packages/opencode && timeout 300 bun test test/config/openhive-mcp-replace.test.ts test/server/openhive-access-mcp.test.ts test/server/openhive-governance-audit-log.test.ts test/session/openhive-mcp-identity.test.ts` | `54 pass / 0 fail / 143 expect()`（4 files，9.68s）EXIT=0 |
 | app 单元 | `cd packages/app && timeout 300 bun test --conditions=solid --preload ./happydom.ts --path-ignore-patterns="**/*.test.tsx" src/browser-automation src/context/permission-auto-respond.test.ts` | `53 pass / 0 fail / 112 expect()`（3 files，146ms）EXIT=0 |
 | app 组件 | `cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts src/browser-automation/onboarding-card.test.tsx src/browser-automation/browser-write-confirm.test.tsx src/pages/session/composer/session-permission-dock.test.tsx src/ai-session/session-docks.test.tsx src/ai-session/session-panel.test.tsx` | `217 pass / 0 fail / 846 expect()`（5 files，4.88s）EXIT=0 |
-| browser-bridge | `cd packages/browser-bridge && timeout 180 bun test` | `157 pass / 0 fail / 1391 expect()`（7 files，295ms）EXIT=0 |
-| 类型检查 | 仓库根 `timeout 600 bun run typecheck` | `Tasks: 33 successful, 33 total`（32 cached，10.30s）EXIT=0 |
+| browser-bridge | `cd packages/browser-bridge && timeout 180 bun test` | `160 pass / 0 fail / 1420 expect()`（7 files，327ms）EXIT=0 |
+| 类型检查 | 仓库根 `timeout 600 bun run typecheck` | `Tasks: 33 successful, 33 total`（33 cached，1.50s）EXIT=0 |
 | lint（根） | 仓库根 `timeout 300 bun run lint` | T018 时 EXIT=1：`Found 8251 warnings and 1 error`。唯一 error 为既有无关项 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179`（`'\200B'` octal escape）；本 feature 未触碰该文件；fix wave2 未重跑根 lint |
-| lint（028 改动） | `bunx oxlint` 扫本轮 24 个改动 TS/TSX 文件 | `Found 69 warnings and 0 errors` EXIT=0（既有/测试类型断言警告，0 error） |
+| lint（028 改动） | `bunx oxlint` 扫本次 8 个改动 TS/TSX 文件 | `Found 27 warnings and 0 errors` EXIT=0（既有/测试类型断言警告，0 error） |
 
 > 说明：app 测试首次误用裸 `bun test` 混跑 ts/tsx，出现 `jsxDEV not found`（`36 pass / 5 fail / 5 errors`）；按 `packages/app/package.json` 的 `test:unit`/`test:components` 口径加 `--conditions` 与 preload 后上述两行全绿。
 
@@ -127,6 +127,14 @@
 | W2-9 | 文档/quickstart/交付计数不一致 | `quickstart.md` 修正测试命令路径/conditions/preload、补桥 exe 构建与 site skill 部署步骤（`OPENHIVE_SYSTEM_SKILLS_ROOT/browser-automation/`）、补 metrics env 与 fix wave2 回归场景；`delivery.md` 修正矩阵非法样本 21、同步状态/缺口/本表；`CONFIG.md`/`.env.example` 增 `OPENHIVE_BROWSER_METRICS_INTERVAL_MS` 与 FR-024/4401 说明；`contracts`/`data-model`/`SKILL.md` 同步 summary/分片/指标/门日志/FR 口径 | 文档对账（见本文件与各自文件 diff） |
 | Minor | 配对消费回滚/失败日志、写 isPaired 抛错留痕、下载流中断日志、桥陈旧配置重装、引导 dock 渲染、速率限制 | ① `BrowserPairingStore.release` + pair 路由持久化失败回滚消费（用 `matchCause` 兜住 defect）；失败尝试安全 warn `browser.pair.rejected` 不回显码；② `executeWriteCall` isPaired 抛错仍 `failed("browser_unavailable")` 写审计；③ 下载流 `catchCause` 显式 warn；④ `planBridgeStartup` 换 origin 优先文件名新码、4401 清理后文件名有码即时重配（`repairPairCodeAfterAuthFailure`）；⑤ 新增 `onboarding-dock.tsx` 并从 `ai-session-slot` 接入，测试真实渲染 dock children+卡片顺序与就绪隐藏（真 slot 整挂仍受活服务器依赖，记缺口） | ① `http-pairing.test.ts` DB 外键失败 500 → 重试仍 500（非 401）→ 恢复用户后同码 200；失败日志 spy 断言不含配对码；② `relay-write.test.ts` isPaired 抛错审计 failed/code；③ 无自动化（日志路径）；④ `pair.test.ts` 启动决策/4401 恢复码 2 条；⑤ `onboarding-card.test.tsx` 25 pass。配对速率限制未实现（仅安全日志，见缺口） |
 
+## 4.4 独立验证回归修复（2026-12-23）
+
+| # | 发现 | 修复（文件） | 测试 / 变异（本轮实跑） |
+|---|---|---|---|
+| R1 | **FAIL 回归**：forbidden 无前缀规则匹配整页正文，真实 pilot + 真实 DOM（正文含「批量删除」「权限管理」导航/按钮文案）时 open/fill/click/save(target=保存) 全被拦；`与/和` 拆词产生单字「参」 | `browser-bridge/src/tools.ts`：默认无前缀 scope 改为 `target`（仅本次操作目标：按钮标签/字段标签/target ref），不匹配整页正文；页面级禁止仅显式 `page:`/`title:`/`url:`/`text:` 生效（`open_page` 导航前 URL 预检 + 到达后页面检查；`targetForbiddenHaystacks` 保留 page 字段供显式规则但不再并入 target）；`all:` 显式整页+目标；短语安全：先按 `、,，/;；|` 与 `或` 拆，`与/和` 仅两侧片段都 ≥2 字时拆，非引号短语 <2 字丢弃，引号单字仍保留，去后缀增场景/选项；`targetForbiddenHaystacks` 增加 `target` ref；`openPage` 预检上下文补全字段。文档：SKILL.md/pilot-system.md/bridge-protocol §5/data-model §4 | 新增 `tools.test.ts` 两条：① 用 happy-dom 真执行 `PAGE_SNAPSHOT_SCRIPT` 抽出含禁止按钮/导航文案的真实 DOM + 真实 pilot 技能：open_page 成功、查看详情 click 成功、备注 fill 成功、保存 save_record 成功回读；权限管理 click → forbidden_action 0 click；批量删除 delete → forbidden_action 0 fill/click；追加显式 `page:权限管理、用户管理与系统配置页面` 规则才拦整页；② 短语安全：`参与` 不拦目标「参」，`「删」` 仍拦。变异：默认 scope 改用 `haystacks.all` → 回归用例 `0 pass / 1 fail`（`命中：批量删除入口`）；还原后 `160 pass` |
+| R2 | Minor：`auth_required` 附件只白名单了错误码，恶意桥夹带 screenshot 会透传 | `browser-relay.ts` `bridgeAttachments` 与 `browser-mcp-server.ts` `failureResult` 双层按码过滤：`auth_required` 仅保留 snapshot，丢弃 `screenshot` 与 `screenshotOmitted` | `relay-tools.test.ts` 新增用例：假桥 auth_required 带 snapshot+screenshot+screenshotOmitted → 仅 snapshot；伪造 dispatcher 绕过中继 → 受信侧仍丢弃。变异：单拆中继仍绿（受信侧兜住，双层防御）；同时拆中继+受信侧 → `0 pass / 1 fail`（`"screenshot" in body` true） |
+| R3 | Minor：源码运行 `bun src/index.ts` 时 `process.execPath` 是 bun.exe，Windows 会把 bun.exe 注册进 HKCU Run | `autostart.ts` 新增 `isCompiledBridgeRuntime`（moduleDir 落 `~BUN`/`$bunfs` 才判编译；真实源码路径/未给 moduleDir 时按 exe 非 bun 兜底），`ensureAutostartAfterPairing` 非编译 → `skipped` 且不执行 exec；`AutostartOutcome` 增 `skipped`；`index.ts` 统一 `runtimeAutostartOptions`（compiled 由 `import.meta.dir` 判定），复用已有配对也 best-effort 刷新 HKCU Run 指向当前编译 exe（升级首启覆盖旧路径），源码模式记录 skipped | `autostart.test.ts` 新增用例：源码 bun.exe+源码目录判否、`B:/~BUN/root` / `/$bunfs/root` 判真；源码运行/explicit compiled:false → `skipped` 且 0 exec；compiled:true 仍 `add`。变异：`if (!compiled)` 短路关闭 → `0 pass / 1 fail`（Expected skipped Received enabled）。文档：README/quickstart/CONFIG |
+
 ## 5. 缺口表（未跑即未覆盖，TDD-008/009）
 
 | 缺口 | 状态 | 说明 |
@@ -140,12 +148,12 @@
 | 真栈/真实 WS 联调与右栏真实视觉 | **未跑** | 组件用 happy-dom；右栏真实 DOM 呈现/视觉、真实 JSONC 配置写入与重启保留未在真栈验收；`AiSessionSlot` 整挂受活服务器依赖（`ai-session-slot.tsx` 文件头记录），只测到 `BrowserOnboardingDock` 组件真实渲染 + 源码结构 |
 | 下载与引导端到端 | **部分已实现、真机未跑** | 下载端点用 fixture 二进制测（文件名已带 `-s-<base64url(origin)>`）；前端默认下载已改 `fetch` 校验 ok/octet-stream/非空 blob 并映射诊断（注入 fetch/saveFile 组件测），`binary_unavailable` 等诊断前端可观测（§4.2 I2）；fix wave2 补配对 DB 失败回滚消费、陈旧 `bridge.json` 换 origin 优先新码/4401 清理重配、失败安全日志；真实 exe 编译、双击运行、绿色单文件/普通权限未验；开机自启已实现 HKCU Run + 注入 exec 单测（enable/disable/opt-out/失败 best-effort，§4.2 C4），**真实 Windows 重启开机自启未验**；真实终端反解 origin 配对未在真机验收 |
 | 浏览器真实自检探针（FR-002） | **部分已实现、真机未跑** | 桥驱动 `diagnostics()`（连接状态/可执行文件 not_found/busy）+ auth/ping 上报 + Hub 存储 + `/status.diagnostic` + 卡片映射均有单测（§4.2 I2）；**不实际拉起浏览器探测真实调试端口占用**（best-effort 状态，真实浏览器未安装/被占用仍属 M0 人工验收）；PAGE 真栈探针未跑 |
-| FR-004 开机自启 | **已实现（wave1）、真机未验** | Windows 普通用户 best-effort 写 HKCU Run（`reg add`，无管理员；失败不影响配对）；`--no-autostart`/env opt-out 清理；非 Windows `unsupported`；仅注入 exec 单测覆盖 enable/disable/失败/opt-out，**真实 Windows 重启开机自启未验** |
+| FR-004 开机自启 | **已实现（wave1 + wave2 修复）、真机未验** | Windows 普通用户 best-effort 写 HKCU Run（`reg add`，无管理员；失败不影响配对）；**仅编译后的单文件 exe 启用**（源码/开发运行 `bun src/index.ts` 记录 skipped 且不注册 bun.exe）；升级首启/复用已有配对时 best-effort 刷新 HKCU Run 指向当前 exe；`--no-autostart`/env opt-out 清理；非 Windows `unsupported`；注入 exec 单测覆盖 enable/disable/失败/opt-out/源码跳过，**真实 Windows 重启开机自启未验** |
 | FR-015 失败附件（快照摘要+截图） | **已实现（wave1）、真实浏览器未验** | `page_mismatch`/`element_not_found` 附有界快照 + 截图（超 `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES` 省略并 `screenshotOmitted`），`auth_required` 只附快照；桥/中继按码白名单二次裁剪有单测；真实浏览器截图/失败页面未跑 |
 | site skill 下发到远端桥终端 | **已实现（wave1 修复）** | 中继在 `open_page`/写工具派发附带 `_site_skill`（entry_urls/page_fingerprint/auth_signals/forbidden/writes），桥与本地技能合并并缓存；服务端技能缺失/非法时 `console.warn` 并按无技能继续（桥退回本地/通用启发式）。真实 pilot 文件解析与命中、两端合并/缓存/缺失告警均有单测；部署步骤见 quickstart §2（拷贝到 `OPENHIVE_SYSTEM_SKILLS_ROOT/browser-automation/`）；真实远端终端 + 真 pilot 页面未联调 |
 | FR-028 指标出口边界 | **已实现生产中继导出（fix wave2）** | 在线连接数/转发请求量/任务步数与耗时（含按 sessionId 的 `tasks[]` 任务级聚合）/快照字节/确认询问与拒绝率在 `browser-metrics.ts` 进程内累计；`startBrowserRelayHttp` 按 `OPENHIVE_BROWSER_METRICS_INTERVAL_MS` 周期把快照交给注入 logger（默认 `console.log`），`stop()` 补最终快照；单测覆盖生产接线。M1 无持久化/HTTP 指标端点/监控界面（归 M2），重启归零；真实监控接入未跑 |
 | 生产 PG 接线端到端 | **部分未跑** | T010 `isPaired` 生产闭包、T011 `createLayer` 真实 PG 写审计流程只有类型检查/桩层；`BrowserCallDispatcher` PG 跨实例派发（含分片）用假 PG 总线端到端覆盖，真实 PG 端到端仍未跑 |
-| 既有审查 deferred minors | 已登记（本轮消化部分） | 本轮固定评审+fix wave1+fix wave2 已消化：只读字段拒填、指标步数门禁与 `metrics.test.ts` 纳入 FR 覆盖、试点 forbidden/writes 矛盾、畸形可选快照丢弃保 verification、`click_navigation` 回读失败不再静默成功、page_fingerprint 短英文词边界、app/auth 写载荷漂移矩阵、自动放行绕过、ws/wss 部署协议、大表 read_table、开机自启（真机未验）、引导卡状态机/低频轮询、默认下载校验与真实诊断映射、失败快照/截图附件、delete/after:null/readonly 载荷语义、site skill forbidden/writes 硬拦与 system 直达、截图独立上限、URL 控制字符/写目标锚点/system 格式/失败词/focus、FR-028 生产指标导出、FR-021 门拒绝日志、PG >8000 分片传输、FR-012 确定性 summary、FR-005/020/024 文档对齐、FR 覆盖校验加固、`PAGE_SNAPSHOT_SCRIPT` happy-dom 真执行、跨包常量/DTO 测试、配对 DB 失败回滚与安全失败日志、陈旧配置重装恢复、isPaired 抛错审计、下载流中断日志、onboarding dock 渲染测试。仍余：配对失败**速率限制未实现**（仅安全日志与 DB 回滚）、代理头信任、路由级 5s auth 超时仅 Hub 单测、配置写失败不重试、`listSystems` 静默跳过损坏文件、写后通知匹配偏宽、真实远端技能下发联调、真实 PG 分片传输验收、真实 Windows 自启重启（均不阻塞 M1 自动化门禁） |
+| 既有审查 deferred minors | 已登记（本轮消化部分） | 本轮固定评审+fix wave1+fix wave2 已消化：只读字段拒填、指标步数门禁与 `metrics.test.ts` 纳入 FR 覆盖、试点 forbidden/writes 矛盾、畸形可选快照丢弃保 verification、`click_navigation` 回读失败不再静默成功、page_fingerprint 短英文词边界、app/auth 写载荷漂移矩阵、自动放行绕过、ws/wss 部署协议、大表 read_table、开机自启（真机未验）、引导卡状态机/低频轮询、默认下载校验与真实诊断映射、失败快照/截图附件、delete/after:null/readonly 载荷语义、site skill forbidden/writes 硬拦与 system 直达、截图独立上限、URL 控制字符/写目标锚点/system 格式/失败词/focus、FR-028 生产指标导出、FR-021 门拒绝日志、PG >8000 分片传输、FR-012 确定性 summary、FR-005/020/024 文档对齐、FR 覆盖校验加固、`PAGE_SNAPSHOT_SCRIPT` happy-dom 真执行、跨包常量/DTO 测试、配对 DB 失败回滚与安全失败日志、陈旧配置重装恢复、isPaired 抛错审计、下载流中断日志、onboarding dock 渲染测试；独立验证回归修复：forbidden 作用域/短语安全、auth_required 截图双层丢弃、自启仅编译 exe（§4.4）。仍余：配对失败**速率限制未实现**（仅安全日志与 DB 回滚）、代理头信任、路由级 5s auth 超时仅 Hub 单测、配置写失败不重试、`listSystems` 静默跳过损坏文件、写后通知匹配偏宽、真实远端技能下发联调、真实 PG 分片传输验收、真实 Windows 自启重启（均不阻塞 M1 自动化门禁） |
 
 ## 6. 未运行项汇总
 

@@ -28,7 +28,7 @@
 桥 → 服务: {"type":"result","requestId":"req_...","ok":false,"error":{"code":"page_mismatch","message":"...","snapshot":{...},"screenshot":{"mimeType":"image/png","data":"<base64>"},"screenshotOmitted":false}}
 ```
 
-- 失败附件（FR-015）：`page_mismatch` / `element_not_found` 的 `error` 可附带**有界快照** `snapshot`（≤ 快照上限）与**页面截图** `screenshot`（仅在截图上限 `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES` 内；超限/失败则省略并置 `screenshotOmitted:true`）；`auth_required` 只附快照摘要不截图。无关错误码不得附附件（中继侧按码白名单过滤）。
+- 失败附件（FR-015）：`page_mismatch` / `element_not_found` 的 `error` 可附带**有界快照** `snapshot`（≤ 快照上限）与**页面截图** `screenshot`（仅在截图上限 `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES` 内；超限/失败则省略并置 `screenshotOmitted:true`）；`auth_required` **只附快照摘要，不附截图**——即使桥被篡改/误带 `screenshot` 或 `screenshotOmitted`，中继与 MCP 受信侧也按错误码强制丢弃（不信任桥自报）。无关错误码不得附附件（中继侧按码白名单过滤）。
 
 - `requestId` 由服务端生成；同一连接内唯一；桥按到达顺序处理（单线程脚本），服务端对同一用户串行派发，一次只有一个在途调用。
 - 服务端超时（读/填 30s、写 60s，可配）→ 不等待迟到结果（按 requestId 丢弃），返回 `timeout`；写工具超时**不自动重试**。
@@ -94,7 +94,7 @@
 - 用户手动接管浏览器：桥在操作前检测焦点/用户活动标记，返回 `user_takeover`（可选错误码，复用 `auth_required` 同级暂停语义：暂停等待用户结束）。默认来源是页面级监听：`PAGE_SNAPSHOT_SCRIPT` 记录 trusted `pointerdown`/`mousedown`/`keydown` 的时间戳并随页面状态返回（程序化 fill/click 不产生可信事件，不误报）；上层可另行注入活动 provider 合并取较近者。
 - URL 协议边界（FR-023）：`open_page` 目标地址、驱动 `Page.navigate` 与可导航链接只允许 http/https（相对链接继承当前页协议）；先剥离 ASCII 控制字符（`\t`/`\n`/`\r`/NUL）再判协议，`java\nscript:` / `java\tscript:` / `da\nta:` 等绕过一律拒绝；`file:`/`data:`/`blob:`/`about:`/`javascript:` 等同样拒绝（open_page → `bad_input`，链接不标 `navigate`）。写目标若是锚点，其解析后的 href 亦必须为 http/https，否则按 `element_not_found` 拒绝且 0 次 fill/click。
 - `system` 参数格式：`open_page` / 写载荷 `system` 与读/填/点击的可选 `system` 均须匹配 `^[a-z0-9_-]+$`，非法 → `bad_input`（中继在派发前校验，桥侧复核）。
-- 站点技能 `forbidden` 运行期硬拦（FR-017/FR-018）：`open_page`（导航前按 URL 预检 + 到达后按页面检查）、`click_navigation` / `fill_field` / 写工具（按页面 + 目标按钮/字段标签）命中禁止项时返回 `forbidden_action` 且不执行点击/填写/导航（pre-URL 命中时）。匹配形状：可选前缀 `url:`/`title:`/`text:`/`button:`/`field:`/`page:`/`all:`；引号词逐个为禁止词；括号列表按顿号/逗号拆分；普通句按 `、，,/；与和` 拆词并去尾部「入口/按钮/控件/页面/区域/功能/操作」后缀，任一词命中即拦。
+- 站点技能 `forbidden` 运行期硬拦（FR-017/FR-018）：`open_page`（导航前按 URL 预检 + 到达后按页面检查）、`click_navigation` / `fill_field` / 写工具（按页面 + 目标按钮/字段标签）命中禁止项时返回 `forbidden_action` 且不执行点击/填写/导航（pre-URL 命中时）。**作用域**：无前缀默认只匹配本次操作目标（按钮标签/字段标签/target ref），不匹配整页正文；页面级禁止只对显式 `url:`/`title:`/`text:`/`page:` 生效（`page:`=URL+标题+可见正文+提示，`text:` 显式整页文本）；`button:`/`field:` 匹配目标标签；`all:` 显式整页+目标。**匹配形状**：引号词逐个为禁止词（允许单字）；非引号短语 <2 字丢弃；先按 `、,，/;；|` 与 `或` 拆词，`与/和` 仅在两侧片段都 ≥2 字时拆（避免「参与」拆出单字「参」），并去尾部「入口/按钮/控件/页面/区域/功能/操作/场景/选项」后缀，任一词命中即拦。
 - 禁止工具：桥**不实现**通用 `click` / 任意 JS 执行 / 表单 Enter 提交；`fill_field` 不得触发提交（CDP 层只 set value + input/change 事件，不派发 Enter）。
 
 ## 6. 快照裁剪（桥与中继同一规则）

@@ -578,11 +578,15 @@ function bridgeAttachments(error: Record<string, unknown>, code: BrowserErrorCod
   if (!ATTACHMENT_CODES.has(code)) return {}
   const result: { snapshot?: unknown; screenshot?: BrowserFailureScreenshot; screenshotOmitted?: boolean } = {}
   if (error.snapshot !== undefined) result.snapshot = error.snapshot
-  const shot = error.screenshot
-  if (isRecord(shot) && typeof shot.mimeType === "string" && typeof shot.data === "string") {
-    result.screenshot = { mimeType: shot.mimeType, data: shot.data }
+  // fix wave2：auth_required 只允许快照摘要，截图（含省略标记）一律不透传——
+  // 即使桥被篡改/出错附带截图，中继受信侧也必须按码抹掉（不信任桥自报）。
+  if (code !== "auth_required") {
+    const shot = error.screenshot
+    if (isRecord(shot) && typeof shot.mimeType === "string" && typeof shot.data === "string") {
+      result.screenshot = { mimeType: shot.mimeType, data: shot.data }
+    }
+    if (error.screenshotOmitted === true) result.screenshotOmitted = true
   }
-  if (error.screenshotOmitted === true) result.screenshotOmitted = true
   return result
 }
 

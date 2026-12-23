@@ -760,18 +760,21 @@ function failureResult(
       }
     }
     const shot = attachments.screenshot
-    if (
-      shot !== undefined &&
-      /^image\/[a-z0-9.+-]{1,64}$/.test(shot.mimeType.trim().toLowerCase()) &&
-      shot.data.trim() !== ""
-    ) {
-      if (Buffer.byteLength(shot.data, "utf8") <= screenshotMaxBytes(env)) {
-        base.screenshot = { mimeType: shot.mimeType.trim().toLowerCase(), data: shot.data }
-      } else {
+    // fix wave2：auth_required 只允许快照摘要；受信侧二次强制丢弃截图与省略标记（防绕过中继的伪造附件）。
+    if (code !== "auth_required") {
+      if (
+        shot !== undefined &&
+        /^image\/[a-z0-9.+-]{1,64}$/.test(shot.mimeType.trim().toLowerCase()) &&
+        shot.data.trim() !== ""
+      ) {
+        if (Buffer.byteLength(shot.data, "utf8") <= screenshotMaxBytes(env)) {
+          base.screenshot = { mimeType: shot.mimeType.trim().toLowerCase(), data: shot.data }
+        } else {
+          base.screenshotOmitted = true
+        }
+      } else if (attachments.screenshotOmitted === true) {
         base.screenshotOmitted = true
       }
-    } else if (attachments.screenshotOmitted === true) {
-      base.screenshotOmitted = true
     }
   }
   return {

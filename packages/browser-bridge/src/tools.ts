@@ -670,55 +670,130 @@ export function matchesPageFingerprint(entries: readonly string[], state: PageSt
  */
 const FORBIDDEN_SCOPE_PATTERN = /^(url|title|text|button|field|page|all):(.*)$/i
 
-function forbiddenNeedles(entry: string): { scope: string; needles: string[] } {
+type ForbiddenScope = "url" | "title" | "text" | "button" | "field" | "page" | "all" | "target"
+
+interface ForbiddenRule {
+  readonly scope: ForbiddenScope
+  readonly needles: string[]
+}
+
+function stripForbiddenQualifier(part: string): string {
+  return part.trim().replace(/^(?:任何|所有|禁止|不要|不得|严禁)/u, "").trim()
+}
+
+function stripForbiddenSuffix(part: string): string {
+  return part.replace(/(?:入口|按钮|控件|页面|区域|功能|操作|场景|选项)$/u, "").trim()
+}
+
+function needleLength(needle: string): number {
+  return Array.from(needle).length
+}
+
+function pushForbiddenNeedle(out: string[], needle: string, allowShort: boolean): void {
+  const trimmed = needle.trim()
+  if (trimmed === "") return
+  if (!allowShort && needleLength(trimmed) < 2) return
+  if (!out.includes(trimmed)) out.push(trimmed)
+}
+
+/**
+ * 短语安全展开：仅在两侧片段都 ≥2 字时才按「与/和」拆分连词（避免把「参与」拆成单字「参」）；
+ * 硬分隔符（顿号/逗号/斜杠/分号/竖线/或）先拆；保留整段与去后缀短语。
+ */
+function expandForbiddenSegment(segment: string): string[] {
+  const cleaned = stripForbiddenQualifier(segment)
+  if (cleaned === "") return []
+  const phrases: string[] = []
+  const addWithSuffix = (phrase: string) => {
+    const trimmed = phrase.trim()
+    if (trimmed === "") return
+    phrases.push(trimmed)
+    const stripped = stripForbiddenSuffix(trimmed)
+    if (stripped !== "" && stripped !== trimmed) phrases.push(stripped)
+  }
+  const conjunctionParts = cleaned.split(/[与和]/u).map((part) => part.trim())
+  if (conjunctionParts.length > 1 && conjunctionParts.every((part) => needleLength(part) >= 2)) {
+    for (const part of conjunctionParts) addWithSuffix(part)
+  }
+  addWithSuffix(cleaned)
+  return phrases
+}
+
+/**
+ * forbidden 条目匹配形状（在 `skills/browser-automation/sites/pilot-system.md` 与 SKILL.md 文档化）：
+ * - 可选作用域前缀 `url:` / `title:` / `text:` / `button:` / `field:` / `page:` / `all:`；
+ * - **无前缀默认只匹配本次操作目标**（按钮标签 / 字段标签 / target ref；不匹配整页正文），
+ *   避免页面导航里出现禁止按钮文案时把所有允许操作都误杀；
+ * - 页面级禁止必须显式写 `page:` / `title:` / `url:` / `text:` 前缀；
+ * - 引号词（「」『』《》""''）逐个作为禁止词（允许单字）；非引号短语 <2 字丢弃；
+ * - 括号列表取括号内按顿号/逗号/斜杠/分号/或拆分；普通句先按硬分隔符拆，再仅在两侧片段都 ≥2 字时
+ *   按「与/和」拆（短语安全，不产生「参」这类单字词）；去掉尾部「入口/按钮/控件/页面/区域/功能/操作」后缀。
+ * 任一词命中即拒绝执行（forbidden_action），不触碰驱动（open_page 的 URL 预检在导航前）。
+ */
+function forbiddenNeedles(entry: string): ForbiddenRule {
   const prefixed = entry.match(FORBIDDEN_SCOPE_PATTERN)
-  const scope = prefixed === null ? "all" : prefixed[1]!.toLowerCase()
+  const scope: ForbiddenScope = prefixed === null ? "target" : (prefixed[1]!.toLowerCase() as ForbiddenScope)
   const body = (prefixed === null ? entry : prefixed[2]!).trim()
-  const needles: string[] = []
+  const quoted: string[] = []
   QUOTED_TERM_PATTERN.lastIndex = 0
   let match: RegExpExecArray | null
   while ((match = QUOTED_TERM_PATTERN.exec(body)) !== null) {
     const term = match[1]!.trim()
-    if (term !== "") needles.push(term)
+    if (term !== "" && !quoted.includes(term)) quoted.push(term)
   }
-  if (needles.length > 0) return { scope, needles: [...new Set(needles)] }
+  if (quoted.length > 0) return { scope, needles: quoted }
 
   const paren = body.match(/[（(]([^）)]+)[）)]/)
-  const target = paren !== null ? paren[1]! : body.replace(/^(?:任何|所有|禁止|不要|不得|严禁)/, "")
-  const parts = target
-    .split(/[、,，/;；]|与|和/)
-    .map((part) => part.trim().replace(/^(?:任何|所有|禁止|不要|不得|严禁)/, ""))
-    .filter((part) => part !== "")
-  for (const part of parts) {
-    needles.push(part)
-    const stripped = part.replace(/(?:入口|按钮|控件|页面|区域|功能|操作)$/u, "").trim()
-    if (stripped !== "" && stripped !== part) needles.push(stripped)
+  const target = paren !== null ? paren[1]! : body
+  const needles: string[] = []
+  const segments = target
+    .split(/[、,，/;；|]|或/u)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment !== "")
+  for (const segment of segments) {
+    for (const phrase of expandForbiddenSegment(segment)) pushForbiddenNeedle(needles, phrase, false)
   }
-  if (needles.length === 0 && body !== "") needles.push(body)
-  return { scope, needles: [...new Set(needles)] }
+  return { scope, needles }
 }
 
-/** 页面级禁止词检索（open_page 用：只看 url/title/text，不因页面里某个按钮/字段名误拒打开）。 */
-function pageForbiddenHaystacks(state: PageState, urlOverride?: string): Record<string, string> {
+interface ForbiddenHaystacks {
+  readonly url: string
+  readonly title: string
+  /** 页面可见文本 + 提示文本（仅显式 page:/text: 规则使用）。 */
+  readonly text: string
+  readonly page: string
+  readonly button: string
+  readonly field: string
+  /** 本次操作目标上下文（默认无前缀规则唯一匹配区；也含目标 ref）。 */
+  readonly target: string
+  /** 仅显式 all: 规则使用（页面 + 目标）。 */
+  readonly all: string
+}
+
+/** 页面级上下文（open_page 用；默认无前缀规则 target 为空，不会因整页正文误拒打开）。 */
+function pageForbiddenHaystacks(state: PageState, urlOverride?: string): ForbiddenHaystacks {
   const raw = state.raw as RawPageSnapshot
   const url = urlOverride ?? (typeof raw.url === "string" && raw.url.trim() !== "" ? raw.url : state.snapshot.url)
   const title = typeof raw.title === "string" && raw.title.trim() !== "" ? raw.title : state.snapshot.title
   const notices = state.snapshot.notices.join(" ")
   const text = `${typeof raw.text === "string" ? raw.text : ""} ${notices}`.trim()
   const page = [url, title, text].join("\n")
-  return { url, title, text, page, all: page }
+  return { url, title, text, page, button: "", field: "", target: "", all: page }
 }
 
-/** 目标级禁止词检索（click/fill/write 用：页面 + 目标按钮/字段标签）。 */
+/** 目标级上下文（click/fill/write 用：页面字段供显式 page:/url:/title:/text:，target 供无前缀/button:/field:）。 */
 function targetForbiddenHaystacks(
   state: PageState,
-  extra: { readonly buttonLabel?: string; readonly fieldLabels?: readonly string[] } = {},
-): Record<string, string> {
+  extra: { readonly buttonLabel?: string; readonly fieldLabels?: readonly string[]; readonly target?: string } = {},
+): ForbiddenHaystacks {
   const raw = state.raw as RawPageSnapshot
   const snapshot = state.snapshot
-  // 只把**本次操作目标**的按钮/字段标签放进目标 haystack：页面里别的禁止按钮不误伤当前允许操作。
-  const buttonText = extra.buttonLabel ?? ""
-  const fieldText = (extra.fieldLabels ?? []).join(" ")
+  const button = (extra.buttonLabel ?? "").trim()
+  const field = (extra.fieldLabels ?? [])
+    .map((label) => label.trim())
+    .filter((label) => label !== "")
+    .join(" ")
+  const target = [button, field, (extra.target ?? "").trim()].filter((item) => item !== "").join(" ")
   const notices = snapshot.notices.join(" ")
   const text = `${typeof raw.text === "string" ? raw.text : ""} ${notices}`.trim()
   const url = typeof raw.url === "string" && raw.url.trim() !== "" ? raw.url : snapshot.url
@@ -729,24 +804,26 @@ function targetForbiddenHaystacks(
     title,
     text,
     page,
-    button: buttonText,
-    field: fieldText,
-    all: [page, buttonText, fieldText].join("\n"),
+    button,
+    field,
+    target,
+    all: [page, target].filter((item) => item !== "").join("\n"),
   }
 }
 
 const FORBIDDEN_ACTION_MESSAGE = "该操作命中站点技能禁止事项，已拒绝执行；请停下并报告。"
 
-/** 返回命中的 forbidden 条目（未命中 undefined）。 */
+/** 返回命中的 forbidden 条目（未命中 undefined）。无前缀默认只对 target 上下文生效。 */
 function matchesForbiddenRules(
   entries: readonly string[] | undefined,
-  haystacks: Record<string, string>,
+  haystacks: ForbiddenHaystacks,
 ): string | undefined {
   if (entries === undefined || entries.length === 0) return undefined
   for (const entry of entries) {
-    const { scope, needles } = forbiddenNeedles(entry)
-    const stack = haystacks[scope] ?? (scope === "all" ? (haystacks.all ?? "") : "")
-    for (const needle of needles) {
+    const rule = forbiddenNeedles(entry)
+    const stack = rule.scope === "target" ? haystacks.target : haystacks[rule.scope]
+    if (stack === undefined || stack === "") continue
+    for (const needle of rule.needles) {
       if (normalizeForMatch(needle) === "") continue
       if (haystackMatchesNeedle(stack, needle)) return entry
     }
@@ -1463,6 +1540,9 @@ export class BridgeTools {
       title: "",
       text: "",
       page: targetUrl,
+      button: "",
+      field: "",
+      target: "",
       all: targetUrl,
     })
     if (preForbidden !== undefined) throw forbiddenError(preForbidden)
@@ -1542,7 +1622,7 @@ export class BridgeTools {
     }
     const targetForbidden = matchesForbiddenRules(
       skill?.forbidden,
-      targetForbiddenHaystacks(state, { fieldLabels: [field.label, field.ref] }),
+      targetForbiddenHaystacks(state, { fieldLabels: [field.label, field.ref], target: ref }),
     )
     if (targetForbidden !== undefined) throw forbiddenError(targetForbidden)
     if (field.readonly) throw badInput("目标字段为只读，不能填写")
@@ -1568,7 +1648,7 @@ export class BridgeTools {
     }
     const targetForbidden = matchesForbiddenRules(
       skill?.forbidden,
-      targetForbiddenHaystacks(pre, { buttonLabel: button.label }),
+      targetForbiddenHaystacks(pre, { buttonLabel: button.label, target: ref }),
     )
     if (targetForbidden !== undefined) throw forbiddenError(targetForbidden)
     try {
@@ -1639,6 +1719,7 @@ export class BridgeTools {
       targetForbiddenHaystacks(pre, {
         buttonLabel: targetButton.label,
         fieldLabels: payload.changes.map((change) => change.field),
+        target: payload.target,
       }),
     )
     if (targetForbidden !== undefined) throw forbiddenError(targetForbidden)

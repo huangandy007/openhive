@@ -17,7 +17,7 @@
 import { BRIDGE_VERSION, type BridgeDiagnostics } from "./constants"
 import {
   ensureAutostartAfterPairing,
-  isAutostartOptedOut,
+  isCompiledBridgeRuntime,
   type AutostartOutcome,
   type AutostartOptions,
 } from "./autostart"
@@ -157,8 +157,9 @@ async function startRelay(config: BridgeConfig, runtime: BridgeRuntime = createB
 }
 
 /**
- * 配对成功后 best-effort 注册 Windows 开机自启（FR-004）；任何失败只记录日志，不阻断配对/连接。
- * 非 Windows 记录 unsupported（不误报已启用）；opt-out 时清理已有启动项。
+ * 配对/启动成功后 best-effort 注册 Windows 开机自启（FR-004）；任何失败只记录日志，不阻断配对/连接。
+ * 非 Windows 记录 unsupported；源码/开发运行（`bun src/index.ts`）记录 skipped 且不碰注册表；
+ * opt-out 时清理已有启动项。升级后首次以新编译 exe 启动会覆盖 HKCU Run 值指向新 exe 路径。
  */
 async function applyAutostart(
   options: AutostartOptions,
@@ -167,7 +168,25 @@ async function applyAutostart(
   const outcome = await ensureAutostartAfterPairing(options)
   if (outcome.status === "failed") log(`本机助手开机自启设置失败（不影响使用）：${outcome.message ?? "未知原因"}`)
   else if (outcome.status === "unsupported") log("本机助手开机自启：当前平台不支持，已跳过（仅 Windows 支持）")
+  else if (outcome.status === "skipped") log(outcome.message ?? "当前运行模式跳过开机自启")
   return outcome
+}
+
+function runtimeAutostartOptions(
+  argv: readonly string[],
+  env: Record<string, string | undefined>,
+  platform: string = process.platform,
+  executablePath: string = process.execPath,
+  moduleDir: string = import.meta.dir,
+): AutostartOptions {
+  return {
+    argv,
+    env,
+    platform,
+    executablePath,
+    moduleDir,
+    compiled: isCompiledBridgeRuntime({ executablePath, moduleDir }),
+  }
 }
 
 export async function main(): Promise<number> {
@@ -175,14 +194,14 @@ export async function main(): Promise<number> {
   const env = process.env
   const existing = await loadBridgeConfig()
   const decision = planBridgeStartup({ existing, argv, env, executablePath: process.execPath })
+  const autostartOptions = runtimeAutostartOptions(argv, env)
 
   let config: BridgeConfig
   if (decision.kind === "connect") {
     config = decision.config
-    // 复用已有配对时：若用户显式 opt-out，清理之前注册的启动项（best-effort）。
-    if (isAutostartOptedOut({ argv, env })) {
-      await applyAutostart({ argv, env, executablePath: process.execPath, platform: process.platform })
-    }
+    // 复用已有配对时也 best-effort 刷新自启条目：升级/重装后首次运行把 HKCU Run 指向当前编译 exe；
+    // 用户显式 opt-out 时清理旧条目；源码/开发运行由 ensure 跳过（不写 bun.exe）。
+    await applyAutostart(autostartOptions)
   } else {
     const paired = await pairOnStartup({
       argv,
@@ -197,7 +216,7 @@ export async function main(): Promise<number> {
       return 1
     }
     config = paired.config
-    await applyAutostart({ argv, env, executablePath: process.execPath, platform: process.platform })
+    await applyAutostart(autostartOptions)
   }
 
   // fix wave2：陈旧 bridge.json 连上即 4401 时，startRelay 已清理配置；若当前可执行文件名带新配对码
@@ -217,7 +236,7 @@ export async function main(): Promise<number> {
     console.error(repaired.message)
     return 1
   }
-  await applyAutostart({ argv, env, executablePath: process.execPath, platform: process.platform })
+  await applyAutostart(autostartOptions)
   return (await startRelay(repaired.config)).exitCode
 }
 

@@ -19,6 +19,7 @@ import {
   enableAutostart,
   ensureAutostartAfterPairing,
   isAutostartOptedOut,
+  isCompiledBridgeRuntime,
   type AutostartExec,
 } from "../src/autostart"
 import { pairBridge, type FetchLike } from "../src/pair"
@@ -214,5 +215,66 @@ describe("FR-004 Windows 普通用户开机自启（HKCU Run，无管理员）",
     })
     expect(outcome.status).toBe("failed")
     expect(outcome.message ?? "").toContain("registry locked")
+  })
+
+  test("FR-004/fix wave2 仅编译二进制启用自启：源码/测试运行跳过（绝不把 bun.exe 写进 HKCU Run）", async () => {
+    // Bun 源码运行：execPath 是 bun.exe + moduleDir 是真实源码目录 → 判否。
+    expect(
+      isCompiledBridgeRuntime({
+        executablePath: "D:\\Develop\\nodejs\\node_global\\node_modules\\bun\\bin\\bun.exe",
+        moduleDir: "D:\\project\\openhive\\packages\\browser-bridge\\src",
+      }),
+    ).toBe(false)
+    // Bun --compile 产物：moduleDir 落在 Bun 虚拟根（Windows ~BUN / Linux $bunfs）→ 判真。
+    expect(
+      isCompiledBridgeRuntime({
+        executablePath: "C:\\Users\\民警\\Downloads\\openhive-browser-bridge.exe",
+        moduleDir: "B:\\~BUN\\root",
+      }),
+    ).toBe(true)
+    expect(
+      isCompiledBridgeRuntime({
+        executablePath: "/home/user/openhive-browser-bridge",
+        moduleDir: "/$bunfs/root",
+      }),
+    ).toBe(true)
+
+    const sourceRun = recordingExec()
+    const skipped = await ensureAutostartAfterPairing({
+      platform: "win32",
+      executablePath: "D:\\Develop\\nodejs\\node_global\\node_modules\\bun\\bin\\bun.exe",
+      moduleDir: "D:\\project\\openhive\\packages\\browser-bridge\\src",
+      argv: [],
+      env: {},
+      exec: sourceRun.exec,
+    })
+    expect(skipped.status).toBe("skipped")
+    expect(skipped.message ?? "").toContain("源码")
+    expect(sourceRun.calls).toEqual([])
+
+    const explicitSkip = recordingExec()
+    const skipped2 = await ensureAutostartAfterPairing({
+      platform: "win32",
+      executablePath: EXE,
+      compiled: false,
+      argv: [],
+      env: {},
+      exec: explicitSkip.exec,
+    })
+    expect(skipped2.status).toBe("skipped")
+    expect(explicitSkip.calls).toEqual([])
+
+    // 编译运行（显式 compiled: true）仍正常启用。
+    const compiledRun = recordingExec()
+    const enabled = await ensureAutostartAfterPairing({
+      platform: "win32",
+      executablePath: EXE,
+      compiled: true,
+      argv: [],
+      env: {},
+      exec: compiledRun.exec,
+    })
+    expect(enabled.status).toBe("enabled")
+    expect(compiledRun.calls.map((call) => call.args[0])).toEqual(["add"])
   })
 })
