@@ -68,8 +68,10 @@ export const userIdentityLayer = HttpRouter.middleware<{ requires: UserIdentity.
         // 默认是**受保护**的（要开一个口子得明写一个常量），而不是默认敞开。
         if (AuthGateway.isAuthGatewayPath(url.pathname)) return yield* effect
         // 【保留的定制 · 同步上游时不要丢】028 浏览器自动化：仅精确豁免 `POST bridge/pair`
-        // （桥用一次性配对码认证）；其余 `/openhive/browser-automation/*` 仍受 cookie 身份门保护。
+        // （桥用一次性配对码认证）与 `GET bridge/ws`（WS 首帧 bridge token 认证，T007）。
+        // 其余 `/openhive/browser-automation/*` 仍受 cookie 身份门保护，不做前缀通配。
         if (OpenhiveBrowserAutomation.isBridgePairPath(request.method, url.pathname)) return yield* effect
+        if (OpenhiveBrowserAutomation.isBridgeWsPath(request.method, url.pathname)) return yield* effect
 
         const user = yield* authenticate(request, secret)
         if (!user) return HttpServerResponse.empty({ status: UNAUTHORIZED })

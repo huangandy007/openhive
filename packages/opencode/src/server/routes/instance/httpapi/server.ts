@@ -472,9 +472,11 @@ export function createRoutes(
     // 只读 `Config.Service`——它在 `app` 层已供上（与 `governance-assets.ts` 同一个先例）。
     // 【保留的定制 · 同步上游时不要丢】—— AI 能力工程化（模型统一配置）。
     OpenhiveModelConfig.routes,
-    // openhive 浏览器自动化配对出口（028 T006）：status / pairing-codes / bridge/download / bridge/pair。
-    // 身份只从 `User.Service` 取；仅 `bridge/pair` 在 `user-identity.ts` 精确豁免。
-    // 状态/下载/配对读业务 PG（`auth.browser_bridge`），与其它出口共用同一个实例。
+    // openhive 浏览器自动化配对与桥长连接出口（028 T006/T007）：
+    // status / pairing-codes / bridge/download / bridge/pair / bridge/ws（WebSocket）。
+    // 身份只从 `User.Service` 取；仅 `bridge/pair` 与 `bridge/ws` 在 `user-identity.ts` 精确豁免。
+    // 状态/下载/配对读业务 PG（`auth.browser_bridge`），与其它出口共用同一个实例；
+    // bridge/ws 复用 PTY 的 `request.upgrade` + `WebSocketTracker` 收尾模式。
     // 【保留的定制 · 同步上游时不要丢】—— openhive 浏览器自动化（028）。
     OpenhiveBrowserAutomation.routes.pipe(Layer.provide(OpenhivePg.layer)),
     // openhive 语音定稿校对出口（025 扩展，2026-12-13）：`POST /openhive/voice/proofread`。

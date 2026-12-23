@@ -1,30 +1,33 @@
 export * as OpenhiveBrowserAutomation from "./browser-automation"
 
 /**
- * 028 · 内网系统浏览器自动化：配对接入 HTTP 出口（T006）。
+ * 028 · 内网系统浏览器自动化：配对接入与桥长连接 HTTP 出口（T006 / T007）。
  *
  * 【保留的定制 · 同步上游时不要丢】—— openhive 浏览器自动化（028）。
  *
- * 前缀固定 `/openhive/browser-automation`（contracts/http-api.md §1–4、§7）：
- * - `GET  status`：登录用户看自己的接入状态（unpaired | pairing | ready）；
+ * 前缀固定 `/openhive/browser-automation`（contracts/http-api.md §1–5、§7）：
+ * - `GET  status`：登录用户看自己的接入状态（unpaired | pairing | offline | ready）；
  * - `POST pairing-codes`：生成/覆盖本用户一次性配对码（TTL 来自 T001）；
  * - `GET  bridge/download?code=`：登录且为码持有者时下发本机助手二进制；
- * - `POST bridge/pair`：唯一被 `user-identity.ts` 精确豁免的端点，用一次性配对码换 bridge token。
+ * - `POST bridge/pair`：被 `user-identity.ts` 精确豁免（配对码认证），一次性配对码换 bridge token；
+ * - `GET  bridge/ws`：被 `user-identity.ts` 精确豁免（首帧 bridge token 认证）的 WebSocket 长连接。
  *
  * ## 状态推导（data-model §6.1）
  *
- * 关闭 → `enabled:false`；有有效绑定 → `ready`；有未过期且未消费的配对码 → `pairing`；
- * 否则 `unpaired`。T007 接入 `BrowserHub` 在线连接表后再在此基础上区分 `ready` / `offline`。
+ * 关闭 → `enabled:false`；有有效绑定且 `BrowserHub` 有在线连接 → `ready`；有有效绑定但无
+ * 在线连接 → `offline`；有未过期且未消费的配对码 → `pairing`；否则 `unpaired`。
  *
  * ## 边界口径
  *
  * - 身份只从 `User.Service` 取，绝不接受请求体/查询串里的 userId；
  * - 功能开关（T001 `browserAutomationEnabled`）每请求现读：关闭时只有 `status` 回 200
- *   `enabled:false`，其余业务端点（含无需 cookie 的 pair）一律 404；
+ *   `enabled:false`，其余业务端点（含无需 cookie 的 pair / ws）一律 404；
  * - 配对失败统一 `401 pairing_invalid`（过期/已消费/不存在同一文案，不泄露细节）；
  * - 下载先校验「当前用户正是该码持有者」，再读 `OPENHIVE_BROWSER_BRIDGE_BIN`；下载不消费配对码；
  * - `serverUrl` 的 host 取 `x-forwarded-host` → `host` → 请求 URL 的 host，协议固定 `wss://`
- *   （契约 §4 的 `wss://<host>/.../bridge/ws`；反向代理须转发 host 头）。
+ *   （契约 §4 的 `wss://<host>/.../bridge/ws`；反向代理须转发 host 头）；
+ * - WS 首帧 5s 内 `auth`，通过 T002 `verifyBridgeToken` 后进 `BrowserHub` 在线表；无效/超时 4401，
+ *   90s 无消息 4408，新连接替换旧连接；关闭收尾走 `WebSocketTracker`。
  */
 
 import { createReadStream } from "node:fs"
@@ -34,13 +37,21 @@ import {
   browserAutomationEnabled,
   pairingTtlSeconds,
 } from "@opencode-ai/auth/browser-automation"
-import { getActiveBridgeByUser, pairBrowserBridge } from "@opencode-ai/auth/browser-bridge"
+import {
+  getActiveBridgeByUser,
+  pairBrowserBridge,
+  touchLastSeen,
+  verifyBridgeToken,
+} from "@opencode-ai/auth/browser-bridge"
 import { nowSeconds } from "@opencode-ai/auth/time"
 import { User } from "@opencode-ai/core/user"
-import { Effect, Option, Stream } from "effect"
+import { Effect, Option, Queue, Stream } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
-import { pairingStore } from "./browser-pairing"
+import * as Socket from "effect/unstable/socket/Socket"
+import { pairingStore, type BrowserPairingStore } from "./browser-pairing"
+import { browserHub, type BrowserHub } from "./browser-relay"
 import { OpenhivePg } from "./pg"
+import { WebSocketTracker } from "../routes/instance/httpapi/websocket-tracker"
 
 export const PREFIX = "/openhive/browser-automation"
 
@@ -49,35 +60,60 @@ export const PATH = {
   pairingCodes: `${PREFIX}/pairing-codes`,
   download: `${PREFIX}/bridge/download`,
   pair: `${PREFIX}/bridge/pair`,
-  /** T007 的 WebSocket 入口；此处先作为 `serverUrl` 的落点常量（不注册路由）。 */
   bridgeWs: `${PREFIX}/bridge/ws`,
 } as const
 
 /**
  * 身份门的精确豁免判据：仅 `POST /openhive/browser-automation/bridge/pair`。
  *
- * 不做前缀通配（`.../bridge/pair/extra` 仍受 cookie 身份门保护）；T007 的 `bridge/ws`
- * 届时另行精确豁免，不在这里提前放开。
+ * 不做前缀通配（`.../bridge/pair/extra` 仍受 cookie 身份门保护）；`bridge/ws` 有自己的
+ * 精确判据 `isBridgeWsPath`，不在前缀里放开。
  */
 export function isBridgePairPath(method: string, pathname: string): boolean {
   return method.toUpperCase() === "POST" && pathname === PATH.pair
 }
 
-interface Deps {
-  readonly pg: OpenhivePg.Interface["pg"]
-  readonly pairing: typeof pairingStore
+/**
+ * 身份门的精确豁免判据：仅 `GET /openhive/browser-automation/bridge/ws`（WebSocket 升级）。
+ *
+ * 与 `isBridgePairPath` 一样按方法 + 完整路径精确判定，不做前缀通配、不按 `.../bridge/ws/x` 放宽。
+ */
+export function isBridgeWsPath(method: string, pathname: string): boolean {
+  return method.toUpperCase() === "GET" && pathname === PATH.bridgeWs
 }
 
-export const routes = HttpRouter.use((router) =>
-  Effect.gen(function* () {
-    const openhivePg = yield* OpenhivePg.Service
-    const deps: Deps = { pg: openhivePg.pg, pairing: pairingStore }
-    yield* router.add("GET", PATH.status, (request) => handleStatus(request, deps))
-    yield* router.add("POST", PATH.pairingCodes, (request) => handleCreatePairingCode(request, deps))
-    yield* router.add("GET", PATH.download, (request) => handleDownload(request, deps))
-    yield* router.add("POST", PATH.pair, (request) => handlePair(request, deps))
-  }),
-)
+interface Deps {
+  readonly pg: OpenhivePg.Interface["pg"]
+  readonly pairing: BrowserPairingStore
+  readonly hub: BrowserHub
+}
+
+export interface BrowserAutomationRouteOptions {
+  /** 测试可注入独立 Hub（短超时）；生产缺省用进程内单例 `browserHub`。 */
+  readonly hub?: BrowserHub
+  /** 测试可注入独立配对码表；生产缺省用进程内单例 `pairingStore`。 */
+  readonly pairing?: BrowserPairingStore
+}
+
+export function createRoutes(options: BrowserAutomationRouteOptions = {}) {
+  return HttpRouter.use((router) =>
+    Effect.gen(function* () {
+      const openhivePg = yield* OpenhivePg.Service
+      const deps: Deps = {
+        pg: openhivePg.pg,
+        pairing: options.pairing ?? pairingStore,
+        hub: options.hub ?? browserHub,
+      }
+      yield* router.add("GET", PATH.status, (request) => handleStatus(request, deps))
+      yield* router.add("POST", PATH.pairingCodes, (request) => handleCreatePairingCode(request, deps))
+      yield* router.add("GET", PATH.download, (request) => handleDownload(request, deps))
+      yield* router.add("POST", PATH.pair, (request) => handlePair(request, deps))
+      yield* router.add("GET", PATH.bridgeWs, (request) => handleBridgeWs(request, deps))
+    }),
+  )
+}
+
+export const routes = createRoutes()
 
 const 当前用户 = Effect.serviceOption(User.Service)
 
@@ -128,9 +164,12 @@ function handleStatus(request: HttpServerRequest.HttpServerRequest, deps: Deps) 
 
     const binding = yield* Effect.promise(() => getActiveBridgeByUser(deps.pg(), { userId: user.value.id }))
     if (binding !== null) {
+      // 有有效绑定但 WS 未上线（或在线连接属于已撤销的旧绑定）⇒ offline；
+      // ready 需「有效绑定 + 同一桥的在线连接」（T007）。
+      const online = deps.hub.getOnline(user.value.id)
       return ok({
         enabled: true,
-        state: "ready",
+        state: online !== undefined && online.bridgeId === binding.bridgeId ? "ready" : "offline",
         terminalName: binding.terminalName,
         lastSeenAt: binding.lastSeenAt,
       })
@@ -236,5 +275,84 @@ function handlePair(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
       token: paired.token,
       serverUrl: bridgeServerUrl(request),
     })
+  })
+}
+
+function isWebSocketUpgrade(request: HttpServerRequest.HttpServerRequest): boolean {
+  return (request.headers.upgrade ?? "").toLowerCase() === "websocket"
+}
+
+/**
+ * `GET /openhive/browser-automation/bridge/ws`（contracts/http-api.md §5）。
+ *
+ * 复用 PTY 的 `request.upgrade` + `WebSocketTracker` 收尾模式：
+ * - 读循环把原始帧交给 `BrowserHub`（首帧 auth / ping / 心跳超时）；
+ * - 出站帧走单一 outbox 队列 + drain，保证 auth_ok / pong / call / 关闭帧有序；
+ * - 服务关闭时 tracker 直接写 1001 关闭帧并通知 Hub 清理在线表；
+ * - 客户端断开/连接关闭都走 `disconnect` 清理（幂等）。
+ *
+ * 认证不靠 cookie：首帧 `auth` 的 bridge token 由 `BrowserHub` 调 T002 `verifyBridgeToken` 校验，
+ * 所以该路径在 `user-identity.ts` 精确豁免。
+ */
+function handleBridgeWs(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    if (!browserAutomationEnabled(process.env)) return 功能关闭()
+    if (!isWebSocketUpgrade(request)) return fail(400, "bad_request", "仅支持 WebSocket 升级")
+
+    const socket = yield* Effect.orDie(request.upgrade)
+    const write = yield* socket.writer
+    const outbox = yield* Queue.unbounded<string | Uint8Array | Socket.CloseEvent>()
+
+    const transport = {
+      send: (text: string) => {
+        Queue.offerUnsafe(outbox, text)
+      },
+      close: (code: number, reason: string) => {
+        Queue.offerUnsafe(outbox, new Socket.CloseEvent(code, reason))
+      },
+    }
+    const session = deps.hub.attach(transport, {
+      verifyToken: (token) => verifyBridgeToken(deps.pg(), { token }),
+      touchLastSeen: (token, now) => touchLastSeen(deps.pg(), { token, now }),
+    })
+
+    const closing = WebSocketTracker.SERVER_CLOSING_EVENT()
+    const registered = yield* WebSocketTracker.register(
+      write(closing).pipe(
+        Effect.ensuring(Effect.sync(() => session.forceClose("server closing"))),
+        Effect.catch(() => Effect.void),
+      ),
+    )
+    if (!registered) {
+      session.forceClose("server closing")
+      yield* write(closing).pipe(Effect.catch(() => Effect.void))
+      return HttpServerResponse.empty()
+    }
+
+    const drain = Effect.gen(function* () {
+      while (true) {
+        const item = yield* Queue.take(outbox)
+        const written = yield* write(item).pipe(
+          Effect.match({
+            onFailure: () => false,
+            onSuccess: () => true,
+          }),
+        )
+        if (!written) return
+        if (item instanceof Socket.CloseEvent) return
+      }
+    })
+
+    yield* Effect.race(
+      drain,
+      socket.runRaw((message) => {
+        session.receive(message)
+      }),
+    ).pipe(
+      Effect.catchReason("SocketError", "SocketCloseError", () => Effect.void),
+      Effect.catch(() => Effect.void),
+      Effect.ensuring(Effect.sync(() => session.disconnect())),
+    )
+    return HttpServerResponse.empty()
   })
 }

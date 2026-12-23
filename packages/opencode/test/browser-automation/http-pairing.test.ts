@@ -173,7 +173,7 @@ describe("028 T006 · 浏览器自动化配对接入 HTTP 流程", () => {
     }),
   )
 
-  it("FR-001 / FR-003 状态推导 unpaired → pairing → ready，配对返回一次性 token 与 ws 地址", () =>
+  it("FR-001 / FR-003 状态推导 unpaired → pairing → offline（T007 起无在线连接为 offline），配对返回一次性 token 与 ws 地址", () =>
     Effect.gen(function* () {
       const initial = yield* 发(我, 路径.status)
       expect(initial.status).toBe(200)
@@ -201,11 +201,12 @@ describe("028 T006 · 浏览器自动化配对接入 HTTP 流程", () => {
       expect(body.token.length).toBeGreaterThanOrEqual(32)
       expect(body.serverUrl).toBe(`wss://localhost${路径.pair.replace("/pair", "/ws")}`)
 
-      const ready = yield* 发(我, 路径.status)
-      const readyBody = yield* 读回<Record<string, unknown>>(ready)
-      expect(readyBody).toEqual({
+      // T007：有效绑定但尚无在线 WS 连接 ⇒ offline；ready 需配对 + 在线连接（见 bridge-ws.test.ts）。
+      const offline = yield* 发(我, 路径.status)
+      const offlineBody = yield* 读回<Record<string, unknown>>(offline)
+      expect(offlineBody).toEqual({
         enabled: true,
-        state: "ready",
+        state: "offline",
         terminalName: "办公室电脑",
         lastSeenAt: expect.any(Number),
       })
@@ -330,7 +331,7 @@ describe("028 T006 · 浏览器自动化配对接入 HTTP 流程", () => {
       const status = yield* 发(己, 路径.status)
       expect(yield* 读回(status)).toEqual({
         enabled: true,
-        state: "ready",
+        state: "offline",
         terminalName: "新电脑",
         lastSeenAt: expect.any(Number),
       })
