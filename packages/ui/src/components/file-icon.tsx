@@ -1,6 +1,6 @@
 import type { Component, JSX } from "solid-js"
 import { createMemo, createUniqueId, splitProps, Show } from "solid-js"
-import sprite from "./file-icons/sprite.svg"
+import { FILE_ICON_SPRITE } from "./file-icons/inline-symbols"
 import type { IconName } from "./file-icons/types"
 
 export type FileIconProps = JSX.GSVGAttributes<SVGSVGElement> & {
@@ -9,10 +9,31 @@ export type FileIconProps = JSX.GSVGAttributes<SVGSVGElement> & {
   mono?: boolean
 }
 
+/**
+ * ⚠️ openhive 定制【保留的定制 · 同步上游时不要丢】（2026-12-23 用户实报：左栏文件树名称已显示、
+ * 前面的图标要等更久才出现）：图标符号由本模块内联进宿主文档，`<use>` 改指同文档 `#name`。
+ * 原因：外链 `sprite.svg` 在启动并发里排在 6 条连接队列后面（真栈实测晚 1.1–1.3s）；
+ * 内联后不再发那一条请求，图标与文件名同帧绘制。符号表只含 `ICON_MAPS` 用到的符号，
+ * 由 `packages/ui/script/generate-file-icon-inline.ts` 从 `sprite.svg` 生成。
+ */
+let inlineSpriteReady = false
+function ensureInlineSprite() {
+  if (inlineSpriteReady || typeof document === "undefined") return
+  if (document.querySelector("[data-file-icon-sprite]") !== null) {
+    inlineSpriteReady = true
+    return
+  }
+  const holder = document.createElement("div")
+  holder.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" data-file-icon-sprite="" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">${FILE_ICON_SPRITE}</svg>`
+  ;(document.body ?? document.documentElement).appendChild(holder.firstElementChild ?? holder)
+  inlineSpriteReady = true
+}
+
 export const FileIcon: Component<FileIconProps> = (props) => {
   const [local, rest] = splitProps(props, ["node", "class", "classList", "expanded", "mono"])
   const name = createMemo(() => chooseIconName(local.node.path, local.node.type, local.expanded || false))
   const id = `file-icon-mono-${createUniqueId()}`
+  ensureInlineSprite()
   return (
     <svg
       data-component="file-icon"
@@ -22,10 +43,10 @@ export const FileIcon: Component<FileIconProps> = (props) => {
         [local.class ?? ""]: !!local.class,
       }}
     >
-      <Show when={local.mono} fallback={<use href={`${sprite}#${name()}`} />}>
+      <Show when={local.mono} fallback={<use href={`#${name()}`} />}>
         <defs>
           <mask id={id} mask-type="alpha">
-            <use href={`${sprite}#${name()}`} />
+            <use href={`#${name()}`} />
           </mask>
         </defs>
         <rect width="100%" height="100%" fill="currentColor" mask={`url(#${id})`} />

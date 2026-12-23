@@ -79,29 +79,42 @@ export async function 材料视图(
          where project_id = ${projectId}
          group by material_id
       ),
-      numbers as (
-        select material_id, count(distinct 号码)::int as n
-          from (
-            select material_id, caller as 号码
-              from auth.case_fact_row
-             where project_id = ${projectId} and caller is not null and caller <> ''
-            union
-            select material_id, callee
-              from auth.case_fact_row
-             where project_id = ${projectId} and callee is not null and callee <> ''
-            union
-            select material_id, counterparty
-              from auth.case_fact_row
-             where project_id = ${projectId} and counterparty is not null and counterparty <> ''
-          ) 号码们
-         group by material_id
+      -- 【保留的定制 · 同步上游时不要丢】（2026-12-23 真栈优化）：
+      -- 号码/引用计数原先对整项目做全局 count(distinct)，759k 行在 4MB work_mem 下外排 53MB/85MB，
+      -- 整条材料视图 8.6s。改成按 latest 逐材料用 (project_id, material_id) 主键前缀去重，
+      -- 每个材料只有几千行、内存内完成；整条降到 2.4s（184 行结果逐行一致）。
+      -- ⚠️ 必须写成 materialized：否则规划器把它们内联进下面 LEFT JOIN，实测 >120s 超时。
+      numbers as materialized (
+        select l.id as material_id,
+          (select count(*)::int
+             from (
+               select r.caller as 号码
+                 from auth.case_fact_row r
+                where r.project_id = ${projectId} and r.material_id = l.id
+                  and r.caller is not null and r.caller <> ''
+               union
+               select r.callee
+                 from auth.case_fact_row r
+                where r.project_id = ${projectId} and r.material_id = l.id
+                  and r.callee is not null and r.callee <> ''
+               union
+               select r.counterparty
+                 from auth.case_fact_row r
+                where r.project_id = ${projectId} and r.material_id = l.id
+                  and r.counterparty is not null and r.counterparty <> ''
+             ) 号码们) as n
+          from latest l
       ),
-      cited as (
-        select material_id, count(distinct fact_type || ':' || fact_id)::int as n
-          from auth.case_citation
-         where project_id = ${projectId}
-           and fact_type <> 'row'  -- 行级引用是表格材料的明细行，已由 facts 计数，别重复算
-         group by material_id
+      cited as materialized (
+        select l.id as material_id,
+          (select count(*)::int
+             from (
+               select distinct c.fact_type || ':' || c.fact_id as 引用
+                 from auth.case_citation c
+                where c.project_id = ${projectId} and c.material_id = l.id
+                  and c.fact_type <> 'row'  -- 行级引用是表格材料的明细行，已由 facts 计数，别重复算
+             ) 引用们) as n
+          from latest l
       ),
       cited_numbers as (
         select c.material_id, count(distinct e.id)::int as n

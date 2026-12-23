@@ -2,7 +2,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect } from "bun:test"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { sql } from "drizzle-orm"
+import { sql, type SQL } from "drizzle-orm"
+import { PgDialect } from "drizzle-orm/pg-core"
 import { ConfigProvider, Effect, Layer, Schema } from "effect"
 import { HttpRouter } from "effect/unstable/http"
 import { Hash } from "@opencode-ai/core/util/hash"
@@ -592,6 +593,38 @@ describe("GET /openhive/case/materials", () => {
 
       const 筛选 = yield* 读清单回包(yield* 发(我, `/openhive/case/materials?projectId=${项目}&未识别=1`))
       expect(筛选.materials.map((item) => item.path)).toEqual(["资料/重来.xlsx"])
+    }))
+
+  /**
+   * 真栈 `EXPLAIN (ANALYZE)` 实测（2026-12-23，网络赌博专案_v8，759,243 行事实 / 701,025 条引用）：
+   * 原 SQL 的 `numbers`（三列 UNION 后全局 `count(distinct)`）外排 53MB、6.3s；`cited` 外排 85MB、1.8s；
+   * 整条 8.6s。改成「按 latest 逐材料用主键前缀 `(project_id, material_id)` 取数，每个材料内
+   * 去重」并把这两个 CTE 标成 `as materialized`（否则规划器把它们内联进 LEFT JOIN，实测 >120s 超时）
+   * 后，整条 2.4s，结果与旧 SQL 逐行一致（184 行 0 差异）。
+   *
+   * 这里只钉 SQL 形态前提 —— 真实耗时是远端 PG 的计划属性，PGlite 量不出（`#004-03`）。
+   */
+  it("取数 SQL：号码与引用计数按材料物化（不再全局外排）", () =>
+    Effect.gen(function* () {
+      const 材料 = yield* Effect.promise(() => 种材料({ path: "资料/话单.xlsx", status: "已解析" }))
+      yield* Effect.promise(() => 种事实({ materialId: 材料, rowNo: 1, caller: "138", counterparty: "139" }))
+      const 方言 = new PgDialect()
+      const 语句们: string[] = []
+      const 真库 = 库()
+      const 记账库 = {
+        execute(query: SQL) {
+          语句们.push(方言.sqlToQuery(query).sql)
+          return 真库.execute(query)
+        },
+      }
+      const 行 = yield* Effect.promise(() => 材料视图(记账库, 项目))
+      expect(行.find((item) => item.id === 材料)?.numberCount).toBe(2)
+
+      const 取数 = 语句们.find((s) => s.includes("from auth.case_material")) ?? ""
+      expect(取数).toContain("numbers as materialized")
+      expect(取数).toContain("cited as materialized")
+      expect(取数).toContain("r.material_id = l.id")
+      expect(取数).not.toContain("count(distinct 号码)")
     }))
 })
 
