@@ -1,4 +1,5 @@
 import { AuthGateway } from "@/server/openhive/gateway"
+import { OpenhiveBrowserAutomation } from "@/server/openhive/browser-automation"
 import { isUIShellPath } from "@/server/openhive/ui-shell"
 import { UserIdentity } from "@/server/user-identity"
 import { isPublicUIPath } from "@/server/shared/public-ui"
@@ -66,6 +67,9 @@ export const userIdentityLayer = HttpRouter.middleware<{ requires: UserIdentity.
         // 只豁免这两个精确路径，不做前缀通配：`/openhive/auth/…` 下将来若长出别的端点，
         // 默认是**受保护**的（要开一个口子得明写一个常量），而不是默认敞开。
         if (AuthGateway.isAuthGatewayPath(url.pathname)) return yield* effect
+        // 【保留的定制 · 同步上游时不要丢】028 浏览器自动化：仅精确豁免 `POST bridge/pair`
+        // （桥用一次性配对码认证）；其余 `/openhive/browser-automation/*` 仍受 cookie 身份门保护。
+        if (OpenhiveBrowserAutomation.isBridgePairPath(request.method, url.pathname)) return yield* effect
 
         const user = yield* authenticate(request, secret)
         if (!user) return HttpServerResponse.empty({ status: UNAUTHORIZED })

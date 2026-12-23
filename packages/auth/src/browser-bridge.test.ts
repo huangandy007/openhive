@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { sql } from "drizzle-orm"
 import {
+  getActiveBridgeByUser,
   pairBrowserBridge,
   revokeBridge,
   touchLastSeen,
@@ -285,6 +286,28 @@ describe("touchLastSeen / revokeBridge / 级联", () => {
     const row = (await rows(db)).find((item) => item.id === paired.bridgeId)!
     expect(Number(row.revoked_at)).toBe(400)
     expect(await verifyBridgeToken(db, { token: paired.token }) === null).toBe(true)
+  })
+
+  test("FR-003 / FR-019 getActiveBridgeByUser 只返回本人当前有效绑定，撤销后为 null", async () => {
+    const db = await freshDb()
+    const first = await pairBrowserBridge(db, { userId: "u1", terminalName: "旧终端", code: "AAAAAAAA", now: 100 })
+    const other = await pairBrowserBridge(db, { userId: "u2", terminalName: "乙终端", code: "BBBBBBBB", now: 100 })
+
+    const active = await getActiveBridgeByUser(db, { userId: "u1" })
+    expect(active).toEqual({
+      bridgeId: first.bridgeId,
+      userId: "u1",
+      terminalName: "旧终端",
+      createdAt: 100,
+      lastSeenAt: 100,
+    })
+    expect((await getActiveBridgeByUser(db, { userId: "u2" }))?.bridgeId).toBe(other.bridgeId)
+
+    await revokeBridge(db, { token: first.token, now: 200 })
+    expect(await getActiveBridgeByUser(db, { userId: "u1" }) === null).toBe(true)
+
+    const second = await pairBrowserBridge(db, { userId: "u1", terminalName: "新终端", code: "CCCCCCCC", now: 300 })
+    expect((await getActiveBridgeByUser(db, { userId: "u1" }))?.bridgeId).toBe(second.bridgeId)
   })
 
   test("FR-019 用户注销级联删除其浏览器绑定，不影响其他用户", async () => {

@@ -74,6 +74,11 @@ export interface VerifiedBrowserBridge {
   readonly lastSeenAt: number
 }
 
+export interface ActiveBridgeInput {
+  /** 登录用户 id。 */
+  readonly userId: string
+}
+
 function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex")
 }
@@ -133,6 +138,34 @@ export async function verifyBridgeToken(
       from auth.browser_bridge
      where token_hash = ${sha256Hex(input.token)}
        and revoked_at is null
+  `)
+  const row = rowsOf(result)[0]
+  if (!row) return null
+  return {
+    bridgeId: String(row["id"]),
+    userId: String(row["user_id"]),
+    terminalName: String(row["name"]),
+    createdAt: Number(row["created_at"]),
+    lastSeenAt: Number(row["last_seen_at"]),
+  }
+}
+
+/**
+ * 取用户当前有效绑定（`revoked_at IS NULL`）；无绑定返回 `null`。
+ *
+ * M1 的每用户单有效绑定由部分唯一索引兜底，故至多一行。供 status 推导与后续中继使用
+ * （`#002-06`：绑定「有效」的唯一判据仍是 `revoked_at is null`，不另写一套）。
+ */
+export async function getActiveBridgeByUser(
+  db: BrowserBridgeExecutor,
+  input: ActiveBridgeInput,
+): Promise<VerifiedBrowserBridge | null> {
+  const result = await db.execute(sql`
+    select id, user_id, name, created_at, last_seen_at
+      from auth.browser_bridge
+     where user_id = ${input.userId}
+       and revoked_at is null
+     limit 1
   `)
   const row = rowsOf(result)[0]
   if (!row) return null
