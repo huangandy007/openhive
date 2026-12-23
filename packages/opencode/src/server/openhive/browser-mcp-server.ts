@@ -1,0 +1,708 @@
+import { randomBytes } from "node:crypto"
+import { Server } from "@modelcontextprotocol/sdk/server/index.js"
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  type CallToolResult,
+  type Tool,
+} from "@modelcontextprotocol/sdk/types.js"
+import {
+  BROWSER_MCP_SERVER,
+  snapshotMaxBytes,
+  type BrowserReadFillTool,
+} from "@opencode-ai/auth/browser-automation"
+import { SESSION_META_KEY } from "../../mcp/openhive-identity"
+import {
+  BRIDGE_READ_TIMEOUT_MS,
+  BROWSER_ERROR_MESSAGES,
+  BrowserCallDispatcher,
+  isBrowserErrorCode,
+  type BrowserErrorCode,
+  type BrowserHub,
+} from "./browser-relay"
+import { 身份错误, 解析调用身份 } from "./case-mcp-identity"
+
+/**
+ * 028 · 内网系统浏览器自动化：中继侧 MCP 工具面（读/填）与身份门（T009）。
+ *
+ * 【保留的定制 · 同步上游时不要丢】—— openhive 浏览器自动化（028）。
+ *
+ * ## 职责
+ *
+ * - 对外暴露 `createBrowserMcpServer(deps)` 工厂（T010 的 loopback HTTP 入口与用例共用，
+ *   不碰 env 监听 / 不建会话表；每个请求新建 server 的 stateless 用法与 `case-mcp-http.ts` 同形）；
+ * - 工具清单对齐 `contracts/bridge-protocol.md §4`：本任务只注册读/导航/可逆填写六个
+ *   `open_page / read_page / read_table / fill_field / click_navigation / screenshot`
+ *   （写工具归 T011，`list_systems / get_site_skill` 归 T013）；
+ * - 每次调用先过身份门（复用 `case-mcp-identity.ts` 的 `解析调用身份`，只认 `_meta` 的
+ *   `openhive/user` + `openhive/directory`，目录必须正好是 `<workspaceRoot>/<user>/<project>`），
+ *   再校验 `_meta` 里的 `openhive/session`（T005 注入；缺失/不符 → `session_mismatch`）；
+ * - 通过 `BrowserCallDispatcher` 只向 `_meta.openhive/user` 对应的在线桥派发 `call` 帧；
+ * - 快照上限在**受信侧**二次校验/裁剪（`snapshotMaxBytes(env)`，data-model §3.1）：即使桥自报
+ *   未超限/未截断，中继仍按同一规则裁剪并置 `truncated: true` 与 `focusHint`；
+ * - 成功返回 MCP text content JSON `{ ok: true, ... }`（读快照为 PageSnapshot 字段）；失败返回
+ *   `{ ok: false, code, message }` 且 `isError: true`，不抛未捕获异常。
+ *
+ * ## 安全口径
+ *
+ * - 身份、目录、会话、在线连接**一律由服务端判定**，不信任工具参数里的任何身份字段；
+ * - 任何身份/参数校验失败都在派发桥之前完成（门在副作用之前）；
+ * - `auth_required` / `page_mismatch` / `element_not_found` / `result_mismatch` 文案固定，不自动重试；
+ * - 快照只输出结构化要素（表单字段 / 表格 / 按钮 / 提示文本），密码字段值强制清空，
+ *   不透传整页 HTML 或桥带来的未知字段。
+ */
+
+/** 中继单次调用的模型可见错误码（桥/中继码 + 入口校验码）。 */
+export type BrowserMcpErrorCode = BrowserErrorCode | "bad_input" | "identity_required" | "unknown_tool"
+
+/** 本任务注册的读/填工具短名（必须都在 T001 `READ_FILL_TOOLS` 里，编译期约束防漂移）。 */
+const READ_FILL_MCP_TOOL_NAMES = [
+  "open_page",
+  "read_page",
+  "read_table",
+  "fill_field",
+  "click_navigation",
+  "screenshot",
+] as const satisfies readonly BrowserReadFillTool[]
+
+type ReadFillMcpTool = (typeof READ_FILL_MCP_TOOL_NAMES)[number]
+
+const INSTRUCTIONS =
+  "openhive 浏览器中继：只读与可逆填写工具直接执行，无需确认。" +
+  "遇到 auth_required 请提示用户在浏览器里完成登录/认证后继续；" +
+  "遇到 page_mismatch / element_not_found / result_mismatch 必须停下并报告，不得自行重试或猜测操作。"
+
+const TOOLS: readonly Tool[] = [
+  {
+    name: "open_page",
+    description:
+      "在用户已接入的浏览器里打开目标系统页面，返回 { url, title, snapshot } 结构化快照。" +
+      "只读/导航类，直接执行无需确认。失败时按返回的 code/message 停下，不得猜测页面状态或自行重试。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        system: { type: "string", description: "site skill 的系统 id" },
+        url: { type: "string", description: "要打开的页面 URL（缺省按 site skill 入口）" },
+      },
+      required: ["system"],
+    },
+  },
+  {
+    name: "read_page",
+    description:
+      "读取当前页面的结构化快照（表单字段、表格、按钮、提示文本），不返回整页 HTML。" +
+      "只读类，直接执行无需确认。快照超过上限会被裁剪并置 truncated/focusHint；" +
+      "失败时按返回的 code/message 停下，不得猜测页面结构或自行重试。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        focus: { type: "string", description: "希望聚焦的目标区域/表单（提示用）" },
+      },
+    },
+  },
+  {
+    name: "read_table",
+    description:
+      "按页面表格 ref 分页读取行数据（headers / rows / rowCount / truncated）。" +
+      "只读类，直接执行无需确认；翻页用 offset/limit。失败时按返回的 code/message 停下。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ref: { type: "string", description: "页面快照里的表格 ref" },
+        offset: { type: "integer", description: "起始行偏移（从 0 开始）" },
+        limit: { type: "integer", description: "最多返回行数（正整数）" },
+      },
+      required: ["ref"],
+    },
+  },
+  {
+    name: "fill_field",
+    description:
+      "在已定位的表单字段里填写/选择值（可逆填写），只 set value + input/change，不触发提交或 Enter。" +
+      "可逆填写类，直接执行无需确认。失败时按返回的 code/message 停下，不得自行重试。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ref: { type: "string", description: "页面快照里的字段 ref" },
+        value: { type: "string", description: "要填写的值（可为空串）" },
+      },
+      required: ["ref", "value"],
+    },
+  },
+  {
+    name: "click_navigation",
+    description:
+      "点击链接/标签页类导航元素（仅 navigate 类），可返回最新快照。" +
+      "只读/导航类，直接执行无需确认；不得用于确认/提交/删除类按钮。失败时按返回的 code/message 停下。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ref: { type: "string", description: "页面快照里的导航元素 ref" },
+      },
+      required: ["ref"],
+    },
+  },
+  {
+    name: "screenshot",
+    description:
+      "仅在需要人判断（如验证码/页面疑难）时按需截取当前页面，返回 MCP image content。" +
+      "不得作为每步输入；失败时按返回的 code/message 停下。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: { type: "string", description: "为什么需要人看截图" },
+      },
+      required: ["reason"],
+    },
+  },
+]
+
+export interface BrowserMcpDeps {
+  readonly hub: BrowserHub
+  readonly workspaceRoot: string
+  /** 快照上限 env 来源；缺省 `process.env`（每次调用现读 `snapshotMaxBytes`）。 */
+  readonly env?: Record<string, string | undefined>
+  /** 单次读/填调用超时覆盖（测试用）；缺省 30s（contracts/bridge-protocol.md §3）。 */
+  readonly timeoutMs?: number
+  /** 未配对/绑定已撤销探测（可选）：返回 false 时在派发前以 `not_paired` 拒绝。 */
+  readonly isPaired?: (userId: string) => boolean | Promise<boolean>
+  /** 测试/上层可注入独立派发器；缺省按 hub 缓存一份（同一 hub 的多请求 server 共享）。 */
+  readonly dispatcher?: BrowserCallDispatcher
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function stringOf(value: unknown): string {
+  return typeof value === "string" ? value : ""
+}
+
+function scalarString(value: unknown): string {
+  if (typeof value === "string") return value
+  if (typeof value === "number" || typeof value === "boolean") return String(value)
+  return ""
+}
+
+// ---------------------------------------------------------------------------
+// 快照结构化校验与受信侧裁剪（data-model §3.1 / bridge-protocol §6）
+// ---------------------------------------------------------------------------
+
+interface SnapshotForm {
+  ref: string
+  name?: string
+  fields: Array<Record<string, unknown>>
+}
+
+interface SnapshotTable {
+  ref: string
+  caption?: string
+  headers: string[]
+  rows: string[][]
+  rowCount: number
+  truncated: boolean
+}
+
+interface SnapshotButton {
+  ref: string
+  label: string
+  kind: "navigate" | "write" | "unknown"
+}
+
+interface Snapshot {
+  snapshotId: string
+  url: string
+  title: string
+  forms: SnapshotForm[]
+  tables: SnapshotTable[]
+  buttons: SnapshotButton[]
+  notices: string[]
+  truncated: boolean
+  focusHint: string | null
+  bytes: number
+}
+
+const FIELD_TYPES: ReadonlySet<string> = new Set([
+  "text",
+  "textarea",
+  "select",
+  "checkbox",
+  "radio",
+  "date",
+  "file",
+  "password",
+  "unknown",
+])
+
+function sanitizeField(raw: Record<string, unknown>): Record<string, unknown> {
+  const type = typeof raw.type === "string" && FIELD_TYPES.has(raw.type) ? raw.type : "unknown"
+  return {
+    ref: stringOf(raw.ref),
+    label: stringOf(raw.label),
+    type,
+    // 密码类字段值恒为空串（data-model §3.1）：中继再兜一层，不依赖桥自觉。
+    value: type === "password" ? "" : scalarString(raw.value),
+    readonly: raw.readonly === true,
+    required: raw.required === true,
+  }
+}
+
+function sanitizeForm(raw: Record<string, unknown>): SnapshotForm {
+  const fields = Array.isArray(raw.fields) ? raw.fields.filter(isRecord).map(sanitizeField) : []
+  return {
+    ref: stringOf(raw.ref),
+    ...(typeof raw.name === "string" ? { name: raw.name } : {}),
+    fields,
+  }
+}
+
+function sanitizeTable(raw: Record<string, unknown>): SnapshotTable {
+  const rows = Array.isArray(raw.rows)
+    ? raw.rows.map((row) => (Array.isArray(row) ? row.map(scalarString) : []))
+    : []
+  const rowCount =
+    typeof raw.rowCount === "number" && Number.isFinite(raw.rowCount) && raw.rowCount >= 0
+      ? Math.floor(raw.rowCount)
+      : rows.length
+  return {
+    ref: stringOf(raw.ref),
+    ...(typeof raw.caption === "string" ? { caption: raw.caption } : {}),
+    headers: Array.isArray(raw.headers) ? raw.headers.map(scalarString) : [],
+    rows,
+    rowCount,
+    truncated: raw.truncated === true,
+  }
+}
+
+function sanitizeButton(raw: Record<string, unknown>): SnapshotButton {
+  const kind = raw.kind === "navigate" ? "navigate" : raw.kind === "write" ? "write" : "unknown"
+  return { ref: stringOf(raw.ref), label: stringOf(raw.label), kind }
+}
+
+function sanitizeSnapshot(raw: unknown): Snapshot {
+  if (!isRecord(raw)) throw new BrowserToolFailure("browser_unavailable", "本机助手返回的页面快照格式无效")
+  const forms = Array.isArray(raw.forms) ? raw.forms.filter(isRecord).map(sanitizeForm) : []
+  const tables = Array.isArray(raw.tables) ? raw.tables.filter(isRecord).map(sanitizeTable) : []
+  const buttons = Array.isArray(raw.buttons) ? raw.buttons.filter(isRecord).map(sanitizeButton) : []
+  const notices = Array.isArray(raw.notices)
+    ? raw.notices.filter((item): item is string => typeof item === "string")
+    : []
+  const snapshotId =
+    typeof raw.snapshotId === "string" && raw.snapshotId.trim() !== ""
+      ? raw.snapshotId
+      : `snap_${randomBytes(8).toString("hex")}`
+  const focusHint = typeof raw.focusHint === "string" && raw.focusHint.trim() !== "" ? raw.focusHint : null
+  return {
+    snapshotId,
+    url: stringOf(raw.url),
+    title: stringOf(raw.title),
+    forms,
+    tables,
+    buttons,
+    notices,
+    truncated: raw.truncated === true,
+    focusHint,
+    bytes: 0,
+  }
+}
+
+/**
+ * 写入自指 `bytes` 字段并返回序列化大小（含外层包装开销 `wrapperOverhead`）。
+ * `bytes` 的十进制位数可能变化，迭代到稳定（最多 4 次；字节数远小于 10^6）。
+ */
+function sealSnapshot(
+  snapshot: Snapshot,
+  wrapperOverhead: number,
+): { snapshot: Snapshot; snapshotBytes: number; totalBytes: number } {
+  let guess = 0
+  let sealed: Snapshot = { ...snapshot, bytes: guess }
+  for (let index = 0; index < 4; index += 1) {
+    const size = Buffer.byteLength(JSON.stringify(sealed), "utf8")
+    if (size === guess) {
+      return { snapshot: sealed, snapshotBytes: size, totalBytes: size + wrapperOverhead }
+    }
+    guess = size
+    sealed = { ...snapshot, bytes: guess }
+  }
+  const size = Buffer.byteLength(JSON.stringify(sealed), "utf8")
+  return { snapshot: sealed, snapshotBytes: size, totalBytes: size + wrapperOverhead }
+}
+
+function snapshotFits(snapshot: Snapshot, maxBytes: number, wrapperOverhead: number): boolean {
+  return sealSnapshot(snapshot, wrapperOverhead).totalBytes <= maxBytes
+}
+
+function defaultFocusHint(snapshot: Snapshot): string {
+  const form = snapshot.forms[0]
+  if (form !== undefined) {
+    const label = form.name !== undefined && form.name.trim() !== "" ? form.name : form.ref !== "" ? form.ref : "表单"
+    return `请聚焦表单「${label}」查看字段`
+  }
+  const table = snapshot.tables[0]
+  if (table !== undefined) {
+    const label =
+      table.caption !== undefined && table.caption.trim() !== "" ? table.caption : table.ref !== "" ? table.ref : "表格"
+    return `请聚焦表格「${label}」并用 read_table 分页读取`
+  }
+  return "请聚焦页面目标区域后重试"
+}
+
+/**
+ * 受信侧二次裁剪（data-model §3.1 / bridge-protocol §6）：
+ * 先保留表单字段与提示文本，再从尾部按剩余预算保留表格前 N 行；仍超限时依次从尾部丢弃
+ * 表格 / 按钮 / 表单字段 / 提示文本与标题 URL 兜底，最终置 `truncated: true` 与 `focusHint`。
+ */
+function trimSnapshot(raw: unknown, maxBytes: number, wrapperOverhead: number): Snapshot {
+  const snapshot = sanitizeSnapshot(raw)
+  if (snapshot.truncated && snapshot.focusHint === null) snapshot.focusHint = defaultFocusHint(snapshot)
+  if (snapshotFits(snapshot, maxBytes, wrapperOverhead)) {
+    return sealSnapshot(snapshot, wrapperOverhead).snapshot
+  }
+
+  snapshot.truncated = true
+  if (snapshot.focusHint === null) snapshot.focusHint = defaultFocusHint(snapshot)
+  const fits = () => snapshotFits(snapshot, maxBytes, wrapperOverhead)
+
+  let guard = 0
+  while (!fits()) {
+    guard += 1
+    if (guard > 10_000) break
+
+    const lastTable = snapshot.tables[snapshot.tables.length - 1]
+    if (lastTable !== undefined) {
+      if (lastTable.rows.length > 0) {
+        // 二分找「能放下的最长行前缀」：避免超大表格逐行重试成 O(N²)。
+        const original = lastTable.rows
+        let best = 0
+        let low = 0
+        let high = original.length - 1
+        while (low <= high) {
+          const mid = Math.floor((low + high) / 2)
+          lastTable.rows = original.slice(0, mid)
+          if (fits()) {
+            best = mid
+            low = mid + 1
+          } else {
+            high = mid - 1
+          }
+        }
+        lastTable.rows = original.slice(0, best)
+        lastTable.truncated = true
+        continue
+      }
+      snapshot.tables.pop()
+      continue
+    }
+    if (snapshot.buttons.length > 0) {
+      snapshot.buttons.pop()
+      continue
+    }
+    const lastForm = snapshot.forms[snapshot.forms.length - 1]
+    if (lastForm !== undefined) {
+      if (lastForm.fields.length > 0) {
+        lastForm.fields.pop()
+        continue
+      }
+      snapshot.forms.pop()
+      continue
+    }
+    if (snapshot.notices.length > 0) {
+      snapshot.notices.pop()
+      continue
+    }
+    if (snapshot.title !== "") {
+      snapshot.title = ""
+      continue
+    }
+    if (snapshot.url !== "") {
+      snapshot.url = ""
+      continue
+    }
+    if (snapshot.snapshotId !== "") {
+      snapshot.snapshotId = ""
+      continue
+    }
+    break
+  }
+
+  return sealSnapshot(snapshot, wrapperOverhead).snapshot
+}
+
+// ---------------------------------------------------------------------------
+// 入参校验与结果构造
+// ---------------------------------------------------------------------------
+
+class ToolArgumentError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "ToolArgumentError"
+  }
+}
+
+class BrowserToolFailure extends Error {
+  constructor(
+    readonly code: BrowserMcpErrorCode,
+    message: string,
+  ) {
+    super(message)
+    this.name = "BrowserToolFailure"
+  }
+}
+
+function fallbackMessage(code: BrowserMcpErrorCode): string {
+  if (isBrowserErrorCode(code)) return BROWSER_ERROR_MESSAGES[code]
+  if (code === "bad_input") return "工具参数不合法"
+  if (code === "identity_required") return "缺少或非法的调用身份"
+  return "未知工具"
+}
+
+function failureResult(code: BrowserMcpErrorCode, message?: string): CallToolResult {
+  const text = message !== undefined && message.trim() !== "" ? message : fallbackMessage(code)
+  return {
+    isError: true,
+    content: [{ type: "text", text: JSON.stringify({ ok: false, code, message: text }) }],
+  }
+}
+
+function textResult(result: Record<string, unknown>): CallToolResult {
+  return { content: [{ type: "text", text: JSON.stringify(result) }] }
+}
+
+function assertOnlyKeys(raw: Record<string, unknown>, allowed: readonly string[]): void {
+  for (const key of Object.keys(raw)) {
+    if (!allowed.includes(key)) throw new ToolArgumentError(`不认识的参数：${key}；可用参数：${allowed.join("、")}`)
+  }
+}
+
+function requiredNonEmptyString(raw: Record<string, unknown>, key: string): string {
+  const value = raw[key]
+  if (typeof value !== "string") throw new ToolArgumentError(`参数「${key}」必须是字符串`)
+  const trimmed = value.trim()
+  if (trimmed === "") throw new ToolArgumentError(`参数「${key}」不能为空`)
+  return trimmed
+}
+
+function optionalNonEmptyString(raw: Record<string, unknown>, key: string): string | undefined {
+  const value = raw[key]
+  if (value === undefined) return undefined
+  if (typeof value !== "string") throw new ToolArgumentError(`参数「${key}」必须是字符串`)
+  const trimmed = value.trim()
+  if (trimmed === "") throw new ToolArgumentError(`参数「${key}」不能为空`)
+  return trimmed
+}
+
+function optionalInteger(raw: Record<string, unknown>, key: string, min: number): number | undefined {
+  const value = raw[key]
+  if (value === undefined) return undefined
+  if (typeof value !== "number" || !Number.isInteger(value)) throw new ToolArgumentError(`参数「${key}」必须是整数`)
+  if (value < min) throw new ToolArgumentError(`参数「${key}」必须是不小于 ${min} 的整数`)
+  return value
+}
+
+function isReadFillMcpTool(name: string): name is ReadFillMcpTool {
+  return (READ_FILL_MCP_TOOL_NAMES as readonly string[]).includes(name)
+}
+
+function normalizeArgs(tool: ReadFillMcpTool, rawArgs: unknown): Record<string, unknown> {
+  if (!isRecord(rawArgs)) throw new ToolArgumentError("工具参数必须是对象")
+  switch (tool) {
+    case "open_page": {
+      assertOnlyKeys(rawArgs, ["system", "url"])
+      const system = requiredNonEmptyString(rawArgs, "system")
+      const url = optionalNonEmptyString(rawArgs, "url")
+      return { system, ...(url === undefined ? {} : { url }) }
+    }
+    case "read_page": {
+      assertOnlyKeys(rawArgs, ["focus"])
+      const focus = optionalNonEmptyString(rawArgs, "focus")
+      return focus === undefined ? {} : { focus }
+    }
+    case "read_table": {
+      assertOnlyKeys(rawArgs, ["ref", "offset", "limit"])
+      const ref = requiredNonEmptyString(rawArgs, "ref")
+      const offset = optionalInteger(rawArgs, "offset", 0)
+      const limit = optionalInteger(rawArgs, "limit", 1)
+      return { ref, ...(offset === undefined ? {} : { offset }), ...(limit === undefined ? {} : { limit }) }
+    }
+    case "fill_field": {
+      assertOnlyKeys(rawArgs, ["ref", "value"])
+      const ref = requiredNonEmptyString(rawArgs, "ref")
+      const value = rawArgs.value
+      if (typeof value !== "string") throw new ToolArgumentError("参数「value」必须是字符串")
+      return { ref, value }
+    }
+    case "click_navigation": {
+      assertOnlyKeys(rawArgs, ["ref"])
+      return { ref: requiredNonEmptyString(rawArgs, "ref") }
+    }
+    case "screenshot": {
+      assertOnlyKeys(rawArgs, ["reason"])
+      return { reason: requiredNonEmptyString(rawArgs, "reason") }
+    }
+    default:
+      throw new ToolArgumentError(`未处理的工具：${String(tool)}`)
+  }
+}
+
+/** `{ ok: true, ...snapshot }` 相对 `snapshot` 多出的固定前缀字节数（`"ok":true,`）。 */
+const READ_PAGE_WRAPPER_OVERHEAD = Buffer.byteLength('"ok":true,', "utf8")
+
+function buildSuccessResult(
+  tool: ReadFillMcpTool,
+  data: unknown,
+  args: Record<string, unknown>,
+  maxBytes: number,
+): CallToolResult {
+  switch (tool) {
+    case "open_page": {
+      if (!isRecord(data)) throw new BrowserToolFailure("browser_unavailable", "本机助手返回的打开页面结果格式无效")
+      if (!isRecord(data.snapshot)) throw new BrowserToolFailure("browser_unavailable", "本机助手未返回页面快照")
+      const snapshot = trimSnapshot(data.snapshot, maxBytes, 0)
+      const url = typeof data.url === "string" && data.url !== "" ? data.url : snapshot.url
+      const title = typeof data.title === "string" && data.title !== "" ? data.title : snapshot.title
+      return textResult({ ok: true, url, title, snapshot })
+    }
+    case "read_page": {
+      const snapshot = trimSnapshot(data, maxBytes, READ_PAGE_WRAPPER_OVERHEAD)
+      return textResult({ ok: true, ...snapshot })
+    }
+    case "read_table": {
+      if (!isRecord(data) || !Array.isArray(data.headers) || !Array.isArray(data.rows)) {
+        throw new BrowserToolFailure("browser_unavailable", "本机助手返回的表格结果格式无效")
+      }
+      const headers = data.headers.map(scalarString)
+      const rows = data.rows.map((row) => (Array.isArray(row) ? row.map(scalarString) : []))
+      const rowCount =
+        typeof data.rowCount === "number" && Number.isFinite(data.rowCount) && data.rowCount >= 0
+          ? Math.floor(data.rowCount)
+          : rows.length
+      return textResult({ ok: true, headers, rows, rowCount, truncated: data.truncated === true })
+    }
+    case "fill_field": {
+      const ref = isRecord(data) && typeof data.ref === "string" && data.ref !== "" ? data.ref : stringOf(args.ref)
+      return textResult({ ok: true, ref })
+    }
+    case "click_navigation": {
+      if (data !== undefined && data !== null && !isRecord(data)) {
+        throw new BrowserToolFailure("browser_unavailable", "本机助手返回的导航结果格式无效")
+      }
+      const record = isRecord(data) ? data : {}
+      if (record.snapshot === undefined || record.snapshot === null) return textResult({ ok: true })
+      const snapshot = trimSnapshot(record.snapshot, maxBytes, 0)
+      return textResult({ ok: true, snapshot })
+    }
+    case "screenshot": {
+      if (!isRecord(data)) throw new BrowserToolFailure("browser_unavailable", "本机助手返回的截图结果格式无效")
+      const mimeType = typeof data.mimeType === "string" ? data.mimeType : ""
+      const imageData = typeof data.data === "string" ? data.data : ""
+      if (!mimeType.startsWith("image/") || imageData.trim() === "") {
+        throw new BrowserToolFailure("browser_unavailable", "本机助手未返回有效的截图数据")
+      }
+      if (Buffer.byteLength(imageData, "utf8") > maxBytes) {
+        throw new BrowserToolFailure("snapshot_limited", "截图超过大小上限，请缩小范围后重试。")
+      }
+      return {
+        content: [
+          { type: "image", data: imageData, mimeType },
+          { type: "text", text: JSON.stringify({ ok: true, mimeType }) },
+        ],
+      }
+    }
+    default:
+      throw new BrowserToolFailure("browser_unavailable", `未处理的工具：${String(tool)}`)
+  }
+}
+
+function sessionMetaOf(meta: unknown): string | undefined {
+  if (!isRecord(meta)) return undefined
+  const value = meta[SESSION_META_KEY]
+  if (typeof value !== "string") return undefined
+  const trimmed = value.trim()
+  return trimmed === "" ? undefined : trimmed
+}
+
+const dispatchersByHub = new WeakMap<BrowserHub, BrowserCallDispatcher>()
+
+/** 同一 Hub 复用一份派发器：生产每次请求新建 MCP server，也不能把在途调用表按请求拆散。 */
+function dispatcherForHub(hub: BrowserHub, override?: BrowserCallDispatcher): BrowserCallDispatcher {
+  if (override !== undefined) return override
+  const existing = dispatchersByHub.get(hub)
+  if (existing !== undefined) return existing
+  const created = new BrowserCallDispatcher(hub)
+  dispatchersByHub.set(hub, created)
+  return created
+}
+
+/**
+ * 建一个浏览器中继 MCP server（不碰 env 监听 / 不碰 stdio，便于 in-memory transport 测）。
+ *
+ * 生产入口由 T010 的 `browser-relay-http.ts` 每请求新建并交给 `WebStandardStreamableHTTPServerTransport`。
+ */
+export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
+  const dispatcher = dispatcherForHub(deps.hub, deps.dispatcher)
+  const env = deps.env ?? process.env
+
+  const server = new Server(
+    { name: BROWSER_MCP_SERVER, version: "0.1.0" },
+    { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
+  )
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOLS] }))
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const toolName = request.params.name
+    try {
+      // ① 身份门：复用案件 MCP 的 `解析调用身份`（用户 + 目录必须在本人沙箱内）。
+      let identity: { userId: string; projectId: string }
+      try {
+        identity = 解析调用身份({ workspaceRoot: deps.workspaceRoot, meta: request.params._meta })
+      } catch (error) {
+        if (error instanceof 身份错误) return failureResult(error.code, error.message)
+        return failureResult("identity_required", "调用身份校验失败")
+      }
+
+      // ② 会话绑定标识：T005 注入，缺失/空白即视为会话不符（不路由到未知会话）。
+      const sessionId = sessionMetaOf(request.params._meta)
+      if (sessionId === undefined) {
+        return failureResult("session_mismatch", "缺少会话标识：_meta 未注入 openhive/session")
+      }
+
+      // ③ 工具名（身份/会话门之后才判名字，不泄露工具清单）。
+      if (!isReadFillMcpTool(toolName)) {
+        return failureResult("unknown_tool", `未知工具：${toolName}`)
+      }
+
+      // ④ 参数形状校验（派发之前）。
+      let args: Record<string, unknown>
+      try {
+        args = normalizeArgs(toolName, request.params.arguments ?? {})
+      } catch (error) {
+        if (error instanceof ToolArgumentError) return failureResult("bad_input", error.message)
+        throw error
+      }
+
+      // ⑤ 未配对/绑定已撤销优先于“无在线连接”（需要 caller 提供绑定探测时才启用）。
+      if (deps.isPaired !== undefined) {
+        const paired = await deps.isPaired(identity.userId)
+        if (!paired) return failureResult("not_paired")
+      }
+
+      // ⑥ 只向 `_meta.openhive/user` 本人对应的在线桥派发。
+      const outcome = await dispatcher.call({
+        userId: identity.userId,
+        sessionId,
+        tool: toolName,
+        args,
+        timeoutMs: deps.timeoutMs ?? BRIDGE_READ_TIMEOUT_MS,
+      })
+      if (!outcome.ok) return failureResult(outcome.code, outcome.message)
+
+      return buildSuccessResult(toolName, outcome.data, args, snapshotMaxBytes(env))
+    } catch (error) {
+      if (error instanceof BrowserToolFailure) return failureResult(error.code, error.message)
+      return failureResult("browser_unavailable", "浏览器中继工具执行失败")
+    }
+  })
+
+  return server
+}

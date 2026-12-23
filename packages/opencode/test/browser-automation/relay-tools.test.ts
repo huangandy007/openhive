@@ -1,0 +1,607 @@
+import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
+import { BROWSER_SNAPSHOT_MAX_BYTES_ENV, READ_FILL_TOOLS, isWriteTool } from "@opencode-ai/auth/browser-automation"
+import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
+import { createBrowserMcpServer, type BrowserMcpDeps } from "@/server/openhive/browser-mcp-server"
+import {
+  BRIDGE_READ_TIMEOUT_MS,
+  BrowserHub,
+  type BridgeSession,
+  type BridgeTransport,
+} from "@/server/openhive/browser-relay"
+
+/**
+ * 028 T009 · 中继 MCP 工具面（读/填）与身份门（FR-006 / FR-007 / FR-008 / FR-018 / FR-021）。
+ *
+ * 走真 MCP 握手（SDK in-memory transport）+ 真 `BrowserHub` + 假桥传输：
+ * - 身份门复用生产 `解析调用身份`：缺 `_meta`、目录越界、缺会话都结构化拒绝且不派发；
+ * - 只读/可逆填写（含截图）直接成功、不弹确认（确认卡由内核权限层承担）；
+ * - 快照上限由**中继受信侧**二次裁剪（假桥自报 `truncated:false`/`bytes:1` 也必须被裁）；
+ * - 桥错误码（auth_required / page_mismatch / element_not_found / result_mismatch）原样结构化，
+ *   不自动重试；无在线桥 / 未配对 / 超时 / 断线 / 会话不符均返回对应错误码不抛。
+ */
+
+setDefaultTimeout(30_000)
+
+const WORKSPACE_ROOT = mkdtempSync(join(tmpdir(), "openhive-relay-tools-"))
+const USER_A = "user-a"
+const USER_B = "user-b"
+const PROJECT = "project-1"
+const SESSION_A = "ses_a"
+const SESSION_B = "ses_b"
+
+afterAll(() => {
+  rmSync(WORKSPACE_ROOT, { recursive: true, force: true })
+})
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function parseFrame(text: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(text)
+    return isRecord(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function waitFor(check: () => boolean, message = "条件未满足", timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(message)
+    await delay(5)
+  }
+}
+
+class FakeTransport implements BridgeTransport {
+  readonly sent: string[] = []
+  closed: { code: number; reason: string } | null = null
+
+  send(text: string) {
+    this.sent.push(text)
+  }
+
+  close(code: number, reason = "") {
+    this.closed = { code, reason }
+  }
+
+  frames(): Array<Record<string, unknown>> {
+    return this.sent.map(parseFrame)
+  }
+
+  calls(): Array<Record<string, unknown>> {
+    return this.frames().filter((frame) => frame.type === "call")
+  }
+}
+
+const bindingOf = (userId: string): VerifiedBrowserBridge => ({
+  bridgeId: `bbr_${userId}`,
+  userId,
+  terminalName: "办公室电脑",
+  createdAt: 1,
+  lastSeenAt: 1,
+})
+
+async function attachBridge(hub: BrowserHub, userId: string) {
+  const transport = new FakeTransport()
+  const session = hub.attach(transport, {
+    verifyToken: async (token) => (token === `token-${userId}` ? bindingOf(userId) : null),
+  })
+  session.receive(
+    JSON.stringify({ type: "auth", token: `token-${userId}`, terminalName: "办公室电脑", version: "0.1.0" }),
+  )
+  await waitFor(() => transport.frames().some((frame) => frame.type === "auth_ok"), "auth_ok 未返回")
+  return { transport, session }
+}
+
+interface Harness {
+  readonly hub: BrowserHub
+  readonly client: Client
+  readonly server: ReturnType<typeof createBrowserMcpServer>
+  readonly transport: FakeTransport | undefined
+  readonly session: BridgeSession | undefined
+}
+
+const started: Harness[] = []
+
+afterEach(async () => {
+  for (const item of started.splice(0)) {
+    item.hub.closeAll()
+    await item.client.close()
+    await item.server.close()
+  }
+})
+
+async function startHarness(
+  options: { readonly deps?: Partial<BrowserMcpDeps>; readonly online?: string | false; readonly env?: Record<string, string | undefined> } = {},
+): Promise<Harness> {
+  const hub = new BrowserHub({ authTimeoutMs: 1000, heartbeatTimeoutMs: 30_000, lastSeenWriteIntervalMs: 0 })
+  const online = options.online === undefined ? USER_A : options.online
+  const bridge = online === false ? undefined : await attachBridge(hub, online)
+  const server = createBrowserMcpServer({
+    hub,
+    workspaceRoot: WORKSPACE_ROOT,
+    env: options.env,
+    ...options.deps,
+  })
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
+  await server.connect(serverSide)
+  const client = new Client({ name: "relay-tools-test", version: "0.0.0" })
+  await client.connect(clientSide)
+  const harness: Harness = { hub, client, server, transport: bridge?.transport, session: bridge?.session }
+  started.push(harness)
+  return harness
+}
+
+function metaFor(user = USER_A, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    "openhive/user": user,
+    "openhive/directory": join(WORKSPACE_ROOT, user, PROJECT),
+    "openhive/session": SESSION_A,
+    ...overrides,
+  }
+}
+
+interface ToolCallReply {
+  readonly raw: Awaited<ReturnType<Client["callTool"]>>
+  readonly isError: boolean
+  readonly text: string
+  readonly body: Record<string, unknown>
+  readonly content: ReadonlyArray<Record<string, unknown>>
+}
+
+async function callTool(
+  client: Client,
+  name: string,
+  args: Record<string, unknown>,
+  meta?: Record<string, unknown>,
+): Promise<ToolCallReply> {
+  const raw = await client.callTool({
+    name,
+    arguments: args,
+    ...(meta === undefined ? {} : { _meta: meta }),
+  })
+  const content = (raw.content ?? []) as Array<Record<string, unknown>>
+  const textItem = content.find((item) => item.type === "text")
+  const text = typeof textItem?.text === "string" ? textItem.text : ""
+  let parsed: unknown = null
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    parsed = null
+  }
+  return {
+    raw,
+    isError: raw.isError === true,
+    text,
+    body: isRecord(parsed) ? parsed : {},
+    content,
+  }
+}
+
+function stripOk(body: Record<string, unknown>): Record<string, unknown> {
+  const { ok: _ok, ...rest } = body
+  return rest
+}
+
+function recordOf(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {}
+}
+
+function recordsOf(value: unknown): Array<Record<string, unknown>> {
+  return Array.isArray(value) ? value.filter(isRecord) : []
+}
+
+function rowsOf(value: unknown): string[][] {
+  if (!Array.isArray(value)) return []
+  return value.map((row) => (Array.isArray(row) ? row.map((cell) => (typeof cell === "string" ? cell : "")) : []))
+}
+
+function numberOf(value: unknown): number {
+  return typeof value === "number" ? value : -1
+}
+
+function fixtureSnapshot(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    snapshotId: "snap_fixture_1",
+    url: "https://pilot.example/records",
+    title: "记录查询",
+    forms: [
+      {
+        ref: "form_search",
+        name: "查询表单",
+        fields: [
+          { ref: "field_name", label: "姓名", type: "text", value: "张三", readonly: false, required: false },
+          { ref: "field_pwd", label: "口令", type: "password", value: "should-not-leak", readonly: false, required: false },
+        ],
+      },
+    ],
+    tables: [
+      {
+        ref: "table_records",
+        caption: "记录列表",
+        headers: ["编号", "名称"],
+        rows: [
+          ["1", "甲"],
+          ["2", "乙"],
+        ],
+        rowCount: 2,
+        truncated: false,
+      },
+    ],
+    buttons: [{ ref: "btn_query", label: "查询", kind: "navigate" }],
+    notices: ["查询成功"],
+    truncated: false,
+    focusHint: null,
+    bytes: 999,
+    ...overrides,
+  }
+}
+
+function oversizedSnapshot(rowCount = 200): Record<string, unknown> {
+  return fixtureSnapshot({
+    forms: [
+      {
+        ref: "form_search",
+        name: "查询表单",
+        fields: [
+          { ref: "f_name", label: "姓名", type: "text", value: "张三", readonly: false, required: false },
+          { ref: "f_pwd", label: "口令", type: "password", value: "secret", readonly: false, required: false },
+        ],
+      },
+    ],
+    tables: [
+      {
+        ref: "table_records",
+        caption: "记录列表",
+        headers: ["编号", "名称", "备注"],
+        rows: Array.from({ length: rowCount }, (_, index) => [
+          String(index + 1),
+          `记录${index + 1}`,
+          `备注内容比较长的一段文本-${index + 1}`,
+        ]),
+        rowCount,
+        truncated: false,
+      },
+    ],
+    notices: [`共 ${rowCount} 条记录`],
+    truncated: false,
+    focusHint: null,
+  })
+}
+
+async function callAndRespond(
+  harness: Harness,
+  name: string,
+  args: Record<string, unknown>,
+  data: unknown,
+  meta: Record<string, unknown> = metaFor(),
+) {
+  if (harness.transport === undefined || harness.session === undefined) throw new Error("harness 缺少在线桥")
+  const before = harness.transport.calls().length
+  const pending = callTool(harness.client, name, args, meta)
+  await waitFor(() => harness.transport!.calls().length === before + 1, `${name} 未到达桥`)
+  const call = harness.transport.calls()[before]
+  const requestId = typeof call.requestId === "string" ? call.requestId : ""
+  harness.session.receive(JSON.stringify({ type: "result", requestId, ok: true, data }))
+  const reply = await pending
+  return { call, reply }
+}
+
+describe("028 T009 · 中继读/填工具与身份门", () => {
+  test("FR-007/FR-009 tools/list 只暴露 6 个读/填短名工具，与 T001 常量一致且都不属于写工具", async () => {
+    const h = await startHarness({ online: false })
+    const tools = (await h.client.listTools()).tools.map((tool) => tool.name).sort()
+    expect(tools).toEqual(["click_navigation", "fill_field", "open_page", "read_page", "read_table", "screenshot"])
+    for (const name of tools) {
+      expect((READ_FILL_TOOLS as readonly string[]).includes(name)).toBe(true)
+      expect(isWriteTool(name)).toBe(false)
+      expect(isWriteTool(`openhive-browser_${name}`)).toBe(false)
+    }
+  })
+
+  test("FR-021 身份门：缺 _meta / 目录越界 / 缺会话均结构化拒绝且不派发桥；跨用户不落到别人的连接", async () => {
+    const h = await startHarness({ deps: { timeoutMs: 80 } })
+
+    const noMeta = await callTool(h.client, "read_page", {})
+    expect(noMeta.isError).toBe(true)
+    expect(noMeta.body).toMatchObject({ ok: false, code: "identity_required" })
+    expect(typeof noMeta.body.message).toBe("string")
+
+    const escape = await callTool(
+      h.client,
+      "read_page",
+      {},
+      metaFor(USER_A, { "openhive/directory": join(WORKSPACE_ROOT, USER_B, PROJECT) }),
+    )
+    expect(escape.isError).toBe(true)
+    expect(escape.body).toMatchObject({ ok: false, code: "identity_required" })
+
+    const missingDirectory = await callTool(h.client, "read_page", {}, {
+      "openhive/user": USER_A,
+      "openhive/session": SESSION_A,
+    })
+    expect(missingDirectory.isError).toBe(true)
+    expect(missingDirectory.body).toMatchObject({ ok: false, code: "identity_required" })
+
+    const noSession = await callTool(h.client, "read_page", {}, {
+      "openhive/user": USER_A,
+      "openhive/directory": join(WORKSPACE_ROOT, USER_A, PROJECT),
+    })
+    expect(noSession.isError).toBe(true)
+    expect(noSession.body).toMatchObject({ ok: false, code: "session_mismatch" })
+
+    const unknownTool = await callTool(h.client, "click_anything", {}, metaFor())
+    expect(unknownTool.isError).toBe(true)
+    expect(unknownTool.body).toMatchObject({ ok: false, code: "unknown_tool" })
+
+    // B 的身份合法，但 B 没有在线桥：绝不能落到 A 的连接上。
+    const crossUser = await callTool(h.client, "read_page", {}, metaFor(USER_B))
+    expect(crossUser.isError).toBe(true)
+    expect(crossUser.body).toMatchObject({ ok: false, code: "bridge_offline" })
+    expect(h.transport!.calls()).toHaveLength(0)
+  })
+
+  test("FR-006/FR-007 read_page：只读直接执行，身份通过后派发本人桥并返回结构化 PageSnapshot", async () => {
+    const h = await startHarness()
+    const snapshot = fixtureSnapshot()
+    const pending = callTool(h.client, "read_page", { focus: "记录列表" }, metaFor())
+    await waitFor(() => h.transport!.calls().length === 1, "桥未收到 call")
+    const call = h.transport!.calls()[0]
+    expect(call).toMatchObject({
+      type: "call",
+      tool: "read_page",
+      args: { focus: "记录列表" },
+      timeoutMs: BRIDGE_READ_TIMEOUT_MS,
+    })
+    expect(String(call.requestId).startsWith("req_")).toBe(true)
+    const requestId = typeof call.requestId === "string" ? call.requestId : ""
+    h.session!.receive(JSON.stringify({ type: "result", requestId, ok: true, data: snapshot }))
+
+    const reply = await pending
+    expect(reply.isError).toBe(false)
+    expect(reply.body.ok).toBe(true)
+    expect(reply.body.snapshotId).toBe("snap_fixture_1")
+    expect(reply.body.url).toBe("https://pilot.example/records")
+    expect(reply.body.title).toBe("记录查询")
+
+    const forms = recordsOf(reply.body.forms)
+    const fields = recordsOf(forms[0]?.fields)
+    expect(fields.map((field) => field.ref)).toEqual(["field_name", "field_pwd"])
+    expect(fields[0]?.value).toBe("张三")
+    expect(fields[1]?.value).toBe("")
+    expect(reply.body.tables).toEqual(snapshot.tables)
+    expect(reply.body.buttons).toEqual(snapshot.buttons)
+    expect(reply.body.notices).toEqual(["查询成功"])
+    expect(reply.body.truncated).toBe(false)
+    expect(reply.body.focusHint).toBe(null)
+    const snapshotBytes = Buffer.byteLength(JSON.stringify(stripOk(reply.body)), "utf8")
+    expect(reply.body.bytes).toBe(snapshotBytes)
+    expect(snapshotBytes).toBeLessThanOrEqual(32768)
+  })
+
+  test("FR-007 可逆填写/导航/读表/打开页/截图直接成功，无需确认", async () => {
+    const h = await startHarness()
+
+    const fill = await callAndRespond(h, "fill_field", { ref: "field_name", value: "" }, { ok: true, ref: "field_name" })
+    expect(fill.call.args).toEqual({ ref: "field_name", value: "" })
+    expect(fill.reply.isError).toBe(false)
+    expect(fill.reply.body).toEqual({ ok: true, ref: "field_name" })
+
+    const table = await callAndRespond(
+      h,
+      "read_table",
+      { ref: "table_records", offset: 0, limit: 20 },
+      { headers: ["编号", "名称"], rows: [["1", "甲"]], rowCount: 200, truncated: true },
+    )
+    expect(table.reply.isError).toBe(false)
+    expect(table.reply.body).toEqual({
+      ok: true,
+      headers: ["编号", "名称"],
+      rows: [["1", "甲"]],
+      rowCount: 200,
+      truncated: true,
+    })
+
+    const click = await callAndRespond(h, "click_navigation", { ref: "btn_query" }, { ok: true, snapshot: fixtureSnapshot() })
+    expect(click.reply.isError).toBe(false)
+    expect(click.reply.body.ok).toBe(true)
+    expect(recordOf(click.reply.body.snapshot).snapshotId).toBe("snap_fixture_1")
+
+    const opened = await callAndRespond(
+      h,
+      "open_page",
+      { system: "pilot-system", url: "https://pilot.example/records" },
+      { url: "https://pilot.example/records", title: "记录查询", snapshot: fixtureSnapshot() },
+    )
+    expect(opened.call.args).toEqual({ system: "pilot-system", url: "https://pilot.example/records" })
+    expect(opened.reply.isError).toBe(false)
+    expect(opened.reply.body.ok).toBe(true)
+    expect(opened.reply.body.url).toBe("https://pilot.example/records")
+    expect(recordOf(opened.reply.body.snapshot).url).toBe("https://pilot.example/records")
+
+    const image = Buffer.from("fake-png-bytes").toString("base64")
+    const shot = await callAndRespond(
+      h,
+      "screenshot",
+      { reason: "需人判断验证码" },
+      { mimeType: "image/png", data: image },
+    )
+    expect(shot.reply.isError).toBe(false)
+    expect(shot.reply.content.find((item) => item.type === "image")).toMatchObject({
+      type: "image",
+      mimeType: "image/png",
+      data: image,
+    })
+    expect(shot.reply.body).toMatchObject({ ok: true, mimeType: "image/png" })
+  })
+
+  test("FR-008 中继受信侧二次裁剪：桥自报未截断也按上限裁剪并置 truncated/focusHint", async () => {
+    const limit = 1500
+    const h = await startHarness({ env: { [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: String(limit) } })
+    const { call, reply } = await callAndRespond(h, "read_page", {}, oversizedSnapshot(200))
+
+    expect(h.transport!.calls()).toHaveLength(1)
+    expect(call.tool).toBe("read_page")
+    expect(reply.isError).toBe(false)
+    expect(reply.body.ok).toBe(true)
+    expect(reply.body.truncated).toBe(true)
+    expect(typeof reply.body.focusHint).toBe("string")
+    expect(String(reply.body.focusHint).length).toBeGreaterThan(0)
+    expect(numberOf(reply.body.bytes)).toBeLessThanOrEqual(limit)
+    expect(Buffer.byteLength(reply.text, "utf8")).toBeLessThanOrEqual(limit)
+
+    const snapshot = stripOk(reply.body)
+    const serialized = Buffer.byteLength(JSON.stringify(snapshot), "utf8")
+    expect(serialized).toBeLessThanOrEqual(limit)
+    expect(reply.body.bytes).toBe(serialized)
+
+    const forms = recordsOf(reply.body.forms)
+    const fields = recordsOf(forms[0]?.fields)
+    expect(fields.map((field) => field.ref)).toEqual(["f_name", "f_pwd"])
+    expect(fields[1]?.value).toBe("")
+    expect(reply.body.notices).toEqual(["共 200 条记录"])
+
+    const table = recordsOf(reply.body.tables)[0] ?? {}
+    const rows = rowsOf(table.rows)
+    expect(rows.length).toBeGreaterThan(0)
+    expect(rows.length).toBeLessThan(200)
+    expect(rows[0]?.slice(0, 2)).toEqual(["1", "记录1"])
+    expect(table.truncated).toBe(true)
+  })
+
+  test("FR-008 open_page 嵌套快照同样受中继上限约束", async () => {
+    const limit = 1500
+    const h = await startHarness({ env: { [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: String(limit) } })
+    const { reply } = await callAndRespond(
+      h,
+      "open_page",
+      { system: "pilot-system" },
+      { url: "https://pilot.example/records", title: "记录查询", snapshot: oversizedSnapshot(200) },
+    )
+    expect(reply.isError).toBe(false)
+    const snapshot = recordOf(reply.body.snapshot)
+    expect(snapshot.truncated).toBe(true)
+    expect(typeof snapshot.focusHint).toBe("string")
+    expect(String(snapshot.focusHint).length).toBeGreaterThan(0)
+    expect(numberOf(snapshot.bytes)).toBeLessThanOrEqual(limit)
+    expect(Buffer.byteLength(JSON.stringify(snapshot), "utf8")).toBeLessThanOrEqual(limit)
+  })
+
+  test("FR-014/FR-018 桥错误码原样结构化返回且不自动重试（认证停下 / 结构不符停下）", async () => {
+    const h = await startHarness()
+    const cases: Array<{ code: string; message: string; check: (text: string) => void }> = [
+      {
+        code: "auth_required",
+        message: "请先登录",
+        check: (text) => expect(text).toBe("请先在浏览器中完成登录/认证，完成后告诉我继续"),
+      },
+      { code: "page_mismatch", message: "页面变了", check: (text) => expect(text).toContain("停下") },
+      { code: "element_not_found", message: "找不到元素", check: (text) => expect(text).toContain("停下") },
+      { code: "result_mismatch", message: "回读不一致", check: (text) => expect(text).toContain("停下") },
+    ]
+    for (const item of cases) {
+      const before = h.transport!.calls().length
+      const pending = callTool(h.client, "read_page", {}, metaFor())
+      await waitFor(() => h.transport!.calls().length === before + 1, `${item.code} 未到达桥`)
+      const call = h.transport!.calls()[before]
+      const requestId = typeof call.requestId === "string" ? call.requestId : ""
+      h.session!.receive(
+        JSON.stringify({ type: "result", requestId, ok: false, error: { code: item.code, message: item.message } }),
+      )
+      const reply = await pending
+      expect(reply.isError).toBe(true)
+      expect(reply.body.ok).toBe(false)
+      expect(reply.body.code).toBe(item.code)
+      const message = typeof reply.body.message === "string" ? reply.body.message : ""
+      item.check(message)
+      expect(h.transport!.calls().length).toBe(before + 1)
+    }
+  })
+
+  test("FR-021 无在线桥 → bridge_offline；未配对 → not_paired；均结构化不抛", async () => {
+    const offline = await startHarness({ online: false })
+    const withoutBridge = await callTool(offline.client, "read_page", {}, metaFor())
+    expect(withoutBridge.isError).toBe(true)
+    expect(withoutBridge.body).toMatchObject({ ok: false, code: "bridge_offline" })
+
+    const unpaired = await startHarness({ deps: { isPaired: async () => false } })
+    const notPaired = await callTool(unpaired.client, "read_page", {}, metaFor())
+    expect(notPaired.isError).toBe(true)
+    expect(notPaired.body).toMatchObject({ ok: false, code: "not_paired" })
+    expect(unpaired.transport!.calls()).toHaveLength(0)
+  })
+
+  test("FR-021 超时返回 timeout，迟到结果按 requestId 丢弃且不自动重试", async () => {
+    const h = await startHarness({ deps: { timeoutMs: 60 } })
+    const pending = callTool(h.client, "read_page", {}, metaFor())
+    await waitFor(() => h.transport!.calls().length === 1, "桥未收到 call")
+    const call = h.transport!.calls()[0]
+    const requestId = typeof call.requestId === "string" ? call.requestId : ""
+
+    const reply = await pending
+    expect(reply.isError).toBe(true)
+    expect(reply.body).toMatchObject({ ok: false, code: "timeout" })
+
+    h.session!.receive(JSON.stringify({ type: "result", requestId, ok: true, data: fixtureSnapshot() }))
+    await delay(20)
+    expect(h.transport!.calls()).toHaveLength(1)
+  })
+
+  test("FR-021 桥执行中断开 → 未完成调用以 bridge_offline 失败", async () => {
+    const h = await startHarness({ deps: { timeoutMs: 5000 } })
+    const pending = callTool(h.client, "read_page", {}, metaFor())
+    await waitFor(() => h.transport!.calls().length === 1, "桥未收到 call")
+    h.session!.disconnect()
+    const reply = await pending
+    expect(reply.isError).toBe(true)
+    expect(reply.body).toMatchObject({ ok: false, code: "bridge_offline" })
+  })
+
+  test("FR-021 会话绑定：任务进行中不同 session 的调用被拒 session_mismatch 且不派发桥", async () => {
+    const h = await startHarness({ deps: { timeoutMs: 5000 } })
+    const first = callTool(h.client, "read_page", { focus: "第一条" }, metaFor(USER_A, { "openhive/session": SESSION_A }))
+    await waitFor(() => h.transport!.calls().length === 1, "桥未收到 call")
+    const call = h.transport!.calls()[0]
+    const requestId = typeof call.requestId === "string" ? call.requestId : ""
+
+    const second = await callTool(h.client, "read_page", {}, metaFor(USER_A, { "openhive/session": SESSION_B }))
+    expect(second.isError).toBe(true)
+    expect(second.body).toMatchObject({ ok: false, code: "session_mismatch" })
+    expect(h.transport!.calls()).toHaveLength(1)
+
+    h.session!.receive(JSON.stringify({ type: "result", requestId, ok: true, data: fixtureSnapshot() }))
+    const firstReply = await first
+    expect(firstReply.isError).toBe(false)
+    expect(firstReply.body.ok).toBe(true)
+  })
+
+  test("FR-007 参数形状校验：缺必填/未知字段/非法数值 → bad_input，不派发桥", async () => {
+    const h = await startHarness({ deps: { timeoutMs: 80 } })
+    const invalid: Array<[string, Record<string, unknown>]> = [
+      ["open_page", { url: "https://pilot.example" }],
+      ["open_page", { system: "" }],
+      ["open_page", { system: "pilot-system", extra: 1 }],
+      ["read_table", { ref: "table_1", limit: 0 }],
+      ["read_table", { ref: "table_1", offset: -1 }],
+      ["fill_field", { ref: "field_1" }],
+      ["screenshot", { reason: "" }],
+    ]
+    for (const [name, args] of invalid) {
+      const reply = await callTool(h.client, name, args, metaFor())
+      expect(reply.isError).toBe(true)
+      expect(reply.body).toMatchObject({ ok: false, code: "bad_input" })
+    }
+    expect(h.transport!.calls()).toHaveLength(0)
+  })
+})

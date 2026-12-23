@@ -12,10 +12,10 @@ export * as BrowserRelay from "./browser-relay"
  *
  * ## 与后续任务的分工
  *
- * - 调用派发 / 串行队列 / 会话绑定 / 写超时不重试归 T014（`browser-relay.ts` 扩展）；
- * - MCP 工具面（T009）通过 `getOnline(userId)` / `send(userId, frame)` / `onFrame`
- *   拿到在线连接并收发 `call` / `result` 帧；本模块不解析 `result` 语义；
- * - 断开时通过 `onDisconnect` 通知（T014 用来把未完成调用以 `bridge_offline` 失败）。
+ * - 调用请求/响应关联（`call` → `result`，按 `requestId` 回填、超时与断线结构化失败）
+ *   由本模块的 `BrowserCallDispatcher` 提供（T009 中继工具面消费）；
+ * - 单用户 FIFO 串行队列 / 排队超时 / 写超时不重试归 T014 扩展本模块；
+ * - 断开时通过 `onDisconnect` 通知（把未完成调用以 `bridge_offline` 失败）。
  *
  * ## 时间源与超时
  *
@@ -120,8 +120,10 @@ interface ResolvedOptions {
   readonly heartbeatTimeoutMs: number
   readonly lastSeenWriteIntervalMs: number
   readonly now: () => number
-  readonly onFrame?: (connection: OnlineBridgeConnection, frame: Record<string, unknown>) => void
-  readonly onDisconnect?: (info: BrowserHubDisconnectInfo) => void
+  /** 可由 `BrowserHub.setHandlers` 在构造后替换（生产单例启动时注册中继派发器）。 */
+  onFrame?: (connection: OnlineBridgeConnection, frame: Record<string, unknown>) => void
+  /** 可由 `BrowserHub.setHandlers` 在构造后替换（测试/生产均可在建 Hub 后再挂）。 */
+  onDisconnect?: (info: BrowserHubDisconnectInfo) => void
 }
 
 interface ConnectionCallbacks {
@@ -413,6 +415,20 @@ export class BrowserHub {
     return connection.send(frame)
   }
 
+  /**
+   * 注册/替换 Hub 级回调（T009 中继派发器用）。
+   *
+   * 生产单例 `browserHub` 在模块加载时创建，无法经构造参数注入回调；启动中继时在这里挂上
+   * 派发器。同一 Hub 同时只保留一份回调，后注册为准（T009 的派发器按 Hub 缓存，不会重复挂）。
+   */
+  setHandlers(handlers: {
+    onFrame?: (connection: OnlineBridgeConnection, frame: Record<string, unknown>) => void
+    onDisconnect?: (info: BrowserHubDisconnectInfo) => void
+  }): void {
+    this.options.onFrame = handlers.onFrame
+    this.options.onDisconnect = handlers.onDisconnect
+  }
+
   /** 当前在线用户 id 列表（测试/诊断用）。 */
   onlineUserIds(): string[] {
     return Array.from(this.onlineByUser.keys())
@@ -450,6 +466,204 @@ export class BrowserHub {
     this.sessions.delete(connection.connectionId)
     if (connection.userId !== undefined && this.onlineByUser.get(connection.userId) === connection) {
       this.onlineByUser.delete(connection.userId)
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// T009 · 调用/结果关联与结构化错误（contracts/bridge-protocol.md §3–§5）
+// ---------------------------------------------------------------------------
+
+/** 读/填/导航类调用默认超时（contracts/bridge-protocol.md §3，可被调用方覆盖）。 */
+export const BRIDGE_READ_TIMEOUT_MS = 30_000
+/** 写工具默认超时（contracts/bridge-protocol.md §3）；写超时不自动重试。 */
+export const BRIDGE_WRITE_TIMEOUT_MS = 60_000
+
+/** 中继/桥结构化错误码（data-model §3.4 + §5 的 user_takeover）。 */
+export const BROWSER_ERROR_CODES = [
+  "bridge_offline",
+  "not_paired",
+  "session_mismatch",
+  "session_busy",
+  "auth_required",
+  "page_mismatch",
+  "element_not_found",
+  "write_failed",
+  "result_mismatch",
+  "snapshot_limited",
+  "timeout",
+  "browser_unavailable",
+  "user_takeover",
+] as const
+
+export type BrowserErrorCode = (typeof BROWSER_ERROR_CODES)[number]
+
+/** 面向模型的固定中文提示（一处定义；`auth_required` 为契约 §7 固定原文）。 */
+export const BROWSER_ERROR_MESSAGES: Record<BrowserErrorCode, string> = {
+  bridge_offline: "本机助手未在线，请先完成接入后再试。",
+  not_paired: "本机助手尚未配对或绑定已失效，请重新配对。",
+  session_mismatch: "本次调用不属于当前浏览器任务的会话，已拒绝。",
+  session_busy: "浏览器任务正在执行，请稍后重试。",
+  auth_required: "请先在浏览器中完成登录/认证，完成后告诉我继续",
+  page_mismatch: "页面结构与预期不符，请停下并报告，不要自行重试或猜测操作。",
+  element_not_found: "找不到目标元素，请停下并报告，不要自行重试或猜测操作。",
+  write_failed: "写操作执行失败，请停下并报告，不要自动重试。",
+  result_mismatch: "提交后回读结果与预期不符，请立刻停下并报告，不要自动重试。",
+  snapshot_limited: "结果超过大小上限，请聚焦更小的范围后重试。",
+  timeout: "调用超时，请稍后重试或检查本机助手状态。",
+  browser_unavailable: "浏览器不可用，请检查本机助手是否已启动浏览器。",
+  user_takeover: "用户已接管浏览器，请等待用户操作完成后再继续。",
+}
+
+/** 契约 §7 固定文案：这些码不采用桥自带的 message（避免模型自由改写）。 */
+const FIXED_MESSAGE_CODES: ReadonlySet<BrowserErrorCode> = new Set([
+  "auth_required",
+  "page_mismatch",
+  "element_not_found",
+  "result_mismatch",
+])
+
+/** 判定一个字符串是否属于已知错误码（桥返回未知码时回落 `browser_unavailable`）。 */
+export function isBrowserErrorCode(value: unknown): value is BrowserErrorCode {
+  return typeof value === "string" && (BROWSER_ERROR_CODES as readonly string[]).includes(value)
+}
+
+/** 构造结构化失败结果（不抛异常；调用方直接返回给模型）。 */
+export function browserFailure(code: BrowserErrorCode, message?: string): BrowserCallFailure {
+  return {
+    ok: false,
+    code,
+    message: message !== undefined && message.trim() !== "" ? message : BROWSER_ERROR_MESSAGES[code],
+  }
+}
+
+/** 桥错误帧 → 规范化结构化错误：固定码用固定文案，其余优先桥的 message。 */
+function normalizeBridgeFailure(rawCode: unknown, rawMessage: unknown): BrowserCallFailure {
+  const code = isBrowserErrorCode(rawCode) ? rawCode : "browser_unavailable"
+  if (FIXED_MESSAGE_CODES.has(code)) return browserFailure(code)
+  const message = typeof rawMessage === "string" ? rawMessage.trim() : ""
+  return browserFailure(code, message === "" ? undefined : message)
+}
+
+export interface BrowserCallRequest {
+  readonly userId: string
+  readonly sessionId: string
+  readonly tool: string
+  readonly args: Record<string, unknown>
+  readonly timeoutMs: number
+}
+
+export interface BrowserCallSuccess {
+  readonly ok: true
+  readonly data: unknown
+}
+
+export interface BrowserCallFailure {
+  readonly ok: false
+  readonly code: BrowserErrorCode
+  readonly message: string
+}
+
+export type BrowserCallOutcome = BrowserCallSuccess | BrowserCallFailure
+
+interface PendingCall {
+  readonly requestId: string
+  readonly userId: string
+  readonly sessionId: string
+  readonly connectionId: string
+  settled: boolean
+  readonly resolve: (outcome: BrowserCallOutcome) => void
+}
+
+/**
+ * 调用/结果关联器（T009；单次调用，不含 FIFO 队列与完整会话绑定——那是 T014 的事）。
+ *
+ * - 按 `requestId` 把桥的 `result` 回填给在途调用；无关/迟到结果直接丢弃；
+ * - 超时（`timeout`）、发送失败/断线（`bridge_offline`）都解析为结构化失败，不抛；
+ * - 同用户已有在途调用时：不同 `sessionId` → `session_mismatch`，同会话 → `session_busy`
+ *   （T014 把这里升级为单用户 FIFO 队列与排队超时）；
+ * - 每个 `BrowserHub` 建议只挂一个派发器（`setHandlers` 后注册为准）。
+ */
+export class BrowserCallDispatcher {
+  private readonly pending = new Map<string, PendingCall>()
+  private readonly activeByUser = new Map<string, PendingCall>()
+
+  constructor(private readonly hub: BrowserHub) {
+    hub.setHandlers({
+      onFrame: (connection, frame) => this.handleFrame(connection, frame),
+      onDisconnect: (info) => this.handleDisconnect(info),
+    })
+  }
+
+  call(request: BrowserCallRequest): Promise<BrowserCallOutcome> {
+    const connection = this.hub.getOnline(request.userId)
+    if (connection === undefined) return Promise.resolve(browserFailure("bridge_offline"))
+
+    const active = this.activeByUser.get(request.userId)
+    if (active !== undefined && !active.settled) {
+      return Promise.resolve(
+        browserFailure(active.sessionId === request.sessionId ? "session_busy" : "session_mismatch"),
+      )
+    }
+
+    const requestId = `req_${randomBytes(12).toString("hex")}`
+    const timeoutMs =
+      Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
+        ? Math.floor(request.timeoutMs)
+        : BRIDGE_READ_TIMEOUT_MS
+
+    return new Promise<BrowserCallOutcome>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const pending: PendingCall = {
+        requestId,
+        userId: request.userId,
+        sessionId: request.sessionId,
+        connectionId: connection.connectionId,
+        settled: false,
+        resolve: (outcome) => {
+          if (pending.settled) return
+          pending.settled = true
+          if (timer !== undefined) clearTimeout(timer)
+          this.pending.delete(requestId)
+          if (this.activeByUser.get(request.userId) === pending) this.activeByUser.delete(request.userId)
+          resolve(outcome)
+        },
+      }
+      this.pending.set(requestId, pending)
+      this.activeByUser.set(request.userId, pending)
+      timer = setTimeout(() => pending.resolve(browserFailure("timeout")), timeoutMs)
+
+      const sent = connection.send({
+        type: "call",
+        requestId,
+        tool: request.tool,
+        args: request.args,
+        timeoutMs,
+      })
+      if (!sent) pending.resolve(browserFailure("bridge_offline"))
+    })
+  }
+
+  private handleFrame(connection: OnlineBridgeConnection, frame: Record<string, unknown>): void {
+    if (frame.type !== "result") return
+    const requestId = typeof frame.requestId === "string" ? frame.requestId : ""
+    const pending = this.pending.get(requestId)
+    if (pending === undefined) return // 迟到/未知 requestId：丢弃，不等待迟到结果。
+    // 结果必须来自发起的同一条连接、同一个用户（路由不跨人）。
+    if (pending.connectionId !== connection.connectionId || pending.userId !== connection.userId) return
+
+    if (frame.ok === true) {
+      pending.resolve({ ok: true, data: frame.data })
+      return
+    }
+    const error = isRecord(frame.error) ? frame.error : {}
+    pending.resolve(normalizeBridgeFailure(error.code, error.message))
+  }
+
+  private handleDisconnect(info: BrowserHubDisconnectInfo): void {
+    for (const pending of Array.from(this.pending.values())) {
+      if (pending.connectionId !== info.connectionId) continue
+      pending.resolve(browserFailure("bridge_offline"))
     }
   }
 }
