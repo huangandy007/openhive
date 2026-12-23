@@ -41,6 +41,7 @@ import { Cause, Effect, Layer } from "effect"
 import { Config } from "@/config/config"
 import { createBrowserWriteAudit, type BrowserWriteAuditSink } from "./browser-audit"
 import { createBrowserMcpServer } from "./browser-mcp-server"
+import type { BrowserBroker, LocalBrokerBridge } from "./browser-broker"
 import { BrowserCallDispatcher, browserHub, type BrowserHub } from "./browser-relay"
 import { 串行写Effect } from "./mcp-config-writer"
 import { OpenhivePg } from "./pg"
@@ -189,6 +190,13 @@ export interface BrowserRelayHttpOptions {
   readonly port?: number
   /** 测试可注入独立派发器；缺省启动时按 hub 建一份并注入所有请求。 */
   readonly dispatcher?: BrowserCallDispatcher
+  /** 测试可注入 broker；缺省按 env 构建（local / pg）。 */
+  readonly broker?: BrowserBroker
+  /** 测试可注入 broker 工厂（需要把 dispatcher 的本地队列入口交给 Pg broker 时用）。 */
+  readonly brokerFactory?: (
+    env: Record<string, string | undefined>,
+    local: LocalBrokerBridge,
+  ) => BrowserBroker
   /** 【保留的定制 · 同步上游时不要丢】028 T011：写工具执行审计写入器（缺省不写；层注入 PG 实现）。 */
   readonly audit?: BrowserWriteAuditSink
   /** 测试可注入 MCP server 工厂；缺省用 T009 `createBrowserMcpServer` + 生产依赖。 */
@@ -205,17 +213,30 @@ export interface BrowserRelayHttpHandle {
   stop(): Promise<void>
 }
 
+interface ResolvedRelayServer {
+  readonly createServer: () => Server
+  readonly dispatcher: BrowserCallDispatcher | undefined
+}
+
 function resolveServerFactory(
   options: BrowserRelayHttpOptions,
   env: Record<string, string | undefined>,
-): () => Server {
-  if (options.createServer !== undefined) return options.createServer
+): ResolvedRelayServer {
+  if (options.createServer !== undefined) {
+    return { createServer: options.createServer, dispatcher: options.dispatcher }
+  }
   // 同一 Hub 只挂一份派发器：T009 的 createBrowserMcpServer 默认按 hub 缓存，
   // 这里显式建好一份再注入，确保「启动时只接线一次」。
   // 【保留的定制 · 同步上游时不要丢】028 T014：队列/会话绑定/broker 就在这个实例内生效
   // （传 env 以读取 OPENHIVE_BROWSER_QUEUE_TIMEOUT_MS / BROWSER_BROKER）。
-  const dispatcher = options.dispatcher ?? new BrowserCallDispatcher(options.hub, { env })
-  return () =>
+  const dispatcher =
+    options.dispatcher ??
+    new BrowserCallDispatcher(options.hub, {
+      env,
+      ...(options.broker === undefined ? {} : { broker: options.broker }),
+      ...(options.brokerFactory === undefined ? {} : { brokerFactory: options.brokerFactory }),
+    })
+  const createServer = () =>
     createBrowserMcpServer({
       hub: options.hub,
       workspaceRoot: options.workspaceRoot,
@@ -225,6 +246,7 @@ function resolveServerFactory(
       ...(options.audit === undefined ? {} : { audit: options.audit }),
       dispatcher,
     })
+  return { createServer, dispatcher }
 }
 
 /**
@@ -247,18 +269,44 @@ export async function startBrowserRelayHttp(
     }
   }
 
-  const createServer = resolveServerFactory(options, env)
+  const resolved = resolveServerFactory(options, env)
+  // 【保留的定制 · 同步上游时不要丢】028 T014 修复：pg broker 在启动时订阅频道（owner 实例
+  // 必须 LISTEN 才能收到远端派发）；local broker 在 dispatcher.listen 内直接 no-op，保持懒连接。
+  if (resolved.dispatcher !== undefined) {
+    try {
+      await resolved.dispatcher.listen()
+    } catch (error) {
+      try {
+        await resolved.dispatcher.close()
+      } catch (closeError) {
+        void closeError
+      }
+      throw error
+    }
+  }
   const requestedPort = options.port ?? relayPortOf(env)
-  const server = Bun.serve({
-    hostname: LOOPBACK_HOSTNAME,
-    port: requestedPort,
-    idleTimeout: IDLE_TIMEOUT_SECONDS,
-    fetch: (request) => {
-      const url = new URL(request.url)
-      if (url.pathname !== MCP_PATH) return jsonError(404, { error: "not_found" })
-      return handleMcp(createServer, request)
-    },
-  })
+  let server: ReturnType<typeof Bun.serve>
+  try {
+    server = Bun.serve({
+      hostname: LOOPBACK_HOSTNAME,
+      port: requestedPort,
+      idleTimeout: IDLE_TIMEOUT_SECONDS,
+      fetch: (request) => {
+        const url = new URL(request.url)
+        if (url.pathname !== MCP_PATH) return jsonError(404, { error: "not_found" })
+        return handleMcp(resolved.createServer, request)
+      },
+    })
+  } catch (error) {
+    if (resolved.dispatcher !== undefined) {
+      try {
+        await resolved.dispatcher.close()
+      } catch (closeError) {
+        void closeError
+      }
+    }
+    throw error
+  }
   const port = server.port ?? 0
   const url = `http://${LOOPBACK_HOSTNAME}:${port}${MCP_PATH}`
 
@@ -274,6 +322,14 @@ export async function startBrowserRelayHttp(
       await server.stop(true)
     } catch (error) {
       void error
+    }
+    // 【保留的定制 · 同步上游时不要丢】028 T014 修复：收尾关闭 broker（释放 LISTEN/连接/未决调用）。
+    if (resolved.dispatcher !== undefined) {
+      try {
+        await resolved.dispatcher.close()
+      } catch (error) {
+        void error
+      }
     }
     if (!configWritten) return
     await Effect.runPromise(

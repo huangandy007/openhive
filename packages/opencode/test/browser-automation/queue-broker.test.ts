@@ -416,6 +416,7 @@ describe("028 T014 · BrowserBroker 缝与 PgNotifyBroker 编解码", () => {
     const localBridge = {
       owns: () => true,
       dispatch: async (): Promise<BrowserCallOutcome> => ({ ok: true, data: null }),
+      accept: async (): Promise<BrowserCallOutcome> => ({ ok: true, data: null }),
     }
 
     const local = createBrowserBroker({}, localBridge, { connectDb: fakeConnect })
@@ -483,7 +484,10 @@ describe("028 T014 · BrowserBroker 缝与 PgNotifyBroker 编解码", () => {
       envelope: envelope("req_1"),
     }
     const encoded = encodePgBrokerPayload(notification)
-    expect(decodePgBrokerPayload(encoded)).toEqual(notification)
+    const decoded = decodePgBrokerPayload(encoded)
+    expect(decoded).toEqual(notification)
+    expect(decoded?.envelope?.sessionId).toBe(SESSION_A)
+    expect(encoded).toContain(SESSION_A)
 
     const resultNotification: PgBrokerNotification = {
       kind: "result",
@@ -550,6 +554,7 @@ describe("028 T014 · BrowserBroker 缝与 PgNotifyBroker 编解码", () => {
     const bridge = {
       owns: () => false,
       dispatch: async (): Promise<BrowserCallOutcome> => ({ ok: true, data: null }),
+      accept: async (): Promise<BrowserCallOutcome> => ({ ok: true, data: null }),
     }
     const broker = new PgNotifyBroker({
       env: {},
@@ -618,6 +623,7 @@ describe("028 T014 · BrowserBroker 缝与 PgNotifyBroker 编解码", () => {
       local: {
         owns: (userId) => userId === USER_A,
         dispatch: async () => ({ ok: true, data: { remote: "handled" } }),
+        accept: async () => ({ ok: true, data: { remote: "handled" } }),
       },
       connectDb: fakeConnect,
     })
@@ -629,7 +635,11 @@ describe("028 T014 · BrowserBroker 缝与 PgNotifyBroker 编解码", () => {
     const caller = new PgNotifyBroker({
       env: {},
       instanceId: "inst_remote_caller",
-      local: { owns: () => false, dispatch: async () => ({ ok: true, data: null }) },
+      local: {
+        owns: () => false,
+        dispatch: async () => ({ ok: true, data: null }),
+        accept: async () => ({ ok: true, data: null }),
+      },
       connectDb: fakeConnect,
     })
     const remoteResult = await caller.dispatch(USER_A, { ...envelope("req_cross"), timeoutMs: 200 })
@@ -648,7 +658,11 @@ describe("028 T014 · BrowserBroker 缝与 PgNotifyBroker 编解码", () => {
     const broker = new PgNotifyBroker({
       env: {},
       instanceId: "inst_timeout",
-      local: { owns: () => false, dispatch: async () => ({ ok: true, data: null }) },
+      local: {
+        owns: () => false,
+        dispatch: async () => ({ ok: true, data: null }),
+        accept: async () => ({ ok: true, data: null }),
+      },
       connectDb: fakeConnect,
     })
     const timeoutFailure = broker
@@ -667,5 +681,179 @@ describe("028 T014 · BrowserBroker 缝与 PgNotifyBroker 编解码", () => {
     await delay(5)
     await broker.close()
     expect(await pendingFailure).toMatchObject({ code: "bridge_offline" })
+  })
+})
+
+interface FakePgBus {
+  readonly connectDb: () => PgNotifyClient
+  readonly published: PgBrokerNotification[]
+}
+
+function createFakePgBus(): FakePgBus {
+  type Listener = { channel: string; onnotify: (payload: string) => void; active: boolean }
+  const listeners = new Set<Listener>()
+  const published: PgBrokerNotification[] = []
+  return {
+    published,
+    connectDb: () => ({
+      $client: {
+        listen: async (channel, onnotify) => {
+          const entry: Listener = { channel, onnotify, active: true }
+          listeners.add(entry)
+          return {
+            unlisten: async () => {
+              entry.active = false
+              listeners.delete(entry)
+            },
+          }
+        },
+        notify: async (channel, payload = "") => {
+          const decoded = decodePgBrokerPayload(payload)
+          if (decoded !== null) published.push(decoded)
+          for (const listener of Array.from(listeners)) {
+            if (listener.channel !== channel) continue
+            queueMicrotask(() => {
+              if (listener.active) listener.onnotify(payload)
+            })
+          }
+        },
+      },
+    }),
+  }
+}
+
+async function startOwnerQueue(options: { queueTimeoutMs?: number } = {}) {
+  const hub = await newHub()
+  const bridge = await attachBridge(hub, USER_A)
+  const bus = createFakePgBus()
+  const dispatcher = new BrowserCallDispatcher(hub, {
+    queueTimeoutMs: options.queueTimeoutMs ?? 5000,
+    env: { [BROWSER_BROKER_ENV]: BROKER_PG },
+    brokerFactory: (env, local) =>
+      new PgNotifyBroker({ env, instanceId: "inst_owner", local, connectDb: bus.connectDb }),
+  })
+  await dispatcher.listen()
+  cleanups.push(() => dispatcher.close())
+  return { hub, bridge, bus, dispatcher }
+}
+
+function createRemoteSender(bus: FakePgBus, options: { queueTimeoutMs?: number } = {}): PgNotifyBroker {
+  const sender = new PgNotifyBroker({
+    env: {},
+    instanceId: "inst_sender",
+    ...(options.queueTimeoutMs === undefined ? {} : { queueTimeoutMs: options.queueTimeoutMs }),
+    local: {
+      owns: () => false,
+      dispatch: async () => {
+        throw new Error("sender 不应本地执行派发")
+      },
+      accept: async () => {
+        throw new Error("sender 不应接收远端请求")
+      },
+    },
+    connectDb: bus.connectDb,
+  })
+  cleanups.push(() => sender.close())
+  return sender
+}
+
+describe("028 T014 修复 · PG 远端调用经 owner 队列与会话绑定（FR-021 / FR-026 / FR-027）", () => {
+  test("FR-026/FR-027 远端两条同会话调用经 owner 队列 FIFO 串行，不并发进入桥", async () => {
+    const owner = await startOwnerQueue()
+    const sender = createRemoteSender(owner.bus)
+
+    const p1 = sender.dispatch(USER_A, {
+      ...envelope("req_remote_1"),
+      tool: "open_page",
+      args: { system: "one" },
+    })
+    const p2 = sender.dispatch(USER_A, {
+      ...envelope("req_remote_2"),
+      tool: "read_page",
+      args: { focus: "two" },
+    })
+
+    await waitFor(() => owner.bridge.transport.calls().length >= 1, "远端调用未到达 owner 桥", 1500)
+    expect(owner.bridge.transport.calls()).toHaveLength(1)
+    expect(owner.bridge.transport.calls()[0]).toMatchObject({
+      tool: "open_page",
+      requestId: "req_remote_1",
+    })
+
+    respond(owner.bridge.session, owner.bridge.transport.calls()[0], { order: 1 })
+    expect(await p1).toEqual({ ok: true, data: { order: 1 } })
+    await waitFor(() => owner.bridge.transport.calls().length === 2, "远端第二条未按 FIFO 派发", 1500)
+    expect(owner.bridge.transport.calls()[1]).toMatchObject({
+      tool: "read_page",
+      requestId: "req_remote_2",
+    })
+
+    respond(owner.bridge.session, owner.bridge.transport.calls()[1], { order: 2 })
+    expect(await p2).toEqual({ ok: true, data: { order: 2 } })
+  })
+
+  test("FR-021/FR-027 远端调用活跃时不同 session 立即 session_mismatch，不进入 owner 桥", async () => {
+    const owner = await startOwnerQueue()
+    const sender = createRemoteSender(owner.bus)
+
+    const active = sender.dispatch(USER_A, { ...envelope("req_remote_active"), timeoutMs: 3000 })
+    await waitFor(() => owner.bridge.transport.calls().length === 1, "远端活跃调用未到达桥", 1500)
+    expect(owner.bridge.transport.calls()[0]).toMatchObject({ requestId: "req_remote_active" })
+
+    const conflict = await sender.dispatch(USER_A, {
+      ...envelope("req_remote_conflict"),
+      sessionId: SESSION_B,
+      timeoutMs: 500,
+    })
+    expect(conflict).toMatchObject({ ok: false, code: "session_mismatch" })
+    expect(owner.bridge.transport.calls()).toHaveLength(1)
+
+    respond(owner.bridge.session, owner.bridge.transport.calls()[0], { active: true })
+    expect(await active).toEqual({ ok: true, data: { active: true } })
+  })
+
+  test("FR-026/FR-027 本地调用与远端入站调用同会话串行（远端不绕过 owner 队列）", async () => {
+    const owner = await startOwnerQueue()
+    const sender = createRemoteSender(owner.bus)
+
+    const local = owner.dispatcher.call(request(USER_A, SESSION_A, "open_page", { system: "local" }))
+    await waitFor(() => owner.bridge.transport.calls().length === 1, "本地调用未到达桥", 1500)
+    expect(owner.bridge.transport.calls()[0]).toMatchObject({ tool: "open_page", args: { system: "local" } })
+
+    const remote = sender.dispatch(USER_A, {
+      ...envelope("req_remote_mixed"),
+      tool: "read_page",
+      args: { focus: "remote" },
+    })
+    await delay(30)
+    expect(owner.bridge.transport.calls()).toHaveLength(1)
+
+    respond(owner.bridge.session, owner.bridge.transport.calls()[0], { local: true })
+    expect(await local).toEqual({ ok: true, data: { local: true } })
+    await waitFor(() => owner.bridge.transport.calls().length === 2, "远端调用未在本地调用结束后派发", 1500)
+    expect(owner.bridge.transport.calls()[1]).toMatchObject({
+      tool: "read_page",
+      args: { focus: "remote" },
+    })
+
+    respond(owner.bridge.session, owner.bridge.transport.calls()[1], { remote: true })
+    expect(await remote).toEqual({ ok: true, data: { remote: true } })
+  })
+
+  test("FR-026/FR-027 远端同会话排队超时按本地语义返回 session_busy", async () => {
+    const owner = await startOwnerQueue({ queueTimeoutMs: 40 })
+    const sender = createRemoteSender(owner.bus, { queueTimeoutMs: 200 })
+
+    const active = owner.dispatcher.call(request(USER_A, SESSION_A, "open_page", { system: "hold" }))
+    await waitFor(() => owner.bridge.transport.calls().length === 1, "本地调用未到达桥", 1500)
+
+    // envelope.timeoutMs=10 远小于 owner 排队超时；sender 的排队宽限（queueTimeoutMs）保证
+    // 先由 owner 在 40ms 处返回 session_busy，而不是 sender 在 10ms 处提前 timeout。
+    const outcome = await sender.dispatch(USER_A, { ...envelope("req_remote_busy"), timeoutMs: 10 })
+    expect(outcome).toMatchObject({ ok: false, code: "session_busy" })
+    expect(owner.bridge.transport.calls()).toHaveLength(1)
+
+    respond(owner.bridge.session, owner.bridge.transport.calls()[0], { hold: true })
+    expect(await active).toEqual({ ok: true, data: { hold: true } })
   })
 })

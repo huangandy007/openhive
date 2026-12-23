@@ -71,8 +71,16 @@ export type LocalDispatchFn = (userId: string, envelope: BrowserBrokerEnvelope) 
 export interface LocalBrokerBridge {
   /** 本实例是否拥有该用户的在线助手连接。 */
   owns(userId: string): boolean
-  /** 在本实例内直接向该用户在线助手派发一次调用。 */
+  /**
+   * 本实例已进入 FIFO 队列头部的条目落到本地桥执行。
+   * 仅由 dispatcher 排队后的活跃条目调用，不应用于远端入站通知（见 `accept`）。
+   */
   dispatch: LocalDispatchFn
+  /**
+   * 远端经 NOTIFY 到达的调用进入本实例队列：复用同一 FIFO/会话绑定入口后执行并返回结局，
+   * 保证远端调用与本地调用不会并发抢占同一浏览器（FR-021 / FR-026）。
+   */
+  accept(userId: string, envelope: BrowserBrokerEnvelope): Promise<BrowserCallOutcome>
 }
 
 /** 进程内默认 broker：直接调用本实例派发函数，不经网络。 */
@@ -235,6 +243,11 @@ export interface PgNotifyBrokerOptions {
   readonly local: LocalBrokerBridge
   readonly channel?: string
   readonly connectDb?: (env: Record<string, string | undefined>) => PgNotifyClient
+  /**
+   * 远端 owner 排队等待上限（毫秒），加到 dispatch 等待计时上：调用超时从 owner 队首
+   * 真正派发时才开始（与本地语义一致，排队超时由 owner 以 `session_busy` 返回）。
+   */
+  readonly queueTimeoutMs?: number
 }
 
 interface PendingRemote {
@@ -259,6 +272,7 @@ export class PgNotifyBroker implements BrowserBroker {
   private readonly local: LocalBrokerBridge
   private readonly channel: string
   private readonly connectDb: (env: Record<string, string | undefined>) => PgNotifyClient
+  private readonly queueWaitAllowanceMs: number
   private db: PgNotifyClient | undefined
   private listening: Promise<void> | undefined
   private subscription: { unlisten(): Promise<void> } | undefined
@@ -270,6 +284,9 @@ export class PgNotifyBroker implements BrowserBroker {
     this.local = options.local
     this.channel = options.channel ?? BROWSER_BROKER_CHANNEL
     this.connectDb = options.connectDb ?? ((env) => connect(env))
+    const queueWait = options.queueTimeoutMs
+    this.queueWaitAllowanceMs =
+      queueWait !== undefined && Number.isFinite(queueWait) && queueWait > 0 ? Math.floor(queueWait) : 0
   }
 
   private client(): PgNotifyClient {
@@ -312,7 +329,7 @@ export class PgNotifyBroker implements BrowserBroker {
       const timer = setTimeout(() => {
         this.pending.delete(envelope.requestId)
         reject(new BrowserBrokerError("timeout"))
-      }, envelope.timeoutMs)
+      }, envelope.timeoutMs + this.queueWaitAllowanceMs)
       unref(timer)
       this.pending.set(envelope.requestId, { userId, resolve, reject, timer })
       void this.publish({
@@ -348,8 +365,9 @@ export class PgNotifyBroker implements BrowserBroker {
     if (notification.envelope === undefined) return
     if (!this.local.owns(notification.userId)) return
     const envelope = notification.envelope
+    // 远端入站必须经 owner 的队列/会话绑定入口 `accept`，不得直接调本地派发绕过 FIFO（FR-026/021）。
     void this.local
-      .dispatch(notification.userId, envelope)
+      .accept(notification.userId, envelope)
       .then((outcome) =>
         this.publish({
           kind: "result",
@@ -400,6 +418,7 @@ export class PgNotifyBroker implements BrowserBroker {
 export interface CreateBrowserBrokerOptions {
   readonly instanceId?: string
   readonly connectDb?: (env: Record<string, string | undefined>) => PgNotifyClient
+  readonly queueTimeoutMs?: number
 }
 
 /** 按 env 选 broker：缺省/非法 → `LocalBroker`；精确 `pg` → `PgNotifyBroker`（不预连库）。 */
@@ -414,6 +433,7 @@ export function createBrowserBroker(
       local,
       ...(options.instanceId === undefined ? {} : { instanceId: options.instanceId }),
       ...(options.connectDb === undefined ? {} : { connectDb: options.connectDb }),
+      ...(options.queueTimeoutMs === undefined ? {} : { queueTimeoutMs: options.queueTimeoutMs }),
     })
   }
   return new LocalBroker(local.dispatch)

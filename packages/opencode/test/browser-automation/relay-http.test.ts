@@ -4,7 +4,13 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
-import { BROWSER_AUTOMATION_ENABLED_ENV, BROWSER_MCP_SERVER } from "@opencode-ai/auth/browser-automation"
+import {
+  BROKER_LOCAL,
+  BROKER_PG,
+  BROWSER_AUTOMATION_ENABLED_ENV,
+  BROWSER_BROKER_ENV,
+  BROWSER_MCP_SERVER,
+} from "@opencode-ai/auth/browser-automation"
 import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
@@ -25,6 +31,11 @@ import { TestConfig } from "../fixture/config"
 import { InstanceRuntime } from "@/project/instance-runtime"
 import { testEffect } from "../lib/effect"
 import { OpenhivePg } from "@/server/openhive/pg"
+import {
+  PgNotifyBroker,
+  type BrowserBroker,
+  type PgNotifyClient,
+} from "@/server/openhive/browser-broker"
 import {
   BrowserHub,
   type BridgeSession,
@@ -477,6 +488,100 @@ describe("028 T010 · 中继进程内启动与配置写入", () => {
     // 作用域收尾后标记复位：再次挂载能正常启动并收尾。
     await Effect.runPromise(Effect.scoped(Layer.build(makeLayer())))
     expect(writes).toHaveLength(4)
+  })
+
+  test("FR-027 T014 修复：pg broker 生产启动调用 listen 一次、stop 调用 close 并释放监听", async () => {
+    const hub = new BrowserHub()
+    let connects = 0
+    let listenCalls = 0
+    let unlistenCalls = 0
+    let sqlCloseCalls = 0
+    const connectDb = (): PgNotifyClient => {
+      connects += 1
+      return {
+        $client: {
+          listen: async () => {
+            listenCalls += 1
+            return {
+              unlisten: async () => {
+                unlistenCalls += 1
+              },
+            }
+          },
+          notify: async () => undefined,
+          close: async () => {
+            sqlCloseCalls += 1
+          },
+        },
+      }
+    }
+    const writes: unknown[] = []
+    const handle = await startBrowserRelayHttp({
+      hub,
+      workspaceRoot: WORKSPACE_ROOT,
+      env: { ...ENABLED, [BROWSER_BROKER_ENV]: BROKER_PG },
+      config: configStub(writes),
+      isPaired: async () => true,
+      brokerFactory: (env, local) =>
+        new PgNotifyBroker({ env, instanceId: "inst_relay_pg", local, connectDb }),
+    })
+    try {
+      expect(handle.enabled).toBe(true)
+      expect(connects).toBe(1)
+      expect(listenCalls).toBe(1)
+      expect(unlistenCalls).toBe(0)
+
+      await handle.stop()
+      expect(unlistenCalls).toBe(1)
+      expect(sqlCloseCalls).toBe(1)
+
+      await handle.stop()
+      expect(unlistenCalls).toBe(1)
+      expect(sqlCloseCalls).toBe(1)
+    } finally {
+      await handle.stop()
+      hub.closeAll()
+    }
+  })
+
+  test("FR-027 T014 修复：local 模式生产启动/收尾不调用 listen/close（保持零网络）", async () => {
+    const hub = new BrowserHub()
+    let factoryCalls = 0
+    let listenCalls = 0
+    let closeCalls = 0
+    const fakeLocalBroker: BrowserBroker = {
+      kind: BROKER_LOCAL,
+      dispatch: async () => ({ ok: true, data: null }),
+      publish: async () => undefined,
+      listen: async () => {
+        listenCalls += 1
+      },
+      close: async () => {
+        closeCalls += 1
+      },
+    }
+    const writes: unknown[] = []
+    const handle = await startBrowserRelayHttp({
+      hub,
+      workspaceRoot: WORKSPACE_ROOT,
+      env: ENABLED,
+      config: configStub(writes),
+      isPaired: async () => true,
+      brokerFactory: () => {
+        factoryCalls += 1
+        return fakeLocalBroker
+      },
+    })
+    try {
+      expect(handle.enabled).toBe(true)
+      expect(factoryCalls).toBe(1)
+      expect(listenCalls).toBe(0)
+      await handle.stop()
+      expect(closeCalls).toBe(0)
+    } finally {
+      await handle.stop()
+      hub.closeAll()
+    }
   })
 })
 

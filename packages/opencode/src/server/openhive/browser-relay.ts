@@ -26,7 +26,7 @@ export * as BrowserRelay from "./browser-relay"
  */
 
 import { randomBytes } from "node:crypto"
-import { queueTimeoutMs as queueTimeoutMsOf } from "@opencode-ai/auth/browser-automation"
+import { BROKER_PG, queueTimeoutMs as queueTimeoutMsOf } from "@opencode-ai/auth/browser-automation"
 import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
 import {
   BrowserBrokerError,
@@ -585,6 +585,8 @@ interface PendingCall {
   readonly resolve: (outcome: BrowserCallOutcome) => void
 }
 
+type QueueExecution = "broker" | "local"
+
 interface QueueEntry {
   readonly requestId: string
   readonly userId: string
@@ -592,6 +594,8 @@ interface QueueEntry {
   readonly tool: string
   readonly args: Record<string, unknown>
   readonly timeoutMs: number
+  /** 本地 MCP 入口经 broker 派发；远端入站通知在 owner 本机桥执行（仍走同一队列/绑定）。 */
+  readonly execution: QueueExecution
   readonly resolve: (outcome: BrowserCallOutcome) => void
   settled: boolean
   waitTimer?: ReturnType<typeof setTimeout>
@@ -611,6 +615,11 @@ export interface BrowserCallDispatcherOptions {
   readonly env?: Record<string, string | undefined>
   /** 测试/上层可注入 broker；缺省按 env 选 `LocalBroker` / `PgNotifyBroker`。 */
   readonly broker?: BrowserBroker
+  /** 测试/上层可注入 broker 工厂（需要把 owner 队列入口 `local.accept` 接进 Pg broker 时用）。 */
+  readonly brokerFactory?: (
+    env: Record<string, string | undefined>,
+    local: LocalBrokerBridge,
+  ) => BrowserBroker
 }
 
 function normalizeCallTimeout(timeoutMs: number): number {
@@ -644,15 +653,58 @@ export class BrowserCallDispatcher {
     const localBridge: LocalBrokerBridge = {
       owns: (userId) => this.hub.isOnline(userId),
       dispatch: (userId, envelope) => this.dispatchLocal(userId, envelope),
+      accept: (userId, envelope) => this.acceptRemote(userId, envelope),
     }
-    this.broker = options.broker ?? createBrowserBroker(env, localBridge)
+    this.broker =
+      options.broker ??
+      (options.brokerFactory !== undefined
+        ? options.brokerFactory(env, localBridge)
+        : createBrowserBroker(env, localBridge, { queueTimeoutMs: this.queueTimeoutMs }))
     hub.setHandlers({
       onFrame: (connection, frame) => this.handleFrame(connection, frame),
       onDisconnect: (info) => this.handleDisconnect(info),
     })
   }
 
+  /** 生产启动：pg broker 开始监听频道；local broker 无操作（保持零网络/懒连接）。 */
+  async listen(): Promise<void> {
+    if (this.broker.kind !== BROKER_PG) return
+    await this.broker.listen?.()
+  }
+
+  /** 生产收尾：关闭 broker（释放 LISTEN 订阅/连接与未决远程调用）；local 无操作。 */
+  async close(): Promise<void> {
+    if (this.broker.kind !== BROKER_PG) return
+    await this.broker.close?.()
+  }
+
   call(request: BrowserCallRequest): Promise<BrowserCallOutcome> {
+    return this.enqueue(request, "broker", `req_${randomBytes(12).toString("hex")}`)
+  }
+
+  /**
+   * 远端通知入站（owner 实例）：以同一队列/会话绑定语义接纳远端调用，
+   * 到达队首时直接在本机桥执行（不再经 broker 转发），结局由 broker 回传请求实例。
+   */
+  acceptRemote(userId: string, envelope: BrowserBrokerEnvelope): Promise<BrowserCallOutcome> {
+    return this.enqueue(
+      {
+        userId,
+        sessionId: envelope.sessionId,
+        tool: envelope.tool,
+        args: envelope.args,
+        timeoutMs: envelope.timeoutMs,
+      },
+      "local",
+      envelope.requestId,
+    )
+  }
+
+  private enqueue(
+    request: BrowserCallRequest,
+    execution: QueueExecution,
+    requestId: string,
+  ): Promise<BrowserCallOutcome> {
     const { userId, sessionId } = request
     const existing = this.queues.get(userId)
     if (existing !== undefined && existing.sessionId !== sessionId) {
@@ -662,7 +714,6 @@ export class BrowserCallDispatcher {
       return Promise.resolve(browserFailure("bridge_offline"))
     }
 
-    const requestId = `req_${randomBytes(12).toString("hex")}`
     const timeoutMs = normalizeCallTimeout(request.timeoutMs)
     return new Promise<BrowserCallOutcome>((resolve) => {
       const entry: QueueEntry = {
@@ -672,6 +723,7 @@ export class BrowserCallDispatcher {
         tool: request.tool,
         args: request.args,
         timeoutMs,
+        execution,
         resolve,
         settled: false,
       }
@@ -710,7 +762,11 @@ export class BrowserCallDispatcher {
       args: entry.args,
       timeoutMs: entry.timeoutMs,
     }
-    void this.broker.dispatch(entry.userId, envelope).then(
+    const execution =
+      entry.execution === "local"
+        ? this.dispatchLocal(entry.userId, envelope)
+        : this.broker.dispatch(entry.userId, envelope)
+    void execution.then(
       (outcome) => this.completeActive(state, entry, outcome),
       (error: unknown) => this.completeActive(state, entry, this.brokerFailureOf(error)),
     )
