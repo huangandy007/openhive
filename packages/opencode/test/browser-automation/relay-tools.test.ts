@@ -9,6 +9,7 @@ import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
 import { createBrowserMcpServer, type BrowserMcpDeps } from "@/server/openhive/browser-mcp-server"
 import {
   BRIDGE_READ_TIMEOUT_MS,
+  BROWSER_ERROR_MESSAGES,
   BrowserHub,
   type BridgeSession,
   type BridgeTransport,
@@ -706,6 +707,76 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
     const firstReply = await first
     expect(firstReply.isError).toBe(false)
     expect(firstReply.body.ok).toBe(true)
+  })
+
+  test("FR-005 发起任务先查在线与登录态：未连接提示接入、未配对提示重配、登录页提示本人登录", async () => {
+    const offline = await startHarness({ online: false })
+    const offlineReply = await callTool(offline.client, "read_page", {}, metaFor())
+    expect(offlineReply.isError).toBe(true)
+    expect(offlineReply.body).toMatchObject({
+      ok: false,
+      code: "bridge_offline",
+      message: BROWSER_ERROR_MESSAGES.bridge_offline,
+    })
+    expect(String(offlineReply.body.message)).toContain("接入")
+    expect(offline.transport === undefined).toBe(true)
+
+    const unpaired = await startHarness({ deps: { isPaired: async () => false } })
+    const unpairedReply = await callTool(unpaired.client, "read_page", {}, metaFor())
+    expect(unpairedReply.isError).toBe(true)
+    expect(unpairedReply.body).toMatchObject({
+      ok: false,
+      code: "not_paired",
+      message: BROWSER_ERROR_MESSAGES.not_paired,
+    })
+    expect(String(unpairedReply.body.message)).toContain("重新配对")
+    expect(unpaired.transport!.calls()).toHaveLength(0)
+
+    const h = await startHarness({ deps: { timeoutMs: 5000 } })
+    const pending = callTool(h.client, "fill_field", { ref: "field_name", value: "张三" }, metaFor())
+    await waitFor(() => h.transport!.calls().length === 1, "桥未收到 call")
+    const call = h.transport!.calls()[0]
+    const requestId = typeof call.requestId === "string" ? call.requestId : ""
+    h.session!.receive(
+      JSON.stringify({
+        type: "result",
+        requestId,
+        ok: false,
+        error: { code: "auth_required", message: BROWSER_ERROR_MESSAGES.auth_required },
+      }),
+    )
+    const authReply = await pending
+    expect(authReply.isError).toBe(true)
+    expect(authReply.body).toMatchObject({
+      ok: false,
+      code: "auth_required",
+      message: BROWSER_ERROR_MESSAGES.auth_required,
+    })
+    expect(String(authReply.body.message)).toContain("登录")
+    expect(h.transport!.calls()).toHaveLength(1)
+  })
+
+  test("FR-028 可观测面：在线连接数可查、每次转发恰一帧、单次快照返回精确 bytes 且 ≤ 上限", async () => {
+    const h = await startHarness()
+    expect(h.hub.onlineUserIds().length).toBe(1)
+    expect(h.hub.onlineUserIds()).toEqual([USER_A])
+
+    const before = h.transport!.calls().length
+    const pending = callTool(h.client, "read_page", {}, metaFor())
+    await waitFor(() => h.transport!.calls().length === before + 1, "桥未收到 call")
+    expect(h.transport!.calls().length - before).toBe(1)
+    const call = h.transport!.calls()[before]
+    const requestId = typeof call.requestId === "string" ? call.requestId : ""
+    h.session!.receive(JSON.stringify({ type: "result", requestId, ok: true, data: fixtureSnapshot() }))
+    const reply = await pending
+    expect(reply.isError).toBe(false)
+    const snapshotBytes = Buffer.byteLength(JSON.stringify(stripOk(reply.body)), "utf8")
+    expect(reply.body.bytes).toBe(snapshotBytes)
+    expect(snapshotBytes).toBeLessThanOrEqual(32768)
+    expect(h.transport!.calls()).toHaveLength(1)
+
+    h.session!.disconnect()
+    expect(h.hub.onlineUserIds()).toEqual([])
   })
 
   test("FR-007 参数形状校验：缺必填/未知字段/非法数值 → bad_input，不派发桥", async () => {

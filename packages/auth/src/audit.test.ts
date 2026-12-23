@@ -123,6 +123,16 @@ describe("FR-025 浏览器写操作审计", () => {
     expect((await listAuditEvents(pg.db, { actorId: 甲, targetType: "browser", targetId: 系统 })).total).toBe(0)
     expect((await listAuditEvents(pg.db, { actorId: 甲, targetType: "browser_system", targetId: "sys-" })).total).toBe(0)
   })
+
+  test("FR-028 确认拒绝率可由审计查询统计：denied 计数除以 browser.write 总数（按用户/系统过滤）", async () => {
+    const 范围 = { actorId: 甲, targetType: "browser_system", targetId: 系统 } as const
+    const 全部 = await listAuditEvents(pg.db, 范围)
+    const 拒绝 = await listAuditEvents(pg.db, { ...范围, result: "denied" })
+    expect(全部.total).toBe(3)
+    expect(拒绝.total).toBe(1)
+    expect(拒绝.items.every((row) => row.result === "denied")).toBe(true)
+    expect(拒绝.total / 全部.total).toBeCloseTo(1 / 3, 10)
+  })
 })
 
 describe("写", () => {

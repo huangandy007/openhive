@@ -18,6 +18,7 @@ import { createBridgeRuntime } from "../src/index"
 import { PAGE_SNAPSHOT_SCRIPT, buildPageSnapshot, type PageSnapshot, type RawPageSnapshot } from "../src/snapshot"
 import { loadLocalSiteSkill } from "../src/site-skill"
 import {
+  BRIDGE_TOOL_NAMES,
   BridgeTools,
   buildWriteVerificationResult,
   createBridgeTools,
@@ -756,6 +757,38 @@ describe("T017 tools · BrowserWritePayload 形状校验", () => {
     }
     expect(driver.connects).toEqual([])
     expect(driver.clicks).toEqual([])
+  })
+
+  test("FR-023 范围边界：只注册已接入浏览器网页工具，不提供本地文件/软件/桌面/其他程序执行入口", async () => {
+    const driver = new StubDriver([recordsPage()])
+    const tools = makeTools(driver)
+    const names = Object.keys(tools.handlers())
+    expect(names.sort()).toEqual([...BRIDGE_TOOL_NAMES].sort())
+
+    for (const forbidden of [
+      "click",
+      "evaluate",
+      "javascript",
+      "exec",
+      "shell",
+      "read_file",
+      "write_file",
+      "delete_file",
+      "open_file",
+      "desktop",
+      "mouse_move",
+      "keyboard_type",
+      "launch_app",
+      "run_program",
+    ]) {
+      expect(names.includes(forbidden)).toBe(false)
+      await expectToolError(tools.execute(forbidden, {}), "bad_input")
+    }
+    expect(driver.connects).toEqual([])
+    expect(driver.evaluateExpressions).toEqual([])
+    expect(driver.fills).toEqual([])
+    expect(driver.clicks).toEqual([])
+    expect(driver.navigates).toEqual([])
   })
 })
 

@@ -88,7 +88,7 @@
 - 页面快照是**结构化 JSON**（`PageSnapshot`，见 data-model）：表单字段、表格、按钮（按 `navigate|write|unknown` 分类，`unknown` 按写处理，不提供直接点击），提示文本；不传整页 HTML。默认上限 `OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES = 32768`（32 KiB，可配）；中继侧做最终截断（按行/字段从尾部裁剪并置 `truncated: true`、附 `focusHint`），桥侧也按同一常量预裁剪。截图仅 `screenshot` 工具按需产生，结果计入响应大小上限。
 - 单用户串行：`BrowserHub` 按 userId 维护 FIFO 队列；同用户并发任务排队，排队超时返回 `session_busy`（默认 60s）；同一时刻只绑定一个 sessionID。
 - 工具调用超时：读/填 30s、写/提交 60s（可配）；超时返回 `timeout` 且写操作不自动重试。
-- 多副本：定义 `BrowserBroker` 接口（`dispatch(userId, envelope)` / `publish`），默认 `LocalBroker`（进程内）；PG 适配 `PgNotifyBroker` 复用 `auth/db` 的 `connect(process.env)` 与 `LISTEN/NOTIFY`（频道 `openhive-browser_relay`，载荷含 instanceId/requestId/userId，单条 ≤ 8000 字节），仅当 `OPENHIVE_BROWSER_BROKER=pg` 启用。单机 M1 默认本地；跨实例真 PG 验证如实记缺口（PGlite 无 NOTIFY）。
+- 多副本：定义 `BrowserBroker` 接口（`dispatch(userId, envelope)` / `publish`），默认 `LocalBroker`（进程内）；PG 适配 `PgNotifyBroker` 复用 `auth/db` 的 `connect(process.env)` 与 `LISTEN/NOTIFY`（频道 `openhive_browser_relay`，载荷含 instanceId/requestId/userId，单条 ≤ 8000 字节），仅当 `OPENHIVE_BROWSER_BROKER=pg` 启用。单机 M1 默认本地；跨实例真 PG 验证如实记缺口（PGlite 无 NOTIFY）。
 
 **Rationale**：快照上限是 token/延迟的主控制项（设计 §7）；单用户串行防抢浏览器；中继截断保证约束不依赖客户端自觉；broker 接口满足未来多副本而不在 M1 引中间件。
 
