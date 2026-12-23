@@ -493,6 +493,88 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
     expect(driver.evaluateExpressions.length).toBe(2)
   })
 
+  test("FR-013 预期值写前已存在且写后未变化 → 不判成功（result_mismatch/write_failed）", async () => {
+    const pre = recordsPage({
+      text: "记录查询 1 张三 名称",
+      tables: [
+        {
+          ref: "table_records",
+          caption: "记录列表",
+          headers: ["编号", "名称"],
+          rows: [["1", "张三"]],
+          rowCount: 1,
+          truncated: false,
+        },
+      ],
+    })
+    const cases: { field: string; after: string }[] = [
+      { field: "姓名", after: "1" },
+      { field: "姓名", after: "张三" },
+      { field: "姓名", after: "名称" },
+      { field: "备注", after: "旧备注" },
+    ]
+    for (const entry of cases) {
+      const driver = new StubDriver([pre, pre])
+      const tools = makeTools(driver)
+      const outcome = await tools
+        .execute("submit_form", {
+          ...WRITE_PAYLOAD,
+          changes: [{ field: entry.field, before: null, after: entry.after }],
+        })
+        .then(
+          () => ({ ok: true as const }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      expect(outcome.ok).toBe(false)
+      if (outcome.ok) continue
+      expect(outcome.error instanceof BridgeToolError).toBe(true)
+      if (!(outcome.error instanceof BridgeToolError)) continue
+      expect(["result_mismatch", "write_failed"].includes(outcome.error.code)).toBe(true)
+      expect(driver.clicks).toEqual(["btn_save"])
+      expect(driver.fills.length).toBe(1)
+    }
+  })
+
+  test("FR-012 目标字段实际改为 after（即使该值写前已在别处出现）仍判成功", async () => {
+    const formFields = [
+      { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+      { ref: "field_remark", label: "备注", type: "text", value: "旧备注", readonly: false, required: false },
+    ]
+    const pre = recordsPage({
+      text: "记录查询 旧备注 新备注",
+      forms: [{ ref: "form_search", name: "查询表单", fields: formFields }],
+      tables: [
+        {
+          ref: "table_records",
+          caption: "记录列表",
+          headers: ["编号", "名称"],
+          rows: [["1", "新备注"]],
+          rowCount: 1,
+          truncated: false,
+        },
+      ],
+    })
+    const post = recordsPage({
+      text: "记录查询 新备注 保存成功",
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [
+            { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+            { ref: "field_remark", label: "备注", type: "text", value: "新备注", readonly: false, required: false },
+          ],
+        },
+      ],
+      notices: ["保存成功"],
+    })
+    const driver = new StubDriver([pre, post])
+    const result = recordOf(await makeTools(driver).execute("submit_form", WRITE_PAYLOAD))
+    expect(result.ok).toBe(true)
+    expect(verificationOf(result).status).toBe("ok")
+    expect(driver.clicks).toEqual(["btn_save"])
+  })
+
   test("FR-013 页面报错提示且预期值未出现 → write_failed，不重试", async () => {
     const pre = recordsPage({ text: "记录查询 旧备注" })
     const failed = recordsPage({ text: "记录查询 旧备注 保存失败", notices: ["保存失败：服务器错误"] })
@@ -757,6 +839,68 @@ describe("T017 tools · FR-014/FR-015/FR-016 认证与异常安全", () => {
     })
     const opened = recordOf(await okTools.execute("open_page", { system: "pilot-system" }))
     expect(pageSnapshotOf(opened.snapshot).title).toBe("记录查询")
+  })
+
+  test("FR-015 page_fingerprint 仅用于 open_page 入口：无引号特征可匹配，子页与写回读结果页不被误拒", async () => {
+    const skillProvider = () => ({
+      page_fingerprint: ["页面标题含记录查询", "列表表头含编号、名称"],
+    })
+    const detail = recordsPage({
+      url: "https://pilot.example/detail/1",
+      title: "详情",
+      text: "记录详情",
+      tables: [],
+      buttons: [],
+      notices: [],
+    })
+    const driver = new StubDriver([recordsPage(), recordsPage(), detail])
+    const tools = makeTools(driver, { siteSkillProvider: skillProvider })
+    const opened = recordOf(
+      await tools.execute("open_page", { system: "pilot-system", url: "https://pilot.example/records" }),
+    )
+    expect(pageSnapshotOf(opened.snapshot).title).toBe("记录查询")
+
+    const clicked = recordOf(await tools.execute("click_navigation", { ref: "btn_view" }))
+    expect(clicked.ok).toBe(true)
+    expect(pageSnapshotOf(clicked.snapshot).title).toBe("详情")
+    expect(driver.clicks).toEqual(["btn_view"])
+
+    const subpage = pageSnapshotOf(await tools.execute("read_page", {}))
+    expect(subpage.title).toBe("详情")
+
+    const resultPage = recordsPage({
+      url: "https://pilot.example/result",
+      title: "操作结果",
+      text: "操作结果 新备注 保存成功",
+      forms: [
+        {
+          ref: "form_result",
+          name: "结果",
+          fields: [
+            { ref: "field_remark_result", label: "备注", type: "text", value: "新备注", readonly: false, required: false },
+          ],
+        },
+      ],
+      tables: [],
+      buttons: [],
+      notices: ["保存成功"],
+    })
+    const writeDriver = new StubDriver([recordsPage(), resultPage])
+    const writeTools = makeTools(writeDriver, { siteSkillProvider: skillProvider })
+    const written = recordOf(await writeTools.execute("submit_form", WRITE_PAYLOAD))
+    expect(written.ok).toBe(true)
+    expect(verificationOf(written).status).toBe("ok")
+    expect(writeDriver.clicks).toEqual(["btn_save"])
+
+    const wrongDriver = new StubDriver([recordsPage({ title: "别的页面", tables: [] })], {
+      pageInfo: { url: "https://pilot.example/other", title: "别的页面" },
+    })
+    await expectToolError(
+      makeTools(wrongDriver, {
+        siteSkillProvider: () => ({ page_fingerprint: ["页面标题含不存在特征"] }),
+      }).execute("open_page", { system: "pilot-system", url: "https://pilot.example/other" }),
+      "page_mismatch",
+    )
   })
 
   test("FR-016 用户接管（近期输入）→ user_takeover，暂停且不抢操作", async () => {

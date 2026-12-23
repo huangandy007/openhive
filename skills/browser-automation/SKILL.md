@@ -14,7 +14,7 @@ description: 操作已接入本机浏览器的内网业务系统时使用：先�
 ## 执行前先加载系统指引
 1. 不知道目标系统 id：先调 `list_systems` 查看可用系统。
 2. 执行任何操作前，必须先调 `get_site_skill` 读取该系统 site skill 原文，按其入口、页面识别特征、字段语义对照、流程、禁止事项与降级策略执行；不得猜测字段或按钮。
-3. 页面与 `page_fingerprint` 不符、找不到目标元素或流程与 site skill 冲突：立刻停下并报告。
+3. 入口页与 `page_fingerprint` 不符、找不到目标元素或流程与 site skill 冲突：立刻停下并报告。
 
 ## 工具分档
 - 只读/导航/可逆填写（直接执行，无需确认）：`open_page`、`read_page`、`read_table`、`fill_field`、`click_navigation`、`screenshot`、`list_systems`、`get_site_skill`。

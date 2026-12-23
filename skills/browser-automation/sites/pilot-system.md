@@ -52,7 +52,7 @@ writes:
 
 ## 结构变化降级策略
 
-- 页面标题/关键字段与 `page_fingerprint` 不符 → `page_mismatch`，停下并报告，附快照摘要或截图。
+- 入口页标题/关键字段与 `page_fingerprint` 不符 → `page_mismatch`，停下并报告，附快照摘要或截图。
 - 快照中找不到预期字段、按钮或表格 → `element_not_found`，停下并报告，不猜着点。
 - 写后回读与预期不符 → `result_mismatch`，立刻停下并报告，不自动重试。
 - 页面结构变化或本文件指引失效 → 降级为停下并报告，退回人工操作，不自行适配。

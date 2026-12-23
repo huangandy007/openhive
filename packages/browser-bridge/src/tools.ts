@@ -9,12 +9,13 @@
  *   screenshot` + 4 个写工具（`submit_form / save_record / delete_record / click_write_button`）；
  *   `list_systems / get_site_skill` 由中继本地读取站点技能，不在此注册；
  * - 每次页面操作前用快照 + site skill `auth_signals` 做认证检测：命中即 `auth_required`/`user_takeover`
- *   并停止，不代填/不绕过；有 `page_fingerprint` 且不符 → `page_mismatch`；
+ *   并停止，不代填/不绕过；`page_fingerprint` **只在 `open_page` 入口识别时校验**（后续子页/回读页
+ *   不再要求入口指纹，否则导航/提交成功落到结果页会被误判 `page_mismatch`）；
  * - `fill_field` 只调用 `driver.fill`（set value/select + input/change，不派发 Enter、不提交）；
  *   `click_navigation` 只接受快照中 `navigate` 类按钮，写/未知按钮一律 `element_not_found`；
  * - 写工具严格校验 `BrowserWritePayload`（与 `auth/browser-automation.ts` 同形），按 `changes`
- *   解析目标字段并填值，再点击 `target` **恰好一次**；写后轮询回读页面，只有预期结果可见才返回
- *   `{ ok:true, verification:{status:"ok",evidence,snapshotId}, snapshot? }`；不符 `result_mismatch`、
+ *   解析目标字段并填值，再点击 `target` **恰好一次**；写后轮询回读页面，只有预期结果**相对写前**可见/变化
+ *   才返回 `{ ok:true, verification:{status:"ok",evidence,snapshotId}, snapshot? }`；不符 `result_mismatch`、
  *   页面报错/提交失败 `write_failed`、认证中断 `auth_required`；**任何失败都不自动重试**；
  * - 可选 `snapshot` 只返回通过 `PageSnapshot` 形状校验的对象（非法时丢弃快照但保留 verification）。
  *
@@ -441,8 +442,15 @@ function fingerprintHaystacks(state: PageState): Record<string, string> {
   }
 }
 
-const QUOTED_TERM_PATTERN = /[「『"'`]([^」』"'`]+)[」』"'`]/g
+const QUOTED_TERM_PATTERN = /[「『《"'`]([^」』》"'`]+)[」』》"'`]/g
 
+/**
+ * 从一条 page_fingerprint 特征提取要匹配的词：
+ * - 有引号（「」『』《》""''``）→ 取全部引号词；
+ * - 无引号 → 去掉「页面…含/包含/出现/显示/为/是」这类描述性引导，再按空白/逗号/顿号/分号/竖线拆成简单词列表；
+ * - 仍为空则退回整条。
+ * 这样 `列表表头含编号、名称`、`页面标题含记录查询`、`记录查询` 都不需要额外加引号也能匹配。
+ */
 function fingerprintNeedles(entry: string): { scope: string; needles: string[] } {
   const prefixed = entry.match(/^(url|title|text|field|button|table|notice|all):(.*)$/i)
   const scope = prefixed === null ? "all" : prefixed[1]!.toLowerCase()
@@ -454,13 +462,22 @@ function fingerprintNeedles(entry: string): { scope: string; needles: string[] }
     const term = match[1]!.trim()
     if (term !== "") needles.push(term)
   }
-  if (needles.length === 0 && body !== "") needles.push(body)
-  return { scope, needles }
+  if (needles.length > 0) return { scope, needles }
+
+  const cue = body.match(/^(?:.*?)(?:包含|含|出现|显示|为|是)(.+)$/)
+  const target = (cue === null ? body : cue[1] ?? body).trim()
+  const parts = target
+    .split(/[\s,，、;；|]+/)
+    .map((part) => part.trim())
+    .filter((part) => part !== "")
+  if (parts.length > 0) return { scope, needles: parts }
+  return { scope, needles: body === "" ? [] : [body] }
 }
 
 /**
- * 保守的 page_fingerprint 判定：每条特征里的全部「引号词」（无引号则整条）必须出现在对应
- * 页面区域（默认全页可见要素）。命中条件不足时返回 false → 桥停下报 `page_mismatch`（fail-closed）。
+ * 保守的 page_fingerprint 判定（仅用于 `open_page` 入口页识别）：
+ * 每条特征抽取到的词（引号词或简单词列表）必须全部出现在对应页面区域（默认全页可见要素）。
+ * 命中条件不足时返回 false → 桥停下报 `page_mismatch`（fail-closed）。
  */
 export function matchesPageFingerprint(entries: readonly string[], state: PageState): boolean {
   if (entries.length === 0) return true
@@ -507,7 +524,9 @@ const FAILURE_NOTICE_PATTERN =
   /(?:失败|错误|异常|出错|拒绝|无权|不允许|无法|不可|不存在|已存在|重复|校验未通过|\berror\b|\bfailed?\b|\bfailure\b|\bdenied\b|\binvalid\b|\brejected\b)/i
 
 const SUCCESS_NOTICE_PATTERN =
-  /(?:成功|已保存|已提交|已删除|已更新|已完成|已创建|\bsaved\b|\bsuccess(?:ful|fully)?\b|\bsucceeded\b|\bcreated\b|\bupdated\b|\bdeleted\b|\bcompleted\b)/i
+  /(?:成功|已保存|已提交|已删除|已更新|已完成|已创建|已新增|已添加|\bsaved\b|\bsuccess(?:ful|fully)?\b|\bsucceeded\b|\bcreated\b|\bupdated\b|\bdeleted\b|\bcompleted\b)/i
+
+const TEXT_TOKEN_SPLIT_PATTERN = /[\s,，。；;:：!！?？、|()[\]{}（）【】「」『』"'`]+/
 
 function isFailureNotice(text: string): boolean {
   return FAILURE_NOTICE_PATTERN.test(text)
@@ -517,23 +536,81 @@ function isSuccessNotice(text: string): boolean {
   return SUCCESS_NOTICE_PATTERN.test(text) && !isFailureNotice(text)
 }
 
+function textHasToken(text: string, normalizedNeedle: string): boolean {
+  if (normalizedNeedle === "") return false
+  for (const token of text.split(TEXT_TOKEN_SPLIT_PATTERN)) {
+    if (collapseText(token) === normalizedNeedle) return true
+  }
+  return false
+}
+
+/**
+ * 从页面可见文本中按「整词」剔除 title/URL/表单名与字段标签/ref/表头/表题/按钮/提示语等元数据，
+ * 只留「值文本」供写后回读匹配；不做子串删除（避免值 `新备注` 被标签 `备注` 误删）。
+ */
+function stripNonValueText(rawText: string, snapshot: PageSnapshot): string {
+  const nonValue = new Set<string>()
+  const remember = (token: string) => {
+    const normalized = collapseText(token)
+    if (normalized !== "") nonValue.add(normalized)
+  }
+  remember(snapshot.title)
+  remember(snapshot.url)
+  for (const form of snapshot.forms) {
+    remember(form.ref)
+    if (form.name !== undefined) remember(form.name)
+    for (const field of form.fields) {
+      remember(field.label)
+      remember(field.ref)
+    }
+  }
+  for (const table of snapshot.tables) {
+    remember(table.ref)
+    if (table.caption !== undefined) remember(table.caption)
+    for (const header of table.headers) remember(header)
+  }
+  for (const button of snapshot.buttons) {
+    remember(button.label)
+    remember(button.ref)
+  }
+  for (const notice of snapshot.notices) remember(notice)
+  return rawText
+    .split(TEXT_TOKEN_SPLIT_PATTERN)
+    .filter((token) => {
+      const normalized = collapseText(token)
+      return normalized !== "" && !nonValue.has(normalized)
+    })
+    .join(" ")
+}
+
+/**
+ * 窄面值匹配：只认「值承载区」——字段值（精确）、表格单元格（精确）、剔除标签/表头/按钮/提示后的
+ * 可见值文本（按词）、成功提示（按词）；不再把 label/ref/header/button/普通 notice 当预期值证据。
+ */
 function pageContainsValue(state: PageState, value: string): boolean {
   const needle = collapseText(value)
   if (needle === "") return false
   const snapshot = state.snapshot
-  const candidates: string[] = [snapshot.url, snapshot.title]
   for (const form of snapshot.forms) {
-    for (const field of form.fields) candidates.push(field.value, field.label, field.ref)
+    for (const field of form.fields) {
+      if (field.value.trim() !== "" && collapseText(field.value) === needle) return true
+    }
   }
   for (const table of snapshot.tables) {
-    if (table.caption !== undefined) candidates.push(table.caption)
-    candidates.push(...table.headers)
-    for (const row of table.rows) candidates.push(...row)
+    for (const row of table.rows) {
+      for (const cell of row) {
+        if (cell.trim() !== "" && collapseText(cell) === needle) return true
+      }
+    }
   }
-  candidates.push(...snapshot.notices, ...snapshot.buttons.map((button) => button.label))
   const rawText = state.raw.text
-  if (typeof rawText === "string") candidates.push(rawText)
-  return candidates.some((candidate) => collapseText(candidate).includes(needle))
+  if (typeof rawText === "string" && rawText.trim() !== "") {
+    if (textHasToken(stripNonValueText(rawText, snapshot), needle)) return true
+  }
+  for (const notice of snapshot.notices) {
+    if (isSuccessNotice(notice) && textHasToken(notice, needle)) return true
+  }
+  return false
 }
 
 function pageChanged(before: PageSnapshot, after: PageSnapshot): boolean {
@@ -600,27 +677,55 @@ type ReadbackOutcome =
   | { readonly kind: "result_mismatch"; readonly message: string }
   | { readonly kind: "pending" }
 
+interface ExpectedChange {
+  readonly field: string
+  readonly after: string
+}
+
+/**
+ * 每条非空 `changes[].after` 是否相对写前真正达成（避免「值写前已存在」导致的假成功）：
+ * ① 目标字段写后值等于 after 且写前不等于 after（字段真实改值）；或
+ * ② after 值写后在窄面值承载区可见、且写前不可见（新增出现）。
+ */
+function expectedChangeSatisfied(pre: PageState, post: PageState, change: ExpectedChange): boolean {
+  const afterNorm = collapseText(change.after)
+  if (afterNorm === "") return true
+  const preField = resolveChangeField(pre.snapshot, change.field)
+  const postField = resolveChangeField(post.snapshot, change.field)
+  if (
+    preField !== undefined &&
+    postField !== undefined &&
+    collapseText(postField.value) === afterNorm &&
+    collapseText(preField.value) !== afterNorm
+  ) {
+    return true
+  }
+  return pageContainsValue(post, change.after) && !pageContainsValue(pre, change.after)
+}
+
 /**
  * 写后回读判定：
- * - 有 `changes[].after` 时，全部非空 after 值必须在回读页面可见；同时出现失败提示 → 冲突 `result_mismatch`；
+ * - 有非空 `changes[].after` 时，每条 expected change 必须相对写前达成（字段改值或新值出现）才算成功；
+ *   出现失败提示且预期未达成 → `write_failed`；预期达成但同页出现失败提示（冲突）→ `result_mismatch`；
  * - 无 after 值时，成功提示或页面结构变化视为成功；失败提示 → `write_failed`；
- * - 什么都没出现 → `pending`（由调用方等待页面 settle 再读，超时判 `result_mismatch`）。
+ * - 什么都没出现 → `pending`（等待页面 settle 再读，超时判 `result_mismatch`）。
  */
 function evaluateWriteReadback(
-  pre: PageSnapshot,
+  pre: PageState,
   post: PageState,
-  expectedValues: readonly string[],
+  expectedChanges: readonly ExpectedChange[],
 ): ReadbackOutcome {
   const snapshot = post.snapshot
   const failureNotices = snapshot.notices.filter(isFailureNotice)
   const successNotices = snapshot.notices.filter(isSuccessNotice)
+  const expectedValues = expectedChanges.map((change) => change.after)
   const expectedVisible =
-    expectedValues.length > 0 && expectedValues.every((value) => pageContainsValue(post, value))
+    expectedChanges.length > 0 && expectedChanges.every((change) => expectedChangeSatisfied(pre, post, change))
   const conflict = failureNotices.length > 0 && (expectedVisible || successNotices.length > 0)
   if (conflict) return { kind: "result_mismatch", message: RESULT_MISMATCH_MESSAGE }
-  if (expectedValues.length > 0) {
+  if (expectedChanges.length > 0) {
     if (expectedVisible) {
-      return { kind: "success", evidence: buildEvidence(pre, snapshot, expectedValues, successNotices) }
+      return { kind: "success", evidence: buildEvidence(pre.snapshot, snapshot, expectedValues, successNotices) }
     }
     if (failureNotices.length > 0) {
       return { kind: "write_failed", message: boundText(`写操作执行失败：${failureNotices[0]}`, EVIDENCE_MAX_BYTES) }
@@ -633,8 +738,8 @@ function evaluateWriteReadback(
   if (successNotices.length > 0) {
     return { kind: "success", evidence: boundText(`成功提示「${successNotices[0]}」`, EVIDENCE_MAX_BYTES) }
   }
-  if (pageChanged(pre, snapshot)) {
-    return { kind: "success", evidence: buildEvidence(pre, snapshot, [], []) }
+  if (pageChanged(pre.snapshot, snapshot)) {
+    return { kind: "success", evidence: buildEvidence(pre.snapshot, snapshot, [], []) }
   }
   return { kind: "pending" }
 }
@@ -895,9 +1000,6 @@ export class BridgeTools {
     })
     if (auth.status === "auth_required") throw new BridgeToolError("auth_required", AUTH_REQUIRED_MESSAGE)
     if (auth.status === "user_takeover") throw new BridgeToolError("user_takeover", USER_TAKEOVER_MESSAGE)
-    if (skill?.page_fingerprint !== undefined && !matchesPageFingerprint(skill.page_fingerprint, state)) {
-      throw new BridgeToolError("page_mismatch", PAGE_MISMATCH_MESSAGE)
-    }
   }
 
   // ---- 读 / 填 / 导航 / 截图 --------------------------------------------
@@ -923,6 +1025,10 @@ export class BridgeTools {
     }
     const state = await this.readPageState()
     await this.guardPage(state, skill)
+    // 入口页识别：只在 open_page 校验 page_fingerprint；后续子页/回读页只做认证/接管与元素/结果校验。
+    if (skill?.page_fingerprint !== undefined && !matchesPageFingerprint(skill.page_fingerprint, state)) {
+      throw new BridgeToolError("page_mismatch", PAGE_MISMATCH_MESSAGE)
+    }
     return {
       url: state.snapshot.url || page.url || targetUrl,
       title: state.snapshot.title || page.title || "",
@@ -1078,13 +1184,17 @@ export class BridgeTools {
     payload: BridgeWritePayload,
     skill: SiteSkillInfo | undefined,
   ): Promise<WriteSuccessData> {
-    const expectedValues: string[] = []
+    const expectedChanges: ExpectedChange[] = []
+    const seenChanges = new Set<string>()
     for (const change of payload.changes) {
       const after = change.after
       if (typeof after !== "string") continue
       const trimmed = after.trim()
-      if (trimmed === "" || expectedValues.includes(after)) continue
-      expectedValues.push(after)
+      if (trimmed === "") continue
+      const key = `${change.field}\u0000${after}`
+      if (seenChanges.has(key)) continue
+      seenChanges.add(key)
+      expectedChanges.push({ field: change.field, after })
     }
     const timeoutMs = this.writeSettleTimeoutMs
     const pollMs = this.writePollIntervalMs
@@ -1104,7 +1214,7 @@ export class BridgeTools {
       if (post !== undefined) {
         lastReadError = undefined
         await this.guardPage(post, skill)
-        const outcome = evaluateWriteReadback(pre.snapshot, post, expectedValues)
+        const outcome = evaluateWriteReadback(pre, post, expectedChanges)
         if (outcome.kind === "success") {
           const rawId = post.snapshot.snapshotId
           const snapshotId = rawId.trim() !== "" ? rawId : randomSnapshotId()
