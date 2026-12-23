@@ -131,6 +131,16 @@
         "@typescript/native-preview": "catalog:",
       },
     },
+    "packages/browser-bridge": {
+      "name": "@openhive/browser-bridge",
+      "version": "0.1.0",
+      "devDependencies": {
+        "@tsconfig/bun": "catalog:",
+        "@types/bun": "catalog:",
+        "@typescript/native-preview": "catalog:",
+        "happy-dom": "20.12.0",
+      },
+    },
     "packages/cli": {
       "name": "@opencode-ai/cli",
       "version": "1.19.6",

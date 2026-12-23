@@ -107,6 +107,15 @@ Z = from.env.local        ← .env.local 更大
 | `OPENHIVE_GOVERNANCE_MCP_CMD` | `packages/opencode/src/server/openhive/governance-mcp-supervisor.ts:45` | **JSON 字符串数组**（元素必须全是字符串），覆盖默认命令（镜像里 `bun` 不在 PATH 时用）；**设了它就不需要 `_DIR`**。非 JSON / 长度 < 2 / 元素非字符串 ⇒ 记 WARN 不起进程 |
 | `OPENHIVE_GOVERNANCE_MCP_PORT` | `packages/opencode/src/server/openhive/governance-mcp-supervisor.ts:48` | 治理 MCP 的**首启**端口；缺省 / 非整数 / 不在 `1..65535` ⇒ `0`（系统分配）。重启沿用上一轮回报的端口；显式端口被占 ⇒ 子进程起不来，按退避重试（不会悄悄换号） |
 | `OPENHIVE_CASE_INGEST_WORKER` | `packages/opencode/src/server/openhive/case-ingest-worker.ts:43` | 案件导入消费的开工开关：值为 `"0"` ⇒ **不起**消费循环（不设 = 开）。`PG_*` 未配齐同样不起（启动期判据，不刷告警） |
+| `OPENHIVE_BROWSER_AUTOMATION_ENABLED` | `packages/auth/src/browser-automation.ts:171` | 028 浏览器自动化部署开关，**默认关闭（fail-closed）**；仅 `=1` 启用中继/端点/右栏引导卡。开启前部署方须确认模型端点为内网或已批准服务（FR-024 部署前提，无运行期端点审批；启动期固定告警提醒） |
+| `OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES` | `packages/auth/src/browser-automation.ts:173` | 单次页面快照字节上限，默认 **32768**；非法值回落默认（桥侧预裁剪 + 中继受信侧二次裁剪） |
+| `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES` | `packages/auth/src/browser-automation.ts:175` | 单次截图字节上限，默认 **4194304（4 MiB）**，独立于 32KiB 快照上限（桥侧与中继侧同一口径；失败附带的截图也受此上限约束，超限省略并标记 `screenshotOmitted`）；非法值回落默认 |
+| `OPENHIVE_BROWSER_PAIRING_TTL_SECONDS` | `packages/auth/src/browser-automation.ts:177` | 一次性配对码有效期（秒），默认 **600**；非法值回落默认 |
+| `OPENHIVE_BROWSER_QUEUE_TIMEOUT_MS` | `packages/auth/src/browser-automation.ts:179` | 同一用户浏览器任务排队等待上限（毫秒），默认 **60000**；超时返回 `session_busy` |
+| `OPENHIVE_BROWSER_BROKER` | `packages/auth/src/browser-automation.ts:181` | 中继派发 broker：默认 `local`（进程内）；未来多副本用 `pg`（复用 PG `LISTEN/NOTIFY`）；非法值回落 `local` |
+| `OPENHIVE_BROWSER_BRIDGE_BIN` | `packages/auth/src/browser-automation.ts:183` | 服务端下发下载的本机助手 exe 路径；未配置时下载端点 404 `binary_unavailable` |
+| `OPENHIVE_BROWSER_METRICS_INTERVAL_MS` | `packages/auth/src/browser-automation.ts:185` | fix wave2 FR-028：进程内中继指标（在线连接数/转发请求/任务步数与耗时/快照字节/确认拒绝率）周期日志间隔（毫秒），默认 **60000**；`startBrowserRelayHttp` 用注入 logger（默认 `console.log("[openhive-browser-metrics]", JSON)`），`stop()` 时补打最终快照；非法值回落默认；不持久化、重启归零 |
+| `OPENHIVE_BROWSER_RELAY_PORT` | `packages/opencode/src/server/openhive/browser-relay-http.ts:50` | 中继 loopback MCP 监听端口；缺省/非法为 `0`（系统分配）。中继仅随内核进程在 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 时启动 |
 | ~~`OPENHIVE_CASE_EXTRACT_MODEL`~~ | 已废弃（2026-11-08，模型统一配置 D5） | 只保留一条启动 WARN，**不再生效**。案件抽取模型改在 `opencode.jsonc` 的 `task_model`（缺省回落 `model`） |
 
 > **升级须知（2026-11-08 起，模型统一配置）**：配了 `PG_*` 的部署**必须在全局**
@@ -161,7 +170,8 @@ Z = from.env.local        ← .env.local 更大
 ### `mcp` 段是**派生数据**（2026-11-02 起）
 
 全局配置里的 `mcp` 段由同步器按「已发布 / 迭代中的 MCP 资产」**整段替换**（设计 §3.3.4）：
-除 `BUILTIN_MCP_SERVERS`（今天只有 `openhive-governance`，由治理监督器按实际端口写）外，
+除 `BUILTIN_MCP_SERVERS`（`packages/auth/src/builtin-mcp.ts:67`：`openhive-governance`、`openhive-case`、`openhive-browser`；
+前两者由治理/案件监督器按实际端口写，`openhive-browser` 由 028 进程内中继在开关开启时写）外，
 **手工写进去的 server 会在下一次同步时被清掉**。要加一台业务 MCP，唯一入口是资产库：
 建 MCP 资产 → 提交 → 业务审核 → 技术发布。
 
@@ -301,3 +311,5 @@ bun run --cwd packages/opencode _pgprobe.ts
 ---
 
 *最后更新：2026-10-11。本文结论全部由当场实测得出；改动内核配置读取逻辑时请一并对账。*
+
+> 本机助手（独立 exe，非内核 env）：`--no-autostart` 或 `OPENHIVE_BRIDGE_NO_AUTOSTART=1`（亦支持 `OPENHIVE_BRIDGE_AUTOSTART=0`）关闭开机自启并清理已注册的 HKCU Run 启动项；`--server <url>` / `OPENHIVE_BRIDGE_SERVER_URL` 覆盖服务端基地址；`OPENHIVE_BRIDGE_PAIR_CODE` 覆盖配对码。重装换服务端（文件名 `-s-<origin>` 与旧 `bridge.json` 不同）会优先新配对码；旧绑定 4401 时自动清理陈旧 `bridge.json` 并在文件名有码时即时重配；开机自启仅编译后的单文件 exe 启用（源码/开发运行跳过不写 bun.exe），升级首启会刷新 HKCU Run 指向新 exe。详见 `docs/superpowers/specs/028-browser-automation/quickstart.md`。

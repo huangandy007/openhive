@@ -93,6 +93,64 @@ describe("MCP server 命名：前缀碰撞判定（C1）", () => {
   })
 })
 
+/**
+ * 【保留的定制 · 同步上游时不要丢】028 T003（FR-009 / FR-011）：`askTools` 写工具 ask 规则。
+ *
+ * 顺序即语义（链 A 的 `evaluate` 取 `findLast`）：ask 必须排在 server allow **之后**，
+ * 否则 `openhive-browser_*` 的 allow 后置命中，写工具会被直接放行。
+ */
+describe("FR-009/FR-011 sessionRuleset askTools（写工具在 server allow 后追加 ask）", () => {
+  const WRITES = ["openhive-browser_submit_form", "openhive-browser_save_record"]
+  const BROWSER = (): AccessSession.McpServerNaming => ({
+    server: "openhive-browser",
+    toolPattern: "openhive-browser_*",
+    builtin: true,
+    askTools: WRITES,
+  })
+
+  test("FR-009/FR-011 每个写工具一条 ask，排在 server allow 之后", () => {
+    const rules = AccessSession.sessionRuleset([], [BROWSER()])
+
+    expect(rules).toEqual([
+      { permission: "skill", pattern: "*", action: "deny" },
+      { permission: "openhive-browser_*", pattern: "*", action: "allow" },
+      { permission: WRITES[0], pattern: "*", action: "ask" },
+      { permission: WRITES[1], pattern: "*", action: "ask" },
+      { permission: "read", pattern: "mcp:openhive-browser:*", action: "allow" },
+    ])
+  })
+
+  test("FR-009 省略 askTools ≡ 空数组（既有 server 行为逐字不变）", () => {
+    const plain: AccessSession.McpServerNaming = {
+      server: "openhive-browser",
+      toolPattern: "openhive-browser_*",
+      builtin: true,
+    }
+    const empty: AccessSession.McpServerNaming = { ...plain, askTools: [] }
+
+    expect(AccessSession.sessionRuleset([], [plain])).toEqual(AccessSession.sessionRuleset([], [empty]))
+    expect(AccessSession.sessionRuleset([], [plain])).toEqual([
+      { permission: "skill", pattern: "*", action: "deny" },
+      { permission: "openhive-browser_*", pattern: "*", action: "allow" },
+      { permission: "read", pattern: "mcp:openhive-browser:*", action: "allow" },
+    ])
+  })
+
+  test("FR-021 未放行的 server 即使带 askTools 也保持 deny（ask 不得把 deny 降级）", () => {
+    const ungranted: AccessSession.McpServerNaming = {
+      server: "openhive-browser",
+      toolPattern: "openhive-browser_*",
+      askTools: WRITES,
+    }
+
+    expect(AccessSession.sessionRuleset([], [ungranted])).toEqual([
+      { permission: "skill", pattern: "*", action: "deny" },
+      { permission: "openhive-browser_*", pattern: "*", action: "deny" },
+      { permission: "read", pattern: "mcp:openhive-browser:*", action: "deny" },
+    ])
+  })
+})
+
 describe("sessionRuleset 第四入参 mcpVisible（可见即可用，spec §3.4.2）", () => {
   const ASSET = naming("asset-abc", "asset_abc_*")
 

@@ -131,6 +131,8 @@ const vite = await createServer({
       // ⇒ 那条规则会变成 **Vite 把 `/openhive/*` 代理给 Vite 自己**：无限自环打满事件循环与
       // 连接池，`probeSession` 的 `/openhive/auth/me` 先挂上，**后续所有数据面请求一起饿死**
       // （Playwright 事件流里只有 REQ、没有 RES）。两个用途抢同一对变量，是编排必须显式掰开的地方。
+      // 028：本机助手经前门连内核的桥 WebSocket（需显式 ws:true；catch-all 对 Upgrade 交回 Vite HMR）。
+      "/openhive/browser-automation/bridge/ws": { target: kernelBase, changeOrigin: false, ws: true },
       "/openhive": { target: kernelBase, changeOrigin: false },
       // 单条 catch-all：只有数据面继续走 proxy，其余（页面/模块/HMR）交回 Vite。
       "/": {

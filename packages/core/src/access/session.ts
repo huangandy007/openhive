@@ -95,6 +95,17 @@ export interface McpServerNaming {
    * 谁给这个标记（`BUILTIN_MCP_SERVERS`）与信任边界见 `@opencode-ai/auth/builtin-mcp`。
    */
   readonly builtin?: boolean
+  /**
+   * 【保留的定制 · 同步上游时不要丢】028 T003（FR-009 / FR-011）：只对 server 放行后可见的
+   * 写工具逐条追加 `{ permission: tool, pattern: "*", action: "ask" }`。
+   *
+   * 元素是**完整内核工具名**（如 `openhive-browser_submit_form`），由调用方从唯一常量表传入；
+   * core 不自己拼前缀（`#002-06`：同一前提只留一份写法）。
+   * 规则排在 server allow **之后**（链 A 的 `evaluate` 取 `findLast`）⇒ 写工具虽可见、
+   * 但每次调用必落 `ask`，覆盖 server 级的 allow。仅在 server 已放行（`granted`）时追加：
+   * server 本身被 deny 时不能把 `deny` 降级成 `ask`（`#010-06` 同一结果只走一道判定）。
+   */
+  readonly askTools?: readonly string[]
 }
 
 /**
@@ -226,6 +237,13 @@ export function sessionRuleset(
       visible.has(naming.server)
     const action = granted ? "allow" : "deny"
     rules.push({ permission: naming.toolPattern, pattern: "*", action })
+    // 【保留的定制 · 同步上游时不要丢】028 T003（FR-009 / FR-011）：写工具 ask 规则必须排在
+    // toolPattern 的 allow **之后**（`findLast` 后者胜）；仅在放行时追加，避免把 deny 降级成 ask。
+    if (granted) {
+      for (const tool of naming.askTools ?? []) {
+        rules.push({ permission: tool, pattern: "*", action: "ask" })
+      }
+    }
     rules.push({ permission: "read", pattern: `mcp:${naming.server}:*`, action })
   }
 

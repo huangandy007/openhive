@@ -138,6 +138,8 @@ import { OpenhiveCaseFactRoutes } from "@/server/openhive/case-fact-routes"
 import { OpenhiveCaseUiRoutes } from "@/server/openhive/case-ui-routes"
 import { OpenhiveHgraphOps } from "@/server/openhive/hgraph-ops"
 import { OpenhiveModelConfig } from "@/server/openhive/model-config-routes"
+import { OpenhiveBrowserAutomation } from "@/server/openhive/browser-automation"
+import { OpenhiveBrowserRelay } from "@/server/openhive/browser-relay-http"
 import { OpenhiveVoiceProofread } from "@/server/openhive/voice-proofread"
 import { OpenhiveGovernanceAccounts } from "@/server/openhive/governance-accounts"
 import { OpenhiveGovernanceAssets } from "@/server/openhive/governance-assets"
@@ -471,6 +473,21 @@ export function createRoutes(
     // 只读 `Config.Service`——它在 `app` 层已供上（与 `governance-assets.ts` 同一个先例）。
     // 【保留的定制 · 同步上游时不要丢】—— AI 能力工程化（模型统一配置）。
     OpenhiveModelConfig.routes,
+    // openhive 浏览器自动化配对与桥长连接出口（028 T006/T007）：
+    // status / pairing-codes / bridge/download / bridge/pair / bridge/ws（WebSocket）。
+    // 身份只从 `User.Service` 取；仅 `bridge/pair` 与 `bridge/ws` 在 `user-identity.ts` 精确豁免。
+    // 状态/下载/配对读业务 PG（`auth.browser_bridge`），与其它出口共用同一个实例；
+    // bridge/ws 复用 PTY 的 `request.upgrade` + `WebSocketTracker` 收尾模式。
+    // 【保留的定制 · 同步上游时不要丢】—— openhive 浏览器自动化（028）。
+    OpenhiveBrowserAutomation.routes.pipe(Layer.provide(OpenhivePg.layer)),
+    // openhive 浏览器中继进程内入口（028 T010）：`OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 时
+    // 在主进程内起仅绑 `127.0.0.1` 的 MCP HTTP 入口，就绪后经串行写者写全局配置
+    // `mcp["openhive-browser"]`；随服务端作用域收尾时关监听并移除配置键。
+    // 关闭（默认）时是无操作：不监听、不写配置，已有 `/openhive/browser-automation/*`
+    // 出口（T006/T007）自行返回 `enabled:false` / 404。
+    // 业务 PG 与上面路由共用同一个 `OpenhivePg.layer`（判「是否已配对」读 `auth.browser_bridge`）。
+    // 【保留的定制 · 同步上游时不要丢】—— openhive 浏览器自动化（028）。
+    OpenhiveBrowserRelay.layer.pipe(Layer.provide(OpenhivePg.layer)),
     // openhive 语音定稿校对出口（025 扩展，2026-12-13）：`POST /openhive/voice/proofread`。
     // 用右栏当前选定的模型对整段转写做一次「编辑清单」式校对；模型不可用一律 200 + 原文
     // （fail-open），不让校对失败打断口述。校验与落地全在 `voice-proofread.ts`。

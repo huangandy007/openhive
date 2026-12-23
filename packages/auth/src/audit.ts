@@ -90,6 +90,8 @@ export const AUDIT_ACTIONS = [
   "personal_memory.update",
   "personal_memory.disable",
   "personal_memory.delete",
+  // 【保留的定制 · 同步上游时不要丢】028 内网系统浏览器自动化写操作审计（T004 / FR-025）
+  "browser.write",
 ] as const
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[number]
@@ -132,6 +134,13 @@ export interface AuditQuery {
   readonly actor?: string
   readonly action?: string
   readonly result?: AuditResult
+  // 【保留的定制 · 同步上游时不要丢】028 浏览器写操作审计（T004 / FR-025）：按用户/目标精确过滤
+  /** 操作人 id 的**精确**匹配。 */
+  readonly actorId?: string
+  /** 目标类型的**精确**匹配（如 `browser_system`）。 */
+  readonly targetType?: string
+  /** 目标系统 id 的**精确**匹配。 */
+  readonly targetId?: string
   /** 对象 id 或 detail 文本的子串。 */
   readonly q?: string
   readonly page?: number
@@ -190,6 +199,10 @@ function 筛选(query: AuditQuery): SQL[] {
   if (query.to !== undefined) 条件.push(sql`occurred_at < ${query.to}`)
   if (query.action) 条件.push(sql`action = ${query.action}`)
   if (query.result) 条件.push(sql`result = ${query.result}`)
+  // 【保留的定制 · 同步上游时不要丢】028 浏览器写操作审计（T004 / FR-025）：精确过滤，参数化 SQL
+  if (query.actorId) 条件.push(sql`actor_id = ${query.actorId}`)
+  if (query.targetType) 条件.push(sql`target_type = ${query.targetType}`)
+  if (query.targetId) 条件.push(sql`target_id = ${query.targetId}`)
   const 人 = 模糊(query.actor)
   if (人) 条件.push(sql`(actor_name ILIKE ${人} OR actor_police_no ILIKE ${人})`)
   const 关键词 = 模糊(query.q)

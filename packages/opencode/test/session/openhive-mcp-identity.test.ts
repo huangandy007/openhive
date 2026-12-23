@@ -228,7 +228,8 @@ withIdentity.effect("带身份 ⇒ MCP `tools/call` 的 `_meta` 里带上这个�
     expect(identifiedCalls).toHaveLength(1)
     expect(identifiedCalls[0].name).toBe("query")
     expect(identifiedCalls[0].hasMeta).toBe(true)
-    expect(identifiedCalls[0].meta).toEqual({ "openhive/user": ALICE.id })
+    // 028 T005：有身份时 `_meta` 追加发起会话 id（中继会话绑定）；没有身份仍整个键不注入（下方对照组）。
+    expect(identifiedCalls[0].meta).toEqual({ "openhive/user": ALICE.id, "openhive/session": sessionID })
   }),
 )
 
@@ -312,7 +313,7 @@ withIdentityResource.effect("带身份 ⇒ 资源工具 `resources/read` 的第 
     expect(identifiedReads).toHaveLength(1)
     expect(identifiedReads[0].server).toBe("fund")
     expect(identifiedReads[0].uri).toBe("ledger://1")
-    expect(identifiedReads[0].meta).toEqual({ "openhive/user": ALICE.id })
+    expect(identifiedReads[0].meta).toEqual({ "openhive/user": ALICE.id, "openhive/session": sessionID })
   }),
 )
 

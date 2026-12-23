@@ -16,6 +16,9 @@ import { CaseAlertEntryConnected } from "@/project/case-alert-entry-connected"
 // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3 / C-INJ-7）个人记忆提醒横带与接口注入缝。
 import { MemoryAlertBand } from "@/personal-memory/memory-alert-band"
 import type { MemoryApi } from "@/personal-memory/memory-api"
+// 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）右栏「连接本机浏览器」接入引导卡与接口注入缝。
+import { BrowserOnboardingDock } from "@/browser-automation/onboarding-dock"
+import type { BrowserApi, BrowserPairingCode } from "@/browser-automation/browser-api"
 import type { PreferencesApi } from "@/ai-assets/preferences-api"
 import type { MemoryFormScopeOption } from "@/personal-memory/memory-form"
 import { 案件动作列表 } from "@/project/case-actions"
@@ -184,6 +187,10 @@ export function AiSessionSlot(
     enablement?: ProjectEnablement
     /** 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4）个人记忆接口注入缝。 */
     memoryApi?: MemoryApi
+    /** 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）浏览器接入引导接口注入缝。 */
+    browserApi?: BrowserApi
+    /** 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）「下载本机助手」落盘回调（默认同源下载）。 */
+    onDownloadBrowserBridge?: (pairing: BrowserPairingCode) => void | Promise<void>
     /** 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-3）提醒入口 → 「我的记忆 · 待确认」。 */
     onOpenMemoryPending?: () => void
     /** 【保留的定制 · 同步上游时不要丢】（027 T010 / FR-041）生效提示「查看」→ 记忆条目。 */
@@ -251,6 +258,8 @@ export function AiSessionSlot(
                 源={源}
                 enablement={props.enablement}
                 memoryApi={props.memoryApi}
+                browserApi={props.browserApi}
+                onDownloadBrowserBridge={props.onDownloadBrowserBridge}
                 onOpenMemoryPending={props.onOpenMemoryPending}
                 onOpenMemoryEntry={props.onOpenMemoryEntry}
                 memoryScopeOptions={props.memoryScopeOptions}
@@ -276,6 +285,10 @@ function 右栏主体(props: {
   enablement?: ProjectEnablement
   /** 【保留的定制 · 同步上游时不要丢】（027 T010）个人记忆接口注入缝。 */
   memoryApi?: MemoryApi
+  /** 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）浏览器接入引导接口注入缝。 */
+  browserApi?: BrowserApi
+  /** 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）「下载本机助手」落盘回调。 */
+  onDownloadBrowserBridge?: (pairing: BrowserPairingCode) => void | Promise<void>
   /** 【保留的定制 · 同步上游时不要丢】（027 T010）提醒入口 → 待确认区。 */
   onOpenMemoryPending?: () => void
   /** 【保留的定制 · 同步上游时不要丢】（027 T010）生效提示「查看」→ 记忆条目。 */
@@ -600,15 +613,20 @@ function 右栏主体(props: {
           // ⚠️ `sessions` / `permission` / `question` 取自 `态().data`——与右栏消息流**同一份数据**
           // （同一目录的 `DirectorySync.data`），不是另开一路取数。
           dock={
-            <SessionDocks
-              directory={态().directory}
-              sessionID={态().sessionID}
-              sessions={态().data.session}
-              permission={态().data.permission}
-              question={态().data.question}
-              autoResponds={(请求) => permission.autoResponds(请求, 态().directory)}
-              reply={(input) => 态().permissionApi.reply(input)}
-            />
+            <>
+              <SessionDocks
+                directory={态().directory}
+                sessionID={态().sessionID}
+                sessions={态().data.session}
+                permission={态().data.permission}
+                question={态().data.question}
+                autoResponds={(请求) => permission.autoResponds(请求, 态().directory)}
+                reply={(input) => 态().permissionApi.reply(input)}
+              />
+              {/* 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）接入引导卡挂在既有 dock 槽位；
+                  不改 SessionPanel 的 props/布局；自身按 enabled/ready 决定渲染或隐藏。 */}
+              <BrowserOnboardingDock browserApi={props.browserApi} onDownload={props.onDownloadBrowserBridge} />
+            </>
           }
         />
       )}
