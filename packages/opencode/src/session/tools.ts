@@ -7,6 +7,7 @@ import { McpCatalog } from "@/mcp/catalog"
 import { SESSION_META_KEY, userMeta } from "@/mcp/openhive-identity"
 import { Permission } from "@/permission"
 import { 记浏览器写拒绝 } from "@/permission/browser-write-audit"
+import { recordConfirmationAsk, recordConfirmationReject } from "@/server/openhive/browser-metrics"
 import { Tool } from "@/tool/tool"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
@@ -428,17 +429,22 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
         return ctx.ask({ permission: permissionKey, metadata: {}, patterns: ["*"], always: ["*"] })
       }
       if (payload === undefined) return Effect.die(new Error(`写工具缺少规范化 payload：${permissionKey}`))
-      return ctx
-        .ask({
-          permission: permissionKey,
-          metadata: { openhive_browser: payload },
-          patterns: ["*"],
-          always: [],
-        })
+      // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：写工具确认询问/拒绝计数
+      // （仅统计浏览器写工具；读/填与其它 MCP 工具不进入此分支）。
+      return Effect.sync(() => recordConfirmationAsk())
         .pipe(
+          Effect.andThen(
+            ctx.ask({
+              permission: permissionKey,
+              metadata: { openhive_browser: payload },
+              patterns: ["*"],
+              always: [],
+            }),
+          ),
           Effect.catchCause((cause) => {
             if (!(Cause.squash(cause) instanceof PermissionV1.RejectedError)) return Effect.failCause(cause)
             return Effect.gen(function* () {
+              yield* Effect.sync(() => recordConfirmationReject())
               const instance = yield* InstanceRef
               yield* Effect.promise(() =>
                 记浏览器写拒绝({

@@ -763,7 +763,20 @@ describe("T017 tools · BrowserWritePayload 形状校验", () => {
     const driver = new StubDriver([recordsPage()])
     const tools = makeTools(driver)
     const names = Object.keys(tools.handlers())
-    expect(names.sort()).toEqual([...BRIDGE_TOOL_NAMES].sort())
+    const expectedNames = [
+      "open_page",
+      "read_page",
+      "read_table",
+      "fill_field",
+      "click_navigation",
+      "screenshot",
+      "submit_form",
+      "save_record",
+      "delete_record",
+      "click_write_button",
+    ]
+    expect(names.sort()).toEqual([...expectedNames].sort())
+    expect([...BRIDGE_TOOL_NAMES].map(String).sort()).toEqual([...expectedNames].sort())
 
     for (const forbidden of [
       "click",
@@ -775,11 +788,16 @@ describe("T017 tools · BrowserWritePayload 形状校验", () => {
       "write_file",
       "delete_file",
       "open_file",
+      "file_read",
+      "file_write",
       "desktop",
       "mouse_move",
       "keyboard_type",
+      "click_desktop",
+      "screenshot_screen",
       "launch_app",
       "run_program",
+      "system_command",
     ]) {
       expect(names.includes(forbidden)).toBe(false)
       await expectToolError(tools.execute(forbidden, {}), "bad_input")

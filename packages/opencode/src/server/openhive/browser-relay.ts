@@ -35,6 +35,7 @@ import {
   type BrowserBrokerEnvelope,
   type LocalBrokerBridge,
 } from "./browser-broker"
+import { recordForwardedRequest, setOnlineConnections } from "./browser-metrics"
 
 /** 首帧 `auth` 等待上限（contracts/http-api.md §5）。 */
 export const BRIDGE_AUTH_TIMEOUT_MS = 5_000
@@ -467,6 +468,8 @@ export class BrowserHub {
     if (userId === undefined) return
     const previous = this.onlineByUser.get(userId)
     this.onlineByUser.set(userId, connection)
+    // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：在线连接数推送进进程内指标。
+    setOnlineConnections(this.onlineByUser.size)
     if (previous !== undefined && previous !== connection) {
       previous.close(BRIDGE_CLOSE.replaced, "replaced by new connection")
     }
@@ -477,6 +480,8 @@ export class BrowserHub {
     if (connection.userId !== undefined && this.onlineByUser.get(connection.userId) === connection) {
       this.onlineByUser.delete(connection.userId)
     }
+    // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：在线连接数推送进进程内指标。
+    setOnlineConnections(this.onlineByUser.size)
   }
 }
 
@@ -841,7 +846,12 @@ export class BrowserCallDispatcher {
         args: envelope.args,
         timeoutMs: envelope.timeoutMs,
       })
-      if (!sent) pending.resolve(browserFailure("bridge_offline"))
+      if (!sent) {
+        pending.resolve(browserFailure("bridge_offline"))
+        return
+      }
+      // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：成功转发给桥的请求量计数。
+      recordForwardedRequest()
     })
   }
 

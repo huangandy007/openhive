@@ -46,6 +46,7 @@ import { Session } from "@/session/session"
 import { MessageID, SessionID } from "@/session/schema"
 import { SessionProcessor } from "@/session/processor"
 import { SessionTools } from "@/session/tools"
+import { snapshotBrowserMetrics } from "@/server/openhive/browser-metrics"
 import { ToolRegistry } from "@/tool/registry"
 import { Truncate } from "@/tool/truncate"
 import { testEffect } from "../lib/effect"
@@ -473,6 +474,38 @@ describe("028 T005 内核写门禁", () => {
           expect(secondPending[0].permission).toBe(WRITE_KEY)
           yield* permission.reply({ requestID: secondPending[0].id, reply: "reject" })
           yield* Fiber.await(secondFiber)
+        }),
+        directory,
+      )
+    },
+  )
+
+  it.live(
+    "FR-028 写工具确认询问/拒绝计数：两次询问一次拒绝，拒绝率可由指标快照导出",
+    () => {
+      const sessionID = SessionID.make("ses_t005_metrics")
+      const directory = instanceDir()
+      useTools([{ key: WRITE_KEY, name: "submit_form" }])
+      return withIdentity(
+        Effect.gen(function* () {
+          const permission = yield* Permission.Service
+          const before = snapshotBrowserMetrics()
+
+          const first = yield* startTool(sessionID, WRITE_KEY, basePayload)
+          const firstPending = yield* waitPending(permission)
+          yield* permission.reply({ requestID: firstPending[0].id, reply: "once" })
+          yield* Fiber.await(first)
+
+          const second = yield* startTool(sessionID, WRITE_KEY, basePayload)
+          const secondPending = yield* waitPending(permission)
+          yield* permission.reply({ requestID: secondPending[0].id, reply: "reject" })
+          yield* Fiber.await(second)
+
+          const after = snapshotBrowserMetrics()
+          expect(after.confirmationAsks - before.confirmationAsks).toBe(2)
+          expect(after.confirmationRejects - before.confirmationRejects).toBe(1)
+          expect(after.confirmationAsks).toBeGreaterThan(0)
+          expect(after.confirmationRejectRate).toBe(after.confirmationRejects / after.confirmationAsks)
         }),
         directory,
       )

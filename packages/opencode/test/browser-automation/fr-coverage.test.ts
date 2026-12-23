@@ -47,13 +47,24 @@ const OWNED_TEST_FILES = [
 
 const REQUIRED_FRS = Array.from({ length: 28 }, (_, index) => `FR-${String(index + 1).padStart(3, "0")}`)
 
-/** `test("title"` / `it.live("title"` / `test.effect(...)` 等定义标题（单引号/双引号/反引号静态串）。 */
-const TITLE_RE = /\b(?:test|it)(?:\.[a-zA-Z]+)?\s*\(\s*(["'`])((?:\\.|(?!\1)[^\\])*)\1/g
+/** `test("title"` / `it.live("title"` 等定义标题（单引号/双引号/反引号静态串；行首锚定，避开注释里的示例）。 */
+const TITLE_RE = /^[ \t]*(?:test|it)(?:\.[a-zA-Z]+)?\s*\(\s*(["'`])((?:\\.|(?!\1)[^\\])*)\1/gm
+
+/** 去行注释/块注释行，避免注释里的 `test("FR-...")` 冒充覆盖定义。 */
+function stripCommentLines(source: string): string {
+  return source
+    .split(/\r?\n/)
+    .filter((line) => {
+      const trimmed = line.trimStart()
+      return !(trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*"))
+    })
+    .join("\n")
+}
 
 function collectCoverage(): Map<string, string[]> {
   const coverage = new Map<string, string[]>()
   for (const relativePath of OWNED_TEST_FILES) {
-    const source = readFileSync(resolve(REPO_ROOT, relativePath), "utf8")
+    const source = stripCommentLines(readFileSync(resolve(REPO_ROOT, relativePath), "utf8"))
     for (const match of source.matchAll(TITLE_RE)) {
       const title = match[2] ?? ""
       for (const hit of title.matchAll(/\bFR-(\d{3})\b/g)) {

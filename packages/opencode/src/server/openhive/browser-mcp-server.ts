@@ -19,6 +19,7 @@ import {
 } from "@opencode-ai/auth/browser-automation"
 import { SESSION_META_KEY } from "../../mcp/openhive-identity"
 import type { BrowserWriteAuditRecord, BrowserWriteAuditSink } from "./browser-audit"
+import { recordSnapshotBytes, recordTaskStep } from "./browser-metrics"
 import { getSiteSkill, listSystems } from "./browser-site-skill"
 import {
   BRIDGE_READ_TIMEOUT_MS,
@@ -780,10 +781,14 @@ function buildSuccessResult(
       const url = boundText(pickOuterText(data.url, data.snapshot.url), caps.urlBytes)
       const title = boundText(pickOuterText(data.title, data.snapshot.title), caps.titleBytes)
       const snapshot = trimSnapshot(data.snapshot, maxBytes, openPageWrapperOverhead(url, title))
+      // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：单次快照字节计数。
+      recordSnapshotBytes(snapshot.bytes)
       return textResult({ ok: true, url, title, snapshot })
     }
     case "read_page": {
       const snapshot = trimSnapshot(data, maxBytes, READ_PAGE_WRAPPER_OVERHEAD)
+      // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：单次快照字节计数。
+      recordSnapshotBytes(snapshot.bytes)
       return textResult({ ok: true, ...snapshot })
     }
     case "read_table": {
@@ -834,6 +839,8 @@ function buildSuccessResult(
       const record = isRecord(data) ? data : {}
       if (record.snapshot === undefined || record.snapshot === null) return textResult({ ok: true })
       const snapshot = trimSnapshot(record.snapshot, maxBytes, CLICK_NAVIGATION_WRAPPER_OVERHEAD)
+      // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：单次快照字节计数。
+      recordSnapshotBytes(snapshot.bytes)
       return textResult({ ok: true, snapshot })
     }
     case "screenshot": {
@@ -944,6 +951,8 @@ function buildWriteSuccessResult(data: unknown, maxBytes: number): CallToolResul
     return textResult({ ok: true, verification: withoutSnapshot })
   }
   const snapshot = trimSnapshot(data.snapshot, maxBytes, overhead)
+  // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：单次快照字节计数。
+  recordSnapshotBytes(snapshot.bytes)
   return textResult({ ok: true, verification: fitted, snapshot })
 }
 
@@ -1052,6 +1061,8 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const toolName = request.params.name
+    // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：工具执行步数与单步耗时计量起点。
+    const startedAt = performance.now()
     try {
       // ① 身份门：复用案件 MCP 的 `解析调用身份`（用户 + 目录必须在本人沙箱内）。
       let identity: { userId: string; projectId: string }
@@ -1147,6 +1158,12 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
     } catch (error) {
       if (error instanceof BrowserToolFailure) return failureResult(error.code, error.message)
       return failureResult("browser_unavailable", "浏览器中继工具执行失败")
+    } finally {
+      // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：仅已知浏览器工具的调用计入任务步数
+      // （未知工具/身份门失败不算一次工具执行）。
+      if (isWriteMcpTool(toolName) || isReadFillMcpTool(toolName)) {
+        recordTaskStep(performance.now() - startedAt)
+      }
     }
   })
 
