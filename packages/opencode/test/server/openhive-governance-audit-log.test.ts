@@ -353,3 +353,65 @@ describe("T010b · 分页", () => {
     }),
   )
 })
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】028 · 浏览器写操作审计查询（T004 / FR-025）。
+ *
+ * 夹具用 2001 年的时间戳：不在默认近 7 天窗口内，也不落入前文 8~9 天的窗口，
+ * 因此不扰动既有断言的 total。
+ */
+describe("T004 / FR-025 · 浏览器写操作审计查询", () => {
+  const 甲 = "u-浏览器-route-甲"
+  const 系统 = "sys-route-1"
+  const 起 = 1_000_000_000
+
+  beforeAll(async () => {
+    if (!pg) throw new Error("真库没起来")
+    const 三行 = [
+      { result: "ok" as const, occurredAt: 起 + 30 },
+      { result: "failed" as const, occurredAt: 起 + 20 },
+      { result: "denied" as const, occurredAt: 起 + 10 },
+    ]
+    for (const row of 三行) {
+      await Audit.recordAuditEvent(pg.db, {
+        actorId: 甲,
+        actorName: "浏览器甲",
+        actorPoliceNo: "990201",
+        board: "browser-automation",
+        action: "browser.write",
+        targetType: "browser_system",
+        targetId: 系统,
+        result: row.result,
+        detail: { object: "表单", operation: "submit_form" },
+        occurredAt: row.occurredAt,
+      })
+    }
+    // 三个诱饵分别只差一个维度，保证任一参数未透传都会多命中一行。
+    await Audit.recordAuditEvent(pg.db, { actorId: "u-浏览器-route-乙", actorName: "浏览器乙", actorPoliceNo: "990202", board: "browser-automation", action: "browser.write", targetType: "browser_system", targetId: 系统, result: "ok", detail: {}, occurredAt: 起 + 40 })
+    await Audit.recordAuditEvent(pg.db, { actorId: 甲, actorName: "浏览器甲", actorPoliceNo: "990201", board: "browser-automation", action: "browser.write", targetType: "user", targetId: 系统, result: "ok", detail: {}, occurredAt: 起 + 41 })
+    await Audit.recordAuditEvent(pg.db, { actorId: 甲, actorName: "浏览器甲", actorPoliceNo: "990201", board: "browser-automation", action: "browser.write", targetType: "browser_system", targetId: "sys-route-2", result: "ok", detail: {}, occurredAt: 起 + 42 })
+  })
+
+  it.live("FR-025 透传 action=browser.write 与 actorId / targetType / targetId 精确过滤", () =>
+    Effect.gen(function* () {
+      const query =
+        `?from=${起}&to=${起 + 100}` +
+        `&action=browser.write&actorId=${encodeURIComponent(甲)}` +
+        `&targetType=browser_system&targetId=${encodeURIComponent(系统)}`
+      const response = yield* 读(ADMIN, query)
+      expect(response.status).toBe(200)
+      const body = yield* 页(response)
+      expect(body.total).toBe(3)
+      expect(body.items.map((row) => row.result)).toEqual(["ok", "failed", "denied"])
+      expect(
+        body.items.every(
+          (row) =>
+            row.actor_id === 甲 &&
+            row.action === "browser.write" &&
+            row.target_type === "browser_system" &&
+            row.target_id === 系统,
+        ),
+      ).toBe(true)
+    }),
+  )
+})

@@ -4,6 +4,7 @@ export * as OpenhiveGovernanceAudit from "./governance-audit"
  * 010 T010b · **审计日志检索**的 HTTP 出口（FR-009 / DESIGN §4.11.7）。
  *
  * 一条只读出口：`GET /openhive/governance/audit-log?from=&to=&actor=&action=&result=&q=&page=&pageSize=`。
+ * 【保留的定制 · 同步上游时不要丢】028 追加精确过滤参数 `actorId` / `targetType` / `targetId`（T004 / FR-025）。
  * 存储与筛选条件全在 `@opencode-ai/auth/audit`（T010a），本文件只做身份、授权、参数收窄。
  *
  * ## 为什么这条出口自己不审计
@@ -155,6 +156,10 @@ function handleList(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
         actor: 文本(params.get("actor")),
         action,
         result,
+        // 【保留的定制 · 同步上游时不要丢】028 浏览器写操作审计（T004 / FR-025）：透传精确过滤参数
+        actorId: 文本(params.get("actorId")),
+        targetType: 文本(params.get("targetType")),
+        targetId: 文本(params.get("targetId")),
         q: 文本(params.get("q")),
         page: page ?? undefined,
         pageSize: pageSize ?? undefined,

@@ -70,6 +70,61 @@ describe("personal_memory 审计动作闭集", () => {
   })
 })
 
+/**
+ * 【保留的定制 · 同步上游时不要丢】028 · 浏览器写操作审计（T004 / FR-025）。
+ */
+describe("FR-025 浏览器写操作审计", () => {
+  const 甲 = "u-浏览器-甲"
+  const 系统 = "sys-一"
+
+  beforeAll(async () => {
+    const 三行 = [
+      { result: "ok" as const, occurredAt: 5_000_030, detail: { object: "表单", operation: "submit_form" } },
+      { result: "failed" as const, occurredAt: 5_000_020, detail: { object: "表单", operation: "submit_form", code: "submit_failed" } },
+      { result: "denied" as const, occurredAt: 5_000_010, detail: { object: "表单", operation: "delete_record" } },
+    ]
+    for (const row of 三行) {
+      await recordAuditEvent(
+        pg.db,
+        一条({
+          actorId: 甲,
+          actorName: "浏览器甲",
+          actorPoliceNo: "990101",
+          board: "browser-automation",
+          action: "browser.write",
+          targetType: "browser_system",
+          targetId: 系统,
+          result: row.result,
+          detail: row.detail,
+          occurredAt: row.occurredAt,
+        }),
+      )
+    }
+    // 三个诱饵分别只差一个维度：换用户 / 换目标类型 / 换目标系统。
+    // 任一过滤条件被移除，都会多命中一条 ⇒ 用例红。
+    await recordAuditEvent(pg.db, 一条({ actorId: "u-浏览器-乙", actorName: "浏览器乙", actorPoliceNo: "990102", board: "browser-automation", action: "browser.write", targetType: "browser_system", targetId: 系统, result: "ok", occurredAt: 5_000_040 }))
+    await recordAuditEvent(pg.db, 一条({ actorId: 甲, actorName: "浏览器甲", actorPoliceNo: "990101", board: "browser-automation", action: "browser.write", targetType: "user", targetId: 系统, result: "ok", occurredAt: 5_000_041 }))
+    await recordAuditEvent(pg.db, 一条({ actorId: 甲, actorName: "浏览器甲", actorPoliceNo: "990101", board: "browser-automation", action: "browser.write", targetType: "browser_system", targetId: "sys-二", result: "ok", occurredAt: 5_000_042 }))
+  })
+
+  test("AUDIT_ACTIONS 含 browser.write", () => {
+    expect(AUDIT_ACTIONS as readonly string[]).toContain("browser.write")
+  })
+
+  test("FR-025 按 actorId + targetType + targetId 精确过滤取到三行，其他用户/系统不命中", async () => {
+    const 命中 = await listAuditEvents(pg.db, { actorId: 甲, targetType: "browser_system", targetId: 系统 })
+    expect(命中.total).toBe(3)
+    expect(命中.items.map((row) => row.result)).toEqual(["ok", "failed", "denied"])
+    expect(命中.items.every((row) => row.actor_id === 甲 && row.target_type === "browser_system" && row.target_id === 系统)).toBe(true)
+  })
+
+  test("FR-025 三个新过滤条件是精确相等，子串不命中", async () => {
+    expect((await listAuditEvents(pg.db, { actorId: "u-浏览器", targetType: "browser_system", targetId: 系统 })).total).toBe(0)
+    expect((await listAuditEvents(pg.db, { actorId: 甲, targetType: "browser", targetId: 系统 })).total).toBe(0)
+    expect((await listAuditEvents(pg.db, { actorId: 甲, targetType: "browser_system", targetId: "sys-" })).total).toBe(0)
+  })
+})
+
 describe("写", () => {
   test("全列逐字往返：detail 是对象、id / occurred_at 是 number（秒）", async () => {
     await recordAuditEvent(pg.db, 一条({ detail: { policeNo: "930012", name: "乙民警" } }))
