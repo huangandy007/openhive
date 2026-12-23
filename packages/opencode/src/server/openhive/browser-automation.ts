@@ -257,7 +257,11 @@ function handleDownload(request: HttpServerRequest.HttpServerRequest, deps: Deps
       error instanceof Error ? error : new Error(String(error)),
     ).pipe(
       Stream.map((chunk) => new Uint8Array(chunk)),
-      Stream.catchCause(() => Stream.empty),
+      Stream.catchCause(() => {
+        // fix wave2：已进入 200 流式响应后无法改状态码；至少显式记录流中断（不含路径/token）。
+        console.warn("[openhive-browser] 助手二进制下载流中断", { reason: "stream_error" })
+        return Stream.empty
+      }),
     )
     const originCode = encodeOriginForFilename(bridgeServerOrigin(request))
     return HttpServerResponse.stream(body, {
@@ -290,7 +294,11 @@ function handlePair(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
     const terminalName = typeof raw.terminalName === "string" ? raw.terminalName : undefined
     // 先校验并消费一次性码（同步置位），再进存储的事务；复用/过期/不存在同一 401。
     const claimed = deps.pairing.consume(code, { now: nowSeconds() })
-    if (claimed === null) return fail(401, "pairing_invalid", "配对码无效或已过期")
+    if (claimed === null) {
+      // fix wave2：失败尝试留安全结构化日志（不回显配对码/token/终端名）。
+      console.warn("[openhive-browser] 配对失败", { event: "browser.pair.rejected", reason: "pairing_invalid" })
+      return fail(401, "pairing_invalid", "配对码无效或已过期")
+    }
 
     const paired = yield* Effect.promise(() =>
       pairBrowserBridge(deps.pg(), {
@@ -299,12 +307,17 @@ function handlePair(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
         code,
       }),
     ).pipe(
-      Effect.match({
+      // DB/事务失败可能是 defect（promise rejection），统一按配对失败返回结构化 500，不泄漏内部错误。
+      Effect.matchCause({
         onFailure: () => null,
         onSuccess: (value) => value,
       }),
     )
-    if (paired === null) return fail(500, "pair_failed", "配对失败，请重试")
+    if (paired === null) {
+      // fix wave2：单事务失败时回滚本次消费，让用户可直接重试同一配对码（不被迫重新生成）。
+      if (claimed.consumedAt !== null) deps.pairing.release(code, claimed.consumedAt)
+      return fail(500, "pair_failed", "配对失败，请重试")
+    }
 
     // 重配对会撤销该用户旧绑定：旧桥若仍在线，立即以 4401 关闭并清出在线表，
     // 避免 `getOnline/send` 继续路由到已撤销绑定的旧连接。

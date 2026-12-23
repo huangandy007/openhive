@@ -27,6 +27,24 @@ export type BrokerMode = typeof BROKER_LOCAL | typeof BROKER_PG
 export const BROWSER_BROKER_CHANNEL = "openhive_browser_relay"
 /** 单条通知载荷上限（PostgreSQL NOTIFY 8000 字节硬上限）。 */
 export const BROKER_PAYLOAD_MAX_BYTES = 8000
+/**
+ * 【保留的定制 · 同步上游时不要丢】028 fix wave2（FR-027）：大载荷分片传输上限。
+ *
+ * PostgreSQL NOTIFY 单条硬上限 8000 字节，而快照上限 32KiB、截图默认 4MiB（base64 后约 5.6MiB），
+ * 直接 `notify` 会超限失败/超时。超过单条上限的通知拆成多片（每片仍是合法 PG 通知），对端按
+ * transferId 重组；整条通知（JSON UTF-8）不超过 8MiB，避免无界内存/CPU 占用。
+ */
+export const BROKER_TRANSFER_MAX_BYTES = 8 * 1024 * 1024
+/** 单片原始数据上限（base64url 后 + 分片头仍 ≤ 8000 字节）。 */
+export const BROKER_CHUNK_MAX_DATA_BYTES = 5500
+/** 单次传输最大分片数（8MiB / 5500 ≈ 1525，留余量）。 */
+export const BROKER_MAX_TRANSFER_CHUNKS = 4096
+/** 同时存在的半成品传输上限（防分片洪泛占用内存）。 */
+export const BROKER_MAX_PENDING_TRANSFERS = 64
+/** 半成品传输超过该时间未收齐即丢弃（毫秒）；测试可注入更短值。 */
+export const BROKER_TRANSFER_TIMEOUT_MS = 10_000
+/** 分片消息头标记。 */
+export const BROKER_CHUNK_MARKER = "__openhive_broker_chunk"
 
 /** broker 选择：缺省/非法一律 `local`（fail-safe）；仅精确 `pg` 启用 PG 通知。 */
 export function brokerModeOf(env: Record<string, string | undefined> = process.env): BrokerMode {
@@ -157,7 +175,7 @@ function isOutcome(value: unknown): value is BrowserCallOutcome {
 }
 
 /** 编码 PG 通知载荷：必需字段非空、可选 envelope/outcome 合法、UTF-8 ≤ 8000 字节。 */
-export function encodePgBrokerPayload(notification: PgBrokerNotification): string {
+function serializePgBrokerNotification(notification: PgBrokerNotification): string {
   if (notification.kind !== "dispatch" && notification.kind !== "result") {
     throw new BrowserBrokerPayloadError("通知 kind 必须是 dispatch 或 result")
   }
@@ -185,7 +203,11 @@ export function encodePgBrokerPayload(notification: PgBrokerNotification): strin
     ...(envelope === undefined ? {} : { envelope }),
     ...(outcome === undefined ? {} : { outcome }),
   }
-  const text = JSON.stringify(body)
+  return JSON.stringify(body)
+}
+
+export function encodePgBrokerPayload(notification: PgBrokerNotification): string {
+  const text = serializePgBrokerNotification(notification)
   const bytes = Buffer.byteLength(text, "utf8")
   if (bytes > BROKER_PAYLOAD_MAX_BYTES) {
     throw new BrowserBrokerPayloadError(
@@ -195,10 +217,111 @@ export function encodePgBrokerPayload(notification: PgBrokerNotification): strin
   return text
 }
 
-/** 解码并校验 PG 通知载荷；畸形/缺字段/超限一律返回 `null`（不抛）。 */
-export function decodePgBrokerPayload(text: string): PgBrokerNotification | null {
+export interface PgBrokerChunkMessage {
+  readonly transferId: string
+  readonly seq: number
+  readonly total: number
+  readonly data: string
+}
+
+/** 解析一条分片消息；非分片/畸形/超单条上限返回 `null`。 */
+export function parsePgBrokerChunkMessage(text: string): PgBrokerChunkMessage | null {
   if (typeof text !== "string") return null
   if (Buffer.byteLength(text, "utf8") > BROKER_PAYLOAD_MAX_BYTES) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!isRecord(parsed)) return null
+  if (parsed[BROKER_CHUNK_MARKER] !== 1) return null
+  const transferId = nonEmptyString(parsed.transferId)
+  if (transferId === null || transferId.length > 128) return null
+  const seq = parsed.seq
+  const total = parsed.total
+  if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 0) return null
+  if (typeof total !== "number" || !Number.isInteger(total) || total < 1) return null
+  if (total > BROKER_MAX_TRANSFER_CHUNKS || seq >= total) return null
+  const data = parsed.data
+  if (typeof data !== "string" || !/^[A-Za-z0-9_-]*$/.test(data)) return null
+  if (Buffer.from(data, "base64url").length > BROKER_CHUNK_MAX_DATA_BYTES) return null
+  return { transferId, seq, total, data }
+}
+
+/**
+ * 编码为一条或多条 PG 通知：≤8000 字节保持原样单条（兼容既有）；超过则按 5500 字节原始数据
+ * 切片 + base64url + 分片头，每片 ≤8000 字节。整条通知超过 `BROKER_TRANSFER_MAX_BYTES` 抛错。
+ */
+export function encodePgBrokerTransport(notification: PgBrokerNotification): string[] {
+  const text = serializePgBrokerNotification(notification)
+  const bytes = Buffer.byteLength(text, "utf8")
+  if (bytes > BROKER_TRANSFER_MAX_BYTES) {
+    throw new BrowserBrokerPayloadError(
+      `通知载荷 ${bytes} 字节超过传输上限 ${BROKER_TRANSFER_MAX_BYTES} 字节`,
+    )
+  }
+  if (bytes <= BROKER_PAYLOAD_MAX_BYTES) return [text]
+  const raw = Buffer.from(text, "utf8")
+  const total = Math.ceil(raw.length / BROKER_CHUNK_MAX_DATA_BYTES)
+  if (total > BROKER_MAX_TRANSFER_CHUNKS) {
+    throw new BrowserBrokerPayloadError(`通知分片数 ${total} 超过上限 ${BROKER_MAX_TRANSFER_CHUNKS}`)
+  }
+  const transferId = randomBytes(12).toString("hex")
+  const messages: string[] = []
+  for (let seq = 0; seq < total; seq += 1) {
+    const start = seq * BROKER_CHUNK_MAX_DATA_BYTES
+    const slice = raw.subarray(start, Math.min(raw.length, start + BROKER_CHUNK_MAX_DATA_BYTES))
+    const message = JSON.stringify({
+      [BROKER_CHUNK_MARKER]: 1,
+      transferId,
+      seq,
+      total,
+      data: slice.toString("base64url"),
+    })
+    if (Buffer.byteLength(message, "utf8") > BROKER_PAYLOAD_MAX_BYTES) {
+      throw new BrowserBrokerPayloadError("分片消息超过单条 PG 通知上限")
+    }
+    messages.push(message)
+  }
+  return messages
+}
+
+/** 无状态重组一组分片（测试/工具用）；不完整/不一致/超限返回 `null`。 */
+export function decodePgBrokerTransportChunks(messages: readonly string[]): PgBrokerNotification | null {
+  if (messages.length === 0) return null
+  const chunks: PgBrokerChunkMessage[] = []
+  let transferId: string | undefined
+  let total: number | undefined
+  for (const message of messages) {
+    const chunk = parsePgBrokerChunkMessage(message)
+    if (chunk === null) return null
+    if (transferId === undefined) {
+      transferId = chunk.transferId
+      total = chunk.total
+    }
+    if (chunk.transferId !== transferId || chunk.total !== total) return null
+    chunks.push(chunk)
+  }
+  if (total === undefined || chunks.length !== total) return null
+  const parts = new Array<Buffer | undefined>(total)
+  let bytes = 0
+  for (const chunk of chunks) {
+    if (parts[chunk.seq] !== undefined) return null
+    const part = Buffer.from(chunk.data, "base64url")
+    if (part.length > BROKER_CHUNK_MAX_DATA_BYTES) return null
+    bytes += part.length
+    if (bytes > BROKER_TRANSFER_MAX_BYTES) return null
+    parts[chunk.seq] = part
+  }
+  if (parts.some((part) => part === undefined)) return null
+  const text = Buffer.concat(parts as Buffer[]).toString("utf8")
+  return decodePgBrokerPayloadUnbounded(text)
+}
+
+function decodePgBrokerPayloadUnbounded(text: string): PgBrokerNotification | null {
+  if (typeof text !== "string") return null
+  if (Buffer.byteLength(text, "utf8") > BROKER_TRANSFER_MAX_BYTES) return null
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
@@ -233,6 +356,13 @@ export function decodePgBrokerPayload(text: string): PgBrokerNotification | null
   }
 }
 
+/** 解码并校验 PG 通知载荷；畸形/缺字段/超单条上限一律返回 `null`（不抛）。 */
+export function decodePgBrokerPayload(text: string): PgBrokerNotification | null {
+  if (typeof text !== "string") return null
+  if (Buffer.byteLength(text, "utf8") > BROKER_PAYLOAD_MAX_BYTES) return null
+  return decodePgBrokerPayloadUnbounded(text)
+}
+
 function unref(timer: { unref?: () => void }) {
   timer.unref?.()
 }
@@ -248,12 +378,21 @@ export interface PgNotifyBrokerOptions {
    * 真正派发时才开始（与本地语义一致，排队超时由 owner 以 `session_busy` 返回）。
    */
   readonly queueTimeoutMs?: number
+  /** 大载荷分片重组超时（毫秒；缺省 10s，测试可注入更短值）。 */
+  readonly transferTimeoutMs?: number
 }
 
 interface PendingRemote {
   readonly userId: string
   readonly resolve: (outcome: BrowserCallOutcome) => void
   readonly reject: (error: Error) => void
+  readonly timer: ReturnType<typeof setTimeout>
+}
+
+interface PendingTransfer {
+  readonly total: number
+  readonly parts: Map<number, Buffer>
+  bytes: number
   readonly timer: ReturnType<typeof setTimeout>
 }
 
@@ -273,10 +412,12 @@ export class PgNotifyBroker implements BrowserBroker {
   private readonly channel: string
   private readonly connectDb: (env: Record<string, string | undefined>) => PgNotifyClient
   private readonly queueWaitAllowanceMs: number
+  private readonly transferTimeoutMs: number
   private db: PgNotifyClient | undefined
   private listening: Promise<void> | undefined
   private subscription: { unlisten(): Promise<void> } | undefined
   private readonly pending = new Map<string, PendingRemote>()
+  private readonly transfers = new Map<string, PendingTransfer>()
 
   constructor(options: PgNotifyBrokerOptions) {
     this.env = options.env ?? process.env
@@ -287,6 +428,16 @@ export class PgNotifyBroker implements BrowserBroker {
     const queueWait = options.queueTimeoutMs
     this.queueWaitAllowanceMs =
       queueWait !== undefined && Number.isFinite(queueWait) && queueWait > 0 ? Math.floor(queueWait) : 0
+    const transferTimeout = options.transferTimeoutMs
+    this.transferTimeoutMs =
+      transferTimeout !== undefined && Number.isFinite(transferTimeout) && transferTimeout > 0
+        ? Math.floor(transferTimeout)
+        : BROKER_TRANSFER_TIMEOUT_MS
+  }
+
+  /** 当前未收齐的分片传输数（测试/诊断用）。 */
+  pendingTransferCount(): number {
+    return this.transfers.size
   }
 
   private client(): PgNotifyClient {
@@ -302,7 +453,7 @@ export class PgNotifyBroker implements BrowserBroker {
     if (this.listening !== undefined) return this.listening
     this.listening = (async () => {
       const subscription = await this.client().$client.listen(this.channel, (payload) =>
-        this.handleNotification(payload),
+        this.handleRawNotification(payload),
       )
       this.subscription = subscription
     })().catch((error: unknown) => {
@@ -313,8 +464,12 @@ export class PgNotifyBroker implements BrowserBroker {
   }
 
   async publish(notification: PgBrokerNotification): Promise<void> {
-    const payload = encodePgBrokerPayload(notification)
-    await this.client().$client.notify(this.channel, payload)
+    // 【保留的定制 · 同步上游时不要丢】028 fix wave2（FR-027）：>8000 字节拆片发送；
+    // 任一分片发送失败都向上抛（dispatch 立即失败，不落到超时）。
+    const messages = encodePgBrokerTransport(notification)
+    for (const message of messages) {
+      await this.client().$client.notify(this.channel, message)
+    }
   }
 
   async dispatch(userId: string, envelope: BrowserBrokerEnvelope): Promise<BrowserCallOutcome> {
@@ -349,9 +504,61 @@ export class PgNotifyBroker implements BrowserBroker {
     })
   }
 
-  private handleNotification(raw: string): void {
+  private handleRawNotification(raw: string): void {
+    const chunk = parsePgBrokerChunkMessage(raw)
+    if (chunk !== null) {
+      this.acceptChunk(chunk)
+      return
+    }
     const notification = decodePgBrokerPayload(raw)
     if (notification === null) return
+    this.handleNotification(notification)
+  }
+
+  private acceptChunk(chunk: PgBrokerChunkMessage): void {
+    let pending = this.transfers.get(chunk.transferId)
+    if (pending === undefined) {
+      if (this.transfers.size >= BROKER_MAX_PENDING_TRANSFERS) return
+      const timer = setTimeout(() => {
+        this.transfers.delete(chunk.transferId)
+      }, this.transferTimeoutMs)
+      unref(timer)
+      pending = { total: chunk.total, parts: new Map<number, Buffer>(), bytes: 0, timer }
+      this.transfers.set(chunk.transferId, pending)
+    }
+    if (pending.total !== chunk.total) {
+      this.discardTransfer(chunk.transferId)
+      return
+    }
+    if (pending.parts.has(chunk.seq)) return
+    const part = Buffer.from(chunk.data, "base64url")
+    if (part.length > BROKER_CHUNK_MAX_DATA_BYTES || pending.bytes + part.length > BROKER_TRANSFER_MAX_BYTES) {
+      this.discardTransfer(chunk.transferId)
+      return
+    }
+    pending.parts.set(chunk.seq, part)
+    pending.bytes += part.length
+    if (pending.parts.size < pending.total) return
+    clearTimeout(pending.timer)
+    this.transfers.delete(chunk.transferId)
+    const ordered: Buffer[] = []
+    for (let seq = 0; seq < pending.total; seq += 1) {
+      const piece = pending.parts.get(seq)
+      if (piece === undefined) return
+      ordered.push(piece)
+    }
+    const notification = decodePgBrokerPayloadUnbounded(Buffer.concat(ordered).toString("utf8"))
+    if (notification !== null) this.handleNotification(notification)
+  }
+
+  private discardTransfer(transferId: string): void {
+    const pending = this.transfers.get(transferId)
+    if (pending === undefined) return
+    clearTimeout(pending.timer)
+    this.transfers.delete(transferId)
+  }
+
+  private handleNotification(notification: PgBrokerNotification): void {
     if (notification.kind === "result") {
       const pending = this.pending.get(notification.requestId)
       if (pending === undefined || notification.outcome === undefined) return
@@ -377,7 +584,13 @@ export class PgNotifyBroker implements BrowserBroker {
           outcome,
         }),
       )
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        // 结果广播失败不能静默吞掉：显式记录（调用方仍会按自己的超时结算，不伪造成功）。
+        console.warn("[openhive-browser-broker] 远端结果广播失败", {
+          requestId: notification.requestId,
+          error: error instanceof Error ? error.name : typeof error,
+        })
+      })
   }
 
   async close(): Promise<void> {
@@ -386,6 +599,8 @@ export class PgNotifyBroker implements BrowserBroker {
       pending.reject(new BrowserBrokerError("bridge_offline"))
     }
     this.pending.clear()
+    for (const transfer of this.transfers.values()) clearTimeout(transfer.timer)
+    this.transfers.clear()
     if (this.listening !== undefined) {
       try {
         await this.listening

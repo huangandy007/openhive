@@ -245,9 +245,24 @@ describe("028 T006 · 浏览器自动化配对接入 HTTP 流程", () => {
         message: "配对码无效或已过期",
       })
 
-      const unknown = yield* 配对("NOPE0000")
-      expect(unknown.status).toBe(401)
-      expect((yield* 读回<{ code: string }>(unknown)).code).toBe("pairing_invalid")
+      const warns: unknown[][] = []
+      const originalWarn = console.warn
+      console.warn = (...args: unknown[]) => {
+        warns.push(args)
+      }
+      let unknownCode = ""
+      try {
+        const unknown = yield* 配对("NOPE0000")
+        expect(unknown.status).toBe(401)
+        unknownCode = (yield* 读回<{ code: string }>(unknown)).code
+      } finally {
+        console.warn = originalWarn
+      }
+      expect(unknownCode).toBe("pairing_invalid")
+      // fix wave2：失败尝试留安全日志，不泄露配对码。
+      const rejected = warns.find((args) => (args[1] as { event?: string } | undefined)?.event === "browser.pair.rejected")
+      expect((rejected?.[1] as { reason?: string } | undefined)?.reason).toBe("pairing_invalid")
+      expect(JSON.stringify(warns).includes("NOPE0000")).toBe(false)
 
       const bad = yield* 发JSON(null, 路径.pair, "POST", { terminalName: "缺码" })
       expect(bad.status).toBe(400)
@@ -400,6 +415,34 @@ describe("028 T006 · 浏览器自动化配对接入 HTTP 流程", () => {
       // 已登录用户访问正常。
       const loggedIn = yield* 发(癸, 路径.status)
       expect(loggedIn.status).toBe(200)
+    }),
+  )
+
+  it("FR-019/fix wave2 配对持久化失败回滚一次性消费：同一配对码可重试（500 pair_failed 而非 401 pairing_invalid）", () =>
+    Effect.gen(function* () {
+      const created = yield* 生成配对码(壬)
+      // 暂时移除用户行，让 pairBrowserBridge 的事务因外键失败（模拟 DB 写失败）。
+      yield* Effect.promise(() =>
+        pg!.db.execute(sql`delete from auth.user where id = ${壬.id}`),
+      )
+      const failed = yield* 配对(created.code)
+      expect(failed.status).toBe(500)
+      expect(yield* 读回<{ ok: boolean; code: string }>(failed)).toMatchObject({ ok: false, code: "pair_failed" })
+
+      // 消费已回滚：重试同一码仍走到持久化失败（500），而不是被当成已消费 401。
+      const retried = yield* 配对(created.code)
+      expect(retried.status).toBe(500)
+      expect((yield* 读回<{ code: string }>(retried)).code).toBe("pair_failed")
+
+      yield* Effect.promise(() =>
+        pg!.db.execute(sql`
+          insert into auth.user (id, police_no, name, id_card, phone, org, dept, section, status, is_admin, password_hash, created_at)
+          values (${壬.id}, ${壬.policeNo}, ${壬.name}, 'x', 'x', '基座单位', '经侦支队', '基座科室', 1, 0, 'h', 0)
+        `),
+      )
+      const succeeded = yield* 配对(created.code)
+      expect(succeeded.status).toBe(200)
+      expect((yield* 读回<{ ok: boolean; token: string }>(succeeded)).ok).toBe(true)
     }),
   )
 })

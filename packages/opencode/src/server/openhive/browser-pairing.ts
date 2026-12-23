@@ -108,6 +108,17 @@ export class BrowserPairingStore {
     return record
   }
 
+  /**
+   * 回滚一次因持久化失败而未完成的消费（fix wave2）：仅当该码仍是同一记录且 `consumedAt` 等于
+   * 本次消费时间时恢复为未消费，避免用户被迫重新生成配对码；已被新码覆盖/已再次消费则不动。
+   */
+  release(code: string, consumedAt: number): boolean {
+    const record = this.recordOf(code)
+    if (record === null || record.consumedAt !== consumedAt || consumedAt === null) return false
+    record.consumedAt = null
+    return true
+  }
+
   /** 该用户是否有未过期且未消费的配对码（status 推导 pairing 状态）。 */
   hasActive(userId: string, input: { now?: number } = {}): boolean {
     const record = this.byUser.get(userId)

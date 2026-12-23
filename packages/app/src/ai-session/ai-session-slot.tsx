@@ -17,7 +17,7 @@ import { CaseAlertEntryConnected } from "@/project/case-alert-entry-connected"
 import { MemoryAlertBand } from "@/personal-memory/memory-alert-band"
 import type { MemoryApi } from "@/personal-memory/memory-api"
 // 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）右栏「连接本机浏览器」接入引导卡与接口注入缝。
-import { BrowserOnboardingCard } from "@/browser-automation/onboarding-card"
+import { BrowserOnboardingDock } from "@/browser-automation/onboarding-dock"
 import type { BrowserApi, BrowserPairingCode } from "@/browser-automation/browser-api"
 import type { PreferencesApi } from "@/ai-assets/preferences-api"
 import type { MemoryFormScopeOption } from "@/personal-memory/memory-form"
@@ -625,7 +625,7 @@ function 右栏主体(props: {
               />
               {/* 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）接入引导卡挂在既有 dock 槽位；
                   不改 SessionPanel 的 props/布局；自身按 enabled/ready 决定渲染或隐藏。 */}
-              <BrowserOnboardingCard api={props.browserApi} onDownload={props.onDownloadBrowserBridge} />
+              <BrowserOnboardingDock browserApi={props.browserApi} onDownload={props.onDownloadBrowserBridge} />
             </>
           }
         />

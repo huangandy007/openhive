@@ -34,6 +34,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import {
   BROWSER_MCP_SERVER,
   browserAutomationEnabled,
+  metricsIntervalMs as metricsIntervalMsOf,
 } from "@opencode-ai/auth/browser-automation"
 import { getActiveBridgeByUser } from "@opencode-ai/auth/browser-bridge"
 import { workspaceRoot as workspaceRootOf } from "@opencode-ai/auth/workspace"
@@ -41,6 +42,7 @@ import { Cause, Effect, Layer } from "effect"
 import { Config } from "@/config/config"
 import { createBrowserWriteAudit, type BrowserWriteAuditSink } from "./browser-audit"
 import { createBrowserMcpServer } from "./browser-mcp-server"
+import { snapshotBrowserMetrics, type BrowserMetricsSnapshot } from "./browser-metrics"
 import type { BrowserBroker, LocalBrokerBridge } from "./browser-broker"
 import { BrowserCallDispatcher, browserHub, type BrowserHub } from "./browser-relay"
 import { 串行写Effect } from "./mcp-config-writer"
@@ -176,6 +178,13 @@ async function handleMcp(createServer: () => Server, request: Request): Promise<
   }
 }
 
+/** 【保留的定制 · 同步上游时不要丢】028 fix wave2（FR-028）：生产中继指标日志注入缝。 */
+export type BrowserMetricsLogger = (snapshot: BrowserMetricsSnapshot, reason: "interval" | "stop") => void
+
+function defaultMetricsLogger(snapshot: BrowserMetricsSnapshot, reason: "interval" | "stop"): void {
+  console.log("[openhive-browser-metrics]", JSON.stringify({ reason, ...snapshot }))
+}
+
 export interface BrowserRelayHttpOptions {
   /** 进程内共享的在线连接表（生产为 `browserHub` 单例）。 */
   readonly hub: BrowserHub
@@ -201,6 +210,14 @@ export interface BrowserRelayHttpOptions {
   readonly audit?: BrowserWriteAuditSink
   /** 测试可注入 MCP server 工厂；缺省用 T009 `createBrowserMcpServer` + 生产依赖。 */
   readonly createServer?: () => Server
+  /**
+   * 【保留的定制 · 同步上游时不要丢】028 fix wave2（FR-028）：生产指标日志输出（默认 console.log），
+   * 周期为 `metricsIntervalMs`（默认 env `OPENHIVE_BROWSER_METRICS_INTERVAL_MS`=60s），stop 时补一次最终快照。
+   * 注入 logger 便于测试且不改变中继主流程；logger 抛错不影响转发/收尾。
+   */
+  readonly metricsLogger?: BrowserMetricsLogger
+  /** 指标周期日志间隔（毫秒；0 关闭周期日志，stop 仍输出最终快照）。 */
+  readonly metricsIntervalMs?: number
 }
 
 export interface BrowserRelayHttpHandle {
@@ -314,15 +331,33 @@ export async function startBrowserRelayHttp(
     writeGlobalConfig(options.config, relayConfigPatch(port) as Config.Info, "浏览器中继配置写入"),
   )
 
+  // 【保留的定制 · 同步上游时不要丢】028 fix wave2（FR-028）：生产中继指标日志（可注入 logger）。
+  const metricsLogger = options.metricsLogger ?? defaultMetricsLogger
+  const metricsInterval = options.metricsIntervalMs ?? metricsIntervalMsOf(env)
+  const emitMetrics = (reason: "interval" | "stop"): void => {
+    try {
+      metricsLogger(snapshotBrowserMetrics(), reason)
+    } catch (error) {
+      void error
+    }
+  }
+  const metricsTimer =
+    Number.isFinite(metricsInterval) && metricsInterval > 0
+      ? setInterval(() => emitMetrics("interval"), Math.floor(metricsInterval))
+      : undefined
+  metricsTimer?.unref?.()
+
   let stopped = false
   const stop = async (): Promise<void> => {
     if (stopped) return
     stopped = true
+    if (metricsTimer !== undefined) clearInterval(metricsTimer)
     try {
       await server.stop(true)
     } catch (error) {
       void error
     }
+    emitMetrics("stop")
     // 【保留的定制 · 同步上游时不要丢】028 T014 修复：收尾关闭 broker（释放 LISTEN/连接/未决调用）。
     if (resolved.dispatcher !== undefined) {
       try {
@@ -413,6 +448,10 @@ export function createLayer(options: BrowserRelayLayerOptions = {}) {
         (started) => (started === null ? Effect.void : Effect.promise(() => started.stop())),
       )
       if (handle !== null && handle.enabled) {
+        // FR-024：开启即视为部署方已确认模型端点合规；启动期固定告警提醒现场前提（无运行期审批接口）。
+        yield* Effect.logWarning(
+          "浏览器自动化已启用：请确认模型端点为内网或已批准的模型服务（FR-024 部署前提；无运行期端点审批）",
+        )
         yield* Effect.logInfo("浏览器中继已启动", {
           port: handle.port,
           configWritten: handle.configWritten,

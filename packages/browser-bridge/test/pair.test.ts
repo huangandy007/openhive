@@ -45,7 +45,9 @@ import {
   pairOnStartup,
   parsePairCodeFromPath,
   parseServerOriginFromPath,
+  planBridgeStartup,
   removeBridgeConfig,
+  repairPairCodeAfterAuthFailure,
   resolvePairingCode,
   resolveServerBaseUrl,
   saveBridgeConfig,
@@ -108,6 +110,23 @@ describe("browser-bridge 协议常量镜像（独立 exe，不 import 服务端�
     expect(WRITE_TOOLS).toEqual(["submit_form", "save_record", "delete_record", "click_write_button"])
     expect(BROWSER_SNAPSHOT_MAX_BYTES_ENV).toBe("OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES")
     expect(DEFAULT_SNAPSHOT_MAX_BYTES).toBe(32768)
+  })
+
+  test("FR-019/fix wave2：镜像常量与 auth/browser-automation.ts 真实导出逐项对齐（仅测试期跨包比对，生产不 import）", async () => {
+    // 独立 exe 生产不 import 服务端；只在测试里动态读共享常量源，防两处手写漂移（#002-06）。
+    const auth = await import("../../auth/src/browser-automation")
+    const bridge = await import("../src/constants")
+    expect(bridge.BROWSER_MCP_SERVER).toBe(auth.BROWSER_MCP_SERVER)
+    expect(bridge.BROWSER_TOOL_PREFIX).toBe(auth.BROWSER_TOOL_PREFIX)
+    expect([...bridge.READ_FILL_TOOLS]).toEqual([...auth.READ_FILL_TOOLS])
+    expect([...bridge.WRITE_TOOLS]).toEqual([...auth.WRITE_TOOLS])
+    expect(bridge.BROWSER_SNAPSHOT_MAX_BYTES_ENV).toBe(auth.BROWSER_SNAPSHOT_MAX_BYTES_ENV)
+    expect(bridge.DEFAULT_SNAPSHOT_MAX_BYTES).toBe(auth.DEFAULT_SNAPSHOT_MAX_BYTES)
+    expect(bridge.BROWSER_SCREENSHOT_MAX_BYTES_ENV).toBe(auth.BROWSER_SCREENSHOT_MAX_BYTES_ENV)
+    expect(bridge.DEFAULT_SCREENSHOT_MAX_BYTES).toBe(auth.DEFAULT_SCREENSHOT_MAX_BYTES)
+    expect([...bridge.BRIDGE_BROWSER_STATUSES]).toEqual([...auth.BRIDGE_BROWSER_STATUSES])
+    const bridgeTools = await import("../src/tools")
+    expect([...bridgeTools.BROWSER_WRITE_OPERATIONS]).toEqual([...auth.BROWSER_WRITE_OPERATIONS])
   })
 
   test("与 contracts/bridge-protocol.md、http-api.md 的路径/环境变量/时限一致", () => {
@@ -531,5 +550,41 @@ describe("bridge.json 位置与读取（FR-004）", () => {
     expect(await loadBridgeConfig({ homeDir: home })).toBeNull()
 
     await removeBridgeConfig({ homeDir: home })
+  })
+})
+
+describe("028 fix wave2 · 启动决策与陈旧配置恢复（FR-019 / FR-020）", () => {
+  const existing: BridgeConfig = {
+    token: "old_token",
+    serverUrl: "wss://old.example/openhive/browser-automation/bridge/ws",
+    bridgeId: "bbr_old",
+    terminalName: "旧电脑",
+  }
+  const encodeOrigin = (origin: string) => Buffer.from(origin, "utf8").toString("base64url")
+
+  test("FR-020 重装换服务端：陈旧 bridge.json 存在但下载文件名带新 origin 时优先新配对码；同 origin 复用已有配置", () => {
+    const newExe = `C:\\Downloads\\openhive-browser-bridge-NEWCODE1-s-${encodeOrigin("https://new.example:9443")}.exe`
+    expect(planBridgeStartup({ existing, executablePath: newExe })).toEqual({
+      kind: "pair",
+      reason: "filename_new_origin",
+    })
+    const sameOriginExe = `C:\\Downloads\\openhive-browser-bridge-OLDCODE1-s-${encodeOrigin("https://old.example")}.exe`
+    expect(planBridgeStartup({ existing, executablePath: sameOriginExe })).toEqual({ kind: "connect", config: existing })
+    expect(planBridgeStartup({ existing, argv: ["--pair", "ARGUCODE"], executablePath: sameOriginExe })).toEqual({
+      kind: "pair",
+      reason: "explicit",
+    })
+    expect(planBridgeStartup({ existing: null, executablePath: sameOriginExe })).toEqual({
+      kind: "pair",
+      reason: "no_config",
+    })
+  })
+
+  test("FR-019 4401 清理陈旧配置后可从当前文件名/参数拿新配对码；无码返回 null", () => {
+    const exe = `C:\\Downloads\\openhive-browser-bridge-NEWCODE1-s-${encodeOrigin("https://new.example:9443")}.exe`
+    expect(repairPairCodeAfterAuthFailure({ executablePath: exe })).toBe("NEWCODE1")
+    expect(repairPairCodeAfterAuthFailure({ argv: ["--pair", "ARGUCODE"], executablePath: exe })).toBe("ARGUCODE")
+    expect(repairPairCodeAfterAuthFailure({ executablePath: "C:\\tools\\openhive-browser-bridge.exe" })).toBeNull()
+    expect(repairPairCodeAfterAuthFailure({})).toBeNull()
   })
 })

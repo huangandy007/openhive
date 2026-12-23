@@ -16,7 +16,8 @@
 }
 ```
 
-- 功能关闭（`OPENHIVE_BROWSER_AUTOMATION_ENABLED !== "1"`）：返回 `200 { "enabled": false, "state": "unpaired" }`，前端隐藏引导卡。
+- 功能关闭（`OPENHIVE_BROWSER_AUTOMATION_ENABLED !== "1"`）：返回 `200 { "enabled": false, "state": "unpaired" }`，前端隐藏引导卡。该 env 同时是 FR-024 模型合规的部署门控：开启即表示部署方已确认模型端点合规；M1 无运行期端点审批接口（现场验收记缺口表）。
+- FR-005：本端点在接入引导卡片显示/检查时反映在线/配对状态；任务内首次浏览器操作类工具调用另由中继检查 `not_paired`/`bridge_offline`，首次读/操作页面以 `auth_required` 报告未登录。
 - 不泄露其他用户信息；`state` 推导规则见 data-model §6.1。
 - `diagnostic`（可选，FR-002）：桥在 auth/ping 帧上报 `diagnostics.browser` 时映射为
   `browser_unavailable` / `browser_busy` / `browser_not_found`；`available`/`unknown` 时省略。前端据此显示固定诊断与重试。

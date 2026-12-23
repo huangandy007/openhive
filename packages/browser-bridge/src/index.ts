@@ -22,7 +22,14 @@ import {
   type AutostartOptions,
 } from "./autostart"
 import { createBrowserDriver, type BrowserDriver } from "./cdp"
-import { loadBridgeConfig, pairOnStartup, removeBridgeConfig, resolvePairingCode, type BridgeConfig } from "./pair"
+import {
+  loadBridgeConfig,
+  pairOnStartup,
+  planBridgeStartup,
+  removeBridgeConfig,
+  repairPairCodeAfterAuthFailure,
+  type BridgeConfig,
+} from "./pair"
 import { RelayClient, type ToolHandlerRegistry } from "./relay-client"
 import { loadLocalSiteSkill, type SiteSkillInfo } from "./site-skill"
 import {
@@ -100,16 +107,21 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): BridgeR
   }
 }
 
-async function startRelay(config: BridgeConfig, runtime: BridgeRuntime = createBridgeRuntime()): Promise<number> {
-  return await new Promise<number>((resolve) => {
+export interface StartRelayOutcome {
+  readonly exitCode: number
+  readonly authFailed: boolean
+}
+
+async function startRelay(config: BridgeConfig, runtime: BridgeRuntime = createBridgeRuntime()): Promise<StartRelayOutcome> {
+  return await new Promise<StartRelayOutcome>((resolve) => {
     let settled = false
-    const finish = (code: number) => {
+    const finish = (exitCode: number, authFailed = false) => {
       if (settled) return
       settled = true
       client.stop()
       process.off("SIGINT", onSignal)
       process.off("SIGTERM", onSignal)
-      resolve(code)
+      resolve({ exitCode, authFailed })
     }
     const onSignal = () => finish(0)
 
@@ -128,11 +140,12 @@ async function startRelay(config: BridgeConfig, runtime: BridgeRuntime = createB
         finish(0)
       },
       onAuthFailed: (info) => {
-        // 4401 = token 不匹配/绑定已撤销：重连不会自愈；先停掉重连并清掉陈旧 bridge.json，再让用户重新配对。
+        // 4401 = token 不匹配/绑定已撤销：重连不会自愈；先停掉重连并清掉陈旧 bridge.json。
+        // fix wave2：清完再由 main 尝试用当前文件名配对码即时重配（若存在），否则退出提示重新配对。
         if (info.reason === "closed_4401") {
           client.stop()
           console.error("本机助手配对已失效，请回到 openhive 右侧卡片重新配对。")
-          void removeBridgeConfig().finally(() => finish(1))
+          void removeBridgeConfig().finally(() => finish(1, true))
         }
       },
     })
@@ -161,11 +174,11 @@ export async function main(): Promise<number> {
   const argv = process.argv.slice(2)
   const env = process.env
   const existing = await loadBridgeConfig()
-  const explicit = resolvePairingCode({ argv, env })
+  const decision = planBridgeStartup({ existing, argv, env, executablePath: process.execPath })
 
   let config: BridgeConfig
-  if (explicit === null && existing !== null) {
-    config = existing
+  if (decision.kind === "connect") {
+    config = decision.config
     // 复用已有配对时：若用户显式 opt-out，清理之前注册的启动项（best-effort）。
     if (isAutostartOptedOut({ argv, env })) {
       await applyAutostart({ argv, env, executablePath: process.execPath, platform: process.platform })
@@ -187,7 +200,25 @@ export async function main(): Promise<number> {
     await applyAutostart({ argv, env, executablePath: process.execPath, platform: process.platform })
   }
 
-  return await startRelay(config)
+  // fix wave2：陈旧 bridge.json 连上即 4401 时，startRelay 已清理配置；若当前可执行文件名带新配对码
+  // （重装/重新下载），立即用它配对一次再连接，无需用户手动重跑。
+  const first = await startRelay(config)
+  if (!first.authFailed) return first.exitCode
+  const repairCode = repairPairCodeAfterAuthFailure({ argv, env, executablePath: process.execPath })
+  if (repairCode === null) return first.exitCode
+  const repaired = await pairOnStartup({
+    argv,
+    env,
+    executablePath: process.execPath,
+    config: existing,
+    terminalName: existing?.terminalName,
+  })
+  if (!repaired.ok) {
+    console.error(repaired.message)
+    return 1
+  }
+  await applyAutostart({ argv, env, executablePath: process.execPath, platform: process.platform })
+  return (await startRelay(repaired.config)).exitCode
 }
 
 if (import.meta.main) {

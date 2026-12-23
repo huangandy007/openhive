@@ -34,7 +34,7 @@
 
 | 实体 | 字段 | 说明 |
 |---|---|---|
-| 在线连接 `BridgeConnection` | `connectionId`、`userId`、`bridgeId`、`socket`、`connectedAt`、`lastHeartbeatAt`、`state: "authenticating" \| "online"` | 每用户 M1 至多一条 `online` 连接；新连接上线替换旧连接并关闭旧连接 |
+| 在线连接 `BridgeConnection` | `connectionId`、`userId`、`bridgeId`、`socket`、`connectedAt`、`lastHeartbeatAt`、`state: "authenticating" \| "online"` | 每用户 M1 至多一条 `online` 连接（M1 单终端；新连接上线替换旧连接并关闭旧连接）；一次任务固定绑定该连接所属终端与当前浏览器标签页，不漂移（M2 多终端选定） |
 | 任务队列 `UserTaskQueue` | `userId`、`active?: { sessionId, requestId, startedAt }`、`waiting: requestId[]` | 单用户 FIFO 串行；排队超时返回 `session_busy` |
 | 在途调用 `PendingCall` | `requestId`、`sessionId`、`tool`、`startedAt`、`timeoutMs`、`resolve/reject` | 桥响应按 `requestId` 回填 |
 | 会话绑定 | `active.sessionId` | 同一时刻只绑定一个 sessionID；不同 sessionID 的调用在其上时被拒（`session_mismatch`） |
@@ -42,6 +42,7 @@
 - 心跳：桥每 30s 发 `ping`，服务端 `pong`；90s 无消息判离线（关闭连接、队列中未开始任务返回 `bridge_offline`）。
 - 连接断开/服务端关闭时：`WebSocketTracker` 风格关闭接入（沿用 `server/routes/instance/httpapi/websocket-tracker.ts`），未完成任务以 `bridge_offline` 失败；**写操作不自动重试**。
 - 多副本 `pg` broker：调用方实例无本地在线桥时不直接判 `bridge_offline`，由 `BrowserCallDispatcher` 经 `PgNotifyBroker` 广播 dispatch；拥有连接的 owner 实例经 `acceptRemote` 把远端调用送入同一 FIFO/会话绑定队列执行并广播 result（调用方等待 `timeoutMs + queueTimeout` 宽限）。本地在线桥可短路；真实多副本 PG `LISTEN/NOTIFY` 仍是部署验收缺口（单测用假 PG 总线端到端覆盖）。
+  - 大载荷分片（fix wave2 / FR-027）：PG NOTIFY 单条硬上限 8000 字节；`PgNotifyBroker` 对超过 8000 字节的通知按 5500 字节原始数据切片（base64url + `{"__openhive_broker_chunk":1,"transferId","seq","total","data"}`，每片 ≤8000 字节）发送，对端按 `transferId` 重组（≤ 8 MiB 整条上限、≤ 4096 片、最多 64 个半成品、默认 10s 重组超时；超限/畸形/不完整丢弃）；`publish` 任一片失败立即向调用方 reject（`bridge_offline`），不静默等超时；结果广播失败显式 warn。≤8000 字节仍单条发送（兼容）。
 
 ### 2.3 中继 MCP 配置条目（全局配置）
 
@@ -52,6 +53,16 @@
 ```
 
 - 仅在 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 时写入；`openhive-browser` 属于 `BUILTIN_MCP_SERVERS`，`Config.replaceGlobalMcp` 自动原样保留（见 `config.ts`）。
+- FR-024 为该 env 的**部署门控**：开启表示部署方已确认模型端点为内网或已批准服务；M1 无运行期端点审批/探测接口或存储。
+- FR-005 检查时机：`GET status`（接入引导卡片）检查在线/配对状态；首次浏览器操作类 MCP 工具调用在派发前检查未配对（`not_paired`）与无在线连接（`bridge_offline`），首次读/操作页面时以 `auth_required` 报告未登录；本地 `list_systems`/`get_site_skill` 不要求在线。
+- FR-021 门拒绝记录：身份（`identity_required`）/会话（`session_mismatch`）拒绝输出安全结构化日志（`{event:"browser.gate.rejected", reason, userId|null, sessionId|null, tool}`，不含目录路径/原始 meta/token）；不可信身份不写审计操作人。
+
+### 2.4 进程内指标（FR-028，fix wave2 生产导出）
+
+- 模块 `packages/opencode/src/server/openhive/browser-metrics.ts`：无持久化、重启归零；`snapshotBrowserMetrics()` 返回
+  `onlineConnections / forwardedRequests / taskSteps / taskDuration{Total,Max,Last}Ms / snapshotCount / snapshotBytes{Total,Max,Last} / confirmationAsks / confirmationRejects / confirmationRejectRate / tasks[]`。
+- **任务口径**：一次「任务」= 一个 `openhive/session` sessionId；`tasks[]` 按 sessionId 聚合 `{ sessionId, steps, durationTotalMs, durationMaxMs, durationAvgMs }`（最多保留最近 256 个；步数 = 通过身份/会话/工具名/参数/未配对门之后的 MCP 工具执行次数，耗时 = 中继侧单步墙钟毫秒）。全局 `taskSteps`/`taskDuration*` 仍保留。
+- **生产出口**：中继随服务端启动后按 `OPENHIVE_BROWSER_METRICS_INTERVAL_MS`（默认 60000ms）周期调用注入 logger（`startBrowserRelayHttp` 的 `metricsLogger`，默认 `console.log("[openhive-browser-metrics]", JSON)`），`stop()` 时补打一次最终快照（`reason:"stop"`，幂等）；logger 抛错不影响转发/收尾。M1 无持久化/HTTP 指标端点/监控界面（归 M2）。
 
 ## 3. 协议 DTO
 

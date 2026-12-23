@@ -123,8 +123,35 @@ export interface WriteVerification {
   readonly snapshotId: string
 }
 
+/**
+ * 【保留的定制 · 同步上游时不要丢】028 fix wave2（FR-012）：写成功结果的确定性「做了什么 + 结果」摘要。
+ * 字段只来自已校验的 payload 与回读 verification，不由模型自由生成；SKILL 要求按此汇报。
+ */
+export interface WriteSummary {
+  readonly system: string
+  readonly object: string
+  readonly operation: BridgeWriteOperation
+  readonly target: string
+  readonly verification: "ok"
+  readonly evidence: string
+  readonly snapshotId: string
+}
+
+export function buildWriteSummary(payload: BridgeWritePayload, verification: WriteVerification): WriteSummary {
+  return {
+    system: payload.system,
+    object: payload.object,
+    operation: payload.operation,
+    target: payload.target,
+    verification: "ok",
+    evidence: verification.evidence,
+    snapshotId: verification.snapshotId,
+  }
+}
+
 export interface WriteSuccessData {
   readonly ok: true
+  readonly summary?: WriteSummary
   readonly verification: WriteVerification
   readonly snapshot?: PageSnapshot
 }
@@ -1157,11 +1184,13 @@ export function isValidPageSnapshot(value: unknown): value is PageSnapshot {
 export function buildWriteVerificationResult(
   verification: WriteVerification,
   snapshotCandidate: unknown,
+  summary?: WriteSummary,
 ): WriteSuccessData {
+  const base = summary === undefined ? { ok: true as const, verification } : { ok: true as const, summary, verification }
   if (isValidPageSnapshot(snapshotCandidate)) {
-    return { ok: true, verification, snapshot: snapshotCandidate }
+    return { ...base, snapshot: snapshotCandidate }
   }
-  return { ok: true, verification }
+  return base
 }
 
 // ---------------------------------------------------------------------------
@@ -1705,7 +1734,7 @@ export class BridgeTools {
             evidence: boundText(outcome.evidence, EVIDENCE_MAX_BYTES) || "回读页面已更新",
             snapshotId,
           }
-          return buildWriteVerificationResult(verification, post.snapshot)
+          return buildWriteVerificationResult(verification, post.snapshot, buildWriteSummary(payload, verification))
         }
         if (outcome.kind === "write_failed") throw new BridgeToolError("write_failed", outcome.message)
         if (outcome.kind === "result_mismatch") throw new BridgeToolError("result_mismatch", outcome.message)

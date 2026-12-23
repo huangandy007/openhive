@@ -22,6 +22,7 @@ import {
   downloadBridgeBinary,
   type BrowserOnboardingCardProps,
 } from "./onboarding-card"
+import { BrowserOnboardingDock } from "./onboarding-dock"
 
 const 挂过的: Array<() => void> = []
 
@@ -732,27 +733,64 @@ describe("BrowserOnboardingCard 固定文案与生产接线（FR-001/024）", ()
     for (const 文本 of 字符串) 断言无内部术语(文本)
   })
 
-  test("生产接线：浏览器引导卡挂在右栏既有 dock 槽位，重复挂载仅一处；SessionPanel 既有 props/布局不变", async () => {
+  test("fix wave2 生产接线：BrowserOnboardingDock 实际渲染既有 children + 引导卡；就绪只留 children", async () => {
+    const 挂Dock = (status: BrowserStatus) => {
+      const host = document.createElement("div")
+      document.body.append(host)
+      const { api } = 造假api({ status: () => ({ kind: "ok", value: status }) })
+      const dispose = render(
+        () => (
+          <BrowserOnboardingDock browserApi={api} onDownload={() => undefined}>
+            <div data-slot="gate-child">既有闸门</div>
+          </BrowserOnboardingDock>
+        ),
+        host,
+      )
+      挂过的.push(() => {
+        dispose()
+        host.remove()
+      })
+      return host
+    }
+
+    const 未接入宿主 = 挂Dock(未接入())
+    await 等(() => 全文(未接入宿主).includes(BROWSER_COPY.title))
+    expect(取(未接入宿主, "gate-child") === null).toBe(false)
+    expect(全文(未接入宿主)).toContain("既有闸门")
+    expect(全文(未接入宿主)).toContain(BROWSER_COPY.title)
+    // 既有 SessionDocks children 在引导卡之前（原 dockslot 顺序不变）。
+    const 子节点位 = 未接入宿主.innerHTML.indexOf("gate-child")
+    const 卡位 = 未接入宿主.innerHTML.indexOf(BROWSER_COPY.title)
+    expect(子节点位 >= 0 && 卡位 > 子节点位).toBe(true)
+
+    const 就绪宿主 = 挂Dock(就绪())
+    await 等一会儿(20)
+    expect(取(就绪宿主, "gate-child") === null).toBe(false)
+    expect(全文(就绪宿主).includes(BROWSER_COPY.title)).toBe(false)
+  })
+
+  test("生产接线（源码结构）：右栏 dock 槽位仅一处挂载 BrowserOnboardingDock；SessionPanel 既有 props/布局不变（真 slot 渲染受活服务器依赖限制，见交付缺口）", async () => {
     const { readFileSync } = await import("node:fs")
     const 槽源 = readFileSync(new URL("../ai-session/ai-session-slot.tsx", import.meta.url), "utf8")
     const 面板源 = readFileSync(new URL("../ai-session/session-panel.tsx", import.meta.url), "utf8")
 
-    expect((槽源.match(/<BrowserOnboardingCard/g) ?? []).length).toBe(1)
-    expect(槽源.includes("browserApi={props.browserApi}")).toBe(true)
-    expect(槽源.includes("onDownload={props.onDownloadBrowserBridge}")).toBe(true)
+    expect((槽源.match(/<BrowserOnboardingDock\b/g) ?? []).length).toBe(1)
+    expect(槽源.includes('import { BrowserOnboardingDock } from "@/browser-automation/onboarding-dock"')).toBe(true)
     const 坞位 = 槽源.indexOf("dock={")
-    const 卡位 = 槽源.indexOf("<BrowserOnboardingCard")
+    const 卡位 = 槽源.indexOf("<BrowserOnboardingDock")
     const 闸门位 = 槽源.indexOf("<SessionDocks")
     expect(坞位 >= 0).toBe(true)
-    expect(卡位 > 坞位).toBe(true)
     expect(闸门位 > 坞位).toBe(true)
-    expect(槽源.includes("import { BrowserOnboardingCard } from \"@/browser-automation/onboarding-card\"")).toBe(true)
+    expect(卡位 > 闸门位).toBe(true)
+    const 接线 = 槽源.slice(卡位, 槽源.indexOf("/>", 卡位) + 2)
+    expect(接线).toMatch(/\bbrowserApi=\{props\.browserApi\}/)
+    expect(接线).toMatch(/\bonDownload=\{props\.onDownloadBrowserBridge\}/)
 
     expect(面板源.includes("dock?: JSX.Element")).toBe(true)
     expect(面板源.includes("提醒入口?: JSX.Element")).toBe(true)
     expect(面板源.includes("<Show when={props.dock}>{props.dock}</Show>")).toBe(true)
     expect(面板源.includes("<Show when={props.提醒入口}>{props.提醒入口}</Show>")).toBe(true)
     expect(面板源.includes("browser-automation")).toBe(false)
-    expect(面板源.includes("BrowserOnboardingCard")).toBe(false)
+    expect(面板源.includes("BrowserOnboarding")).toBe(false)
   })
 })

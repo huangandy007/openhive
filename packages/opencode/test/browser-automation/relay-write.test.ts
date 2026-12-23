@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaul
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
@@ -570,6 +571,16 @@ describe("028 T011 · 中继写工具与执行审计", () => {
         evidence: `回读成功-${index}`,
         snapshotId: `snap_after_${index}`,
       })
+      // fix wave2 FR-012：确定性 summary（做什么 + 回读结果），来自已校验 payload + verification。
+      expect(reply.body.summary).toEqual({
+        system: item.expected.system,
+        object: item.expected.object,
+        operation: item.expected.operation,
+        target: item.expected.target,
+        verification: "ok",
+        evidence: `回读成功-${index}`,
+        snapshotId: `snap_after_${index}`,
+      })
       expect(reply.body.debug).toBeUndefined()
       if (index === 0) {
         expect(recordOf(reply.body.snapshot).snapshotId).toBe("snap_after_0")
@@ -601,6 +612,48 @@ describe("028 T011 · 中继写工具与执行审计", () => {
     }
     // 审计 detail 不含页面正文/密码等快照内容（字段闭集）。
     expect(JSON.stringify(rows.map((row) => row.detail)).includes("should-not-leak")).toBe(false)
+  })
+
+  test("FR-012/fix wave2 跨包契约：真实浏览器桥 buildWriteVerificationResult 输出可被中继写处理接受并生成一致 summary", async () => {
+    const h = await startHarness()
+    const bridgeUrl = pathToFileURL(resolve(import.meta.dir, "../../../browser-bridge/src/tools.ts")).href
+    const bridgeTools = (await import(bridgeUrl)) as {
+      parseWritePayload(raw: unknown): Record<string, unknown>
+      buildWriteVerificationResult(
+        verification: { status: "ok"; evidence: string; snapshotId: string },
+        snapshot: unknown,
+        summary?: Record<string, unknown>,
+      ): Record<string, unknown>
+      buildWriteSummary(
+        payload: Record<string, unknown>,
+        verification: { status: "ok"; evidence: string; snapshotId: string },
+      ): Record<string, unknown>
+    }
+    const payloadInput = { ...basePayload }
+    const bridgePayload = bridgeTools.parseWritePayload(payloadInput)
+    const verification = { status: "ok" as const, evidence: "列表出现新行「张三」 / 成功提示「保存成功」", snapshotId: "snap_cross_pkg" }
+    const bridgeData = bridgeTools.buildWriteVerificationResult(
+      verification,
+      undefined,
+      bridgeTools.buildWriteSummary(bridgePayload, verification),
+    )
+    const { call, reply } = await dispatchWrite(h, "submit_form", payloadInput, {
+      ok: true,
+      data: JSON.parse(JSON.stringify(bridgeData)),
+    })
+    expect(call.args).toEqual(bridgePayload)
+    expect(reply.isError).toBe(false)
+    expect(reply.body.ok).toBe(true)
+    expect(reply.body.verification).toEqual(verification)
+    expect(reply.body.summary).toEqual({
+      system: "pilot-system",
+      object: payloadInput.object,
+      operation: payloadInput.operation,
+      target: payloadInput.target,
+      verification: "ok",
+      evidence: verification.evidence,
+      snapshotId: "snap_cross_pkg",
+    })
   })
 
   test("FR-013 回读不符/缺 verification ⇒ result_mismatch、审计 failed、每次只派发 1 次不自动重试", async () => {
@@ -744,6 +797,14 @@ describe("028 T011 · 中继写工具与执行审计", () => {
     expect(reply.isError).toBe(false)
     expect(reply.body.ok).toBe(true)
     expect(reply.body.verification).toEqual(verificationFixture({ evidence: "列表出现新行「张三」/ 成功提示「保存成功」" }))
+    expect(reply.body.summary).toMatchObject({
+      system: "pilot-system",
+      object: basePayload.object,
+      operation: "create",
+      target: "form.lines",
+      verification: "ok",
+      snapshotId: "snap_after_1",
+    })
     expect(Buffer.byteLength(reply.text, "utf8")).toBeLessThanOrEqual(limit)
     const snapshot = recordOf(reply.body.snapshot)
     expect(snapshot.truncated).toBe(true)
@@ -851,15 +912,39 @@ describe("028 T011 · 中继写工具与执行审计", () => {
     }
   })
 
+  test("FR-025/fix wave2 isPaired 抛错：写工具仍写 browser.write/failed 审计（code=browser_unavailable）且不派发桥", async () => {
+    const h = await startHarness({
+      deps: {
+        isPaired: async () => {
+          throw new Error("pairing db down")
+        },
+      },
+    })
+    const reply = await callTool(h.client, "submit_form", basePayload, metaFor())
+    expect(reply.isError).toBe(true)
+    expect(reply.body).toMatchObject({ ok: false, code: "browser_unavailable" })
+    expect(h.transport!.calls()).toHaveLength(0)
+    const rows = await auditRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ actor_id: USER_A, result: "failed" })
+    expect(rows[0]?.detail.code).toBe("browser_unavailable")
+  })
+
   test("FR-010/FR-021 写工具沿用身份门/会话门：缺会话/跨用户均不派发；跨用户失败也留痕", async () => {
-    const h = await startHarness()
+    const gateRejects: Array<Record<string, unknown>> = []
+    const h = await startHarness({ deps: { log: (record) => gateRejects.push(record as unknown as Record<string, unknown>) } })
     const noSession = await callTool(h.client, "submit_form", basePayload, {
       "openhive/user": USER_A,
       "openhive/directory": join(WORKSPACE_ROOT, USER_A, PROJECT),
     })
     expect(noSession.isError).toBe(true)
     expect(noSession.body).toMatchObject({ ok: false, code: "session_mismatch" })
+    // 缺会话不写操作审计（不冒充已执行写操作）；但必须留安全门拒绝记录（FR-021 / US6 AS6）。
     expect(await auditRows()).toEqual([])
+    expect(gateRejects).toEqual([
+      { event: "browser.gate.rejected", reason: "session_mismatch", userId: USER_A, sessionId: null, tool: "submit_form" },
+    ])
+    expect(JSON.stringify(gateRejects).includes(WORKSPACE_ROOT)).toBe(false)
 
     const otherUser = await callTool(h.client, "submit_form", basePayload, metaFor(USER_B, { "openhive/session": SESSION_B }))
     expect(otherUser.isError).toBe(true)

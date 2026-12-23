@@ -34,6 +34,7 @@
 - 服务端超时（读/填 30s、写 60s，可配）→ 不等待迟到结果（按 requestId 丢弃），返回 `timeout`；写工具超时**不自动重试**。
 - 工具名 = 中继 MCP 工具名去掉 `openhive-browser_` 前缀的短名（与 `auth/browser-automation.ts` 常量一致，避免两处手写漂移）。
 - 内部参数 `_site_skill`：中继在派发 `open_page` / 写工具，以及带可选 `system` 参数的 `read_page` / `read_table` / `fill_field` / `click_navigation` 时附带的站点技能字段 `{ entry_urls, page_fingerprint, auth_signals, forbidden, writes }`（服务端读取站点技能文件后下发；**不是**用户入参，不进入写审计 detail）。桥校验时剥离该字段并合并本地站点技能（服务端非空字段优先）并缓存供后续调用复用；服务端技能缺失/非法时告警并按无技能继续派发，桥退回本地技能/通用启发式。
+- FR-005 检查时机：中继在**首次浏览器操作类工具调用**派发前检查未配对（`not_paired`）与无在线连接（`bridge_offline`），首次读/操作系统页面时由桥以 `auth_required` 报告未登录/认证页；`list_systems` / `get_site_skill` 为本地只读工具，不要求在线。FR-020 固定页：一次任务固定作用于会话绑定的终端连接与当前页面/标签页，只有显式 `open_page` / `click_navigation` 会改变页面；M1 每账号单终端，M2 多终端选定。
 
 ## 4. 工具（桥执行面）
 
@@ -64,11 +65,21 @@
 ```json
 {
   "ok": true,
+  "summary": {
+    "system": "pilot-system",
+    "object": "表单：修改记录",
+    "operation": "update",
+    "target": "btn_save",
+    "verification": "ok",
+    "evidence": "列表出现新行 / 成功提示「保存成功」",
+    "snapshotId": "snap_..."
+  },
   "verification": { "status": "ok", "evidence": "列表出现新行 / 成功提示「保存成功」", "snapshotId": "snap_..." },
   "snapshot": { "...": "可选裁剪后的最新快照" }
 }
 ```
 
+- `summary`（FR-012 fix wave2）：确定性「做了什么 + 结果是什么」摘要，字段来自 payload 与回读 verification；桥构造并随成功结果返回，中继用已校验 payload + verification **重建**同名 `summary` 输出给模型（不信任桥/模型自由文本；超限时按 summary → verification 顺序裁剪长文本）。SKILL 要求直接按 `summary` 汇报。
 - 回读与预期不符 → `ok:false, error:{ code:"result_mismatch", message }`（写入审计为 `failed`，不自动重试）。
 - 写后回读判定（FR-012/013）：桥在 fill 之后、点击之前取一次基线快照；点击后必须有相对该基线的可观察结果（新成功提示、URL/标题/列表/表单变化、或预期值落到只读/结果区/新页面），否则即使输入框已被 fill 改成目标值也不得判成功（`result_mismatch`）。写前快照只用于排除预先存在的值。
 - 提交动作本身失败 → `code:"write_failed"`。

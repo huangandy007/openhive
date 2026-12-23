@@ -398,3 +398,58 @@ export async function pairOnStartup(options: PairOnStartupOptions): Promise<Pair
   if (resolved === null) return { ok: false, kind: "missing_code", message: PAIR_GUIDANCE }
   return pairBridge({ ...options, code: resolved.code })
 }
+
+function originOfServerUrl(serverUrl: string): string | null {
+  try {
+    const parsed = new URL(serverUrl)
+    if (parsed.protocol === "ws:") parsed.protocol = "http:"
+    else if (parsed.protocol === "wss:") parsed.protocol = "https:"
+    else if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null
+    return parsed.origin
+  } catch {
+    return null
+  }
+}
+
+export type BridgeStartupPlan =
+  | { readonly kind: "connect"; readonly config: BridgeConfig }
+  | { readonly kind: "pair"; readonly reason: "explicit" | "no_config" | "filename_new_origin" }
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】028 fix wave2：启动决策（可单测的纯函数）。
+ *
+ * - `--pair`/env 显式配对码 → 配对；
+ * - 无 bridge.json → 配对（`pairOnStartup` 会再按文件名解析，必要时给固定指引）；
+ * - 有 bridge.json 且下载文件名带 `-s-<origin>`，但 origin 与已有配置不同（重装/换服务端）
+ *   → **优先新文件名配对码** 重新配对，避免沿用陈旧绑定；
+ * - 其余复用已有 bridge.json；若旧绑定已失效，服务端 4401 → 自动清理陈旧配置后
+ *   若文件名仍带配对码立即再配对（见 `index.ts` 启动循环与 `repairPairCodeAfterAuthFailure`）。
+ */
+export function planBridgeStartup(input: {
+  readonly existing: BridgeConfig | null
+  readonly argv?: readonly string[]
+  readonly env?: Env
+  readonly executablePath?: string
+}): BridgeStartupPlan {
+  const explicit = resolvePairingCode({ argv: input.argv, env: input.env })
+  if (explicit !== null) return { kind: "pair", reason: "explicit" }
+  if (input.existing === null) return { kind: "pair", reason: "no_config" }
+  if (input.executablePath !== undefined && parsePairCodeFromPath(input.executablePath) !== null) {
+    const filenameOrigin = parseServerOriginFromPath(input.executablePath)
+    const existingOrigin = originOfServerUrl(input.existing.serverUrl)
+    if (filenameOrigin !== null && existingOrigin !== null && filenameOrigin !== existingOrigin) {
+      return { kind: "pair", reason: "filename_new_origin" }
+    }
+  }
+  return { kind: "connect", config: input.existing }
+}
+
+/** 4401 清理陈旧 bridge.json 后可从当前可执行文件名/参数拿到的配对码（无则 null）。 */
+export function repairPairCodeAfterAuthFailure(input: {
+  readonly argv?: readonly string[]
+  readonly env?: Env
+  readonly executablePath?: string
+}): string | null {
+  const resolved = resolvePairingCode(input)
+  return resolved === null ? null : resolved.code
+}

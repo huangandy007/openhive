@@ -1367,7 +1367,8 @@ export const PAGE_SNAPSHOT_SCRIPT = `(function () {
       rawType = (el.getAttribute("type") || "text").trim();
       var lower = rawType.toLowerCase();
       if (lower === "hidden" || lower === "submit" || lower === "button" || lower === "reset" || lower === "image") return null;
-      value = el.value == null ? "" : String(el.value);
+      // 密码值不离开页面（与 fixture 抽取/buildPageSnapshot 的「密码类字段值恒为空」同口径）。
+      value = lower === "password" ? "" : (el.value == null ? "" : String(el.value));
     } else if (tag === "textarea") {
       rawType = "textarea";
       value = el.value == null ? "" : String(el.value);
@@ -1428,17 +1429,30 @@ export const PAGE_SNAPSHOT_SCRIPT = `(function () {
   function cellText(cell) {
     return clean(cell.innerText || cell.textContent || "");
   }
+  function ownerTable(el) {
+    var parent = el ? el.parentElement : null;
+    while (parent) {
+      if (parent.tagName && parent.tagName.toLowerCase() === "table") return parent;
+      parent = parent.parentElement;
+    }
+    return null;
+  }
   function extractTables() {
     var tables = [];
     var nodes = document.getElementsByTagName("table");
     for (var i = 0; i < nodes.length; i++) {
       var table = nodes[i];
-      var captionEl = table.querySelector("caption");
+      // 只认「最近的 table 就是本表」的 caption，避免嵌套表继承内层 caption（与 fixture 同口径）。
+      var captionEl = null;
+      var captions = table.getElementsByTagName("caption");
+      for (var ci = 0; ci < captions.length; ci++) {
+        if (ownerTable(captions[ci]) === table) { captionEl = captions[ci]; break; }
+      }
       var caption = captionEl ? cellText(captionEl) : "";
-      var trs = table.querySelectorAll("tr");
+      var trs = table.getElementsByTagName("tr");
       var rows = [];
       for (var r = 0; r < trs.length; r++) {
-        if (trs[r].closest("table") !== table) continue;
+        if (ownerTable(trs[r]) !== table) continue;
         rows.push(trs[r]);
       }
       function cellsOf(tr) {
@@ -1502,17 +1516,25 @@ export const PAGE_SNAPSHOT_SCRIPT = `(function () {
     }
     return buttons;
   }
+  var NOTICE_TOKEN_RE = /(^|[\\s_-])(alert|error|errors|notice|message|toast|warning|tips?)([\\s_-]|$)/i;
+  function isNoticeCandidate(el) {
+    var tag = (el.tagName || "").toLowerCase();
+    if (tag === "script" || tag === "style" || tag === "html" || tag === "head" || tag === "body" || tag === "title" || tag === "form" || tag === "table" || tag === "select" || tag === "option") return false;
+    if (clean(el.getAttribute("role")).toLowerCase() === "alert") return true;
+    var live = clean(el.getAttribute("aria-live")).toLowerCase();
+    if (live !== "" && live !== "off") return true;
+    var marker = (el.getAttribute("class") || "") + " " + (el.getAttribute("id") || "");
+    return NOTICE_TOKEN_RE.test(marker);
+  }
   function extractNotices() {
-    var selector = "[role=alert], [aria-live], .alert, .error, .notice, .message, .toast, .warning, [class*='alert'], [class*='error'], [class*='notice'], [class*='toast'], [class*='message'], [id*='alert'], [id*='error'], [id*='notice'], [id*='message']";
-    var nodes = document.querySelectorAll(selector);
+    var nodes = document.getElementsByTagName("*");
     var notices = [];
     var seen = {};
     var selected = [];
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
+      if (!isNoticeCandidate(el)) continue;
       if (hiddenInTree(el)) continue;
-      var tag = el.tagName.toLowerCase();
-      if (tag === "script" || tag === "style" || tag === "html" || tag === "head" || tag === "body" || tag === "form" || tag === "table" || tag === "select") continue;
       var nested = false;
       var parent = el.parentElement;
       while (parent) {

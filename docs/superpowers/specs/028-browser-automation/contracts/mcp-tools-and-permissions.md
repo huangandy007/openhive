@@ -14,7 +14,8 @@
   2. 每个写工具：`{ permission: "openhive-browser_<writeTool>", pattern: "*", action: "ask" }`
   3. 其余既有规则不变（客户端规则仍排前、capability 在后：`Permission.merge` 规则不变）。
 - 结果：读/填工具可见且直接执行；写工具可见（不 deny）但每次调用必然 `ask`；未知工具不在清单中，不可调用。
-- `BUILTIN_MCP_SERVERS` 追加 `openhive-browser`；按 `auth/builtin-mcp.ts` 信任边界，本 server 内部（第③层）必须具备动作级硬拦：中继每次调用做 `_meta` 身份门 + 在线绑定校验 + 单用户会话绑定 + 写工具参数规范化校验；不满足即结构化拒绝。
+- `BUILTIN_MCP_SERVERS` 追加 `openhive-browser`；按 `auth/builtin-mcp.ts` 信任边界，本 server 内部（第③层）必须具备动作级硬拦：中继每次调用做 `_meta` 身份门 + 在线绑定校验 + 单用户会话绑定 + 写工具参数规范化校验；不满足即结构化拒绝。身份/会话门拒绝必须输出安全结构化日志（`{event:"browser.gate.rejected", reason, userId|null, sessionId|null, tool}`），不含目录路径/原始 `_meta`/token，且绝不把不可信 user id 写成审计操作人（FR-021 / US6 AS6）。
+- FR-005：在线/配对检查在首次浏览器操作类工具调用（本地 `list_systems`/`get_site_skill` 除外）派发前完成；登录态在首次读/操作页面时由 `auth_required` 返回。FR-020：M1 每账号单终端，任务固定于该终端与当前标签页不漂移（M2 多终端）。FR-024：模型合规为部署 env 门控，无运行期端点审批。
 
 ## 3. 内核工具执行（`session/tools.ts` MCP 循环）
 
@@ -62,7 +63,7 @@ ctx.ask({
 
 ## 7. 工具返回约定（给模型）
 
-- 成功：MCP text content 为 JSON 字符串 `{ "ok": true, ... }`（读快照为 `PageSnapshot`）；失败：`{ "ok": false, "code": "<错误码>", "message": "<中文提示>" }`，同时工具结果作为错误（`isError`），避免模型把失败当成功继续点击。
+- 成功：MCP text content 为 JSON 字符串 `{ "ok": true, ... }`（读快照为 `PageSnapshot`；写工具成功为 `{ "ok": true, "summary": { system, object, operation, target, verification: "ok", evidence, snapshotId }, "verification": {...}, "snapshot"?: ... }`，`summary` 由中继用已校验 payload + 回读 verification 确定性重建，供模型直接汇报「做了什么 + 结果是什么」）；失败：`{ "ok": false, "code": "<错误码>", "message": "<中文提示>" }`，同时工具结果作为错误（`isError`），避免模型把失败当成功继续点击。
 - 失败附件（FR-015）：`page_mismatch` / `element_not_found` / `auth_required` 的失败 JSON 可附 `snapshot`（中继受信侧按 `OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES` 二次裁剪）与 `screenshot`（仅 ≤ `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES`，超限省略并置 `screenshotOmitted: true`；`auth_required` 只带快照不带截图）；其余错误码不透传伪造附件。
 - `forbidden_action`：命中 site skill `forbidden` 时返回固定文案「该操作命中站点技能禁止事项，已拒绝执行；请停下并报告。」。
 - 可操作提示：`auth_required` 文案固定为「请先在浏览器中完成登录/认证，完成后告诉我继续」；`page_mismatch` / `element_not_found` / `result_mismatch` 文案固定为停下报告；工具描述与系统 skill 明确「失败不得自行重试写操作/不得猜着点」。

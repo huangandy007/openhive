@@ -1,7 +1,7 @@
 # 交付说明 / 运行报告 · 内网系统浏览器自动化（028）
 
 - 分支：`028-browser-automation`
-- 状态：T001–T018 全部完成；最终全分支评审修复（§4.1）与独立评审 fix wave1（C1–C4 / I1–I7，§4.2）已落地；自动化测试、受影响包类型检查、FR 覆盖校验绿；根 lint 存在 1 条与本 feature 无关的既有 error（见 §3）
+- 状态：T001–T018 全部完成；最终全分支评审修复（§4.1）、独立评审 fix wave1（C1–C4 / I1–I7，§4.2）与 fix wave2（W2-1–W2-9 + minors，§4.3）已落地；自动化测试、受影响包类型检查、FR 覆盖校验绿；根 lint 存在 1 条与本 feature 无关的既有 error（见 §3）
 - 日期：2026-12-23
 
 ## 1. 任务范围与提交
@@ -30,29 +30,29 @@
 
 ## 2. FR 覆盖校验（TDD-001）
 
-- 入口：`packages/opencode/test/browser-automation/fr-coverage.test.ts`（只扫 028 自有测试文件，去注释后按行首锚定提取 `test/it` 标题中的 `FR-NNN`；不扫自身）。
+- 入口：`packages/opencode/test/browser-automation/fr-coverage.test.ts`（动态发现 028 自有测试目录 `packages/opencode/test/browser-automation`、`packages/browser-bridge/test`、`packages/app/src/browser-automation` + 显式修改过的既有测试文件；去注释/字符串/正则后按 `test/it/describe` 解析块，**拒绝 `.skip/.only/.todo`、空回调、无 `expect/assert`**；不扫自身。fix wave2 加固）。
 - 初始 RED：`缺少 FR 用例标题（共 3 条）：FR-005, FR-023, FR-028`（`1 pass / 1 fail / 23 expect() calls`，EXIT=1；第二条「覆盖清单只计入自有文件」用例本身通过）。
 - 补齐（均为针对性断言，未弱化既有用例）：
-  - `FR-005`：`packages/opencode/test/browser-automation/relay-tools.test.ts` —— 任务开始先查在线/配对/登录态：未连接提示接入、未配对提示重新配对、登录页 `auth_required` 提示本人登录。
+  - `FR-005`：`packages/opencode/test/browser-automation/relay-tools.test.ts` —— 任务开始后**首次浏览器操作类工具调用**检查在线/配对/登录态：未连接提示接入、未配对提示重新配对、登录页 `auth_required` 提示本人登录；本地 `list_systems` 不要求在线（fix wave2 口径与 spec 对齐）。
   - `FR-023`：`packages/browser-bridge/test/tools.test.ts` —— 桥只注册字面量 10 个网页工具，无通用 click/JS、本地文件/软件/桌面/其他程序入口；全部未注册工具被拒且不触碰驱动。
   - `FR-028`：新增进程内指标模块 `packages/opencode/src/server/openhive/browser-metrics.ts`（零依赖单例，进程内快照可读/可打日志）与 `packages/opencode/test/browser-automation/metrics.test.ts`、`write-gate.test.ts` 计数用例；覆盖在线连接数（BrowserHub 推送）、转发请求量（派发器成功发帧）、任务步数与耗时（MCP 工具执行）、单次快照字节（读/导航/写回读快照 `bytes`）、确认询问/拒绝次数与拒绝率（内核 `session/tools.ts` 写工具 ask 与 `RejectedError`）。`packages/auth/src/audit.test.ts` 另保留审计拒绝率统计用例。
-- 最终 GREEN：`2 pass / 0 fail / 52 expect() calls — 1.76s`（`cd packages/opencode && timeout 120 bun test test/browser-automation/fr-coverage.test.ts`）。
-- 覆盖校验变异（本轮实跑）：临时把 `FR-005` 标题改为 `MUTANT-005` → 覆测红：`缺少 FR 用例标题（共 1 条）：FR-005`（`1 pass / 1 fail / 23 expect() calls`，EXIT=1）；还原后绿。
+- 最终 GREEN（fix wave2 加固后）：`4 pass / 0 fail / 109 expect() calls`（`cd packages/opencode && timeout 120 bun test test/browser-automation/fr-coverage.test.ts`）；动态发现 32 个自有/修改测试文件（含新增 `page-snapshot-script.test.ts`）。
+- 覆盖校验变异（本轮实跑）：T018 把 `FR-005` 标题改 `MUTANT-005` → 覆测红（缺 FR-005）；fix wave2 注入 `test.skip("FR-001 跳过占位")` + `test("FR-001 空转占位")` → 覆测红：`3 pass / 1 fail`，报告 4 条问题（`.skip`、无 expect/assert 等）；还原后绿。
 
 ## 3. 门禁实得输出
 
 | 门禁 | 命令 | 实得 |
 |---|---|---|
-| auth 受影响 | `cd packages/auth && timeout 240 bun test src/browser-automation.test.ts src/browser-bridge.test.ts src/audit.test.ts` | `40 pass / 0 fail / 217 expect()`（3 files，13.90s）EXIT=0 |
-| core 受影响 | `cd packages/core && timeout 180 bun test test/access-session.test.ts test/skill/reserved.test.ts` | `15 pass / 0 fail / 21 expect()`（2 files，15ms）EXIT=0 |
-| opencode 全部 browser-automation | `cd packages/opencode && timeout 300 bun test test/browser-automation` | `115 pass / 0 fail / 1195 expect()`（10 files，12.96s）EXIT=0 |
-| opencode 相关回归 | `cd packages/opencode && timeout 300 bun test test/config/openhive-mcp-replace.test.ts test/server/openhive-access-mcp.test.ts test/server/openhive-governance-audit-log.test.ts test/session/openhive-mcp-identity.test.ts` | `54 pass / 0 fail / 143 expect()`（4 files，8.49s）EXIT=0 |
-| app 单元 | `cd packages/app && timeout 300 bun test --conditions=solid --preload ./happydom.ts --path-ignore-patterns="**/*.test.tsx" src/browser-automation` | `38 pass / 0 fail / 83 expect()`（2 files，127ms）EXIT=0 |
-| app 组件 | `cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts src/browser-automation/onboarding-card.test.tsx src/browser-automation/browser-write-confirm.test.tsx src/pages/session/composer/session-permission-dock.test.tsx src/ai-session/session-docks.test.tsx src/ai-session/session-panel.test.tsx` | `206 pass / 0 fail / 812 expect()`（5 files，4.62s）EXIT=0 |
-| browser-bridge | `cd packages/browser-bridge && timeout 180 bun test` | `116 pass / 0 fail / 1065 expect()`（5 files，106ms）EXIT=0 |
-| 类型检查 | 仓库根 `timeout 600 bun run typecheck` | `Tasks: 33 successful, 33 total`（10.43s）EXIT=0 |
-| lint（根） | 仓库根 `timeout 300 bun run lint` | EXIT=1：`Found 8251 warnings and 1 error`。唯一 error 为既有无关项 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179`（`'\200B'` octal escape）；本 feature 未触碰该文件 |
-| lint（028 改动） | `bunx oxlint` 扫本轮 23 个改动 TS/TSX 文件 | `15 warnings and 0 errors` EXIT=0（既有警告 + 2 条测试读取 JSON fixture 的类型断言警告，0 error） |
+| auth 受影响 | `cd packages/auth && timeout 240 bun test src/browser-automation.test.ts src/browser-bridge.test.ts src/audit.test.ts` | `42 pass / 0 fail / 240 expect()`（3 files，13.75s）EXIT=0 |
+| core 受影响 | `cd packages/core && timeout 180 bun test test/access-session.test.ts test/skill/reserved.test.ts` | `15 pass / 0 fail / 21 expect()`（2 files，14ms）EXIT=0 |
+| opencode 全部 browser-automation | `cd packages/opencode && timeout 300 bun test test/browser-automation` | `132 pass / 0 fail / 1409 expect()`（10 files，13.46s）EXIT=0 |
+| opencode 相关回归 | `cd packages/opencode && timeout 300 bun test test/config/openhive-mcp-replace.test.ts test/server/openhive-access-mcp.test.ts test/server/openhive-governance-audit-log.test.ts test/session/openhive-mcp-identity.test.ts` | `54 pass / 0 fail / 143 expect()`（4 files，9.68s）EXIT=0 |
+| app 单元 | `cd packages/app && timeout 300 bun test --conditions=solid --preload ./happydom.ts --path-ignore-patterns="**/*.test.tsx" src/browser-automation src/context/permission-auto-respond.test.ts` | `53 pass / 0 fail / 112 expect()`（3 files，146ms）EXIT=0 |
+| app 组件 | `cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts src/browser-automation/onboarding-card.test.tsx src/browser-automation/browser-write-confirm.test.tsx src/pages/session/composer/session-permission-dock.test.tsx src/ai-session/session-docks.test.tsx src/ai-session/session-panel.test.tsx` | `217 pass / 0 fail / 846 expect()`（5 files，4.88s）EXIT=0 |
+| browser-bridge | `cd packages/browser-bridge && timeout 180 bun test` | `157 pass / 0 fail / 1391 expect()`（7 files，295ms）EXIT=0 |
+| 类型检查 | 仓库根 `timeout 600 bun run typecheck` | `Tasks: 33 successful, 33 total`（32 cached，10.30s）EXIT=0 |
+| lint（根） | 仓库根 `timeout 300 bun run lint` | T018 时 EXIT=1：`Found 8251 warnings and 1 error`。唯一 error 为既有无关项 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179`（`'\200B'` octal escape）；本 feature 未触碰该文件；fix wave2 未重跑根 lint |
+| lint（028 改动） | `bunx oxlint` 扫本轮 24 个改动 TS/TSX 文件 | `Found 69 warnings and 0 errors` EXIT=0（既有/测试类型断言警告，0 error） |
 
 > 说明：app 测试首次误用裸 `bun test` 混跑 ts/tsx，出现 `jsxDEV not found`（`36 pass / 5 fail / 5 errors`）；按 `packages/app/package.json` 的 `test:unit`/`test:components` 口径加 `--conditions` 与 preload 后上述两行全绿。
 
@@ -89,7 +89,7 @@
 | 5 | site skill `auth_signals` 与试点文件不匹配 + 远端桥拿不到站点技能 | `auth-detect.ts` 按引号词/引导词/顿号或列表解析并 OR 命中；`skills/browser-automation/sites/pilot-system.md` 改具体短信号并修正 forbidden/writes 删除矛盾；`browser-site-skill.ts` 增 `loadSiteSkillDocument`；`browser-mcp-server.ts` 在 `open_page`/写工具派发附带 `_site_skill`（缺失/非法 `console.warn` 并继续）；`browser-bridge/src/tools.ts` 接受内部字段、与本地技能合并缓存 | `auth-detect.test.ts` 自然语句/引号/前缀/真实 pilot 解析；`tools.test.ts` 真实 `pilot-system.md` 加载 + 远端 `_site_skill` 合并/缓存/写门/未知字段仍拒；`relay-tools.test.ts`/`relay-write.test.ts` 真实 pilot 技能下发进 call args、不落审计、缺失告警继续；`site-skill.test.ts` 试点短信号/无矛盾断言。RED：工具报 `不认识的参数：_site_skill`、call args 缺 `_site_skill`、标题 `自然语句` 未触发；变异：① `matchSiteSkill` 不解析整句 → `支持自然语句` 1 fail；② 桥忽略 serverSkillRaw → `远端桥…` 1 fail；③ 服务端不附 `_site_skill` → `中继下发站点技能…` 1 fail |
 | 6 | 非 http/https 地址可被打开（file/data/blob/about/javascript） | `browser-bridge/src/tools.ts` `open_page`、`cdp.ts` `navigate`、`snapshot.ts` 可导航链接分类只允许 http/https（相对路径继承当前页）；`browser-mcp-server.ts` 中继侧 `open_page` 参数校验同口径；桥侧只读字段拒填并新增 `bad_input` 到中继错误码 | `tools.test.ts` open_page 6 个非法协议 + 站点入口非法；`snapshot.test.ts` 链接协议矩阵 + `Page.navigate` 拒绝；`relay-tools.test.ts` 中继负例；RED：`bad_input` 实际成功/链接被标 navigate/驱动未报错；变异：去掉 `open_page` `isHttpUrl` 检查 → `FR-023 open_page 只允许 http/https` 1 fail |
 | 7 | PG broker 跨实例派发经生产 `BrowserCallDispatcher` 不可达 | `packages/opencode/src/server/openhive/browser-relay.ts`：`enqueue`/`startEntry` 在 `pg` 模式且无本机在线桥时不直接 `bridge_offline`，交 broker 广播；owner 经 `acceptRemote` 入同一 FIFO/会话队列；本地在线仍短路 | `queue-broker.test.ts` 新增两个 `BrowserCallDispatcher` + 假 PG 总线端到端（sender 无桥、owner 有桥，断言 dispatch/result 通知与结果）；RED/变异：`canRemoteDispatch` 改 `false` → `跨实例调用未到达 owner 桥`（`0 pass / 1 fail`，1509ms 超时） |
-| 8 | app/auth 写载荷校验器漂移 | 新增共享样本矩阵 `docs/superpowers/specs/028-browser-automation/fixtures/write-payload-matrix.json`（5 合法含 trim/nullable/省略 snapshotId、19 非法）；`packages/auth/src/browser-automation.test.ts` 与 `packages/app/src/browser-automation/write-payload.test.ts` 各自读取断言（无运行期跨包 import） | 两包各自矩阵测试绿（auth 13 pass / app 38 pass）；变异：app `readBrowserWriteMetadata` 放行未知顶层字段 → `共享矩阵：非法样本一律返回 undefined` 1 fail |
+| 8 | app/auth 写载荷校验器漂移 | 新增共享样本矩阵 `docs/superpowers/specs/028-browser-automation/fixtures/write-payload-matrix.json`（5 合法含 trim/nullable/省略 snapshotId、**21 非法**）；`packages/auth/src/browser-automation.test.ts` 与 `packages/app/src/browser-automation/write-payload.test.ts` 各自读取断言（无运行期跨包 import） | 两包各自矩阵测试绿（auth 15 pass / app 38 pass）；变异：app `readBrowserWriteMetadata` 放行未知顶层字段 → `共享矩阵：非法样本一律返回 undefined` 1 fail |
 | Minor | 只读字段、指标步数、试点矛盾、畸形可选快照、`click_navigation` 回读失败、page_fingerprint 短词边界、metrics.test.ts 纳入 FR 覆盖清单 | 只读字段 `fill_field`/写 changes → `bad_input`；`browser-mcp-server.ts` `recordTaskStep` 仅在门禁（身份/会话/工具名/参数/未配对）之后计步（`wrapStep`），门失败不计数；`fr-coverage.test.ts` 加入 `metrics.test.ts`；畸形可选快照丢弃并保留 verification+审计 ok；`click_navigation` 回读失败抛 `browser_unavailable`；ASCII 短词按词边界匹配 | 对应 `tools.test.ts`/`metrics.test.ts`/`relay-write.test.ts` 用例；`metrics.test.ts` 断言身份/会话/未知工具/坏参数 `taskSteps=0`、通过门后 `=1`；`click_navigation` 注入第 2 次 evaluate 失败断言报错 |
 
 ## 4.2 独立评审 fix wave1（C1–C4 / I1–I7，2026-12-23）
@@ -110,24 +110,42 @@
 | I6 | 截图上限复用 32KiB 快照上限，默认不可用 | auth 新增 `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES`（默认 4 MiB）与 `screenshotMaxBytes`；桥 `constants/snapshot/tools` 同口径；中继 `screenshot` 工具与失败附图只受截图上限；CONFIG/.env.example/contracts 同步 | `auth/browser-automation.test.ts` 默认/覆盖/非法/独立于快照；`tools.test.ts` 32B 快照上限下 1KB 截图成功、env 覆盖受限；`relay-tools.test.ts` 中继同口径；变异：中继改用快照上限 → 1 fail |
 | I7 | 安全/正确性 minors | ① URL 控制字符（`\t`/`\n`/`\r`/NUL）先剥离再判协议（`snapshot.ts` 导出 `isHttpAbsoluteUrl`/`isNavigableHref`，tools/cdp 共用）；② 写目标锚点解析后非 http(s) 拒（`resolvedAnchorIsHttp`）；③ `system` 格式校验（中继 open_page/写/读填点击 + 桥复核）；④ 失败提示词收窄 + 剥离 `暂无错误/无异常/0 个错误` 等良性上下文；⑤ `read_page focus` 作为裁剪优先级并生成对应 `focusHint` | `snapshot.test.ts` 控制字符矩阵 + focus 裁剪、`tools.test.ts` open_page 控制字符/写目标非 http 锚点/失败词良性/真实失败/read_page focus；变异：`isNavigableHref` 不剥控制字符 → 1 fail |
 
+## 4.3 独立评审 fix wave2（W2-1–W2-9 + minors，2026-12-23）
+
+> 证据（RED/GREEN/变异命令与输出）详见 worktree `.superpowers/fix-028/wave2-report.md`。所有变异均实际执行后还原。
+
+| # | 发现 | 修复（文件） | 测试 / 变异（本轮实跑） |
+|---|---|---|---|
+| W2-1 | FR-028 指标仅测试调用、无生产出口；无任务级聚合 | `browser-metrics.ts` 新增按 sessionId 的 `tasks[]`（steps/total/max/avg，最多 256，任务=sessionId 口径写入注释与 data-model §2.4）；`browser-relay-http.ts` 启动后按 `OPENHIVE_BROWSER_METRICS_INTERVAL_MS`（默认 60s，auth 新增 `metricsIntervalMs` 读口）周期调用注入 `metricsLogger`（默认 `console.log`），`stop()` 幂等补最终快照，logger 抛错不影响主流程；metrics 计数传 sessionId | `metrics.test.ts` 4 条（初始/单项/任务聚合/生产中继周期+stop 注入 logger 幂等）；auth `metricsIntervalMs` 默认/覆盖/非法；变异：`emitMetrics` 提前 return → `0 pass / 1 fail`（周期指标日志未触发） |
+| W2-2 | FR-021 身份/会话门拒绝无记录（US6 AS6） | `browser-mcp-server.ts` 新增 `BrowserGateRejectRecord`/`log` 注入缝（默认 `console.warn`）：身份/目录失败 `userId:null`、缺会话/活跃会话冲突带可信 userId/sessionId/tool，字段有界、不含目录路径/原始 meta/token/不可信 userId；写/读会话冲突均记录；不可信身份不写审计操作人 | `relay-tools.test.ts` FR-021 身份门断言 4 条拒绝记录且不含 USER_B/目录；`relay-write.test.ts` 缺会话留安全日志且审计仍空；活跃会话冲突用例沿用；变异：`recordGateReject` 不调用 logger → `0 pass / 1 fail`（`rejects` 预期 4 条实得 `[]`） |
+| W2-3 | FR-027 PG NOTIFY >8000 字节载荷失败/超时 | `browser-broker.ts` 新增分片传输：≤8000 单条保持；>8000 按 5500 字节原始数据 base64url 切片 + chunk 头（每片 ≤8000），`transferId` 重组；常量上限 8MiB/4096 片/64 半成品/10s 超时（可注入）；`publish` 任一片失败立即抛错 → dispatch 立即 `bridge_offline`（不静默等超时），结果广播失败显式 warn；`decodePgBrokerPayload` 单条契约不变；LocalBroker 不变 | `queue-broker.test.ts` 新增 4 条：大请求 + 32KiB 快照结果经假 PG 总线多片跨实例往返（每片 ≤8000、0 半成品）；分片超时丢弃不 accept；publish 第 2 片失败立即 reject 且 <800ms；编码边界/畸形拒绝。既有惰性连接测试改断多片重组 + 超 8MiB 抛 `BrowserBrokerPayloadError`。变异：分片关闭返回单条 → `0 pass / 1 fail`（bridge_offline） |
+| W2-4 | FR-012 汇报无确定性摘要字段 | 桥 `tools.ts` 新增 `WriteSummary`/`buildWriteSummary` 并随写成功 `data.summary` 返回；中继 `browser-mcp-server.ts` 用已校验 payload + 回读 verification 重建 `summary` 输出（不信任桥自由文本），纳入字节预算裁剪（summary→verification）；SKILL.md 要求按 summary 汇报；契约/数据模型同步 | 桥 `tools.test.ts` 精确断言 summary；`relay-write.test.ts` 4 写工具精确 summary、超限裁剪仍含 summary、跨包 DTO 测试（真实桥 `buildWriteVerificationResult` 输出被中继接受）；变异：中继 `writeSummaryOf.operation` 写死 `submit` → `0 pass / 1 fail`（Expected create Received submit） |
+| W2-5 | FR-005/FR-020/FR-024 规格与实现/分期不一致 | spec/plan/data-model/contracts 统一：FR-005 为「首次浏览器操作类工具调用」查在线/配对 + 首次读页 `auth_required`、本地技能工具除外；FR-020 M1 每账号单终端的固定终端/标签页不漂移、多终端选定归 M2；FR-024 明确为部署 env 门控、无运行期端点审批，`createLayer` 启动期固定告警；US/SC/TDD 映射同步 | `relay-tools.test.ts` FR-005 标题/断言更新并补离线 `list_systems` 成功；`browser-bridge/test/tools.test.ts` 新增 FR-020 任务内页面/目标不漂移（open_page 后 read/fill/click 同页同目标、无隐式导航） |
+| W2-6 | TDD-001 覆盖校验可被空/跳过用例绕过、清单硬编码 | `fr-coverage.test.ts` 重写：动态发现 3 个目录 + 显式修改测试清单（排除自身）；屏蔽注释/字符串/模板/正则后解析 test/it/describe 块；拒绝 `.skip/.only/.todo`、空回调、无 `expect/assert`（注释/字符串内不算）；自测 4 条 | 实得覆盖新测试文件与全 FR；自测含占位/空体/注释 expect/正则模板/skip/only/todo/describe.skip；变异：在 owned 测试注入 `test.skip("FR-001 跳过占位")` + `test("FR-001 空转占位")` → `3 pass / 1 fail`，列出 4 条问题（`.skip`、无 expect/assert） |
+| W2-7 | PAGE_SNAPSHOT_SCRIPT 未真执行 DOM，notices/caption 与 fixture 漂移 | 新增 `browser-bridge/test/page-snapshot-script.test.ts`（happy-dom 20.12.0 既有 workspace 版本作 devDependency，无新第三方包）；脚本修复：表格 caption 只认最近的 table（嵌套不串）、`tr` 用 ownerTable 归属、notices 与 fixture 同 token/aria-live=off 规则、密码值在页面内即清空 | 7 条场景：表单/密码清空/隐藏、嵌套表 caption/行、无 caption 外不继承内层、按钮分类含恶意 href、notices 同 fixture、trusted 输入监听/程序化不误报/二次注入、组合页与 fixture 同形。变异：`aria-live` 忽略 off 去掉 → `6 pass / 1 fail`（多出「静默区域」）；caption 归属检查绕过 → `2 pass / 1 fail`（外表继承内层 caption） |
+| W2-8 | 桥常量/写载荷校验跨包漂移 | 桥 `pair.test.ts` 动态 import `auth/src/browser-automation.ts` 测试期逐项比对 server/工具集/env/默认值/诊断枚举/写操作闭集（生产不跨包）；桥 `parseWritePayload` 继续对接共享矩阵（21 非法/5 合法）；`relay-write.test.ts` 新增真实桥 `buildWriteVerificationResult` 输出交给中继处理的跨包 DTO 用例 | `pair.test.ts` 20 pass；`tools.test.ts` 共用矩阵；`relay-write.test.ts` 13 pass |
+| W2-9 | 文档/quickstart/交付计数不一致 | `quickstart.md` 修正测试命令路径/conditions/preload、补桥 exe 构建与 site skill 部署步骤（`OPENHIVE_SYSTEM_SKILLS_ROOT/browser-automation/`）、补 metrics env 与 fix wave2 回归场景；`delivery.md` 修正矩阵非法样本 21、同步状态/缺口/本表；`CONFIG.md`/`.env.example` 增 `OPENHIVE_BROWSER_METRICS_INTERVAL_MS` 与 FR-024/4401 说明；`contracts`/`data-model`/`SKILL.md` 同步 summary/分片/指标/门日志/FR 口径 | 文档对账（见本文件与各自文件 diff） |
+| Minor | 配对消费回滚/失败日志、写 isPaired 抛错留痕、下载流中断日志、桥陈旧配置重装、引导 dock 渲染、速率限制 | ① `BrowserPairingStore.release` + pair 路由持久化失败回滚消费（用 `matchCause` 兜住 defect）；失败尝试安全 warn `browser.pair.rejected` 不回显码；② `executeWriteCall` isPaired 抛错仍 `failed("browser_unavailable")` 写审计；③ 下载流 `catchCause` 显式 warn；④ `planBridgeStartup` 换 origin 优先文件名新码、4401 清理后文件名有码即时重配（`repairPairCodeAfterAuthFailure`）；⑤ 新增 `onboarding-dock.tsx` 并从 `ai-session-slot` 接入，测试真实渲染 dock children+卡片顺序与就绪隐藏（真 slot 整挂仍受活服务器依赖，记缺口） | ① `http-pairing.test.ts` DB 外键失败 500 → 重试仍 500（非 401）→ 恢复用户后同码 200；失败日志 spy 断言不含配对码；② `relay-write.test.ts` isPaired 抛错审计 failed/code；③ 无自动化（日志路径）；④ `pair.test.ts` 启动决策/4401 恢复码 2 条；⑤ `onboarding-card.test.tsx` 25 pass。配对速率限制未实现（仅安全日志，见缺口） |
+
 ## 5. 缺口表（未跑即未覆盖，TDD-008/009）
 
 | 缺口 | 状态 | 说明 |
 |---|---|---|
 | M0 可行性摸底 | **未跑** | 真实内网系统页面可读性（iframe/旧框架/特殊控件）、真实终端浏览器调试端口可用性、`AttachCdpDriver` vs `OwnedBrowserDriver` 选型，均只在桩驱动/ fixture 上验证 |
-| 真实终端 + 真实浏览器 CDP | **未跑** | `PAGE_SNAPSHOT_SCRIPT` 真实 DOM 执行、点击后页面加载/回读轮询 5s 是否足够、不同框架 `fill` 状态更新、真实浏览器焦点/键盘导航 |
+| 真实终端 + 真实浏览器 CDP | **未跑** | `PAGE_SNAPSHOT_SCRIPT` 真实 DOM 执行（happy-dom 真执行补齐 §4.3 W2-7，仍非真 Chromium）、点击后页面加载/回读轮询 5s 是否足够、不同框架 `fill` 状态更新、真实浏览器焦点/键盘导航 |
 | 真实登录/强认证 | **未跑** | 真实 UKey、人脸、语音、验证码/动态口令与真实登录态仅用特征 fixture 验证 |
 | 真实内网试点系统验收（SC-010） | **未跑** | 真实试点系统人工走通全流程、AI 辅助 vs 手工步数/耗时对照未做 |
-| 真实模型端点合规（FR-024 部署前提） | **未跑** | 仅用确定性桩/直接工具调用；模型端点是否为内网或已批准服务需现场验证 |
-| 真实多副本 PG `LISTEN/NOTIFY` | **未跑** | PGlite 无 NOTIFY；仅用假 PG 总线验证频道编解码、惰性连接、假回路与超时；最终修复轮补了「两个 `BrowserCallDispatcher` + 假 PG 总线跨实例派发」端到端（sender 无桥、owner 有桥），真实多副本仍待部署验收 |
-| 真栈/真实 WS 联调与右栏真实视觉 | **未跑** | 组件用 happy-dom；右栏真实 DOM 呈现/视觉、真实 JSONC 配置写入与重启保留未在真栈验收 |
-| 下载与引导端到端 | **部分已实现、真机未跑** | 下载端点用 fixture 二进制测（文件名已带 `-s-<base64url(origin)>`）；前端默认下载已改 `fetch` 校验 ok/octet-stream/非空 blob 并映射诊断（注入 fetch/saveFile 组件测），`binary_unavailable` 等诊断前端可观测（§4.2 I2）；真实 exe 编译、双击运行、绿色单文件/普通权限未验；开机自启已实现 HKCU Run + 注入 exec 单测（enable/disable/opt-out/失败 best-effort，§4.2 C4），**真实 Windows 重启开机自启未验**；真实终端反解 origin 配对未在真机验收 |
-| 浏览器真实自检探针 | **部分已实现、真机未跑** | 桥驱动 `diagnostics()`（连接状态/可执行文件 not_found/busy）+ auth/ping 上报 + Hub 存储 + `/status.diagnostic` + 卡片映射均有单测（§4.2 I2）；**不实际拉起浏览器探测真实调试端口占用**（best-effort 状态，真实浏览器未安装/被占用仍属 M0 人工验收）；PAGE 真栈探针未跑 |
-| 真实多副本 PG `LISTEN/NOTIFY` | **未跑** | PGlite 无 NOTIFY；仅用假 PG 总线验证频道编解码、惰性连接、假回路与超时；最终修复轮补了「两个 `BrowserCallDispatcher` + 假 PG 总线跨实例派发」端到端（sender 无桥、owner 有桥），真实多副本仍待部署验收 |
-| site skill 下发到远端桥终端 | **已实现（本轮修复）** | 中继在 `open_page`/写工具派发附带 `_site_skill`（entry_urls/page_fingerprint/auth_signals），桥与本地技能合并并缓存；服务端技能缺失/非法时 `console.warn` 并按无技能继续（桥退回本地/通用启发式）。真实 pilot 文件解析与命中、两端合并/缓存/缺失告警均有单测；真实远端终端 + 真 pilot 页面未联调 |
-| FR-028 指标出口边界 | **已实现进程内指标** | 在线连接数/转发请求量/任务步数与耗时/单次快照字节数/确认询问与拒绝率均在 `browser-metrics.ts` 进程内累加，`snapshotBrowserMetrics()` 程序化读取（可打日志），并有单测；M1 无独立监控接入/HTTP 指标端点/持久化，重启归零（独立监控与展示归 M2） |
-| 生产 PG 接线端到端 | **部分未跑** | T010 `isPaired` 生产闭包、T011 `createLayer` 真实 PG 写审计流程只有类型检查/桩层；最终修复轮 `BrowserCallDispatcher` PG 跨实例派发用假 PG 总线端到端覆盖，真实 PG 端到端仍未跑 |
-| 既有审查 deferred minors | 已登记（本轮消化部分） | 本轮已修：只读字段拒填、指标步数门禁与 `metrics.test.ts` 纳入 FR 覆盖、试点 forbidden/writes 矛盾、畸形可选快照丢弃保 verification、`click_navigation` 回读失败不再静默成功、page_fingerprint 短英文词边界、app/auth 写载荷漂移矩阵。仍余：配对限流/代理头信任、路由级 5s auth 超时仅 Hub 单测、配置写失败不重试、`listSystems` 静默跳过损坏文件、PG 结果 >8000 字节超时边界、写后通知匹配偏宽、真实远端技能下发联调（均不阻塞 M1 自动化门禁）。fix wave1 已消化：自动放行绕过、ws/wss 部署协议、大表 read_table、开机自启实现（真机未验）、引导卡状态机/低频轮询、默认下载校验与真实诊断映射、失败快照/截图附件、delete/after:null/readonly 载荷语义、site skill forbidden/writes 硬拦与 system 直达、截图独立上限、URL 控制字符/写目标锚点/system 格式/失败词/focus（§4.2） |
+| 真实模型端点合规（FR-024 部署前提） | **未跑** | fix wave2 明确为部署 env 门控 + 启动期固定告警（无运行期审批/探测）；仅用确定性桩/直接工具调用；模型端点是否为内网或已批准服务需现场验证 |
+| 真实多副本 PG `LISTEN/NOTIFY` | **未跑** | PGlite 无 NOTIFY；假 PG 总线端到端覆盖单条/多片（>8000 字节请求与 32KiB 快照结果分片重组、超时、publish 失败、跨实例 FIFO/会话绑定）；**真实 PG NOTIFY 多副本分片传输未验**（§4.3 W2-3） |
+| 真栈/真实 WS 联调与右栏真实视觉 | **未跑** | 组件用 happy-dom；右栏真实 DOM 呈现/视觉、真实 JSONC 配置写入与重启保留未在真栈验收；`AiSessionSlot` 整挂受活服务器依赖（`ai-session-slot.tsx` 文件头记录），只测到 `BrowserOnboardingDock` 组件真实渲染 + 源码结构 |
+| 下载与引导端到端 | **部分已实现、真机未跑** | 下载端点用 fixture 二进制测（文件名已带 `-s-<base64url(origin)>`）；前端默认下载已改 `fetch` 校验 ok/octet-stream/非空 blob 并映射诊断（注入 fetch/saveFile 组件测），`binary_unavailable` 等诊断前端可观测（§4.2 I2）；fix wave2 补配对 DB 失败回滚消费、陈旧 `bridge.json` 换 origin 优先新码/4401 清理重配、失败安全日志；真实 exe 编译、双击运行、绿色单文件/普通权限未验；开机自启已实现 HKCU Run + 注入 exec 单测（enable/disable/opt-out/失败 best-effort，§4.2 C4），**真实 Windows 重启开机自启未验**；真实终端反解 origin 配对未在真机验收 |
+| 浏览器真实自检探针（FR-002） | **部分已实现、真机未跑** | 桥驱动 `diagnostics()`（连接状态/可执行文件 not_found/busy）+ auth/ping 上报 + Hub 存储 + `/status.diagnostic` + 卡片映射均有单测（§4.2 I2）；**不实际拉起浏览器探测真实调试端口占用**（best-effort 状态，真实浏览器未安装/被占用仍属 M0 人工验收）；PAGE 真栈探针未跑 |
+| FR-004 开机自启 | **已实现（wave1）、真机未验** | Windows 普通用户 best-effort 写 HKCU Run（`reg add`，无管理员；失败不影响配对）；`--no-autostart`/env opt-out 清理；非 Windows `unsupported`；仅注入 exec 单测覆盖 enable/disable/失败/opt-out，**真实 Windows 重启开机自启未验** |
+| FR-015 失败附件（快照摘要+截图） | **已实现（wave1）、真实浏览器未验** | `page_mismatch`/`element_not_found` 附有界快照 + 截图（超 `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES` 省略并 `screenshotOmitted`），`auth_required` 只附快照；桥/中继按码白名单二次裁剪有单测；真实浏览器截图/失败页面未跑 |
+| site skill 下发到远端桥终端 | **已实现（wave1 修复）** | 中继在 `open_page`/写工具派发附带 `_site_skill`（entry_urls/page_fingerprint/auth_signals/forbidden/writes），桥与本地技能合并并缓存；服务端技能缺失/非法时 `console.warn` 并按无技能继续（桥退回本地/通用启发式）。真实 pilot 文件解析与命中、两端合并/缓存/缺失告警均有单测；部署步骤见 quickstart §2（拷贝到 `OPENHIVE_SYSTEM_SKILLS_ROOT/browser-automation/`）；真实远端终端 + 真 pilot 页面未联调 |
+| FR-028 指标出口边界 | **已实现生产中继导出（fix wave2）** | 在线连接数/转发请求量/任务步数与耗时（含按 sessionId 的 `tasks[]` 任务级聚合）/快照字节/确认询问与拒绝率在 `browser-metrics.ts` 进程内累计；`startBrowserRelayHttp` 按 `OPENHIVE_BROWSER_METRICS_INTERVAL_MS` 周期把快照交给注入 logger（默认 `console.log`），`stop()` 补最终快照；单测覆盖生产接线。M1 无持久化/HTTP 指标端点/监控界面（归 M2），重启归零；真实监控接入未跑 |
+| 生产 PG 接线端到端 | **部分未跑** | T010 `isPaired` 生产闭包、T011 `createLayer` 真实 PG 写审计流程只有类型检查/桩层；`BrowserCallDispatcher` PG 跨实例派发（含分片）用假 PG 总线端到端覆盖，真实 PG 端到端仍未跑 |
+| 既有审查 deferred minors | 已登记（本轮消化部分） | 本轮固定评审+fix wave1+fix wave2 已消化：只读字段拒填、指标步数门禁与 `metrics.test.ts` 纳入 FR 覆盖、试点 forbidden/writes 矛盾、畸形可选快照丢弃保 verification、`click_navigation` 回读失败不再静默成功、page_fingerprint 短英文词边界、app/auth 写载荷漂移矩阵、自动放行绕过、ws/wss 部署协议、大表 read_table、开机自启（真机未验）、引导卡状态机/低频轮询、默认下载校验与真实诊断映射、失败快照/截图附件、delete/after:null/readonly 载荷语义、site skill forbidden/writes 硬拦与 system 直达、截图独立上限、URL 控制字符/写目标锚点/system 格式/失败词/focus、FR-028 生产指标导出、FR-021 门拒绝日志、PG >8000 分片传输、FR-012 确定性 summary、FR-005/020/024 文档对齐、FR 覆盖校验加固、`PAGE_SNAPSHOT_SCRIPT` happy-dom 真执行、跨包常量/DTO 测试、配对 DB 失败回滚与安全失败日志、陈旧配置重装恢复、isPaired 抛错审计、下载流中断日志、onboarding dock 渲染测试。仍余：配对失败**速率限制未实现**（仅安全日志与 DB 回滚）、代理头信任、路由级 5s auth 超时仅 Hub 单测、配置写失败不重试、`listSystems` 静默跳过损坏文件、写后通知匹配偏宽、真实远端技能下发联调、真实 PG 分片传输验收、真实 Windows 自启重启（均不阻塞 M1 自动化门禁） |
 
 ## 6. 未运行项汇总
 

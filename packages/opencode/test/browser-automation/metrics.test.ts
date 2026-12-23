@@ -12,7 +12,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
+import { BROWSER_AUTOMATION_ENABLED_ENV } from "@opencode-ai/auth/browser-automation"
 import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
+import type { Config } from "@/config/config"
+import { Effect } from "effect"
+import { startBrowserRelayHttp } from "@/server/openhive/browser-relay-http"
 import {
   recordConfirmationAsk,
   recordConfirmationReject,
@@ -22,6 +26,7 @@ import {
   resetBrowserMetrics,
   setOnlineConnections,
   snapshotBrowserMetrics,
+  type BrowserMetricsSnapshot,
 } from "@/server/openhive/browser-metrics"
 import { createBrowserMcpServer } from "@/server/openhive/browser-mcp-server"
 import { BrowserHub, type BridgeSession, type BridgeTransport } from "@/server/openhive/browser-relay"
@@ -181,26 +186,29 @@ describe("028 T018 · 浏览器自动化指标（FR-028）", () => {
       confirmationAsks: 0,
       confirmationRejects: 0,
       confirmationRejectRate: 0,
+      tasks: [],
     })
 
     setOnlineConnections(2)
     recordForwardedRequest()
-    recordTaskStep(12)
-    recordTaskStep(30)
+    recordTaskStep(12, "ses_metric_a")
+    recordTaskStep(30, "ses_metric_a")
+    recordTaskStep(7, "ses_metric_b")
     recordSnapshotBytes(100)
     recordSnapshotBytes(250)
     recordConfirmationAsk()
     recordConfirmationAsk()
     recordConfirmationReject()
 
-    expect(snapshotBrowserMetrics()).toEqual({
+    const populated = snapshotBrowserMetrics()
+    expect(populated).toEqual({
       onlineConnections: 2,
       forwardedRequests: 1,
-      taskSteps: 2,
-      taskDurationTotalMs: 42,
+      taskSteps: 3,
+      taskDurationTotalMs: 49,
       taskDurationMaxMs: 30,
-      taskDurationLastMs: 30,
-      taskDurationSamples: 2,
+      taskDurationLastMs: 7,
+      taskDurationSamples: 3,
       snapshotCount: 2,
       snapshotBytesTotal: 350,
       snapshotBytesMax: 250,
@@ -208,6 +216,10 @@ describe("028 T018 · 浏览器自动化指标（FR-028）", () => {
       confirmationAsks: 2,
       confirmationRejects: 1,
       confirmationRejectRate: 0.5,
+      tasks: [
+        { sessionId: "ses_metric_a", steps: 2, durationTotalMs: 42, durationMaxMs: 30, durationAvgMs: 21 },
+        { sessionId: "ses_metric_b", steps: 1, durationTotalMs: 7, durationMaxMs: 7, durationAvgMs: 7 },
+      ],
     })
 
     resetBrowserMetrics()
@@ -302,6 +314,10 @@ describe("028 T018 · 浏览器自动化指标（FR-028）", () => {
     expect(afterSecond.snapshotBytesLast).toBe(secondBytes)
     expect(afterSecond.snapshotBytesTotal).toBe(firstBytes + secondBytes)
     expect(afterSecond.snapshotBytesMax).toBe(Math.max(firstBytes, secondBytes))
+    // 任务级聚合（任务 = sessionId）：两次调用都归到 SESSION_A。
+    expect(afterSecond.tasks).toHaveLength(1)
+    expect(afterSecond.tasks[0]).toMatchObject({ sessionId: SESSION_A, steps: 2 })
+    expect(afterSecond.tasks[0]?.durationTotalMs).toBe(afterSecond.taskDurationTotalMs)
 
     session.disconnect()
     expect(snapshotBrowserMetrics().onlineConnections).toBe(0)
@@ -309,5 +325,54 @@ describe("028 T018 · 浏览器自动化指标（FR-028）", () => {
     hub.closeAll()
     await client.close()
     await server.close()
+  })
+
+  test("FR-028 生产中继指标导出：startBrowserRelayHttp 周期日志 + stop 最终快照交给注入 logger", async () => {
+    resetBrowserMetrics()
+    setOnlineConnections(3)
+    recordTaskStep(25, "ses_metrics_export")
+    recordSnapshotBytes(777)
+    const received: Array<{ readonly snapshot: BrowserMetricsSnapshot; readonly reason: string }> = []
+    const writes: unknown[] = []
+    const hub = new BrowserHub({ authTimeoutMs: 1000, heartbeatTimeoutMs: 30_000, lastSeenWriteIntervalMs: 0 })
+    const config = {
+      updateGlobal: (patch: unknown) => {
+        writes.push(patch)
+        return Effect.succeed({ info: patch as Config.Info, changed: true })
+      },
+    } as unknown as Pick<Config.Interface, "updateGlobal">
+    const handle = await startBrowserRelayHttp({
+      hub,
+      workspaceRoot: WORKSPACE_ROOT,
+      env: { [BROWSER_AUTOMATION_ENABLED_ENV]: "1" },
+      config,
+      isPaired: async () => true,
+      metricsIntervalMs: 20,
+      metricsLogger: (snapshot, reason) => received.push({ snapshot, reason }),
+    })
+    try {
+      expect(handle.enabled).toBe(true)
+      await waitFor(() => received.some((item) => item.reason === "interval"), "周期指标日志未触发", 2000)
+      const periodic = received.find((item) => item.reason === "interval")
+      expect(periodic?.snapshot).toMatchObject({
+        onlineConnections: 3,
+        taskSteps: 1,
+        snapshotBytesLast: 777,
+      })
+      expect(periodic?.snapshot.tasks).toEqual([
+        expect.objectContaining({ sessionId: "ses_metrics_export", steps: 1, durationTotalMs: 25 }),
+      ])
+      await handle.stop()
+      const finalLogs = received.filter((item) => item.reason === "stop")
+      expect(finalLogs).toHaveLength(1)
+      expect(finalLogs[0]?.snapshot).toMatchObject({ onlineConnections: 3, taskSteps: 1 })
+      // 再次 stop 幂等，不再重复输出。
+      await handle.stop()
+      expect(received.filter((item) => item.reason === "stop")).toHaveLength(1)
+      expect(writes.length).toBeGreaterThanOrEqual(2)
+    } finally {
+      hub.closeAll()
+      if (handle.enabled) await handle.stop()
+    }
   })
 })

@@ -181,11 +181,14 @@ export const BROWSER_QUEUE_TIMEOUT_MS_ENV = "OPENHIVE_BROWSER_QUEUE_TIMEOUT_MS"
 export const BROWSER_BROKER_ENV = "OPENHIVE_BROWSER_BROKER"
 /** 服务端下发下载的本机助手可执行文件路径。 */
 export const BROWSER_BRIDGE_BIN_ENV = "OPENHIVE_BROWSER_BRIDGE_BIN"
+/** 进程内指标周期日志间隔（毫秒；FR-028 fix wave2；重启归零、不持久化）。 */
+export const BROWSER_METRICS_INTERVAL_MS_ENV = "OPENHIVE_BROWSER_METRICS_INTERVAL_MS"
 
 export const DEFAULT_SNAPSHOT_MAX_BYTES = 32768
 export const DEFAULT_SCREENSHOT_MAX_BYTES = 4 * 1024 * 1024
 export const DEFAULT_PAIRING_TTL_SECONDS = 600
 export const DEFAULT_QUEUE_TIMEOUT_MS = 60000
+export const DEFAULT_METRICS_INTERVAL_MS = 60000
 export const BROKER_LOCAL = "local"
 export const BROKER_PG = "pg"
 export const DEFAULT_BROWSER_BROKER = BROKER_LOCAL
@@ -226,6 +229,11 @@ export function pairingTtlSeconds(env: Env = process.env): number {
 /** 单用户排队超时（毫秒）：默认 60000，非法值回落默认。 */
 export function queueTimeoutMs(env: Env = process.env): number {
   return positiveInt(env, BROWSER_QUEUE_TIMEOUT_MS_ENV, DEFAULT_QUEUE_TIMEOUT_MS)
+}
+
+/** 进程内指标周期日志间隔（毫秒）：默认 60000，非法值回落默认（FR-028 fix wave2）。 */
+export function metricsIntervalMs(env: Env = process.env): number {
+  return positiveInt(env, BROWSER_METRICS_INTERVAL_MS_ENV, DEFAULT_METRICS_INTERVAL_MS)
 }
 
 // ---------------------------------------------------------------------------

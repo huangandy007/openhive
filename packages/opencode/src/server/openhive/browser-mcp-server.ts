@@ -273,6 +273,18 @@ const TOOLS: readonly Tool[] = [
   ...WRITE_MCP_TOOL_NAMES.map((name) => writeToolDefinition(name, WRITE_TOOL_DESCRIPTIONS[name])),
 ]
 
+/** 【保留的定制 · 同步上游时不要丢】028 fix wave2（FR-021 / US6 AS6）：身份/会话门拒绝的安全结构化记录。 */
+export interface BrowserGateRejectRecord {
+  readonly event: "browser.gate.rejected"
+  readonly reason: "identity_required" | "session_mismatch"
+  /** 已通过身份门才填可信 userId；身份/目录校验失败一律 null（绝不把不可信 meta 当操作人）。 */
+  readonly userId: string | null
+  readonly sessionId: string | null
+  readonly tool: string
+}
+
+export type BrowserGateRejectLogger = (record: BrowserGateRejectRecord) => void
+
 export interface BrowserMcpDeps {
   readonly hub: BrowserHub
   readonly workspaceRoot: string
@@ -290,6 +302,11 @@ export interface BrowserMcpDeps {
    * 写入失败只 warn，不影响工具结果。
    */
   readonly audit?: BrowserWriteAuditSink
+  /**
+   * 身份/会话/跨会话门拒绝记录器；缺省 console.warn（结构化对象、不含请求路径/页面正文/token）。
+   * 不对无效/不可信 user id 写审计（避免冒充操作人）；仅安全日志记录。
+   */
+  readonly log?: BrowserGateRejectLogger
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -298,6 +315,38 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** 桥侧接受的站点技能内部参数名（与 `packages/browser-bridge` 的 SITE_SKILL_ARG 一致）。 */
 const SITE_SKILL_ARG = "_site_skill"
+
+function safeToolLabel(toolName: unknown): string {
+  if (typeof toolName !== "string") return "<unknown>"
+  const trimmed = toolName.trim()
+  if (trimmed === "") return "<unknown>"
+  return trimmed.slice(0, 64)
+}
+
+/** 安全结构化记录一次门拒绝：logger 抛错不影响拒绝结果；不记录任何原始 `_meta`/目录路径。 */
+function recordGateReject(
+  deps: BrowserMcpDeps,
+  record: {
+    readonly reason: BrowserGateRejectRecord["reason"]
+    readonly userId: string | null
+    readonly sessionId: string | null
+    readonly tool: unknown
+  },
+): void {
+  const event: BrowserGateRejectRecord = {
+    event: "browser.gate.rejected",
+    reason: record.reason,
+    userId: record.userId,
+    sessionId: record.sessionId,
+    tool: safeToolLabel(record.tool),
+  }
+  try {
+    const logger = deps.log ?? ((item: BrowserGateRejectRecord) => console.warn("[openhive-browser] 调用被拒绝", item))
+    logger(event)
+  } catch {
+    // 记录失败不改变拒绝结果。
+  }
+}
 
 /** 中继随 `open_page`/写工具下发给桥的站点技能字段子集（不含正文/凭据）。 */
 interface DispatchedSiteSkill {
@@ -1012,8 +1061,25 @@ interface WriteVerification {
   snapshotId: string
 }
 
+/**
+ * 【保留的定制 · 同步上游时不要丢】028 fix wave2（FR-012）：写成功结果的确定性摘要。
+ * 由中继用「已校验 payload + 已验证回读」重建，不信任桥/模型的自由文本。
+ */
+interface WriteSummary {
+  system: string
+  object: string
+  operation: BrowserWritePayload["operation"]
+  target: string
+  verification: "ok"
+  evidence: string
+  snapshotId: string
+}
+
 const WRITE_EVIDENCE_MAX_BYTES = 512
 const WRITE_SNAPSHOT_ID_MAX_BYTES = 128
+const WRITE_SUMMARY_SYSTEM_MAX_BYTES = 128
+const WRITE_SUMMARY_OBJECT_MAX_BYTES = 256
+const WRITE_SUMMARY_TARGET_MAX_BYTES = 128
 
 /** 回读不符统一用契约 §7 固定文案（同桥返回 `result_mismatch` 的文案）。 */
 function writeMismatch(): BrowserToolFailure {
@@ -1039,54 +1105,79 @@ function sanitizeWriteVerification(data: Record<string, unknown>): WriteVerifica
   }
 }
 
-/** `{ ok: true, verification }` 的序列化字节数（无 snapshot 时）。 */
-function writeVerificationOnlyBytes(verification: WriteVerification): number {
-  return Buffer.byteLength(JSON.stringify({ ok: true, verification }), "utf8")
+function writeSummaryOf(payload: BrowserWritePayload, verification: WriteVerification): WriteSummary {
+  return {
+    system: boundText(payload.system, WRITE_SUMMARY_SYSTEM_MAX_BYTES),
+    object: boundText(payload.object, WRITE_SUMMARY_OBJECT_MAX_BYTES),
+    operation: payload.operation,
+    target: boundText(payload.target, WRITE_SUMMARY_TARGET_MAX_BYTES),
+    verification: "ok",
+    evidence: verification.evidence,
+    snapshotId: verification.snapshotId,
+  }
 }
 
-/** `{ ok: true, verification, snapshot }` 中快照前包装 + 结尾 `}` 的精确字节开销。 */
-function writeSnapshotWrapperOverhead(verification: WriteVerification): number {
-  const prefix = `{"ok":true,"verification":${JSON.stringify(verification)},"snapshot":`
-  return Buffer.byteLength(prefix, "utf8") + 1
+interface WriteResultParts {
+  readonly summary: WriteSummary
+  readonly verification: WriteVerification
 }
 
-/** 超限时先清空 evidence、再清空 snapshotId，把 verification 压进给定预算。 */
-function fitWriteVerification(
-  verification: WriteVerification,
-  overhead: (verification: WriteVerification) => number,
-  maxBytes: number,
-): WriteVerification {
-  if (overhead(verification) <= maxBytes) return verification
-  const withoutEvidence: WriteVerification = { status: "ok", evidence: "", snapshotId: verification.snapshotId }
-  if (overhead(withoutEvidence) <= maxBytes) return withoutEvidence
-  return { status: "ok", evidence: "", snapshotId: "" }
+/** 与最终 `textResult({ ok: true, summary, verification, snapshot? })` 完全同序的字节数。 */
+function writeResultBytes(parts: WriteResultParts, withSnapshot: boolean): number {
+  const json = JSON.stringify({ ok: true, summary: parts.summary, verification: parts.verification })
+  if (!withSnapshot) return Buffer.byteLength(json, "utf8")
+  return Buffer.byteLength(`${json.slice(0, -1)},"snapshot":`, "utf8") + 1
 }
 
 /**
- * 写工具成功结果：`{ ok: true, verification, snapshot? }`。
- *
- * - 只输出白名单字段（不把桥 data 的未知字段透传给模型）；
- * - `snapshot` 可选：存在时与读工具同一套 `trimSnapshot` 受信侧二次裁剪，包装开销按实际
- *   verification 精确计入；超限时置 `truncated: true` 与 `focusHint`；
- * - 上限极小到连 verification 都放不下时放弃可选 snapshot，不把已完成的写操作改判为失败。
+ * 把 summary/verification 压进给定预算：优先裁 summary 的长文本字段，再清空 evidence/snapshotId。
+ * 至少保留系统/操作类型/verification 状态，保证「做了什么 + 结果」的确定性骨架。
  */
-function buildWriteSuccessResult(data: unknown, maxBytes: number): CallToolResult {
+function fitWriteResult(payload: BrowserWritePayload, verification: WriteVerification, withSnapshot: boolean, maxBytes: number): WriteResultParts {
+  const full = writeSummaryOf(payload, verification)
+  const minimalVerification: WriteVerification = { status: "ok", evidence: "", snapshotId: "" }
+  const candidates: WriteResultParts[] = [
+    { summary: full, verification },
+    { summary: { ...full, object: "", target: "" }, verification },
+    { summary: { ...full, object: "", target: "", system: "", evidence: "" }, verification: { ...verification, evidence: "" } },
+    { summary: { ...full, object: "", target: "", system: "", evidence: "", snapshotId: "" }, verification: minimalVerification },
+  ]
+  for (const candidate of candidates) {
+    if (writeResultBytes(candidate, withSnapshot) <= maxBytes) return candidate
+  }
+  return candidates[candidates.length - 1]!
+}
+
+/**
+ * 写工具成功结果：`{ ok: true, summary, verification, snapshot? }`。
+ *
+ * - 只输出白名单字段（不把桥 data 的未知字段/桥自带 summary 透传给模型）——summary 由
+ *   服务端用已校验 payload + 回读 verification 重建，确定性回答「做了什么 + 结果是什么」；
+ * - `snapshot` 可选：存在时与读工具同一套 `trimSnapshot` 受信侧二次裁剪，包装开销按实际
+ *   summary + verification 精确计入；超限时置 `truncated: true` 与 `focusHint`；
+ * - 上限极小到连 summary/verification 都放不下时放弃可选 snapshot，不把已完成的写操作改判为失败。
+ */
+function buildWriteSuccessResult(data: unknown, maxBytes: number, payload: BrowserWritePayload): CallToolResult {
   if (!isRecord(data)) throw writeMismatch()
   if (data.ok === false) throw writeMismatch()
   const verification = sanitizeWriteVerification(data)
   const hasSnapshot = data.snapshot !== undefined && data.snapshot !== null
   if (!hasSnapshot) {
-    const fitted = fitWriteVerification(verification, writeVerificationOnlyBytes, maxBytes)
-    return textResult({ ok: true, verification: fitted })
+    const fitted = fitWriteResult(payload, verification, false, maxBytes)
+    return textResult({ ok: true, summary: fitted.summary, verification: fitted.verification })
   }
 
-  const fitted = fitWriteVerification(verification, writeSnapshotWrapperOverhead, maxBytes)
-  const overhead = writeSnapshotWrapperOverhead(fitted)
+  const fitted = fitWriteResult(payload, verification, true, maxBytes)
+  const overhead = writeResultBytes(fitted, true)
   if (overhead >= maxBytes) {
-    const withoutSnapshot = fitWriteVerification(verification, writeVerificationOnlyBytes, maxBytes)
-    return textResult({ ok: true, verification: withoutSnapshot })
+    const withoutSnapshot = fitWriteResult(payload, verification, false, maxBytes)
+    return textResult({ ok: true, summary: withoutSnapshot.summary, verification: withoutSnapshot.verification })
   }
-  // 可选 snapshot 畸形时丢弃快照、保留已完成的 verification（不能把成功写操作改判为失败）。
+  // 可选 snapshot 畸形时丢弃快照、保留已完成的 summary/verification（不能把成功写操作改判为失败）。
+  const discardSnapshot = (): CallToolResult => {
+    const withoutSnapshot = fitWriteResult(payload, verification, false, maxBytes)
+    return textResult({ ok: true, summary: withoutSnapshot.summary, verification: withoutSnapshot.verification })
+  }
   if (
     !isRecord(data.snapshot) ||
     !Array.isArray(data.snapshot.forms) ||
@@ -1095,8 +1186,7 @@ function buildWriteSuccessResult(data: unknown, maxBytes: number): CallToolResul
     !Array.isArray(data.snapshot.notices)
   ) {
     console.warn("[openhive-browser] 写工具返回的可选快照畸形，已丢弃快照并保留 verification")
-    const withoutSnapshot = fitWriteVerification(verification, writeVerificationOnlyBytes, maxBytes)
-    return textResult({ ok: true, verification: withoutSnapshot })
+    return discardSnapshot()
   }
   let snapshot: Snapshot
   try {
@@ -1104,14 +1194,13 @@ function buildWriteSuccessResult(data: unknown, maxBytes: number): CallToolResul
   } catch (error) {
     if (error instanceof BrowserToolFailure) {
       console.warn("[openhive-browser] 写工具返回的可选快照畸形，已丢弃快照并保留 verification")
-      const withoutSnapshot = fitWriteVerification(verification, writeVerificationOnlyBytes, maxBytes)
-      return textResult({ ok: true, verification: withoutSnapshot })
+      return discardSnapshot()
     }
     throw error
   }
   // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：单次快照字节计数。
   recordSnapshotBytes(snapshot.bytes)
-  return textResult({ ok: true, verification: fitted, snapshot })
+  return textResult({ ok: true, summary: fitted.summary, verification: fitted.verification, snapshot })
 }
 
 async function recordWriteAudit(
@@ -1159,7 +1248,13 @@ async function executeWriteCall(ctx: WriteCallContext): Promise<CallToolResult> 
   }
 
   if (deps.isPaired !== undefined) {
-    const paired = await deps.isPaired(userId)
+    let paired: boolean
+    try {
+      paired = await deps.isPaired(userId)
+    } catch {
+      // fix wave2：绑定探测抛错时仍按写失败留痕（browser.write/failed + code），不只回错误。
+      return failed("browser_unavailable")
+    }
     if (!paired) return failed("not_paired")
   }
 
@@ -1171,10 +1266,15 @@ async function executeWriteCall(ctx: WriteCallContext): Promise<CallToolResult> 
       args: { ...payload, ...(ctx.siteSkill === undefined ? {} : { [SITE_SKILL_ARG]: ctx.siteSkill }) },
       timeoutMs: deps.timeoutMs ?? BRIDGE_WRITE_TIMEOUT_MS,
     })
-    if (!outcome.ok) return failed(outcome.code, outcome.message, outcome)
+    if (!outcome.ok) {
+      if (outcome.code === "session_mismatch") {
+        recordGateReject(deps, { reason: "session_mismatch", userId, sessionId, tool })
+      }
+      return failed(outcome.code, outcome.message, outcome)
+    }
 
     try {
-      const result = buildWriteSuccessResult(outcome.data, maxBytes)
+      const result = buildWriteSuccessResult(outcome.data, maxBytes, payload)
       await recordWriteAudit(audit, { userId, payload, result: "ok" })
       return result
     } catch (error) {
@@ -1232,12 +1332,13 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
     const toolName = request.params.name
     // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：通过身份/会话/工具名/参数/未配对门之后的
     // 实际工具执行才计入一次任务步数与耗时（门禁失败不计；dispatch 返回的业务失败仍算一次执行）。
-    const counted = async (operation: () => Promise<CallToolResult>): Promise<CallToolResult> => {
+    const counted = async (sessionId: string, operation: () => Promise<CallToolResult>): Promise<CallToolResult> => {
       const stepStartedAt = performance.now()
       try {
         return await operation()
       } finally {
-        recordTaskStep(performance.now() - stepStartedAt)
+        // 【保留的定制 · 同步上游时不要丢】028 fix wave2（FR-028）：按 sessionId 聚合任务级步数/耗时。
+        recordTaskStep(performance.now() - stepStartedAt, sessionId)
       }
     }
     try {
@@ -1246,6 +1347,12 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
       try {
         identity = 解析调用身份({ workspaceRoot: deps.workspaceRoot, meta: request.params._meta })
       } catch (error) {
+        recordGateReject(deps, {
+          reason: "identity_required",
+          userId: null,
+          sessionId: null,
+          tool: toolName,
+        })
         if (error instanceof 身份错误) return failureResult(error.code, error.message)
         return failureResult("identity_required", "调用身份校验失败")
       }
@@ -1253,6 +1360,12 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
       // ② 会话绑定标识：T005 注入，缺失/空白即视为会话不符（不路由到未知会话）。
       const sessionId = sessionMetaOf(request.params._meta)
       if (sessionId === undefined) {
+        recordGateReject(deps, {
+          reason: "session_mismatch",
+          userId: identity.userId,
+          sessionId: null,
+          tool: toolName,
+        })
         return failureResult("session_mismatch", "缺少会话标识：_meta 未注入 openhive/session")
       }
 
@@ -1284,7 +1397,7 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
           dispatcher,
           maxBytes: snapshotMaxBytes(env),
           ...(siteSkill === undefined ? {} : { siteSkill }),
-          wrapStep: counted,
+          wrapStep: (operation) => counted(sessionId, operation),
         })
       }
       if (readFillTool === undefined) return failureResult("unknown_tool", `未知工具：${toolName}`)
@@ -1299,14 +1412,14 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
 
       // ⑤ 本地只读站点技能工具（T013）：读系统技能目录，不派发桥、不要求在线连接；身份/会话门已在上方完成。
       if (readFillTool === "list_systems") {
-        return await counted(async () => {
+        return await counted(sessionId, async () => {
           const listed = listSystems(env)
           if (!listed.ok) return failureResult(listed.code, listed.message)
           return textResult({ ok: true, systems: listed.systems })
         })
       }
       if (readFillTool === "get_site_skill") {
-        return await counted(async () => {
+        return await counted(sessionId, async () => {
           const loaded = getSiteSkill(args.system, env)
           if (!loaded.ok) return failureResult(loaded.code, loaded.message)
           return textResult({ ok: true, system: loaded.system, content: loaded.content })
@@ -1326,7 +1439,7 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
         const siteSkill = dispatchedSiteSkill(system, env)
         return siteSkill === undefined ? args : { ...args, [SITE_SKILL_ARG]: siteSkill }
       })()
-      return await counted(async () => {
+      return await counted(sessionId, async () => {
         const outcome = await dispatcher.call({
           userId: identity.userId,
           sessionId,
@@ -1334,7 +1447,17 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
           args: dispatchArgs,
           timeoutMs: deps.timeoutMs ?? BRIDGE_READ_TIMEOUT_MS,
         })
-        if (!outcome.ok) return failureResult(outcome.code, outcome.message, outcome, env)
+        if (!outcome.ok) {
+          if (outcome.code === "session_mismatch") {
+            recordGateReject(deps, {
+              reason: "session_mismatch",
+              userId: identity.userId,
+              sessionId,
+              tool: readFillTool,
+            })
+          }
+          return failureResult(outcome.code, outcome.message, outcome, env)
+        }
 
         const maxBytes = snapshotMaxBytes(env)
         const result = buildSuccessResult(readFillTool, outcome.data, args, maxBytes, screenshotMaxBytes(env))

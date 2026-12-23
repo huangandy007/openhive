@@ -13,15 +13,21 @@ import {
 import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
 import { createBrowserMcpServer } from "@/server/openhive/browser-mcp-server"
 import {
+  BROKER_CHUNK_MAX_DATA_BYTES,
   BROKER_PAYLOAD_MAX_BYTES,
+  BROKER_TRANSFER_MAX_BYTES,
   BROWSER_BROKER_CHANNEL,
   BrowserBrokerError,
+  BrowserBrokerPayloadError,
   LocalBroker,
   PgNotifyBroker,
   brokerModeOf,
   createBrowserBroker,
   decodePgBrokerPayload,
+  decodePgBrokerTransportChunks,
   encodePgBrokerPayload,
+  encodePgBrokerTransport,
+  parsePgBrokerChunkMessage,
   type BrowserBroker,
   type BrowserBrokerEnvelope,
   type PgBrokerNotification,
@@ -587,17 +593,31 @@ describe("028 T014 · BrowserBroker 缝与 PgNotifyBroker 编解码", () => {
     expect(decodePgBrokerPayload(notified[0]?.payload ?? "")).toEqual(first)
     expect(decodePgBrokerPayload(notified[1]?.payload ?? "")).toEqual(second)
 
-    const publishFailure = broker
-      .publish({
-        ...first,
-        envelope: { ...envelope("req_pg_big"), args: { blob: "x".repeat(BROKER_PAYLOAD_MAX_BYTES) } },
-      })
-      .then(
-        () => null,
-        (error: unknown) => error,
-      )
-    expect(await publishFailure).toBeInstanceOf(Error)
-    expect(notified).toHaveLength(2)
+    // fix wave2 FR-027：>8000 字节不再抛错，而是拆成多片（每片 ≤8000）并可重组。
+    const big = {
+      ...first,
+      envelope: { ...envelope("req_pg_big"), args: { blob: "x".repeat(BROKER_PAYLOAD_MAX_BYTES) } },
+    }
+    await broker.publish(big)
+    const chunkMessages = notified.slice(2).map((item) => item.payload)
+    expect(chunkMessages.length).toBeGreaterThan(1)
+    for (const message of chunkMessages) {
+      expect(Buffer.byteLength(message, "utf8")).toBeLessThanOrEqual(BROKER_PAYLOAD_MAX_BYTES)
+      expect(parsePgBrokerChunkMessage(message)).not.toBeNull()
+    }
+    expect(decodePgBrokerTransportChunks(chunkMessages)).toEqual(big)
+
+    // 超过整条传输上限（8MiB）显式拒绝，不静默截断/超时。
+    const overNotification = {
+      ...first,
+      envelope: { ...envelope("req_pg_over"), args: { blob: "x".repeat(BROKER_TRANSFER_MAX_BYTES) } },
+    }
+    const overFailure = broker.publish(overNotification).then(
+      () => null,
+      (error: unknown) => error,
+    )
+    expect(await overFailure).toBeInstanceOf(BrowserBrokerPayloadError)
+    expect(notified).toHaveLength(2 + chunkMessages.length)
     await broker.close()
   })
 
@@ -687,14 +707,45 @@ describe("028 T014 · BrowserBroker 缝与 PgNotifyBroker 编解码", () => {
 interface FakePgBus {
   readonly connectDb: () => PgNotifyClient
   readonly published: PgBrokerNotification[]
+  readonly rawPublished: string[]
 }
 
 function createFakePgBus(): FakePgBus {
   type Listener = { channel: string; onnotify: (payload: string) => void; active: boolean }
   const listeners = new Set<Listener>()
   const published: PgBrokerNotification[] = []
+  const rawPublished: string[] = []
+  const chunkParts = new Map<string, { total: number; parts: Map<number, string> }>()
+  const recordPublished = (payload: string) => {
+    const decoded = decodePgBrokerPayload(payload)
+    if (decoded !== null) {
+      published.push(decoded)
+      return
+    }
+    const chunk = parsePgBrokerChunkMessage(payload)
+    if (chunk === null) return
+    let entry = chunkParts.get(chunk.transferId)
+    if (entry === undefined) {
+      entry = { total: chunk.total, parts: new Map() }
+      chunkParts.set(chunk.transferId, entry)
+    }
+    entry.parts.set(chunk.seq, payload)
+    if (entry.parts.size !== entry.total) return
+    const ordered: string[] = []
+    for (let seq = 0; seq < entry.total; seq += 1) {
+      const part = entry.parts.get(seq)
+      if (part === undefined) return
+      ordered.push(part)
+    }
+    const reassembled = decodePgBrokerTransportChunks(ordered)
+    if (reassembled !== null) {
+      chunkParts.delete(chunk.transferId)
+      published.push(reassembled)
+    }
+  }
   return {
     published,
+    rawPublished,
     connectDb: () => ({
       $client: {
         listen: async (channel, onnotify) => {
@@ -708,8 +759,11 @@ function createFakePgBus(): FakePgBus {
           }
         },
         notify: async (channel, payload = "") => {
-          const decoded = decodePgBrokerPayload(payload)
-          if (decoded !== null) published.push(decoded)
+          if (Buffer.byteLength(payload, "utf8") > BROKER_PAYLOAD_MAX_BYTES) {
+            throw new Error("PG NOTIFY 单条载荷超过 8000 字节")
+          }
+          rawPublished.push(payload)
+          recordPublished(payload)
           for (const listener of Array.from(listeners)) {
             if (listener.channel !== channel) continue
             queueMicrotask(() => {
@@ -907,5 +961,172 @@ describe("028 T014 修复 · PG 远端调用经 owner 队列与会话绑定（FR
 
     respond(owner.bridge.session, owner.bridge.transport.calls()[0], { hold: true })
     expect(await active).toEqual({ ok: true, data: { hold: true } })
+  })
+
+  test("FR-027 大载荷分片传输：>8000 字节请求与 32KiB 快照结果经多片 NOTIFY 跨实例重组（每片 ≤8000）", async () => {
+    const owner = await startOwnerQueue()
+    const sender = createRemoteSender(owner.bus)
+    const largeArgs = { focus: "大表", blob: "甲".repeat(9000) }
+    const pending = sender.dispatch(USER_A, {
+      ...envelope("req_chunked_dispatch"),
+      tool: "read_page",
+      args: largeArgs,
+      timeoutMs: 3000,
+    })
+    await waitFor(() => owner.bridge.transport.calls().length === 1, "分片请求未到达 owner 桥", 2000)
+    const call = owner.bridge.transport.calls()[0]!
+    expect(call.args).toEqual(largeArgs)
+    expect(owner.bus.rawPublished.length).toBeGreaterThan(1)
+    for (const raw of owner.bus.rawPublished) {
+      expect(Buffer.byteLength(raw, "utf8")).toBeLessThanOrEqual(BROKER_PAYLOAD_MAX_BYTES)
+    }
+
+    const bigRows = Array.from({ length: 60 }, (_, index) => [
+      String(index + 1),
+      `第${index}行${"数据".repeat(120)}`,
+    ])
+    const largeResult = {
+      snapshotId: "snap_chunked",
+      url: "https://pilot.example/records",
+      title: "大表",
+      forms: [],
+      tables: [
+        { ref: "table_big", caption: "大表", headers: ["编号", "内容"], rows: bigRows, rowCount: 60, truncated: false },
+      ],
+      buttons: [],
+      notices: [],
+      truncated: false,
+      focusHint: null,
+      bytes: 32_000,
+    }
+    expect(Buffer.byteLength(JSON.stringify(largeResult), "utf8")).toBeGreaterThan(BROKER_PAYLOAD_MAX_BYTES)
+    respond(owner.bridge.session, call, largeResult)
+    const outcome = await pending
+    expect(outcome).toEqual({ ok: true, data: largeResult })
+    expect(owner.bus.published.some((item) => item.kind === "dispatch" && item.requestId === "req_chunked_dispatch")).toBe(true)
+    expect(owner.bus.published.some((item) => item.kind === "result" && item.requestId === "req_chunked_dispatch")).toBe(true)
+    for (const raw of owner.bus.rawPublished) {
+      expect(Buffer.byteLength(raw, "utf8")).toBeLessThanOrEqual(BROKER_PAYLOAD_MAX_BYTES)
+    }
+    expect(sender.pendingTransferCount()).toBe(0)
+    expect(owner.dispatcher).toBeDefined()
+    const ownerBroker = (owner.dispatcher as unknown as { broker?: PgNotifyBroker }).broker
+    if (ownerBroker instanceof PgNotifyBroker) expect(ownerBroker.pendingTransferCount()).toBe(0)
+  })
+
+  test("FR-027 分片传输超时：未收齐的半成品在 transferTimeoutMs 后丢弃（不发 accept、不占内存）", async () => {
+    const listeners = new Set<(payload: string) => void>()
+    const accepted: string[] = []
+    const broker = new PgNotifyBroker({
+      env: {},
+      instanceId: "inst_transfer_timeout",
+      transferTimeoutMs: 30,
+      local: {
+        owns: () => true,
+        dispatch: async () => ({ ok: true, data: null }),
+        accept: async (_userId, item) => {
+          accepted.push(item.requestId)
+          return { ok: true, data: null }
+        },
+      },
+      connectDb: () => ({
+        $client: {
+          listen: async (_channel, onnotify) => {
+            listeners.add(onnotify)
+            return { unlisten: async () => void listeners.delete(onnotify) }
+          },
+          notify: async () => undefined,
+        },
+      }),
+    })
+    cleanups.push(() => broker.close())
+    await broker.listen()
+    const bigNotification: PgBrokerNotification = {
+      kind: "dispatch",
+      instanceId: "inst_other",
+      requestId: "req_transfer_timeout",
+      userId: USER_A,
+      envelope: { ...envelope("req_transfer_timeout"), args: { blob: "x".repeat(12_000) } },
+    }
+    const messages = encodePgBrokerTransport(bigNotification)
+    expect(messages.length).toBeGreaterThan(1)
+    const deliver = (payload: string) => {
+      for (const listener of listeners) listener(payload)
+    }
+    deliver(messages[0]!)
+    expect(broker.pendingTransferCount()).toBe(1)
+    await delay(70)
+    expect(broker.pendingTransferCount()).toBe(0)
+    // 超时后补发剩余分片不能拼成完整通知（缺 seq=0，不会 accept）。
+    for (const message of messages.slice(1)) deliver(message)
+    expect(accepted).toEqual([])
+    expect(broker.pendingTransferCount()).toBeLessThanOrEqual(1)
+  })
+
+  test("FR-027 publish 任一分片失败立即 reject bridge_offline（不静默等超时）；分片大小不超单条上限", async () => {
+    let notifyCalls = 0
+    const broker = new PgNotifyBroker({
+      env: {},
+      instanceId: "inst_publish_fail",
+      local: {
+        owns: () => false,
+        dispatch: async () => ({ ok: true, data: null }),
+        accept: async () => ({ ok: true, data: null }),
+      },
+      connectDb: () => ({
+        $client: {
+          listen: async () => ({ unlisten: async () => undefined }),
+          notify: async () => {
+            notifyCalls += 1
+            if (notifyCalls >= 2) throw new Error("pg down")
+          },
+        },
+      }),
+    })
+    cleanups.push(() => broker.close())
+    const startedAt = Date.now()
+    const failure = await broker
+      .dispatch(USER_A, {
+        ...envelope("req_publish_fail"),
+        args: { blob: "x".repeat(12_000) },
+        timeoutMs: 2000,
+      })
+      .then(
+        () => null,
+        (error: unknown) => error,
+      )
+    const elapsed = Date.now() - startedAt
+    expect(failure).toBeInstanceOf(BrowserBrokerError)
+    expect((failure as BrowserBrokerError).code).toBe("bridge_offline")
+    expect(notifyCalls).toBe(2)
+    expect(elapsed).toBeLessThan(800)
+  })
+
+  test("FR-027 分片编码边界：小载荷保持单条；分片数据 ≤ 5500 原始字节；畸形分片丢弃", () => {
+    const small: PgBrokerNotification = {
+      kind: "dispatch",
+      instanceId: "inst_codec",
+      requestId: "req_small",
+      userId: USER_A,
+      envelope: envelope("req_small"),
+    }
+    expect(encodePgBrokerTransport(small)).toHaveLength(1)
+    const large = {
+      ...small,
+      envelope: { ...envelope("req_large"), args: { blob: "z".repeat(BROKER_CHUNK_MAX_DATA_BYTES * 2 + 10) } },
+    }
+    const messages = encodePgBrokerTransport(large)
+    expect(messages.length).toBe(3)
+    for (const message of messages) {
+      expect(Buffer.byteLength(message, "utf8")).toBeLessThanOrEqual(BROKER_PAYLOAD_MAX_BYTES)
+      const chunk = parsePgBrokerChunkMessage(message)
+      expect(chunk).not.toBeNull()
+      expect(Buffer.from(chunk?.data ?? "", "base64url").length).toBeLessThanOrEqual(BROKER_CHUNK_MAX_DATA_BYTES)
+    }
+    expect(decodePgBrokerTransportChunks(messages.slice(0, 2))).toBeNull()
+    expect(decodePgBrokerTransportChunks([messages[0]!, messages[1]!, messages[2]!, messages[2]!])).toBeNull()
+    expect(parsePgBrokerChunkMessage("x".repeat(BROKER_PAYLOAD_MAX_BYTES + 1))).toBeNull()
+    expect(parsePgBrokerChunkMessage(JSON.stringify({ __openhive_broker_chunk: 1, transferId: "t", seq: 2, total: 2, data: "" }))).toBeNull()
+    expect(parsePgBrokerChunkMessage(JSON.stringify({ __openhive_broker_chunk: 1, transferId: "t", seq: 0, total: 99999, data: "" }))).toBeNull()
   })
 })

@@ -41,6 +41,22 @@ export interface BrowserMetricsSnapshot {
   readonly confirmationAsks: number
   readonly confirmationRejects: number
   readonly confirmationRejectRate: number
+  /** 按 sessionId 聚合的任务级步数/耗时（按首次出现顺序；最多 256 个）。 */
+  readonly tasks: readonly TaskMetricsSnapshot[]
+}
+
+export interface TaskMetricsSnapshot {
+  readonly sessionId: string
+  readonly steps: number
+  readonly durationTotalMs: number
+  readonly durationMaxMs: number
+  readonly durationAvgMs: number
+}
+
+interface TaskMetricsState {
+  steps: number
+  durationTotalMs: number
+  durationMaxMs: number
 }
 
 interface MetricsState {
@@ -57,6 +73,7 @@ interface MetricsState {
   snapshotBytesLast: number
   confirmationAsks: number
   confirmationRejects: number
+  tasks: Map<string, TaskMetricsState>
 }
 
 function emptyState(): MetricsState {
@@ -74,6 +91,7 @@ function emptyState(): MetricsState {
     snapshotBytesLast: 0,
     confirmationAsks: 0,
     confirmationRejects: 0,
+    tasks: new Map<string, TaskMetricsState>(),
   }
 }
 
@@ -93,14 +111,30 @@ export function recordForwardedRequest(): void {
   state.forwardedRequests += 1
 }
 
+const MAX_TRACKED_TASKS = 256
+
 /** 一次工具执行步数 + 单步耗时（毫秒；非法/负数按 0 计，不改变调用结果）。 */
-export function recordTaskStep(durationMs: number): void {
+export function recordTaskStep(durationMs: number, sessionId?: string): void {
   const duration = nonNegative(durationMs)
   state.taskSteps += 1
   state.taskDurationSamples += 1
   state.taskDurationTotalMs += duration
   state.taskDurationLastMs = duration
   if (duration > state.taskDurationMaxMs) state.taskDurationMaxMs = duration
+  if (sessionId === undefined || sessionId.trim() === "") return
+  const key = sessionId.trim()
+  let task = state.tasks.get(key)
+  if (task === undefined) {
+    if (state.tasks.size >= MAX_TRACKED_TASKS) {
+      const oldest = state.tasks.keys().next().value
+      if (oldest !== undefined) state.tasks.delete(oldest)
+    }
+    task = { steps: 0, durationTotalMs: 0, durationMaxMs: 0 }
+    state.tasks.set(key, task)
+  }
+  task.steps += 1
+  task.durationTotalMs += duration
+  if (duration > task.durationMaxMs) task.durationMaxMs = duration
 }
 
 /** 一次返回快照的序列化字节数（`PageSnapshot.bytes`）。 */
@@ -139,6 +173,13 @@ export function snapshotBrowserMetrics(): BrowserMetricsSnapshot {
     confirmationAsks: state.confirmationAsks,
     confirmationRejects: state.confirmationRejects,
     confirmationRejectRate: state.confirmationAsks > 0 ? state.confirmationRejects / state.confirmationAsks : 0,
+    tasks: Array.from(state.tasks.entries()).map(([sessionId, task]) => ({
+      sessionId,
+      steps: task.steps,
+      durationTotalMs: task.durationTotalMs,
+      durationMaxMs: task.durationMaxMs,
+      durationAvgMs: task.steps > 0 ? task.durationTotalMs / task.steps : 0,
+    })),
   })
 }
 

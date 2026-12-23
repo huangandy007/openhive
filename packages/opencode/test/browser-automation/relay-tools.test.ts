@@ -330,7 +330,8 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
   })
 
   test("FR-021 身份门：缺 _meta / 目录越界 / 缺会话均结构化拒绝且不派发桥；跨用户不落到别人的连接", async () => {
-    const h = await startHarness({ deps: { timeoutMs: 80 } })
+    const rejects: Array<Record<string, unknown>> = []
+    const h = await startHarness({ deps: { timeoutMs: 80, log: (record) => rejects.push(record as unknown as Record<string, unknown>) } })
 
     const noMeta = await callTool(h.client, "read_page", {})
     expect(noMeta.isError).toBe(true)
@@ -359,6 +360,17 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
     })
     expect(noSession.isError).toBe(true)
     expect(noSession.body).toMatchObject({ ok: false, code: "session_mismatch" })
+
+    // fix wave2 FR-021 / US6 AS6：拒绝并记录（安全结构化日志：不含原始目录/不可信 user id/token）。
+    expect(rejects).toEqual([
+      { event: "browser.gate.rejected", reason: "identity_required", userId: null, sessionId: null, tool: "read_page" },
+      { event: "browser.gate.rejected", reason: "identity_required", userId: null, sessionId: null, tool: "read_page" },
+      { event: "browser.gate.rejected", reason: "identity_required", userId: null, sessionId: null, tool: "read_page" },
+      { event: "browser.gate.rejected", reason: "session_mismatch", userId: USER_A, sessionId: null, tool: "read_page" },
+    ])
+    const loggedText = JSON.stringify(rejects)
+    expect(loggedText.includes(USER_B)).toBe(false)
+    expect(loggedText.includes(WORKSPACE_ROOT)).toBe(false)
 
     const unknownTool = await callTool(h.client, "click_anything", {}, metaFor())
     expect(unknownTool.isError).toBe(true)
@@ -710,7 +722,7 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
     expect(firstReply.body.ok).toBe(true)
   })
 
-  test("FR-005 发起任务先查在线与登录态：未连接提示接入、未配对提示重配、登录页提示本人登录", async () => {
+  test("FR-005 发起任务后首次浏览器操作调用检查在线/配对/登录态：未连接提示接入、未配对提示重配、登录页提示本人登录；本地技能读取不要求在线", async () => {
     const offline = await startHarness({ online: false })
     const offlineReply = await callTool(offline.client, "read_page", {}, metaFor())
     expect(offlineReply.isError).toBe(true)
@@ -721,6 +733,10 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
     })
     expect(String(offlineReply.body.message)).toContain("接入")
     expect(offline.transport === undefined).toBe(true)
+    // fix wave2 FR-005 口径：本地只读站点技能工具不派发桥、不要求助手在线。
+    const offlineList = await callTool(offline.client, "list_systems", {}, metaFor())
+    expect(offlineList.isError).toBe(false)
+    expect(offlineList.body.ok).toBe(true)
 
     const unpaired = await startHarness({ deps: { isPaired: async () => false } })
     const unpairedReply = await callTool(unpaired.client, "read_page", {}, metaFor())

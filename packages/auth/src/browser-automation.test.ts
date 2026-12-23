@@ -5,6 +5,7 @@ import {
   normalizeWritePayload,
   BROWSER_BRIDGE_BIN_ENV,
   BROWSER_BROKER_ENV,
+  BROWSER_METRICS_INTERVAL_MS_ENV,
   BROWSER_MCP_SERVER,
   BROWSER_PAIRING_TTL_SECONDS_ENV,
   BROWSER_QUEUE_TIMEOUT_MS_ENV,
@@ -12,6 +13,7 @@ import {
   BROWSER_TOOL_PREFIX,
   BROWSER_AUTOMATION_ENABLED_ENV,
   DEFAULT_BROWSER_BROKER,
+  DEFAULT_METRICS_INTERVAL_MS,
   DEFAULT_PAIRING_TTL_SECONDS,
   DEFAULT_QUEUE_TIMEOUT_MS,
   DEFAULT_SNAPSHOT_MAX_BYTES,
@@ -19,6 +21,7 @@ import {
   WRITE_TOOLS,
   browserAutomationEnabled,
   isWriteTool,
+  metricsIntervalMs,
   pairingTtlSeconds,
   queueTimeoutMs,
   readFillToolNames,
@@ -74,6 +77,7 @@ describe("browser-automation 共享常量（T001）", () => {
     expect(BROWSER_QUEUE_TIMEOUT_MS_ENV).toBe("OPENHIVE_BROWSER_QUEUE_TIMEOUT_MS")
     expect(BROWSER_BROKER_ENV).toBe("OPENHIVE_BROWSER_BROKER")
     expect(BROWSER_BRIDGE_BIN_ENV).toBe("OPENHIVE_BROWSER_BRIDGE_BIN")
+    expect(BROWSER_METRICS_INTERVAL_MS_ENV).toBe("OPENHIVE_BROWSER_METRICS_INTERVAL_MS")
     expect(DEFAULT_BROWSER_BROKER).toBe("local")
   })
 })
@@ -118,6 +122,17 @@ describe("pairingTtlSeconds（FR-002）", () => {
   test("非法值回落默认 600", () => {
     for (const raw of ["", "abc", "0", "-10", "3.5", "NaN"]) {
       expect(pairingTtlSeconds({ [BROWSER_PAIRING_TTL_SECONDS_ENV]: raw })).toBe(600)
+    }
+  })
+})
+
+describe("metricsIntervalMs（FR-028 fix wave2）", () => {
+  test("默认 60000ms，env 可覆盖，非法值回落默认", () => {
+    expect(DEFAULT_METRICS_INTERVAL_MS).toBe(60_000)
+    expect(metricsIntervalMs({})).toBe(60_000)
+    expect(metricsIntervalMs({ [BROWSER_METRICS_INTERVAL_MS_ENV]: "2500" })).toBe(2500)
+    for (const raw of ["", "abc", "0", "-5", "1.5", "NaN"]) {
+      expect(metricsIntervalMs({ [BROWSER_METRICS_INTERVAL_MS_ENV]: raw })).toBe(60_000)
     }
   })
 })

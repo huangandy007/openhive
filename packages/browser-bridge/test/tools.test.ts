@@ -307,6 +307,41 @@ const WRITE_PAYLOAD = {
 // ---------------------------------------------------------------------------
 
 describe("T017 tools · FR-007/FR-009 只读与可逆填写", () => {
+  test("FR-020 任务内页面/目标不漂移：open_page 后连续 read/fill/click_navigation 都落在同一页与同一目标，无隐式导航", async () => {
+    const page = recordsPage({
+      url: "https://pilot.example/records",
+      title: "记录查询",
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [{ ref: "field_remark", label: "备注", type: "text", value: "旧备注", readonly: false, required: false }],
+        },
+      ],
+      buttons: [{ ref: "btn_detail", label: "查看详情", tag: "a", href: "https://pilot.example/detail/1" }],
+    })
+    const driver = new StubDriver([page, page, page, page], {
+      pageInfo: { url: "https://pilot.example/records", title: "记录查询" },
+    })
+    const tools = makeTools(driver)
+    const opened = recordOf(await tools.execute("open_page", { system: "pilot-system", url: "https://pilot.example/records" }))
+    expect(driver.navigates).toEqual(["https://pilot.example/records"])
+    expect(opened.url).toBe("https://pilot.example/records")
+
+    const read = pageSnapshotOf(await tools.execute("read_page", {}))
+    expect(read.url).toBe("https://pilot.example/records")
+    expect(read.forms[0]?.fields[0]?.ref).toBe("field_remark")
+    expect(opened.title).toBe("记录查询")
+
+    await tools.execute("fill_field", { ref: "field_remark", value: "新备注" })
+    expect(driver.fills).toEqual([{ ref: "field_remark", value: "新备注" }])
+    await tools.execute("click_navigation", { ref: "btn_detail" })
+    expect(driver.clicks).toEqual(["btn_detail"])
+    // 只有显式 open_page 导航一次；任务内读/填/点击均作用于当前页/当前目标，不隐式切页。
+    expect(driver.navigates).toEqual(["https://pilot.example/records"])
+    expect(driver.clicks).toEqual(["btn_detail"])
+  })
+
   test("FR-007 open_page 导航后返回 url/title/snapshot；缺省 url 取 site skill 入口", async () => {
     const driver = new StubDriver([recordsPage()], {
       pageInfo: { url: "https://pilot.example/records", title: "记录查询" },
@@ -628,6 +663,16 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
     expect(verification.snapshotId).toBe("snap_post")
     expect(verification.snapshotId === "").toBe(false)
     expect(pageSnapshotOf(result.snapshot).snapshotId).toBe("snap_post")
+    // fix wave2 FR-012：成功结果带确定性 summary（做了什么 + 回读结果），不靠模型自由文本。
+    expect(result.summary).toEqual({
+      system: "pilot-system",
+      object: "表单：修改记录",
+      operation: "update",
+      target: "btn_save",
+      verification: "ok",
+      evidence: verification.evidence,
+      snapshotId: "snap_post",
+    })
   })
 
   test("FR-012 写后等待页面稳定：首轮回读未出现预期值时轮询，直到出现后成功（点击仅 1 次）", async () => {
