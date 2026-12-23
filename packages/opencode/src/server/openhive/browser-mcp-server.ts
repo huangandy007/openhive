@@ -1020,11 +1020,16 @@ function sessionMetaOf(meta: unknown): string | undefined {
 const dispatchersByHub = new WeakMap<BrowserHub, BrowserCallDispatcher>()
 
 /** 同一 Hub 复用一份派发器：生产每次请求新建 MCP server，也不能把在途调用表按请求拆散。 */
-function dispatcherForHub(hub: BrowserHub, override?: BrowserCallDispatcher): BrowserCallDispatcher {
+function dispatcherForHub(
+  hub: BrowserHub,
+  override: BrowserCallDispatcher | undefined,
+  env: Record<string, string | undefined>,
+): BrowserCallDispatcher {
   if (override !== undefined) return override
   const existing = dispatchersByHub.get(hub)
   if (existing !== undefined) return existing
-  const created = new BrowserCallDispatcher(hub)
+  // 【保留的定制 · 同步上游时不要丢】028 T014：默认派发器也读 env（队列超时 / broker 选择）。
+  const created = new BrowserCallDispatcher(hub, { env })
   dispatchersByHub.set(hub, created)
   return created
 }
@@ -1035,8 +1040,8 @@ function dispatcherForHub(hub: BrowserHub, override?: BrowserCallDispatcher): Br
  * 生产入口由 T010 的 `browser-relay-http.ts` 每请求新建并交给 `WebStandardStreamableHTTPServerTransport`。
  */
 export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
-  const dispatcher = dispatcherForHub(deps.hub, deps.dispatcher)
   const env = deps.env ?? process.env
+  const dispatcher = dispatcherForHub(deps.hub, deps.dispatcher, env)
 
   const server = new Server(
     { name: BROWSER_MCP_SERVER, version: "0.1.0" },

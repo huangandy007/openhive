@@ -211,8 +211,10 @@ function resolveServerFactory(
 ): () => Server {
   if (options.createServer !== undefined) return options.createServer
   // 同一 Hub 只挂一份派发器：T009 的 createBrowserMcpServer 默认按 hub 缓存，
-  // 这里显式建好一份再注入，确保「启动时只接线一次」且 T014 可在这个实例上扩队列。
-  const dispatcher = options.dispatcher ?? new BrowserCallDispatcher(options.hub)
+  // 这里显式建好一份再注入，确保「启动时只接线一次」。
+  // 【保留的定制 · 同步上游时不要丢】028 T014：队列/会话绑定/broker 就在这个实例内生效
+  // （传 env 以读取 OPENHIVE_BROWSER_QUEUE_TIMEOUT_MS / BROWSER_BROKER）。
+  const dispatcher = options.dispatcher ?? new BrowserCallDispatcher(options.hub, { env })
   return () =>
     createBrowserMcpServer({
       hub: options.hub,

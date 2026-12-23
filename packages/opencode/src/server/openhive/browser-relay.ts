@@ -14,8 +14,10 @@ export * as BrowserRelay from "./browser-relay"
  *
  * - 调用请求/响应关联（`call` → `result`，按 `requestId` 回填、超时与断线结构化失败）
  *   由本模块的 `BrowserCallDispatcher` 提供（T009 中继工具面消费）；
- * - 单用户 FIFO 串行队列 / 排队超时 / 写超时不重试归 T014 扩展本模块；
- * - 断开时通过 `onDisconnect` 通知（把未完成调用以 `bridge_offline` 失败）。
+ * - 【保留的定制 · 同步上游时不要丢】028 T014：单用户 FIFO 串行队列、active sessionId 绑定
+ *   （不同 session → `session_mismatch`）、排队超时 `session_busy`、写超时不重试，均在同一
+ *   `BrowserCallDispatcher` 内完成（T010 的生产派发器即它，不另挂第二个 handler）；
+ * - 断开时通过 `onDisconnect` 通知（在途与排队中未开始调用都以 `bridge_offline` 失败）。
  *
  * ## 时间源与超时
  *
@@ -24,7 +26,15 @@ export * as BrowserRelay from "./browser-relay"
  */
 
 import { randomBytes } from "node:crypto"
+import { queueTimeoutMs as queueTimeoutMsOf } from "@opencode-ai/auth/browser-automation"
 import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
+import {
+  BrowserBrokerError,
+  createBrowserBroker,
+  type BrowserBroker,
+  type BrowserBrokerEnvelope,
+  type LocalBrokerBridge,
+} from "./browser-broker"
 
 /** 首帧 `auth` 等待上限（contracts/http-api.md §5）。 */
 export const BRIDGE_AUTH_TIMEOUT_MS = 5_000
@@ -575,20 +585,67 @@ interface PendingCall {
   readonly resolve: (outcome: BrowserCallOutcome) => void
 }
 
+interface QueueEntry {
+  readonly requestId: string
+  readonly userId: string
+  readonly sessionId: string
+  readonly tool: string
+  readonly args: Record<string, unknown>
+  readonly timeoutMs: number
+  readonly resolve: (outcome: BrowserCallOutcome) => void
+  settled: boolean
+  waitTimer?: ReturnType<typeof setTimeout>
+}
+
+interface UserQueue {
+  readonly userId: string
+  readonly sessionId: string
+  active: QueueEntry | undefined
+  readonly waiting: QueueEntry[]
+}
+
+export interface BrowserCallDispatcherOptions {
+  /** 排队等待上限（毫秒）；缺省读 T001 `queueTimeoutMs(env)`（默认 60000）。 */
+  readonly queueTimeoutMs?: number
+  /** env 来源（排队超时 + broker 选择）；缺省 `process.env`。 */
+  readonly env?: Record<string, string | undefined>
+  /** 测试/上层可注入 broker；缺省按 env 选 `LocalBroker` / `PgNotifyBroker`。 */
+  readonly broker?: BrowserBroker
+}
+
+function normalizeCallTimeout(timeoutMs: number): number {
+  return Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : BRIDGE_READ_TIMEOUT_MS
+}
+
 /**
- * 调用/结果关联器（T009；单次调用，不含 FIFO 队列与完整会话绑定——那是 T014 的事）。
+ * 调用/结果关联器 + 单用户 FIFO 串行队列 + active session 绑定（T009 + T014）。
  *
- * - 按 `requestId` 把桥的 `result` 回填给在途调用；无关/迟到结果直接丢弃；
- * - 超时（`timeout`）、发送失败/断线（`bridge_offline`）都解析为结构化失败，不抛；
- * - 同用户已有在途调用时：不同 `sessionId` → `session_mismatch`，同会话 → `session_busy`
- *   （T014 把这里升级为单用户 FIFO 队列与排队超时）；
- * - 每个 `BrowserHub` 建议只挂一个派发器（`setHandlers` 后注册为准）。
+ * - 同用户并发调用按到达顺序排队，严格一次只有一个在途调用进入桥；不同用户互不影响；
+ * - 队列链（在途 + 等待中）绑定一个 `sessionId`：期间不同 `sessionId` 的调用立即
+ *   `session_mismatch`（不排队）；链清空后释放绑定，下一会话可接入；
+ * - 排队等待超过 `queueTimeoutMs`（T001 env，默认 60s）→ `session_busy`；
+ * - 在途调用超时（读/填 30s、写 60s）→ `timeout`，**不自动重试**；迟到结果按 `requestId` 丢弃；
+ * - 断线：在途调用与排队中未开始调用都返回 `bridge_offline`（不漂移到重连后的新连接）；
+ * - 实际派发经 `BrowserBroker`（默认 `LocalBroker`，env=pg 时为 `PgNotifyBroker`）；
+ * - 每个 `BrowserHub` 只挂一份派发器（`setHandlers` 后注册为准），队列与回调同一处接线。
  */
 export class BrowserCallDispatcher {
   private readonly pending = new Map<string, PendingCall>()
-  private readonly activeByUser = new Map<string, PendingCall>()
+  private readonly queues = new Map<string, UserQueue>()
+  private readonly queueTimeoutMs: number
+  private readonly broker: BrowserBroker
 
-  constructor(private readonly hub: BrowserHub) {
+  constructor(
+    private readonly hub: BrowserHub,
+    options: BrowserCallDispatcherOptions = {},
+  ) {
+    const env = options.env ?? process.env
+    this.queueTimeoutMs = options.queueTimeoutMs ?? queueTimeoutMsOf(env)
+    const localBridge: LocalBrokerBridge = {
+      owns: (userId) => this.hub.isOnline(userId),
+      dispatch: (userId, envelope) => this.dispatchLocal(userId, envelope),
+    }
+    this.broker = options.broker ?? createBrowserBroker(env, localBridge)
     hub.setHandlers({
       onFrame: (connection, frame) => this.handleFrame(connection, frame),
       onDisconnect: (info) => this.handleDisconnect(info),
@@ -596,50 +653,137 @@ export class BrowserCallDispatcher {
   }
 
   call(request: BrowserCallRequest): Promise<BrowserCallOutcome> {
-    const connection = this.hub.getOnline(request.userId)
-    if (connection === undefined) return Promise.resolve(browserFailure("bridge_offline"))
-
-    const active = this.activeByUser.get(request.userId)
-    if (active !== undefined && !active.settled) {
-      return Promise.resolve(
-        browserFailure(active.sessionId === request.sessionId ? "session_busy" : "session_mismatch"),
-      )
+    const { userId, sessionId } = request
+    const existing = this.queues.get(userId)
+    if (existing !== undefined && existing.sessionId !== sessionId) {
+      return Promise.resolve(browserFailure("session_mismatch"))
+    }
+    if (existing === undefined && !this.hub.isOnline(userId)) {
+      return Promise.resolve(browserFailure("bridge_offline"))
     }
 
     const requestId = `req_${randomBytes(12).toString("hex")}`
-    const timeoutMs =
-      Number.isFinite(request.timeoutMs) && request.timeoutMs > 0
-        ? Math.floor(request.timeoutMs)
-        : BRIDGE_READ_TIMEOUT_MS
+    const timeoutMs = normalizeCallTimeout(request.timeoutMs)
+    return new Promise<BrowserCallOutcome>((resolve) => {
+      const entry: QueueEntry = {
+        requestId,
+        userId,
+        sessionId,
+        tool: request.tool,
+        args: request.args,
+        timeoutMs,
+        resolve,
+        settled: false,
+      }
+      if (existing === undefined) {
+        const state: UserQueue = { userId, sessionId, active: undefined, waiting: [] }
+        this.queues.set(userId, state)
+        this.startEntry(state, entry)
+        return
+      }
+      // 防御：状态在但队列空（正常路径 active 必在）时直接启动，避免永久排队。
+      if (existing.active === undefined && existing.waiting.length === 0) {
+        this.startEntry(existing, entry)
+        return
+      }
+      entry.waitTimer = setTimeout(() => this.expireWaiting(existing, entry), this.queueTimeoutMs)
+      unref(entry.waitTimer)
+      existing.waiting.push(entry)
+    })
+  }
+
+  private startEntry(state: UserQueue, entry: QueueEntry): void {
+    if (entry.waitTimer !== undefined) {
+      clearTimeout(entry.waitTimer)
+      entry.waitTimer = undefined
+    }
+    if (entry.settled) return
+    state.active = entry
+    if (!this.hub.isOnline(entry.userId)) {
+      this.completeActive(state, entry, browserFailure("bridge_offline"))
+      return
+    }
+    const envelope: BrowserBrokerEnvelope = {
+      requestId: entry.requestId,
+      sessionId: entry.sessionId,
+      tool: entry.tool,
+      args: entry.args,
+      timeoutMs: entry.timeoutMs,
+    }
+    void this.broker.dispatch(entry.userId, envelope).then(
+      (outcome) => this.completeActive(state, entry, outcome),
+      (error: unknown) => this.completeActive(state, entry, this.brokerFailureOf(error)),
+    )
+  }
+
+  private brokerFailureOf(error: unknown): BrowserCallFailure {
+    if (error instanceof BrowserBrokerError && isBrowserErrorCode(error.code)) {
+      return browserFailure(error.code)
+    }
+    return browserFailure("bridge_offline")
+  }
+
+  private completeActive(state: UserQueue, entry: QueueEntry, outcome: BrowserCallOutcome): void {
+    if (entry.settled) return
+    entry.settled = true
+    if (entry.waitTimer !== undefined) {
+      clearTimeout(entry.waitTimer)
+      entry.waitTimer = undefined
+    }
+    if (state.active === entry) state.active = undefined
+    const next = state.waiting.shift()
+    if (next === undefined && this.queues.get(state.userId) === state) {
+      // 队列清空：释放 active session 绑定，此后不同 session 可接入。
+      this.queues.delete(state.userId)
+    }
+    entry.resolve(outcome)
+    if (next !== undefined) this.startEntry(state, next)
+  }
+
+  private expireWaiting(state: UserQueue, entry: QueueEntry): void {
+    if (entry.settled) return
+    const index = state.waiting.indexOf(entry)
+    if (index === -1) return
+    state.waiting.splice(index, 1)
+    entry.settled = true
+    entry.waitTimer = undefined
+    if (state.active === undefined && state.waiting.length === 0 && this.queues.get(state.userId) === state) {
+      this.queues.delete(state.userId)
+    }
+    entry.resolve(browserFailure("session_busy"))
+  }
+
+  /** 本实例内直接向用户在线助手发 `call` 帧并等待 `result`/超时/断线（LocalBroker 使用）。 */
+  private dispatchLocal(userId: string, envelope: BrowserBrokerEnvelope): Promise<BrowserCallOutcome> {
+    const connection = this.hub.getOnline(userId)
+    if (connection === undefined) return Promise.resolve(browserFailure("bridge_offline"))
 
     return new Promise<BrowserCallOutcome>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined
       const pending: PendingCall = {
-        requestId,
-        userId: request.userId,
-        sessionId: request.sessionId,
+        requestId: envelope.requestId,
+        userId,
+        sessionId: envelope.sessionId,
         connectionId: connection.connectionId,
         settled: false,
         resolve: (outcome) => {
           if (pending.settled) return
           pending.settled = true
           if (timer !== undefined) clearTimeout(timer)
-          this.pending.delete(requestId)
-          if (this.activeByUser.get(request.userId) === pending) this.activeByUser.delete(request.userId)
+          this.pending.delete(envelope.requestId)
           resolve(outcome)
         },
       }
-      this.pending.set(requestId, pending)
-      this.activeByUser.set(request.userId, pending)
-      timer = setTimeout(() => pending.resolve(browserFailure("timeout")), timeoutMs)
+      this.pending.set(envelope.requestId, pending)
+      timer = setTimeout(() => pending.resolve(browserFailure("timeout")), envelope.timeoutMs)
       unref(timer)
 
       const sent = connection.send({
         type: "call",
-        requestId,
-        tool: request.tool,
-        args: request.args,
-        timeoutMs,
+        requestId: envelope.requestId,
+        tool: envelope.tool,
+        args: envelope.args,
+        timeoutMs: envelope.timeoutMs,
       })
       if (!sent) pending.resolve(browserFailure("bridge_offline"))
     })
@@ -662,6 +806,25 @@ export class BrowserCallDispatcher {
   }
 
   private handleDisconnect(info: BrowserHubDisconnectInfo): void {
+    const state = this.queues.get(info.userId)
+    if (state !== undefined) {
+      const queued = state.waiting.splice(0)
+      if (state.active !== undefined) {
+        // 先按 FIFO 结算在途，再结算排队；不启动后续排队（避免漂移到重连后的新连接）。
+        this.completeActive(state, state.active, browserFailure("bridge_offline"))
+      } else if (this.queues.get(state.userId) === state) {
+        this.queues.delete(state.userId)
+      }
+      for (const entry of queued) {
+        if (entry.settled) continue
+        if (entry.waitTimer !== undefined) {
+          clearTimeout(entry.waitTimer)
+          entry.waitTimer = undefined
+        }
+        entry.settled = true
+        entry.resolve(browserFailure("bridge_offline"))
+      }
+    }
     for (const pending of Array.from(this.pending.values())) {
       if (pending.connectionId !== info.connectionId) continue
       pending.resolve(browserFailure("bridge_offline"))
