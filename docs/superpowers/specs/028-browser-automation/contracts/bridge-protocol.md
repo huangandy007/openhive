@@ -27,7 +27,7 @@
 
 - `requestId` 由服务端生成；同一连接内唯一；桥按到达顺序处理（单线程脚本），服务端对同一用户串行派发，一次只有一个在途调用。
 - 服务端超时（读/填 30s、写 60s，可配）→ 不等待迟到结果（按 requestId 丢弃），返回 `timeout`；写工具超时**不自动重试**。
-- 工具名 = 中继 MCP 工具名去掉 `openhive_browser_` 前缀的短名（与 `auth/browser-automation.ts` 常量一致，避免两处手写漂移）。
+- 工具名 = 中继 MCP 工具名去掉 `openhive-browser_` 前缀的短名（与 `auth/browser-automation.ts` 常量一致，避免两处手写漂移）。
 
 ## 4. 工具（桥执行面）
 

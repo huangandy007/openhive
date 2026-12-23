@@ -45,7 +45,7 @@ Bun monorepo：后端 `packages/opencode/src`，共享 `packages/auth/src` / `pa
 
 - [ ] T003 [P] 能力放行适配：`packages/auth/src/builtin-mcp.ts` 追加 `openhive-browser`，`packages/core/src/access/session.ts` 给 `McpServerNaming` 加可选 `askTools` 并在 allow 后追加 `ask` 规则，`packages/opencode/src/server/openhive/access.ts` 为浏览器 server 填入写工具名；补测试 `packages/core/src/access/session.test.ts`、`packages/opencode/test/server/openhive-access-mcp.test.ts`
   - 入参：`McpServerNaming[]`（含 `builtin:true, askTools:[4 个完整写工具名]`）。
-  - 出参：`sessionRuleset` 生成的规则集：`openhive_browser_*` allow 且 4 个写工具各有后置 `ask`；非写工具无额外 ask；原有用例零回归。
+  - 出参：`sessionRuleset` 生成的规则集：`openhive-browser_*` allow 且 4 个写工具各有后置 `ask`；非写工具无额外 ask；原有用例零回归。
   - 测试先行：断言规则顺序与 `Permission.evaluate` 结果（读/填=allow、写=ask、未知=不可见/deny）；断言 `replaceGlobalMcp` 保留 `openhive-browser` 配置键。
   - 完成判据：测试绿；把 `askTools` 规则删掉或放在 allow 之前 → 用例红。
   - 依赖：T001（可与 T004 并行）。

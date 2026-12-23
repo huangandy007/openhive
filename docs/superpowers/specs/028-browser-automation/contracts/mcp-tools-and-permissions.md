@@ -10,8 +10,8 @@
 
 - `McpServerNaming` 新增可选 `askTools?: readonly string[]`（由 `access.ts` 的 `mcpServerNaming` 对 `openhive-browser` 填入写工具完整名，来源常量）。
 - 规则顺序（`evaluate` 取 `findLast`）：
-  1. `{ permission: "openhive_browser_*", pattern: "*", action: "allow" }`（builtin server allow）
-  2. 每个写工具：`{ permission: "openhive_browser_<writeTool>", pattern: "*", action: "ask" }`
+  1. `{ permission: "openhive-browser_*", pattern: "*", action: "allow" }`（builtin server allow）
+  2. 每个写工具：`{ permission: "openhive-browser_<writeTool>", pattern: "*", action: "ask" }`
   3. 其余既有规则不变（客户端规则仍排前、capability 在后：`Permission.merge` 规则不变）。
 - 结果：读/填工具可见且直接执行；写工具可见（不 deny）但每次调用必然 `ask`；未知工具不在清单中，不可调用。
 - `BUILTIN_MCP_SERVERS` 追加 `openhive-browser`；按 `auth/builtin-mcp.ts` 信任边界，本 server 内部（第③层）必须具备动作级硬拦：中继每次调用做 `_meta` 身份门 + 在线绑定校验 + 单用户会话绑定 + 写工具参数规范化校验；不满足即结构化拒绝。
@@ -22,7 +22,7 @@
 
 ```ts
 ctx.ask({
-  permission: key,                       // 完整工具名 openhive_browser_submit_form 等
+  permission: key,                       // 完整工具名 openhive-browser_submit_form 等
   metadata: { openhive_browser: normalizeWritePayload(args) }, // 与工具入参同一份
   patterns: ["*"],
   always: [],                            // 不允许"总是允许"持久放行

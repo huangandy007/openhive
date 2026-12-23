@@ -33,7 +33,7 @@
 
 **Decision**:
 - 把 `openhive-browser` 加入 `BUILTIN_MCP_SERVERS`（`auth/builtin-mcp.ts`），与 `openhive-governance`、`openhive-case` 同列；同步扩展 `McpServerNaming` 增加可选 `askTools: readonly string[]`，`AccessSession.sessionRuleset` 在 server allow 规则**之后**为每个写工具名追加 `{ permission: <完整工具名>, pattern: "*", action: "ask" }`（`evaluate` 取 `findLast`，后者胜）。
-- 写工具集合与工具名唯一出处定义在 `auth/browser-automation.ts`：`submit_form` / `save_record` / `delete_record` / `click_write_button`（完整名 `openhive_browser_<name>`）；读/填工具 `open_page` / `read_page` / `read_table` / `fill_field` / `click_navigation` / `screenshot` / `list_systems` / `get_site_skill` 仍由 server allow 放行。
+- 写工具集合与工具名唯一出处定义在 `auth/browser-automation.ts`：`submit_form` / `save_record` / `delete_record` / `click_write_button`（完整名 `openhive-browser_<name>`）；读/填工具 `open_page` / `read_page` / `read_table` / `fill_field` / `click_navigation` / `screenshot` / `list_systems` / `get_site_skill` 仍由 server allow 放行。
 - `session/tools.ts` 现有 MCP 工具循环对写工具调用 `ctx.ask({ permission: key, metadata: { openhive_browser: <规范化写载荷> }, patterns: ["*"], always: [] })`，其余 MCP 工具保持原样。
 - 前端 `SessionPermissionDock`：当 `request.metadata.openhive_browser` 存在且形状合法时，渲染浏览器写前确认视图（目标系统 / 对象 / 操作类型 / 字段级 diff / 变更来源依据），按钮只显示「确认提交」（映射 `once`）与「拒绝」（映射 `reject`），不显示「总是允许」。
 
@@ -88,7 +88,7 @@
 - 页面快照是**结构化 JSON**（`PageSnapshot`，见 data-model）：表单字段、表格、按钮（按 `navigate|write|unknown` 分类，`unknown` 按写处理，不提供直接点击），提示文本；不传整页 HTML。默认上限 `OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES = 32768`（32 KiB，可配）；中继侧做最终截断（按行/字段从尾部裁剪并置 `truncated: true`、附 `focusHint`），桥侧也按同一常量预裁剪。截图仅 `screenshot` 工具按需产生，结果计入响应大小上限。
 - 单用户串行：`BrowserHub` 按 userId 维护 FIFO 队列；同用户并发任务排队，排队超时返回 `session_busy`（默认 60s）；同一时刻只绑定一个 sessionID。
 - 工具调用超时：读/填 30s、写/提交 60s（可配）；超时返回 `timeout` 且写操作不自动重试。
-- 多副本：定义 `BrowserBroker` 接口（`dispatch(userId, envelope)` / `publish`），默认 `LocalBroker`（进程内）；PG 适配 `PgNotifyBroker` 复用 `auth/db` 的 `connect(process.env)` 与 `LISTEN/NOTIFY`（频道 `openhive_browser_relay`，载荷含 instanceId/requestId/userId，单条 ≤ 8000 字节），仅当 `OPENHIVE_BROWSER_BROKER=pg` 启用。单机 M1 默认本地；跨实例真 PG 验证如实记缺口（PGlite 无 NOTIFY）。
+- 多副本：定义 `BrowserBroker` 接口（`dispatch(userId, envelope)` / `publish`），默认 `LocalBroker`（进程内）；PG 适配 `PgNotifyBroker` 复用 `auth/db` 的 `connect(process.env)` 与 `LISTEN/NOTIFY`（频道 `openhive-browser_relay`，载荷含 instanceId/requestId/userId，单条 ≤ 8000 字节），仅当 `OPENHIVE_BROWSER_BROKER=pg` 启用。单机 M1 默认本地；跨实例真 PG 验证如实记缺口（PGlite 无 NOTIFY）。
 
 **Rationale**：快照上限是 token/延迟的主控制项（设计 §7）；单用户串行防抢浏览器；中继截断保证约束不依赖客户端自觉；broker 接口满足未来多副本而不在 M1 引中间件。
 
