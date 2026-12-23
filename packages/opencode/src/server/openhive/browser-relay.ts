@@ -6,8 +6,9 @@ export * as BrowserRelay from "./browser-relay"
  * 【保留的定制 · 同步上游时不要丢】—— openhive 浏览器自动化（028）。
  *
  * 本模块只负责「本机助手 ↔ 服务端」的在线态（contracts/bridge-protocol.md §1–2、
- * data-model §2.2）：首帧 auth（5s 内）、ping/pong 与 90s 离线判定（桥每 30s 心跳）、
+ * data-model §2.2）：首帧 auth（5s 内）、响应桥的 ping→pong 与 90s 无消息离线判定、
  * 同用户 M1 至多一条 online 连接（新连接认证成功替换旧连接）、服务关闭收尾。
+ * 心跳由**桥主动发 ping**（每 30s）；服务端不主动下发 ping（契约 §2 只规定桥→服务）。
  *
  * ## 与后续任务的分工
  *
@@ -27,9 +28,7 @@ import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
 
 /** 首帧 `auth` 等待上限（contracts/http-api.md §5）。 */
 export const BRIDGE_AUTH_TIMEOUT_MS = 5_000
-/** 桥心跳间隔参考值：桥每 30s 发 ping；服务端也按此间隔下发 ping（双向协议允许）。 */
-export const BRIDGE_HEARTBEAT_INTERVAL_MS = 30_000
-/** 90s 未收到任何消息判离线（contracts/bridge-protocol.md §2）。 */
+/** 90s 未收到任何消息判离线（contracts/bridge-protocol.md §2；桥每 30s 主动发 ping）。 */
 export const BRIDGE_HEARTBEAT_TIMEOUT_MS = 90_000
 /** `last_seen_at` 节流写入的最小间隔（认证成功时总写一次）。 */
 export const BRIDGE_LAST_SEEN_WRITE_INTERVAL_MS = 60_000
@@ -84,7 +83,13 @@ export interface BridgeSession {
 /** 认证/刷新依赖：生产路由接 `verifyBridgeToken` / `touchLastSeen`，测试传入桩。 */
 export interface BridgeAuthHandlers {
   verifyToken(token: string): Promise<VerifiedBrowserBridge | null>
-  touchLastSeen?(token: string, now: number): Promise<boolean>
+  /**
+   * 刷新 `auth.browser_bridge.last_seen_at`。
+   *
+   * `nowSeconds` 是 **Unix 秒**（与 T002 `touchLastSeen` / int4 列一致）；Hub 内部计时用
+   * 毫秒，只在调用边界 `Math.floor(nowMs / 1000)` 转换一次。
+   */
+  touchLastSeen?(token: string, nowSeconds: number): Promise<boolean>
 }
 
 export interface BrowserHubDisconnectInfo {
@@ -98,8 +103,6 @@ export interface BrowserHubDisconnectInfo {
 export interface BrowserHubOptions {
   /** 首帧 auth 超时，默认 5s。 */
   readonly authTimeoutMs?: number
-  /** 服务端下发 ping 间隔，默认 30s；`0` 关闭服务端主动 ping。 */
-  readonly heartbeatIntervalMs?: number
   /** 任意消息间隔超时，默认 90s。 */
   readonly heartbeatTimeoutMs?: number
   /** `last_seen_at` 节流写入间隔，默认 60s。 */
@@ -114,7 +117,6 @@ export interface BrowserHubOptions {
 
 interface ResolvedOptions {
   readonly authTimeoutMs: number
-  readonly heartbeatIntervalMs: number
   readonly heartbeatTimeoutMs: number
   readonly lastSeenWriteIntervalMs: number
   readonly now: () => number
@@ -169,7 +171,6 @@ class BridgeConnection {
   private lastSeenWrittenAt = Number.NEGATIVE_INFINITY
   private authTimer: ReturnType<typeof setTimeout> | undefined
   private heartbeatTimer: ReturnType<typeof setTimeout> | undefined
-  private pingTimer: ReturnType<typeof setInterval> | undefined
 
   constructor(
     private readonly transport: BridgeTransport,
@@ -302,19 +303,8 @@ class BridgeConnection {
     // 先登入在线表再关闭旧连接：旧连接清理按 map 身份判定，不会把新连接摘掉。
     this.callbacks.onAuthenticated(this)
     this.send({ type: "auth_ok", connectionId: this.connectionId })
-    this.startOnlineTimers()
-    this.maybeTouchLastSeen(now)
-  }
-
-  private startOnlineTimers() {
     this.resetHeartbeatTimer()
-    if (this.options.heartbeatIntervalMs > 0) {
-      this.pingTimer = setInterval(() => {
-        if (this.closed || this.state !== "online") return
-        this.send({ type: "ping", ts: this.options.now() })
-      }, this.options.heartbeatIntervalMs)
-      unref(this.pingTimer)
-    }
+    this.maybeTouchLastSeen(now)
   }
 
   private resetHeartbeatTimer() {
@@ -327,9 +317,17 @@ class BridgeConnection {
 
   private maybeTouchLastSeen(now: number) {
     if (this.auth.touchLastSeen === undefined) return
+    // 节流比较用内部毫秒；写入 T002 必须换回 Unix 秒（int4 列，毫秒会溢出被吞）。
     if (now - this.lastSeenWrittenAt < this.options.lastSeenWriteIntervalMs) return
     this.lastSeenWrittenAt = now
-    void this.auth.touchLastSeen(this.token, now).catch(() => false)
+    void this.auth.touchLastSeen(this.token, Math.floor(now / 1000)).then(
+      (touched) => {
+        if (!touched && !this.closed && this.state === "online") {
+          this.close(BRIDGE_CLOSE.authFailed, "binding revoked")
+        }
+      },
+      () => undefined,
+    )
   }
 
   private clearTimers() {
@@ -340,10 +338,6 @@ class BridgeConnection {
     if (this.heartbeatTimer !== undefined) {
       clearTimeout(this.heartbeatTimer)
       this.heartbeatTimer = undefined
-    }
-    if (this.pingTimer !== undefined) {
-      clearInterval(this.pingTimer)
-      this.pingTimer = undefined
     }
   }
 
@@ -378,7 +372,6 @@ export class BrowserHub {
   constructor(options: BrowserHubOptions = {}) {
     this.options = {
       authTimeoutMs: options.authTimeoutMs ?? BRIDGE_AUTH_TIMEOUT_MS,
-      heartbeatIntervalMs: options.heartbeatIntervalMs ?? BRIDGE_HEARTBEAT_INTERVAL_MS,
       heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? BRIDGE_HEARTBEAT_TIMEOUT_MS,
       lastSeenWriteIntervalMs: options.lastSeenWriteIntervalMs ?? BRIDGE_LAST_SEEN_WRITE_INTERVAL_MS,
       now: options.now ?? Date.now,
@@ -423,6 +416,17 @@ export class BrowserHub {
   /** 当前在线用户 id 列表（测试/诊断用）。 */
   onlineUserIds(): string[] {
     return Array.from(this.onlineByUser.keys())
+  }
+
+  /**
+   * 关闭用户当前在线连接（绑定撤销/重配对时调用）；返回是否真的关了一条。
+   * 同步从在线表移除，`getOnline/send` 立即不可路由到已撤销绑定。
+   */
+  closeOnline(userId: string, code: number = BRIDGE_CLOSE.authFailed, reason = "binding revoked"): boolean {
+    const connection = this.onlineByUser.get(userId)
+    if (connection === undefined) return false
+    connection.close(code, reason)
+    return true
   }
 
   /** 服务关闭收尾：关闭所有在线与认证中连接并清空表。 */

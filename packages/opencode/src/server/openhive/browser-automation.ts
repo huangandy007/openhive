@@ -49,7 +49,7 @@ import { Effect, Option, Queue, Stream } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import * as Socket from "effect/unstable/socket/Socket"
 import { pairingStore, type BrowserPairingStore } from "./browser-pairing"
-import { browserHub, type BrowserHub } from "./browser-relay"
+import { BRIDGE_CLOSE, browserHub, type BrowserHub } from "./browser-relay"
 import { OpenhivePg } from "./pg"
 import { WebSocketTracker } from "../routes/instance/httpapi/websocket-tracker"
 
@@ -269,6 +269,13 @@ function handlePair(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
     )
     if (paired === null) return fail(500, "pair_failed", "配对失败，请重试")
 
+    // 重配对会撤销该用户旧绑定：旧桥若仍在线，立即以 4401 关闭并清出在线表，
+    // 避免 `getOnline/send` 继续路由到已撤销绑定的旧连接。
+    const online = deps.hub.getOnline(claimed.userId)
+    if (online !== undefined && online.bridgeId !== paired.bridgeId) {
+      deps.hub.closeOnline(claimed.userId, BRIDGE_CLOSE.authFailed, "binding revoked")
+    }
+
     return ok({
       ok: true,
       bridgeId: paired.bridgeId,
@@ -313,7 +320,8 @@ function handleBridgeWs(request: HttpServerRequest.HttpServerRequest, deps: Deps
     }
     const session = deps.hub.attach(transport, {
       verifyToken: (token) => verifyBridgeToken(deps.pg(), { token }),
-      touchLastSeen: (token, now) => touchLastSeen(deps.pg(), { token, now }),
+      // Hub 在边界把内部毫秒换算成 Unix 秒；T002 `touchLastSeen` 的 `now` 是秒。
+      touchLastSeen: (token, nowSeconds) => touchLastSeen(deps.pg(), { token, now: nowSeconds }),
     })
 
     const closing = WebSocketTracker.SERVER_CLOSING_EVENT()

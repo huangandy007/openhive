@@ -7,8 +7,8 @@ import { NodeHttpServer, NodeServices } from "@effect/platform-node"
 import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
 import { DatabaseRouter } from "@opencode-ai/core/database/router"
 import { BROWSER_AUTOMATION_ENABLED_ENV } from "@opencode-ai/auth/browser-automation"
-import { pairBrowserBridge, type VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
-import { migrate } from "@opencode-ai/auth/migrate"
+import { pairBrowserBridge, revokeBridge, type VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
+import { migrate, rowsOf } from "@opencode-ai/auth/migrate"
 import { DEFAULT_PASSWORD_ENV } from "@opencode-ai/auth/policy"
 import { DEPLOYED_DEFAULT_PASSWORD, restorePoint, startProductionDb } from "@opencode-ai/auth/test-support"
 import { signToken, type TokenSubject } from "@opencode-ai/auth/token"
@@ -50,8 +50,11 @@ const 戊: TokenSubject = { id: "u-ws-heartbeat", policeNo: "983105", name: "戊
 const 己: TokenSubject = { id: "u-ws-shutdown", policeNo: "983106", name: "己民警", isAdmin: false }
 const 庚: TokenSubject = { id: "u-ws-gate", policeNo: "983107", name: "庚民警", isAdmin: false }
 const 壬: TokenSubject = { id: "u-ws-disabled", policeNo: "983109", name: "壬民警", isAdmin: false }
+const 子: TokenSubject = { id: "u-ws-lastseen", policeNo: "983110", name: "子民警", isAdmin: false }
+const 丑: TokenSubject = { id: "u-ws-revoke", policeNo: "983111", name: "丑民警", isAdmin: false }
+const 寅: TokenSubject = { id: "u-ws-repair", policeNo: "983112", name: "寅民警", isAdmin: false }
 
-const 用户们 = [我, 乙, 丙, 丁, 戊, 己, 庚, 壬]
+const 用户们 = [我, 乙, 丙, 丁, 戊, 己, 庚, 壬, 子, 丑, 寅]
 
 const 沙箱根 = mkdtempSync(join(tmpdir(), "openhive-ba-ws-"))
 const restoreWs = restorePoint({
@@ -66,11 +69,12 @@ const OPEN = {
   AUTH_JWT_SECRET: SECRET,
 }
 
-// 路由层共用一个可注入的 Hub；每个用例用独立用户 + afterEach closeAll 隔离。
+// 路由层共用一个可注入的 Hub；`lastSeenWriteIntervalMs: 0` 让每次消息都尝试刷新
+// `last_seen_at`（真库推进用例需要）；每个用例用独立用户 + afterEach closeAll 隔离。
 const hub = new BrowserHub({
   authTimeoutMs: 5000,
-  heartbeatIntervalMs: 0,
   heartbeatTimeoutMs: 400,
+  lastSeenWriteIntervalMs: 0,
 })
 
 // 极简路由只挂浏览器自动化出口 + 兜底路由；兜底路由让「相邻路径仍需身份门」可观测
@@ -228,7 +232,6 @@ async function waitFor(check: () => boolean, message = "条件未满足", timeou
 function 长超时Hub(options: Partial<ConstructorParameters<typeof BrowserHub>[0]> = {}) {
   return new BrowserHub({
     authTimeoutMs: 5000,
-    heartbeatIntervalMs: 0,
     heartbeatTimeoutMs: 5000,
     ...options,
   })
@@ -317,16 +320,50 @@ describe("028 T007 · BrowserHub 在线连接表", () => {
     local.closeAll()
   })
 
-  test("FR-021 30s 心跳：在线后服务端按配置间隔下发 ping 帧", async () => {
-    const local = 长超时Hub({ heartbeatIntervalMs: 20, heartbeatTimeoutMs: 1000 })
+  test("FR-021 last_seen 边界：touchLastSeen 收到 Unix 秒（毫秒只在内部节流）", async () => {
+    let nowMs = 1_798_000_123_456
+    const touches: Array<{ token: string; now: number }> = []
+    const local = 长超时Hub({
+      now: () => nowMs,
+      lastSeenWriteIntervalMs: 60_000,
+    })
     const transport = new FakeTransport()
-    const session = local.attach(transport, authStub({ good: 绑定信息("u1") }))
+    const session = local.attach(transport, authStub({ good: 绑定信息("u1") }, (token, now) => touches.push({ token, now })))
     session.receive(JSON.stringify({ type: "auth", token: "good" }))
-    await waitFor(
-      () => transport.frames().some((frame) => frame.type === "ping" && typeof frame.ts === "number"),
-      "未收到服务端 ping",
-      1000,
-    )
+    await waitFor(() => transport.frames().some((frame) => frame.type === "auth_ok"))
+    await waitFor(() => touches.length === 1, "认证成功未刷新 last_seen")
+    expect(touches[0]?.now).toBe(1_798_000_123)
+    expect((touches[0]?.now ?? 0) < 10_000_000_000).toBe(true)
+
+    // 30s 后：节流用毫秒（未到 60s）⇒ 不再写。
+    nowMs += 30_000
+    session.receive(JSON.stringify({ type: "ping", ts: 1 }))
+    await waitFor(() => transport.frames().some((frame) => frame.type === "pong"))
+    expect(touches.length).toBe(1)
+
+    // 再 31s（累计 61s）⇒ 刷新一次，仍是秒级。
+    nowMs += 31_000
+    session.receive(JSON.stringify({ type: "ping", ts: 2 }))
+    await waitFor(() => touches.length === 2, "心跳后未刷新 last_seen")
+    expect(touches[1]?.now).toBe(Math.floor(nowMs / 1000))
+
+    local.closeAll()
+  })
+
+  test("FR-021 touchLastSeen 返回 false（绑定已撤销）→ 关闭 4401、清空在线表且不可路由", async () => {
+    const local = 长超时Hub()
+    const transport = new FakeTransport()
+    const session = local.attach(transport, {
+      verifyToken: async () => 绑定信息("u1"),
+      touchLastSeen: async () => false,
+    })
+    session.receive(JSON.stringify({ type: "auth", token: "good" }))
+    await waitFor(() => transport.frames().some((frame) => frame.type === "auth_ok"))
+    await waitFor(() => transport.closed !== null, "touchLastSeen 返回 false 未关闭", 1000)
+    expect(transport.closed?.code).toBe(BRIDGE_CLOSE.authFailed)
+    expect(local.isOnline("u1")).toBe(false)
+    expect(local.getOnline("u1") === undefined).toBe(true)
+    expect(local.send("u1", { type: "call", requestId: "req_x" })).toBe(false)
     local.closeAll()
   })
 
@@ -447,6 +484,26 @@ async function getStatus(base: string, subject: TokenSubject): Promise<{ status:
     headers: { Cookie: `${UserIdentity.COOKIE_NAME}=${token}` },
   })
   return { status: response.status, body: statusBodyOf(await response.json()) }
+}
+
+async function waitForLastSeen(
+  userId: string,
+  predicate: (value: number) => boolean,
+  timeoutMs = 2000,
+): Promise<number> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const result = await pg!.db.execute(sql`
+      select last_seen_at
+        from auth.browser_bridge
+       where user_id = ${userId}
+         and revoked_at is null
+    `)
+    const value = Number(rowsOf(result)[0]?.["last_seen_at"] ?? -1)
+    if (predicate(value)) return value
+    if (Date.now() > deadline) throw new Error(`last_seen_at 未推进：${value}`)
+    await delay(10)
+  }
 }
 
 function bounded<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -602,6 +659,124 @@ describe("028 T007 · 桥长连接路由（真 HTTP/WS）", () => {
       yield* Effect.promise(() => waitFor(() => !hub.isOnline(我.id), "断开后在线表未清理"))
       const offline = yield* Effect.promise(() => getStatus(base, 我))
       expect(offline.body.state).toBe("offline")
+    }),
+  )
+
+  it.live("FR-022 认证与心跳刷新 last_seen_at：按 Unix 秒写入并真实推进（非毫秒）", () =>
+    Effect.gen(function* () {
+      const base = yield* serverBase()
+      yield* Effect.promise(async () => {
+        await pg!.db.execute(sql`
+          update auth.browser_bridge
+             set last_seen_at = 100
+           where user_id = ${子.id} and revoked_at is null
+        `)
+      })
+
+      const ws = yield* Effect.promise(() => BrowserWs.connect(wsUrl(base)))
+      ws.send({ type: "auth", token: tokenOf(子), terminalName: "办公室电脑", version: "0.1.0" })
+      expect((yield* Effect.promise(() => ws.nextMessage())).type).toBe("auth_ok")
+      const afterAuth = yield* Effect.promise(() => waitForLastSeen(子.id, (value) => value > 100))
+      expect(afterAuth).toBeGreaterThan(100)
+      expect(afterAuth).toBeLessThan(10_000_000_000)
+
+      yield* Effect.promise(async () => {
+        await pg!.db.execute(sql`
+          update auth.browser_bridge
+             set last_seen_at = 200
+           where user_id = ${子.id} and revoked_at is null
+        `)
+      })
+      ws.send({ type: "ping", ts: 7 })
+      const pong = yield* Effect.promise(() => ws.nextMessage((frame) => frame.type === "pong"))
+      expect(pong).toEqual({ type: "pong", ts: 7 })
+      const afterHeartbeat = yield* Effect.promise(() => waitForLastSeen(子.id, (value) => value > 200))
+      expect(afterHeartbeat).toBeGreaterThan(200)
+      expect(afterHeartbeat).toBeLessThan(10_000_000_000)
+
+      ws.close()
+      yield* Effect.promise(() => ws.waitClose())
+      yield* Effect.promise(() => waitFor(() => !hub.isOnline(子.id)))
+    }),
+  )
+
+  it.live("FR-021 绑定被撤销后心跳刷新失败：连接关闭 4401、Hub 清空且不可路由", () =>
+    Effect.gen(function* () {
+      const base = yield* serverBase()
+      yield* Effect.promise(async () => {
+        await pg!.db.execute(sql`
+          update auth.browser_bridge
+             set last_seen_at = 100
+           where user_id = ${丑.id} and revoked_at is null
+        `)
+      })
+      const ws = yield* Effect.promise(() => BrowserWs.connect(wsUrl(base)))
+      ws.send({ type: "auth", token: tokenOf(丑), terminalName: "办公室电脑", version: "0.1.0" })
+      expect((yield* Effect.promise(() => ws.nextMessage())).type).toBe("auth_ok")
+      yield* Effect.promise(() => waitForLastSeen(丑.id, (value) => value > 100))
+
+      yield* Effect.promise(() => revokeBridge(pg!.db, { token: tokenOf(丑) }))
+      ws.send({ type: "ping", ts: 8 })
+      const closed = yield* Effect.promise(() => ws.waitClose(3000))
+      expect(closed.code).toBe(BRIDGE_CLOSE.authFailed)
+      expect(hub.isOnline(丑.id)).toBe(false)
+      expect(hub.getOnline(丑.id) === undefined).toBe(true)
+      expect(hub.send(丑.id, { type: "call", requestId: "revoked" })).toBe(false)
+    }),
+  )
+
+  it.live("FR-020/FR-021 重配对：旧在线连接关闭 4401、Hub 清空不可路由；新 token 认证后 ready", () =>
+    Effect.gen(function* () {
+      const base = yield* serverBase()
+      const oldWs = yield* Effect.promise(() => BrowserWs.connect(wsUrl(base)))
+      oldWs.send({ type: "auth", token: tokenOf(寅), terminalName: "旧电脑", version: "0.1.0" })
+      expect((yield* Effect.promise(() => oldWs.nextMessage())).type).toBe("auth_ok")
+      expect(hub.isOnline(寅.id)).toBe(true)
+
+      const cookie = yield* Effect.promise(() => signToken(寅, SECRET))
+      const codeResponse = yield* Effect.promise(() =>
+        fetch(new URL(OpenhiveBrowserAutomation.PATH.pairingCodes, base), {
+          method: "POST",
+          headers: { Cookie: `${UserIdentity.COOKIE_NAME}=${cookie}` },
+        }),
+      )
+      expect(codeResponse.status).toBe(200)
+      const codeBody: unknown = yield* Effect.promise(() => codeResponse.json())
+      const code = isRecordValue(codeBody) && typeof codeBody.code === "string" ? codeBody.code : ""
+      expect(code.length).toBeGreaterThan(0)
+
+      const pairResponse = yield* Effect.promise(() =>
+        fetch(new URL(OpenhiveBrowserAutomation.PATH.pair, base), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code, terminalName: "新电脑", version: "0.1.0" }),
+        }),
+      )
+      expect(pairResponse.status).toBe(200)
+      const pairBody: unknown = yield* Effect.promise(() => pairResponse.json())
+      expect(pairBody).toMatchObject({ ok: true })
+      const newToken = isRecordValue(pairBody) && typeof pairBody.token === "string" ? pairBody.token : ""
+      const newBridgeId = isRecordValue(pairBody) && typeof pairBody.bridgeId === "string" ? pairBody.bridgeId : ""
+      expect(newToken.length).toBeGreaterThan(0)
+      expect(newBridgeId.startsWith("bbr_")).toBe(true)
+
+      const oldClosed = yield* Effect.promise(() => oldWs.waitClose(3000))
+      expect(oldClosed.code).toBe(BRIDGE_CLOSE.authFailed)
+      expect(hub.isOnline(寅.id)).toBe(false)
+      expect(hub.getOnline(寅.id) === undefined).toBe(true)
+      expect(hub.send(寅.id, { type: "call", requestId: "revoked" })).toBe(false)
+      expect((yield* Effect.promise(() => getStatus(base, 寅))).body.state).toBe("offline")
+
+      const newWs = yield* Effect.promise(() => BrowserWs.connect(wsUrl(base)))
+      newWs.send({ type: "auth", token: newToken, terminalName: "新电脑", version: "0.1.0" })
+      expect((yield* Effect.promise(() => newWs.nextMessage())).type).toBe("auth_ok")
+      expect(hub.getOnline(寅.id)?.bridgeId).toBe(newBridgeId)
+      expect((yield* Effect.promise(() => getStatus(base, 寅))).body.state).toBe("ready")
+
+      newWs.close()
+      yield* Effect.promise(() => newWs.waitClose())
+      yield* Effect.promise(() => waitFor(() => !hub.isOnline(寅.id)))
+      expect((yield* Effect.promise(() => getStatus(base, 寅))).body.state).toBe("offline")
     }),
   )
 
