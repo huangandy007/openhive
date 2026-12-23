@@ -337,7 +337,7 @@ export function BrowserOnboardingCard(props: BrowserOnboardingCardProps = {}): J
     if (手动) set检查中(true)
     let 回包: BrowserOutcome<BrowserStatus>
     try {
-      回包 = await api().status()
+      回包 = await api().status(手动 ? { recheck: true } : undefined)
     } catch (error) {
       回包 = { kind: "failed", message: error instanceof Error ? error.message : String(error) }
     }

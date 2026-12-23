@@ -134,6 +134,10 @@ async function startRelay(config: BridgeConfig, runtime: BridgeRuntime = createB
       // list_systems / get_site_skill 由中继本地读取站点技能，不在此注册。
       handlers: runtime.handlers,
       ...(runtime.diagnostics === undefined ? {} : { diagnostics: runtime.diagnostics }),
+      recheck: async () => {
+        const driver = runtime.driver
+        if (driver.isConnected === undefined || !driver.isConnected()) await driver.connect()
+      },
       onReplaced: (info) => {
         // 4001 = 同账号新连接上线替换本终端：RelayClient 已终止重连，输出固定中文文案后干净退出。
         console.error(info.message)

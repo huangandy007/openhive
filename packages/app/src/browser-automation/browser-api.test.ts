@@ -42,6 +42,14 @@ describe("createBrowserApi（FR-001 / FR-003）", () => {
     })
   })
 
+  test("status({ recheck: true })：附加 ?recheck=1 触发服务端主动重检", async () => {
+    const { send, calls } = 替身(() => json({ enabled: true, state: "ready", terminalName: "本机助手" }))
+    const api = createBrowserApi(send)
+    const 回包 = await api.status({ recheck: true })
+    expect(calls[0].input).toBe("/openhive/browser-automation/status?recheck=1")
+    expect(回包.kind).toBe("ok")
+  })
+
   test("status：enabled:false 形状原样返回（功能关闭）", async () => {
     const { send } = 替身(() => json({ enabled: false, state: "unpaired" }))
     const api = createBrowserApi(send)

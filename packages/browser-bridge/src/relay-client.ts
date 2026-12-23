@@ -91,6 +91,8 @@ export interface RelayClientOptions {
   readonly handlers?: ToolHandlerRegistry
   /** 自检诊断（best-effort）：随 auth/ping 帧上报浏览器可用性（FR-002）。 */
   readonly diagnostics?: BridgeDiagnostics | (() => BridgeDiagnostics | undefined)
+  /** 服务端手动重检（status?recheck=1）：连接断开时尝试重连浏览器，随后在 recheck_result 中回报诊断。 */
+  readonly recheck?: () => Promise<void> | void
   readonly timers?: RelayTimers
   readonly webSocketFactory?: BridgeWebSocketFactory
   readonly now?: () => number
@@ -253,6 +255,7 @@ export class RelayClient {
   private readonly reconnectMaxMs: number
   private readonly handlers = new Map<string, ToolHandler>()
   private readonly diagnostics: BridgeDiagnostics | (() => BridgeDiagnostics | undefined) | undefined
+  private readonly recheck?: () => Promise<void> | void
   private readonly onAuthenticated?: (info: { readonly connectionId: string }) => void
   private readonly onDisconnected?: (info: { readonly code: number; readonly reason: string }) => void
   private readonly onAuthFailed?: (info: { readonly reason: string }) => void
@@ -290,6 +293,7 @@ export class RelayClient {
     this.onReplaced = options.onReplaced
     this.onError = options.onError
     this.diagnostics = options.diagnostics
+    this.recheck = options.recheck
     for (const [tool, handler] of Object.entries(options.handlers ?? {})) {
       this.handlers.set(tool, handler)
     }
@@ -409,7 +413,22 @@ export class RelayClient {
       return
     }
     if (frame.type === "pong" || frame.type === "auth_ok") return
+    if (frame.type === "recheck") {
+      const requestId = nonEmptyString(frame.requestId)
+      if (requestId !== null) void this.answerRecheck(socket, requestId)
+      return
+    }
     if (frame.type === "call") this.enqueueCall(frame)
+  }
+
+  private async answerRecheck(socket: BridgeSocket, requestId: string): Promise<void> {
+    try {
+      await this.recheck?.()
+    } catch {
+      // 重连失败也只回报当前诊断，不破坏在线长连接。
+    }
+    if (this.socket !== socket || this.phase === "stopped") return
+    this.sendFrame(socket, { type: "recheck_result", requestId, ...this.diagnosticsField() })
   }
 
   private enqueueCall(frame: Record<string, unknown>): void {

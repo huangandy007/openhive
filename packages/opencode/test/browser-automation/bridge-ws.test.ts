@@ -480,9 +480,13 @@ function statusBodyOf(value: unknown): StatusBody {
   }
 }
 
-async function getStatus(base: string, subject: TokenSubject): Promise<{ status: number; body: StatusBody }> {
+async function getStatus(
+  base: string,
+  subject: TokenSubject,
+  query = "",
+): Promise<{ status: number; body: StatusBody }> {
   const token = await signToken(subject, SECRET)
-  const response = await fetch(new URL("/openhive/browser-automation/status", base), {
+  const response = await fetch(new URL(`/openhive/browser-automation/status${query}`, base), {
     headers: { Cookie: `${UserIdentity.COOKIE_NAME}=${token}` },
   })
   return { status: response.status, body: statusBodyOf(await response.json()) }
@@ -956,6 +960,38 @@ describe("028 fix wave1 · FR-002 桥自检诊断经 status 暴露", () => {
       yield* Effect.promise(() => ws.nextMessage((frame) => frame.type === "pong"))
       const healthy = yield* Effect.promise(() => getStatus(base, 乙))
       expect("diagnostic" in healthy.body).toBe(false)
+
+      ws.close()
+      yield* Effect.promise(() => ws.waitClose())
+      yield* Effect.promise(() => waitFor(() => !hub.isOnline(乙.id)))
+    }),
+  )
+
+  it.live("FR-002 status?recheck=1 发送 recheck 帧并采用 recheck_result 返回的新诊断", () =>
+    Effect.gen(function* () {
+      const base = yield* serverBase()
+      const ws = yield* Effect.promise(() => BrowserWs.connect(wsUrl(base)))
+      ws.send({
+        type: "auth",
+        token: tokenOf(乙),
+        terminalName: "办公室电脑",
+        version: "0.1.0",
+        diagnostics: { browser: "unavailable" },
+      })
+      expect((yield* Effect.promise(() => ws.nextMessage())).type).toBe("auth_ok")
+
+      const pending = getStatus(base, 乙, "?recheck=1")
+      const frame = yield* Effect.promise(() => ws.nextMessage((item) => item.type === "recheck"))
+      expect(frame.type).toBe("recheck")
+      expect(typeof frame.requestId).toBe("string")
+      ws.send({
+        type: "recheck_result",
+        requestId: frame.requestId,
+        diagnostics: { browser: "available" },
+      })
+      const status = yield* Effect.promise(() => pending)
+      expect(status.body.state).toBe("ready")
+      expect("diagnostic" in status.body).toBe(false)
 
       ws.close()
       yield* Effect.promise(() => ws.waitClose())

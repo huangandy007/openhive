@@ -195,6 +195,15 @@ function handleStatus(request: HttpServerRequest.HttpServerRequest, deps: Deps) 
 
     const binding = yield* Effect.promise(() => getActiveBridgeByUser(deps.pg(), { userId: user.value.id }))
     if (binding !== null) {
+      // 【保留的定制 · 同步上游时不要丢】028：手动「检查/重试」传 recheck=1 时，主动向在线桥
+      // 发 recheck 帧（浏览器断开则触发重连），等待其回报最新诊断后再返回，点击才有真实效果。
+      const recheck = new URL(request.url, "http://localhost").searchParams.get("recheck") === "1"
+      if (recheck) {
+        const current = deps.hub.getOnline(user.value.id)
+        if (current !== undefined && current.bridgeId === binding.bridgeId) {
+          yield* Effect.promise(() => deps.hub.recheckDiagnostics(user.value.id).catch(() => undefined))
+        }
+      }
       // 有有效绑定但 WS 未上线（或在线连接属于已撤销的旧绑定）⇒ offline；
       // ready 需「有效绑定 + 同一桥的在线连接」（T007）。
       const online = deps.hub.getOnline(user.value.id)

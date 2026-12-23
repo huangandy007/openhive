@@ -852,6 +852,33 @@ describe("FR-002 桥自检诊断随 auth/ping 上报", () => {
   })
 })
 
+describe("FR-002 服务端 recheck 帧触发浏览器重连", () => {
+  test("FR-002 recheck → 调用重连回调并回 recheck_result（附最新诊断）", async () => {
+    let rechecks = 0
+    const harness = createClient({
+      diagnostics: () => ({ browser: "unavailable" }),
+      recheck: async () => {
+        rechecks += 1
+      },
+    })
+    harness.client.start()
+    const socket = harness.sockets.last
+    socket.open()
+    socket.message({ type: "auth_ok", connectionId: "bcon_recheck" })
+    await flush()
+
+    socket.message({ type: "recheck", requestId: "r_1" })
+    await flush()
+    expect(rechecks).toBe(1)
+    expect(socket.frames().find((frame) => frame.type === "recheck_result")).toEqual({
+      type: "recheck_result",
+      requestId: "r_1",
+      diagnostics: { browser: "unavailable" },
+    })
+    harness.client.stop()
+  })
+})
+
 describe("FR-015 错误帧附带快照/截图字段", () => {
   test("FR-015 handler 抛 BridgeToolError(attachments) 时 result.error 透传 snapshot/screenshot/screenshotOmitted", async () => {
     const snapshot = { snapshotId: "snap_1", url: "https://x", title: "t", forms: [], tables: [], buttons: [], notices: [], truncated: false, focusHint: null, bytes: 10 }

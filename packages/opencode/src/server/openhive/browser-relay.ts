@@ -147,6 +147,12 @@ interface ResolvedOptions {
 interface ConnectionCallbacks {
   onAuthenticated(connection: BridgeConnection): void
   onClosed(connection: BridgeConnection, code: number, reason: string): void
+  onRecheckResult?(
+    connectionId: string,
+    userId: string | undefined,
+    requestId: string,
+    diagnostics: BridgeDiagnostics | undefined,
+  ): void
 }
 
 const decoder = new TextDecoder()
@@ -223,9 +229,13 @@ class BridgeConnection {
 
     const frame = parseFrame(text)
     if (frame === null) return
-    if (frame.diagnostics !== undefined) {
-      const parsed = parseBridgeDiagnostics(frame.diagnostics)
-      if (parsed !== undefined) this.diagnostics = parsed
+    const parsedDiagnostics =
+      frame.diagnostics === undefined ? undefined : parseBridgeDiagnostics(frame.diagnostics)
+    if (parsedDiagnostics !== undefined) this.diagnostics = parsedDiagnostics
+    if (frame.type === "recheck_result") {
+      const requestId = typeof frame.requestId === "string" ? frame.requestId : ""
+      this.callbacks.onRecheckResult?.(this.connectionId, this.userId, requestId, parsedDiagnostics)
+      return
     }
     if (frame.type === "ping") {
       const ts = typeof frame.ts === "number" ? frame.ts : now
@@ -394,6 +404,14 @@ class BridgeConnection {
 export class BrowserHub {
   private readonly sessions = new Map<string, BridgeConnection>()
   private readonly onlineByUser = new Map<string, BridgeConnection>()
+  private readonly recheckWaiters = new Map<
+    string,
+    {
+      readonly connectionId: string
+      readonly resolve: (diagnostics: BridgeDiagnostics | undefined) => void
+      readonly timer: ReturnType<typeof setTimeout>
+    }
+  >()
   private readonly options: ResolvedOptions
 
   constructor(options: BrowserHubOptions = {}) {
@@ -412,6 +430,8 @@ export class BrowserHub {
     const connection = new BridgeConnection(transport, auth, this.options, {
       onAuthenticated: (current) => this.claimOnline(current),
       onClosed: (current, code, reason) => this.handleClosed(current, code, reason),
+      onRecheckResult: (connectionId, userId, requestId, diagnostics) =>
+        this.settleRecheck(connectionId, userId, requestId, diagnostics),
     })
     this.sessions.set(connection.connectionId, connection)
     connection.startAuthTimer()
@@ -438,6 +458,51 @@ export class BrowserHub {
     const connection = this.onlineByUser.get(userId)
     if (connection === undefined) return false
     return connection.send(frame)
+  }
+
+  /**
+   * 【保留的定制 · 同步上游时不要丢】028：主动请求本机助手重检浏览器（status?recheck=1）。
+   * 桥收到 `recheck` 后在连接断开时尝试重连浏览器，并回 `recheck_result`（附最新诊断）。
+   * 等待期间连接断开/超时返回 undefined；不阻塞状态查询以外的路径。
+   */
+  recheckDiagnostics(userId: string, timeoutMs = 8_000): Promise<BridgeDiagnostics | undefined> {
+    const connection = this.onlineByUser.get(userId)
+    if (connection === undefined) return Promise.resolve(undefined)
+    const requestId = `recheck_${randomBytes(6).toString("hex")}`
+    return new Promise((resolve) => {
+      const finish = (diagnostics: BridgeDiagnostics | undefined) => {
+        const waiter = this.recheckWaiters.get(requestId)
+        if (waiter === undefined) return
+        this.recheckWaiters.delete(requestId)
+        clearTimeout(waiter.timer)
+        resolve(diagnostics)
+      }
+      const timer = setTimeout(() => finish(undefined), Math.max(1, timeoutMs))
+      unref(timer)
+      this.recheckWaiters.set(requestId, {
+        connectionId: connection.connectionId,
+        resolve: finish,
+        timer,
+      })
+      if (!connection.send({ type: "recheck", requestId })) finish(undefined)
+    })
+  }
+
+  private settleRecheck(
+    connectionId: string,
+    userId: string | undefined,
+    requestId: string,
+    diagnostics: BridgeDiagnostics | undefined,
+  ): void {
+    if (requestId === "") return
+    const connection = this.onlineByUser.get(userId ?? "")
+    // 即使等待已超时，迟到的 recheck_result 也更新诊断，下一次状态轮询即可恢复健康。
+    if (connection !== undefined && connection.connectionId === connectionId && diagnostics !== undefined) {
+      connection.diagnostics = diagnostics
+    }
+    const waiter = this.recheckWaiters.get(requestId)
+    if (waiter === undefined || waiter.connectionId !== connectionId) return
+    waiter.resolve(diagnostics)
   }
 
   /**
@@ -490,6 +555,12 @@ export class BrowserHub {
   }
 
   private handleClosed(connection: BridgeConnection, _code: number, _reason: string) {
+    for (const [requestId, waiter] of Array.from(this.recheckWaiters.entries())) {
+      if (waiter.connectionId !== connection.connectionId) continue
+      clearTimeout(waiter.timer)
+      this.recheckWaiters.delete(requestId)
+      waiter.resolve(undefined)
+    }
     this.sessions.delete(connection.connectionId)
     if (connection.userId !== undefined && this.onlineByUser.get(connection.userId) === connection) {
       this.onlineByUser.delete(connection.userId)

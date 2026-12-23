@@ -50,8 +50,13 @@ export type BrowserOutcome<T> =
 
 export type BrowserFetch = (input: string, init?: RequestInit) => Promise<Response>
 
+export interface BrowserStatusOptions {
+  /** 手动「检查/重试」：请求服务端让本机助手重检浏览器（断开时触发重连）。 */
+  readonly recheck?: boolean
+}
+
 export interface BrowserApi {
-  status(): Promise<BrowserOutcome<BrowserStatus>>
+  status(options?: BrowserStatusOptions): Promise<BrowserOutcome<BrowserStatus>>
   createPairingCode(): Promise<BrowserOutcome<BrowserPairingCode>>
 }
 
@@ -202,8 +207,9 @@ async function request<T>(
 
 export function createBrowserApi(send: BrowserFetch = defaultSend): BrowserApi {
   return {
-    status() {
-      return request(send, `${PREFIX}/status`, undefined, parseStatus)
+    status(options) {
+      const query = options?.recheck ? "?recheck=1" : ""
+      return request(send, `${PREFIX}/status${query}`, undefined, parseStatus)
     },
     createPairingCode() {
       return request(send, `${PREFIX}/pairing-codes`, { method: "POST" }, parsePairingCode)
