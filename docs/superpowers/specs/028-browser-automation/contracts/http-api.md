@@ -11,12 +11,15 @@
   "enabled": true,
   "state": "ready",            // unpaired | pairing | offline | ready
   "terminalName": "办公室电脑",
-  "lastSeenAt": 1798000000
+  "lastSeenAt": 1798000000,
+  "diagnostic": "browser_unavailable"   // 可选；仅当在线桥自检上报浏览器不可用/被占用/未找到
 }
 ```
 
 - 功能关闭（`OPENHIVE_BROWSER_AUTOMATION_ENABLED !== "1"`）：返回 `200 { "enabled": false, "state": "unpaired" }`，前端隐藏引导卡。
 - 不泄露其他用户信息；`state` 推导规则见 data-model §6.1。
+- `diagnostic`（可选，FR-002）：桥在 auth/ping 帧上报 `diagnostics.browser` 时映射为
+  `browser_unavailable` / `browser_busy` / `browser_not_found`；`available`/`unknown` 时省略。前端据此显示固定诊断与重试。
 
 ## 2. 生成配对码（登录用户）
 
@@ -49,8 +52,10 @@
 成功 `200`：
 
 ```json
-{ "ok": true, "bridgeId": "bbr_...", "token": "<bridgeToken 明文，仅此一次>", "serverUrl": "wss://<host>/openhive/browser-automation/bridge/ws" }
+{ "ok": true, "bridgeId": "bbr_...", "token": "<bridgeToken 明文，仅此一次>", "serverUrl": "ws://<host>/openhive/browser-automation/bridge/ws" }
 ```
+
+- `serverUrl` 的 `ws://` / `wss://` 与下载文件名 origin 同一协议判定：`x-forwarded-proto`（http/https）→ 请求 URL 协议 ⇒ http 部署给 `ws://`、https 部署给 `wss://`；host 取 `x-forwarded-host` → `host` → 请求 URL。反向代理须转发 host 与 proto 头。
 
 失败：
 - `401 { "ok": false, "code": "pairing_invalid", "message": "配对码无效或已过期" }`（过期、已消费、不存在统一同码，不泄露细节；错误尝试限流由实现按 IP/码记录日志）；

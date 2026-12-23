@@ -29,6 +29,7 @@ import {
 import {
   buildPageSnapshot,
   extractSnapshotFromHtml,
+  isNavigableHref,
   isNavigationClickable,
   parseFixtureHtml,
   snapshotMaxBytesFromEnv,
@@ -680,7 +681,15 @@ describe("T016 cdp · 驱动接口切换与门控", () => {
     expect(paramsOf(navigateFrame).url).toBe("https://example.test/next")
     expect(navigateFrame?.sessionId).toBe("session-1")
 
-    for (const blocked of ["file:///C:/Windows/win.ini", "data:text/html,x", "about:blank", "javascript:alert(1)"]) {
+    for (const blocked of [
+      "file:///C:/Windows/win.ini",
+      "data:text/html,x",
+      "about:blank",
+      "javascript:alert(1)",
+      "java\nscript:alert(1)",
+      "java\tscript:alert(1)",
+      "da\nta:text/html,x",
+    ]) {
       let caught: unknown
       try {
         await driver.navigate(blocked)
@@ -770,5 +779,55 @@ describe("T016 cdp · 驱动接口切换与门控", () => {
     expect(finder()).toBe(candidates[2]!)
     const emptyFinder = defaultBrowserFinder("win32", env, () => false)
     expect(emptyFinder() === null).toBe(true)
+  })
+})
+
+describe("028 fix wave1 · URL 控制字符绕过与 focus 裁剪优先级（FR-023 / FR-006）", () => {
+  test("FR-023 URL 控制字符/换行绕过：java\nscript:、java\tscript:、da\nta:、NUL 前缀一律不可导航", () => {
+    for (const bad of [
+      "java\nscript:alert(1)",
+      "java\tscript:alert(1)",
+      "java\rscript:alert(1)",
+      "da\nta:text/html,<h1>x</h1>",
+      "\u0000javascript:alert(1)",
+      "blob:https://pilot.example/abc",
+      "about:blank",
+      "file:///C:/x",
+      "ftp://pilot.example/x",
+      "#hash",
+    ]) {
+      expect(isNavigableHref(bad)).toBe(false)
+    }
+    for (const ok of ["https://pilot.example/a", "http://pilot.example/a", "//pilot.example/a", "/detail/1", "detail"]) {
+      expect(isNavigableHref(ok)).toBe(true)
+    }
+    const raw = parseFixtureHtml(`<a href="java&#10;script:alert(1)">下一步</a><a href="https://pilot.example/ok">下一页</a>`)
+    const snapshot = buildPageSnapshot(raw, { snapshotId: "snap_ctrl" })
+    expect(snapshot.buttons.map((button) => button.kind)).toEqual(["unknown", "navigate"])
+  })
+
+  test("FR-006/FR-008 read_page focus：裁剪优先保留匹配的表单/表格，focusHint 指向 focus 目标", () => {
+    const rows = (count: number) => Array.from({ length: count }, (_, i) => [`${i + 1}`, `内容-${i + 1}-${"x".repeat(30)}`])
+    const raw = {
+      url: "https://pilot.example/records",
+      title: "记录查询",
+      text: "记录查询",
+      forms: [],
+      tables: [
+        { ref: "table_big", caption: "全量列表", headers: ["编号", "内容"], rows: rows(60), rowCount: 60 },
+        { ref: "table_focus", caption: "重点列表", headers: ["编号", "内容"], rows: rows(2), rowCount: 2 },
+      ],
+      buttons: [],
+      notices: [],
+    }
+    const withoutFocus = buildPageSnapshot(raw, { snapshotId: "s1", maxBytes: 500 })
+    expect(withoutFocus.truncated).toBe(true)
+    expect(withoutFocus.tables[0]?.ref).toBe("table_big")
+
+    const withFocus = buildPageSnapshot(raw, { snapshotId: "s2", maxBytes: 500, focus: "重点列表" })
+    expect(withFocus.truncated).toBe(true)
+    expect(withFocus.tables[0]?.ref).toBe("table_focus")
+    expect(withFocus.tables[0]?.rows.length).toBe(2)
+    expect(withFocus.focusHint ?? "").toContain("重点列表")
   })
 })

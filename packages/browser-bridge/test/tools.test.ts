@@ -9,7 +9,7 @@
  * ④ index 工厂可注入桩驱动、不启动真实 WS/浏览器。
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
@@ -23,6 +23,7 @@ import {
   buildWriteVerificationResult,
   createBridgeTools,
   isValidPageSnapshot,
+  parseWritePayload,
   type BridgeToolsOptions,
   type WriteVerification,
 } from "../src/tools"
@@ -503,6 +504,76 @@ describe("T017 tools · FR-007/FR-009 只读与可逆填写", () => {
     const invalid = new StubDriver([recordsPage()])
     await expectToolError(makeTools(invalid).execute("screenshot", { reason: "  " }), "bad_input")
     expect(invalid.connects).toEqual([])
+  })
+})
+
+
+describe("028 fix wave1 · read_table 读取原始未裁剪大表（US2 / FR-006/007/008）", () => {
+  const bigRows = Array.from({ length: 200 }, (_, i) => [`${i + 1}`, `记录名称-${String(i + 1).padStart(3, "0")}`, "备注说明内容"])
+  const bigTablePage = () =>
+    recordsPage({
+      text: "记录查询 大表",
+      tables: [
+        {
+          ref: "table_big",
+          caption: "大记录列表",
+          headers: ["编号", "名称", "备注"],
+          rows: bigRows,
+          rowCount: 200,
+          truncated: false,
+        },
+      ],
+      forms: [],
+      buttons: [],
+    })
+
+  test("FR-006/FR-007/FR-008 大表：read_page 按上限裁剪后仍是 truncated 子集，read_table 可读全量与 offset 分页", async () => {
+    const driver = new StubDriver([bigTablePage()])
+    const tools = makeTools(driver, { env: { OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES: "512" } })
+
+    const snapshot = pageSnapshotOf(await tools.execute("read_page", {}))
+    expect(snapshot.truncated).toBe(true)
+    expect(snapshot.tables.length === 0 || snapshot.tables[0]!.rows.length < 200).toBe(true)
+
+    const all = recordOf(await tools.execute("read_table", { ref: "table_big" }))
+    expect(all.rowCount).toBe(200)
+    expect((all.rows as string[][]).length).toBe(200)
+    expect((all.rows as string[][])[0]).toEqual(["1", "记录名称-001", "备注说明内容"])
+    expect(all.truncated).toBe(false)
+
+    const page = recordOf(await tools.execute("read_table", { ref: "table_big", offset: 20, limit: 5 }))
+    expect(page.rowCount).toBe(200)
+    expect(page.rows).toEqual(bigRows.slice(20, 25))
+    expect(page.truncated).toBe(true)
+  })
+
+  test("FR-007 表格被裁剪掉的极页面：raw 里仍在的 ref 仍可 read_table；raw 不存在的 ref 才 element_not_found", async () => {
+    const page = recordsPage({
+      text: "记录查询 大表 " + "x".repeat(2000),
+      tables: [
+        {
+          ref: "table_big",
+          caption: "大记录列表",
+          headers: ["编号", "名称"],
+          rows: bigRows.map((row) => [row[0]!, row[1]!]),
+          rowCount: 200,
+          truncated: false,
+        },
+      ],
+      forms: [],
+      buttons: [{ ref: "btn_only", label: "保存", tag: "button", type: "submit" }],
+    })
+    const driver = new StubDriver([page])
+    const tools = makeTools(driver, { env: { OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES: "300" } })
+    const snapshot = pageSnapshotOf(await tools.execute("read_page", {}))
+    expect(snapshot.truncated).toBe(true)
+    expect(snapshot.tables.length).toBe(0)
+
+    const pageResult = recordOf(await tools.execute("read_table", { ref: "table_big", offset: 199, limit: 1 }))
+    expect(pageResult.rows).toEqual([["200", "记录名称-200"]])
+    expect(pageResult.rowCount).toBe(200)
+
+    await expectToolError(tools.execute("read_table", { ref: "table_missing" }), "element_not_found")
   })
 })
 
@@ -1044,6 +1115,161 @@ describe("T017 tools · BrowserWritePayload 形状校验", () => {
 // FR-014 / FR-015 / FR-016 认证中断、页面指纹与用户接管
 // ---------------------------------------------------------------------------
 
+
+describe("028 fix wave1 · 写载荷语义：delete / after:null / readonly / 共享矩阵（FR-009/FR-010/FR-012）", () => {
+  interface MatrixCase {
+    readonly name: string
+    readonly input: Record<string, unknown>
+    readonly expected?: Record<string, unknown>
+  }
+  const matrix = JSON.parse(
+    readFileSync(
+      resolve(import.meta.dir, "../../../docs/superpowers/specs/028-browser-automation/fixtures/write-payload-matrix.json"),
+      "utf8",
+    ),
+  ) as { valid: MatrixCase[]; invalid: MatrixCase[] }
+
+  test("FR-010 桥 parseWritePayload 与共享矩阵逐条一致（合法规范化 / 非法 bad_input）", () => {
+    for (const item of matrix.valid) {
+      expect(parseWritePayload(item.input) as unknown).toEqual(item.expected)
+    }
+    for (const item of matrix.invalid) {
+      let caught: unknown
+      try {
+        parseWritePayload(item.input)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught instanceof BridgeToolError).toBe(true)
+      if (caught instanceof BridgeToolError) expect(caught.code).toBe("bad_input")
+    }
+  })
+
+  test("FR-009/FR-012 共享矩阵合法样本可执行：delete after:null 不填/不清字段，readonly 字段不误拒；空 changes 写工具仍点击", async () => {
+    const fillFieldsFor = (changes: readonly { field: string; after: string | null }[]) =>
+      changes.map((change, index) => ({
+        ref: `field_${index + 1}`,
+        label: change.field,
+        type: "text",
+        value: change.field === "编号" ? "1" : change.field === "备注" ? "旧备注" : "",
+        readonly: change.field === "编号",
+        required: false,
+      }))
+
+    for (const item of matrix.valid) {
+      const payload = item.expected as {
+        operation: string
+        target: string
+        changes: { field: string; before: string | null; after: string | null }[]
+      }
+      const base = recordsPage({
+        text: "记录查询 操作前",
+        forms: [{ ref: "form_search", name: "查询表单", fields: fillFieldsFor(payload.changes) }],
+        buttons: [{ ref: payload.target, label: "保存", tag: "button", type: "submit" }],
+        notices: [],
+      })
+      const afterFields = payload.changes.map((change, index) => ({
+        ref: `field_${index + 1}`,
+        label: change.field,
+        type: "text",
+        value: change.after === null ? (change.field === "编号" ? "1" : "旧备注") : change.after,
+        readonly: change.field === "编号",
+        required: false,
+      }))
+      const afterFill = recordsPage({
+        text: "记录查询 操作前",
+        forms: [{ ref: "form_search", name: "查询表单", fields: afterFields }],
+        buttons: [{ ref: payload.target, label: "保存", tag: "button", type: "submit" }],
+        notices: [],
+      })
+      const post = recordsPage({
+        text: "记录查询 操作前 操作成功",
+        forms: [{ ref: "form_search", name: "查询表单", fields: afterFields }],
+        buttons: [{ ref: payload.target, label: "保存", tag: "button", type: "submit" }],
+        notices: ["操作成功"],
+      })
+      const fillable = payload.operation === "delete"
+        ? []
+        : payload.changes
+            .map((change, index) => ({ change, index }))
+            .filter(
+              ({ change }) =>
+                typeof change.after === "string" &&
+                (change.before === null ? change.after !== "" : change.before !== change.after),
+            )
+            .map(({ change, index }) => ({ ref: `field_${index + 1}`, value: change.after as string }))
+      const driver = new StubDriver(fillable.length > 0 ? [base, afterFill, post] : [base, post])
+      const tools = makeTools(driver)
+      const result = recordOf(await tools.execute("submit_form", item.input))
+      expect(result.ok).toBe(true)
+      expect(driver.clicks).toEqual([payload.target])
+      expect(driver.fills).toEqual(fillable)
+    }
+  })
+
+  test("FR-009 update after:null 不填/不清字段；只读字段仅在被编辑时 bad_input；before===after 不填", async () => {
+    const postPage = recordsPage({ notices: ["保存成功"], text: "记录查询 旧备注 保存成功" })
+    const driver = new StubDriver([recordsPage(), postPage])
+    const tools = makeTools(driver)
+    const result = recordOf(
+      await tools.execute("save_record", {
+        ...WRITE_PAYLOAD,
+        operation: "update",
+        changes: [{ field: "备注", before: "旧备注", after: null }],
+      }),
+    )
+    expect(result.ok).toBe(true)
+    expect(driver.fills).toEqual([])
+    expect(driver.clicks).toEqual(["btn_save"])
+
+    const noopDriver = new StubDriver([recordsPage(), postPage])
+    await recordOf(
+      await makeTools(noopDriver).execute("save_record", {
+        ...WRITE_PAYLOAD,
+        operation: "update",
+        changes: [{ field: "备注", before: "旧备注", after: "旧备注" }],
+      }),
+    )
+    expect(noopDriver.fills).toEqual([])
+
+    const readonlyPage = recordsPage({
+      forms: [
+        {
+          ref: "form_search",
+          fields: [{ ref: "field_remark", label: "备注", type: "text", value: "旧备注", readonly: true, required: false }],
+        },
+      ],
+    })
+    const readonlyDriver = new StubDriver([readonlyPage])
+    await expectToolError(
+      makeTools(readonlyDriver).execute("save_record", {
+        ...WRITE_PAYLOAD,
+        operation: "update",
+        changes: [{ field: "备注", before: "旧备注", after: "新备注" }],
+      }),
+      "bad_input",
+    )
+    expect(readonlyDriver.fills).toEqual([])
+    expect(readonlyDriver.clicks).toEqual([])
+
+    // delete 带 after:null 指向只读字段是描述性 diff，不应判 bad_input。
+    const deleteDriver = new StubDriver([
+      readonlyPage,
+      recordsPage({ notices: ["删除成功"], text: "记录查询 删除成功" }),
+    ])
+    const deleted = recordOf(
+      await makeTools(deleteDriver).execute("delete_record", {
+        ...WRITE_PAYLOAD,
+        operation: "delete",
+        changes: [{ field: "备注", before: "旧备注", after: null }],
+      }),
+    )
+    expect(deleted.ok).toBe(true)
+    expect(deleteDriver.fills).toEqual([])
+    expect(deleteDriver.clicks).toEqual(["btn_save"])
+  })
+})
+
 describe("T017 tools · FR-014/FR-015/FR-016 认证与异常安全", () => {
   test("FR-014/FR-016 登录页在读/填/写前一律 auth_required，0 次 fill/click", async () => {
     const readDriver = new StubDriver([loginPage()])
@@ -1421,6 +1647,8 @@ describe("T017 tools · FR-014/FR-015/FR-016 认证与异常安全", () => {
       expect(skill?.entry_urls).toEqual(["https://pilot.example/records"])
       expect(skill?.page_fingerprint).toEqual(["列表表头含「编号」「名称」"])
       expect(skill?.auth_signals).toEqual(["风控提示"])
+      expect(skill?.forbidden).toEqual(["删除"])
+      expect(skill?.writes).toEqual(["保存"])
 
       expect(loadLocalSiteSkill("../pilot-system", env)).toBeNull()
       expect(loadLocalSiteSkill("PILOT", env)).toBeNull()
@@ -1428,6 +1656,157 @@ describe("T017 tools · FR-014/FR-015/FR-016 认证与异常安全", () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+})
+
+
+describe("028 fix wave1 · 站点技能 forbidden/writes 硬拦与 system 直达（FR-017/FR-018/FR-023）", () => {
+  const repoSkillsRoot = () => resolve(import.meta.dir, "../../../skills")
+  const pilotSkill = () => loadLocalSiteSkill("pilot-system", { OPENHIVE_SYSTEM_SKILLS_ROOT: repoSkillsRoot() })
+
+  test("FR-017 本地站点技能解析 forbidden/writes 字段并保留", () => {
+    const skill = pilotSkill()
+    expect(skill !== null).toBe(true)
+    expect((skill?.forbidden ?? []).length).toBeGreaterThan(0)
+    expect((skill?.writes ?? []).length).toBeGreaterThan(0)
+    expect(skill?.forbidden?.some((item) => item.includes("批量删除"))).toBe(true)
+  })
+
+  test("FR-018 真实 pilot forbidden：批量删除写目标被拒 forbidden_action，0 次 fill/click；允许的保存仍可用", async () => {
+    const page = recordsPage({
+      buttons: [
+        { ref: "btn_bulk", label: "批量删除", tag: "button", type: "submit" },
+        { ref: "btn_save", label: "保存", tag: "button", type: "submit" },
+      ],
+    })
+    const blockedDriver = new StubDriver([page])
+    const blocked = await expectToolError(
+      makeTools(blockedDriver, { siteSkillProvider: () => pilotSkill() }).execute("delete_record", {
+        ...WRITE_PAYLOAD,
+        operation: "delete",
+        target: "btn_bulk",
+        changes: [{ field: "编号", before: "1", after: null }],
+      }),
+      "forbidden_action",
+    )
+    expect(blocked.message).toContain("禁止")
+    expect(blockedDriver.fills).toEqual([])
+    expect(blockedDriver.clicks).toEqual([])
+
+    const allowedDriver = new StubDriver([
+      page,
+      recordsPage({ notices: ["保存成功"], text: "记录查询 保存成功" }),
+    ])
+    const ok = recordOf(
+      await makeTools(allowedDriver, { siteSkillProvider: () => pilotSkill() }).execute("save_record", {
+        ...WRITE_PAYLOAD,
+        operation: "update",
+        target: "btn_save",
+        changes: [],
+      }),
+    )
+    expect(ok.ok).toBe(true)
+    expect(allowedDriver.clicks).toEqual(["btn_save"])
+  })
+
+  test("FR-018 forbidden 页面/按钮/字段：open_page URL 预检不导航、点击/填写命中即拒", async () => {
+    // URL 预检（open_page 在导航前拒绝，不触碰驱动）。
+    const urlDriver = new StubDriver([recordsPage()])
+    await expectToolError(
+      makeTools(urlDriver, {
+        siteSkillProvider: () => ({ forbidden: ["url:https://pilot.example/admin"] }),
+      }).execute("open_page", { system: "pilot-system", url: "https://pilot.example/admin" }),
+      "forbidden_action",
+    )
+    expect(urlDriver.navigates).toEqual([])
+    expect(urlDriver.connects).toEqual([])
+
+    // open_page 页面内容命中页面级禁止词（权限管理）。
+    const pageDriver = new StubDriver([recordsPage({ title: "权限管理", text: "权限管理 用户列表" })])
+    await expectToolError(
+      makeTools(pageDriver, { siteSkillProvider: () => pilotSkill() }).execute("open_page", {
+        system: "pilot-system",
+        url: "https://pilot.example/records",
+      }),
+      "forbidden_action",
+    )
+
+    // click_navigation 命中禁止按钮文案。
+    const navDriver = new StubDriver([recordsPage()])
+    await expectToolError(
+      makeTools(navDriver, {
+        siteSkillProvider: () => ({ forbidden: ["button:查看详情"] }),
+      }).execute("click_navigation", { ref: "btn_view", system: "pilot-system" }),
+      "forbidden_action",
+    )
+    expect(navDriver.clicks).toEqual([])
+
+    // fill_field 命中禁止字段。
+    const fillDriver = new StubDriver([recordsPage()])
+    await expectToolError(
+      makeTools(fillDriver, {
+        siteSkillProvider: () => ({ forbidden: ["field:备注"] }),
+      }).execute("fill_field", { ref: "field_remark", value: "x", system: "pilot-system" }),
+      "forbidden_action",
+    )
+    expect(fillDriver.fills).toEqual([])
+  })
+
+  test("FR-017/FR-018 read_page/read_table/fill_field/click_navigation 接受可选 system + _site_skill，并沿用缓存", async () => {
+    const remoteSkill = {
+      auth_signals: ["风控提示"],
+      forbidden: ["button:查看详情"],
+    }
+    // read_page：远端 auth_signals 生效。
+    const readDriver = new StubDriver([recordsPage({ text: "记录查询 出现风控提示" })])
+    await expectToolError(
+      makeTools(readDriver).execute("read_page", { system: "pilot-system", _site_skill: remoteSkill }),
+      "auth_required",
+    )
+
+    // read_table 接受 system/_site_skill，且缓存后后续无 system 的 click_navigation 也生效。
+    const clickDriver = new StubDriver([recordsPage(), recordsPage()])
+    const clickTools = makeTools(clickDriver)
+    await recordOf(
+      await clickTools.execute("read_table", {
+        ref: "table_records",
+        system: "pilot-system",
+        _site_skill: remoteSkill,
+      }),
+    )
+    await expectToolError(clickTools.execute("click_navigation", { ref: "btn_view" }), "forbidden_action")
+    expect(clickDriver.clicks).toEqual([])
+
+    // fill_field：远端 auth_signals 生效（0 次 fill）。
+    const fillDriver = new StubDriver([recordsPage({ text: "记录查询 出现风控提示" })])
+    await expectToolError(
+      makeTools(fillDriver).execute("fill_field", {
+        ref: "field_name",
+        value: "张三",
+        system: "pilot-system",
+        _site_skill: { auth_signals: ["风控提示"] },
+      }),
+      "auth_required",
+    )
+    expect(fillDriver.fills).toEqual([])
+
+    // 非法 system 格式 → bad_input，不触驱动。
+    const badDriver = new StubDriver([recordsPage()])
+    for (const system of ["Pilot", "a/b", "", "pilot system"]) {
+      await expectToolError(
+        makeTools(badDriver).execute("read_page", { system }),
+        "bad_input",
+      )
+    }
+    await expectToolError(
+      makeTools(badDriver).execute("fill_field", { ref: "field_name", value: "x", system: "BAD" }),
+      "bad_input",
+    )
+    await expectToolError(
+      makeTools(badDriver).execute("submit_form", { ...WRITE_PAYLOAD, system: "BAD" }),
+      "bad_input",
+    )
+    expect(badDriver.connects).toEqual([])
   })
 })
 
@@ -1460,5 +1839,198 @@ describe("T017 index · 工厂接线", () => {
     expect(pageSnapshotOf(page).title).toBe("记录查询")
     expect(driver.connects.length).toBe(1)
     expect(driver.evaluateExpressions).toEqual([PAGE_SNAPSHOT_SCRIPT])
+  })
+})
+
+describe("028 fix wave1 · FR-002 桥运行时自检诊断", () => {
+  test("FR-002 createBridgeRuntime 默认从驱动 diagnostics() 读取，驱动失败回落 undefined", () => {
+    class DiagDriver extends StubDriver {
+      current = "not_found" as const
+      diagnostics() {
+        return { browser: this.current }
+      }
+    }
+    const driver = new DiagDriver([recordsPage()])
+    const runtime = createBridgeRuntime({ driver })
+    expect(runtime.diagnostics?.()).toEqual({ browser: "not_found" })
+
+    const omni = new StubDriver([recordsPage()])
+    const runtime2 = createBridgeRuntime({ driver: omni, diagnostics: { browser: "busy" } })
+    expect(runtime2.diagnostics?.()).toEqual({ browser: "busy" })
+    expect(createBridgeRuntime({ driver: omni }).diagnostics === undefined).toBe(true)
+  })
+})
+
+describe("028 fix wave1 · 截图上限独立于快照上限（FR-002/FR-008）", () => {
+  test("FR-002 快照上限很小（32B）时默认截图上限仍 4MiB：1KB 截图成功；env 覆盖小时 snapshot_limited", async () => {
+    const bigShot = { mimeType: "image/png", data: "A".repeat(1024) }
+    const driver = new StubDriver([recordsPage()], { shot: bigShot })
+    const tools = makeTools(driver, { env: { OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES: "32" } })
+    const shot = await tools.execute("screenshot", { reason: "核对" })
+    expect(shot).toEqual(bigShot)
+
+    const smallDriver = new StubDriver([recordsPage()], { shot: bigShot })
+    const smallTools = makeTools(smallDriver, { env: { OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES: "100" } })
+    await expectToolError(smallTools.execute("screenshot", { reason: "核对" }), "snapshot_limited")
+  })
+})
+
+describe("028 fix wave1 · FR-015 失败附带快照摘要与截图", () => {
+  test("FR-015 page_mismatch / element_not_found 附有界快照 + 截图；auth_required 只附快照不截图", async () => {
+    const mismatchDriver = new StubDriver([recordsPage()], { shot: { mimeType: "image/png", data: "QUJD" } })
+    const mismatch = await expectToolError(
+      makeTools(mismatchDriver, {
+        env: { OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES: "600" },
+        siteSkillProvider: () => ({ page_fingerprint: ["页面标题含不存在特征"] }),
+      }).execute("open_page", { system: "pilot-system", url: "https://pilot.example/records" }),
+      "page_mismatch",
+    )
+    expect(isRecordValue(mismatch.attachments)).toBe(true)
+    expect(isRecordValue(mismatch.attachments?.snapshot)).toBe(true)
+    expect(pageSnapshotOf(mismatch.attachments?.snapshot).truncated).toBe(true)
+    expect(mismatch.attachments?.screenshot).toEqual({ mimeType: "image/png", data: "QUJD" })
+    expect(Buffer.byteLength(JSON.stringify(mismatch.attachments?.snapshot), "utf8")).toBeLessThanOrEqual(600)
+
+    const elementDriver = new StubDriver([recordsPage()], { shot: { mimeType: "image/png", data: "QUJD" } })
+    const element = await expectToolError(
+      makeTools(elementDriver).execute("read_table", { ref: "table_missing" }),
+      "element_not_found",
+    )
+    expect(isRecordValue(element.attachments?.snapshot)).toBe(true)
+    expect(element.attachments?.screenshot).toEqual({ mimeType: "image/png", data: "QUJD" })
+
+    const loginDriver = new StubDriver([loginPage()], { shot: { mimeType: "image/png", data: "QUJD" } })
+    const auth = await expectToolError(makeTools(loginDriver).execute("read_page", {}), "auth_required")
+    expect(isRecordValue(auth.attachments?.snapshot)).toBe(true)
+    expect(auth.attachments?.screenshot === undefined).toBe(true)
+    expect(loginDriver.screenshotCalls).toEqual([])
+  })
+
+  test("FR-015 截图超过截图上限时省略并置 screenshotOmitted 标记；无关错误不附附件", async () => {
+    const oversize = new StubDriver([recordsPage()], { shot: { mimeType: "image/png", data: "A".repeat(100) } })
+    const error = await expectToolError(
+      makeTools(oversize, { screenshotMaxBytes: 10 }).execute("read_table", { ref: "table_missing" }),
+      "element_not_found",
+    )
+    expect(error.attachments?.screenshot === undefined).toBe(true)
+    expect(error.attachments?.screenshotOmitted).toBe(true)
+    expect(isRecordValue(error.attachments?.snapshot)).toBe(true)
+
+    const bad = await expectToolError(
+      makeTools(new StubDriver([recordsPage()])).execute("open_page", { system: "pilot-system", url: "file:///x" }),
+      "bad_input",
+    )
+    expect(bad.attachments === undefined).toBe(true)
+  })
+})
+
+describe("028 fix wave1 · I7 廉价安全/正确性（FR-023/FR-009/FR-012/FR-006）", () => {
+  test("FR-023 open_page 控制字符协议绕过一律 bad_input 且不导航；Page.navigate 同口径", async () => {
+    for (const url of [
+      "java\nscript:alert(1)",
+      "java\tscript:alert(1)",
+      "da\nta:text/html,<h1>x</h1>",
+      "\u0000javascript:alert(1)",
+      "blob:https://pilot.example/x",
+      "about:blank",
+    ]) {
+      const driver = new StubDriver([recordsPage()])
+      await expectToolError(makeTools(driver).execute("open_page", { system: "pilot-system", url }), "bad_input")
+      expect(driver.navigates).toEqual([])
+      expect(driver.connects).toEqual([])
+    }
+  })
+
+  test("FR-023 写目标锚点解析后非 http(s)（file/javascript/data/控制字符）拒绝；相对 http 链接允许", async () => {
+    for (const href of ["file:///C:/Windows/win.ini", "javascript:alert(1)", "java\nscript:alert(1)", "data:text/html,x"]) {
+      const page = recordsPage({
+        buttons: [{ ref: "btn_evil", label: "保存", tag: "a", href, type: "" }],
+      })
+      const driver = new StubDriver([page])
+      await expectToolError(
+        makeTools(driver).execute("save_record", {
+          ...WRITE_PAYLOAD,
+          operation: "update",
+          target: "btn_evil",
+          changes: [],
+        }),
+        "element_not_found",
+      )
+      expect(driver.fills).toEqual([])
+      expect(driver.clicks).toEqual([])
+    }
+
+    const relative = recordsPage({
+      buttons: [{ ref: "btn_rel", label: "保存", tag: "a", href: "/save", type: "" }],
+    })
+    const okDriver = new StubDriver([
+      relative,
+      recordsPage({ notices: ["保存成功"], text: "记录查询 保存成功" }),
+    ])
+    const ok = recordOf(
+      await makeTools(okDriver).execute("save_record", {
+        ...WRITE_PAYLOAD,
+        operation: "update",
+        target: "btn_rel",
+        changes: [],
+      }),
+    )
+    expect(ok.ok).toBe(true)
+    expect(okDriver.clicks).toEqual(["btn_rel"])
+  })
+
+  test("FR-012 失败提示词收窄：成功页含「暂无错误/无异常」不误判 result_mismatch；真实失败提示仍失败", async () => {
+    const benign = recordsPage({
+      text: "记录查询 新备注 暂无错误 保存成功",
+      notices: ["暂无错误，保存成功"],
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [
+            { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+            { ref: "field_remark", label: "备注", type: "text", value: "新备注", readonly: false, required: false },
+          ],
+        },
+      ],
+    })
+    const afterFill = recordsPage({
+      text: "记录查询 旧备注",
+      notices: [],
+      forms: benign.forms,
+    })
+    const driver = new StubDriver([recordsPage(), afterFill, benign])
+    const result = recordOf(await makeTools(driver).execute("submit_form", WRITE_PAYLOAD))
+    expect(result.ok).toBe(true)
+
+    const realFailure = new StubDriver([
+      recordsPage(),
+      recordsPage({ text: "记录查询 新备注", forms: benign.forms }),
+      recordsPage({ notices: ["记录不存在"], text: "记录查询 记录不存在" }),
+    ])
+    await expectToolError(makeTools(realFailure).execute("submit_form", WRITE_PAYLOAD), "write_failed")
+  })
+
+  test("FR-006 read_page focus 提示优先匹配表格（裁剪后仍在）", async () => {
+    const rows = (count: number) =>
+      Array.from({ length: count }, (_, i) => [`${i + 1}`, `内容-${i + 1}-${"x".repeat(40)}`])
+    const page = recordsPage({
+      forms: [],
+      buttons: [],
+      text: "记录查询",
+      tables: [
+        { ref: "table_big", caption: "全量列表", headers: ["编号", "内容"], rows: rows(80), rowCount: 80 },
+        { ref: "table_focus", caption: "重点列表", headers: ["编号", "内容"], rows: rows(2), rowCount: 2 },
+      ],
+    })
+    const driver = new StubDriver([page])
+    const snapshot = pageSnapshotOf(
+      await makeTools(driver, { env: { OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES: "600" } }).execute("read_page", {
+        focus: "重点列表",
+      }),
+    )
+    expect(snapshot.truncated).toBe(true)
+    expect(snapshot.tables[0]?.ref).toBe("table_focus")
+    expect(snapshot.focusHint ?? "").toContain("重点列表")
   })
 })

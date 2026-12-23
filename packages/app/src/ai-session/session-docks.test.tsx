@@ -5,6 +5,8 @@ import type { JSX } from "solid-js"
 import { LanguageProvider } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
 import { SessionDocks } from "./session-docks"
+import { autoRespondsPermission } from "@/context/permission-auto-respond"
+import { base64Encode } from "@opencode-ai/core/util/encode"
 
 /**
  * 右栏**待答权限闸门**（本次新增：中栏藏了上游会话页之后，全仓唯一能答权限的地方）。
@@ -258,5 +260,51 @@ describe("在途那一档：按钮变灰、点不动，回来之后解灰（`res
     expect(按钮(宿主)[2]!.hasAttribute("disabled"), "回复回来之后按钮应当解灰").toBe(false)
     按钮(宿主)[2]!.click()
     expect(收到的.length, "解锁之后再点应当发得出").toBe(2)
+  })
+})
+
+describe("FR-011 浏览器写确认卡不被自动放行吞掉（SessionDocks 生产筛法）", () => {
+  const 目录 = "/tmp/工作区"
+  const 自动放行 = { [`${base64Encode(目录)}/*`]: true }
+  const 浏览器写请求 = (): PermissionRequest =>
+    ({
+      id: "per_browser_write",
+      sessionID: "ses_parent",
+      permission: "openhive-browser_submit_form",
+      patterns: ["*"],
+      metadata: {
+        openhive_browser: {
+          system: "pilot-system",
+          object: "表单：新增线索登记",
+          operation: "create",
+          target: "btn_save",
+          changes: [{ field: "姓名", before: null, after: "张三" }],
+          basis: "用户提供的线索信息",
+          snapshotId: null,
+        },
+      },
+      always: [],
+    }) as unknown as PermissionRequest
+
+  test("FR-011 自动放行开启 + 浏览器写权限 ⇒ 仍渲染确认卡且 0 次自动回话", () => {
+    const 已回话: unknown[] = []
+    const 宿主 = 挂闸门({
+      permissions: { ses_parent: [浏览器写请求()] },
+      autoResponds: (请求) => autoRespondsPermission(自动放行, 会话树, 请求, 目录),
+      回复: (input) => {
+        已回话.push(input)
+        return Promise.resolve()
+      },
+    })
+    expect(宿主.querySelector('[data-slot="browser-write-confirm"]') !== null).toBe(true)
+    expect(已回话.length).toBe(0)
+  })
+
+  test("FR-011 对照：自动放行开启 + 普通权限 ⇒ 不渲染 dock（仍自动放行）", () => {
+    const 宿主 = 挂闸门({
+      permissions: { ses_parent: [一条权限("per_1", "ses_parent")] },
+      autoResponds: (请求) => autoRespondsPermission(自动放行, 会话树, 请求, 目录),
+    })
+    expect(有闸门(宿主)).toBe(false)
   })
 })

@@ -63,4 +63,6 @@ ctx.ask({
 ## 7. 工具返回约定（给模型）
 
 - 成功：MCP text content 为 JSON 字符串 `{ "ok": true, ... }`（读快照为 `PageSnapshot`）；失败：`{ "ok": false, "code": "<错误码>", "message": "<中文提示>" }`，同时工具结果作为错误（`isError`），避免模型把失败当成功继续点击。
+- 失败附件（FR-015）：`page_mismatch` / `element_not_found` / `auth_required` 的失败 JSON 可附 `snapshot`（中继受信侧按 `OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES` 二次裁剪）与 `screenshot`（仅 ≤ `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES`，超限省略并置 `screenshotOmitted: true`；`auth_required` 只带快照不带截图）；其余错误码不透传伪造附件。
+- `forbidden_action`：命中 site skill `forbidden` 时返回固定文案「该操作命中站点技能禁止事项，已拒绝执行；请停下并报告。」。
 - 可操作提示：`auth_required` 文案固定为「请先在浏览器中完成登录/认证，完成后告诉我继续」；`page_mismatch` / `element_not_found` / `result_mismatch` 文案固定为停下报告；工具描述与系统 skill 明确「失败不得自行重试写操作/不得猜着点」。

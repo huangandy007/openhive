@@ -16,7 +16,12 @@ import {
   type BrowserStatus,
 } from "./browser-api"
 import { BROWSER_COPY } from "./copy"
-import { BrowserOnboardingCard, type BrowserOnboardingCardProps } from "./onboarding-card"
+import {
+  BrowserDownloadError,
+  BrowserOnboardingCard,
+  downloadBridgeBinary,
+  type BrowserOnboardingCardProps,
+} from "./onboarding-card"
 
 const 挂过的: Array<() => void> = []
 
@@ -179,7 +184,7 @@ describe("BrowserOnboardingCard 未接入与状态路径（FR-001）", () => {
 })
 
 describe("BrowserOnboardingCard 已在线/离线跳过下载（FR-003）", () => {
-  test("FR-003 已在线且已配对：挂载即为就绪，跳过下载并隐藏卡片且不再轮询", async () => {
+  test("FR-003 已在线且已配对：挂载即为就绪，跳过下载并隐藏卡片且保持低频轮询（普通间隔不触发）", async () => {
     const { api, 计数 } = 造假api({ status: () => ({ kind: "ok", value: 就绪() }) })
     const 下载: BrowserPairingCode[] = []
     const host = 挂({
@@ -433,6 +438,208 @@ describe("BrowserOnboardingCard 失败诊断与重试（FR-002）", () => {
     expect(计数.createPairingCode).toBe(2)
     await 等(() => 取(host, "browser-onboarding-diagnostic") === null)
     expect(文(取(host, "browser-onboarding-code"))).toBe("配对码：ABCD2345")
+  })
+})
+
+
+describe("028 fix wave1 · 引导卡状态机（FR-001/003/005）", () => {
+  test("FR-001 配对中→服务端 offline：清掉本地配对信号，展示离线诊断（不被本地配对码遮盖）", async () => {
+    let 次 = 0
+    const { api } = 造假api({
+      status: () => {
+        次 += 1
+        return { kind: "ok", value: 次 === 1 ? 未接入() : 离线("办公室电脑") }
+      },
+    })
+    const 下载: BrowserPairingCode[] = []
+    const host = 挂({
+      api,
+      onDownload: (pairing) => {
+        下载.push(pairing)
+      },
+      pollIntervalMs: 5,
+    })
+    await 等(() => 取(host, "browser-onboarding-download") !== null)
+    取(host, "browser-onboarding-download")!.click()
+    await 等(() => 下载.length === 1)
+    expect(取(host, "browser-onboarding-code") !== null).toBe(true)
+
+    await 等(() => 文(取(host, "browser-onboarding-state")) === "离线")
+    expect(取(host, "browser-onboarding-code") === null).toBe(true)
+    expect(文(取(host, "browser-onboarding-hint"))).toBe(BROWSER_COPY.hints.offline("办公室电脑"))
+  })
+
+  test("FR-003 就绪后低频轮询：桥离线后卡片自动重新出现；恢复就绪后再次隐藏", async () => {
+    let 次 = 0
+    const { api, 计数 } = 造假api({
+      status: () => {
+        次 += 1
+        if (次 <= 2) return { kind: "ok", value: 就绪() }
+        if (次 === 3) return { kind: "ok", value: 离线("办公室电脑") }
+        return { kind: "ok", value: 就绪() }
+      },
+    })
+    const host = 挂({ api, pollIntervalMs: 10, readyPollIntervalMs: 10 })
+    await 等(() => 计数.status >= 1)
+    expect(取(host, "browser-onboarding-card") === null).toBe(true)
+
+    await 等(() => 计数.status >= 3)
+    await 等(() => 取(host, "browser-onboarding-card") !== null)
+    expect(文(取(host, "browser-onboarding-state"))).toBe("离线")
+
+    await 等(() => 取(host, "browser-onboarding-card") === null)
+    expect(计数.status >= 4).toBe(true)
+  })
+
+  test("FR-003 offline→ready：轮询自动检测就绪并隐藏，随后保持低频轮询", async () => {
+    let 次 = 0
+    const { api, 计数 } = 造假api({
+      status: () => {
+        次 += 1
+        return { kind: "ok", value: 次 === 1 ? 离线() : 就绪() }
+      },
+    })
+    const host = 挂({ api, pollIntervalMs: 5, readyPollIntervalMs: 60_000 })
+    await 等(() => 取(host, "browser-onboarding-card") !== null)
+    await 等(() => 取(host, "browser-onboarding-card") === null)
+    const 就绪时次 = 计数.status
+    await 等一会儿(25)
+    // 就绪后按 readyPollIntervalMs 低频轮询，不按普通 5ms 猛刷。
+    expect(计数.status).toBe(就绪时次)
+  })
+
+  test("FR-003 就绪低频轮询定时器在卸载时清理（#005-03）", async () => {
+    const { api, 计数 } = 造假api({ status: () => ({ kind: "ok", value: 就绪() }) })
+    const host = 挂({ api, pollIntervalMs: 5, readyPollIntervalMs: 20 })
+    await 等(() => 计数.status === 1)
+    await 等一会儿(30)
+    expect(计数.status >= 2).toBe(true)
+    const 卸载时次 = 计数.status
+    挂过的.pop()!()
+    await 等一会儿(80)
+    expect(计数.status).toBe(卸载时次)
+  })
+})
+
+
+describe("028 fix wave1 · FR-002 下载校验与结构化诊断", () => {
+  const 配对 = (): BrowserPairingCode => ({
+    code: "7F3K9Q2A",
+    expiresAt: 4_000_000_000,
+    downloadUrl: "/openhive/browser-automation/bridge/download?code=7F3K9Q2A",
+  })
+
+  test("FR-002 默认下载校验：fetch 成功 + octet-stream + 非空 blob 才触发保存", async () => {
+    const saved: Array<{ size: number; filename: string }> = []
+    await downloadBridgeBinary(配对(), {
+      fetch: (async () =>
+        new Response(new Uint8Array([0x4d, 0x5a, 0x90]), {
+          status: 200,
+          headers: {
+            "content-type": "application/octet-stream",
+            "content-disposition": 'attachment; filename="openhive-browser-bridge-7F3K9Q2A.exe"',
+          },
+        })) as unknown as typeof fetch,
+      saveFile: (blob, filename) => {
+        saved.push({ size: blob.size, filename })
+      },
+    })
+    expect(saved).toEqual([{ size: 3, filename: "openhive-browser-bridge-7F3K9Q2A.exe" }])
+  })
+
+  test("FR-002 默认下载失败分类：404 binary_unavailable / 401 / 网络 / 类型错 / 空内容", async () => {
+    const failure = async (fetchImpl: typeof fetch): Promise<string> => {
+      try {
+        await downloadBridgeBinary(配对(), { fetch: fetchImpl, saveFile: () => {} })
+        return "ok"
+      } catch (error) {
+        return error instanceof BrowserDownloadError ? error.code : "other"
+      }
+    }
+    expect(
+      await failure((async () =>
+        new Response(JSON.stringify({ ok: false, code: "binary_unavailable" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch),
+    ).toBe("binary_unavailable")
+    expect(await failure((async () => new Response("", { status: 401 })) as unknown as typeof fetch)).toBe(
+      "unauthenticated",
+    )
+    expect(
+      await failure((async () => {
+        throw new Error("network down")
+      }) as unknown as typeof fetch),
+    ).toBe("download_failed")
+    expect(
+      await failure((async () =>
+        new Response("<html>login</html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        })) as unknown as typeof fetch),
+    ).toBe("download_verify_failed")
+    expect(
+      await failure((async () =>
+        new Response(new Uint8Array(0), {
+          status: 200,
+          headers: { "content-type": "application/octet-stream" },
+        })) as unknown as typeof fetch),
+    ).toBe("download_verify_failed")
+  })
+
+  test("FR-002 生产路径（卡片注入 fetch + saveFile）：下载成功进入配对中；404 显示获取失败诊断与重试", async () => {
+    let 下载次 = 0
+    const saved: number[] = []
+    const fetchImpl = (async () => {
+      下载次 += 1
+      if (下载次 === 1) {
+        return new Response(JSON.stringify({ ok: false, code: "binary_unavailable" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "content-type": "application/octet-stream" },
+      })
+    }) as unknown as typeof fetch
+    const { api } = 造假api()
+    const host = 挂({
+      api,
+      fetch: fetchImpl,
+      saveFile: (blob) => {
+        saved.push(blob.size)
+      },
+      pollIntervalMs: 60_000,
+    })
+    await 等(() => 取(host, "browser-onboarding-download") !== null)
+    取(host, "browser-onboarding-download")!.click()
+    await 等(() => 取(host, "browser-onboarding-diagnostic") !== null)
+    expect(文(取(host, "browser-onboarding-diagnostic"))).toBe(BROWSER_COPY.diagnostics.downloadRequestFailed)
+    expect(saved).toEqual([])
+
+    取(host, "browser-onboarding-retry")!.click()
+    await 等(() => saved.length === 1)
+    expect(saved).toEqual([3])
+    expect(取(host, "browser-onboarding-diagnostic") === null).toBe(true)
+  })
+
+  test("FR-002 服务端结构化诊断码映射：status.diagnostic 在就绪但浏览器不可用/被占用时显示诊断", async () => {
+    const 场景 = [
+      { diagnostic: "browser_unavailable", 期望: BROWSER_COPY.diagnostics.browserUnavailable },
+      { diagnostic: "browser_not_found", 期望: BROWSER_COPY.diagnostics.browserUnavailable },
+      { diagnostic: "browser_busy", 期望: BROWSER_COPY.diagnostics.browserBusy },
+    ] as const
+    for (const { diagnostic, 期望 } of 场景) {
+      const { api } = 造假api({
+        status: () => ({ kind: "ok", value: { ...就绪(), diagnostic } as BrowserStatus }),
+      })
+      const host = 挂({ api, pollIntervalMs: 60_000 })
+      await 等(() => 取(host, "browser-onboarding-diagnostic") !== null)
+      expect(文(取(host, "browser-onboarding-diagnostic"))).toBe(期望)
+      expect(取(host, "browser-onboarding-card") !== null).toBe(true)
+      挂过的.pop()!()
+    }
   })
 })
 

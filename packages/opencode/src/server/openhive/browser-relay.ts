@@ -26,7 +26,12 @@ export * as BrowserRelay from "./browser-relay"
  */
 
 import { randomBytes } from "node:crypto"
-import { BROKER_PG, queueTimeoutMs as queueTimeoutMsOf } from "@opencode-ai/auth/browser-automation"
+import {
+  BROKER_PG,
+  parseBridgeDiagnostics,
+  queueTimeoutMs as queueTimeoutMsOf,
+  type BridgeDiagnostics,
+} from "@opencode-ai/auth/browser-automation"
 import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
 import {
   BrowserBrokerError,
@@ -76,6 +81,8 @@ export interface OnlineBridgeConnection {
   readonly connectedAt: number
   readonly lastHeartbeatAt: number
   readonly state: "online"
+  /** 桥最近一次 auth/ping 上报自检诊断（FR-002；缺省未知）。 */
+  readonly diagnostics?: BridgeDiagnostics
   send(frame: Record<string, unknown>): boolean
   close(code?: number, reason?: string): void
 }
@@ -174,6 +181,7 @@ class BridgeConnection {
   bridgeId: string | undefined
   terminalName = ""
   version: string | null = null
+  diagnostics: BridgeDiagnostics | undefined = undefined
   connectedAt = 0
   lastHeartbeatAt = 0
 
@@ -215,6 +223,10 @@ class BridgeConnection {
 
     const frame = parseFrame(text)
     if (frame === null) return
+    if (frame.diagnostics !== undefined) {
+      const parsed = parseBridgeDiagnostics(frame.diagnostics)
+      if (parsed !== undefined) this.diagnostics = parsed
+    }
     if (frame.type === "ping") {
       const ts = typeof frame.ts === "number" ? frame.ts : now
       this.send({ type: "pong", ts })
@@ -309,6 +321,7 @@ class BridgeConnection {
     this.bridgeId = binding.bridgeId
     this.terminalName = nonEmptyString(frame.terminalName) ?? binding.terminalName
     this.version = nonEmptyString(frame.version)
+    this.diagnostics = parseBridgeDiagnostics(frame.diagnostics)
     this.connectedAt = now
     this.lastHeartbeatAt = now
     this.lastMessageAt = now
@@ -364,6 +377,7 @@ class BridgeConnection {
       connectedAt: this.connectedAt,
       lastHeartbeatAt: this.lastHeartbeatAt,
       state: "online",
+      ...(this.diagnostics === undefined ? {} : { diagnostics: this.diagnostics }),
       send: (frame) => this.send(frame),
       close: (code, reason) => this.close(code ?? BRIDGE_CLOSE.serverClosing, reason ?? "closed"),
     }
@@ -510,6 +524,7 @@ export const BROWSER_ERROR_CODES = [
   "timeout",
   "browser_unavailable",
   "user_takeover",
+  "forbidden_action",
 ] as const
 
 export type BrowserErrorCode = (typeof BROWSER_ERROR_CODES)[number]
@@ -530,6 +545,7 @@ export const BROWSER_ERROR_MESSAGES: Record<BrowserErrorCode, string> = {
   timeout: "调用超时，请稍后重试或检查本机助手状态。",
   browser_unavailable: "浏览器不可用，请检查本机助手是否已启动浏览器。",
   user_takeover: "用户已接管浏览器，请等待用户操作完成后再继续。",
+  forbidden_action: "该操作命中站点技能禁止事项，已拒绝执行；请停下并报告。",
 }
 
 /** 契约 §7 固定文案：这些码不采用桥自带的 message（避免模型自由改写）。 */
@@ -538,6 +554,7 @@ const FIXED_MESSAGE_CODES: ReadonlySet<BrowserErrorCode> = new Set([
   "page_mismatch",
   "element_not_found",
   "result_mismatch",
+  "forbidden_action",
 ])
 
 /** 判定一个字符串是否属于已知错误码（桥返回未知码时回落 `browser_unavailable`）。 */
@@ -554,12 +571,32 @@ export function browserFailure(code: BrowserErrorCode, message?: string): Browse
   }
 }
 
-/** 桥错误帧 → 规范化结构化错误：固定码用固定文案，其余优先桥的 message。 */
-function normalizeBridgeFailure(rawCode: unknown, rawMessage: unknown): BrowserCallFailure {
+/** 允许附带快照/截图附件的错误码（FR-015：结构不符/找不到元素/认证中断）；其余错误不透传附件。 */
+const ATTACHMENT_CODES: ReadonlySet<BrowserErrorCode> = new Set(["page_mismatch", "element_not_found", "auth_required"])
+
+function bridgeAttachments(error: Record<string, unknown>, code: BrowserErrorCode): Partial<BrowserCallFailure> {
+  if (!ATTACHMENT_CODES.has(code)) return {}
+  const result: { snapshot?: unknown; screenshot?: BrowserFailureScreenshot; screenshotOmitted?: boolean } = {}
+  if (error.snapshot !== undefined) result.snapshot = error.snapshot
+  const shot = error.screenshot
+  if (isRecord(shot) && typeof shot.mimeType === "string" && typeof shot.data === "string") {
+    result.screenshot = { mimeType: shot.mimeType, data: shot.data }
+  }
+  if (error.screenshotOmitted === true) result.screenshotOmitted = true
+  return result
+}
+
+/** 桥错误帧 → 规范化结构化错误：固定码用固定文案，其余优先桥的 message；受控透传附件。 */
+function normalizeBridgeFailure(
+  rawCode: unknown,
+  rawMessage: unknown,
+  rawError: Record<string, unknown> = {},
+): BrowserCallFailure {
   const code = isBrowserErrorCode(rawCode) ? rawCode : "browser_unavailable"
-  if (FIXED_MESSAGE_CODES.has(code)) return browserFailure(code)
+  const attachments = bridgeAttachments(rawError, code)
+  if (FIXED_MESSAGE_CODES.has(code)) return { ...browserFailure(code), ...attachments }
   const message = typeof rawMessage === "string" ? rawMessage.trim() : ""
-  return browserFailure(code, message === "" ? undefined : message)
+  return { ...browserFailure(code, message === "" ? undefined : message), ...attachments }
 }
 
 export interface BrowserCallRequest {
@@ -575,10 +612,21 @@ export interface BrowserCallSuccess {
   readonly data: unknown
 }
 
+export interface BrowserFailureScreenshot {
+  readonly mimeType: string
+  readonly data: string
+}
+
 export interface BrowserCallFailure {
   readonly ok: false
   readonly code: BrowserErrorCode
   readonly message: string
+  /** FR-015：页面与预期不符/找不到元素时附带的受信侧有界快照摘要。 */
+  readonly snapshot?: unknown
+  /** FR-015：失败截图（仅在截图上限内由桥附带）。 */
+  readonly screenshot?: BrowserFailureScreenshot
+  /** 截图超限/不可用被省略的标记。 */
+  readonly screenshotOmitted?: boolean
 }
 
 export type BrowserCallOutcome = BrowserCallSuccess | BrowserCallFailure
@@ -878,7 +926,7 @@ export class BrowserCallDispatcher {
       return
     }
     const error = isRecord(frame.error) ? frame.error : {}
-    pending.resolve(normalizeBridgeFailure(error.code, error.message))
+    pending.resolve(normalizeBridgeFailure(error.code, error.message, error))
   }
 
   private handleDisconnect(info: BrowserHubDisconnectInfo): void {

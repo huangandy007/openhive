@@ -466,6 +466,8 @@ describe("028 T011 · 中继写工具与执行审计", () => {
       entry_urls: [...parsed.skill.entry_urls],
       page_fingerprint: [...parsed.skill.page_fingerprint],
       auth_signals: [...parsed.skill.auth_signals],
+      forbidden: [...parsed.skill.forbidden],
+      writes: [...parsed.skill.writes],
     }
     const h = await startHarness({ env: { OPENHIVE_SYSTEM_SKILLS_ROOT: skillsRoot } })
     const { call, reply } = await dispatchWrite(h, "submit_form", basePayload, {

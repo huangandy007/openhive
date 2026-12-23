@@ -38,11 +38,24 @@ export const READ_FILL_TOOLS = [
 /** 写工具短名（capability 显式 ask；与 auth 一致）。 */
 export const WRITE_TOOLS = ["submit_form", "save_record", "delete_record", "click_write_button"] as const
 
+/** 浏览器可用性诊断（FR-002；auth/browser-automation.ts 镜像同一枚举）。 */
+export const BRIDGE_BROWSER_STATUSES = ["available", "unavailable", "busy", "not_found", "unknown"] as const
+export type BridgeBrowserStatus = (typeof BRIDGE_BROWSER_STATUSES)[number]
+export interface BridgeDiagnostics {
+  readonly browser?: BridgeBrowserStatus
+}
+
 /** 页面快照字节上限 env（与 auth 一致；T016 裁剪用）。 */
 export const BROWSER_SNAPSHOT_MAX_BYTES_ENV = "OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES"
 
 /** 页面快照默认字节上限（与 auth 一致）。 */
 export const DEFAULT_SNAPSHOT_MAX_BYTES = 32768
+
+/** 单次截图字节上限 env（与 auth 一致；独立于快照上限）。 */
+export const BROWSER_SCREENSHOT_MAX_BYTES_ENV = "OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES"
+
+/** 单次截图默认字节上限（与 auth 一致：4 MiB）。 */
+export const DEFAULT_SCREENSHOT_MAX_BYTES = 4 * 1024 * 1024
 
 /** HTTP/WS 路由前缀（contracts/http-api.md；与 opencode 路由一致）。 */
 export const BROWSER_AUTOMATION_PREFIX = "/openhive/browser-automation"
@@ -79,6 +92,16 @@ export const PAIR_CODE_FILENAME_REGEX =
 /** 用户目录下的配置目录/文件名（contracts/bridge-protocol.md §7）。 */
 export const CONFIG_DIR_NAME = "openhive-browser-bridge"
 export const CONFIG_FILE_NAME = "bridge.json"
+
+/** 开机自启 opt-out 参数（FR-004）。 */
+export const AUTOSTART_NO_FLAG = "--no-autostart"
+
+/** 开机自启 opt-out 环境变量（FR-004；设 1/true/yes/on 时不注册并清理已有启动项）。 */
+export const AUTOSTART_OPT_OUT_ENV = "OPENHIVE_BRIDGE_NO_AUTOSTART"
+
+/** 当前用户 Run 启动项（普通用户即可写，无需管理员权限）。 */
+export const AUTOSTART_RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+export const AUTOSTART_VALUE_NAME = "OpenHiveBrowserBridge"
 
 /** 终端名缺省值（与 auth/browser-bridge.ts `DEFAULT_TERMINAL_NAME` 一致）。 */
 export const DEFAULT_TERMINAL_NAME = "本机助手"

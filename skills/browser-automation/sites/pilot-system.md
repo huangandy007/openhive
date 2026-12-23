@@ -45,14 +45,16 @@ writes:
 ## 常见操作流程
 
 1. 先调 `get_site_skill` 读取本文件，按 `entry_urls` 打开页面并用 `page_fingerprint` 核对。
-2. 只读：用 `read_page` / `read_table` 读结构化快照；表格用 `read_table` 分页，不猜行号。
-3. 修改：`open_page` / `click_navigation` 进入目标页 → `read_page` 取快照与 ref → `fill_field` 可逆填写 → 重新读取确认。
+2. 只读：用 `read_page` / `read_table` 读结构化快照（传 `system: pilot-system` 以便下发认证信号与禁止事项）；表格用 `read_table` 分页，不猜行号。
+3. 修改：`open_page` / `click_navigation` 进入目标页 → `read_page` 取快照与 ref → `fill_field` 可逆填写（均传 `system: pilot-system`）→ 重新读取确认。
 4. 写操作：整理 `BrowserWritePayload`（system/object/operation/target/changes/basis/snapshotId），经用户写前确认卡「确认提交」后调用对应写工具；一张确认卡只对应一次写操作。
 5. 回读：以 `verification.status = ok` 及成功提示/列表变化为准；多条记录逐条确认、逐条留痕。
 
 ## 禁止事项
 
 - 不操作 `forbidden` 列出的按钮、页面与认证控件；出现认证信号即按 `auth_required` 暂停并请本人完成，不代填、不绕过。
+- 运行时硬拦：`forbidden` 条目命中即返回 `forbidden_action` 且不执行动作（`open_page` URL 预检/页面检查、`click_navigation` 按钮、`fill_field` 字段、写工具目标按钮）。
+- `forbidden` 匹配形状：可选前缀 `url:` / `title:` / `text:` / `button:` / `field:` / `page:` / `all:`；引号词（「」『』《》等）逐个匹配；括号列表（如 `任何认证控件（账号口令、验证码、UKey）`）按顿号/逗号拆分；普通句按 `、，,/；与和` 拆词并去掉尾部「入口/按钮/控件/页面/区域/功能/操作」后缀。例：`批量删除入口` 命中按钮/目标含「批量删除」；`权限管理、用户管理与系统配置页面` 命中页面标题/正文含「权限管理」「用户管理」「系统配置」。
 - 不批量提交、不跨系统同步、不自动重试写操作。
 - 不写死坐标、XPath、CSS 选择器或硬编码行号；只依据页面快照 ref 与字段标签定位。
 - 页面出现未登记的新按钮或新流程：停下交人判断，不做探索性点击。

@@ -22,7 +22,12 @@
  */
 
 import { randomBytes } from "node:crypto"
-import { BROWSER_SNAPSHOT_MAX_BYTES_ENV, DEFAULT_SNAPSHOT_MAX_BYTES } from "./constants"
+import {
+  BROWSER_SCREENSHOT_MAX_BYTES_ENV,
+  BROWSER_SNAPSHOT_MAX_BYTES_ENV,
+  DEFAULT_SCREENSHOT_MAX_BYTES,
+  DEFAULT_SNAPSHOT_MAX_BYTES,
+} from "./constants"
 
 export type FieldType =
   | "text"
@@ -136,6 +141,8 @@ export interface SnapshotBuildOptions {
   readonly title?: string
   readonly env?: Record<string, string | undefined>
   readonly generateSnapshotId?: () => string
+  /** read_page 的 focus 提示：优先保留匹配的表单/表格（fix wave1）。 */
+  readonly focus?: string
 }
 
 /** 与 `browser-mcp-server.ts` 一致的桥可控文本上限（字节）。 */
@@ -159,6 +166,17 @@ export function snapshotMaxBytesFromEnv(env: Record<string, string | undefined> 
   if (!/^\d+$/.test(trimmed)) return DEFAULT_SNAPSHOT_MAX_BYTES
   const value = Number(trimmed)
   if (!Number.isSafeInteger(value) || value <= 0) return DEFAULT_SNAPSHOT_MAX_BYTES
+  return value
+}
+
+/** 单次截图字节上限（与 auth `screenshotMaxBytes` 同口径；非法回落 4 MiB）。 */
+export function screenshotMaxBytesFromEnv(env: Record<string, string | undefined> = process.env): number {
+  const raw = env[BROWSER_SCREENSHOT_MAX_BYTES_ENV]
+  if (raw === undefined) return DEFAULT_SCREENSHOT_MAX_BYTES
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed)) return DEFAULT_SCREENSHOT_MAX_BYTES
+  const value = Number(trimmed)
+  if (!Number.isSafeInteger(value) || value <= 0) return DEFAULT_SCREENSHOT_MAX_BYTES
   return value
 }
 
@@ -208,6 +226,10 @@ function asArray(value: unknown): readonly unknown[] {
 
 function collapse(value: string): string {
   return value.replace(/\s+/g, " ").trim()
+}
+
+function normalizeForMatch(value: string): string {
+  return value.toLowerCase().replace(/\s+/g, "")
 }
 
 // ---------------------------------------------------------------------------
@@ -397,11 +419,31 @@ export function classifyButtonKind(raw: Pick<RawButtonSnapshot, "label" | "tag" 
 }
 
 /**
+ * 去掉 URL 里的 ASCII 控制字符（`\t`/`\n`/`\r`/NUL 等）再判协议：
+ * WHATWG URL 会静默剥离这些字符，`java\nscript:` / `java\tscript:` / `da\nta:` 必须按
+ * 真实协议拒绝（fix wave1：控制字符协议绕过）。
+ */
+export function stripUrlControlChars(value: string): string {
+  return value.replace(/[\u0000-\u001F\u007F]+/g, "").trim()
+}
+
+/** 绝对 http/https 地址判定（open_page / Page.navigate 用；不接受相对路径）。 */
+export function isHttpAbsoluteUrl(value: string): boolean {
+  try {
+    const parsed = new URL(stripUrlControlChars(value))
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
+/**
  * 可导航地址限制（FR-023）：绝对地址只接受 http/https；相对路径与 `//host` 继承当前页协议，
  * 视为可导航；`#` 锚点与 `file:`/`data:`/`blob:`/`about:`/`javascript:` 等协议一律拒绝。
+ * 先剥离控制字符，防止 `java\nscript:` 之类绕过协议检查。
  */
-function isNavigableHref(href: string): boolean {
-  const value = href.trim()
+export function isNavigableHref(href: string): boolean {
+  const value = stripUrlControlChars(href)
   if (value === "" || value.startsWith("#")) return false
   if (value.startsWith("//")) return true
   const scheme = value.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/)
@@ -447,6 +489,15 @@ function normalizeTable(raw: Record<string, unknown>, index: number): DraftTable
     rowCount,
     truncated: raw.truncated === true,
   }
+}
+
+/**
+ * 从原始页面抽取结果取**未裁剪**的全部表格（与 `buildPageSnapshot` 的规范化同源）。
+ * `read_table` 用它按 ref 分页，避免大表在快照裁剪时丢行/整表弹出后读不到（US2 / FR-006/007）。
+ */
+export function rawTablesFromPage(raw: unknown): TableSnapshot[] {
+  if (!isRecord(raw)) return []
+  return asArray(raw.tables).filter(isRecord).map((table, index) => normalizeTable(table, index))
 }
 
 function normalizeButton(raw: Record<string, unknown>, index: number): ButtonSnapshot {
@@ -520,7 +571,11 @@ export function sealSnapshot(snapshot: Omit<PageSnapshot, "bytes">): PageSnapsho
   return sealed
 }
 
-function defaultFocusHint(snapshot: Pick<PageSnapshot, "forms" | "tables">): string {
+function defaultFocusHint(snapshot: Pick<PageSnapshot, "forms" | "tables">, focus?: string): string {
+  if (focus !== undefined && focus.trim() !== "") {
+    const label = boundText(focus.trim(), FOCUS_HINT_LABEL_MAX_BYTES).trim()
+    return boundText(`请聚焦「${label !== "" ? label : "目标区域"}」查看内容`, FOCUS_HINT_MAX_BYTES)
+  }
   const form = snapshot.forms[0]
   if (form !== undefined) {
     const rawLabel = form.name !== undefined && form.name.trim() !== "" ? form.name : form.ref
@@ -545,12 +600,12 @@ function draftFits(snapshot: SnapshotDraft, maxBytes: number): boolean {
  * 保留表单字段/提示文本 → 先裁最后一张表的行（二分找最长可放前缀）→ 依次从尾部弹表格、
  * 按钮、表单字段、表单、提示文本、标题/URL/snapshotId → 最后退到最短 focusHint。
  */
-function trimDraft(draft: SnapshotDraft, maxBytes: number): PageSnapshot {
-  if (draft.truncated && draft.focusHint === null) draft.focusHint = defaultFocusHint(draft)
+function trimDraft(draft: SnapshotDraft, maxBytes: number, focus?: string): PageSnapshot {
+  if (draft.truncated && draft.focusHint === null) draft.focusHint = defaultFocusHint(draft, focus)
   if (draftFits(draft, maxBytes)) return sealSnapshot(draft)
 
   draft.truncated = true
-  if (draft.focusHint === null) draft.focusHint = defaultFocusHint(draft)
+  if (draft.focusHint === null) draft.focusHint = defaultFocusHint(draft, focus)
   const fits = () => draftFits(draft, maxBytes)
 
   let guard = 0
@@ -633,8 +688,19 @@ export function buildPageSnapshot(raw: unknown, options: SnapshotBuildOptions = 
       ? Math.floor(maxBytesRaw)
       : snapshotMaxBytesFromEnv(env)
 
-  const forms = asArray(raw.forms).filter(isRecord).map((form, index) => normalizeForm(form, index))
-  const tables = asArray(raw.tables).filter(isRecord).map((table, index) => normalizeTable(table, index))
+  const focusRaw = typeof options.focus === "string" ? options.focus.trim() : ""
+  let forms = asArray(raw.forms).filter(isRecord).map((form, index) => normalizeForm(form, index))
+  let tables = asArray(raw.tables).filter(isRecord).map((table, index) => normalizeTable(table, index))
+  if (focusRaw !== "") {
+    const focusNeedle = normalizeForMatch(focusRaw)
+    const formMatches = (form: DraftForm) =>
+      [form.name ?? "", form.ref, ...form.fields.map((field) => field.label)]
+        .some((text) => normalizeForMatch(text).includes(focusNeedle))
+    const tableMatches = (table: DraftTable) =>
+      [table.caption ?? "", table.ref, ...table.headers].some((text) => normalizeForMatch(text).includes(focusNeedle))
+    forms = [...forms.filter(formMatches), ...forms.filter((form) => !formMatches(form))]
+    tables = [...tables.filter(tableMatches), ...tables.filter((table) => !tableMatches(table))]
+  }
   const buttons = asArray(raw.buttons).filter(isRecord).map((button, index) => normalizeButton(button, index))
   let noticeTruncated = false
   const notices = asArray(raw.notices)
@@ -666,7 +732,7 @@ export function buildPageSnapshot(raw: unknown, options: SnapshotBuildOptions = 
     focusHint,
     bytes: 0,
   }
-  return trimDraft(draft, maxBytes)
+  return trimDraft(draft, maxBytes, focusRaw === "" ? undefined : focusRaw)
 }
 
 /** 从 fixture HTML 抽取快照（测试/离线校验用；真实浏览器走 `PAGE_SNAPSHOT_SCRIPT`）。 */

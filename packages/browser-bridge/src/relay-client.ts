@@ -21,6 +21,7 @@ import {
   BRIDGE_REPLACED_MESSAGE,
   BRIDGE_VERSION,
   DEFAULT_TERMINAL_NAME,
+  type BridgeDiagnostics,
 } from "./constants"
 
 /** `timeoutMs` 缺失/非法时的兜底（读/填默认 30s，写工具通常显式给 60s）。 */
@@ -55,16 +56,30 @@ export type ToolHandlerRegistry = Record<string, ToolHandler>
 export interface ToolErrorPayload {
   readonly code: string
   readonly message: string
+  /** FR-015：失败时附带的有界快照摘要（page_mismatch / element_not_found 等）。 */
+  readonly snapshot?: unknown
+  /** FR-015：失败时的页面截图（仅在截图上限内才附带）。 */
+  readonly screenshot?: { readonly mimeType: string; readonly data: string }
+  /** 截图超过上限/不可用时省略并置位标记。 */
+  readonly screenshotOmitted?: boolean
+}
+
+export interface BridgeToolErrorAttachments {
+  readonly snapshot?: unknown
+  readonly screenshot?: { readonly mimeType: string; readonly data: string }
+  readonly screenshotOmitted?: boolean
 }
 
 /** handler 可抛此错误把结构化错误码原样回给中继（T017 工具执行面用）。 */
 export class BridgeToolError extends Error {
   readonly code: string
+  readonly attachments: BridgeToolErrorAttachments | undefined
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, attachments?: BridgeToolErrorAttachments) {
     super(message)
     this.name = "BridgeToolError"
     this.code = code
+    this.attachments = attachments
   }
 }
 
@@ -74,6 +89,8 @@ export interface RelayClientOptions {
   readonly terminalName?: string
   readonly version?: string
   readonly handlers?: ToolHandlerRegistry
+  /** 自检诊断（best-effort）：随 auth/ping 帧上报浏览器可用性（FR-002）。 */
+  readonly diagnostics?: BridgeDiagnostics | (() => BridgeDiagnostics | undefined)
   readonly timers?: RelayTimers
   readonly webSocketFactory?: BridgeWebSocketFactory
   readonly now?: () => number
@@ -123,6 +140,25 @@ const defaultTimers: RelayTimers = (() => {
     },
   }
 })()
+
+/**
+ * 规范化中继 WS 地址（FR-001/003/022）：
+ * 服务端配对响应按部署协议返回 `ws://` / `wss://`；若上游/代理误给成 `http://` / `https://`
+ * 也按同源协议转成 `ws://` / `wss://`，避免 WebSocket 构造器直接失败。无法解析时原样保留。
+ */
+export function normalizeRelayServerUrl(serverUrl: string): string {
+  const trimmed = serverUrl.trim()
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === "ws:" || parsed.protocol === "wss:") return trimmed
+    if (parsed.protocol === "http:") parsed.protocol = "ws:"
+    else if (parsed.protocol === "https:") parsed.protocol = "wss:"
+    else return trimmed
+    return parsed.toString()
+  } catch {
+    return trimmed
+  }
+}
 
 function defaultWebSocketFactory(url: string): BridgeSocket {
   const ws = new WebSocket(url)
@@ -180,7 +216,18 @@ export function backoffDelay(
 }
 
 function toToolError(error: unknown): ToolErrorPayload {
-  if (error instanceof BridgeToolError) return { code: error.code, message: error.message }
+  if (error instanceof BridgeToolError) {
+    const attachments = error.attachments
+    return {
+      code: error.code,
+      message: error.message,
+      ...(attachments?.snapshot === undefined ? {} : { snapshot: attachments.snapshot }),
+      ...(attachments?.screenshot === undefined ? {} : { screenshot: attachments.screenshot }),
+      ...(attachments?.screenshotOmitted === undefined
+        ? {}
+        : { screenshotOmitted: attachments.screenshotOmitted }),
+    }
+  }
   if (isRecord(error)) {
     const code = nonEmptyString(error.code)
     const message = nonEmptyString(error.message)
@@ -205,6 +252,7 @@ export class RelayClient {
   private readonly reconnectInitialMs: number
   private readonly reconnectMaxMs: number
   private readonly handlers = new Map<string, ToolHandler>()
+  private readonly diagnostics: BridgeDiagnostics | (() => BridgeDiagnostics | undefined) | undefined
   private readonly onAuthenticated?: (info: { readonly connectionId: string }) => void
   private readonly onDisconnected?: (info: { readonly code: number; readonly reason: string }) => void
   private readonly onAuthFailed?: (info: { readonly reason: string }) => void
@@ -225,7 +273,7 @@ export class RelayClient {
   private processingEpoch: number | undefined
 
   constructor(options: RelayClientOptions) {
-    this.serverUrl = options.serverUrl
+    this.serverUrl = normalizeRelayServerUrl(options.serverUrl)
     this.token = options.token
     this.terminalName = nonEmptyString(options.terminalName) ?? DEFAULT_TERMINAL_NAME
     this.version = nonEmptyString(options.version) ?? BRIDGE_VERSION
@@ -241,6 +289,7 @@ export class RelayClient {
     this.onAuthFailed = options.onAuthFailed
     this.onReplaced = options.onReplaced
     this.onError = options.onError
+    this.diagnostics = options.diagnostics
     for (const [tool, handler] of Object.entries(options.handlers ?? {})) {
       this.handlers.set(tool, handler)
     }
@@ -309,6 +358,7 @@ export class RelayClient {
         token: this.token,
         terminalName: this.terminalName,
         version: this.version,
+        ...this.diagnosticsField(),
       })
     }
 
@@ -542,12 +592,24 @@ export class RelayClient {
     }, this.authTimeoutMs)
   }
 
+  /** 读取当前诊断字段（异常/缺省时省略，不阻断 auth/ping）。 */
+  private diagnosticsField(): { diagnostics?: BridgeDiagnostics } {
+    if (this.diagnostics === undefined) return {}
+    try {
+      const value = typeof this.diagnostics === "function" ? this.diagnostics() : this.diagnostics
+      if (value === undefined || typeof value !== "object" || value.browser === undefined) return {}
+      return { diagnostics: { browser: value.browser } }
+    } catch {
+      return {}
+    }
+  }
+
   private startPingTimer(socket: BridgeSocket): void {
     this.clearPingTimer()
     this.pingTimer = this.timers.setTimeout(() => {
       this.pingTimer = undefined
       if (this.socket !== socket || this.phase !== "online") return
-      this.sendFrame(socket, { type: "ping", ts: this.now() })
+      this.sendFrame(socket, { type: "ping", ts: this.now(), ...this.diagnosticsField() })
       if (this.socket === socket && this.phase === "online") this.startPingTimer(socket)
     }, this.pingIntervalMs)
   }

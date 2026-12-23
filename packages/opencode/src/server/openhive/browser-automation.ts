@@ -24,8 +24,9 @@ export * as OpenhiveBrowserAutomation from "./browser-automation"
  *   `enabled:false`，其余业务端点（含无需 cookie 的 pair / ws）一律 404；
  * - 配对失败统一 `401 pairing_invalid`（过期/已消费/不存在同一文案，不泄露细节）；
  * - 下载先校验「当前用户正是该码持有者」，再读 `OPENHIVE_BROWSER_BRIDGE_BIN`；下载不消费配对码；
- * - `serverUrl` 的 host 取 `x-forwarded-host` → `host` → 请求 URL 的 host，协议固定 `wss://`
- *   （契约 §4 的 `wss://<host>/.../bridge/ws`；反向代理须转发 host 头）；
+ * - `serverUrl` 的 host 取 `x-forwarded-host` → `host` → 请求 URL，协议与 `bridgeServerOrigin`
+ *   同一口径（`x-forwarded-proto` → 请求 URL 协议）：http 部署给 `ws://`、https 部署给 `wss://`
+ *   （契约 §4；反向代理须转发 host/proto 头）；
  * - 下载文件名 `openhive-browser-bridge-<code>-s-<base64url(origin)>.exe`：origin 取请求
  *   host + http/https 协议（`x-forwarded-proto` 优先），供远端本机助手发现服务端（FR-019）；
  * - WS 首帧 5s 内 `auth`，通过 T002 `verifyBridgeToken` 后进 `BrowserHub` 在线表；无效/超时 4401，
@@ -37,6 +38,7 @@ import { stat } from "node:fs/promises"
 import {
   BROWSER_BRIDGE_BIN_ENV,
   browserAutomationEnabled,
+  browserDiagnosticCode,
   pairingTtlSeconds,
 } from "@opencode-ai/auth/browser-automation"
 import {
@@ -149,11 +151,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function bridgeServerUrl(request: HttpServerRequest.HttpServerRequest): string {
-  const url = new URL(request.url, "http://localhost")
-  const forwarded = request.headers["x-forwarded-host"]
-  const raw = forwarded ?? request.headers.host ?? url.host
-  const host = raw.split(",")[0].trim()
-  return `wss://${host || url.host}${PATH.bridgeWs}`
+  // 与 bridgeServerOrigin 同一套 host/proto 判定：http 部署给 ws://，https 部署给 wss://，
+  // 否则 HTTP 部署下浏览器里的桥会拿到 wss:// 地址而连不上（FR-001/003/022）。
+  const origin = bridgeServerOrigin(request)
+  const socketOrigin = origin.startsWith("https://")
+    ? `wss://${origin.slice("https://".length)}`
+    : `ws://${origin.slice("http://".length)}`
+  return `${socketOrigin}${PATH.bridgeWs}`
 }
 
 /**
@@ -194,11 +198,15 @@ function handleStatus(request: HttpServerRequest.HttpServerRequest, deps: Deps) 
       // 有有效绑定但 WS 未上线（或在线连接属于已撤销的旧绑定）⇒ offline；
       // ready 需「有效绑定 + 同一桥的在线连接」（T007）。
       const online = deps.hub.getOnline(user.value.id)
+      const active = online !== undefined && online.bridgeId === binding.bridgeId ? online : undefined
+      // FR-002：桥自检上报浏览器不可用/被占用时，以结构化诊断码暴露（前端映射固定文案）。
+      const diagnostic = browserDiagnosticCode(active?.diagnostics)
       return ok({
         enabled: true,
-        state: online !== undefined && online.bridgeId === binding.bridgeId ? "ready" : "offline",
+        state: active !== undefined ? "ready" : "offline",
         terminalName: binding.terminalName,
         lastSeenAt: binding.lastSeenAt,
+        ...(diagnostic === undefined ? {} : { diagnostic }),
       })
     }
     const state = deps.pairing.hasActive(user.value.id) ? "pairing" : "unpaired"

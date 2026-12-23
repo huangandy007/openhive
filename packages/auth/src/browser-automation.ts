@@ -171,6 +171,8 @@ export function normalizeWritePayload(args: unknown): BrowserWritePayload {
 export const BROWSER_AUTOMATION_ENABLED_ENV = "OPENHIVE_BROWSER_AUTOMATION_ENABLED"
 /** 单次页面快照字节上限（FR-008）。 */
 export const BROWSER_SNAPSHOT_MAX_BYTES_ENV = "OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES"
+/** 单次截图字节上限（FR-002/015/FR-008 独立于快照上限；默认 4 MiB）。 */
+export const BROWSER_SCREENSHOT_MAX_BYTES_ENV = "OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES"
 /** 配对码有效期（秒）。 */
 export const BROWSER_PAIRING_TTL_SECONDS_ENV = "OPENHIVE_BROWSER_PAIRING_TTL_SECONDS"
 /** 单用户排队等待上限（毫秒）。 */
@@ -181,6 +183,7 @@ export const BROWSER_BROKER_ENV = "OPENHIVE_BROWSER_BROKER"
 export const BROWSER_BRIDGE_BIN_ENV = "OPENHIVE_BROWSER_BRIDGE_BIN"
 
 export const DEFAULT_SNAPSHOT_MAX_BYTES = 32768
+export const DEFAULT_SCREENSHOT_MAX_BYTES = 4 * 1024 * 1024
 export const DEFAULT_PAIRING_TTL_SECONDS = 600
 export const DEFAULT_QUEUE_TIMEOUT_MS = 60000
 export const BROKER_LOCAL = "local"
@@ -210,6 +213,11 @@ export function snapshotMaxBytes(env: Env = process.env): number {
   return positiveInt(env, BROWSER_SNAPSHOT_MAX_BYTES_ENV, DEFAULT_SNAPSHOT_MAX_BYTES)
 }
 
+/** 单次截图字节上限（默认 4 MiB，非法值回落默认）；独立于 32KiB 快照上限。 */
+export function screenshotMaxBytes(env: Env = process.env): number {
+  return positiveInt(env, BROWSER_SCREENSHOT_MAX_BYTES_ENV, DEFAULT_SCREENSHOT_MAX_BYTES)
+}
+
 /** 配对码有效期（秒）：默认 600，非法值回落默认。 */
 export function pairingTtlSeconds(env: Env = process.env): number {
   return positiveInt(env, BROWSER_PAIRING_TTL_SECONDS_ENV, DEFAULT_PAIRING_TTL_SECONDS)
@@ -218,4 +226,49 @@ export function pairingTtlSeconds(env: Env = process.env): number {
 /** 单用户排队超时（毫秒）：默认 60000，非法值回落默认。 */
 export function queueTimeoutMs(env: Env = process.env): number {
   return positiveInt(env, BROWSER_QUEUE_TIMEOUT_MS_ENV, DEFAULT_QUEUE_TIMEOUT_MS)
+}
+
+// ---------------------------------------------------------------------------
+// 【保留的定制 · 同步上游时不要丢】028 fix wave1 · FR-002 桥自检诊断
+// ---------------------------------------------------------------------------
+
+/** 桥上报的浏览器可用性候选值（桥侧 `constants.ts` 镜像同一集合）。 */
+export const BRIDGE_BROWSER_STATUSES = ["available", "unavailable", "busy", "not_found", "unknown"] as const
+export type BridgeBrowserStatus = (typeof BRIDGE_BROWSER_STATUSES)[number]
+
+/** 桥在 auth/ping 帧里附带的自检诊断（best-effort，字段缺省视为未知）。 */
+export interface BridgeDiagnostics {
+  readonly browser?: BridgeBrowserStatus
+}
+
+/** `/status` 暴露给前端的结构化诊断码（app `browser-api.ts` 镜像同一集合）。 */
+export const BROWSER_DIAGNOSTIC_CODES = ["browser_unavailable", "browser_busy", "browser_not_found"] as const
+export type BrowserDiagnosticCode = (typeof BROWSER_DIAGNOSTIC_CODES)[number]
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/** 校验桥上报的诊断形状；非法/缺省返回 undefined（不因诊断字段阻断认证/心跳）。 */
+export function parseBridgeDiagnostics(value: unknown): BridgeDiagnostics | undefined {
+  if (!isRecordValue(value)) return undefined
+  const browser = value.browser
+  if (typeof browser !== "string" || !(BRIDGE_BROWSER_STATUSES as readonly string[]).includes(browser)) {
+    return undefined
+  }
+  return { browser: browser as BridgeBrowserStatus }
+}
+
+/** 浏览器状态 → `/status.diagnostic` 码；available/unknown 不暴露诊断。 */
+export function browserDiagnosticCode(diagnostics: BridgeDiagnostics | undefined): BrowserDiagnosticCode | undefined {
+  switch (diagnostics?.browser) {
+    case "unavailable":
+      return "browser_unavailable"
+    case "busy":
+      return "browser_busy"
+    case "not_found":
+      return "browser_not_found"
+    default:
+      return undefined
+  }
 }

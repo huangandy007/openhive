@@ -14,7 +14,7 @@
  * 推操作人，所以所有用例的 `InstanceRef.directory` 都落在该临时根下的 `ALICE.id` 目录内。
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout } from "bun:test"
+import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import type { Tool as MCPToolDef } from "@modelcontextprotocol/sdk/types.js"
 import { sql } from "drizzle-orm"
@@ -534,4 +534,15 @@ describe("028 T005 内核写门禁", () => {
       )
     },
   )
+})
+
+describe("028 fix wave1 · 配置 permission allow 不能绕过写确认", () => {
+  test("FR-011 config permission=allow 排在 capability 之前 ⇒ 写工具仍 ask、读工具 allow", () => {
+    const configAllow = Permission.fromConfig({ "*": "allow" } as Parameters<typeof Permission.fromConfig>[0])
+    const merged = Permission.merge(configAllow, capabilityRules)
+    expect(Permission.evaluate(WRITE_KEY, "*", merged).action).toBe("ask")
+    expect(Permission.evaluate(READ_KEY, "*", merged).action).toBe("allow")
+    // 对照：没有 capability 时配置 allow 才生效（证明上面的 ask 确实来自 capability 写工具规则）。
+    expect(Permission.evaluate(WRITE_KEY, "*", configAllow).action).toBe("allow")
+  })
 })

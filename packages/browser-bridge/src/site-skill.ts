@@ -27,10 +27,14 @@ export interface SiteSkillInfo {
   readonly entry_urls?: readonly string[]
   readonly page_fingerprint?: readonly string[]
   readonly auth_signals?: readonly string[]
+  /** 禁止自动操作的对象/按钮/页面（FR-017/018；运行时硬拦 forbidden_action）。 */
+  readonly forbidden?: readonly string[]
+  /** 写操作按钮/表单映射说明（透传展示/校验用）。 */
+  readonly writes?: readonly string[]
 }
 
 export const SITE_SKILL_ID_PATTERN = /^[a-z0-9_-]+$/
-const LIST_KEYS = ["entry_urls", "page_fingerprint", "auth_signals"] as const
+const LIST_KEYS = ["entry_urls", "page_fingerprint", "auth_signals", "forbidden", "writes"] as const
 type ListKey = (typeof LIST_KEYS)[number]
 
 function unquote(value: string): string {
@@ -72,6 +76,8 @@ export function parseSiteSkillFrontmatter(content: string): SiteSkillInfo | null
     entry_urls: [],
     page_fingerprint: [],
     auth_signals: [],
+    forbidden: [],
+    writes: [],
   }
   let currentList: ListKey | null = null
   let id: string | undefined
@@ -118,6 +124,8 @@ export function parseSiteSkillFrontmatter(content: string): SiteSkillInfo | null
     entry_urls: lists.entry_urls,
     page_fingerprint: lists.page_fingerprint,
     auth_signals: lists.auth_signals,
+    forbidden: lists.forbidden,
+    writes: lists.writes,
   }
 }
 

@@ -199,7 +199,8 @@ describe("028 T006 · 浏览器自动化配对接入 HTTP 流程", () => {
       expect(body.ok).toBe(true)
       expect(body.bridgeId.startsWith("bbr_")).toBe(true)
       expect(body.token.length).toBeGreaterThanOrEqual(32)
-      expect(body.serverUrl).toBe(`wss://localhost${路径.pair.replace("/pair", "/ws")}`)
+      // HTTP 部署（请求 URL 为 http://localhost）⇒ ws://，不是硬编码 wss://（FR-001/003/022）。
+      expect(body.serverUrl).toBe(`ws://localhost${路径.pair.replace("/pair", "/ws")}`)
 
       // T007：有效绑定但尚无在线 WS 连接 ⇒ offline；ready 需配对 + 在线连接（见 bridge-ws.test.ts）。
       const offline = yield* 发(我, 路径.status)
@@ -337,6 +338,41 @@ describe("028 T006 · 浏览器自动化配对接入 HTTP 流程", () => {
         terminalName: "新电脑",
         lastSeenAt: expect.any(Number),
       })
+    }),
+  )
+
+  it("FR-001/FR-022 配对返回的 serverUrl 按部署协议派生（http→ws，https/x-forwarded-proto→wss）并可直接交给桥 RelayClient", () =>
+    Effect.gen(function* () {
+      const code = yield* 生成配对码(乙)
+      const response = yield* 发(null, 路径.pair, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-host": "remote.example:9443",
+          "x-forwarded-proto": "https",
+        },
+        body: JSON.stringify({ code: code.code, terminalName: "远端终端", version: "0.1.0" }),
+      })
+      expect(response.status).toBe(200)
+      const body = yield* 读回<{ serverUrl: string }>(response)
+      const expected = `wss://remote.example:9443${路径.pair.replace("/pair", "/ws")}`
+      expect(body.serverUrl).toBe(expected)
+
+      // 跨包契约：服务端响应的 serverUrl 交给桥 RelayClient 时，WebSocket 工厂收到的就是同一地址
+      // （http/https 兜底归一成 ws/wss）。不触网：假 socket 立即 stop。
+      const { RelayClient } = yield* Effect.promise(() => import("../../../browser-bridge/src/relay-client"))
+      const received: string[] = []
+      const client = new RelayClient({
+        serverUrl: body.serverUrl,
+        token: "tok",
+        webSocketFactory: (url: string) => {
+          received.push(url)
+          return { send() {}, close() {} }
+        },
+      })
+      client.start()
+      client.stop()
+      expect(received).toEqual([expected])
     }),
   )
 

@@ -28,8 +28,14 @@ export type BrowserOnboardingCardProps = {
   readonly onDownload?: (pairing: BrowserPairingCode) => void | Promise<void>
   /** 状态轮询间隔（毫秒）；省略 5 秒。 */
   readonly pollIntervalMs?: number
+  /** 就绪（卡片隐藏）后的低频状态轮询间隔（毫秒）；省略 15 秒，用于及时发现桥离线。 */
+  readonly readyPollIntervalMs?: number
   /** 当前时间（毫秒）；测试注入以控制配对超时。 */
   readonly now?: () => number
+  /** 测试注入的 fetch（生产默认全局 fetch），用于验证默认下载校验路径。 */
+  readonly fetch?: typeof fetch
+  /** 测试注入的落盘回调（默认走 ObjectURL + `<a download>`）。 */
+  readonly saveFile?: (blob: Blob, filename: string) => void
 }
 
 type 诊断键 = keyof typeof BROWSER_COPY.diagnostics
@@ -46,7 +52,8 @@ const 诊断来自代码 = (code: string | undefined): 诊断键 | undefined => 
   if (code === "browser_unavailable" || code === "browser_not_found") return "browserUnavailable"
   if (code === "browser_busy") return "browserBusy"
   if (code === "pairing_timeout") return "pairingTimeout"
-  if (code === "download_verify_failed" || code === "download_failed") return "downloadVerifyFailed"
+  if (code === "download_verify_failed") return "downloadVerifyFailed"
+  if (code === "download_failed" || code === "binary_unavailable" || code === "unauthenticated") return "downloadRequestFailed"
   return undefined
 }
 
@@ -56,21 +63,113 @@ const 错误代码 = (error: unknown): string | undefined => {
   return typeof code === "string" ? code : undefined
 }
 
-const 默认下载 = (pairing: BrowserPairingCode): void => {
-  if (typeof document === "undefined") return
-  const link = document.createElement("a")
-  link.href = pairing.downloadUrl
-  link.download = ""
-  link.style.display = "none"
-  document.body.append(link)
-  link.click()
-  link.remove()
+export type BrowserDownloadErrorCode =
+  | "download_verify_failed"
+  | "download_failed"
+  | "binary_unavailable"
+  | "unauthenticated"
+
+export class BrowserDownloadError extends Error {
+  readonly code: BrowserDownloadErrorCode
+  constructor(code: BrowserDownloadErrorCode, message: string) {
+    super(message)
+    this.name = "BrowserDownloadError"
+    this.code = code
+  }
+}
+
+export interface DownloadBridgeOptions {
+  readonly fetch?: typeof fetch
+  readonly saveFile?: (blob: Blob, filename: string) => void
+}
+
+function filenameFromDisposition(header: string | null): string {
+  if (header === null) return "openhive-browser-bridge.exe"
+  const match = /filename\*?=(?:UTF-8''|")?([^";]+)"?/i.exec(header)
+  const name = match?.[1]?.trim()
+  return name !== undefined && name !== "" ? name : "openhive-browser-bridge.exe"
+}
+
+function defaultSaveBlob(blob: Blob, filename: string): void {
+  if (typeof document === "undefined" || typeof URL.createObjectURL !== "function") {
+    throw new BrowserDownloadError("download_verify_failed", "浏览器环境不支持保存文件")
+  }
+  const url = URL.createObjectURL(blob)
+  try {
+    const link = document.createElement("a")
+    link.href = url
+    link.download = filename
+    link.style.display = "none"
+    document.body.append(link)
+    link.click()
+    link.remove()
+  } finally {
+    URL.revokeObjectURL(url)
+  }
+}
+
+/**
+ * FR-002 默认下载校验路径（生产由卡片调用，测试注入 fetch/saveFile）：
+ * 先 `fetch(downloadUrl)` 校验 `response.ok` + `application/octet-stream` + 非空 blob，再触发保存；
+ * 任何一步失败抛出带固定 code 的 `BrowserDownloadError`，卡片映射为固定诊断与「重试」。
+ */
+export async function downloadBridgeBinary(
+  pairing: BrowserPairingCode,
+  options: DownloadBridgeOptions = {},
+): Promise<void> {
+  const fetchImpl = options.fetch ?? globalThis.fetch
+  let response: Response
+  try {
+    response = await fetchImpl(pairing.downloadUrl)
+  } catch {
+    throw new BrowserDownloadError("download_failed", "下载本机助手失败")
+  }
+  if (!response.ok) {
+    let bodyCode: string | undefined
+    try {
+      const body: unknown = await response.json()
+      if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+        const code = (body as { code?: unknown }).code
+        if (typeof code === "string" && code !== "") bodyCode = code
+      }
+    } catch {
+      bodyCode = undefined
+    }
+    if (response.status === 401) {
+      throw new BrowserDownloadError("unauthenticated", "登录状态已失效")
+    }
+    if (bodyCode === "binary_unavailable") {
+      throw new BrowserDownloadError("binary_unavailable", "服务端未配置本机助手程序")
+    }
+    throw new BrowserDownloadError("download_failed", "下载本机助手失败")
+  }
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase()
+  if (!contentType.startsWith("application/octet-stream")) {
+    throw new BrowserDownloadError("download_verify_failed", "下载内容类型不正确")
+  }
+  let blob: Blob
+  try {
+    blob = await response.blob()
+  } catch {
+    throw new BrowserDownloadError("download_verify_failed", "读取下载内容失败")
+  }
+  if (blob.size <= 0) {
+    throw new BrowserDownloadError("download_verify_failed", "下载内容为空")
+  }
+  const filename = filenameFromDisposition(response.headers.get("content-disposition"))
+  try {
+    ;(options.saveFile ?? defaultSaveBlob)(blob, filename)
+  } catch (error) {
+    if (error instanceof BrowserDownloadError) throw error
+    throw new BrowserDownloadError("download_verify_failed", "保存下载文件失败")
+  }
 }
 
 export function BrowserOnboardingCard(props: BrowserOnboardingCardProps = {}): JSX.Element {
   let 默认api: BrowserApi | undefined
   const api = () => props.api ?? (默认api ??= createBrowserApi())
   const 轮询间隔 = () => Math.max(1, props.pollIntervalMs ?? 5_000)
+  const 就绪轮询间隔 = () => Math.max(1, props.readyPollIntervalMs ?? 15_000)
   const 当前时间 = () => (props.now ?? Date.now)()
 
   const [状态, set状态] = createSignal<BrowserStatus | undefined>(undefined)
@@ -105,10 +204,11 @@ export function BrowserOnboardingCard(props: BrowserOnboardingCardProps = {}): J
     清除超时()
   })
 
-  /** 唯一可见判据：功能关闭（含合规门）或已就绪 ⇒ 隐藏。 */
+  /** 唯一可见判据：功能关闭（含合规门）或已就绪且无诊断 ⇒ 隐藏。 */
   const 可见状态 = (): Extract<BrowserStatus, { enabled: true }> | undefined => {
     const 当前 = 状态()
-    if (当前 === undefined || !当前.enabled || 当前.state === "ready") return undefined
+    if (当前 === undefined || !当前.enabled) return undefined
+    if (当前.state === "ready" && 当前.diagnostic === undefined) return undefined
     return 当前
   }
 
@@ -122,6 +222,7 @@ export function BrowserOnboardingCard(props: BrowserOnboardingCardProps = {}): J
     if (当前 === undefined) return undefined
     if (当前.state === "unpaired") return "unpaired"
     if (当前.state === "pairing") return "pairing"
+    if (当前.state === "ready" && 当前.diagnostic !== undefined) return "offline"
     return "offline"
   }
 
@@ -155,26 +256,56 @@ export function BrowserOnboardingCard(props: BrowserOnboardingCardProps = {}): J
 
   function 安排轮询() {
     if (已卸载 || 轮询定时 !== undefined) return
-    if (隐藏()) return
+    const 当前 = 状态()
+    if (当前 === undefined || !当前.enabled) return
+    // 就绪（隐藏）后按低频继续轮询，桥掉线时能重新显示引导卡；其余可见态用普通间隔。
+    const 延时 = 当前.state === "ready" && 当前.diagnostic === undefined ? 就绪轮询间隔() : 轮询间隔()
     轮询定时 = setTimeout(() => {
       轮询定时 = undefined
       void 刷新状态(false)
-    }, 轮询间隔())
+    }, 延时)
   }
 
   const 应用状态 = (下一个: BrowserStatus) => {
+    const 当前配对 = 配对()
     set状态(下一个)
-    if (!下一个.enabled || 下一个.state === "ready") {
+    if (!下一个.enabled) {
       set失败(undefined)
       set配对(undefined)
       清除超时()
       停止轮询()
       return
     }
-    const 当前失败 = 失败()
-    if (当前失败 !== undefined && 当前失败.retry === "check") set失败(undefined)
-    const 当前配对 = 配对()
-    if (当前配对 !== undefined && 当前时间() >= 当前配对.expiresAt * 1000) {
+    // 服务端状态优先于本地配对信号：offline/unpaired（以及无诊断的就绪）清掉本地配对码与超时。
+    const 清本地配对 =
+      下一个.state === "unpaired" ||
+      下一个.state === "offline" ||
+      (下一个.state === "ready" && 下一个.diagnostic === undefined)
+    if (清本地配对) {
+      set配对(undefined)
+      清除超时()
+    }
+    if (下一个.state === "ready") {
+      if (下一个.diagnostic !== undefined) {
+        const 映射 = 诊断来自代码(下一个.diagnostic)
+        if (映射 !== undefined) set失败({ diagnostic: 映射, retry: "check" })
+        安排轮询()
+        return
+      }
+      set失败(undefined)
+      set配对(undefined)
+      清除超时()
+      安排轮询()
+      return
+    }
+    const 诊断映射 = 下一个.diagnostic === undefined ? undefined : 诊断来自代码(下一个.diagnostic)
+    if (诊断映射 !== undefined) {
+      set失败({ diagnostic: 诊断映射, retry: "check" })
+    } else {
+      const 当前失败 = 失败()
+      if (当前失败 !== undefined && 当前失败.retry === "check") set失败(undefined)
+    }
+    if (下一个.state === "pairing" && 当前配对 !== undefined && 当前时间() >= 当前配对.expiresAt * 1000) {
       const 未处理失败 = 失败()
       if (未处理失败 === undefined || 未处理失败.diagnostic === "pairingTimeout") {
         set失败({ diagnostic: "pairingTimeout", retry: "download" })
@@ -245,7 +376,14 @@ export function BrowserOnboardingCard(props: BrowserOnboardingCardProps = {}): J
     set配对(新配对)
     安排超时(新配对)
     try {
-      await (props.onDownload ?? 默认下载)(新配对)
+      await (
+        props.onDownload ??
+        ((当前配对: BrowserPairingCode) =>
+          downloadBridgeBinary(当前配对, {
+            ...(props.fetch === undefined ? {} : { fetch: props.fetch }),
+            ...(props.saveFile === undefined ? {} : { saveFile: props.saveFile }),
+          }))
+      )(新配对)
     } catch (error) {
       if (已卸载) return
       清除超时()

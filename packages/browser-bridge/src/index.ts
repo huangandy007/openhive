@@ -14,7 +14,13 @@
  * 不打印配对码与 bridge token。
  */
 
-import { BRIDGE_VERSION } from "./constants"
+import { BRIDGE_VERSION, type BridgeDiagnostics } from "./constants"
+import {
+  ensureAutostartAfterPairing,
+  isAutostartOptedOut,
+  type AutostartOutcome,
+  type AutostartOptions,
+} from "./autostart"
 import { createBrowserDriver, type BrowserDriver } from "./cdp"
 import { loadBridgeConfig, pairOnStartup, removeBridgeConfig, resolvePairingCode, type BridgeConfig } from "./pair"
 import { RelayClient, type ToolHandlerRegistry } from "./relay-client"
@@ -39,12 +45,16 @@ export interface BridgeRuntimeOptions {
   readonly now?: BridgeToolsOptions["now"]
   readonly screenshotMaxBytes?: number
   readonly generateSnapshotId?: BridgeToolsOptions["generateSnapshotId"]
+  /** 自检诊断覆盖（测试/上层）；缺省取 driver.diagnostics()（如果驱动支持）。 */
+  readonly diagnostics?: BridgeDiagnostics | (() => BridgeDiagnostics | undefined)
 }
 
 export interface BridgeRuntime {
   readonly driver: BrowserDriver
   readonly tools: BridgeTools
   readonly handlers: ToolHandlerRegistry
+  /** 当前自检诊断读取器（best-effort；驱动不支持则为 undefined）。 */
+  readonly diagnostics?: () => BridgeDiagnostics | undefined
 }
 
 /**
@@ -68,7 +78,26 @@ export function createBridgeRuntime(options: BridgeRuntimeOptions = {}): BridgeR
     ...(options.screenshotMaxBytes === undefined ? {} : { screenshotMaxBytes: options.screenshotMaxBytes }),
     ...(options.generateSnapshotId === undefined ? {} : { generateSnapshotId: options.generateSnapshotId }),
   })
-  return { driver, tools, handlers: tools.handlers() }
+  const diagnostics =
+    options.diagnostics === undefined
+      ? driver.diagnostics === undefined
+        ? undefined
+        : () => {
+            try {
+              return driver.diagnostics!()
+            } catch {
+              return undefined
+            }
+          }
+      : typeof options.diagnostics === "function"
+        ? options.diagnostics
+        : () => options.diagnostics as BridgeDiagnostics
+  return {
+    driver,
+    tools,
+    handlers: tools.handlers(),
+    ...(diagnostics === undefined ? {} : { diagnostics }),
+  }
 }
 
 async function startRelay(config: BridgeConfig, runtime: BridgeRuntime = createBridgeRuntime()): Promise<number> {
@@ -92,6 +121,7 @@ async function startRelay(config: BridgeConfig, runtime: BridgeRuntime = createB
       // T017：桥执行面 handler 由 createBridgeRuntime 统一注册（页面读/填/写工具）；
       // list_systems / get_site_skill 由中继本地读取站点技能，不在此注册。
       handlers: runtime.handlers,
+      ...(runtime.diagnostics === undefined ? {} : { diagnostics: runtime.diagnostics }),
       onReplaced: (info) => {
         // 4001 = 同账号新连接上线替换本终端：RelayClient 已终止重连，输出固定中文文案后干净退出。
         console.error(info.message)
@@ -113,6 +143,20 @@ async function startRelay(config: BridgeConfig, runtime: BridgeRuntime = createB
   })
 }
 
+/**
+ * 配对成功后 best-effort 注册 Windows 开机自启（FR-004）；任何失败只记录日志，不阻断配对/连接。
+ * 非 Windows 记录 unsupported（不误报已启用）；opt-out 时清理已有启动项。
+ */
+async function applyAutostart(
+  options: AutostartOptions,
+  log: (message: string) => void = (message) => console.error(message),
+): Promise<AutostartOutcome> {
+  const outcome = await ensureAutostartAfterPairing(options)
+  if (outcome.status === "failed") log(`本机助手开机自启设置失败（不影响使用）：${outcome.message ?? "未知原因"}`)
+  else if (outcome.status === "unsupported") log("本机助手开机自启：当前平台不支持，已跳过（仅 Windows 支持）")
+  return outcome
+}
+
 export async function main(): Promise<number> {
   const argv = process.argv.slice(2)
   const env = process.env
@@ -122,6 +166,10 @@ export async function main(): Promise<number> {
   let config: BridgeConfig
   if (explicit === null && existing !== null) {
     config = existing
+    // 复用已有配对时：若用户显式 opt-out，清理之前注册的启动项（best-effort）。
+    if (isAutostartOptedOut({ argv, env })) {
+      await applyAutostart({ argv, env, executablePath: process.execPath, platform: process.platform })
+    }
   } else {
     const paired = await pairOnStartup({
       argv,
@@ -136,6 +184,7 @@ export async function main(): Promise<number> {
       return 1
     }
     config = paired.config
+    await applyAutostart({ argv, env, executablePath: process.execPath, platform: process.platform })
   }
 
   return await startRelay(config)

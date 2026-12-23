@@ -12,6 +12,7 @@ import {
   WRITE_TOOLS,
   isWriteTool,
   normalizeWritePayload,
+  screenshotMaxBytes,
   snapshotMaxBytes,
   type BrowserReadFillTool,
   type BrowserWritePayload,
@@ -20,7 +21,7 @@ import {
 import { SESSION_META_KEY } from "../../mcp/openhive-identity"
 import type { BrowserWriteAuditRecord, BrowserWriteAuditSink } from "./browser-audit"
 import { recordSnapshotBytes, recordTaskStep } from "./browser-metrics"
-import { getSiteSkill, listSystems, loadSiteSkillDocument } from "./browser-site-skill"
+import { getSiteSkill, isValidSiteSkillId, listSystems, loadSiteSkillDocument } from "./browser-site-skill"
 import {
   BRIDGE_READ_TIMEOUT_MS,
   BRIDGE_WRITE_TIMEOUT_MS,
@@ -181,6 +182,7 @@ const TOOLS: readonly Tool[] = [
       type: "object",
       properties: {
         focus: { type: "string", description: "希望聚焦的目标区域/表单（提示用）" },
+        system: { type: "string", description: "site skill 的系统 id（可选；传入后中继下发站点技能识别字段）" },
       },
     },
   },
@@ -195,6 +197,7 @@ const TOOLS: readonly Tool[] = [
         ref: { type: "string", description: "页面快照里的表格 ref" },
         offset: { type: "integer", description: "起始行偏移（从 0 开始）" },
         limit: { type: "integer", description: "最多返回行数（正整数）" },
+        system: { type: "string", description: "site skill 的系统 id（可选；传入后中继下发站点技能识别字段）" },
       },
       required: ["ref"],
     },
@@ -209,6 +212,7 @@ const TOOLS: readonly Tool[] = [
       properties: {
         ref: { type: "string", description: "页面快照里的字段 ref" },
         value: { type: "string", description: "要填写的值（可为空串）" },
+        system: { type: "string", description: "site skill 的系统 id（可选；传入后中继下发站点技能识别字段）" },
       },
       required: ["ref", "value"],
     },
@@ -222,6 +226,7 @@ const TOOLS: readonly Tool[] = [
       type: "object",
       properties: {
         ref: { type: "string", description: "页面快照里的导航元素 ref" },
+        system: { type: "string", description: "site skill 的系统 id（可选；传入后中继下发站点技能识别字段）" },
       },
       required: ["ref"],
     },
@@ -299,6 +304,8 @@ interface DispatchedSiteSkill {
   readonly entry_urls: readonly string[]
   readonly page_fingerprint: readonly string[]
   readonly auth_signals: readonly string[]
+  readonly forbidden: readonly string[]
+  readonly writes: readonly string[]
 }
 
 /**
@@ -319,6 +326,8 @@ function dispatchedSiteSkill(system: string, env: Record<string, string | undefi
     entry_urls: [...loaded.skill.entry_urls],
     page_fingerprint: [...loaded.skill.page_fingerprint],
     auth_signals: [...loaded.skill.auth_signals],
+    forbidden: [...loaded.skill.forbidden],
+    writes: [...loaded.skill.writes],
   }
 }
 
@@ -667,11 +676,58 @@ function fallbackMessage(code: BrowserMcpErrorCode): string {
   return "未知工具"
 }
 
-function failureResult(code: BrowserMcpErrorCode, message?: string): CallToolResult {
+interface FailureAttachments {
+  readonly snapshot?: unknown
+  readonly screenshot?: { readonly mimeType: string; readonly data: string }
+  readonly screenshotOmitted?: boolean
+}
+
+const FAILURE_ATTACHMENT_CODES: ReadonlySet<string> = new Set(["page_mismatch", "element_not_found", "auth_required"])
+
+/**
+ * 构造失败结果（`isError: true`）；FR-015 允许对 page_mismatch / element_not_found / auth_required
+ * 附带受信侧有界快照摘要与截图：
+ * - 快照按 `OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES` 二次裁剪（超限按同一规则截断并置 truncated/focusHint）；
+ * - 截图仅在 `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES` 内透传，否则省略并置 `screenshotOmitted: true`。
+ */
+function failureResult(
+  code: BrowserMcpErrorCode,
+  message?: string,
+  attachments?: FailureAttachments,
+  env: Record<string, string | undefined> = process.env,
+): CallToolResult {
   const text = message !== undefined && message.trim() !== "" ? message : fallbackMessage(code)
+  const base: Record<string, unknown> = { ok: false, code, message: text }
+  if (attachments !== undefined && FAILURE_ATTACHMENT_CODES.has(code)) {
+    if (attachments.snapshot !== undefined) {
+      try {
+        const prefix = `${JSON.stringify(base).slice(0, -1)},"snapshot":`
+        const overhead = Buffer.byteLength(prefix, "utf8") + 1
+        const snapshot = trimSnapshot(attachments.snapshot, snapshotMaxBytes(env), overhead)
+        base.snapshot = snapshot
+        recordSnapshotBytes(snapshot.bytes)
+      } catch {
+        // 畸形快照不影响结构化失败本身。
+      }
+    }
+    const shot = attachments.screenshot
+    if (
+      shot !== undefined &&
+      /^image\/[a-z0-9.+-]{1,64}$/.test(shot.mimeType.trim().toLowerCase()) &&
+      shot.data.trim() !== ""
+    ) {
+      if (Buffer.byteLength(shot.data, "utf8") <= screenshotMaxBytes(env)) {
+        base.screenshot = { mimeType: shot.mimeType.trim().toLowerCase(), data: shot.data }
+      } else {
+        base.screenshotOmitted = true
+      }
+    } else if (attachments.screenshotOmitted === true) {
+      base.screenshotOmitted = true
+    }
+  }
   return {
     isError: true,
-    content: [{ type: "text", text: JSON.stringify({ ok: false, code, message: text }) }],
+    content: [{ type: "text", text: JSON.stringify(base) }],
   }
 }
 
@@ -726,10 +782,32 @@ function isWriteMcpTool(name: string): name is BrowserWriteTool {
   return (WRITE_MCP_TOOL_NAMES as readonly string[]).includes(name) && isWriteTool(name)
 }
 
+function optionalSkillSystem(raw: Record<string, unknown>): string | undefined {
+  const value = optionalNonEmptyString(raw, "system")
+  if (value === undefined) return undefined
+  if (!isValidSiteSkillId(value)) {
+    throw new ToolArgumentError("参数「system」只允许小写字母、数字、下划线和连字符")
+  }
+  return value
+}
+
+function requiredSkillSystem(raw: Record<string, unknown>): string {
+  const value = requiredNonEmptyString(raw, "system")
+  if (!isValidSiteSkillId(value)) {
+    throw new ToolArgumentError("参数「system」只允许小写字母、数字、下划线和连字符")
+  }
+  return value
+}
+
 function normalizeWriteArgs(rawArgs: unknown): BrowserWritePayload {
   try {
-    return normalizeWritePayload(rawArgs)
+    const payload = normalizeWritePayload(rawArgs)
+    if (!isValidSiteSkillId(payload.system)) {
+      throw new ToolArgumentError("写工具参数 system 只允许小写字母、数字、下划线和连字符")
+    }
+    return payload
   } catch (error) {
+    if (error instanceof ToolArgumentError) throw error
     throw new ToolArgumentError(error instanceof Error ? error.message : "写工具参数不合法")
   }
 }
@@ -739,7 +817,7 @@ function normalizeArgs(tool: ReadFillMcpTool, rawArgs: unknown): Record<string, 
   switch (tool) {
     case "open_page": {
       assertOnlyKeys(rawArgs, ["system", "url"])
-      const system = requiredNonEmptyString(rawArgs, "system")
+      const system = requiredSkillSystem(rawArgs)
       const url = optionalNonEmptyString(rawArgs, "url")
       if (url !== undefined && !isHttpUrl(url)) {
         throw new ToolArgumentError("参数「url」只允许 http/https 链接")
@@ -747,27 +825,40 @@ function normalizeArgs(tool: ReadFillMcpTool, rawArgs: unknown): Record<string, 
       return { system, ...(url === undefined ? {} : { url }) }
     }
     case "read_page": {
-      assertOnlyKeys(rawArgs, ["focus"])
+      assertOnlyKeys(rawArgs, ["focus", "system"])
       const focus = optionalNonEmptyString(rawArgs, "focus")
-      return focus === undefined ? {} : { focus }
+      const system = optionalSkillSystem(rawArgs)
+      return {
+        ...(focus === undefined ? {} : { focus }),
+        ...(system === undefined ? {} : { system }),
+      }
     }
     case "read_table": {
-      assertOnlyKeys(rawArgs, ["ref", "offset", "limit"])
+      assertOnlyKeys(rawArgs, ["ref", "offset", "limit", "system"])
       const ref = requiredNonEmptyString(rawArgs, "ref")
       const offset = optionalInteger(rawArgs, "offset", 0)
       const limit = optionalInteger(rawArgs, "limit", 1)
-      return { ref, ...(offset === undefined ? {} : { offset }), ...(limit === undefined ? {} : { limit }) }
+      const system = optionalSkillSystem(rawArgs)
+      return {
+        ref,
+        ...(offset === undefined ? {} : { offset }),
+        ...(limit === undefined ? {} : { limit }),
+        ...(system === undefined ? {} : { system }),
+      }
     }
     case "fill_field": {
-      assertOnlyKeys(rawArgs, ["ref", "value"])
+      assertOnlyKeys(rawArgs, ["ref", "value", "system"])
       const ref = requiredNonEmptyString(rawArgs, "ref")
       const value = rawArgs.value
       if (typeof value !== "string") throw new ToolArgumentError("参数「value」必须是字符串")
-      return { ref, value }
+      const system = optionalSkillSystem(rawArgs)
+      return { ref, value, ...(system === undefined ? {} : { system }) }
     }
     case "click_navigation": {
-      assertOnlyKeys(rawArgs, ["ref"])
-      return { ref: requiredNonEmptyString(rawArgs, "ref") }
+      assertOnlyKeys(rawArgs, ["ref", "system"])
+      const ref = requiredNonEmptyString(rawArgs, "ref")
+      const system = optionalSkillSystem(rawArgs)
+      return { ref, ...(system === undefined ? {} : { system }) }
     }
     case "screenshot": {
       assertOnlyKeys(rawArgs, ["reason"])
@@ -815,6 +906,7 @@ function buildSuccessResult(
   data: unknown,
   args: Record<string, unknown>,
   maxBytes: number,
+  screenshotCap: number,
 ): CallToolResult {
   switch (tool) {
     case "open_page": {
@@ -894,7 +986,7 @@ function buildSuccessResult(
       if (!/^image\/[a-z0-9.+-]{1,64}$/.test(mimeType) || imageData.trim() === "") {
         throw new BrowserToolFailure("browser_unavailable", "本机助手未返回有效的截图数据")
       }
-      if (Buffer.byteLength(imageData, "utf8") > maxBytes) {
+      if (Buffer.byteLength(imageData, "utf8") > screenshotCap) {
         throw new BrowserToolFailure("snapshot_limited", "截图超过大小上限，请缩小范围后重试。")
       }
       return {
@@ -1057,9 +1149,13 @@ interface WriteCallContext {
 async function executeWriteCall(ctx: WriteCallContext): Promise<CallToolResult> {
   const { tool, payload, userId, sessionId, deps, dispatcher, maxBytes } = ctx
   const audit = deps.audit
-  const failed = async (code: BrowserErrorCode, message?: string): Promise<CallToolResult> => {
+  const failed = async (
+    code: BrowserErrorCode,
+    message?: string,
+    attachments?: FailureAttachments,
+  ): Promise<CallToolResult> => {
     await recordWriteAudit(audit, { userId, payload, result: "failed", code })
-    return failureResult(code, message)
+    return failureResult(code, message, attachments, deps.env ?? process.env)
   }
 
   if (deps.isPaired !== undefined) {
@@ -1075,7 +1171,7 @@ async function executeWriteCall(ctx: WriteCallContext): Promise<CallToolResult> 
       args: { ...payload, ...(ctx.siteSkill === undefined ? {} : { [SITE_SKILL_ARG]: ctx.siteSkill }) },
       timeoutMs: deps.timeoutMs ?? BRIDGE_WRITE_TIMEOUT_MS,
     })
-    if (!outcome.ok) return failed(outcome.code, outcome.message)
+    if (!outcome.ok) return failed(outcome.code, outcome.message, outcome)
 
     try {
       const result = buildWriteSuccessResult(outcome.data, maxBytes)
@@ -1225,7 +1321,6 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
 
       // ⑦ 只向 `_meta.openhive/user` 本人对应的在线桥派发；open_page 附带服务端站点技能识别字段。
       const dispatchArgs = (() => {
-        if (readFillTool !== "open_page") return args
         const system = args.system
         if (typeof system !== "string") return args
         const siteSkill = dispatchedSiteSkill(system, env)
@@ -1239,10 +1334,10 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
           args: dispatchArgs,
           timeoutMs: deps.timeoutMs ?? BRIDGE_READ_TIMEOUT_MS,
         })
-        if (!outcome.ok) return failureResult(outcome.code, outcome.message)
+        if (!outcome.ok) return failureResult(outcome.code, outcome.message, outcome, env)
 
         const maxBytes = snapshotMaxBytes(env)
-        const result = buildSuccessResult(readFillTool, outcome.data, args, maxBytes)
+        const result = buildSuccessResult(readFillTool, outcome.data, args, maxBytes, screenshotMaxBytes(env))
         // 受信侧最后一道总字节闸：任何读/填文本结果（含包装与外层字段）都不得突破快照上限。
         if (readFillTool !== "screenshot") {
           const text = textContentOf(result)

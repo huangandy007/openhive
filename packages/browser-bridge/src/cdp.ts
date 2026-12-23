@@ -28,7 +28,8 @@
 import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { SNAPSHOT_REF_ATTR } from "./snapshot"
+import { SNAPSHOT_REF_ATTR, isHttpAbsoluteUrl } from "./snapshot"
+import type { BridgeDiagnostics } from "./constants"
 
 /** 与服务端 `BROWSER_ERROR_MESSAGES.browser_unavailable` 一致。 */
 export const BROWSER_UNAVAILABLE_MESSAGE = "浏览器不可用，请检查本机助手是否已启动浏览器。"
@@ -86,6 +87,8 @@ export interface BrowserDriver {
   /** 按快照 ref 填/选值：只设值 + input/change，不触发提交/Enter。 */
   fill(ref: string, value: string): Promise<void>
   screenshot(): Promise<ScreenshotResult>
+  /** 自检诊断（best-effort，同步）：上报浏览器可执行文件/连接状态（FR-002）。 */
+  diagnostics?(): BridgeDiagnostics
 }
 
 export interface CdpSocket {
@@ -530,12 +533,7 @@ async function attachToPage(client: CdpClient): Promise<string> {
 
 /** FR-023：页面导航只允许绝对 http/https 地址（拒 file:/data:/blob:/about:/javascript: 等）。 */
 function isHttpNavigationUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw.trim())
-    return parsed.protocol === "http:" || parsed.protocol === "https:"
-  } catch {
-    return false
-  }
+  return isHttpAbsoluteUrl(raw)
 }
 
 const REF_LOOKUP_JS = `var ref = REF_JSON;
@@ -625,6 +623,10 @@ abstract class CdpDriverBase implements BrowserDriver {
   }
 
   abstract connect(): Promise<void>
+
+  diagnostics(): BridgeDiagnostics {
+    return { browser: this.session !== null ? "available" : "unknown" }
+  }
 
   protected requireSession(): { readonly client: CdpClient; readonly sessionId: string } {
     if (this.session === null) {
@@ -854,6 +856,12 @@ export class AttachCdpDriver extends CdpDriverBase {
     this.killChild()
   }
 
+  override diagnostics(): BridgeDiagnostics {
+    if (this.session !== null) return { browser: "available" }
+    if (this.child !== null) return { browser: "busy" }
+    return super.diagnostics()
+  }
+
   private killChild(): void {
     const child = this.child
     this.child = null
@@ -905,6 +913,14 @@ export class OwnedBrowserDriver extends CdpDriverBase {
   override async close(): Promise<void> {
     await super.close()
     this.killChild()
+  }
+
+  override diagnostics(): BridgeDiagnostics {
+    if (this.session !== null) return { browser: "available" }
+    if (this.child !== null) return { browser: "busy" }
+    const executable = this.options.executable?.trim() || resolveBrowserExecutable(this.options.finder)
+    if (executable === null) return { browser: "not_found" }
+    return { browser: "unknown" }
   }
 
   private killChild(): void {

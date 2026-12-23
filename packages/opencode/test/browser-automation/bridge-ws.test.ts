@@ -466,6 +466,7 @@ interface StatusBody {
   state: string
   terminalName?: string
   lastSeenAt?: number
+  diagnostic?: string
 }
 
 function statusBodyOf(value: unknown): StatusBody {
@@ -475,6 +476,7 @@ function statusBodyOf(value: unknown): StatusBody {
     state: typeof value.state === "string" ? value.state : "unknown",
     ...(typeof value.terminalName === "string" ? { terminalName: value.terminalName } : {}),
     ...(typeof value.lastSeenAt === "number" ? { lastSeenAt: value.lastSeenAt } : {}),
+    ...(typeof value.diagnostic === "string" ? { diagnostic: value.diagnostic } : {}),
   }
 }
 
@@ -918,6 +920,46 @@ describe("028 T007 · 桥长连接路由（真 HTTP/WS）", () => {
         ok: false,
         code: "not_found",
       })
+    }),
+  )
+})
+
+describe("028 fix wave1 · FR-002 桥自检诊断经 status 暴露", () => {
+  it.live("FR-002 auth/ping 上报的浏览器可用性诊断映射为 status.diagnostic；available 时省略", () =>
+    Effect.gen(function* () {
+      const base = yield* serverBase()
+      const ws = yield* Effect.promise(() => BrowserWs.connect(wsUrl(base)))
+      ws.send({
+        type: "auth",
+        token: tokenOf(乙),
+        terminalName: "办公室电脑",
+        version: "0.1.0",
+        diagnostics: { browser: "not_found" },
+      })
+      expect((yield* Effect.promise(() => ws.nextMessage())).type).toBe("auth_ok")
+
+      const notFound = yield* Effect.promise(() => getStatus(base, 乙))
+      expect(notFound.body.state).toBe("ready")
+      expect(notFound.body.diagnostic).toBe("browser_not_found")
+
+      ws.send({ type: "ping", ts: 1, diagnostics: { browser: "busy" } })
+      yield* Effect.promise(() => ws.nextMessage((frame) => frame.type === "pong"))
+      const busy = yield* Effect.promise(() => getStatus(base, 乙))
+      expect(busy.body.diagnostic).toBe("browser_busy")
+
+      ws.send({ type: "ping", ts: 2, diagnostics: { browser: "unavailable" } })
+      yield* Effect.promise(() => ws.nextMessage((frame) => frame.type === "pong"))
+      const unavailable = yield* Effect.promise(() => getStatus(base, 乙))
+      expect(unavailable.body.diagnostic).toBe("browser_unavailable")
+
+      ws.send({ type: "ping", ts: 3, diagnostics: { browser: "available" } })
+      yield* Effect.promise(() => ws.nextMessage((frame) => frame.type === "pong"))
+      const healthy = yield* Effect.promise(() => getStatus(base, 乙))
+      expect("diagnostic" in healthy.body).toBe(false)
+
+      ws.close()
+      yield* Effect.promise(() => ws.waitClose())
+      yield* Effect.promise(() => waitFor(() => !hub.isOnline(乙.id)))
     }),
   )
 })

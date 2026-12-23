@@ -53,15 +53,18 @@ import {
   PAGE_SNAPSHOT_SCRIPT,
   boundText,
   buildPageSnapshot,
+  isHttpAbsoluteUrl,
   isNavigationClickable,
-  snapshotMaxBytesFromEnv,
+  rawTablesFromPage,
+  screenshotMaxBytesFromEnv,
+  stripUrlControlChars,
   type ButtonSnapshot,
   type FieldSnapshot,
   type PageSnapshot,
   type RawFormSnapshot,
   type RawPageSnapshot,
 } from "./snapshot"
-import type { SiteSkillInfo } from "./site-skill"
+import { SITE_SKILL_ID_PATTERN, type SiteSkillInfo } from "./site-skill"
 
 export type { SiteSkillInfo } from "./site-skill"
 
@@ -264,63 +267,93 @@ interface OpenPageArgs {
 }
 interface ReadPageArgs {
   readonly focus?: string
+  readonly system?: string
 }
 interface ReadTableArgs {
   readonly ref: string
   readonly offset?: number
   readonly limit?: number
+  readonly system?: string
 }
 interface FillFieldArgs {
   readonly ref: string
   readonly value: string
+  readonly system?: string
 }
 interface ClickNavigationArgs {
   readonly ref: string
+  readonly system?: string
 }
 interface ScreenshotArgs {
   readonly reason: string
+}
+
+/** 可选 `system` 参数：必须满足站点技能 id 格式 `[a-z0-9_-]+`（data-model §4）。 */
+function optionalSystem(raw: Record<string, unknown>): string | undefined {
+  const value = raw.system
+  if (value === undefined) return undefined
+  if (typeof value !== "string") throw badInput("参数「system」必须是字符串")
+  const trimmed = value.trim()
+  if (trimmed === "" || !SITE_SKILL_ID_PATTERN.test(trimmed)) {
+    throw badInput("参数「system」只允许小写字母、数字、下划线和连字符")
+  }
+  return trimmed
 }
 
 function parseOpenPageArgs(rawArgs: unknown): OpenPageArgs {
   const raw = readArgsObject(rawArgs)
   assertOnlyKeys(raw, ["system", "url", SITE_SKILL_ARG])
   const system = requiredNonEmptyString(raw, "system")
+  if (!SITE_SKILL_ID_PATTERN.test(system)) {
+    throw badInput("参数「system」只允许小写字母、数字、下划线和连字符")
+  }
   const url = optionalNonEmptyString(raw, "url")
   return url === undefined ? { system } : { system, url }
 }
 
+const SKILL_SCOPED_KEYS = ["system", SITE_SKILL_ARG] as const
+
 function parseReadPageArgs(rawArgs: unknown): ReadPageArgs {
   const raw = readArgsObject(rawArgs)
-  assertOnlyKeys(raw, ["focus"])
+  assertOnlyKeys(raw, ["focus", ...SKILL_SCOPED_KEYS])
   const focus = optionalNonEmptyString(raw, "focus")
-  return focus === undefined ? {} : { focus }
+  const system = optionalSystem(raw)
+  return {
+    ...(focus === undefined ? {} : { focus }),
+    ...(system === undefined ? {} : { system }),
+  }
 }
 
 function parseReadTableArgs(rawArgs: unknown): ReadTableArgs {
   const raw = readArgsObject(rawArgs)
-  assertOnlyKeys(raw, ["ref", "offset", "limit"])
+  assertOnlyKeys(raw, ["ref", "offset", "limit", ...SKILL_SCOPED_KEYS])
   const ref = requiredNonEmptyString(raw, "ref")
   const offset = optionalInteger(raw, "offset", 0)
   const limit = optionalInteger(raw, "limit", 1)
+  const system = optionalSystem(raw)
   return {
     ref,
     ...(offset === undefined ? {} : { offset }),
     ...(limit === undefined ? {} : { limit }),
+    ...(system === undefined ? {} : { system }),
   }
 }
 
 function parseFillFieldArgs(rawArgs: unknown): FillFieldArgs {
   const raw = readArgsObject(rawArgs)
-  assertOnlyKeys(raw, ["ref", "value"])
+  assertOnlyKeys(raw, ["ref", "value", ...SKILL_SCOPED_KEYS])
   const ref = requiredNonEmptyString(raw, "ref")
   if (typeof raw.value !== "string") throw badInput("参数「value」必须是字符串")
-  return { ref, value: raw.value }
+  const system = optionalSystem(raw)
+  return { ref, value: raw.value, ...(system === undefined ? {} : { system }) }
 }
 
 function parseClickNavigationArgs(rawArgs: unknown): ClickNavigationArgs {
   const raw = readArgsObject(rawArgs)
-  assertOnlyKeys(raw, ["ref"])
-  return { ref: requiredNonEmptyString(raw, "ref") }
+  assertOnlyKeys(raw, ["ref", ...SKILL_SCOPED_KEYS])
+  const ref = requiredNonEmptyString(raw, "ref")
+  const system = optionalSystem(raw)
+  return { ref, ...(system === undefined ? {} : { system }) }
 }
 
 function parseScreenshotArgs(rawArgs: unknown): ScreenshotArgs {
@@ -369,8 +402,12 @@ export function parseWritePayload(rawArgs: unknown): BridgeWritePayload {
       }
     })
     const snapshotRaw = rawArgs.snapshotId
+    const system = requiredPayloadText(rawArgs.system, "system")
+    if (!SITE_SKILL_ID_PATTERN.test(system)) {
+      throw new Error("写工具参数 system 只允许小写字母、数字、下划线和连字符")
+    }
     return {
-      system: requiredPayloadText(rawArgs.system, "system"),
+      system,
       object: requiredPayloadText(rawArgs.object, "object"),
       operation: operationRaw,
       target: requiredPayloadText(rawArgs.target, "target"),
@@ -404,11 +441,23 @@ function normalizeSiteSkill(value: unknown): SiteSkillInfo | undefined {
   const entryUrls = normalizeStringList(value.entry_urls)
   const pageFingerprint = normalizeStringList(value.page_fingerprint)
   const authSignals = normalizeStringList(value.auth_signals)
-  if (entryUrls === undefined && pageFingerprint === undefined && authSignals === undefined) return undefined
+  const forbidden = normalizeStringList(value.forbidden)
+  const writes = normalizeStringList(value.writes)
+  if (
+    entryUrls === undefined &&
+    pageFingerprint === undefined &&
+    authSignals === undefined &&
+    forbidden === undefined &&
+    writes === undefined
+  ) {
+    return undefined
+  }
   return {
     ...(entryUrls === undefined ? {} : { entry_urls: entryUrls }),
     ...(pageFingerprint === undefined ? {} : { page_fingerprint: pageFingerprint }),
     ...(authSignals === undefined ? {} : { auth_signals: authSignals }),
+    ...(forbidden === undefined ? {} : { forbidden }),
+    ...(writes === undefined ? {} : { writes }),
   }
 }
 
@@ -416,14 +465,33 @@ function normalizeForMatch(value: string): string {
   return value.toLowerCase().replace(/\s+/g, "")
 }
 
-/** FR-023：open_page 目标地址只允许绝对 http/https。 */
+/** FR-023：open_page 目标地址只允许绝对 http/https（剥离控制字符后判定）。 */
 function isHttpUrl(value: string): boolean {
+  return isHttpAbsoluteUrl(value)
+}
+
+/** 锚点 href 解析后是否为 http/https（相对路径按当前页 URL 解析；file/javascript/data 等拒绝）。 */
+function resolvedAnchorIsHttp(href: string, baseUrl: string): boolean {
+  const cleaned = stripUrlControlChars(href)
+  if (cleaned === "") return true
   try {
-    const parsed = new URL(value.trim())
-    return parsed.protocol === "http:" || parsed.protocol === "https:"
+    const base = isHttpAbsoluteUrl(baseUrl) ? baseUrl : undefined
+    const resolved = base === undefined ? new URL(cleaned) : new URL(cleaned, base)
+    return resolved.protocol === "http:" || resolved.protocol === "https:"
   } catch {
     return false
   }
+}
+
+function rawButtonByRef(raw: Record<string, unknown>, ref: string): Record<string, unknown> | undefined {
+  const list = Array.isArray(raw.buttons) ? raw.buttons : []
+  for (let index = 0; index < list.length; index += 1) {
+    const item = list[index]
+    if (!isRecord(item)) continue
+    const itemRef = typeof item.ref === "string" && item.ref.trim() !== "" ? item.ref.trim() : `button_${index + 1}`
+    if (itemRef === ref) return item
+  }
+  return undefined
 }
 
 /** 合并本地与服务端下发的站点技能：服务端非空字段优先，本地补齐缺失字段。 */
@@ -438,6 +506,8 @@ function mergeSiteSkill(
   const entryUrls = pick(server.entry_urls, local.entry_urls)
   const pageFingerprint = pick(server.page_fingerprint, local.page_fingerprint)
   const authSignals = pick(server.auth_signals, local.auth_signals)
+  const forbidden = pick(server.forbidden, local.forbidden)
+  const writes = pick(server.writes, local.writes)
   const id = server.id ?? local.id
   const name = server.name ?? local.name
   return {
@@ -446,6 +516,8 @@ function mergeSiteSkill(
     ...(entryUrls === undefined ? {} : { entry_urls: entryUrls }),
     ...(pageFingerprint === undefined ? {} : { page_fingerprint: pageFingerprint }),
     ...(authSignals === undefined ? {} : { auth_signals: authSignals }),
+    ...(forbidden === undefined ? {} : { forbidden }),
+    ...(writes === undefined ? {} : { writes }),
   }
 }
 
@@ -558,11 +630,131 @@ export function matchesPageFingerprint(entries: readonly string[], state: PageSt
 }
 
 // ---------------------------------------------------------------------------
+// 站点技能 forbidden 运行时硬拦（FR-017 / FR-018）
+// ---------------------------------------------------------------------------
+
+/**
+ * forbidden 条目匹配形状（在 `skills/browser-automation/sites/pilot-system.md` 与 SKILL.md 文档化）：
+ * - 可选作用域前缀 `url:` / `title:` / `text:` / `button:` / `field:` / `page:` / `all:`；
+ * - 引号词（「」『』《》""''）逐个作为禁止词；
+ * - 括号列表（任何认证控件（账号口令、验证码、UKey））取括号内按顿号/逗号拆分；
+ * - 普通句按 `、，,/；` 与「与/和」拆词，去掉尾部「入口/按钮/控件/页面/区域/功能/操作」后缀。
+ * 任一词命中即拒绝执行（`forbidden_action`），不触碰驱动（open_page 的 URL 预检在导航前）。
+ */
+const FORBIDDEN_SCOPE_PATTERN = /^(url|title|text|button|field|page|all):(.*)$/i
+
+function forbiddenNeedles(entry: string): { scope: string; needles: string[] } {
+  const prefixed = entry.match(FORBIDDEN_SCOPE_PATTERN)
+  const scope = prefixed === null ? "all" : prefixed[1]!.toLowerCase()
+  const body = (prefixed === null ? entry : prefixed[2]!).trim()
+  const needles: string[] = []
+  QUOTED_TERM_PATTERN.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = QUOTED_TERM_PATTERN.exec(body)) !== null) {
+    const term = match[1]!.trim()
+    if (term !== "") needles.push(term)
+  }
+  if (needles.length > 0) return { scope, needles: [...new Set(needles)] }
+
+  const paren = body.match(/[（(]([^）)]+)[）)]/)
+  const target = paren !== null ? paren[1]! : body.replace(/^(?:任何|所有|禁止|不要|不得|严禁)/, "")
+  const parts = target
+    .split(/[、,，/;；]|与|和/)
+    .map((part) => part.trim().replace(/^(?:任何|所有|禁止|不要|不得|严禁)/, ""))
+    .filter((part) => part !== "")
+  for (const part of parts) {
+    needles.push(part)
+    const stripped = part.replace(/(?:入口|按钮|控件|页面|区域|功能|操作)$/u, "").trim()
+    if (stripped !== "" && stripped !== part) needles.push(stripped)
+  }
+  if (needles.length === 0 && body !== "") needles.push(body)
+  return { scope, needles: [...new Set(needles)] }
+}
+
+/** 页面级禁止词检索（open_page 用：只看 url/title/text，不因页面里某个按钮/字段名误拒打开）。 */
+function pageForbiddenHaystacks(state: PageState, urlOverride?: string): Record<string, string> {
+  const raw = state.raw as RawPageSnapshot
+  const url = urlOverride ?? (typeof raw.url === "string" && raw.url.trim() !== "" ? raw.url : state.snapshot.url)
+  const title = typeof raw.title === "string" && raw.title.trim() !== "" ? raw.title : state.snapshot.title
+  const notices = state.snapshot.notices.join(" ")
+  const text = `${typeof raw.text === "string" ? raw.text : ""} ${notices}`.trim()
+  const page = [url, title, text].join("\n")
+  return { url, title, text, page, all: page }
+}
+
+/** 目标级禁止词检索（click/fill/write 用：页面 + 目标按钮/字段标签）。 */
+function targetForbiddenHaystacks(
+  state: PageState,
+  extra: { readonly buttonLabel?: string; readonly fieldLabels?: readonly string[] } = {},
+): Record<string, string> {
+  const raw = state.raw as RawPageSnapshot
+  const snapshot = state.snapshot
+  // 只把**本次操作目标**的按钮/字段标签放进目标 haystack：页面里别的禁止按钮不误伤当前允许操作。
+  const buttonText = extra.buttonLabel ?? ""
+  const fieldText = (extra.fieldLabels ?? []).join(" ")
+  const notices = snapshot.notices.join(" ")
+  const text = `${typeof raw.text === "string" ? raw.text : ""} ${notices}`.trim()
+  const url = typeof raw.url === "string" && raw.url.trim() !== "" ? raw.url : snapshot.url
+  const title = typeof raw.title === "string" && raw.title.trim() !== "" ? raw.title : snapshot.title
+  const page = [url, title, text].join("\n")
+  return {
+    url,
+    title,
+    text,
+    page,
+    button: buttonText,
+    field: fieldText,
+    all: [page, buttonText, fieldText].join("\n"),
+  }
+}
+
+const FORBIDDEN_ACTION_MESSAGE = "该操作命中站点技能禁止事项，已拒绝执行；请停下并报告。"
+
+/** 返回命中的 forbidden 条目（未命中 undefined）。 */
+function matchesForbiddenRules(
+  entries: readonly string[] | undefined,
+  haystacks: Record<string, string>,
+): string | undefined {
+  if (entries === undefined || entries.length === 0) return undefined
+  for (const entry of entries) {
+    const { scope, needles } = forbiddenNeedles(entry)
+    const stack = haystacks[scope] ?? (scope === "all" ? (haystacks.all ?? "") : "")
+    for (const needle of needles) {
+      if (normalizeForMatch(needle) === "") continue
+      if (haystackMatchesNeedle(stack, needle)) return entry
+    }
+  }
+  return undefined
+}
+
+function forbiddenError(entry: string): BridgeToolError {
+  return new BridgeToolError(
+    "forbidden_action",
+    `${FORBIDDEN_ACTION_MESSAGE}（命中：${boundText(entry, 64)}）`,
+  )
+}
+
+// ---------------------------------------------------------------------------
 // 快照字段 / 写后回读匹配
 // ---------------------------------------------------------------------------
 
 function allFields(snapshot: PageSnapshot): FieldSnapshot[] {
   return snapshot.forms.flatMap((form) => form.fields)
+}
+
+/**
+ * 一条 changes 是否需要在写前真正 fill 字段（FR-009/FR-012）：
+ * - `operation === "delete"` 或 `after === null`：只作确认卡/回读的描述性 diff，**不填/不清**字段；
+ * - 仅当 `after` 是非空意图变更的字符串（与 `before` 不同，或新增时非空）才 fill。
+ */
+export function isFillChange(
+  operation: BridgeWriteOperation,
+  change: { readonly before: string | null; readonly after: string | null },
+): boolean {
+  if (operation === "delete") return false
+  if (typeof change.after !== "string") return false
+  if (change.before === null) return change.after !== ""
+  return change.after !== change.before
 }
 
 function resolveChangeField(snapshot: PageSnapshot, name: string): FieldSnapshot | undefined {
@@ -582,8 +774,11 @@ function findWriteTarget(snapshot: PageSnapshot, target: string): ButtonSnapshot
   return button.kind === "navigate" ? undefined : button
 }
 
+const BENIGN_NOTICE_PATTERN =
+  /(?:暂无|没有|无|未发现|未出现|零|0\s*(?:个|条)?)\s*(?:错误|异常|失败|问题|报错)/gi
+
 const FAILURE_NOTICE_PATTERN =
-  /(?:失败|错误|异常|出错|拒绝|无权|不允许|无法|不可|不存在|已存在|重复|校验未通过|\berror\b|\bfailed?\b|\bfailure\b|\bdenied\b|\binvalid\b|\brejected\b)/i
+  /(?:失败|出错|(?:发生|出现|系统|服务|网络|页面|数据|操作|保存|提交|删除|更新|修改|校验|验证|查询|加载|请求|输入|参数|服务器|数据库)错误|(?:发生|出现|系统|服务|网络|页面|数据|操作|保存|提交|删除|更新|修改|校验|验证|查询|加载|请求|输入|参数|服务器|数据库)异常|错误[:：]|异常[:：]|拒绝|无权|不允许|无法(?:提交|保存|删除|更新|修改|操作|继续|连接|加载|查询|获取)|不可(?:提交|保存|删除|更新|修改|操作|继续)|(?:记录|数据|用户|字段|目标|文件|页面|结果)不存在|已存在|重复|校验未通过|\berror\b|\bfailed?\b|\bfailure\b|\bdenied\b|\binvalid\b|\brejected\b)/i
 
 const SUCCESS_NOTICE_PATTERN =
   /(?:成功|已保存|已提交|已删除|已更新|已完成|已创建|已新增|已添加|\bsaved\b|\bsuccess(?:ful|fully)?\b|\bsucceeded\b|\bcreated\b|\bupdated\b|\bdeleted\b|\bcompleted\b)/i
@@ -591,7 +786,7 @@ const SUCCESS_NOTICE_PATTERN =
 const TEXT_TOKEN_SPLIT_PATTERN = /[\s,，。；;:：!！?？、|()[\]{}（）【】「」『』"'`]+/
 
 function isFailureNotice(text: string): boolean {
-  return FAILURE_NOTICE_PATTERN.test(text)
+  return FAILURE_NOTICE_PATTERN.test(text.replace(BENIGN_NOTICE_PATTERN, ""))
 }
 
 function isSuccessNotice(text: string): boolean {
@@ -1004,7 +1199,7 @@ export class BridgeTools {
     this.now = options.now ?? Date.now
     this.screenshotMaxBytes = Math.max(
       1,
-      nonNegativeMs(options.screenshotMaxBytes, snapshotMaxBytesFromEnv(this.env)),
+      nonNegativeMs(options.screenshotMaxBytes, screenshotMaxBytesFromEnv(this.env)),
     )
     this.generateSnapshotId = options.generateSnapshotId
   }
@@ -1082,6 +1277,16 @@ export class BridgeTools {
     return mergeSiteSkill(localSkill, serverSkill)
   }
 
+  /** 读/填/导航直连时解析站点技能：优先显式 system 参数，其次当前系统；带 `_site_skill` 时合并缓存。 */
+  private async resolveSkill(rawArgs: unknown, explicitSystem?: string): Promise<SiteSkillInfo | undefined> {
+    const raw = isRecord(rawArgs) ? rawArgs : {}
+    const systemFromArg = typeof raw.system === "string" ? raw.system.trim() : undefined
+    const system = explicitSystem ?? systemFromArg ?? this.currentSystem
+    if (system === undefined) return undefined
+    if (explicitSystem !== undefined || systemFromArg !== undefined) this.currentSystem = system
+    return await this.loadSiteSkill(system, raw[SITE_SKILL_ARG])
+  }
+
   /**
    * 用户活动来源（FR-016）：显式注入 provider（测试/上层）与页面级可信输入监听时间戳合并，
    * 取较近者；页面时间戳由 `PAGE_SNAPSHOT_SCRIPT` 捕获 trusted pointerdown/mousedown/keydown，
@@ -1127,12 +1332,13 @@ export class BridgeTools {
     return raw
   }
 
-  private async readPageState(): Promise<PageState> {
+  private async readPageState(focus?: string): Promise<PageState> {
     const raw = await this.readRawPage()
     let snapshot: PageSnapshot
     try {
       snapshot = buildPageSnapshot(raw, {
         env: this.env,
+        ...(focus === undefined || focus.trim() === "" ? {} : { focus }),
         ...(this.generateSnapshotId === undefined ? {} : { generateSnapshotId: this.generateSnapshotId }),
       })
     } catch (error) {
@@ -1142,6 +1348,42 @@ export class BridgeTools {
       )
     }
     return { raw, snapshot }
+  }
+
+  /**
+   * FR-015：把有界快照摘要 + 可选截图（仅在截图上限内；超限/不可用省略并标记）附到失败错误上。
+   * 仅用于 `page_mismatch` / `element_not_found`（`auth_required` 只附快照，不截认证页）。
+   */
+  private async failureWithAttachments(
+    code: "page_mismatch" | "element_not_found" | "auth_required",
+    message: string,
+    state: PageState,
+    options: { readonly screenshot?: boolean } = {},
+  ): Promise<BridgeToolError> {
+    const attachments: {
+      snapshot?: unknown
+      screenshot?: { readonly mimeType: string; readonly data: string }
+      screenshotOmitted?: boolean
+    } = { snapshot: state.snapshot }
+    if (options.screenshot !== false) {
+      try {
+        const shot = await this.driver.screenshot()
+        const mimeType = typeof shot?.mimeType === "string" ? shot.mimeType.trim().toLowerCase() : ""
+        const data = typeof shot?.data === "string" ? shot.data : ""
+        if (
+          /^image\/[a-z0-9.+-]{1,64}$/.test(mimeType) &&
+          data.trim() !== "" &&
+          Buffer.byteLength(data, "utf8") <= this.screenshotMaxBytes
+        ) {
+          attachments.screenshot = { mimeType, data }
+        } else {
+          attachments.screenshotOmitted = true
+        }
+      } catch {
+        attachments.screenshotOmitted = true
+      }
+    }
+    return new BridgeToolError(code, message, attachments)
   }
 
   private async guardPage(state: PageState, skill: SiteSkillInfo | undefined): Promise<void> {
@@ -1164,7 +1406,9 @@ export class BridgeTools {
       ...(activity === undefined ? {} : { userActivity: activity }),
       now: this.now(),
     })
-    if (auth.status === "auth_required") throw new BridgeToolError("auth_required", AUTH_REQUIRED_MESSAGE)
+    if (auth.status === "auth_required") {
+      throw await this.failureWithAttachments("auth_required", AUTH_REQUIRED_MESSAGE, state, { screenshot: false })
+    }
     if (auth.status === "user_takeover") throw new BridgeToolError("user_takeover", USER_TAKEOVER_MESSAGE)
   }
 
@@ -1184,6 +1428,15 @@ export class BridgeTools {
     }
     if (!isHttpUrl(targetUrl)) throw badInput("页面地址只允许 http/https 链接")
     targetUrl = targetUrl.trim()
+    // FR-018：禁止页面在导航前按目标 URL 预检（命中即拒绝，不触碰驱动/不导航）。
+    const preForbidden = matchesForbiddenRules(skill?.forbidden, {
+      url: targetUrl,
+      title: "",
+      text: "",
+      page: targetUrl,
+      all: targetUrl,
+    })
+    if (preForbidden !== undefined) throw forbiddenError(preForbidden)
 
     await this.ensureConnected()
     let page: PageInfo
@@ -1194,9 +1447,11 @@ export class BridgeTools {
     }
     const state = await this.readPageState()
     await this.guardPage(state, skill)
+    const pageForbidden = matchesForbiddenRules(skill?.forbidden, pageForbiddenHaystacks(state))
+    if (pageForbidden !== undefined) throw forbiddenError(pageForbidden)
     // 入口页识别：只在 open_page 校验 page_fingerprint；后续子页/回读页只做认证/接管与元素/结果校验。
     if (skill?.page_fingerprint !== undefined && !matchesPageFingerprint(skill.page_fingerprint, state)) {
-      throw new BridgeToolError("page_mismatch", PAGE_MISMATCH_MESSAGE)
+      throw await this.failureWithAttachments("page_mismatch", PAGE_MISMATCH_MESSAGE, state)
     }
     return {
       url: state.snapshot.url || page.url || targetUrl,
@@ -1206,9 +1461,9 @@ export class BridgeTools {
   }
 
   private async readPage(rawArgs: unknown): Promise<PageSnapshot> {
-    parseReadPageArgs(rawArgs)
-    const state = await this.readPageState()
-    const skill = await this.loadSiteSkill(this.currentSystem)
+    const args = parseReadPageArgs(rawArgs)
+    const skill = await this.resolveSkill(rawArgs, args.system)
+    const state = await this.readPageState(args.focus)
     await this.guardPage(state, skill)
     return state.snapshot
   }
@@ -1220,11 +1475,15 @@ export class BridgeTools {
     truncated: boolean
   }> {
     const args = parseReadTableArgs(rawArgs)
+    const skill = await this.resolveSkill(rawArgs, args.system)
     const state = await this.readPageState()
-    const skill = await this.loadSiteSkill(this.currentSystem)
     await this.guardPage(state, skill)
-    const table = state.snapshot.tables.find((item) => item.ref === args.ref)
-    if (table === undefined) throw new BridgeToolError("element_not_found", ELEMENT_NOT_FOUND_MESSAGE)
+    // 从**未裁剪的原始页面快照**取表：read_page 快照可能按上限只保留前几行甚至弹出整表，
+    // read_table 必须拿到完整 rows/rowCount 才能分页（US2 / FR-006/007/008）。
+    const table = rawTablesFromPage(state.raw).find((item) => item.ref === args.ref)
+    if (table === undefined) {
+      throw await this.failureWithAttachments("element_not_found", ELEMENT_NOT_FOUND_MESSAGE, state)
+    }
     const offset = args.offset ?? 0
     const limit = args.limit
     const end = limit === undefined ? table.rows.length : Math.min(table.rows.length, offset + limit)
@@ -1243,11 +1502,20 @@ export class BridgeTools {
     const args = parseFillFieldArgs(rawArgs)
     const ref = args.ref
     const value = args.value
+    const skill = await this.resolveSkill(rawArgs, args.system)
     const state = await this.readPageState()
-    const skill = await this.loadSiteSkill(this.currentSystem)
     await this.guardPage(state, skill)
+    const pageForbidden = matchesForbiddenRules(skill?.forbidden, pageForbiddenHaystacks(state))
+    if (pageForbidden !== undefined) throw forbiddenError(pageForbidden)
     const field = allFields(state.snapshot).find((item) => item.ref === ref)
-    if (field === undefined) throw new BridgeToolError("element_not_found", ELEMENT_NOT_FOUND_MESSAGE)
+    if (field === undefined) {
+      throw await this.failureWithAttachments("element_not_found", ELEMENT_NOT_FOUND_MESSAGE, state)
+    }
+    const targetForbidden = matchesForbiddenRules(
+      skill?.forbidden,
+      targetForbiddenHaystacks(state, { fieldLabels: [field.label, field.ref] }),
+    )
+    if (targetForbidden !== undefined) throw forbiddenError(targetForbidden)
     if (field.readonly) throw badInput("目标字段为只读，不能填写")
     try {
       await this.driver.fill(ref, value)
@@ -1260,13 +1528,20 @@ export class BridgeTools {
   private async clickNavigation(rawArgs: unknown): Promise<{ ok: true; snapshot?: PageSnapshot }> {
     const args = parseClickNavigationArgs(rawArgs)
     const ref = args.ref
+    const skill = await this.resolveSkill(rawArgs, args.system)
     const pre = await this.readPageState()
-    const skill = await this.loadSiteSkill(this.currentSystem)
     await this.guardPage(pre, skill)
+    const pageForbidden = matchesForbiddenRules(skill?.forbidden, pageForbiddenHaystacks(pre))
+    if (pageForbidden !== undefined) throw forbiddenError(pageForbidden)
     const button = pre.snapshot.buttons.find((item) => item.ref === ref)
     if (button === undefined || !isNavigationClickable(button)) {
-      throw new BridgeToolError("element_not_found", ELEMENT_NOT_FOUND_MESSAGE)
+      throw await this.failureWithAttachments("element_not_found", ELEMENT_NOT_FOUND_MESSAGE, pre)
     }
+    const targetForbidden = matchesForbiddenRules(
+      skill?.forbidden,
+      targetForbiddenHaystacks(pre, { buttonLabel: button.label }),
+    )
+    if (targetForbidden !== undefined) throw forbiddenError(targetForbidden)
     try {
       await this.driver.click(ref)
     } catch (error) {
@@ -1314,16 +1589,40 @@ export class BridgeTools {
     await this.ensureConnected()
     const pre = await this.readPageState()
     await this.guardPage(pre, skill)
+    const pageForbidden = matchesForbiddenRules(skill?.forbidden, pageForbiddenHaystacks(pre))
+    if (pageForbidden !== undefined) throw forbiddenError(pageForbidden)
 
-    if (findWriteTarget(pre.snapshot, payload.target) === undefined) {
-      throw new BridgeToolError("element_not_found", ELEMENT_NOT_FOUND_MESSAGE)
+    const targetButton = findWriteTarget(pre.snapshot, payload.target)
+    if (targetButton === undefined) {
+      throw await this.failureWithAttachments("element_not_found", ELEMENT_NOT_FOUND_MESSAGE, pre)
     }
+    // FR-023：写目标若是锚点，其解析后的 href 必须是 http(s)；file/javascript/data 等一律拒绝。
+    const rawTarget = rawButtonByRef(pre.raw, payload.target)
+    if (rawTarget !== undefined) {
+      const tag = typeof rawTarget.tag === "string" ? rawTarget.tag.trim().toLowerCase() : ""
+      const href = typeof rawTarget.href === "string" ? rawTarget.href : ""
+      if (tag === "a" && href.trim() !== "" && !resolvedAnchorIsHttp(href, pre.snapshot.url)) {
+        throw await this.failureWithAttachments("element_not_found", ELEMENT_NOT_FOUND_MESSAGE, pre)
+      }
+    }
+    const targetForbidden = matchesForbiddenRules(
+      skill?.forbidden,
+      targetForbiddenHaystacks(pre, {
+        buttonLabel: targetButton.label,
+        fieldLabels: payload.changes.map((change) => change.field),
+      }),
+    )
+    if (targetForbidden !== undefined) throw forbiddenError(targetForbidden)
     const fillPlan: { ref: string; value: string }[] = []
     for (const change of payload.changes) {
+      // delete / after:null / 无变化：仅描述性 diff（不填不清字段），也不要求字段可编辑。
+      if (!isFillChange(payload.operation, change)) continue
       const field = resolveChangeField(pre.snapshot, change.field)
-      if (field === undefined) throw new BridgeToolError("element_not_found", ELEMENT_NOT_FOUND_MESSAGE)
+      if (field === undefined) {
+        throw await this.failureWithAttachments("element_not_found", ELEMENT_NOT_FOUND_MESSAGE, pre)
+      }
       if (field.readonly) throw badInput("目标字段为只读，不能修改")
-      fillPlan.push({ ref: field.ref, value: change.after ?? "" })
+      fillPlan.push({ ref: field.ref, value: change.after as string })
     }
 
     for (const step of fillPlan) {
@@ -1352,7 +1651,7 @@ export class BridgeTools {
       await this.driver.click(payload.target)
     } catch (error) {
       if (error instanceof BrowserDriverError && error.code === "element_not_found") {
-        throw new BridgeToolError("element_not_found", ELEMENT_NOT_FOUND_MESSAGE)
+        throw await this.failureWithAttachments("element_not_found", ELEMENT_NOT_FOUND_MESSAGE, afterFill)
       }
       throw new BridgeToolError("write_failed", WRITE_FAILED_MESSAGE)
     }
@@ -1369,6 +1668,7 @@ export class BridgeTools {
     const expectedChanges: ExpectedChange[] = []
     const seenChanges = new Set<string>()
     for (const change of payload.changes) {
+      if (!isFillChange(payload.operation, change)) continue
       const after = change.after
       if (typeof after !== "string") continue
       const trimmed = after.trim()

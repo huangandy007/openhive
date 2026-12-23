@@ -164,3 +164,19 @@ describe("queueTimeoutMs（FR-026）", () => {
     }
   })
 })
+
+describe("screenshotMaxBytes（fix wave1 · 独立截图上限）", () => {
+  test("FR-002 默认 4 MiB，env 可覆盖，独立于 32KiB 快照上限；非法值回落默认", async () => {
+    const mod = await import("./browser-automation")
+    expect(mod.BROWSER_SCREENSHOT_MAX_BYTES_ENV).toBe("OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES")
+    expect(mod.DEFAULT_SCREENSHOT_MAX_BYTES).toBe(4 * 1024 * 1024)
+    expect(mod.screenshotMaxBytes({})).toBe(4 * 1024 * 1024)
+    expect(mod.screenshotMaxBytes({ OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES: "1024" })).toBe(1024)
+    expect(mod.screenshotMaxBytes({ OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES: " 2048 " })).toBe(2048)
+    for (const raw of ["", "abc", "0", "-1", "1.5", "NaN", "999999999999999999999"]) {
+      expect(mod.screenshotMaxBytes({ OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES: raw })).toBe(4 * 1024 * 1024)
+    }
+    // 快照上限保持 32768 不变。
+    expect(mod.snapshotMaxBytes({ OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES: "1024" })).toBe(32768)
+  })
+})

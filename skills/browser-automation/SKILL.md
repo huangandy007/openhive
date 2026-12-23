@@ -15,15 +15,21 @@ description: 操作已接入本机浏览器的内网业务系统时使用：先�
 1. 不知道目标系统 id：先调 `list_systems` 查看可用系统。
 2. 执行任何操作前，必须先调 `get_site_skill` 读取该系统 site skill 原文，按其入口、页面识别特征、字段语义对照、流程、禁止事项与降级策略执行；不得猜测字段或按钮。
 3. 入口页与 `page_fingerprint` 不符、找不到目标元素或流程与 site skill 冲突：立刻停下并报告。
+4. 调用 `open_page` / 写工具时必传 `system`；**`read_page` / `read_table` / `fill_field` / `click_navigation` 也请传 `system`**，中继会把该系统的 `entry_urls / page_fingerprint / auth_signals / forbidden / writes` 作为内部 `_site_skill` 下发桥（远端终端无本地技能文件时也能命中认证信号与禁止事项）。
+
+## 禁止事项的运行时执行
+- `forbidden` 条目在桥侧硬拦：`open_page`（导航前按 URL 预检 + 到达后按页面）、`click_navigation` / `fill_field` / 写工具（页面 + 目标按钮/字段标签）命中即返回 `forbidden_action`，不执行点击/填写/导航。
+- 匹配形状（站点技能文件里写）：可选前缀 `url:` / `title:` / `text:` / `button:` / `field:` / `page:` / `all:`；引号词（「」等）逐个匹配；括号列表（如 `任何认证控件（账号口令、验证码、UKey）`）按顿号/逗号拆词；普通句按 `、，,/；与和` 拆词并去掉尾部「入口/按钮/控件/页面/区域/功能/操作」后缀。任一词命中即拒。
 
 ## 工具分档
 - 只读/导航/可逆填写（直接执行，无需确认）：`open_page`、`read_page`、`read_table`、`fill_field`、`click_navigation`、`screenshot`、`list_systems`、`get_site_skill`。
-- 写操作（必须经用户写前确认卡，展示目标系统、对象、操作类型、字段 diff、变更依据；用户点「确认提交」后才执行，点「拒绝」则中止）：`submit_form`、`save_record`、`delete_record`、`click_write_button`。
+- 写操作（必须经用户写前确认卡，展示目标系统、对象、操作类型、字段 diff、变更依据；用户点「确认提交」后才执行，点「拒绝」则中止）：`submit_form`、`save_record`、`delete_record`、`click_write_button`。删除（`operation=delete`）或 `after:null` 的 changes 只是描述性 diff，不会填/清表单字段。
 - 禁止通用点击、任意 JS 或按坐标操作；不得猜测点击；`screenshot` 仅在需要人判断时偶尔使用。
 
 ## 什么时候停下
 - `auth_required`：暂停并请用户在浏览器里由本人完成登录/认证（验证码、人脸、语音、UKey），完成后告诉助手继续；不代填、不绕过、不重试。
-- `page_mismatch` / `element_not_found`：停下并报告（附快照摘要或截图），交人判断，不猜着点。
+- `page_mismatch` / `element_not_found`：停下并报告（工具结果已附有界快照摘要与截图，超上限会标记 `screenshotOmitted`），交人判断，不猜着点。
+- `forbidden_action`：操作命中 site skill `forbidden`（禁止按钮/字段/页面/URL），已拒绝执行——立刻停下并报告，不换路径重试。
 - `result_mismatch` / `write_failed`：立刻停下并报告，不自动重试写操作。
 - `user_takeover`：让出控制权并暂停，等待用户操作完成。
 - 写操作成功以回读结果为准；失败或结果不符一律不自动重试。

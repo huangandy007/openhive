@@ -20,6 +20,10 @@ export const TIMEOUT_MS = 10_000
 export const BROWSER_STATES = ["unpaired", "pairing", "offline", "ready"] as const
 export type BrowserStatusState = (typeof BROWSER_STATES)[number]
 
+/** `GET /status` 的结构化诊断码（FR-002；桥自检上报浏览器可用性）。 */
+export const BROWSER_DIAGNOSTIC_CODES = ["browser_unavailable", "browser_busy", "browser_not_found"] as const
+export type BrowserDiagnosticCode = (typeof BROWSER_DIAGNOSTIC_CODES)[number]
+
 /** `GET /status` 响应（contracts/http-api.md §1；data-model §6.1）。 */
 export type BrowserStatus =
   | { readonly enabled: false; readonly state: "unpaired" }
@@ -28,6 +32,8 @@ export type BrowserStatus =
       readonly state: BrowserStatusState
       readonly terminalName?: string
       readonly lastSeenAt?: number
+      /** 本机助手自检上报的结构化诊断（如浏览器未安装/被占用）；无则不返回。 */
+      readonly diagnostic?: BrowserDiagnosticCode
     }
 
 /** `POST /pairing-codes` 响应（contracts/http-api.md §2）。 */
@@ -108,9 +114,11 @@ const parseStatus = (data: Record<string, unknown>): BrowserStatus => {
     state: BrowserStatusState
     terminalName?: string
     lastSeenAt?: number
+    diagnostic?: BrowserDiagnosticCode
   } = { enabled: true, state }
   if (data.terminalName !== undefined) parsed.terminalName = str(data.terminalName, "terminalName")
   if (data.lastSeenAt !== undefined) parsed.lastSeenAt = num(data.lastSeenAt, "lastSeenAt")
+  if (data.diagnostic !== undefined) parsed.diagnostic = oneOf(data.diagnostic, BROWSER_DIAGNOSTIC_CODES, "diagnostic")
   return parsed
 }
 

@@ -23,6 +23,7 @@ import {
   BridgeToolError,
   RelayClient,
   backoffDelay,
+  normalizeRelayServerUrl,
   type BridgeSocket,
   type RelayClientOptions,
   type RelayTimers,
@@ -788,5 +789,110 @@ describe("断线重连与关闭（FR-020 / FR-022）", () => {
     await flush()
 
     expect(resultFrames(socket)).toEqual([])
+  })
+})
+
+describe("FR-001/FR-003/FR-022 serverUrl 协议派生与归一", () => {
+  test("FR-022 http→ws、https→wss，ws/wss 原样透传；RelayClient 按归一后地址外连", () => {
+    expect(normalizeRelayServerUrl("http://127.0.0.1:4096/openhive/browser-automation/bridge/ws")).toBe(
+      "ws://127.0.0.1:4096/openhive/browser-automation/bridge/ws",
+    )
+    expect(normalizeRelayServerUrl("https://remote.example:9443/openhive/browser-automation/bridge/ws")).toBe(
+      "wss://remote.example:9443/openhive/browser-automation/bridge/ws",
+    )
+    expect(normalizeRelayServerUrl("ws://localhost/openhive/browser-automation/bridge/ws")).toBe(
+      "ws://localhost/openhive/browser-automation/bridge/ws",
+    )
+    expect(normalizeRelayServerUrl("wss://remote.example/ws")).toBe("wss://remote.example/ws")
+
+    const sockets: FakeSocket[] = []
+    const client = new RelayClient({
+      serverUrl: "http://127.0.0.1:4096/openhive/browser-automation/bridge/ws",
+      token: TOKEN,
+      webSocketFactory: (url) => {
+        expect(url).toBe("ws://127.0.0.1:4096/openhive/browser-automation/bridge/ws")
+        const socket = new FakeSocket()
+        sockets.push(socket)
+        return socket
+      },
+    })
+    client.start()
+    expect(sockets.length).toBe(1)
+    client.stop()
+  })
+})
+
+describe("FR-002 桥自检诊断随 auth/ping 上报", () => {
+  test("FR-002 auth 帧与 ping 帧携带 diagnostics.browser；仅可用/未知时省略", async () => {
+    let 当前: "not_found" | "busy" | "available" | undefined = "not_found"
+    const harness = createClient({ diagnostics: () => (当前 === undefined ? undefined : { browser: 当前 }) })
+    harness.client.start()
+    const socket = harness.sockets.last
+    socket.open()
+    expect(socket.frames()[0]).toEqual({
+      type: "auth",
+      token: TOKEN,
+      terminalName: "办公室电脑",
+      version: BRIDGE_VERSION,
+      diagnostics: { browser: "not_found" },
+    })
+    socket.message({ type: "auth_ok", connectionId: "bcon_diag" })
+    await flush()
+
+    当前 = "busy"
+    harness.timers.advance(BRIDGE_PING_INTERVAL_MS)
+    const ping = socket.frames().find((frame) => frame.type === "ping")
+    expect(ping).toEqual({ type: "ping", ts: expect.any(Number), diagnostics: { browser: "busy" } })
+
+    当前 = undefined
+    harness.timers.advance(BRIDGE_PING_INTERVAL_MS)
+    const pings = socket.frames().filter((frame) => frame.type === "ping")
+    expect("diagnostics" in pings[pings.length - 1]!).toBe(false)
+    harness.client.stop()
+  })
+})
+
+describe("FR-015 错误帧附带快照/截图字段", () => {
+  test("FR-015 handler 抛 BridgeToolError(attachments) 时 result.error 透传 snapshot/screenshot/screenshotOmitted", async () => {
+    const snapshot = { snapshotId: "snap_1", url: "https://x", title: "t", forms: [], tables: [], buttons: [], notices: [], truncated: false, focusHint: null, bytes: 10 }
+    const harness = createClient({
+      handlers: {
+        read_page: () => {
+          throw new BridgeToolError("page_mismatch", "页面不符", {
+            snapshot,
+            screenshotOmitted: true,
+          })
+        },
+        read_table: () => {
+          throw new BridgeToolError("element_not_found", "找不到", {
+            snapshot,
+            screenshot: { mimeType: "image/png", data: "QUJD" },
+          })
+        },
+      },
+    })
+    const socket = await goOnline(harness)
+    socket.message({ type: "call", requestId: "req_1", tool: "read_page", args: {}, timeoutMs: 1000 })
+    socket.message({ type: "call", requestId: "req_2", tool: "read_table", args: {}, timeoutMs: 1000 })
+    await flush()
+    const results = socket.frames().filter((frame) => frame.type === "result")
+    expect(results[0]).toEqual({
+      type: "result",
+      requestId: "req_1",
+      ok: false,
+      error: { code: "page_mismatch", message: "页面不符", snapshot, screenshotOmitted: true },
+    })
+    expect(results[1]).toEqual({
+      type: "result",
+      requestId: "req_2",
+      ok: false,
+      error: {
+        code: "element_not_found",
+        message: "找不到",
+        snapshot,
+        screenshot: { mimeType: "image/png", data: "QUJD" },
+      },
+    })
+    harness.client.stop()
   })
 })

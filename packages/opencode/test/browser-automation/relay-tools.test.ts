@@ -825,6 +825,8 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
       entry_urls: [...parsed.skill.entry_urls],
       page_fingerprint: [...parsed.skill.page_fingerprint],
       auth_signals: [...parsed.skill.auth_signals],
+      forbidden: [...parsed.skill.forbidden],
+      writes: [...parsed.skill.writes],
     }
 
     const h = await startHarness({ env: { OPENHIVE_SYSTEM_SKILLS_ROOT: skillsRoot } })
@@ -872,5 +874,182 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
     } finally {
       console.warn = originalWarn
     }
+  })
+})
+
+describe("028 fix wave1 · 截图上限独立（FR-002/FR-008）", () => {
+  test("FR-002 中继截图只受 OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES 约束，不受 32KiB 快照上限约束", async () => {
+    const big = "A".repeat(1000)
+    const h = await startHarness({ env: { [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: "64" } })
+    const ok = await callAndRespond(h, "screenshot", { reason: "核对" }, { mimeType: "image/png", data: big })
+    expect(ok.reply.isError).toBe(false)
+    expect(ok.reply.body).toMatchObject({ ok: true, mimeType: "image/png" })
+
+    const limited = await startHarness({
+      env: {
+        [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: "64",
+        OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES: "100",
+      },
+    })
+    const tooBig = await callAndRespond(limited, "screenshot", { reason: "核对" }, { mimeType: "image/png", data: big })
+    expect(tooBig.reply.isError).toBe(true)
+    expect(tooBig.reply.body.code).toBe("snapshot_limited")
+  })
+})
+
+describe("028 fix wave1 · FR-015 中继透传失败快照/截图", () => {
+  async function failWith(
+    h: Harness,
+    tool: string,
+    error: Record<string, unknown>,
+    meta: Record<string, unknown> = metaFor(),
+  ) {
+    const before = h.transport!.calls().length
+    const pending = callTool(h.client, tool, {}, meta)
+    await waitFor(() => h.transport!.calls().length === before + 1, `${tool} 未到达桥`)
+    const call = h.transport!.calls()[before]
+    const requestId = typeof call.requestId === "string" ? call.requestId : ""
+    h.session!.receive(JSON.stringify({ type: "result", requestId, ok: false, error }))
+    return await pending
+  }
+
+  test("FR-015 page_mismatch/element_not_found 附有界快照 + 截图，保持 isError/code/message", async () => {
+    const h = await startHarness()
+    const shot = { mimeType: "image/png", data: "QUJD" }
+    const reply = await failWith(h, "read_page", {
+      code: "page_mismatch",
+      message: "页面不符",
+      snapshot: fixtureSnapshot({ snapshotId: "snap_fail_1" }),
+      screenshot: shot,
+    })
+    expect(reply.isError).toBe(true)
+    expect(reply.body.ok).toBe(false)
+    expect(reply.body.code).toBe("page_mismatch")
+    expect(reply.body.message).toBe(BROWSER_ERROR_MESSAGES.page_mismatch)
+    expect(recordOf(reply.body.snapshot).snapshotId).toBe("snap_fail_1")
+    expect(reply.body.screenshot).toEqual(shot)
+
+    const element = await failWith(h, "read_page", {
+      code: "element_not_found",
+      message: "找不到",
+      snapshot: fixtureSnapshot(),
+      screenshotOmitted: true,
+    })
+    expect(element.isError).toBe(true)
+    expect(element.body.code).toBe("element_not_found")
+    expect(element.body.screenshotOmitted).toBe(true)
+    expect("screenshot" in element.body).toBe(false)
+  })
+
+  test("FR-015 截图超上限被省略并标记；快照二次裁剪不超上限；无关错误不透传伪造附件", async () => {
+    const limit = 600
+    const h = await startHarness({
+      env: {
+        [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: String(limit),
+        OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES: "10",
+      },
+    })
+    const reply = await failWith(h, "read_page", {
+      code: "element_not_found",
+      message: "找不到",
+      snapshot: oversizedSnapshot(50),
+      screenshot: { mimeType: "image/png", data: "A".repeat(100) },
+    })
+    expect(reply.isError).toBe(true)
+    expect(reply.body.screenshot === undefined).toBe(true)
+    expect(reply.body.screenshotOmitted).toBe(true)
+    const snapshot = recordOf(reply.body.snapshot)
+    expect(snapshot.truncated).toBe(true)
+    expect(Buffer.byteLength(JSON.stringify(reply.body), "utf8")).toBeLessThanOrEqual(limit)
+
+    const unrelated = await failWith(h, "read_page", {
+      code: "bad_input",
+      message: "坏参数",
+      snapshot: fixtureSnapshot(),
+      screenshot: { mimeType: "image/png", data: "QUJD" },
+    })
+    expect(unrelated.isError).toBe(true)
+    expect(unrelated.body.code).toBe("bad_input")
+    expect("snapshot" in unrelated.body).toBe(false)
+    expect("screenshot" in unrelated.body).toBe(false)
+  })
+})
+
+describe("028 fix wave1 · 站点技能直达与 forbidden/writes 下发（FR-017/FR-018）", () => {
+  test("FR-017 read_page/read_table/fill_field/click_navigation 带 system 时下发含 forbidden/writes 的 _site_skill；非法 system → bad_input", async () => {
+    const skillsRoot = resolve(import.meta.dir, "../../../../skills")
+    const content = readFileSync(join(skillsRoot, "browser-automation", "sites", "pilot-system.md"), "utf8")
+    const parsed = parseSiteSkill(content, "pilot-system")
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    const expectedSkill = {
+      entry_urls: [...parsed.skill.entry_urls],
+      page_fingerprint: [...parsed.skill.page_fingerprint],
+      auth_signals: [...parsed.skill.auth_signals],
+      forbidden: [...parsed.skill.forbidden],
+      writes: [...parsed.skill.writes],
+    }
+    const h = await startHarness({ env: { OPENHIVE_SYSTEM_SKILLS_ROOT: skillsRoot } })
+
+    const read = await callAndRespond(h, "read_page", { system: "pilot-system" }, fixtureSnapshot())
+    expect(read.reply.isError).toBe(false)
+    expect(read.call.args).toMatchObject({ system: "pilot-system", _site_skill: expectedSkill })
+
+    const table = await callAndRespond(
+      h,
+      "read_table",
+      { ref: "table_records", system: "pilot-system" },
+      { headers: ["编号"], rows: [["1"]], rowCount: 1, truncated: false },
+    )
+    expect(table.reply.isError).toBe(false)
+    expect(table.call.args).toMatchObject({ ref: "table_records", system: "pilot-system", _site_skill: expectedSkill })
+
+    const fill = await callAndRespond(
+      h,
+      "fill_field",
+      { ref: "field_name", value: "张三", system: "pilot-system" },
+      { ok: true, ref: "field_name" },
+    )
+    expect(fill.reply.isError).toBe(false)
+    expect(fill.call.args).toMatchObject({ system: "pilot-system", _site_skill: expectedSkill })
+
+    const click = await callAndRespond(
+      h,
+      "click_navigation",
+      { ref: "btn_query", system: "pilot-system" },
+      { ok: true },
+    )
+    expect(click.reply.isError).toBe(false)
+    expect(click.call.args).toMatchObject({ ref: "btn_query", system: "pilot-system", _site_skill: expectedSkill })
+
+    // 不带 system：不下发 _site_skill。
+    const bare = await callAndRespond(h, "read_page", {}, fixtureSnapshot())
+    expect(Object.prototype.hasOwnProperty.call(bare.call.args ?? {}, "_site_skill")).toBe(false)
+
+    const before = h.transport!.calls().length
+    for (const [name, args] of [
+      ["read_page", { system: "BAD" }],
+      ["read_page", { system: "a/b" }],
+      ["fill_field", { ref: "field_name", value: "x", system: "Pilot" }],
+      ["click_navigation", { ref: "btn_query", system: "a b" }],
+      ["open_page", { system: "Bad", url: "https://pilot.example/records" }],
+      [
+        "submit_form",
+        {
+          system: "BAD",
+          object: "对象",
+          operation: "create",
+          target: "btn",
+          changes: [],
+          basis: "依据",
+          snapshotId: null,
+        },
+      ],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const reply = await callTool(h.client, name, args, metaFor())
+      expect(reply.isError).toBe(true)
+      expect(reply.body).toMatchObject({ ok: false, code: "bad_input" })
+    }
+    expect(h.transport!.calls().length).toBe(before)
   })
 })

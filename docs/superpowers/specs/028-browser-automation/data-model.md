@@ -71,7 +71,7 @@
 | `focusHint` | `string \| null` | 截断时提示聚焦的目标区域/表单 |
 | `bytes` | `number` | 序列化后字节数，`≤ OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES`（默认 32768） |
 
-- 截断规则：先保留表单字段与提示文本，再保留表格前 N 行（按剩余预算），从尾部丢弃并置 `truncated: true`；`read_table` 可单独取某张表的分页行。
+- 截断规则：先保留表单字段与提示文本，再保留表格前 N 行（按剩余预算），从尾部丢弃并置 `truncated: true`；`read_table` 可单独取某张表的分页行（**从原始未裁剪表分页**，快照裁剪丢行/弹表不影响 read_table）。`read_page` 的 `focus` 作为裁剪优先级：匹配的表单/表格排在前面优先保留，`focusHint` 指向 focus 目标。
 - 快照**不含**整页 HTML、脚本、样式、隐藏字段值；密码类字段值不返回。
 
 ### 3.2 `BrowserWritePayload`（写工具参数 & 确认卡 metadata `openhive_browser`）
@@ -97,7 +97,7 @@
 | `auth_ok` | 服务端 → 桥 | `{ type:"auth_ok", connectionId }` |
 | `ping` / `pong` | 双向 | `{ type:"ping" \| "pong", ts }` |
 | `call` | 服务端 → 桥 | `{ type:"call", requestId, tool, args, timeoutMs }` |
-| `result` | 桥 → 服务端 | `{ type:"result", requestId, ok, data?, error?: { code, message } }` |
+| `result` | 桥 → 服务端 | `{ type:"result", requestId, ok, data?, error?: { code, message, snapshot?, screenshot?, screenshotOmitted? } }`（失败附件见 data-model §3.4；FR-015） |
 | `event` | 桥 → 服务端 | `{ type:"event", event: "auth_required" \| "tab_closed", ... }`（可选诊断） |
 
 ### 3.4 错误码（工具结果 `error.code`，前后端统一）
@@ -118,6 +118,9 @@
 | `timeout` | 调用超时 | 写操作否；只读可人工重发 |
 | `browser_unavailable` | 浏览器未启动/调试端口不可用 | 否（诊断提示） |
 | `user_takeover` | 用户已接管浏览器（默认来自页面可信输入监听时间戳，或上层注入活动标记） | 否（等待用户结束） |
+| `forbidden_action` | 命中 site skill `forbidden` 禁止项（按钮/字段/页面/URL），已拒绝执行 | 否（停下报告） |
+
+- 失败附件（FR-015）：`page_mismatch` / `element_not_found` 的失败结果可带 `snapshot`（有界 `PageSnapshot`，≤ 快照上限）与 `screenshot: { mimeType, data }`（≤ `OPENHIVE_BROWSER_SCREENSHOT_MAX_BYTES`，默认 4 MiB；超限/不可用省略并置 `screenshotOmitted: true`）；`auth_required` 仅带快照摘要不带截图。中继只对这三个错误码透传附件，保持 `isError: true` 与 `code`/`message`。
 
 ## 4. 站点 skill 文件
 
@@ -136,7 +139,7 @@
 | 正文 | 字段语义对照表 + 常见操作流程 + 结构变化降级策略 |
 
 - M1 只交付试点系统一份；`list_systems` 列出可用 site skill，`get_site_skill(system)` 返回原文（只读工具）。
-- 远端桥终端可能没有本地站点技能文件：中继在派发 `open_page` / 写工具时把 `{ entry_urls, page_fingerprint, auth_signals }` 作为内部参数 `_site_skill` 下发，桥与本地技能合并后用于入口指纹/认证信号检测（不进入用户入参/审计 detail）；服务端技能缺失或非法时显式告警并按无技能继续派发（桥退回本地技能/通用启发式）。
+- 远端桥终端可能没有本地站点技能文件：中继在派发 `open_page` / 写工具以及带可选 `system` 参数的 `read_page` / `read_table` / `fill_field` / `click_navigation` 时把 `{ entry_urls, page_fingerprint, auth_signals, forbidden, writes }` 作为内部参数 `_site_skill` 下发，桥与本地技能合并缓存后用于入口指纹/认证信号/禁止项硬拦（不进入用户入参/审计 detail）；服务端技能缺失或非法时显式告警并按无技能继续派发（桥退回本地技能/通用启发式）。`forbidden` 匹配形状见 bridge-protocol §5；命中即 `forbidden_action` 且不执行动作。
 
 ## 5. 操作日志（复用 `auth.audit_event`）
 
