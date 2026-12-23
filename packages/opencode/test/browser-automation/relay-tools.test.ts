@@ -498,6 +498,111 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
     expect(Buffer.byteLength(JSON.stringify(snapshot), "utf8")).toBeLessThanOrEqual(limit)
   })
 
+  test("FR-008 桥自带超长 focusHint 被截断：整段回复 ≤ 上限且提示有界", async () => {
+    const limit = 1000
+    const hugeHint = "聚焦".repeat(2000)
+    const h = await startHarness({ env: { [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: String(limit) } })
+    const { reply } = await callAndRespond(h, "read_page", {}, fixtureSnapshot({ focusHint: hugeHint }))
+    expect(reply.isError).toBe(false)
+    expect(reply.body.ok).toBe(true)
+    expect(reply.body.truncated).toBe(true)
+    expect(typeof reply.body.focusHint).toBe("string")
+    expect(Buffer.byteLength(String(reply.body.focusHint), "utf8")).toBeLessThanOrEqual(200)
+    expect(String(reply.body.focusHint).length).toBeLessThan(hugeHint.length)
+    expect(Buffer.byteLength(reply.text, "utf8")).toBeLessThanOrEqual(limit)
+    const snapshot = stripOk(reply.body)
+    expect(Buffer.byteLength(JSON.stringify(snapshot), "utf8")).toBeLessThanOrEqual(limit)
+  })
+
+  test("FR-008 超长表单名派生 focusHint：默认提示按短上限截断，整段回复 ≤ 上限", async () => {
+    const limit = 800
+    const hugeName = "超长表单名称".repeat(600)
+    const h = await startHarness({ env: { [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: String(limit) } })
+    const snapshot = fixtureSnapshot({
+      snapshotId: "snap_huge_form_name",
+      forms: [
+        {
+          ref: "form_huge",
+          name: hugeName,
+          fields: [
+            { ref: "f_name", label: "姓名", type: "text", value: "张三", readonly: false, required: false },
+          ],
+        },
+      ],
+      tables: [],
+      focusHint: null,
+    })
+    const { reply } = await callAndRespond(h, "read_page", {}, snapshot)
+    expect(reply.isError).toBe(false)
+    expect(reply.body.truncated).toBe(true)
+    expect(typeof reply.body.focusHint).toBe("string")
+    expect(Buffer.byteLength(String(reply.body.focusHint), "utf8")).toBeLessThanOrEqual(200)
+    expect(String(reply.body.focusHint).includes(hugeName)).toBe(false)
+    expect(Buffer.byteLength(reply.text, "utf8")).toBeLessThanOrEqual(limit)
+    const trimmed = stripOk(reply.body)
+    expect(Buffer.byteLength(JSON.stringify(trimmed), "utf8")).toBeLessThanOrEqual(limit)
+  })
+
+  test("FR-008 open_page 外层 data.url/title 超长：截断并按完整包装计入总上限", async () => {
+    const limit = 1200
+    const hugeUrl = `https://pilot.example/${"a".repeat(4000)}`
+    const hugeTitle = `超长标题${"很".repeat(4000)}`
+    const h = await startHarness({ env: { [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: String(limit) } })
+    const { reply } = await callAndRespond(
+      h,
+      "open_page",
+      { system: "pilot-system" },
+      { url: hugeUrl, title: hugeTitle, snapshot: fixtureSnapshot() },
+    )
+    expect(reply.isError).toBe(false)
+    expect(reply.body.ok).toBe(true)
+    expect(typeof reply.body.url).toBe("string")
+    expect(typeof reply.body.title).toBe("string")
+    expect(Buffer.byteLength(String(reply.body.url), "utf8")).toBeLessThanOrEqual(256)
+    expect(Buffer.byteLength(String(reply.body.title), "utf8")).toBeLessThanOrEqual(128)
+    expect(Buffer.byteLength(reply.text, "utf8")).toBeLessThanOrEqual(limit)
+    const snapshot = recordOf(reply.body.snapshot)
+    expect(Buffer.byteLength(JSON.stringify(snapshot), "utf8")).toBeLessThanOrEqual(limit)
+  })
+
+  test("FR-008 click_navigation 嵌套快照：整段回复（含包装） ≤ 上限", async () => {
+    const limit = 1500
+    const h = await startHarness({ env: { [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: String(limit) } })
+    const { reply } = await callAndRespond(
+      h,
+      "click_navigation",
+      { ref: "btn_query" },
+      { ok: true, snapshot: oversizedSnapshot(200) },
+    )
+    expect(reply.isError).toBe(false)
+    expect(reply.body.ok).toBe(true)
+    expect(Buffer.byteLength(reply.text, "utf8")).toBeLessThanOrEqual(limit)
+    const snapshot = recordOf(reply.body.snapshot)
+    expect(snapshot.truncated).toBe(true)
+    expect(Buffer.byteLength(JSON.stringify(snapshot), "utf8")).toBeLessThanOrEqual(limit)
+  })
+
+  test("FR-008 密码字段值对大小写/未知类型均强制清空", async () => {
+    const h = await startHarness()
+    const snapshot = fixtureSnapshot({
+      snapshotId: "snap_password_types",
+      forms: [
+        {
+          ref: "form_pwd",
+          fields: [
+            { ref: "field_upper", label: "大写口令", type: "PASSWORD", value: "upper-secret", readonly: false, required: false },
+            { ref: "field_unknown", label: "未知字段", type: "mystery", value: "unknown-secret", readonly: false, required: false },
+          ],
+        },
+      ],
+    })
+    const { reply } = await callAndRespond(h, "read_page", {}, snapshot)
+    expect(reply.isError).toBe(false)
+    const fields = recordsOf(recordsOf(reply.body.forms)[0]?.fields)
+    expect(fields.map((field) => field.value)).toEqual(["", ""])
+    expect(fields.map((field) => field.type)).toEqual(["password", "unknown"])
+  })
+
   test("FR-014/FR-018 桥错误码原样结构化返回且不自动重试（认证停下 / 结构不符停下）", async () => {
     const h = await startHarness()
     const cases: Array<{ code: string; message: string; check: (text: string) => void }> = [

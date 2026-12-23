@@ -188,6 +188,42 @@ function scalarString(value: unknown): string {
 // 快照结构化校验与受信侧裁剪（data-model §3.1 / bridge-protocol §6）
 // ---------------------------------------------------------------------------
 
+/**
+ * 桥可控的提示/外层字段上限（字节）。
+ *
+ * 中继不能假设桥自觉把 `focusHint`、表单名、外层 `url/title` 限制在合理长度：
+ * 这些都计入 `snapshotMaxBytes` 总预算，超长时截断为短提示，绝不透传原始大字符串。
+ */
+const FOCUS_HINT_MAX_BYTES = 120
+const FOCUS_HINT_LABEL_MAX_BYTES = 32
+const DEFAULT_FOCUS_HINT_FALLBACK = "请聚焦页面目标区域后重试"
+const OPEN_PAGE_URL_MAX_BYTES = 256
+const OPEN_PAGE_TITLE_MAX_BYTES = 128
+/** 为快照本身预留的预算（外层 url/title 的分配不能把快照挤到 0）。 */
+const OPEN_PAGE_SNAPSHOT_RESERVE_BYTES = 400
+/** `{"ok":true,"snapshot":` + 结尾 `}` 的包装字节数（嵌套快照结果）。 */
+const CLICK_NAVIGATION_WRAPPER_OVERHEAD = Buffer.byteLength('{"ok":true,"snapshot":', "utf8") + 1
+const FILL_REF_MAX_BYTES = 256
+
+/** 按 UTF-8 字节上限截断文本（超出时保留前缀并加 `…`；不切断多字节字符）。 */
+function boundText(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value
+  const ellipsis = "…"
+  const ellipsisBytes = Buffer.byteLength(ellipsis, "utf8")
+  if (maxBytes <= ellipsisBytes) return ""
+  let used = 0
+  let result = ""
+  const budget = maxBytes - ellipsisBytes
+  for (const char of value) {
+    const bytes = Buffer.byteLength(char, "utf8")
+    if (used + bytes > budget) break
+    result += char
+    used += bytes
+  }
+  return `${result}${ellipsis}`
+}
+
 interface SnapshotForm {
   ref: string
   name?: string
@@ -234,14 +270,21 @@ const FIELD_TYPES: ReadonlySet<string> = new Set([
   "unknown",
 ])
 
+function fieldTypeOf(raw: unknown): string {
+  if (typeof raw !== "string") return "unknown"
+  const normalized = raw.trim().toLowerCase()
+  return FIELD_TYPES.has(normalized) ? normalized : "unknown"
+}
+
 function sanitizeField(raw: Record<string, unknown>): Record<string, unknown> {
-  const type = typeof raw.type === "string" && FIELD_TYPES.has(raw.type) ? raw.type : "unknown"
+  const type = fieldTypeOf(raw.type)
+  // 密码类字段值恒为空串（data-model §3.1）：未知类型也可能是密码框，一律清空，不依赖桥自觉。
+  const clearValue = type === "password" || type === "unknown"
   return {
     ref: stringOf(raw.ref),
     label: stringOf(raw.label),
     type,
-    // 密码类字段值恒为空串（data-model §3.1）：中继再兜一层，不依赖桥自觉。
-    value: type === "password" ? "" : scalarString(raw.value),
+    value: clearValue ? "" : scalarString(raw.value),
     readonly: raw.readonly === true,
     required: raw.required === true,
   }
@@ -291,7 +334,9 @@ function sanitizeSnapshot(raw: unknown): Snapshot {
     typeof raw.snapshotId === "string" && raw.snapshotId.trim() !== ""
       ? raw.snapshotId
       : `snap_${randomBytes(8).toString("hex")}`
-  const focusHint = typeof raw.focusHint === "string" && raw.focusHint.trim() !== "" ? raw.focusHint : null
+  const rawFocusHint = typeof raw.focusHint === "string" ? raw.focusHint : ""
+  const focusHint = rawFocusHint.trim() !== "" ? boundText(rawFocusHint, FOCUS_HINT_MAX_BYTES) : null
+  const focusHintTruncated = rawFocusHint.trim() !== "" && Buffer.byteLength(rawFocusHint, "utf8") > FOCUS_HINT_MAX_BYTES
   return {
     snapshotId,
     url: stringOf(raw.url),
@@ -300,7 +345,8 @@ function sanitizeSnapshot(raw: unknown): Snapshot {
     tables,
     buttons,
     notices,
-    truncated: raw.truncated === true,
+    // 截断 focusHint 也属于裁剪（快照原本超限），据实置 truncated。
+    truncated: raw.truncated === true || focusHintTruncated,
     focusHint,
     bytes: 0,
   }
@@ -335,16 +381,18 @@ function snapshotFits(snapshot: Snapshot, maxBytes: number, wrapperOverhead: num
 function defaultFocusHint(snapshot: Snapshot): string {
   const form = snapshot.forms[0]
   if (form !== undefined) {
-    const label = form.name !== undefined && form.name.trim() !== "" ? form.name : form.ref !== "" ? form.ref : "表单"
-    return `请聚焦表单「${label}」查看字段`
+    const rawLabel = form.name !== undefined && form.name.trim() !== "" ? form.name : form.ref
+    const label = boundText(rawLabel, FOCUS_HINT_LABEL_MAX_BYTES).trim()
+    return boundText(`请聚焦表单「${label !== "" ? label : "表单"}」查看字段`, FOCUS_HINT_MAX_BYTES)
   }
   const table = snapshot.tables[0]
   if (table !== undefined) {
-    const label =
-      table.caption !== undefined && table.caption.trim() !== "" ? table.caption : table.ref !== "" ? table.ref : "表格"
-    return `请聚焦表格「${label}」并用 read_table 分页读取`
+    const rawLabel =
+      table.caption !== undefined && table.caption.trim() !== "" ? table.caption : table.ref
+    const label = boundText(rawLabel, FOCUS_HINT_LABEL_MAX_BYTES).trim()
+    return boundText(`请聚焦表格「${label !== "" ? label : "表格"}」并用 read_table 分页读取`, FOCUS_HINT_MAX_BYTES)
   }
-  return "请聚焦页面目标区域后重试"
+  return DEFAULT_FOCUS_HINT_FALLBACK
 }
 
 /**
@@ -422,6 +470,11 @@ function trimSnapshot(raw: unknown, maxBytes: number, wrapperOverhead: number): 
       snapshot.snapshotId = ""
       continue
     }
+    if (snapshot.focusHint !== null && snapshot.focusHint !== DEFAULT_FOCUS_HINT_FALLBACK) {
+      // 极端小上限下最后兜底：提示退回最短固定文案，保证总字节数仍 ≤ 上限。
+      snapshot.focusHint = DEFAULT_FOCUS_HINT_FALLBACK
+      continue
+    }
     break
   }
 
@@ -466,6 +519,13 @@ function failureResult(code: BrowserMcpErrorCode, message?: string): CallToolRes
 
 function textResult(result: Record<string, unknown>): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(result) }] }
+}
+
+function textContentOf(result: CallToolResult): string | undefined {
+  for (const item of result.content) {
+    if (item.type === "text") return item.text
+  }
+  return undefined
 }
 
 function assertOnlyKeys(raw: Record<string, unknown>, allowed: readonly string[]): void {
@@ -547,6 +607,27 @@ function normalizeArgs(tool: ReadFillMcpTool, rawArgs: unknown): Record<string, 
 /** `{ ok: true, ...snapshot }` 相对 `snapshot` 多出的固定前缀字节数（`"ok":true,`）。 */
 const READ_PAGE_WRAPPER_OVERHEAD = Buffer.byteLength('"ok":true,', "utf8")
 
+/** open_page 外层 url/title 的字节预算：按总上限分配，给快照留固定余量。 */
+function openPageOuterFieldCaps(maxBytes: number): { urlBytes: number; titleBytes: number } {
+  const available = Math.max(0, maxBytes - OPEN_PAGE_SNAPSHOT_RESERVE_BYTES)
+  return {
+    urlBytes: Math.min(OPEN_PAGE_URL_MAX_BYTES, Math.floor(available * 0.6)),
+    titleBytes: Math.min(OPEN_PAGE_TITLE_MAX_BYTES, Math.floor(available * 0.4)),
+  }
+}
+
+/** open_page 结果包装（`{"ok":true,"url":…,"title":…,"snapshot":` + 结尾 `}`）的精确字节开销。 */
+function openPageWrapperOverhead(url: string, title: string): number {
+  const prefix = `{"ok":true,"url":${JSON.stringify(url)},"title":${JSON.stringify(title)},"snapshot":`
+  return Buffer.byteLength(prefix, "utf8") + 1
+}
+
+function pickOuterText(primary: unknown, fallback: unknown): string {
+  if (typeof primary === "string" && primary.trim() !== "") return primary
+  if (typeof fallback === "string") return fallback
+  return ""
+}
+
 function buildSuccessResult(
   tool: ReadFillMcpTool,
   data: unknown,
@@ -557,9 +638,11 @@ function buildSuccessResult(
     case "open_page": {
       if (!isRecord(data)) throw new BrowserToolFailure("browser_unavailable", "本机助手返回的打开页面结果格式无效")
       if (!isRecord(data.snapshot)) throw new BrowserToolFailure("browser_unavailable", "本机助手未返回页面快照")
-      const snapshot = trimSnapshot(data.snapshot, maxBytes, 0)
-      const url = typeof data.url === "string" && data.url !== "" ? data.url : snapshot.url
-      const title = typeof data.title === "string" && data.title !== "" ? data.title : snapshot.title
+      // 外层 url/title 也是桥可控字段：先按总上限分配并截断，再把精确包装开销交给快照裁剪。
+      const caps = openPageOuterFieldCaps(maxBytes)
+      const url = boundText(pickOuterText(data.url, data.snapshot.url), caps.urlBytes)
+      const title = boundText(pickOuterText(data.title, data.snapshot.title), caps.titleBytes)
+      const snapshot = trimSnapshot(data.snapshot, maxBytes, openPageWrapperOverhead(url, title))
       return textResult({ ok: true, url, title, snapshot })
     }
     case "read_page": {
@@ -571,15 +654,40 @@ function buildSuccessResult(
         throw new BrowserToolFailure("browser_unavailable", "本机助手返回的表格结果格式无效")
       }
       const headers = data.headers.map(scalarString)
-      const rows = data.rows.map((row) => (Array.isArray(row) ? row.map(scalarString) : []))
+      const allRows = data.rows.map((row) => (Array.isArray(row) ? row.map(scalarString) : []))
       const rowCount =
         typeof data.rowCount === "number" && Number.isFinite(data.rowCount) && data.rowCount >= 0
           ? Math.floor(data.rowCount)
-          : rows.length
-      return textResult({ ok: true, headers, rows, rowCount, truncated: data.truncated === true })
+          : allRows.length
+      let truncated = data.truncated === true
+      const serializedBytes = (rows: string[][]) =>
+        Buffer.byteLength(JSON.stringify({ ok: true, headers, rows, rowCount, truncated }), "utf8")
+      let rows = allRows
+      if (serializedBytes(rows) > maxBytes) {
+        truncated = true
+        let best = 0
+        let low = 0
+        let high = allRows.length - 1
+        while (low <= high) {
+          const mid = Math.floor((low + high) / 2)
+          if (serializedBytes(allRows.slice(0, mid)) <= maxBytes) {
+            best = mid
+            low = mid + 1
+          } else {
+            high = mid - 1
+          }
+        }
+        rows = allRows.slice(0, best)
+        if (serializedBytes(rows) > maxBytes) {
+          throw new BrowserToolFailure("snapshot_limited", "表格结果超过大小上限，请缩小 limit 后重试。")
+        }
+      }
+      return textResult({ ok: true, headers, rows, rowCount, truncated })
     }
     case "fill_field": {
-      const ref = isRecord(data) && typeof data.ref === "string" && data.ref !== "" ? data.ref : stringOf(args.ref)
+      const rawRef = isRecord(data) && typeof data.ref === "string" && data.ref !== "" ? data.ref : stringOf(args.ref)
+      const baseBytes = Buffer.byteLength(JSON.stringify({ ok: true, ref: "" }), "utf8")
+      const ref = boundText(rawRef, Math.min(FILL_REF_MAX_BYTES, Math.max(0, maxBytes - baseBytes)))
       return textResult({ ok: true, ref })
     }
     case "click_navigation": {
@@ -588,14 +696,14 @@ function buildSuccessResult(
       }
       const record = isRecord(data) ? data : {}
       if (record.snapshot === undefined || record.snapshot === null) return textResult({ ok: true })
-      const snapshot = trimSnapshot(record.snapshot, maxBytes, 0)
+      const snapshot = trimSnapshot(record.snapshot, maxBytes, CLICK_NAVIGATION_WRAPPER_OVERHEAD)
       return textResult({ ok: true, snapshot })
     }
     case "screenshot": {
       if (!isRecord(data)) throw new BrowserToolFailure("browser_unavailable", "本机助手返回的截图结果格式无效")
-      const mimeType = typeof data.mimeType === "string" ? data.mimeType : ""
+      const mimeType = typeof data.mimeType === "string" ? data.mimeType.trim().toLowerCase() : ""
       const imageData = typeof data.data === "string" ? data.data : ""
-      if (!mimeType.startsWith("image/") || imageData.trim() === "") {
+      if (!/^image\/[a-z0-9.+-]{1,64}$/.test(mimeType) || imageData.trim() === "") {
         throw new BrowserToolFailure("browser_unavailable", "本机助手未返回有效的截图数据")
       }
       if (Buffer.byteLength(imageData, "utf8") > maxBytes) {
@@ -697,7 +805,16 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
       })
       if (!outcome.ok) return failureResult(outcome.code, outcome.message)
 
-      return buildSuccessResult(toolName, outcome.data, args, snapshotMaxBytes(env))
+      const maxBytes = snapshotMaxBytes(env)
+      const result = buildSuccessResult(toolName, outcome.data, args, maxBytes)
+      // 受信侧最后一道总字节闸：任何读/填文本结果（含包装与外层字段）都不得突破快照上限。
+      if (toolName !== "screenshot") {
+        const text = textContentOf(result)
+        if (text !== undefined && Buffer.byteLength(text, "utf8") > maxBytes) {
+          return failureResult("snapshot_limited", "结果超过大小上限，请缩小范围后重试。")
+        }
+      }
+      return result
     } catch (error) {
       if (error instanceof BrowserToolFailure) return failureResult(error.code, error.message)
       return failureResult("browser_unavailable", "浏览器中继工具执行失败")

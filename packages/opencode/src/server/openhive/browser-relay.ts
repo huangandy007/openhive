@@ -632,6 +632,7 @@ export class BrowserCallDispatcher {
       this.pending.set(requestId, pending)
       this.activeByUser.set(request.userId, pending)
       timer = setTimeout(() => pending.resolve(browserFailure("timeout")), timeoutMs)
+      unref(timer)
 
       const sent = connection.send({
         type: "call",
