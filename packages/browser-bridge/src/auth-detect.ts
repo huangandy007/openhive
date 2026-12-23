@@ -199,6 +199,13 @@ const UKEY_PATTERNS: readonly RegExp[] = [
 
 const LOGIN_URL_PATTERN = /(?:^|[/?#&=_.-])(?:login|log-in|logon|signin|sign-in|sign_in|passport|sso|auth)(?:[/?#&=_.-]|$)/i
 
+/**
+ * 已登录/会话状态文本（不是登录页）：整页 innerText 经常含「当前登录用户 / 最后登录时间 /
+ * 登录状态：已登录」等；标题与按钮判定必须先排除这些上下文，避免把正常业务页误判成登录页。
+ */
+const LOGIN_STATUS_PATTERN =
+  /已登录|登录状态|当前登录|登录用户|登录人|登录时间|登录ip|登录次数|登录日志|登录记录|登录历史|最后登录|退出登录|注销登录/i
+
 const LOGIN_TEXT_PATTERNS: readonly RegExp[] = [
   /请(?:先)?登录/,
   /请重新登录/,
@@ -218,7 +225,6 @@ const LOGIN_TEXT_PATTERNS: readonly RegExp[] = [
   /请输入账号/,
   /请输入密码/,
   /忘记密码/,
-  /(?<!退出|注销|登录)(?:登录|登陆)(?!日志|记录|历史)/,
   /\bsign\s*in\b/i,
   /\blog\s*in\b/i,
   /\blogon\b/i,
@@ -237,6 +243,7 @@ function matchPatterns(text: string, patterns: readonly RegExp[]): string[] {
 
 function hasLoginTitle(title: string): boolean {
   if (title === "") return false
+  if (LOGIN_STATUS_PATTERN.test(title)) return false
   if (/日志|记录|历史/.test(title)) return false
   return /登录|登陆|\blog\s*in\b|\bsign\s*in\b|统一身份认证|统一认证|单点登录|\bsso\b/i.test(title)
 }
@@ -245,6 +252,7 @@ function isLoginButtonLabel(label: string): boolean {
   const compact = normalizeForMatch(label)
   if (compact === "") return false
   if (/退出|注销|logout|signout/.test(compact)) return false
+  if (LOGIN_STATUS_PATTERN.test(compact)) return false
   return LOGIN_BUTTON_PATTERN.test(compact)
 }
 

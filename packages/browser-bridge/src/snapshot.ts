@@ -318,6 +318,8 @@ const WRITE_BUTTON_KEYWORDS = [
   "upload",
   "import",
   "reset",
+  "backup",
+  "restore",
 ] as const
 
 const NAVIGATE_BUTTON_KEYWORDS = [
@@ -331,21 +333,53 @@ const NAVIGATE_BUTTON_KEYWORDS = [
   "查看",
   "详情",
   "预览",
+  "查询",
+  "搜索",
+  "筛选",
+  "检索",
+  "刷新",
+  "next page",
+  "previous page",
+  "prev page",
+  "first page",
+  "last page",
+  "back to list",
+  "go back",
   "next",
   "previous",
   "prev",
   "back",
   "view",
   "detail",
-  "page",
+  "details",
 ] as const
+
+const ASCII_KEYWORD = /^[a-z0-9 ]+$/
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+/**
+ * 关键词匹配：中文按紧凑子串；英文按 ASCII 词边界（`Backup` 不命中 `back`、
+ * `Review` 不命中 `view`、`Page Setup` 不命中已移除的裸 `page`）。
+ */
+function matchesButtonKeyword(label: string, compact: string, keyword: string): boolean {
+  if (!ASCII_KEYWORD.test(keyword)) return compact.includes(keyword)
+  const body = keyword
+    .trim()
+    .split(/\s+/)
+    .map((part) => escapeRegExp(part))
+    .join("\\s+")
+  return new RegExp(`(?:^|[^a-z0-9])${body}(?:[^a-z0-9]|$)`, "i").test(label)
+}
 
 /** 判断按钮种类；写关键词优先于导航关键词，`unknown` 不得被标成 `navigate`。 */
 export function classifyButtonKind(raw: Pick<RawButtonSnapshot, "label" | "tag" | "href" | "type" | "kind">): ButtonKind {
   const label = collapse(raw.label ?? "").toLowerCase()
   const compact = label.replace(/\s+/g, "")
-  if (WRITE_BUTTON_KEYWORDS.some((keyword) => compact.includes(keyword))) return "write"
-  if (NAVIGATE_BUTTON_KEYWORDS.some((keyword) => compact.includes(keyword))) return "navigate"
+  if (WRITE_BUTTON_KEYWORDS.some((keyword) => matchesButtonKeyword(label, compact, keyword))) return "write"
+  if (NAVIGATE_BUTTON_KEYWORDS.some((keyword) => matchesButtonKeyword(label, compact, keyword))) return "navigate"
 
   const tag = (raw.tag ?? "").trim().toLowerCase()
   const href = (raw.href ?? "").trim()

@@ -1,5 +1,5 @@
 /**
- * T016 · 页面结构化快照、裁剪与驱动接口（FR-006 / FR-008 / FR-014 / FR-015）。
+ * T016 · 页面结构化快照、裁剪与驱动接口（FR-006 / FR-008 / FR-015：找不到元素停下）。
  *
  * 纯逻辑用例：fixture HTML / stub eval，不启动真实浏览器、不触网、不使用真实计时等待。
  * - FR-006：结构化抽取表单/表格/按钮/提示；按钮 navigate|write|unknown，unknown 不可走 click_navigation；
@@ -11,6 +11,7 @@ import { describe, expect, test } from "bun:test"
 import {
   AttachCdpDriver,
   BrowserDriverError,
+  ELEMENT_NOT_FOUND_MESSAGE,
   OwnedBrowserDriver,
   createBrowserDriver,
   selectBrowserDriver,
@@ -319,6 +320,31 @@ describe("T016 snapshot · FR-008 密码清空与快照护栏", () => {
     expect(snapshotMaxBytesFromEnv({ [BROWSER_SNAPSHOT_MAX_BYTES_ENV]: "-10" })).toBe(DEFAULT_SNAPSHOT_MAX_BYTES)
   })
 
+  test("FR-006 按钮关键词按词边界/上下文分类：Backup 不误判 navigate，Page Setup/Review 不误判，常见只读动作可导航", () => {
+    const html = `<html><head><title>按钮</title></head><body>
+      <button>Backup</button>
+      <button>Page Setup</button>
+      <button>Review</button>
+      <button>Next Page</button>
+      <button>查询</button>
+      <button>搜索</button>
+      <button>筛选</button>
+      <button>重置</button>
+      <button>保存查询</button>
+    </body></html>`
+    const snapshot = extractSnapshotFromHtml(html)
+    const kindOf = (label: string) => snapshot.buttons.find((button) => button.label === label)?.kind
+    expect(kindOf("Backup")).toBe("write")
+    expect(kindOf("Page Setup")).toBe("unknown")
+    expect(kindOf("Review")).toBe("unknown")
+    expect(kindOf("Next Page")).toBe("navigate")
+    expect(kindOf("查询")).toBe("navigate")
+    expect(kindOf("搜索")).toBe("navigate")
+    expect(kindOf("筛选")).toBe("navigate")
+    expect(kindOf("重置")).toBe("write")
+    expect(kindOf("保存查询")).toBe("write")
+  })
+
   test("FR-006 页面抽取脚本可注入：parseFixtureHtml 产出原始结构且不含脚本/样式文本", () => {
     const raw = parseFixtureHtml(
       `<html><head><title>原始</title><script>const SECRET_SCRIPT = 1</script></head>
@@ -356,6 +382,10 @@ function expressionOf(message: Record<string, unknown> | undefined): string {
 
 function errorCodeOf(error: unknown): string | null {
   return error instanceof BrowserDriverError ? error.code : null
+}
+
+function errorMessageOf(error: unknown): string | null {
+  return error instanceof BrowserDriverError ? error.message : null
 }
 
 function createFakeCdp(options: FakeCdpOptions = {}) {
@@ -616,6 +646,68 @@ describe("T016 cdp · 驱动接口切换与门控", () => {
     expect(navigateFrame?.sessionId).toBe("session-1")
 
     expect(await driver.screenshot()).toEqual({ mimeType: "image/png", data: "BASE64_PNG" })
+    await driver.close()
+  })
+
+  test("FR-015 click/fill 找不到 ref 或空 ref 返回 element_not_found 并停止", async () => {
+    const cdp = createFakeCdp({
+      onCommand: (message) => {
+        if (message.method === "Runtime.evaluate") return { result: { type: "boolean", value: false } }
+        return undefined
+      },
+    })
+    const driver = new OwnedBrowserDriver({
+      finder: () => "C:/Edge/msedge.exe",
+      spawn: () => ({ pid: 8, kill: () => {} }),
+      fetch: okFetch,
+      socketFactory: cdp.socketFactory,
+      profileDir: "C:/tmp/p",
+      now: () => 0,
+      sleep: async () => {},
+    })
+    await driver.connect()
+    const evaluateCount = () => cdp.sent.filter((message) => message.method === "Runtime.evaluate").length
+    const expectElementNotFound = (caught: unknown) => {
+      expect(caught instanceof BrowserDriverError).toBe(true)
+      expect(errorCodeOf(caught)).toBe("element_not_found")
+      expect(errorMessageOf(caught)).toBe(ELEMENT_NOT_FOUND_MESSAGE)
+    }
+
+    let caught: unknown
+    try {
+      await driver.click("button_missing")
+    } catch (error) {
+      caught = error
+    }
+    expectElementNotFound(caught)
+    expect(evaluateCount()).toBe(1)
+
+    caught = undefined
+    try {
+      await driver.fill("field_missing", "值")
+    } catch (error) {
+      caught = error
+    }
+    expectElementNotFound(caught)
+    expect(evaluateCount()).toBe(2)
+
+    caught = undefined
+    try {
+      await driver.click("   ")
+    } catch (error) {
+      caught = error
+    }
+    expectElementNotFound(caught)
+    expect(evaluateCount()).toBe(2)
+
+    caught = undefined
+    try {
+      await driver.fill("", "值")
+    } catch (error) {
+      caught = error
+    }
+    expectElementNotFound(caught)
+    expect(evaluateCount()).toBe(2)
     await driver.close()
   })
 

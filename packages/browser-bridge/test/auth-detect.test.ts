@@ -1,5 +1,5 @@
 /**
- * T016 · 认证/接管检测（FR-014 / FR-015 / FR-016）。
+ * T016 · 认证/接管检测（FR-014 / FR-016；FR-015「结构不符/找不到元素停下」由驱动用例覆盖）。
  *
  * 纯逻辑用例：fixture HTML / 结构化快照 / site skill `auth_signals`。
  * 只做识别与暂停信号，不填表、不提交、不绕过任何认证；命中后返回固定错误码与固定中文提示。
@@ -62,6 +62,48 @@ describe("T016 auth-detect · FR-014 登录/认证页识别", () => {
     expect(result.code === null).toBe(true)
     expect(result.message === null).toBe(true)
     expect(result.matched.length).toBe(0)
+  })
+
+  test("FR-014 已登录业务页的状态文本不误判为登录页（当前登录用户/最后登录时间/已登录/登录状态）", () => {
+    const cases: AuthDetectionInput[] = [
+      { text: "当前登录用户：张三" },
+      { text: "最后登录时间：2026-01-01" },
+      { text: "已登录" },
+      { text: "登录状态：已登录" },
+      { title: "当前登录用户：张三" },
+      { title: "最后登录时间" },
+      { title: "已登录" },
+      {
+        html: `<html><head><title>工作台</title></head><body>
+          <p>当前登录用户：张三</p>
+          <p>最后登录时间：2026-01-01</p>
+          <p>登录状态：已登录</p>
+          <a href="/logout">退出登录</a>
+        </body></html>`,
+        url: "https://example.test/home",
+      },
+    ]
+    for (const input of cases) {
+      const result = detectAuth(input)
+      expect(result.status).toBe("ok")
+      expect(result.code === null).toBe(true)
+      expect(result.matched.length).toBe(0)
+    }
+  })
+
+  test("FR-014 登录表单上下文（用户名 + 登录按钮，无密码框）仍判定 login", () => {
+    const html = `<html><head><title>系统入口</title></head><body>
+      <form>
+        <label for="u">用户名</label><input id="u" name="username">
+        <button type="submit">登录</button>
+      </form>
+    </body></html>`
+    const result = detectAuth({ html, url: "https://example.test/entry" })
+    expect(result.status).toBe("auth_required")
+    expect(result.code).toBe("auth_required")
+    expect(result.kind).toBe("login")
+    expect(result.message).toBe(AUTH_REQUIRED_MESSAGE)
+    expect(result.matched.some((item) => item.startsWith("login:"))).toBe(true)
   })
 
   test("FR-014 验证码页：图形/滑块/人机验证特征判定 captcha", () => {
