@@ -16,6 +16,8 @@ export interface MemoryAlertBandProps {
   readonly onOpen?: () => void
   /** 同横带前置入口（案件提醒），由调用方嵌入。 */
   readonly 前置?: JSX.Element
+  /** 【保留的定制 · 同步上游时不要丢】（028）横带最右端的紧凑连接状态入口（浏览器连接）。 */
+  readonly 后置?: JSX.Element
 }
 
 export function MemoryAlertBand(props: MemoryAlertBandProps): JSX.Element {
@@ -26,6 +28,7 @@ export function MemoryAlertBand(props: MemoryAlertBandProps): JSX.Element {
     >
       <Show when={props.前置}>{(前置) => 前置()}</Show>
       <MemoryAlertEntryConnected api={props.api} onOpen={props.onOpen} />
+      <Show when={props.后置}>{(后置) => 后置()}</Show>
     </div>
   )
 }

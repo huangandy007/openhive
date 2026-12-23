@@ -168,3 +168,11 @@
 - 主要实现：`packages/auth`（常量/迁移 0052/绑定存储/审计扩展/内建 MCP 名单）、`packages/core`（askTools/保留 skill 名）、`packages/opencode`（身份会话 meta/写门禁/配对与 WS 路由/中继 MCP 与配置/队列 broker/指标审计/站点技能）、`packages/browser-bridge`（新包：配对/中继客户端/CDP/快照/认证检测/工具执行/自启）、`packages/app`（接入引导卡/写前确认卡/权限 dock 适配）、`skills/browser-automation`（SKILL + 试点 site skill）。
 - 评审与修复：T001–T018 逐任务 TDD + 任务评审；最终全分支评审 8 项发现修复；独立代码评审批次 Critical 4 / Important 多项经 Wave1（`8710869adb`）、Wave2（`1cea47d24a`）、回归修复（`ab51a3acdb`）闭环；受影响自动化测试、FR 覆盖校验与 typecheck 全绿。
 - 未验缺口：真实内网试点系统/真实终端 Chromium CDP/真实强认证/真实模型端点/真实 exe 下载运行与 Windows 重启自启/真实多副本 PG NOTIFY/真栈 E2E 与真实右栏视觉；详见 §5 缺口表。
+
+
+## 8. 连接体验改版（2026-12-23）
+
+- 右栏提醒横带最右端改为紧凑「● 连接 / ● 已连接」状态入口（绿点=就绪、黄点=未接入/配对中/离线/异常），点击展开小浮层（就绪展示终端名与后台运行提示；未就绪内嵌下载/配对/自检引导与诊断重试）；移除占右栏正文的大引导卡（`BrowserOnboardingDock` 下线）。
+- 配对后自动轮询（配对中 2s、普通/就绪按间隔）；状态请求瞬时失败改为退避重试，不再永久停在「配对中/失败」；就绪时 Toast「本机浏览器已连接」。
+- 本机助手构建加 `--windows-hide-console`（PE Subsystem=2 GUI），双击/开机自启无黑色控制台窗口。
+- 修复真栈调试发现的 9222 被非调试浏览器占用导致 `browser_unavailable`：新增 `OPENHIVE_BRIDGE_DRIVER=attach|owned`、`OPENHIVE_BRIDGE_CDP_PORT`、`OPENHIVE_BRIDGE_BROWSER_EXEC`（提交 `4a148714e5`）。

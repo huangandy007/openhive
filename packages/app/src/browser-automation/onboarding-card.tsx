@@ -180,8 +180,23 @@ export function BrowserOnboardingCard(props: BrowserOnboardingCardProps = {}): J
 
   let 已卸载 = false
   let 状态序号 = 0
+  let 连续失败 = 0
   let 轮询定时: ReturnType<typeof setTimeout> | undefined
   let 超时定时: ReturnType<typeof setTimeout> | undefined
+
+  /** 配对中（本地已生成配对码，或服务端 state=pairing）用更短间隔，尽快自动切到就绪。 */
+  const 配对轮询间隔 = () => Math.min(轮询间隔(), 2_000)
+
+  const 下次轮询延时 = () => {
+    if (连续失败 > 0) return Math.min(轮询间隔() * 2 ** Math.min(连续失败 - 1, 3), 30_000)
+    const 当前 = 状态()
+    if (当前 !== undefined && 当前.enabled && 当前.state === "ready" && 当前.diagnostic === undefined) {
+      return 就绪轮询间隔()
+    }
+    if (当前 !== undefined && 当前.enabled && 当前.state === "pairing") return 配对轮询间隔()
+    if (配对() !== undefined) return 配对轮询间隔()
+    return 轮询间隔()
+  }
 
   const 停止轮询 = () => {
     if (轮询定时 !== undefined) {
@@ -257,13 +272,13 @@ export function BrowserOnboardingCard(props: BrowserOnboardingCardProps = {}): J
   function 安排轮询() {
     if (已卸载 || 轮询定时 !== undefined) return
     const 当前 = 状态()
-    if (当前 === undefined || !当前.enabled) return
-    // 就绪（隐藏）后按低频继续轮询，桥掉线时能重新显示引导卡；其余可见态用普通间隔。
-    const 延时 = 当前.state === "ready" && 当前.diagnostic === undefined ? 就绪轮询间隔() : 轮询间隔()
+    if (当前 !== undefined && !当前.enabled) return
+    // 初始状态未拿到（例如首查瞬时失败）但有本地配对或失败退避时仍要继续轮询。
+    if (当前 === undefined && 配对() === undefined && 连续失败 === 0) return
     轮询定时 = setTimeout(() => {
       轮询定时 = undefined
       void 刷新状态(false)
-    }, 延时)
+    }, 下次轮询延时())
   }
 
   const 应用状态 = (下一个: BrowserStatus) => {
@@ -331,9 +346,12 @@ export function BrowserOnboardingCard(props: BrowserOnboardingCardProps = {}): J
     if (回包.kind !== "ok") {
       const 映射 = 回包.kind === "rejected" ? 诊断来自代码(回包.code) : undefined
       const 诊断 = 映射 ?? (状态() === undefined ? "statusFailed" : "checkFailed")
+      连续失败 += 1
       set失败({ diagnostic: 诊断, retry: "check" })
+      安排轮询()
       return
     }
+    连续失败 = 0
     应用状态(回包.value)
   }
 

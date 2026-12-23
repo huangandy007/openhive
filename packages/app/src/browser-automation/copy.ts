@@ -26,8 +26,8 @@ export const BROWSER_COPY = {
   },
   hints: {
     unpaired: "本机浏览器尚未接入：点「下载本机助手」，下载后双击运行即可开始配对",
-    pairing: "下载后双击运行本机助手，完成配对；再点「检查」完成自检",
-    pairingNoCode: "请在本机运行已下载的本机助手完成配对；再点「检查」完成自检",
+    pairing: "下载后双击运行本机助手，会自动完成配对（无需输入配对码）",
+    pairingNoCode: "请在本机运行已下载的本机助手，会自动完成配对（无需输入配对码）",
     offline: (terminalName?: string) =>
       terminalName !== undefined && terminalName.trim().length > 0
         ? `上次连接的电脑「${terminalName.trim()}」当前离线，请在本机重新运行本机助手`
@@ -86,4 +86,20 @@ export const BROWSER_API_COPY = {
   badResponse: "服务返回的数据格式不对",
   unauthorized: "登录状态已失效，请重新登录",
   requestFailed: "请求失败，请稍后重试",
+} as const
+
+/** 紧凑连接状态入口（绿/黄点 + 小浮层）的固定中文短语。 */
+export const BROWSER_CONNECTION_COPY = {
+  trigger: {
+    connect: "连接",
+    connected: "已连接",
+  },
+  readyTitle: "本机浏览器已连接",
+  readyHint: "本机助手在后台运行，无需保持窗口。",
+  terminalLabel: (name: string) => `终端：${name}`,
+  defaultTerminalName: "本机助手",
+  checkAgain: "重新检查",
+  retry: "重试",
+  toastConnected: "本机浏览器已连接",
+  statusFailed: "暂时无法确认本机浏览器的连接状态，请重试",
 } as const

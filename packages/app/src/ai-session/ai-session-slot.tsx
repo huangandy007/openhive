@@ -17,7 +17,7 @@ import { CaseAlertEntryConnected } from "@/project/case-alert-entry-connected"
 import { MemoryAlertBand } from "@/personal-memory/memory-alert-band"
 import type { MemoryApi } from "@/personal-memory/memory-api"
 // 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）右栏「连接本机浏览器」接入引导卡与接口注入缝。
-import { BrowserOnboardingDock } from "@/browser-automation/onboarding-dock"
+import { BrowserConnectionStatus } from "@/browser-automation/browser-connection-status"
 import type { BrowserApi, BrowserPairingCode } from "@/browser-automation/browser-api"
 import type { PreferencesApi } from "@/ai-assets/preferences-api"
 import type { MemoryFormScopeOption } from "@/personal-memory/memory-form"
@@ -480,6 +480,12 @@ function 右栏主体(props: {
               api={props.memoryApi}
               onOpen={props.onOpenMemoryPending}
               前置={<CaseAlertEntryConnected 嵌入 enablement={props.enablement} />}
+              后置={
+                <BrowserConnectionStatus
+                  api={props.browserApi}
+                  onDownload={props.onDownloadBrowserBridge}
+                />
+              }
             />
           }
           // 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4 / C-INJ-7）会话内记忆 UI 数据与回调。
@@ -613,20 +619,15 @@ function 右栏主体(props: {
           // ⚠️ `sessions` / `permission` / `question` 取自 `态().data`——与右栏消息流**同一份数据**
           // （同一目录的 `DirectorySync.data`），不是另开一路取数。
           dock={
-            <>
-              <SessionDocks
-                directory={态().directory}
-                sessionID={态().sessionID}
-                sessions={态().data.session}
-                permission={态().data.permission}
-                question={态().data.question}
-                autoResponds={(请求) => permission.autoResponds(请求, 态().directory)}
-                reply={(input) => 态().permissionApi.reply(input)}
-              />
-              {/* 【保留的定制 · 同步上游时不要丢】（028 T008 / US1）接入引导卡挂在既有 dock 槽位；
-                  不改 SessionPanel 的 props/布局；自身按 enabled/ready 决定渲染或隐藏。 */}
-              <BrowserOnboardingDock browserApi={props.browserApi} onDownload={props.onDownloadBrowserBridge} />
-            </>
+            <SessionDocks
+              directory={态().directory}
+              sessionID={态().sessionID}
+              sessions={态().data.session}
+              permission={态().data.permission}
+              question={态().data.question}
+              autoResponds={(请求) => permission.autoResponds(请求, 态().directory)}
+              reply={(input) => 态().permissionApi.reply(input)}
+            />
           }
         />
       )}

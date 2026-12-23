@@ -7,7 +7,8 @@
 
 ```bash
 cd packages/browser-bridge
-bun run build   # bun build ./src/index.ts --compile --outfile dist/openhive-browser-bridge(.exe)
+bun run build   # bun build ./src/index.ts --compile --windows-hide-console --outfile dist/openhive-browser-bridge(.exe)
+# --windows-hide-console：Windows 双击/开机自启不弹出黑色控制台窗口（静默后台运行）
 ```
 
 ## 启动与配对
