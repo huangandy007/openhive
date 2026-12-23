@@ -8,12 +8,20 @@ import {
 } from "@modelcontextprotocol/sdk/types.js"
 import {
   BROWSER_MCP_SERVER,
+  BROWSER_WRITE_OPERATIONS,
+  WRITE_TOOLS,
+  isWriteTool,
+  normalizeWritePayload,
   snapshotMaxBytes,
   type BrowserReadFillTool,
+  type BrowserWritePayload,
+  type BrowserWriteTool,
 } from "@opencode-ai/auth/browser-automation"
 import { SESSION_META_KEY } from "../../mcp/openhive-identity"
+import type { BrowserWriteAuditRecord, BrowserWriteAuditSink } from "./browser-audit"
 import {
   BRIDGE_READ_TIMEOUT_MS,
+  BRIDGE_WRITE_TIMEOUT_MS,
   BROWSER_ERROR_MESSAGES,
   BrowserCallDispatcher,
   isBrowserErrorCode,
@@ -23,7 +31,7 @@ import {
 import { 身份错误, 解析调用身份 } from "./case-mcp-identity"
 
 /**
- * 028 · 内网系统浏览器自动化：中继侧 MCP 工具面（读/填）与身份门（T009）。
+ * 028 · 内网系统浏览器自动化：中继侧 MCP 工具面（读/填 + 写）与身份门（T009 / T011）。
  *
  * 【保留的定制 · 同步上游时不要丢】—— openhive 浏览器自动化（028）。
  *
@@ -31,15 +39,20 @@ import { 身份错误, 解析调用身份 } from "./case-mcp-identity"
  *
  * - 对外暴露 `createBrowserMcpServer(deps)` 工厂（T010 的 loopback HTTP 入口与用例共用，
  *   不碰 env 监听 / 不建会话表；每个请求新建 server 的 stateless 用法与 `case-mcp-http.ts` 同形）；
- * - 工具清单对齐 `contracts/bridge-protocol.md §4`：本任务只注册读/导航/可逆填写六个
- *   `open_page / read_page / read_table / fill_field / click_navigation / screenshot`
- *   （写工具归 T011，`list_systems / get_site_skill` 归 T013）；
+ * - 工具清单对齐 `contracts/bridge-protocol.md §4`：T009 注册读/导航/可逆填写六个
+ *   `open_page / read_page / read_table / fill_field / click_navigation / screenshot`；
+ *   T011 注册写工具四个 `submit_form / save_record / delete_record / click_write_button`
+ *   （短名取自 T001 `WRITE_TOOLS`，`list_systems / get_site_skill` 归 T013）；
  * - 每次调用先过身份门（复用 `case-mcp-identity.ts` 的 `解析调用身份`，只认 `_meta` 的
  *   `openhive/user` + `openhive/directory`，目录必须正好是 `<workspaceRoot>/<user>/<project>`），
  *   再校验 `_meta` 里的 `openhive/session`（T005 注入；缺失/不符 → `session_mismatch`）；
  * - 通过 `BrowserCallDispatcher` 只向 `_meta.openhive/user` 对应的在线桥派发 `call` 帧；
  * - 快照上限在**受信侧**二次校验/裁剪（`snapshotMaxBytes(env)`，data-model §3.1）：即使桥自报
  *   未超限/未截断，中继仍按同一规则裁剪并置 `truncated: true` 与 `focusHint`；
+ * - 写工具入参复用 T005 `normalizeWritePayload`（与内核确认卡 metadata 同一份），派发后校验桥
+ *   回读 `data.verification`（`status:"ok"` + `evidence` + `snapshotId`），输出
+ *   `{ ok: true, verification, snapshot? }`；回读不符/缺 verification → `result_mismatch`；
+ * - 写工具执行结局写 `auth.audit_event`（`browser.write` ok/failed，见 `browser-audit.ts`）；
  * - 成功返回 MCP text content JSON `{ ok: true, ... }`（读快照为 PageSnapshot 字段）；失败返回
  *   `{ ok: false, code, message }` 且 `isError: true`，不抛未捕获异常。
  *
@@ -48,6 +61,7 @@ import { 身份错误, 解析调用身份 } from "./case-mcp-identity"
  * - 身份、目录、会话、在线连接**一律由服务端判定**，不信任工具参数里的任何身份字段；
  * - 任何身份/参数校验失败都在派发桥之前完成（门在副作用之前）；
  * - `auth_required` / `page_mismatch` / `element_not_found` / `result_mismatch` 文案固定，不自动重试；
+ * - 写工具失败（含回读不符/超时）**一律不自动重试**，每次调用只向桥派发一次；
  * - 快照只输出结构化要素（表单字段 / 表格 / 按钮 / 提示文本），密码字段值强制清空，
  *   不透传整页 HTML 或桥带来的未知字段。
  */
@@ -67,11 +81,67 @@ const READ_FILL_MCP_TOOL_NAMES = [
 
 type ReadFillMcpTool = (typeof READ_FILL_MCP_TOOL_NAMES)[number]
 
+/**
+ * 本任务注册的写工具短名：直接取自 T001 `WRITE_TOOLS`（`satisfies` 编译期对齐，防两处漂移），
+ * 运行时再用 T001 `isWriteTool` 复核（与内核 `session/tools.ts` 的写工具判据共用一份）。
+ */
+const WRITE_MCP_TOOL_NAMES = WRITE_TOOLS satisfies readonly BrowserWriteTool[]
+
+const WRITE_TOOL_DESCRIPTIONS: Record<BrowserWriteTool, string> = {
+  submit_form:
+    "提交表单（写操作，必须经内核确认卡批准后才到达中继）。提交后由桥回读页面并返回 verification；" +
+    "result_mismatch / write_failed / auth_required 等失败必须立刻停下并报告，不得自动重试或猜测结果。",
+  save_record:
+    "保存记录（写操作，必须经内核确认卡批准后才到达中继）。保存后由桥回读页面并返回 verification；" +
+    "result_mismatch / write_failed / auth_required 等失败必须立刻停下并报告，不得自动重试或猜测结果。",
+  delete_record:
+    "删除记录（写操作，必须经内核确认卡批准后才到达中继）。删除后由桥回读页面并返回 verification；" +
+    "result_mismatch / write_failed / auth_required 等失败必须立刻停下并报告，不得自动重试或猜测结果。",
+  click_write_button:
+    "点击确认/保存/删除类按钮（写操作，必须经内核确认卡批准后才到达中继；禁止通用 click）。" +
+    "点击后由桥回读页面并返回 verification；result_mismatch / write_failed / auth_required 等失败必须立刻停下并报告，不得自动重试或猜测结果。",
+}
+
 const INSTRUCTIONS =
-  "openhive 浏览器中继：只读与可逆填写工具直接执行，无需确认。" +
+  "openhive 浏览器中继：只读与可逆填写工具直接执行，无需确认；写工具必须经用户确认后执行。" +
+  "写工具成功以桥回读 verification 为准；遇到 write_failed / result_mismatch 必须立刻停下并报告，不得自动重试。" +
   "遇到 auth_required 请提示用户在浏览器里完成登录/认证后继续；" +
   "遇到 page_mismatch / element_not_found / result_mismatch 必须停下并报告，不得自行重试或猜测操作。"
 
+/** 写工具输入 schema：与 data-model §3.2 / T005 `BrowserWritePayload` 逐字段对齐。 */
+function writeToolDefinition(name: BrowserWriteTool, description: string): Tool {
+  return {
+    name,
+    description,
+    inputSchema: {
+      type: "object",
+      properties: {
+        system: { type: "string", description: "site skill 的系统 id" },
+        object: { type: "string", description: "对象描述（哪条记录/哪个表单）" },
+        operation: { type: "string", enum: [...BROWSER_WRITE_OPERATIONS], description: "操作类型" },
+        target: { type: "string", description: "页面元素 ref 或按钮 ref（桥执行用）" },
+        changes: {
+          type: "array",
+          description: "字段级 diff（改前 → 改后）；无字段变更可为空数组",
+          items: {
+            type: "object",
+            properties: {
+              field: { type: "string" },
+              before: { type: ["string", "null"] },
+              after: { type: ["string", "null"] },
+            },
+            required: ["field", "before", "after"],
+          },
+        },
+        basis: { type: "string", description: "变更来源依据（用户输入/页面数据/材料来源摘要）" },
+        snapshotId: { type: ["string", "null"], description: "最近一次读取的 snapshotId（可选）" },
+      },
+      required: ["system", "object", "operation", "target", "changes", "basis"],
+    },
+  }
+}
+
+// 【保留的定制 · 同步上游时不要丢】028 T011：写工具清单追加在只读/可逆填写六个工具之后。
 const TOOLS: readonly Tool[] = [
   {
     name: "open_page",
@@ -155,6 +225,8 @@ const TOOLS: readonly Tool[] = [
       required: ["reason"],
     },
   },
+  // 【保留的定制 · 同步上游时不要丢】028 T011：4 个写工具（提交/保存/删除/确认按钮）。
+  ...WRITE_MCP_TOOL_NAMES.map((name) => writeToolDefinition(name, WRITE_TOOL_DESCRIPTIONS[name])),
 ]
 
 export interface BrowserMcpDeps {
@@ -162,12 +234,18 @@ export interface BrowserMcpDeps {
   readonly workspaceRoot: string
   /** 快照上限 env 来源；缺省 `process.env`（每次调用现读 `snapshotMaxBytes`）。 */
   readonly env?: Record<string, string | undefined>
-  /** 单次读/填调用超时覆盖（测试用）；缺省 30s（contracts/bridge-protocol.md §3）。 */
+  /** 单次调用超时覆盖（测试用）；缺省读/填 30s、写 60s（contracts/bridge-protocol.md §3）。 */
   readonly timeoutMs?: number
   /** 未配对/绑定已撤销探测（可选）：返回 false 时在派发前以 `not_paired` 拒绝。 */
   readonly isPaired?: (userId: string) => boolean | Promise<boolean>
   /** 测试/上层可注入独立派发器；缺省按 hub 缓存一份（同一 hub 的多请求 server 共享）。 */
   readonly dispatcher?: BrowserCallDispatcher
+  /**
+   * 【保留的定制 · 同步上游时不要丢】028 T011：写工具执行结局审计（ok/failed，data-model §5）。
+   * 缺省不写；生产由 `browser-relay-http.ts` 注入基于 `OpenhivePg` 的 `createBrowserWriteAudit`。
+   * 写入失败只 warn，不影响工具结果。
+   */
+  readonly audit?: BrowserWriteAuditSink
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -563,6 +641,19 @@ function isReadFillMcpTool(name: string): name is ReadFillMcpTool {
   return (READ_FILL_MCP_TOOL_NAMES as readonly string[]).includes(name)
 }
 
+/** 写工具短名判定：注册清单包含且 T001 `isWriteTool` 认可（防两份名单漂移）。 */
+function isWriteMcpTool(name: string): name is BrowserWriteTool {
+  return (WRITE_MCP_TOOL_NAMES as readonly string[]).includes(name) && isWriteTool(name)
+}
+
+function normalizeWriteArgs(rawArgs: unknown): BrowserWritePayload {
+  try {
+    return normalizeWritePayload(rawArgs)
+  } catch (error) {
+    throw new ToolArgumentError(error instanceof Error ? error.message : "写工具参数不合法")
+  }
+}
+
 function normalizeArgs(tool: ReadFillMcpTool, rawArgs: unknown): Record<string, unknown> {
   if (!isRecord(rawArgs)) throw new ToolArgumentError("工具参数必须是对象")
   switch (tool) {
@@ -721,6 +812,157 @@ function buildSuccessResult(
   }
 }
 
+// ---------------------------------------------------------------------------
+// T011 · 写工具回读校验、结果构造与执行审计
+// ---------------------------------------------------------------------------
+
+/** 桥 `data.verification` 的受信侧规范化形状（contracts/bridge-protocol.md §4）。 */
+interface WriteVerification {
+  status: "ok"
+  evidence: string
+  snapshotId: string
+}
+
+const WRITE_EVIDENCE_MAX_BYTES = 512
+const WRITE_SNAPSHOT_ID_MAX_BYTES = 128
+
+/** 回读不符统一用契约 §7 固定文案（同桥返回 `result_mismatch` 的文案）。 */
+function writeMismatch(): BrowserToolFailure {
+  return new BrowserToolFailure("result_mismatch", BROWSER_ERROR_MESSAGES.result_mismatch)
+}
+
+/**
+ * 校验桥回读证明：`data.verification` 必须是 `{ status: "ok", evidence, snapshotId }`。
+ *
+ * 桥自报 `status !== "ok"`、缺字段、空证据或非字符串一律按回读不符（`result_mismatch`）处理——
+ * 中继不信任桥只说"成功了"，必须有可追溯的回读证据（FR-012 / FR-013）。
+ */
+function sanitizeWriteVerification(data: Record<string, unknown>): WriteVerification {
+  const raw = data.verification
+  if (!isRecord(raw) || raw.status !== "ok") throw writeMismatch()
+  const evidence = typeof raw.evidence === "string" ? raw.evidence.trim() : ""
+  const snapshotId = typeof raw.snapshotId === "string" ? raw.snapshotId.trim() : ""
+  if (evidence === "" || snapshotId === "") throw writeMismatch()
+  return {
+    status: "ok",
+    evidence: boundText(evidence, WRITE_EVIDENCE_MAX_BYTES),
+    snapshotId: boundText(snapshotId, WRITE_SNAPSHOT_ID_MAX_BYTES),
+  }
+}
+
+/** `{ ok: true, verification }` 的序列化字节数（无 snapshot 时）。 */
+function writeVerificationOnlyBytes(verification: WriteVerification): number {
+  return Buffer.byteLength(JSON.stringify({ ok: true, verification }), "utf8")
+}
+
+/** `{ ok: true, verification, snapshot }` 中快照前包装 + 结尾 `}` 的精确字节开销。 */
+function writeSnapshotWrapperOverhead(verification: WriteVerification): number {
+  const prefix = `{"ok":true,"verification":${JSON.stringify(verification)},"snapshot":`
+  return Buffer.byteLength(prefix, "utf8") + 1
+}
+
+/** 超限时先清空 evidence、再清空 snapshotId，把 verification 压进给定预算。 */
+function fitWriteVerification(
+  verification: WriteVerification,
+  overhead: (verification: WriteVerification) => number,
+  maxBytes: number,
+): WriteVerification {
+  if (overhead(verification) <= maxBytes) return verification
+  const withoutEvidence: WriteVerification = { status: "ok", evidence: "", snapshotId: verification.snapshotId }
+  if (overhead(withoutEvidence) <= maxBytes) return withoutEvidence
+  return { status: "ok", evidence: "", snapshotId: "" }
+}
+
+/**
+ * 写工具成功结果：`{ ok: true, verification, snapshot? }`。
+ *
+ * - 只输出白名单字段（不把桥 data 的未知字段透传给模型）；
+ * - `snapshot` 可选：存在时与读工具同一套 `trimSnapshot` 受信侧二次裁剪，包装开销按实际
+ *   verification 精确计入；超限时置 `truncated: true` 与 `focusHint`；
+ * - 上限极小到连 verification 都放不下时放弃可选 snapshot，不把已完成的写操作改判为失败。
+ */
+function buildWriteSuccessResult(data: unknown, maxBytes: number): CallToolResult {
+  if (!isRecord(data)) throw writeMismatch()
+  if (data.ok === false) throw writeMismatch()
+  const verification = sanitizeWriteVerification(data)
+  const hasSnapshot = data.snapshot !== undefined && data.snapshot !== null
+  if (!hasSnapshot) {
+    const fitted = fitWriteVerification(verification, writeVerificationOnlyBytes, maxBytes)
+    return textResult({ ok: true, verification: fitted })
+  }
+
+  const fitted = fitWriteVerification(verification, writeSnapshotWrapperOverhead, maxBytes)
+  const overhead = writeSnapshotWrapperOverhead(fitted)
+  if (overhead >= maxBytes) {
+    const withoutSnapshot = fitWriteVerification(verification, writeVerificationOnlyBytes, maxBytes)
+    return textResult({ ok: true, verification: withoutSnapshot })
+  }
+  const snapshot = trimSnapshot(data.snapshot, maxBytes, overhead)
+  return textResult({ ok: true, verification: fitted, snapshot })
+}
+
+async function recordWriteAudit(
+  sink: BrowserWriteAuditSink | undefined,
+  record: BrowserWriteAuditRecord,
+): Promise<void> {
+  if (sink === undefined) return
+  try {
+    await sink(record)
+  } catch (error) {
+    console.warn("[openhive-audit] 浏览器写操作审计写入失败", { error })
+  }
+}
+
+interface WriteCallContext {
+  readonly tool: BrowserWriteTool
+  readonly payload: BrowserWritePayload
+  readonly userId: string
+  readonly sessionId: string
+  readonly deps: BrowserMcpDeps
+  readonly dispatcher: BrowserCallDispatcher
+  readonly maxBytes: number
+}
+
+/**
+ * 写工具执行：身份/会话/参数门已在调用方完成；本函数做未配对门 → 派发桥 → 回读校验 → 审计。
+ *
+ * **不自动重试**：每次工具调用只调用一次 `dispatcher.call`（FR-013 / 不变量 #7）；
+ * 失败与回读不符都写 `browser.write` / `failed`（附 `code`），成功写 `ok`。
+ */
+async function executeWriteCall(ctx: WriteCallContext): Promise<CallToolResult> {
+  const { tool, payload, userId, sessionId, deps, dispatcher, maxBytes } = ctx
+  const audit = deps.audit
+  const failed = async (code: BrowserErrorCode, message?: string): Promise<CallToolResult> => {
+    await recordWriteAudit(audit, { userId, payload, result: "failed", code })
+    return failureResult(code, message)
+  }
+
+  if (deps.isPaired !== undefined) {
+    const paired = await deps.isPaired(userId)
+    if (!paired) return failed("not_paired")
+  }
+
+  const outcome = await dispatcher.call({
+    userId,
+    sessionId,
+    tool,
+    args: { ...payload },
+    timeoutMs: deps.timeoutMs ?? BRIDGE_WRITE_TIMEOUT_MS,
+  })
+  if (!outcome.ok) return failed(outcome.code, outcome.message)
+
+  try {
+    const result = buildWriteSuccessResult(outcome.data, maxBytes)
+    await recordWriteAudit(audit, { userId, payload, result: "ok" })
+    return result
+  } catch (error) {
+    if (error instanceof BrowserToolFailure && isBrowserErrorCode(error.code)) {
+      return failed(error.code, error.message)
+    }
+    return failed("browser_unavailable")
+  }
+}
+
 function sessionMetaOf(meta: unknown): string | undefined {
   if (!isRecord(meta)) return undefined
   const value = meta[SESSION_META_KEY]
@@ -776,14 +1018,38 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
       }
 
       // ③ 工具名（身份/会话门之后才判名字，不泄露工具清单）。
-      if (!isReadFillMcpTool(toolName)) {
+      const writeTool: BrowserWriteTool | undefined = isWriteMcpTool(toolName) ? toolName : undefined
+      const readFillTool: ReadFillMcpTool | undefined =
+        writeTool === undefined && isReadFillMcpTool(toolName) ? toolName : undefined
+      if (writeTool === undefined && readFillTool === undefined) {
         return failureResult("unknown_tool", `未知工具：${toolName}`)
       }
 
-      // ④ 参数形状校验（派发之前）。
+      // ④ 参数形状校验（派发之前）；写工具复用 T005 normalizeWritePayload（与确认卡同一份）。
+      if (writeTool !== undefined) {
+        let payload: BrowserWritePayload
+        try {
+          payload = normalizeWriteArgs(request.params.arguments ?? {})
+        } catch (error) {
+          if (error instanceof ToolArgumentError) return failureResult("bad_input", error.message)
+          throw error
+        }
+        // ⑤⑥ 写工具：60s 超时、回读校验、不重试、执行结局写审计（T011）。
+        return executeWriteCall({
+          tool: writeTool,
+          payload,
+          userId: identity.userId,
+          sessionId,
+          deps,
+          dispatcher,
+          maxBytes: snapshotMaxBytes(env),
+        })
+      }
+      if (readFillTool === undefined) return failureResult("unknown_tool", `未知工具：${toolName}`)
+
       let args: Record<string, unknown>
       try {
-        args = normalizeArgs(toolName, request.params.arguments ?? {})
+        args = normalizeArgs(readFillTool, request.params.arguments ?? {})
       } catch (error) {
         if (error instanceof ToolArgumentError) return failureResult("bad_input", error.message)
         throw error
@@ -799,16 +1065,16 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
       const outcome = await dispatcher.call({
         userId: identity.userId,
         sessionId,
-        tool: toolName,
+        tool: readFillTool,
         args,
         timeoutMs: deps.timeoutMs ?? BRIDGE_READ_TIMEOUT_MS,
       })
       if (!outcome.ok) return failureResult(outcome.code, outcome.message)
 
       const maxBytes = snapshotMaxBytes(env)
-      const result = buildSuccessResult(toolName, outcome.data, args, maxBytes)
+      const result = buildSuccessResult(readFillTool, outcome.data, args, maxBytes)
       // 受信侧最后一道总字节闸：任何读/填文本结果（含包装与外层字段）都不得突破快照上限。
-      if (toolName !== "screenshot") {
+      if (readFillTool !== "screenshot") {
         const text = textContentOf(result)
         if (text !== undefined && Buffer.byteLength(text, "utf8") > maxBytes) {
           return failureResult("snapshot_limited", "结果超过大小上限，请缩小范围后重试。")

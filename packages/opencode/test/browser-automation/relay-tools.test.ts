@@ -299,11 +299,19 @@ async function callAndRespond(
 }
 
 describe("028 T009 · 中继读/填工具与身份门", () => {
-  test("FR-007/FR-009 tools/list 只暴露 6 个读/填短名工具，与 T001 常量一致且都不属于写工具", async () => {
+  test("FR-007/FR-009 tools/list 读/填 6 个短名工具保持且都不属于写工具（写工具由 T011 追加）", async () => {
     const h = await startHarness({ online: false })
-    const tools = (await h.client.listTools()).tools.map((tool) => tool.name).sort()
-    expect(tools).toEqual(["click_navigation", "fill_field", "open_page", "read_page", "read_table", "screenshot"])
-    for (const name of tools) {
+    const allTools = (await h.client.listTools()).tools.map((tool) => tool.name).sort()
+    const readFillTools = allTools.filter((name) => !isWriteTool(name))
+    // T011 追加了 4 个写工具：读/填清单本身不变，仍与 T001 常量一致且都不属于写工具。
+    expect(readFillTools).toEqual(["click_navigation", "fill_field", "open_page", "read_page", "read_table", "screenshot"])
+    expect(allTools.filter((name) => isWriteTool(name))).toEqual([
+      "click_write_button",
+      "delete_record",
+      "save_record",
+      "submit_form",
+    ])
+    for (const name of readFillTools) {
       expect((READ_FILL_TOOLS as readonly string[]).includes(name)).toBe(true)
       expect(isWriteTool(name)).toBe(false)
       expect(isWriteTool(`openhive-browser_${name}`)).toBe(false)

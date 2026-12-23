@@ -39,6 +39,7 @@ import { getActiveBridgeByUser } from "@opencode-ai/auth/browser-bridge"
 import { workspaceRoot as workspaceRootOf } from "@opencode-ai/auth/workspace"
 import { Cause, Effect, Layer } from "effect"
 import { Config } from "@/config/config"
+import { createBrowserWriteAudit, type BrowserWriteAuditSink } from "./browser-audit"
 import { createBrowserMcpServer } from "./browser-mcp-server"
 import { BrowserCallDispatcher, browserHub, type BrowserHub } from "./browser-relay"
 import { 串行写Effect } from "./mcp-config-writer"
@@ -182,12 +183,14 @@ export interface BrowserRelayHttpOptions {
   readonly config: Pick<Config.Interface, "updateGlobal">
   /** 未配对/绑定已撤销探测；生产层注入 T002 `getActiveBridgeByUser`。 */
   readonly isPaired?: (userId: string) => boolean | Promise<boolean>
-  /** 单次读/填调用超时覆盖（测试用）；缺省 30s。 */
+  /** 单次调用超时覆盖（测试用）；缺省读/填 30s、写 60s。 */
   readonly timeoutMs?: number
   /** 显式端口覆盖；缺省读 `OPENHIVE_BROWSER_RELAY_PORT`（0=随机）。 */
   readonly port?: number
   /** 测试可注入独立派发器；缺省启动时按 hub 建一份并注入所有请求。 */
   readonly dispatcher?: BrowserCallDispatcher
+  /** 【保留的定制 · 同步上游时不要丢】028 T011：写工具执行审计写入器（缺省不写；层注入 PG 实现）。 */
+  readonly audit?: BrowserWriteAuditSink
   /** 测试可注入 MCP server 工厂；缺省用 T009 `createBrowserMcpServer` + 生产依赖。 */
   readonly createServer?: () => Server
 }
@@ -217,6 +220,7 @@ function resolveServerFactory(
       env,
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options.isPaired === undefined ? {} : { isPaired: options.isPaired }),
+      ...(options.audit === undefined ? {} : { audit: options.audit }),
       dispatcher,
     })
 }
@@ -292,6 +296,8 @@ export interface BrowserRelayLayerOptions {
   readonly isPaired?: (userId: string) => boolean | Promise<boolean>
   readonly timeoutMs?: number
   readonly port?: number
+  /** 【保留的定制 · 同步上游时不要丢】028 T011：写工具执行审计覆盖（测试用）；缺省基于 `OpenhivePg`。 */
+  readonly audit?: BrowserWriteAuditSink
 }
 
 /** 进程级「已挂载」标记，随作用域收尾复位（同治理/案件监督器：两份 routes 图不起两个中继）。 */
@@ -323,6 +329,9 @@ export function createLayer(options: BrowserRelayLayerOptions = {}) {
         options.isPaired ??
         ((userId: string) =>
           getActiveBridgeByUser(pgService.pg(), { userId }).then((binding) => binding !== null))
+      // 【保留的定制 · 同步上游时不要丢】028 T011：写工具执行审计复用业务 PG 服务（惰性取连接，
+      // 不在模块里另建第二套连接池；启动期不取 `pg()`，避免未配 PG 的测试桩被提前触发）。
+      const audit = options.audit ?? createBrowserWriteAudit(() => pgService.pg())
 
       const handle = yield* Effect.acquireRelease(
         Effect.promise(() =>
@@ -332,6 +341,7 @@ export function createLayer(options: BrowserRelayLayerOptions = {}) {
             env,
             config,
             isPaired,
+            audit,
             ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
             ...(options.port === undefined ? {} : { port: options.port }),
           }),
