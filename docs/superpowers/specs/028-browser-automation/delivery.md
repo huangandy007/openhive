@@ -161,3 +161,10 @@
 - 未跑全量 `packages/auth`、`packages/core`、`packages/app`、`packages/opencode` 全包测试（只跑受影响测试与相关回归）。
 - 真栈/真浏览器/真桥 exe/真实内网系统/真实模型/真实 PG 多副本/真实强认证：未跑。
 - 根 `bun run lint` 未能整体通过：唯一 error 为既有无关文件 `packages/session-ui` 的 `\200B`；028 文件 0 error。
+
+## 7. 最终交付摘要（合并前汇总）
+
+- 交付功能：内网系统浏览器自动化 M1 全链路——右栏连接引导与本机助手配对/WS 在线管理、进程内 loopback MCP 中继与内置浏览器工具（读/填/写分档）、写前确认卡与内核权限硬门禁、站点技能分发与运行期 forbidden 约束、操作审计与进程内指标、单用户串行队列/会话绑定/local+pg broker 缝、本机助手 CDP/快照/认证与用户接管检测/写后回读。
+- 主要实现：`packages/auth`（常量/迁移 0052/绑定存储/审计扩展/内建 MCP 名单）、`packages/core`（askTools/保留 skill 名）、`packages/opencode`（身份会话 meta/写门禁/配对与 WS 路由/中继 MCP 与配置/队列 broker/指标审计/站点技能）、`packages/browser-bridge`（新包：配对/中继客户端/CDP/快照/认证检测/工具执行/自启）、`packages/app`（接入引导卡/写前确认卡/权限 dock 适配）、`skills/browser-automation`（SKILL + 试点 site skill）。
+- 评审与修复：T001–T018 逐任务 TDD + 任务评审；最终全分支评审 8 项发现修复；独立代码评审批次 Critical 4 / Important 多项经 Wave1（`8710869adb`）、Wave2（`1cea47d24a`）、回归修复（`ab51a3acdb`）闭环；受影响自动化测试、FR 覆盖校验与 typecheck 全绿。
+- 未验缺口：真实内网试点系统/真实终端 Chromium CDP/真实强认证/真实模型端点/真实 exe 下载运行与 Windows 重启自启/真实多副本 PG NOTIFY/真栈 E2E 与真实右栏视觉；详见 §5 缺口表。
