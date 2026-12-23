@@ -36,3 +36,12 @@ export function pruneSessionKeys(input: {
     .sort((a, b) => score(b) - score(a))
     .slice(input.max)
 }
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】2026-12-23：旧布局的「启动时预加载所有已打开项目会话」
+ * 只服务旧侧栏；新布局按当前项目按需加载。新布局下不要预加载，否则每个项目都会触发一次
+ * 内核实例引导 + 项目复制刷新（10 个项目约 14 秒）拖慢打开与切换项目。
+ */
+export function shouldPreloadProjectSessions(newLayoutDesigns: boolean): boolean {
+  return !newLayoutDesigns
+}

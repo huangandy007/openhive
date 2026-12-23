@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@solidjs/router"
-import { createMemo, type JSX } from "solid-js"
+import { createEffect, createMemo, type JSX } from "solid-js"
 import { useLanguage } from "@/context/language"
 import { ServerConnection } from "@/context/server"
 import { useServerSDK } from "@/context/server-sdk"
@@ -11,6 +11,7 @@ import { showToast } from "@/utils/toast"
 import { routeSessionID } from "./route-session"
 import { 删除后去哪, 当前项目目录, 在途守卫, 建会话, 删会话, 重命名会话 } from "./session-actions"
 import { SessionList } from "./session-list"
+import { 侧栏会话上限 } from "./sidebar-constants"
 
 /**
  * 左栏「会话」tab 的**生产组装**（2026-10-08）：把两份 context ＋ 两个信号接进 `SessionList`。
@@ -92,6 +93,14 @@ export function SidebarSessions(): JSX.Element {
    * `undefined` ＝ 还没取到（`SessionList` 那一侧据此**不画空态**：说「暂无会话」等于把
    * 「还没问到」说成「问到了，一场都没有」）。
    */
+  // 【保留的定制 · 同步上游时不要丢】2026-12-23：左栏「会话」tab 按当前项目拉取足量会话，
+  // 不再沿用默认的 5 条基础 + 4 小时内最近会话裁剪（否则旧会话会在左栏时有时无）。
+  createEffect(() => {
+    const 现在 = 目录()
+    if (现在 === undefined) return
+    void serverSync().project.loadSessions(现在, { limit: 侧栏会话上限 })
+  })
+
   const 表 = createMemo(() => {
     const 现在 = 目录()
     if (现在 === undefined) return undefined

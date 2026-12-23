@@ -7,6 +7,8 @@ import { useServerSync } from "./server-sync"
 import { useServerSDK } from "./server-sdk"
 import { RECENTLY_CLOSED_DISPLAY_LIMIT, ServerConnection, useServer } from "./server"
 import { usePlatform } from "./platform"
+import { useSettings } from "./settings"
+import { shouldPreloadProjectSessions } from "./layout-helpers"
 import { Project } from "@opencode-ai/sdk/v2"
 import { normalizeProjectInfo } from "./global-sync/utils"
 import { Persist, persisted, removePersisted } from "@/utils/persist"
@@ -165,6 +167,7 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
     const server = useServer()
     const tabs = useTabs()
     const platform = usePlatform()
+    const settings = useSettings()
     const location = useLocation()
     const route = createMemo(() => {
       const value = currentRoute(location.pathname, location.search)
@@ -593,6 +596,7 @@ export const { use: useLayout, provider: LayoutProvider } = createSimpleContext(
     let sessionTimer: number | undefined
 
     onMount(() => {
+      if (!shouldPreloadProjectSessions(settings.general.newLayoutDesigns())) return
       sessionFrame = requestAnimationFrame(() => {
         sessionFrame = undefined
         sessionTimer = window.setTimeout(() => {
