@@ -64,6 +64,27 @@ describe("T016 auth-detect · FR-014 登录/认证页识别", () => {
     expect(result.matched.length).toBe(0)
   })
 
+  test("FR-014 公开内容页页眉含 Sign In 入口不误判为登录页", () => {
+    const html = `<html><head><title>Insights on People and Organizations | McKinsey &amp; Company</title></head><body>
+      <nav>
+        <a href="/login">Sign In</a>
+        <a href="/subscribe">Subscribe</a>
+      </nav>
+      <main>
+        <h1>Our Insights</h1>
+        <a href="/insight-a">Fit for the race: The anatomy of an AI-native organization</a>
+        <a href="/insight-b">AI is changing work. Now it has to change the organization</a>
+      </main>
+    </body></html>`
+    const result = detectAuth({
+      html,
+      url: "https://www.mckinsey.com/capabilities/people-and-organization/our-insights/",
+    })
+    expect(result.status).toBe("ok")
+    expect(result.code === null).toBe(true)
+    expect(result.matched.length).toBe(0)
+  })
+
   test("FR-014 已登录业务页的状态文本不误判为登录页（当前登录用户/最后登录时间/已登录/登录状态）", () => {
     const cases: AuthDetectionInput[] = [
       { text: "当前登录用户：张三" },

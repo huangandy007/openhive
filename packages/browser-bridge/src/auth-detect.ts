@@ -228,9 +228,6 @@ const LOGIN_TEXT_PATTERNS: readonly RegExp[] = [
   /请输入账号/,
   /请输入密码/,
   /忘记密码/,
-  /\bsign\s*in\b/i,
-  /\blog\s*in\b/i,
-  /\blogon\b/i,
 ]
 
 /** 去掉「已登录/登录状态/当前登录用户/登录日志/登录记录」等会话状态上下文后再匹配登录提示。 */
@@ -255,6 +252,16 @@ function hasLoginTitle(title: string): boolean {
   if (LOGIN_STATUS_PATTERN.test(title)) return false
   if (/日志|记录|历史/.test(title)) return false
   return /登录|登陆|\blog\s*in\b|\bsign\s*in\b|统一身份认证|统一认证|单点登录|\bsso\b/i.test(title)
+}
+
+/** 表单里是否出现登录表单上下文（密码框或用户名/账号类字段）；仅凭页眉「Sign In/登录」按钮不判登录页。 */
+function hasLoginFormContext(fields: readonly AuthFieldLike[]): boolean {
+  if (fields.length === 0) return false
+  if (fields.some(isPasswordLikeField)) return true
+  const hints = fields
+    .map((field) => [clean(field.label), clean(field.name), clean(field.id), clean(field.autocomplete)].join(" "))
+    .join(" ")
+  return /用户名|账号|帐号|账户|username|user\s*name|account/i.test(hints)
 }
 
 function isLoginButtonLabel(label: string): boolean {
@@ -448,9 +455,11 @@ export function detectAuth(input: AuthDetectionInput = {}): AuthDetectionResult 
   if (passwordField !== undefined) {
     loginTokens.push(clean(passwordField.label) || clean(passwordField.name) || "password")
   }
-  for (const button of buttons) {
-    const label = clean(button.label)
-    if (isLoginButtonLabel(label)) loginTokens.push(label)
+  if (loginTokens.length > 0 || hasLoginFormContext(fields)) {
+    for (const button of buttons) {
+      const label = clean(button.label)
+      if (isLoginButtonLabel(label)) loginTokens.push(label)
+    }
   }
   addMatches("login", loginTokens)
 

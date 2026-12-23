@@ -361,6 +361,46 @@ describe("T017 tools · FR-007/FR-009 只读与可逆填写", () => {
     expect(snapshot.tables[0]?.headers).toEqual(["编号", "名称"])
   })
 
+  test("通用网页只读：open_page 可不传 system 直接打开任意 URL，read_page 可读，fill_field 被拒", async () => {
+    const article = recordsPage({
+      url: "https://www.mckinsey.com/capabilities/people-and-organization/our-insights/",
+      title: "Our Insights",
+      text: "麦肯锡 People & Organization 洞察文章列表",
+      forms: [
+        {
+          ref: "form_subscribe",
+          name: "订阅",
+          fields: [{ ref: "field_email", label: "邮箱", type: "text", value: "", readonly: false, required: false }],
+        },
+      ],
+    })
+    const driver = new StubDriver([article, article], {
+      pageInfo: { url: article.url, title: article.title },
+    })
+    let skillLookups = 0
+    const tools = makeTools(driver, {
+      siteSkillProvider: () => {
+        skillLookups += 1
+        return { entry_urls: ["https://pilot.example/records"], page_fingerprint: ["记录查询"] }
+      },
+    })
+    const opened = recordOf(await tools.execute("open_page", { url: article.url }))
+    expect(driver.navigates).toEqual([article.url])
+    expect(opened.title).toBe("Our Insights")
+    expect(skillLookups).toBe(0)
+
+    const read = pageSnapshotOf(await tools.execute("read_page", {}))
+    expect(read.url).toBe(article.url)
+    expect(read.title).toBe("Our Insights")
+
+    await expectToolError(tools.execute("fill_field", { ref: "field_email", value: "a@b.c" }), "bad_input")
+    expect(driver.fills).toEqual([])
+
+    await expectToolError(tools.execute("open_page", {}), "bad_input")
+    await expectToolError(tools.execute("open_page", { url: "file:///C:/Windows/win.ini" }), "bad_input")
+    expect(driver.navigates).toEqual([article.url])
+  })
+
   test("FR-007 open_page 缺 url 且无 site skill 入口 → bad_input，不调用驱动", async () => {
     const driver = new StubDriver([recordsPage()])
     const tools = makeTools(driver)

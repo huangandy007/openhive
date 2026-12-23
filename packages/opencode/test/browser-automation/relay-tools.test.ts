@@ -133,7 +133,7 @@ async function startHarness(
   const server = createBrowserMcpServer({
     hub,
     workspaceRoot: WORKSPACE_ROOT,
-    env: options.env,
+    env: { OPENHIVE_SYSTEM_SKILLS_ROOT: join(WORKSPACE_ROOT, "no-skills"), ...options.env },
     ...options.deps,
   })
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
@@ -799,7 +799,9 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
   test("FR-007 参数形状校验：缺必填/未知字段/非法数值 → bad_input，不派发桥", async () => {
     const h = await startHarness({ deps: { timeoutMs: 80 } })
     const invalid: Array<[string, Record<string, unknown>]> = [
-      ["open_page", { url: "https://pilot.example" }],
+      ["open_page", {}],
+      ["open_page", { url: "ftp://pilot.example/records" }],
+      ["open_page", { url: "" }],
       ["open_page", { system: "" }],
       ["open_page", { system: "pilot-system", extra: 1 }],
       ["read_table", { ref: "table_1", limit: 0 }],
@@ -813,6 +815,32 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
       expect(reply.body).toMatchObject({ ok: false, code: "bad_input" })
     }
     expect(h.transport!.calls()).toHaveLength(0)
+  })
+
+  test("通用网页只读：open_page 只传 url 时派发桥且不下发 _site_skill，read_page 无需 system", async () => {
+    const h = await startHarness()
+    const url = "https://www.mckinsey.com/capabilities/people-and-organization/our-insights/"
+    const pending = callTool(h.client, "open_page", { url }, metaFor())
+    await waitFor(() => h.transport!.calls().length === 1, "通用 open_page 未到达桥")
+    const call = h.transport!.calls()[0]
+    expect(call).toMatchObject({ tool: "open_page", args: { url } })
+    expect(Object.keys(recordOf(call.args)).sort()).toEqual(["url"])
+    const requestId = typeof call.requestId === "string" ? call.requestId : ""
+    h.session!.receive(
+      JSON.stringify({
+        type: "result",
+        requestId,
+        ok: true,
+        data: {
+          url,
+          title: "People & Organization Insights",
+          snapshot: fixtureSnapshot({ url, title: "People & Organization Insights" }),
+        },
+      }),
+    )
+    const reply = await pending
+    expect(reply.isError).toBe(false)
+    expect(reply.body).toMatchObject({ ok: true, url, title: "People & Organization Insights" })
   })
 
   test("FR-023 中继侧 open_page 拒绝非 http/https URL（file/data/blob/about/javascript）→ bad_input，不派发桥", async () => {

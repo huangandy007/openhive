@@ -8,14 +8,22 @@ description: 操作已接入本机浏览器的内网业务系统时使用：先�
 只操作用户终端已登录的浏览器页面；不碰本地文件、其他软件、桌面；不代填、不绕过登录/验证码/人脸/语音/UKey。
 
 ## 何时使用
+- 用户要求查看某个 URL、或读取本机浏览器里已打开/指定的网页（公网或内网均可）时：**优先使用本机浏览器工具（`open_page` / `read_page` 等），不要先用 `webfetch`**；`webfetch` 超时或抓取失败时也改用本机浏览器。
 - 用户要求在已接入的内网业务系统里查询、翻页、读表、填表、保存、提交或删除记录时。
 - 本机浏览器未接入或页面未登录：提示用户先完成接入或由本人完成登录，不猜地址、不模拟登录。
 
 ## 执行前先加载系统指引
-1. 不知道目标系统 id：先调 `list_systems` 查看可用系统。
-2. 执行任何操作前，必须先调 `get_site_skill` 读取该系统 site skill 原文，按其入口、页面识别特征、字段语义对照、流程、禁止事项与降级策略执行；不得猜测字段或按钮。
-3. 入口页与 `page_fingerprint` 不符、找不到目标元素或流程与 site skill 冲突：立刻停下并报告。
-4. 调用 `open_page` / 写工具时必传 `system`；**`read_page` / `read_table` / `fill_field` / `click_navigation` 也请传 `system`**，中继会把该系统的 `entry_urls / page_fingerprint / auth_signals / forbidden / writes` 作为内部 `_site_skill` 下发桥（远端终端无本地技能文件时也能命中认证信号与禁止事项）。
+1. 判断目标类别：用户给的是一个网址 / 任意网页，还是 `list_systems` 里配置了站点技能的内网业务系统。
+2. **内网业务系统**：
+   - 不知道目标系统 id：先调 `list_systems` 查看可用系统。
+   - 执行任何操作前，必须先调 `get_site_skill` 读取该系统 site skill 原文，按其入口、页面识别特征、字段语义对照、流程、禁止事项与降级策略执行；不得猜测字段或按钮。
+   - 入口页与 `page_fingerprint` 不符、找不到目标元素或流程与 site skill 冲突：立刻停下并报告。
+   - 调用 `open_page` / 写工具时必传 `system`；**`read_page` / `read_table` / `fill_field` / `click_navigation` 也请传 `system`**，中继会把该系统的 `entry_urls / page_fingerprint / auth_signals / forbidden / writes` 作为内部 `_site_skill` 下发桥（远端终端无本地技能文件时也能命中认证信号与禁止事项）。
+3. **通用网页（未配置站点技能，公网/内网任意 URL）**：
+   - 直接调 `open_page({ url })`，**不要传 `system`，也不要调用 `list_systems` / `get_site_skill`**；进入通用只读模式。
+   - 随后 `read_page` / `read_table` / `screenshot` 直接调用（不传 `system`）；可 `click_navigation` 跟随页面链接继续读取。
+   - 通用网页只读模式**禁止 `fill_field` 与任何写工具**；需要写操作时停下并说明只支持已配置站点技能的内网业务系统。
+   - 用户说“我已经打开的网页”：若本机浏览器已接管（attach 调试端口），`read_page` 可直接读当前页；否则用 `open_page({ url })` 在助手浏览器中打开该 URL 读取。
 
 ## 禁止事项的运行时执行
 - `forbidden` 条目在桥侧硬拦：`open_page`（导航前按 URL 预检 + 到达后按页面）、`click_navigation` / `fill_field` / 写工具（页面 + 目标按钮/字段标签）命中即返回 `forbidden_action`，不执行点击/填写/导航。

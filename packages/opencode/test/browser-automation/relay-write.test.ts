@@ -230,7 +230,7 @@ async function startHarness(
   const server = createBrowserMcpServer({
     hub,
     workspaceRoot: WORKSPACE_ROOT,
-    env: options.env,
+    env: { OPENHIVE_SYSTEM_SKILLS_ROOT: join(WORKSPACE_ROOT, "no-skills"), ...options.env },
     ...options.deps,
     audit,
   })

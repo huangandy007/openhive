@@ -3,11 +3,11 @@ import { DEFAULT_CDP_PORT, browserDriverOptionsFromEnv } from "../src/cdp"
 import { createBridgeRuntime } from "../src/index"
 
 describe("FR-004 本机助手驱动运行配置（环境变量）", () => {
-  test("缺省 attach 与默认调试端口 9222", () => {
+  test("缺省自动模式：优先 attach 9222，回退 owned 使用独立端口 9333", () => {
     const options = browserDriverOptionsFromEnv({})
-    expect(options.mode).toBe("attach")
+    expect(options.mode).toBe("auto")
     expect(options.attach?.port).toBe(DEFAULT_CDP_PORT)
-    expect(options.owned?.port).toBe(DEFAULT_CDP_PORT)
+    expect(options.owned?.port).toBe(9333)
   })
 
   test("OPENHIVE_BRIDGE_DRIVER=owned 与 OPENHIVE_BRIDGE_CDP_PORT 生效", () => {
@@ -28,7 +28,7 @@ describe("FR-004 本机助手驱动运行配置（环境变量）", () => {
       OPENHIVE_BRIDGE_CDP_PORT: "70000",
       OPENHIVE_BRIDGE_BROWSER_EXEC: "   ",
     })
-    expect(options.mode).toBe("attach")
+    expect(options.mode).toBe("auto")
     expect(options.attach?.port).toBe(DEFAULT_CDP_PORT)
     expect(options.owned?.executable).toBeUndefined()
   })
@@ -37,6 +37,6 @@ describe("FR-004 本机助手驱动运行配置（环境变量）", () => {
     const runtime = createBridgeRuntime({ env: { OPENHIVE_BRIDGE_DRIVER: "owned", OPENHIVE_BRIDGE_CDP_PORT: "9333" } })
     expect(runtime.driver.kind).toBe("owned")
     const defaultRuntime = createBridgeRuntime({ env: {} })
-    expect(defaultRuntime.driver.kind).toBe("attach")
+    expect(defaultRuntime.driver.kind).toBe("auto")
   })
 })

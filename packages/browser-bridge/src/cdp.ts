@@ -61,7 +61,7 @@ export class BrowserDriverError extends Error {
   }
 }
 
-export type BrowserDriverKind = "attach" | "owned"
+export type BrowserDriverKind = "attach" | "owned" | "auto"
 
 export interface PageInfo {
   readonly url: string
@@ -933,6 +933,91 @@ export class OwnedBrowserDriver extends CdpDriverBase {
   }
 }
 
+export interface AutoBrowserDriverOptions {
+  readonly attach?: BrowserLaunchOptions
+  readonly owned?: BrowserLaunchOptions
+}
+
+/**
+ * Auto 驱动：优先接管本机已开启 CDP 调试端口的浏览器（复用用户已登录的标签页），
+ * 端口不可用（如 9222 被普通浏览器占用/未开调试端口）时回退 Owned 专用浏览器。
+ * attach 阶段不自动拉起默认 profile 浏览器，避免 Chrome 已运行时启动参数不生效而卡超时。
+ */
+export class AutoBrowserDriver implements BrowserDriver {
+  private readonly attach: AttachCdpDriver
+  private readonly owned: OwnedBrowserDriver
+  private active: BrowserDriver | null = null
+
+  constructor(options: AutoBrowserDriverOptions = {}) {
+    this.attach = new AttachCdpDriver({ launchIfNotRunning: false, ...options.attach })
+    this.owned = new OwnedBrowserDriver(options.owned)
+  }
+
+  get kind(): BrowserDriverKind {
+    return this.active?.kind ?? "auto"
+  }
+
+  async connect(): Promise<void> {
+    if (this.active !== null) return
+    try {
+      await this.attach.connect()
+      this.active = this.attach
+      return
+    } catch {
+      await this.attach.close().catch(() => {})
+    }
+    await this.owned.connect()
+    this.active = this.owned
+  }
+
+  async close(): Promise<void> {
+    const active = this.active
+    this.active = null
+    if (active !== null) {
+      await active.close()
+      return
+    }
+    await this.attach.close().catch(() => {})
+    await this.owned.close().catch(() => {})
+  }
+
+  private requireActive(): BrowserDriver {
+    if (this.active === null) {
+      throw new BrowserDriverError("browser_unavailable", "浏览器尚未连接。")
+    }
+    return this.active
+  }
+
+  async evaluate(expression: string): Promise<unknown> {
+    return await this.requireActive().evaluate(expression)
+  }
+
+  async navigate(url: string): Promise<PageInfo> {
+    return await this.requireActive().navigate(url)
+  }
+
+  async currentPage(): Promise<PageInfo> {
+    return await this.requireActive().currentPage()
+  }
+
+  async click(ref: string): Promise<void> {
+    return await this.requireActive().click(ref)
+  }
+
+  async fill(ref: string, value: string): Promise<void> {
+    return await this.requireActive().fill(ref, value)
+  }
+
+  async screenshot(): Promise<ScreenshotResult> {
+    return await this.requireActive().screenshot()
+  }
+
+  diagnostics(): BridgeDiagnostics {
+    const active = this.active
+    return active?.diagnostics?.() ?? { browser: "unknown" }
+  }
+}
+
 export interface CreateBrowserDriverOptions {
   readonly mode?: BrowserDriverKind
   readonly attach?: BrowserLaunchOptions
@@ -944,33 +1029,51 @@ export const DRIVER_ENV = "OPENHIVE_BRIDGE_DRIVER"
 export const CDP_PORT_ENV = "OPENHIVE_BRIDGE_CDP_PORT"
 export const BROWSER_EXEC_ENV = "OPENHIVE_BRIDGE_BROWSER_EXEC"
 
-function portFromEnv(env: Env): number {
+/** 自动模式下回退 Owned 的默认调试端口（避开 9222 常被用户普通 Chrome 占用）。 */
+export const DEFAULT_AUTO_OWNED_CDP_PORT = 9333
+
+function portFromEnv(env: Env, fallback: number = DEFAULT_CDP_PORT): number {
   const raw = (env[CDP_PORT_ENV] ?? "").trim()
-  if (!/^\d+$/.test(raw)) return DEFAULT_CDP_PORT
+  if (!/^\d+$/.test(raw)) return fallback
   const value = Number(raw)
-  return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : DEFAULT_CDP_PORT
+  return Number.isInteger(value) && value >= 1 && value <= 65535 ? value : fallback
+}
+
+function modeFromEnv(env: Env): BrowserDriverKind {
+  const raw = (env[DRIVER_ENV] ?? "").trim().toLowerCase()
+  if (raw === "owned" || raw === "attach") return raw
+  return "auto"
 }
 
 export function browserDriverOptionsFromEnv(env: Env = process.env): CreateBrowserDriverOptions {
-  const mode: BrowserDriverKind = (env[DRIVER_ENV] ?? "").trim().toLowerCase() === "owned" ? "owned" : "attach"
-  const port = portFromEnv(env)
+  const mode = modeFromEnv(env)
+  const explicitPort = /^\d+$/.test((env[CDP_PORT_ENV] ?? "").trim()) ? portFromEnv(env, 0) : 0
+  const attachPort = explicitPort > 0 && explicitPort <= 65535 ? explicitPort : DEFAULT_CDP_PORT
+  const ownedFallback = mode === "owned" ? DEFAULT_CDP_PORT : DEFAULT_AUTO_OWNED_CDP_PORT
+  const ownedPort = explicitPort > 0 && explicitPort <= 65535 ? explicitPort : ownedFallback
   const executableRaw = (env[BROWSER_EXEC_ENV] ?? "").trim()
   const executable = executableRaw === "" ? undefined : executableRaw
   return {
     mode,
-    attach: { port, ...(executable === undefined ? {} : { executable }) },
-    owned: { port, env, ...(executable === undefined ? {} : { executable }) },
+    attach: { port: attachPort, ...(executable === undefined ? {} : { executable }) },
+    owned: { port: ownedPort, env, ...(executable === undefined ? {} : { executable }) },
   }
 }
 
 /**
- * 按模式构造驱动；上层只拿 `BrowserDriver` 接口，切换 Attach/Owned 不改变工具/快照/协议契约。
- * 缺省 Attach（复用用户已登录浏览器）；M0 判定不可用时切 `"owned"`。
+ * 按模式构造驱动；上层只拿 `BrowserDriver` 接口，切换 Attach/Owned/Auto 不改变工具/快照/协议契约。
+ * 缺省 Auto：优先接管本机已开启调试端口的浏览器，不可用时回退 Owned 专用浏览器。
  */
 export function createBrowserDriver(options: CreateBrowserDriverOptions = {}): BrowserDriver {
-  const mode = options.mode ?? "attach"
+  const mode = options.mode ?? "auto"
   if (mode === "attach") return new AttachCdpDriver(options.attach)
   if (mode === "owned") return new OwnedBrowserDriver(options.owned)
+  if (mode === "auto") {
+    return new AutoBrowserDriver({
+      ...(options.attach === undefined ? {} : { attach: options.attach }),
+      ...(options.owned === undefined ? {} : { owned: options.owned }),
+    })
+  }
   throw new Error(`不支持的浏览器驱动模式：${String(mode)}`)
 }
 

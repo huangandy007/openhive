@@ -289,7 +289,7 @@ function readArgsObject(rawArgs: unknown): Record<string, unknown> {
 }
 
 interface OpenPageArgs {
-  readonly system: string
+  readonly system?: string
   readonly url?: string
 }
 interface ReadPageArgs {
@@ -330,12 +330,15 @@ function optionalSystem(raw: Record<string, unknown>): string | undefined {
 function parseOpenPageArgs(rawArgs: unknown): OpenPageArgs {
   const raw = readArgsObject(rawArgs)
   assertOnlyKeys(raw, ["system", "url", SITE_SKILL_ARG])
-  const system = requiredNonEmptyString(raw, "system")
-  if (!SITE_SKILL_ID_PATTERN.test(system)) {
-    throw badInput("参数「system」只允许小写字母、数字、下划线和连字符")
-  }
+  const system = optionalSystem(raw)
   const url = optionalNonEmptyString(raw, "url")
-  return url === undefined ? { system } : { system, url }
+  if (system === undefined && url === undefined) {
+    throw badInput("缺少页面地址：通用网页请提供 url；配置站点技能的系统可传 system")
+  }
+  return {
+    ...(system === undefined ? {} : { system }),
+    ...(url === undefined ? {} : { url }),
+  }
 }
 
 const SKILL_SCOPED_KEYS = ["system", SITE_SKILL_ARG] as const
@@ -1288,6 +1291,8 @@ export class BridgeTools {
 
   private driverReady: Promise<void> | undefined
   private currentSystem: string | undefined
+  /** 通用网页只读模式（open_page 未传 system 时置位；禁止 fill_field，写工具本就需要 system）。 */
+  private genericPage = false
   /** 中继随调用下发的站点技能缓存（按 system；供后续 read/click 等无 system 参数的工具复用）。 */
   private readonly serverSkills = new Map<string, SiteSkillInfo>()
 
@@ -1524,8 +1529,9 @@ export class BridgeTools {
     const args = parseOpenPageArgs(rawArgs)
     const system = args.system
     const rawObject = readArgsObject(rawArgs)
-    const skill = await this.loadSiteSkill(system, rawObject[SITE_SKILL_ARG])
+    const skill = system === undefined ? undefined : await this.loadSiteSkill(system, rawObject[SITE_SKILL_ARG])
     this.currentSystem = system
+    this.genericPage = system === undefined
 
     let targetUrl = args.url
     if (targetUrl === undefined) {
@@ -1611,6 +1617,9 @@ export class BridgeTools {
     const args = parseFillFieldArgs(rawArgs)
     const ref = args.ref
     const value = args.value
+    if (args.system === undefined && this.genericPage) {
+      throw badInput("通用网页为只读模式，不支持填写字段；如需填写请使用配置了站点技能的内网业务系统")
+    }
     const skill = await this.resolveSkill(rawArgs, args.system)
     const state = await this.readPageState()
     await this.guardPage(state, skill)
@@ -1694,6 +1703,7 @@ export class BridgeTools {
     const rawObject = isRecord(rawArgs) ? rawArgs : undefined
     const payload = parseWritePayload(rawArgs)
     this.currentSystem = payload.system
+    this.genericPage = false
     const skill = await this.loadSiteSkill(payload.system, rawObject?.[SITE_SKILL_ARG])
     await this.ensureConnected()
     const pre = await this.readPageState()

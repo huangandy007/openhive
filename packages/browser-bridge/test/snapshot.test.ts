@@ -10,6 +10,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   AttachCdpDriver,
+  AutoBrowserDriver,
   BrowserDriverError,
   ELEMENT_NOT_FOUND_MESSAGE,
   OwnedBrowserDriver,
@@ -628,6 +629,78 @@ describe("T016 cdp · 驱动接口切换与门控", () => {
     expect(caught instanceof BrowserDriverError).toBe(true)
     expect(errorCodeOf(caught)).toBe("browser_unavailable")
     expect(spawned).toBe(false)
+  })
+
+  test("FR-006 Auto 驱动优先 attach 已开启调试端口的本机浏览器，不另起 owned 浏览器", async () => {
+    const cdp = createFakeCdp()
+    let spawned = false
+    const driver = createBrowserDriver({
+      mode: "auto",
+      attach: {
+        fetch: okFetch,
+        socketFactory: cdp.socketFactory,
+        now: () => 0,
+        sleep: async () => {},
+      },
+      owned: {
+        finder: () => "C:/Chrome/chrome.exe",
+        spawn: () => {
+          spawned = true
+          return { pid: 1, kill: () => {} }
+        },
+        fetch: okFetch,
+        socketFactory: createFakeCdp().socketFactory,
+        profileDir: "C:/tmp/openhive-profile",
+        now: () => 0,
+        sleep: async () => {},
+      },
+    })
+    expect(driver instanceof AutoBrowserDriver).toBe(true)
+    await driver.connect()
+    expect(spawned).toBe(false)
+    expect(driver.kind).toBe("attach")
+    expect(await driver.currentPage()).toEqual({ url: "https://example.test/", title: "示例" })
+    await driver.close()
+  })
+
+  test("FR-006 Auto 驱动 attach 不可用（9222 被占用/未开调试端口）时回退 owned 独立浏览器", async () => {
+    const cdp = createFakeCdp()
+    let spawnedArgs: readonly string[] | null = null
+    let attachAttempts = 0
+    const driver = createBrowserDriver({
+      mode: "auto",
+      attach: {
+        launchIfNotRunning: false,
+        fetch: async () => {
+          attachAttempts += 1
+          throw new Error("connect ECONNREFUSED")
+        },
+        socketFactory: createFakeCdp().socketFactory,
+        now: () => 0,
+        sleep: async () => {},
+      },
+      owned: {
+        port: 9333,
+        finder: () => "C:/Chrome/chrome.exe",
+        spawn: (_command, args) => {
+          spawnedArgs = args
+          return { pid: 9, kill: () => {} }
+        },
+        fetch: okFetch,
+        socketFactory: cdp.socketFactory,
+        profileDir: "C:/tmp/openhive-profile",
+        now: () => 0,
+        sleep: async () => {},
+      },
+    })
+    await driver.connect()
+    expect(attachAttempts).toBeGreaterThanOrEqual(1)
+    expect(spawnedArgs !== null).toBe(true)
+    expect(spawnedArgs!.includes("--remote-debugging-port=9333")).toBe(true)
+    expect(driver.kind).toBe("owned")
+    expect(await driver.currentPage()).toEqual({ url: "https://example.test/", title: "示例" })
+    await driver.close()
+    expect(cdp.sockets.every((socket) => socket.closed)).toBe(true)
   })
 
   test("FR-006 驱动按 ref 执行 click/fill（只派发 input/change，不含提交/Enter）与 screenshot", async () => {

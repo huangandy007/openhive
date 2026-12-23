@@ -117,7 +117,9 @@ const WRITE_TOOL_DESCRIPTIONS: Record<BrowserWriteTool, string> = {
 }
 
 const INSTRUCTIONS =
-  "openhive 浏览器中继：操作任何系统前先用 list_systems / get_site_skill 加载对应站点技能。" +
+  "openhive 浏览器中继：当用户要求查看某个 URL 或本机浏览器里已打开的网页时，优先使用本中继工具（open_page / read_page 等），不要先用 webfetch。" +
+  "任意网页可用通用只读模式：open_page 只传 url（不传 system），不要调用 list_systems / get_site_skill，不支持填写或写操作。" +
+  "内网业务系统先用 list_systems / get_site_skill 加载对应站点技能，再在工具中传 system。" +
   "只读与可逆填写工具直接执行，无需确认；写工具必须经用户确认后执行。" +
   "写工具成功以桥回读 verification 为准；遇到 write_failed / result_mismatch 必须立刻停下并报告，不得自动重试。" +
   "遇到 auth_required 请提示用户在浏览器里完成登录/认证后继续；" +
@@ -161,21 +163,22 @@ const TOOLS: readonly Tool[] = [
   {
     name: "open_page",
     description:
-      "在用户已接入的浏览器里打开目标系统页面，返回 { url, title, snapshot } 结构化快照。" +
+      "在用户已接入的浏览器里打开页面并返回 { url, title, snapshot } 结构化快照。" +
+      "用户给的是 URL 或要求查看本机浏览器已打开的网页时，优先使用本工具，不要先用 webfetch。" +
+      "任意网页用通用只读模式：只传 url、不传 system；配置了站点技能的内网业务系统传 system（url 可缺省取入口地址）。" +
       "只读/导航类，直接执行无需确认。失败时按返回的 code/message 停下，不得猜测页面状态或自行重试。",
     inputSchema: {
       type: "object",
       properties: {
-        system: { type: "string", description: "site skill 的系统 id" },
-        url: { type: "string", description: "要打开的页面 URL（缺省按 site skill 入口）" },
+        system: { type: "string", description: "site skill 的系统 id（内网业务系统必填；任意网页只读模式省略）" },
+        url: { type: "string", description: "要打开的页面 URL（通用只读模式必填；配置 system 时可缺省取站点入口）" },
       },
-      required: ["system"],
     },
   },
   {
     name: "read_page",
     description:
-      "读取当前页面的结构化快照（表单字段、表格、按钮、提示文本），不返回整页 HTML。" +
+      "读取当前页面的结构化快照（表单字段、表格、按钮、提示文本），不返回整页 HTML；通用网页只读模式下直接调用，可不传 system。" +
       "只读类，直接执行无需确认。快照超过上限会被裁剪并置 truncated/focusHint；" +
       "失败时按返回的 code/message 停下，不得猜测页面结构或自行重试。",
     inputSchema: {
@@ -843,14 +846,6 @@ function optionalSkillSystem(raw: Record<string, unknown>): string | undefined {
   return value
 }
 
-function requiredSkillSystem(raw: Record<string, unknown>): string {
-  const value = requiredNonEmptyString(raw, "system")
-  if (!isValidSiteSkillId(value)) {
-    throw new ToolArgumentError("参数「system」只允许小写字母、数字、下划线和连字符")
-  }
-  return value
-}
-
 function normalizeWriteArgs(rawArgs: unknown): BrowserWritePayload {
   try {
     const payload = normalizeWritePayload(rawArgs)
@@ -869,12 +864,18 @@ function normalizeArgs(tool: ReadFillMcpTool, rawArgs: unknown): Record<string, 
   switch (tool) {
     case "open_page": {
       assertOnlyKeys(rawArgs, ["system", "url"])
-      const system = requiredSkillSystem(rawArgs)
+      const system = optionalSkillSystem(rawArgs)
       const url = optionalNonEmptyString(rawArgs, "url")
+      if (system === undefined && url === undefined) {
+        throw new ToolArgumentError("缺少页面地址：通用网页请提供 url；内网业务系统请提供 system")
+      }
       if (url !== undefined && !isHttpUrl(url)) {
         throw new ToolArgumentError("参数「url」只允许 http/https 链接")
       }
-      return { system, ...(url === undefined ? {} : { url }) }
+      return {
+        ...(system === undefined ? {} : { system }),
+        ...(url === undefined ? {} : { url }),
+      }
     }
     case "read_page": {
       assertOnlyKeys(rawArgs, ["focus", "system"])
