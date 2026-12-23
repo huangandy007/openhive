@@ -280,8 +280,10 @@ describe("028 T006 · 浏览器自动化配对接入 HTTP 流程", () => {
       const owner = yield* 发(丁, `${路径.download}?code=${created.code}`)
       expect(owner.status).toBe(200)
       expect(owner.headers.get("content-type")).toBe("application/octet-stream")
+      const origin = "http://localhost"
+      const encodedOrigin = Buffer.from(origin, "utf8").toString("base64url")
       expect(owner.headers.get("content-disposition")).toBe(
-        `attachment; filename="openhive-browser-bridge-${created.code}.exe"`,
+        `attachment; filename="openhive-browser-bridge-${created.code}-s-${encodedOrigin}.exe"`,
       )
       expect(new Uint8Array(yield* Effect.promise(() => owner.arrayBuffer()))).toEqual(bytes)
 

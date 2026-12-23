@@ -496,6 +496,7 @@ export const BRIDGE_WRITE_TIMEOUT_MS = 60_000
 
 /** 中继/桥结构化错误码（data-model §3.4 + §5 的 user_takeover）。 */
 export const BROWSER_ERROR_CODES = [
+  "bad_input",
   "bridge_offline",
   "not_paired",
   "session_mismatch",
@@ -515,6 +516,7 @@ export type BrowserErrorCode = (typeof BROWSER_ERROR_CODES)[number]
 
 /** 面向模型的固定中文提示（一处定义；`auth_required` 为契约 §7 固定原文）。 */
 export const BROWSER_ERROR_MESSAGES: Record<BrowserErrorCode, string> = {
+  bad_input: "工具参数不合法",
   bridge_offline: "本机助手未在线，请先完成接入后再试。",
   not_paired: "本机助手尚未配对或绑定已失效，请重新配对。",
   session_mismatch: "本次调用不属于当前浏览器任务的会话，已拒绝。",
@@ -641,6 +643,8 @@ function normalizeCallTimeout(timeoutMs: number): number {
  * - 在途调用超时（读/填 30s、写 60s）→ `timeout`，**不自动重试**；迟到结果按 `requestId` 丢弃；
  * - 断线：在途调用与排队中未开始调用都返回 `bridge_offline`（不漂移到重连后的新连接）；
  * - 实际派发经 `BrowserBroker`（默认 `LocalBroker`，env=pg 时为 `PgNotifyBroker`）；
+ * - `pg` 模式下调用实例无本机在线桥时不直接判 `bridge_offline`：经 broker 广播到 owner，
+ *   owner 由 `acceptRemote` 送入同一 FIFO/会话队列执行并回传结果（本地在线仍可短路）；
  * - 每个 `BrowserHub` 只挂一份派发器（`setHandlers` 后注册为准），队列与回调同一处接线。
  */
 export class BrowserCallDispatcher {
@@ -715,7 +719,10 @@ export class BrowserCallDispatcher {
     if (existing !== undefined && existing.sessionId !== sessionId) {
       return Promise.resolve(browserFailure("session_mismatch"))
     }
-    if (existing === undefined && !this.hub.isOnline(userId)) {
+    // pg 模式下调用方实例可能没有本机在线桥：调用要经 PG 通知由 owner 实例执行，
+    // 不能在入队处直接判 bridge_offline；本地 broker 或远端入站执行（execution=local）仍需本机在线桥。
+    const needsLocalBridge = execution === "local" || this.broker.kind !== BROKER_PG
+    if (existing === undefined && needsLocalBridge && !this.hub.isOnline(userId)) {
       return Promise.resolve(browserFailure("bridge_offline"))
     }
 
@@ -756,7 +763,10 @@ export class BrowserCallDispatcher {
     }
     if (entry.settled) return
     state.active = entry
-    if (!this.hub.isOnline(entry.userId)) {
+    // pg 模式：调用方实例无在线桥时交给 broker 广播到 owner（owner 经 acceptRemote 入队执行）；
+    // 本地在线时仍可短路（PgNotifyBroker.dispatch 内 local.owns → local.dispatch）。
+    const canRemoteDispatch = entry.execution === "broker" && this.broker.kind === BROKER_PG
+    if (!this.hub.isOnline(entry.userId) && !canRemoteDispatch) {
       this.completeActive(state, entry, browserFailure("bridge_offline"))
       return
     }

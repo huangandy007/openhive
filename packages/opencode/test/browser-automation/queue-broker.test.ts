@@ -840,6 +840,58 @@ describe("028 T014 修复 · PG 远端调用经 owner 队列与会话绑定（FR
     expect(await remote).toEqual({ ok: true, data: { remote: true } })
   })
 
+  test("FR-027 PG 模式跨实例派发走 BrowserCallDispatcher：sender 无在线桥、owner 有桥，经假 PG 总线端到端", async () => {
+    const bus = createFakePgBus()
+    const ownerHub = await newHub()
+    const senderHub = await newHub()
+    const ownerBridge = await attachBridge(ownerHub, USER_A)
+    expect(senderHub.onlineUserIds()).toEqual([])
+    expect(ownerHub.onlineUserIds()).toEqual([USER_A])
+
+    const pgEnv = { [BROWSER_BROKER_ENV]: BROKER_PG }
+    const ownerDispatcher = new BrowserCallDispatcher(ownerHub, {
+      env: pgEnv,
+      queueTimeoutMs: 200,
+      brokerFactory: (env, local) =>
+        new PgNotifyBroker({
+          env,
+          instanceId: "inst_dispatch_owner",
+          local,
+          connectDb: bus.connectDb,
+          queueTimeoutMs: 200,
+        }),
+    })
+    const senderDispatcher = new BrowserCallDispatcher(senderHub, {
+      env: pgEnv,
+      queueTimeoutMs: 200,
+      brokerFactory: (env, local) =>
+        new PgNotifyBroker({
+          env,
+          instanceId: "inst_dispatch_sender",
+          local,
+          connectDb: bus.connectDb,
+          queueTimeoutMs: 200,
+        }),
+    })
+    cleanups.push(() => ownerDispatcher.close(), () => senderDispatcher.close())
+    await ownerDispatcher.listen()
+    await senderDispatcher.listen()
+
+    // 调用方实例没有在线桥：不得在 enqueue/startEntry 处直接判 bridge_offline。
+    const pending = senderDispatcher.call(request(USER_A, SESSION_A, "read_page", { focus: "跨实例" }, 1000))
+    await waitFor(() => ownerBridge.transport.calls().length === 1, "跨实例调用未到达 owner 桥", 1500)
+    const call = ownerBridge.transport.calls()[0]!
+    expect(call).toMatchObject({ type: "call", tool: "read_page", args: { focus: "跨实例" } })
+    const requestId = String(call.requestId)
+    expect(bus.published.some((item) => item.kind === "dispatch" && item.requestId === requestId)).toBe(true)
+
+    respond(ownerBridge.session, call, { cross: "ok" })
+    expect(await pending).toEqual({ ok: true, data: { cross: "ok" } })
+    expect(bus.published.some((item) => item.kind === "result" && item.requestId === requestId)).toBe(true)
+    expect(ownerBridge.transport.calls()).toHaveLength(1)
+    expect(senderHub.onlineUserIds()).toEqual([])
+  })
+
   test("FR-026/FR-027 远端同会话排队超时按本地语义返回 session_busy", async () => {
     const owner = await startOwnerQueue({ queueTimeoutMs: 40 })
     const sender = createRemoteSender(owner.bus, { queueTimeoutMs: 200 })

@@ -10,8 +10,16 @@
 | `OPENHIVE_BROWSER_SNAPSHOT_MAX_BYTES` | `32768` | 单次页面快照字节上限（测试可设小值如 `512`） |
 | `OPENHIVE_BROWSER_PAIRING_TTL_SECONDS` | `600` | 配对码有效期 |
 | `OPENHIVE_BROWSER_QUEUE_TIMEOUT_MS` | `60000` | 单用户排队等待上限 |
-| `OPENHIVE_BROWSER_BROKER` | `local` | 未来多副本用 `pg`（M1 默认本地） |
+| `OPENHIVE_BROWSER_BROKER` | `local` | 多副本用 `pg`（M1 默认本地）；`pg` 下调用方实例无本地在线桥时经 broker 跨实例派发到 owner，owner 经同一 FIFO/会话队列执行（假 PG 总线端到端已测，真实多副本仍属部署验收） |
 | `OPENHIVE_BROWSER_BRIDGE_BIN` | 未设 | 服务端下发下载的助手 exe 路径（未设时下载端点 404） |
+
+本机助手侧（`packages/browser-bridge` 独立进程，非内核 env）：
+
+| 变量 / 参数 | 默认 | 含义 |
+|---|---|---|
+| `--server <url>` | 无 | 显式指定 openhive 服务端基地址（http/https）；优先级高于环境变量与文件名内嵌 origin |
+| `OPENHIVE_BRIDGE_SERVER_URL` | 无 | 服务端基地址覆盖；未设时用下载文件名内嵌 origin，最后兜底 `http://127.0.0.1:4096` |
+| `OPENHIVE_BRIDGE_PAIR_CODE` | 无 | 配对码覆盖（优先级低于 `--pair`） |
 
 ## 1. 自动化测试（TDD：先红后绿，命令在受影响 package 内跑）
 
@@ -30,7 +38,7 @@ cd packages/opencode && bun test test/browser-automation/
 # 前端：引导卡、确认卡组件、权限 dock 分支、右栏挂载
 cd packages/app && bun test src/browser-automation/ src/pages/session/composer/session-permission-dock.test.tsx
 
-# 本机助手：配对码解析、快照裁剪、工具分类、协议信封
+# 本机助手：配对码/服务端地址解析、快照裁剪、工具分类、协议信封、写后回读基线、URL 协议边界
 cd packages/browser-bridge && bun test
 
 # 门禁（仓库根）
@@ -51,11 +59,12 @@ bun run typecheck
 9. **操作日志查询**（FR-025）：`GET /openhive/governance/audit-log?action=browser.write&actorId=...&targetType=browser_system&targetId=...` 能按用户/系统过滤出 ok/failed/denied；不再额外新建界面（断言无新页面路由）。
 10. **开关**（FR-024）：未设 `OPENHIVE_BROWSER_AUTOMATION_ENABLED` 时：配置无 `openhive-browser`、业务端点 404、`status.enabled=false`、前端 0 渲染引导卡；设为 `=1` 后重新验证。
 11. **前端**：引导卡状态机 `unpaired→pairing→ready/offline` 与失败诊断；按钮「下载本机助手」「检查」；固定文案无内部术语；权限 dock 仅在 metadata 含 `openhive_browser` 时切换为「确认提交/拒绝」（无「总是允许」），普通权限请求零回归。
+12. **最终评审修复回归**：① `fill` 改 DOM 但点击无效果 → `result_mismatch`（点击后才出现成功提示/列表变化才 ok）；② 下载文件名 `-s-<base64url(origin)>` 与 `--server`/env 优先级，远端桥可发现服务端；③ 默认页面监听 trusted 输入触发 `user_takeover`；④ 「您已登录系统/用户登录日志/账号登录记录」不误判 `auth_required`；⑤ 中继把站点技能 `_site_skill` 下发桥（缺失显式告警继续），桥合并/缓存，真实 pilot 技能 `auth_signals` 命中；⑥ `open_page` 与可导航链接/`Page.navigate` 只允 http/https（file/data/blob/about/javascript 拒绝）；⑦ pg 模式两个 `BrowserCallDispatcher` + 假 PG 总线跨实例派发；⑧ app/auth 共用 `fixtures/write-payload-matrix.json` 校验漂移。
 
 ## 2. 本机手工联调（不接真实内网系统，先用 fixture 页）
 
 1. 起真栈（按仓库既有真栈启动命令），设置 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 与 `OPENHIVE_BROWSER_BRIDGE_BIN=<编译出的 exe>`。
-2. 浏览器打开 openhive → 右栏出现「连接本机浏览器」引导卡 → 点「下载本机助手」→ 双击运行 `openhive-browser-bridge-<code>.exe` → 卡片自动变「就绪」。
+2. 浏览器打开 openhive → 右栏出现「连接本机浏览器」引导卡 → 点「下载本机助手」→ 双击运行 `openhive-browser-bridge-<code>-s-<base64url(origin)>.exe`（文件名携带配对码与服务端 origin；远端终端无需预置地址，也可显式 `--server <url>` 或 `OPENHIVE_BRIDGE_SERVER_URL`）→ 卡片自动变「就绪」。若桥所在终端没有本地站点技能文件，中继会在 `open_page`/写工具派发时随 `_site_skill` 下发入口指纹与认证信号；服务端技能缺失/非法时日志告警并继续，由桥本地技能/通用启发式兜底。
 3. 在本地用 fixture 页（模拟登录后表单/表格）打开一个标签页，在会话里让 AI 读取并填写；确认卡出现时核对 diff 与依据，点「确认提交」；检查操作日志有 `browser.write`。
 4. 打开 fixture 登录页/验证码页，再让 AI 操作 → 确认自动暂停并提示本人，无任何填写/点击。
 

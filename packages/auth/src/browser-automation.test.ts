@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
 import {
+  normalizeWritePayload,
   BROWSER_BRIDGE_BIN_ENV,
   BROWSER_BROKER_ENV,
   BROWSER_MCP_SERVER,
@@ -115,6 +118,35 @@ describe("pairingTtlSeconds（FR-002）", () => {
   test("非法值回落默认 600", () => {
     for (const raw of ["", "abc", "0", "-10", "3.5", "NaN"]) {
       expect(pairingTtlSeconds({ [BROWSER_PAIRING_TTL_SECONDS_ENV]: raw })).toBe(600)
+    }
+  })
+})
+
+describe("write payload 跨包样本矩阵（FR-010 / data-model §3.2）", () => {
+  interface MatrixCase {
+    readonly name: string
+    readonly input: unknown
+    readonly expected?: unknown
+  }
+  const parsed: unknown = JSON.parse(
+    readFileSync(
+      resolve(import.meta.dir, "../../../docs/superpowers/specs/028-browser-automation/fixtures/write-payload-matrix.json"),
+      "utf8",
+    ),
+  )
+  const fixture = parsed as { valid: MatrixCase[]; invalid: MatrixCase[] }
+
+  test("FR-010 共享矩阵：合法样本全部规范化成功且结果与 app 侧一致期望相同", () => {
+    expect(fixture.valid.length).toBeGreaterThan(0)
+    for (const item of fixture.valid) {
+      expect(normalizeWritePayload(item.input) as unknown).toEqual(item.expected)
+    }
+  })
+
+  test("FR-010 共享矩阵：非法样本全部抛错拒绝", () => {
+    expect(fixture.invalid.length).toBeGreaterThan(0)
+    for (const item of fixture.invalid) {
+      expect(() => normalizeWritePayload(item.input)).toThrow()
     }
   })
 })

@@ -254,6 +254,26 @@ export function listSystems(
 }
 
 /**
+ * 按系统 id 读取并解析 site skill（供中继下发桥侧识别字段用）。
+ * 失败码同 `getSiteSkill`。
+ */
+export function loadSiteSkillDocument(
+  system: unknown,
+  env: Record<string, string | undefined> = process.env,
+): SiteSkillResult<{ readonly system: string; readonly skill: SiteSkillDocument }> {
+  if (typeof system !== "string") {
+    return failure("bad_input", "参数 system 必须是字符串")
+  }
+  const id = system.trim()
+  if (!isValidSiteSkillId(id)) {
+    return failure("bad_input", "系统 id 不合法：只允许小写字母、数字、下划线和连字符")
+  }
+  const result = readSiteSkillFile(siteSkillsDir(env), id)
+  if (!result.ok) return result
+  return { ok: true, system: id, skill: result.skill }
+}
+
+/**
  * 按系统 id 读取 site skill 原文（只读）。
  *
  * 失败码：非法/空/穿越 → `bad_input`；合法但不存在 → `site_skill_not_found`；

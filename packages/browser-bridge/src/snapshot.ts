@@ -121,6 +121,8 @@ export interface RawPageSnapshot {
   readonly title?: string
   /** 页面可见文本（仅用于认证检测，不进入 PageSnapshot）。 */
   readonly text?: string
+  /** 页面内可信用户输入（pointerdown/mousedown/keydown）最近时间戳（epoch ms，供接管检测）。 */
+  readonly lastUserInputAt?: number
   readonly forms?: readonly RawFormSnapshot[]
   readonly tables?: readonly RawTableSnapshot[]
   readonly buttons?: readonly RawButtonSnapshot[]
@@ -379,11 +381,14 @@ export function classifyButtonKind(raw: Pick<RawButtonSnapshot, "label" | "tag" 
   const label = collapse(raw.label ?? "").toLowerCase()
   const compact = label.replace(/\s+/g, "")
   if (WRITE_BUTTON_KEYWORDS.some((keyword) => matchesButtonKeyword(label, compact, keyword))) return "write"
-  if (NAVIGATE_BUTTON_KEYWORDS.some((keyword) => matchesButtonKeyword(label, compact, keyword))) return "navigate"
 
   const tag = (raw.tag ?? "").trim().toLowerCase()
   const href = (raw.href ?? "").trim()
   const type = (raw.type ?? "").trim().toLowerCase()
+  // FR-023：锚点带非 http/https 协议（file:/data:/blob:/about:/javascript: 等）一律不视为可导航，
+  // 即使文案含导航关键词也不得走 click_navigation（防止把本地文件/脚本地址点开）。
+  if (tag === "a" && href !== "" && !isNavigableHref(href)) return "unknown"
+  if (NAVIGATE_BUTTON_KEYWORDS.some((keyword) => matchesButtonKeyword(label, compact, keyword))) return "navigate"
   if (tag === "a" && isNavigableHref(href)) return "navigate"
   if (tag === "input" && (type === "submit" || type === "image" || type === "reset")) return "write"
   if (tag === "button" && type === "submit") return "write"
@@ -391,10 +396,18 @@ export function classifyButtonKind(raw: Pick<RawButtonSnapshot, "label" | "tag" 
   return "unknown"
 }
 
+/**
+ * 可导航地址限制（FR-023）：绝对地址只接受 http/https；相对路径与 `//host` 继承当前页协议，
+ * 视为可导航；`#` 锚点与 `file:`/`data:`/`blob:`/`about:`/`javascript:` 等协议一律拒绝。
+ */
 function isNavigableHref(href: string): boolean {
-  if (href === "" || href === "#" || href.startsWith("#")) return false
-  if (/^javascript:/i.test(href)) return false
-  return true
+  const value = href.trim()
+  if (value === "" || value.startsWith("#")) return false
+  if (value.startsWith("//")) return true
+  const scheme = value.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/)
+  if (scheme === null) return true
+  const name = scheme[1]!.toLowerCase()
+  return name === "http" || name === "https"
 }
 
 /** 是否允许走 `click_navigation`：只有明确 `navigate` 的按钮；`unknown` 按写处理。 */
@@ -1185,6 +1198,25 @@ export function parseFixtureHtml(
 export const PAGE_SNAPSHOT_SCRIPT = `(function () {
   var REF_ATTR = "${SNAPSHOT_REF_ATTR}";
   var MAX_TEXT = ${PAGE_TEXT_MAX_CHARS};
+  var USER_INPUT_KEY = "__openhiveUserInputActivity";
+  var userInputActivity = null;
+  try {
+    if (!window[USER_INPUT_KEY]) {
+      var activityState = { installed: true, lastUserInputAt: 0 };
+      var recordUserInput = function (ev) {
+        try {
+          if (!ev || ev.isTrusted !== true) return;
+          activityState.lastUserInputAt = Date.now();
+        } catch (e) {}
+      };
+      var inputEvents = ["pointerdown", "mousedown", "keydown"];
+      for (var ie = 0; ie < inputEvents.length; ie++) {
+        document.addEventListener(inputEvents[ie], recordUserInput, true);
+      }
+      window[USER_INPUT_KEY] = activityState;
+    }
+    userInputActivity = window[USER_INPUT_KEY];
+  } catch (e) {}
   function clean(value) {
     return String(value == null ? "" : value).replace(/\\s+/g, " ").trim();
   }
@@ -1440,6 +1472,7 @@ export const PAGE_SNAPSHOT_SCRIPT = `(function () {
     url: String(location.href || ""),
     title: clean(document.title || ""),
     text: bodyText.slice(0, MAX_TEXT),
+    lastUserInputAt: userInputActivity && typeof userInputActivity.lastUserInputAt === "number" ? userInputActivity.lastUserInputAt : 0,
     forms: extractForms(),
     tables: extractTables(),
     buttons: extractButtons(),

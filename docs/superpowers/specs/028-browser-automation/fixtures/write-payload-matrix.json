@@ -1,0 +1,335 @@
+{
+  "description": "028 写工具载荷形状矩阵（data-model §3.2）：auth normalizeWritePayload 与 app readBrowserWriteMetadata 共用同一份样本，防跨包校验漂移。",
+  "valid": [
+    {
+      "name": "basic-all-fields",
+      "input": {
+        "system": "pilot-system",
+        "object": "表单：修改记录",
+        "operation": "update",
+        "target": "btn_save",
+        "changes": [
+          { "field": "备注", "before": "旧备注", "after": "新备注" },
+          { "field": "姓名", "before": null, "after": "张三" }
+        ],
+        "basis": "用户提供的修改内容",
+        "snapshotId": "snap_1"
+      },
+      "expected": {
+        "system": "pilot-system",
+        "object": "表单：修改记录",
+        "operation": "update",
+        "target": "btn_save",
+        "changes": [
+          { "field": "备注", "before": "旧备注", "after": "新备注" },
+          { "field": "姓名", "before": null, "after": "张三" }
+        ],
+        "basis": "用户提供的修改内容",
+        "snapshotId": "snap_1"
+      }
+    },
+    {
+      "name": "trim-required-and-snapshot-id-preserve-diff-whitespace",
+      "input": {
+        "system": "  sys-1  ",
+        "object": " 对象 ",
+        "operation": "create",
+        "target": " ref_1 ",
+        "changes": [{ "field": " 字段 ", "before": " 旧 ", "after": " 新 " }],
+        "basis": " 依据 ",
+        "snapshotId": " snap_2 "
+      },
+      "expected": {
+        "system": "sys-1",
+        "object": "对象",
+        "operation": "create",
+        "target": "ref_1",
+        "changes": [{ "field": "字段", "before": " 旧 ", "after": " 新 " }],
+        "basis": "依据",
+        "snapshotId": "snap_2"
+      }
+    },
+    {
+      "name": "snapshot-id-omitted-normalizes-null",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "delete",
+        "target": "btn_delete",
+        "changes": [{ "field": "编号", "before": "1", "after": null }],
+        "basis": "用户确认删除"
+      },
+      "expected": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "delete",
+        "target": "btn_delete",
+        "changes": [{ "field": "编号", "before": "1", "after": null }],
+        "basis": "用户确认删除",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "snapshot-id-null-and-empty-changes",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "confirm",
+        "target": "btn_confirm",
+        "changes": [],
+        "basis": "用户确认",
+        "snapshotId": null
+      },
+      "expected": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "confirm",
+        "target": "btn_confirm",
+        "changes": [],
+        "basis": "用户确认",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "operation-submit",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "submit",
+        "target": "btn_submit",
+        "changes": [],
+        "basis": "用户确认提交",
+        "snapshotId": "snap_3"
+      },
+      "expected": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "submit",
+        "target": "btn_submit",
+        "changes": [],
+        "basis": "用户确认提交",
+        "snapshotId": "snap_3"
+      }
+    }
+  ],
+  "invalid": [
+    { "name": "null-payload", "input": null },
+    { "name": "array-payload", "input": [] },
+    { "name": "string-payload", "input": "payload" },
+    {
+      "name": "unknown-top-field",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [],
+        "basis": "依据",
+        "snapshotId": null,
+        "extra": true
+      }
+    },
+    {
+      "name": "operation-outside-enum",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "approve",
+        "target": "btn",
+        "changes": [],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "operation-non-string",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": 1,
+        "target": "btn",
+        "changes": [],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "missing-system",
+      "input": {
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "blank-system",
+      "input": {
+        "system": "   ",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "blank-object",
+      "input": {
+        "system": "pilot-system",
+        "object": "",
+        "operation": "create",
+        "target": "btn",
+        "changes": [],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "blank-target",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": " ",
+        "changes": [],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "blank-basis",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [],
+        "basis": "",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "changes-not-array",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": "not-array",
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "changes-missing",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "change-item-not-object",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": ["not-object"],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "change-unknown-field",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [{ "field": "字段", "before": null, "after": "x", "extra": 1 }],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "change-missing-after",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [{ "field": "字段", "before": "旧" }],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "change-blank-field",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [{ "field": " ", "before": null, "after": "x" }],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "change-before-number",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [{ "field": "字段", "before": 1, "after": "x" }],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "change-after-number",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [{ "field": "字段", "before": null, "after": 1 }],
+        "basis": "依据",
+        "snapshotId": null
+      }
+    },
+    {
+      "name": "snapshot-id-number",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [],
+        "basis": "依据",
+        "snapshotId": 123
+      }
+    },
+    {
+      "name": "snapshot-id-blank",
+      "input": {
+        "system": "pilot-system",
+        "object": "对象",
+        "operation": "create",
+        "target": "btn",
+        "changes": [],
+        "basis": "依据",
+        "snapshotId": "  "
+      }
+    }
+  ]
+}

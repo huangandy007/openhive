@@ -504,6 +504,12 @@ describe("028 T013 · 仓库系统技能与试点 site skill 文件（FR-017 / F
     for (const field of ["entry_urls", "page_fingerprint", "auth_signals", "forbidden", "writes"] as const) {
       expect(parsed.skill[field].length).toBeGreaterThan(0)
     }
+    // 试点技能的 auth_signals 为具体短信号（可被桥侧解析命中），且 forbidden 不得与 writes 矛盾。
+    expect(parsed.skill.auth_signals.some((item) => item.includes("动态口令"))).toBe(true)
+    expect(parsed.skill.auth_signals.some((item) => item.includes("页面出现"))).toBe(false)
+    expect(parsed.skill.writes.some((item) => item.includes("delete_record"))).toBe(true)
+    expect(parsed.skill.forbidden.some((item) => item.includes("删除类按钮"))).toBe(false)
+    expect(parsed.skill.forbidden.some((item) => item.includes("批量删除"))).toBe(true)
 
     const body = parsed.body
     for (const phrase of [

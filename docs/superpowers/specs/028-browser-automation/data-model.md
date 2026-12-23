@@ -41,6 +41,7 @@
 
 - 心跳：桥每 30s 发 `ping`，服务端 `pong`；90s 无消息判离线（关闭连接、队列中未开始任务返回 `bridge_offline`）。
 - 连接断开/服务端关闭时：`WebSocketTracker` 风格关闭接入（沿用 `server/routes/instance/httpapi/websocket-tracker.ts`），未完成任务以 `bridge_offline` 失败；**写操作不自动重试**。
+- 多副本 `pg` broker：调用方实例无本地在线桥时不直接判 `bridge_offline`，由 `BrowserCallDispatcher` 经 `PgNotifyBroker` 广播 dispatch；拥有连接的 owner 实例经 `acceptRemote` 把远端调用送入同一 FIFO/会话绑定队列执行并广播 result（调用方等待 `timeoutMs + queueTimeout` 宽限）。本地在线桥可短路；真实多副本 PG `LISTEN/NOTIFY` 仍是部署验收缺口（单测用假 PG 总线端到端覆盖）。
 
 ### 2.3 中继 MCP 配置条目（全局配置）
 
@@ -103,6 +104,7 @@
 
 | code | 含义 | 是否可重试（相同操作） |
 |---|---|---|
+| `bad_input` | 工具参数/目标字段不合规（含只读字段、非 http/https 链接、畸形写载荷） | 否（修正参数/目标后再由用户决定） |
 | `bridge_offline` | 无在线助手/连接断开 | 否（需重新接入） |
 | `not_paired` | 未配对/绑定已撤销 | 否（需重新配对） |
 | `session_mismatch` | 非当前执行会话的调用 | 否 |
@@ -115,6 +117,7 @@
 | `snapshot_limited` | 快照超上限（随 `data` 附截断结果，不是失败） | — |
 | `timeout` | 调用超时 | 写操作否；只读可人工重发 |
 | `browser_unavailable` | 浏览器未启动/调试端口不可用 | 否（诊断提示） |
+| `user_takeover` | 用户已接管浏览器（默认来自页面可信输入监听时间戳，或上层注入活动标记） | 否（等待用户结束） |
 
 ## 4. 站点 skill 文件
 
@@ -133,6 +136,7 @@
 | 正文 | 字段语义对照表 + 常见操作流程 + 结构变化降级策略 |
 
 - M1 只交付试点系统一份；`list_systems` 列出可用 site skill，`get_site_skill(system)` 返回原文（只读工具）。
+- 远端桥终端可能没有本地站点技能文件：中继在派发 `open_page` / 写工具时把 `{ entry_urls, page_fingerprint, auth_signals }` 作为内部参数 `_site_skill` 下发，桥与本地技能合并后用于入口指纹/认证信号检测（不进入用户入参/审计 detail）；服务端技能缺失或非法时显式告警并按无技能继续派发（桥退回本地技能/通用启发式）。
 
 ## 5. 操作日志（复用 `auth.audit_event`）
 

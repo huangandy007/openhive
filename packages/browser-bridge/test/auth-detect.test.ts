@@ -91,6 +91,45 @@ describe("T016 auth-detect · FR-014 登录/认证页识别", () => {
     }
   })
 
+  test("FR-014 已登录状态/登录日志等业务文本不误判：您已登录系统/用户登录日志/账号登录记录等", () => {
+    const falsePositives: AuthDetectionInput[] = [
+      { text: "您已登录系统" },
+      { text: "欢迎使用，您已登录系统" },
+      { text: "用户登录日志" },
+      { text: "账号登录记录" },
+      { text: "用户登录日志 账号登录记录 登录状态：已登录" },
+      { title: "欢迎使用，您已登录系统" },
+      { title: "用户登录日志" },
+      { title: "账号登录记录" },
+      {
+        html: `<html><head><title>工作台</title></head><body>
+          <p>欢迎使用，您已登录系统</p>
+          <p>用户登录日志：共 3 条</p>
+          <p>账号登录记录</p>
+          <a href="/logout">退出登录</a>
+        </body></html>`,
+        url: "https://example.test/dashboard",
+      },
+    ]
+    for (const input of falsePositives) {
+      const result = detectAuth(input)
+      expect(result.status).toBe("ok")
+      expect(result.code === null).toBe(true)
+      expect(result.matched.length).toBe(0)
+    }
+
+    for (const input of [
+      { text: "请登录系统查看详情" },
+      { text: "请先登录后继续操作" },
+      { text: "登录已过期，请重新登录" },
+      { text: "请输入账号和密码" },
+    ] satisfies AuthDetectionInput[]) {
+      const result = detectAuth(input)
+      expect(result.status).toBe("auth_required")
+      expect(result.kind).toBe("login")
+    }
+  })
+
   test("FR-014 登录表单上下文（用户名 + 登录按钮，无密码框）仍判定 login", () => {
     const html = `<html><head><title>系统入口</title></head><body>
       <form>
@@ -152,6 +191,36 @@ describe("T016 auth-detect · FR-014 登录/认证页识别", () => {
       expect(result.kind).toBe("ukey")
       expect(result.message).toBe(AUTH_REQUIRED_MESSAGE)
     }
+  })
+
+  test("FR-014 site skill auth_signals 支持自然语句/引号词/顿号或列表解析，并在任一具体特征命中时暂停", () => {
+    const quoted = detectAuth({
+      text: "记录查询 请输入口令",
+      authSignals: ["页面出现登录表单或「账号」「口令」输入框"],
+    })
+    expect(quoted.status).toBe("auth_required")
+    expect(quoted.kind).toBe("site_skill")
+    expect(quoted.matched.some((item) => item.includes("site_skill:"))).toBe(true)
+
+    const split = detectAuth({
+      text: "记录查询 请提供动态口令",
+      authSignals: ["出现验证码、动态口令、UKey、人脸或语音认证提示"],
+    })
+    expect(split.status).toBe("auth_required")
+    expect(split.kind).toBe("site_skill")
+
+    const scoped = detectAuth({
+      html: `<html><head><title>业务</title></head><body><p>请输入口令</p></body></html>`,
+      authSignals: ["text:请输入口令", "field:不存在的字段"],
+    })
+    expect(scoped.status).toBe("auth_required")
+    expect(scoped.kind).toBe("site_skill")
+
+    const miss = detectAuth({
+      text: "记录查询 编号 名称",
+      authSignals: ["出现验证码、动态口令、UKey、人脸或语音认证提示"],
+    })
+    expect(miss.status).toBe("ok")
   })
 
   test("FR-014 site skill auth_signals 命中同样暂停，并保留命中的特征", () => {

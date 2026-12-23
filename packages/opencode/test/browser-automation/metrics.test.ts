@@ -214,6 +214,49 @@ describe("028 T018 · 浏览器自动化指标（FR-028）", () => {
     expect(snapshotBrowserMetrics().confirmationRejectRate).toBe(0)
   })
 
+  test("FR-028 任务步数只统计通过身份/会话/工具名/参数门之后的工具执行（门失败不计数）", async () => {
+    resetBrowserMetrics()
+    const hub = new BrowserHub({ authTimeoutMs: 1000, heartbeatTimeoutMs: 30_000, lastSeenWriteIntervalMs: 0 })
+    const server = createBrowserMcpServer({ hub, workspaceRoot: WORKSPACE_ROOT, timeoutMs: 50 })
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
+    await server.connect(serverSide)
+    const client = new Client({ name: "metrics-gates-test", version: "0.0.0" })
+    await client.connect(clientSide)
+    try {
+      const directory = join(WORKSPACE_ROOT, USER_A, PROJECT)
+
+      const noIdentity = await client.callTool({ name: "read_page", arguments: {} })
+      expect(noIdentity.isError).toBe(true)
+      const noSession = await client.callTool({
+        name: "read_page",
+        arguments: {},
+        _meta: { "openhive/user": USER_A, "openhive/directory": directory },
+      })
+      expect(noSession.isError).toBe(true)
+      const unknown = await client.callTool({ name: "click", arguments: {}, _meta: metaFor() })
+      expect(unknown.isError).toBe(true)
+      const badArgs = await client.callTool({
+        name: "read_page",
+        arguments: { focus: "x", extra: 1 },
+        _meta: metaFor(),
+      })
+      expect(badArgs.isError).toBe(true)
+      expect(snapshotBrowserMetrics().taskSteps).toBe(0)
+      expect(snapshotBrowserMetrics().taskDurationSamples).toBe(0)
+
+      const valid = await client.callTool({ name: "read_page", arguments: {}, _meta: metaFor() })
+      expect(valid.isError).toBe(true) // 无在线桥 → bridge_offline，但已通过各道门，计为一次工具步。
+      const after = snapshotBrowserMetrics()
+      expect(after.taskSteps).toBe(1)
+      expect(after.taskDurationSamples).toBe(1)
+      expect(after.taskDurationLastMs).toBeGreaterThanOrEqual(0)
+    } finally {
+      hub.closeAll()
+      await client.close()
+      await server.close()
+    }
+  })
+
   test("FR-028 中继接线：在线连接数、转发请求、任务步数与耗时、快照字节随真实调用递增", async () => {
     resetBrowserMetrics()
     const hub = new BrowserHub({ authTimeoutMs: 1000, heartbeatTimeoutMs: 30_000, lastSeenWriteIntervalMs: 0 })

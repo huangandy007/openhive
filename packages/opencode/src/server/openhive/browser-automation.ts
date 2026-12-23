@@ -26,6 +26,8 @@ export * as OpenhiveBrowserAutomation from "./browser-automation"
  * - 下载先校验「当前用户正是该码持有者」，再读 `OPENHIVE_BROWSER_BRIDGE_BIN`；下载不消费配对码；
  * - `serverUrl` 的 host 取 `x-forwarded-host` → `host` → 请求 URL 的 host，协议固定 `wss://`
  *   （契约 §4 的 `wss://<host>/.../bridge/ws`；反向代理须转发 host 头）；
+ * - 下载文件名 `openhive-browser-bridge-<code>-s-<base64url(origin)>.exe`：origin 取请求
+ *   host + http/https 协议（`x-forwarded-proto` 优先），供远端本机助手发现服务端（FR-019）；
  * - WS 首帧 5s 内 `auth`，通过 T002 `verifyBridgeToken` 后进 `BrowserHub` 在线表；无效/超时 4401，
  *   90s 无消息 4408，新连接替换旧连接；关闭收尾走 `WebSocketTracker`。
  */
@@ -154,6 +156,31 @@ function bridgeServerUrl(request: HttpServerRequest.HttpServerRequest): string {
   return `wss://${host || url.host}${PATH.bridgeWs}`
 }
 
+/**
+ * 请求对应的服务端 origin（http/https）：host 取 `x-forwarded-host` → `host` → 请求 URL；
+ * 协议取 `x-forwarded-proto`（http/https）→ 请求 URL 协议。用于把服务端地址编码进下载文件名，
+ * 让远端终端上的本机助手无需预置环境变量即可找到配对服务端（FR-019）。
+ */
+function bridgeServerOrigin(request: HttpServerRequest.HttpServerRequest): string {
+  const url = new URL(request.url, "http://localhost")
+  const forwardedHost = request.headers["x-forwarded-host"]
+  const rawHost = forwardedHost ?? request.headers.host ?? url.host
+  const host = rawHost.split(",")[0].trim() || url.host
+  const forwardedProto = (request.headers["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase()
+  const proto =
+    forwardedProto === "https" || forwardedProto === "http"
+      ? forwardedProto
+      : url.protocol === "https:"
+        ? "https"
+        : "http"
+  return `${proto}://${host}`
+}
+
+/** 下载文件名里内嵌的 origin 编码（base64url，不含配对码/token 之外的信息）。 */
+function encodeOriginForFilename(origin: string): string {
+  return Buffer.from(origin, "utf8").toString("base64url")
+}
+
 function handleStatus(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
   return Effect.gen(function* () {
     const user = yield* 当前用户
@@ -224,10 +251,12 @@ function handleDownload(request: HttpServerRequest.HttpServerRequest, deps: Deps
       Stream.map((chunk) => new Uint8Array(chunk)),
       Stream.catchCause(() => Stream.empty),
     )
+    const originCode = encodeOriginForFilename(bridgeServerOrigin(request))
     return HttpServerResponse.stream(body, {
       contentType: "application/octet-stream",
       headers: {
-        "content-disposition": `attachment; filename="openhive-browser-bridge-${code}.exe"`,
+        // 文件名同时嵌入一次性配对码与服务端 origin（base64url），远端桥据此发现配对服务端。
+        "content-disposition": `attachment; filename="openhive-browser-bridge-${code}-s-${originCode}.exe"`,
       },
     })
   })

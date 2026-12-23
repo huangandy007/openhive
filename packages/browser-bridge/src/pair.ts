@@ -3,8 +3,11 @@
  *
  * 配对码来源优先级（contracts/bridge-protocol.md §7）：
  * `--pair <code>` 参数 → env `OPENHIVE_BRIDGE_PAIR_CODE` → 自身可执行文件名
- * `openhive-browser-bridge-<code>.exe`（也支持无扩展名）。均无则返回固定中文指引，
+ * `openhive-browser-bridge-<code>-s-<base64url(origin)>.exe`（旧无 -s- 也兼容）。均无则返回固定中文指引，
  * 由入口打印后非零退出（本模块不直接打印，也不记录配对码或 token）。
+ *
+ * 服务端基地址优先级：显式注入 > `--server <url>` > env `OPENHIVE_BRIDGE_SERVER_URL` >
+ * 下载文件名内嵌 origin（远端终端据此发现配对服务端）> 已有配置 origin > 本机缺省 `http://127.0.0.1:4096`。
  *
  * 配对成功只把 `{ token, serverUrl, bridgeId, terminalName }` 写进
  * `<用户目录>/openhive-browser-bridge/bridge.json`，目录按需创建、文件权限尽力 `.chmod 0600`；
@@ -25,6 +28,7 @@ import {
   PAIR_CODE_ENV,
   PAIR_CODE_FILENAME_REGEX,
   PAIR_GUIDANCE,
+  SERVER_URL_ARG,
   SERVER_URL_ENV,
 } from "./constants"
 
@@ -77,6 +81,8 @@ export type PairResult =
 export interface PairBridgeOptions extends BridgeConfigLocation {
   readonly code: string
   readonly serverBaseUrl?: string
+  readonly argv?: readonly string[]
+  readonly executablePath?: string
   readonly env?: Env
   /** 已有 bridge 配置（重配对时用于回退服务端 origin；不覆盖显式/env 地址）。 */
   readonly config?: BridgeConfig | null
@@ -101,11 +107,59 @@ function nonEmptyString(value: unknown): string | null {
   return trimmed === "" ? null : trimmed
 }
 
-/** 从自身可执行文件名（basename）解析 8 位配对码；支持 `.exe` 与无扩展名。 */
+/** 从自身可执行文件名（basename）解析 8 位配对码；支持 `.exe`、无扩展名与 `-s-<origin>` 段。 */
 export function parsePairCodeFromPath(filePath: string): string | null {
   const base = filePath.split(/[\\/]/).pop() ?? ""
   const match = PAIR_CODE_FILENAME_REGEX.exec(base)
   return match?.[1] === undefined ? null : match[1].toUpperCase()
+}
+
+/**
+ * 从下载文件名解析服务端 origin（`openhive-browser-bridge-<code>-s-<base64url(origin)>.exe`）。
+ * 只接受 http/https origin；缺段、畸形 base64 或非 http(s) 一律返回 null。
+ */
+export function parseServerOriginFromPath(filePath: string): string | null {
+  const base = filePath.split(/[\\/]/).pop() ?? ""
+  const match = PAIR_CODE_FILENAME_REGEX.exec(base)
+  const encoded = match?.[2]
+  if (encoded === undefined || encoded === "") return null
+  let decoded: string
+  try {
+    decoded = Buffer.from(encoded, "base64url").toString("utf8").trim()
+  } catch {
+    return null
+  }
+  try {
+    const parsed = new URL(decoded)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null
+    return parsed.origin
+  } catch {
+    return null
+  }
+}
+
+/** 解析 `--server <url>` / `--server=<url>`（只接受 http/https 绝对地址）。 */
+export function parseServerFlag(argv: readonly string[] | undefined): string | null {
+  if (argv === undefined) return null
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index] ?? ""
+    let value: string | null = null
+    if (arg === SERVER_URL_ARG) {
+      const next = argv[index + 1]
+      if (typeof next === "string" && !next.startsWith("-") && next.trim() !== "") value = next.trim()
+    } else if (arg.startsWith(`${SERVER_URL_ARG}=`)) {
+      const raw = arg.slice(SERVER_URL_ARG.length + 1).trim()
+      if (raw !== "") value = raw
+    }
+    if (value === null) continue
+    try {
+      const parsed = new URL(value)
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") return stripTrailingSlash(value)
+    } catch {
+      // 非绝对 URL：忽略该参数，继续落到下一来源。
+    }
+  }
+  return null
 }
 
 /**
@@ -156,19 +210,29 @@ function httpOriginFromServerUrl(serverUrl: string): string | null {
 }
 
 /**
- * 解析配对请求的服务端基地址：显式注入 > env `OPENHIVE_BRIDGE_SERVER_URL` >
- * 已有配置里 `serverUrl` 的 origin（ws→http / wss→https）> 本机缺省。
+ * 解析配对请求的服务端基地址优先级：
+ * 显式注入 > `--server <url>` > env `OPENHIVE_BRIDGE_SERVER_URL` > 下载文件名内嵌 origin
+ * > 已有配置里 `serverUrl` 的 origin（ws→http / wss→https）> 本机缺省。
  */
 export function resolveServerBaseUrl(options: {
   readonly serverBaseUrl?: string
+  readonly argv?: readonly string[]
   readonly env?: Env
+  readonly executablePath?: string
   readonly config?: BridgeConfig | null
 }): string {
   const explicit = nonEmptyString(options.serverBaseUrl)
   if (explicit !== null) return stripTrailingSlash(explicit)
 
+  const fromArgv = parseServerFlag(options.argv)
+  if (fromArgv !== null) return fromArgv
+
   const fromEnv = nonEmptyString((options.env ?? {})[SERVER_URL_ENV])
   if (fromEnv !== null) return stripTrailingSlash(fromEnv)
+
+  const fromFilename =
+    options.executablePath === undefined ? null : parseServerOriginFromPath(options.executablePath)
+  if (fromFilename !== null) return fromFilename
 
   const fromConfig = options.config ? httpOriginFromServerUrl(options.config.serverUrl) : null
   if (fromConfig !== null) return fromConfig
@@ -276,7 +340,9 @@ export async function pairBridge(options: PairBridgeOptions): Promise<PairResult
 
   const serverBaseUrl = resolveServerBaseUrl({
     serverBaseUrl: options.serverBaseUrl,
+    ...(options.argv === undefined ? {} : { argv: options.argv }),
     env: options.env,
+    ...(options.executablePath === undefined ? {} : { executablePath: options.executablePath }),
     config: options.config,
   })
   const url = `${serverBaseUrl}${BRIDGE_PAIR_PATH}`

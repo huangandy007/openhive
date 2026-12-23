@@ -14,16 +14,21 @@
  * - `fill_field` 只调用 `driver.fill`（set value/select + input/change，不派发 Enter、不提交）；
  *   `click_navigation` 只接受快照中 `navigate` 类按钮，写/未知按钮一律 `element_not_found`；
  * - 写工具严格校验 `BrowserWritePayload`（与 `auth/browser-automation.ts` 同形），按 `changes`
- *   解析目标字段并填值，再点击 `target` **恰好一次**；写后轮询回读页面，只有预期结果**相对写前**可见/变化
- *   才返回 `{ ok:true, verification:{status:"ok",evidence,snapshotId}, snapshot? }`；不符 `result_mismatch`、
- *   页面报错/提交失败 `write_failed`、认证中断 `auth_required`；**任何失败都不自动重试**；
- * - 可选 `snapshot` 只返回通过 `PageSnapshot` 形状校验的对象（非法时丢弃快照但保留 verification）。
+ *   解析目标字段（只读字段拒填 `bad_input`）并填值、取 `afterFill` 基线，再点击 `target` **恰好一次**；
+ *   写后轮询回读，只有预期结果相对写前已改变且点击后相对 `afterFill` 有可观察结果（新提示/URL/标题/
+ *   列表/表单变化，或值落到只读/结果区）才返回 `{ ok:true, verification:{...}, snapshot? }`；
+ *   不符 `result_mismatch`、页面报错/提交失败 `write_failed`、认证中断 `auth_required`；**任何失败都不自动重试**；
+ * - 可选 `snapshot` 只返回通过 `PageSnapshot` 形状校验的对象（非法时丢弃快照但保留 verification）；
+ * - 中继随 `open_page`/写工具下发的内部参数 `_site_skill` 会与本地站点技能合并并缓存，供后续调用复用。
  *
  * ## 安全口径
  *
  * - 不暴露通用 `click` / 任意 JS；驱动 `evaluate` 只喂 `PAGE_SNAPSHOT_SCRIPT`；
+ * - `open_page` 目标地址与可导航链接只允许 http/https（相对链接继承当前页协议）；
  * - 桥侧错误码只使用契约/中继可识别集合（+ `bad_input`），固定文案与服务端 `BROWSER_ERROR_MESSAGES` 一致；
- * - `siteSkillProvider` 可注入；缺省由 `index.ts` 读取同机站点技能，失败退化为通用启发式。
+ * - `siteSkillProvider` 可注入；缺省由 `index.ts` 读取同机站点技能，失败退化为通用启发式；
+ * - 用户接管默认来源是 `PAGE_SNAPSHOT_SCRIPT` 捕获的页面可信输入时间戳（`lastUserInputAt`），
+ *   可叠加注入 `userActivity` provider（取较近者）。
  */
 
 import { randomBytes } from "node:crypto"
@@ -66,6 +71,9 @@ export const WRITE_FAILED_MESSAGE = "写操作执行失败，请停下并报告�
 export const RESULT_MISMATCH_MESSAGE = "提交后回读结果与预期不符，请立刻停下并报告，不要自动重试。"
 export const SNAPSHOT_LIMITED_MESSAGE = "结果超过大小上限，请聚焦更小的范围后重试。"
 export const TIMEOUT_MESSAGE = "调用超时，请稍后重试或检查本机助手状态。"
+
+/** 中继随 open_page/写工具下发的站点技能内部参数（不来自用户入参，桥校验后剥离）。 */
+export const SITE_SKILL_ARG = "_site_skill"
 
 /** 桥执行面工具清单（`list_systems` / `get_site_skill` 由中继本地执行，不在此列）。 */
 export const BRIDGE_TOOL_NAMES = [
@@ -275,7 +283,7 @@ interface ScreenshotArgs {
 
 function parseOpenPageArgs(rawArgs: unknown): OpenPageArgs {
   const raw = readArgsObject(rawArgs)
-  assertOnlyKeys(raw, ["system", "url"])
+  assertOnlyKeys(raw, ["system", "url", SITE_SKILL_ARG])
   const system = requiredNonEmptyString(raw, "system")
   const url = optionalNonEmptyString(raw, "url")
   return url === undefined ? { system } : { system, url }
@@ -343,6 +351,7 @@ export function parseWritePayload(rawArgs: unknown): BridgeWritePayload {
   try {
     if (!isRecord(rawArgs)) throw new Error("浏览器写工具参数必须是对象")
     for (const key of Object.keys(rawArgs)) {
+      if (key === SITE_SKILL_ARG) continue
       if (!WRITE_PAYLOAD_KEYS.has(key)) throw new Error(`浏览器写工具参数含未知字段：${key}`)
     }
     const operationRaw = rawArgs.operation
@@ -405,6 +414,39 @@ function normalizeSiteSkill(value: unknown): SiteSkillInfo | undefined {
 
 function normalizeForMatch(value: string): string {
   return value.toLowerCase().replace(/\s+/g, "")
+}
+
+/** FR-023：open_page 目标地址只允许绝对 http/https。 */
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value.trim())
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
+/** 合并本地与服务端下发的站点技能：服务端非空字段优先，本地补齐缺失字段。 */
+function mergeSiteSkill(
+  local: SiteSkillInfo | undefined,
+  server: SiteSkillInfo | undefined,
+): SiteSkillInfo | undefined {
+  if (local === undefined) return server
+  if (server === undefined) return local
+  const pick = (serverValue: readonly string[] | undefined, localValue: readonly string[] | undefined) =>
+    serverValue !== undefined && serverValue.length > 0 ? serverValue : localValue
+  const entryUrls = pick(server.entry_urls, local.entry_urls)
+  const pageFingerprint = pick(server.page_fingerprint, local.page_fingerprint)
+  const authSignals = pick(server.auth_signals, local.auth_signals)
+  const id = server.id ?? local.id
+  const name = server.name ?? local.name
+  return {
+    ...(id === undefined ? {} : { id }),
+    ...(name === undefined ? {} : { name }),
+    ...(entryUrls === undefined ? {} : { entry_urls: entryUrls }),
+    ...(pageFingerprint === undefined ? {} : { page_fingerprint: pageFingerprint }),
+    ...(authSignals === undefined ? {} : { auth_signals: authSignals }),
+  }
 }
 
 function collapseText(value: string): string {
@@ -474,6 +516,27 @@ function fingerprintNeedles(entry: string): { scope: string; needles: string[] }
   return { scope, needles: body === "" ? [] : [body] }
 }
 
+const ASCII_WORD_NEEDLE = /^[a-z0-9]+$/i
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
+
+/**
+ * 单个检索词是否命中文本：纯 ASCII 短词按词边界匹配（`back` 不命中 `Backup`），
+ * 中文/混合词按去空白小写子串匹配（容忍中文词间空白）。
+ */
+function haystackMatchesNeedle(rawHaystack: string, needle: string): boolean {
+  const trimmed = needle.trim()
+  if (ASCII_WORD_NEEDLE.test(trimmed)) {
+    const body = escapeRegExp(trimmed)
+    return new RegExp(`(?:^|[^a-z0-9])${body}(?:[^a-z0-9]|$)`, "i").test(rawHaystack)
+  }
+  const normalized = normalizeForMatch(needle)
+  if (normalized === "") return true
+  return normalizeForMatch(rawHaystack).includes(normalized)
+}
+
 /**
  * 保守的 page_fingerprint 判定（仅用于 `open_page` 入口页识别）：
  * 每条特征抽取到的词（引号词或简单词列表）必须全部出现在对应页面区域（默认全页可见要素）。
@@ -485,11 +548,10 @@ export function matchesPageFingerprint(entries: readonly string[], state: PageSt
   for (const entry of entries) {
     const { scope, needles } = fingerprintNeedles(entry)
     if (needles.length === 0) continue
-    const haystack = normalizeForMatch(stacks[scope] ?? stacks.all ?? "")
+    const haystack = stacks[scope] ?? stacks.all ?? ""
     for (const needle of needles) {
-      const normalized = normalizeForMatch(needle)
-      if (normalized === "") continue
-      if (!haystack.includes(normalized)) return false
+      if (normalizeForMatch(needle) === "") continue
+      if (!haystackMatchesNeedle(haystack, needle)) return false
     }
   }
   return true
@@ -613,6 +675,63 @@ function pageContainsValue(state: PageState, value: string): boolean {
   return false
 }
 
+/**
+ * 写回读（FR-012/FR-013）：期望值是否在「非可编辑承载区」可见——只读字段、表格单元格、
+ * 剔除标签/表头/提示后的可见值文本、成功提示。用于识别点击后真正落到结果区/新页面的值，
+ * 避免把 fill 刚写进可编辑输入框的值当成写操作成果。
+ */
+function pageContainsValueOutsideEditable(state: PageState, value: string): boolean {
+  const needle = collapseText(value)
+  if (needle === "") return false
+  const snapshot = state.snapshot
+  for (const form of snapshot.forms) {
+    for (const field of form.fields) {
+      if (field.readonly && field.value.trim() !== "" && collapseText(field.value) === needle) return true
+    }
+  }
+  for (const table of snapshot.tables) {
+    for (const row of table.rows) {
+      for (const cell of row) {
+        if (cell.trim() !== "" && collapseText(cell) === needle) return true
+      }
+    }
+  }
+  const rawText = state.raw.text
+  if (typeof rawText === "string" && rawText.trim() !== "") {
+    if (textHasToken(stripNonValueText(rawText, snapshot), needle)) return true
+  }
+  for (const notice of snapshot.notices) {
+    if (isSuccessNotice(notice) && textHasToken(notice, needle)) return true
+  }
+  return false
+}
+
+/**
+ * 点击后是否有相对 **fill 之后基线** 的可观察结果：
+ * 成功提示/失败提示/页面 URL/标题/表单/列表/按钮变化，或预期值新出现在只读/结果/文本区
+ *（写前已存在的值不算新出现）。点击静默无效果时 fill 已改的值不会让这里为真。
+ */
+function postClickObservable(
+  pre: PageState,
+  afterFill: PageState,
+  post: PageState,
+  expectedChanges: readonly ExpectedChange[],
+): boolean {
+  if (pageChanged(afterFill.snapshot, post.snapshot)) return true
+  for (const change of expectedChanges) {
+    const afterNorm = collapseText(change.after)
+    if (afterNorm === "") continue
+    if (
+      pageContainsValueOutsideEditable(post, change.after) &&
+      !pageContainsValueOutsideEditable(afterFill, change.after) &&
+      !pageContainsValue(pre, change.after)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 function pageChanged(before: PageSnapshot, after: PageSnapshot): boolean {
   return (
     before.url !== after.url ||
@@ -704,28 +823,37 @@ function expectedChangeSatisfied(pre: PageState, post: PageState, change: Expect
 }
 
 /**
- * 写后回读判定：
- * - 有非空 `changes[].after` 时，每条 expected change 必须相对写前达成（字段改值或新值出现）才算成功；
- *   出现失败提示且预期未达成 → `write_failed`；预期达成但同页出现失败提示（冲突）→ `result_mismatch`；
- * - 无 after 值时，成功提示或页面结构变化视为成功；失败提示 → `write_failed`；
+ * 写后回读判定（以 fill 后快照 `afterFill` 为点击基线，`pre` 仅用于排除写前已存在的值）：
+ * - 有非空 `changes[].after` 时，每条 expected change 必须相对写前达成，且点击后相对 `afterFill`
+ *   出现可观察结果（成功提示/页面标题 URL/列表/表单变化，或值落到只读/结果区/新页面），
+ *   填值已改 DOM 而点击无效果不算成功；
+ * - 出现失败提示且预期未达成 → `write_failed`；预期达成但同页出现失败提示（冲突）→ `result_mismatch`；
+ * - 无 after 值时，相对 `afterFill` 的成功提示或页面结构变化视为成功；失败提示 → `write_failed`；
  * - 什么都没出现 → `pending`（等待页面 settle 再读，超时判 `result_mismatch`）。
  */
 function evaluateWriteReadback(
   pre: PageState,
+  afterFill: PageState,
   post: PageState,
   expectedChanges: readonly ExpectedChange[],
 ): ReadbackOutcome {
   const snapshot = post.snapshot
   const failureNotices = snapshot.notices.filter(isFailureNotice)
-  const successNotices = snapshot.notices.filter(isSuccessNotice)
+  const successNotices = snapshot.notices
+    .filter(isSuccessNotice)
+    .filter((notice) => !afterFill.snapshot.notices.includes(notice))
   const expectedValues = expectedChanges.map((change) => change.after)
   const expectedVisible =
     expectedChanges.length > 0 && expectedChanges.every((change) => expectedChangeSatisfied(pre, post, change))
+  const observable = postClickObservable(pre, afterFill, post, expectedChanges)
   const conflict = failureNotices.length > 0 && (expectedVisible || successNotices.length > 0)
   if (conflict) return { kind: "result_mismatch", message: RESULT_MISMATCH_MESSAGE }
   if (expectedChanges.length > 0) {
-    if (expectedVisible) {
-      return { kind: "success", evidence: buildEvidence(pre.snapshot, snapshot, expectedValues, successNotices) }
+    if (expectedVisible && observable) {
+      return {
+        kind: "success",
+        evidence: buildEvidence(afterFill.snapshot, snapshot, expectedValues, successNotices),
+      }
     }
     if (failureNotices.length > 0) {
       return { kind: "write_failed", message: boundText(`写操作执行失败：${failureNotices[0]}`, EVIDENCE_MAX_BYTES) }
@@ -735,11 +863,14 @@ function evaluateWriteReadback(
   if (failureNotices.length > 0) {
     return { kind: "write_failed", message: boundText(`写操作执行失败：${failureNotices[0]}`, EVIDENCE_MAX_BYTES) }
   }
-  if (successNotices.length > 0) {
-    return { kind: "success", evidence: boundText(`成功提示「${successNotices[0]}」`, EVIDENCE_MAX_BYTES) }
-  }
-  if (pageChanged(pre.snapshot, snapshot)) {
-    return { kind: "success", evidence: buildEvidence(pre.snapshot, snapshot, [], []) }
+  if (observable) {
+    return {
+      kind: "success",
+      evidence:
+        successNotices.length > 0
+          ? boundText(`成功提示「${successNotices[0]}」`, EVIDENCE_MAX_BYTES)
+          : buildEvidence(afterFill.snapshot, snapshot, [], []),
+    }
   }
   return { kind: "pending" }
 }
@@ -856,6 +987,8 @@ export class BridgeTools {
 
   private driverReady: Promise<void> | undefined
   private currentSystem: string | undefined
+  /** 中继随调用下发的站点技能缓存（按 system；供后续 read/click 等无 system 参数的工具复用）。 */
+  private readonly serverSkills = new Map<string, SiteSkillInfo>()
 
   constructor(options: BridgeToolsOptions) {
     this.driver = options.driver
@@ -930,22 +1063,54 @@ export class BridgeTools {
     await pending
   }
 
-  private async loadSiteSkill(system: string | undefined): Promise<SiteSkillInfo | undefined> {
-    if (system === undefined || this.siteSkillProvider === undefined) return undefined
-    try {
-      return normalizeSiteSkill(await this.siteSkillProvider(system))
-    } catch {
-      return undefined
+  private async loadSiteSkill(
+    system: string | undefined,
+    serverSkillRaw?: unknown,
+  ): Promise<SiteSkillInfo | undefined> {
+    if (system === undefined) return undefined
+    const providedServer = normalizeSiteSkill(serverSkillRaw)
+    if (providedServer !== undefined) this.serverSkills.set(system, providedServer)
+    const serverSkill = providedServer ?? this.serverSkills.get(system)
+    let localSkill: SiteSkillInfo | undefined
+    if (this.siteSkillProvider !== undefined) {
+      try {
+        localSkill = normalizeSiteSkill(await this.siteSkillProvider(system))
+      } catch {
+        localSkill = undefined
+      }
     }
+    return mergeSiteSkill(localSkill, serverSkill)
   }
 
-  private async readUserActivity(): Promise<UserActivity | undefined> {
-    if (this.userActivity === undefined) return undefined
-    try {
-      return await this.userActivity()
-    } catch {
-      return undefined
+  /**
+   * 用户活动来源（FR-016）：显式注入 provider（测试/上层）与页面级可信输入监听时间戳合并，
+   * 取较近者；页面时间戳由 `PAGE_SNAPSHOT_SCRIPT` 捕获 trusted pointerdown/mousedown/keydown，
+   * 程序化 fill/click 不产生这些可信事件，不会误报接管。
+   */
+  private async readUserActivity(rawPage?: Record<string, unknown>): Promise<UserActivity | undefined> {
+    let activity: UserActivity | undefined
+    if (this.userActivity !== undefined) {
+      try {
+        activity = await this.userActivity()
+      } catch {
+        activity = undefined
+      }
     }
+    const rawAt =
+      rawPage !== undefined &&
+      typeof rawPage.lastUserInputAt === "number" &&
+      Number.isFinite(rawPage.lastUserInputAt) &&
+      rawPage.lastUserInputAt > 0
+        ? rawPage.lastUserInputAt
+        : undefined
+    if (rawAt === undefined) return activity
+    if (activity === undefined) return { lastUserInputAt: rawAt }
+    if (activity.recentUserInput === true || activity.manualTakeover === true) return activity
+    const providerAt =
+      typeof activity.lastUserInputAt === "number" && Number.isFinite(activity.lastUserInputAt)
+        ? activity.lastUserInputAt
+        : undefined
+    return { ...activity, lastUserInputAt: providerAt === undefined ? rawAt : Math.max(providerAt, rawAt) }
   }
 
   private async readRawPage(): Promise<Record<string, unknown>> {
@@ -981,7 +1146,7 @@ export class BridgeTools {
 
   private async guardPage(state: PageState, skill: SiteSkillInfo | undefined): Promise<void> {
     const raw = state.raw as RawPageSnapshot
-    const activity = await this.readUserActivity()
+    const activity = await this.readUserActivity(state.raw)
     const rawForms: readonly RawFormSnapshot[] | undefined = Array.isArray(raw.forms) ? raw.forms : undefined
     const rawButtons = Array.isArray(raw.buttons) ? raw.buttons : undefined
     const rawNotices = Array.isArray(raw.notices)
@@ -997,6 +1162,7 @@ export class BridgeTools {
       snapshot: state.snapshot,
       ...(skill?.auth_signals === undefined ? {} : { authSignals: skill.auth_signals }),
       ...(activity === undefined ? {} : { userActivity: activity }),
+      now: this.now(),
     })
     if (auth.status === "auth_required") throw new BridgeToolError("auth_required", AUTH_REQUIRED_MESSAGE)
     if (auth.status === "user_takeover") throw new BridgeToolError("user_takeover", USER_TAKEOVER_MESSAGE)
@@ -1007,7 +1173,8 @@ export class BridgeTools {
   private async openPage(rawArgs: unknown): Promise<{ url: string; title: string; snapshot: PageSnapshot }> {
     const args = parseOpenPageArgs(rawArgs)
     const system = args.system
-    const skill = await this.loadSiteSkill(system)
+    const rawObject = readArgsObject(rawArgs)
+    const skill = await this.loadSiteSkill(system, rawObject[SITE_SKILL_ARG])
     this.currentSystem = system
 
     let targetUrl = args.url
@@ -1015,6 +1182,8 @@ export class BridgeTools {
       targetUrl = skill?.entry_urls?.find((entry) => entry.trim() !== "")?.trim()
       if (targetUrl === undefined) throw badInput("缺少页面地址，且未找到该系统的入口地址")
     }
+    if (!isHttpUrl(targetUrl)) throw badInput("页面地址只允许 http/https 链接")
+    targetUrl = targetUrl.trim()
 
     await this.ensureConnected()
     let page: PageInfo
@@ -1079,6 +1248,7 @@ export class BridgeTools {
     await this.guardPage(state, skill)
     const field = allFields(state.snapshot).find((item) => item.ref === ref)
     if (field === undefined) throw new BridgeToolError("element_not_found", ELEMENT_NOT_FOUND_MESSAGE)
+    if (field.readonly) throw badInput("目标字段为只读，不能填写")
     try {
       await this.driver.fill(ref, value)
     } catch (error) {
@@ -1102,13 +1272,12 @@ export class BridgeTools {
     } catch (error) {
       throw mapDriverFailure(error, "browser_unavailable")
     }
-    let post: PageState | undefined
+    let post: PageState
     try {
       post = await this.readPageState()
-    } catch {
-      post = undefined
+    } catch (error) {
+      throw mapDriverFailure(error, "browser_unavailable")
     }
-    if (post === undefined) return { ok: true }
     await this.guardPage(post, skill)
     return { ok: true, snapshot: post.snapshot }
   }
@@ -1138,9 +1307,10 @@ export class BridgeTools {
   // ---- 写工具：填 changes → 点击 target 一次 → 等待并回读验证 ------------
 
   private async executeWrite(rawArgs: unknown): Promise<WriteSuccessData> {
+    const rawObject = isRecord(rawArgs) ? rawArgs : undefined
     const payload = parseWritePayload(rawArgs)
     this.currentSystem = payload.system
-    const skill = await this.loadSiteSkill(payload.system)
+    const skill = await this.loadSiteSkill(payload.system, rawObject?.[SITE_SKILL_ARG])
     await this.ensureConnected()
     const pre = await this.readPageState()
     await this.guardPage(pre, skill)
@@ -1152,6 +1322,7 @@ export class BridgeTools {
     for (const change of payload.changes) {
       const field = resolveChangeField(pre.snapshot, change.field)
       if (field === undefined) throw new BridgeToolError("element_not_found", ELEMENT_NOT_FOUND_MESSAGE)
+      if (field.readonly) throw badInput("目标字段为只读，不能修改")
       fillPlan.push({ ref: field.ref, value: change.after ?? "" })
     }
 
@@ -1166,6 +1337,16 @@ export class BridgeTools {
       }
     }
 
+    // FR-012/FR-013：fill 之后、点击之前取基线快照；点击后必须有相对该基线的可观察结果，
+    // 否则「填值已改 DOM 但点击无效」会被误判成功。无字段变更时基线就是 pre。
+    let afterFill: PageState
+    if (fillPlan.length > 0) {
+      afterFill = await this.readPageState()
+      await this.guardPage(afterFill, skill)
+    } else {
+      afterFill = pre
+    }
+
     // 写动作只执行一次：无论后续回读成功/不符/失败，都不自动重试。
     try {
       await this.driver.click(payload.target)
@@ -1176,11 +1357,12 @@ export class BridgeTools {
       throw new BridgeToolError("write_failed", WRITE_FAILED_MESSAGE)
     }
 
-    return await this.waitForVerification(pre, payload, skill)
+    return await this.waitForVerification(pre, afterFill, payload, skill)
   }
 
   private async waitForVerification(
     pre: PageState,
+    afterFill: PageState,
     payload: BridgeWritePayload,
     skill: SiteSkillInfo | undefined,
   ): Promise<WriteSuccessData> {
@@ -1214,7 +1396,7 @@ export class BridgeTools {
       if (post !== undefined) {
         lastReadError = undefined
         await this.guardPage(post, skill)
-        const outcome = evaluateWriteReadback(pre, post, expectedChanges)
+        const outcome = evaluateWriteReadback(pre, afterFill, post, expectedChanges)
         if (outcome.kind === "success") {
           const rawId = post.snapshot.snapshotId
           const snapshotId = rawId.trim() !== "" ? rawId : randomSnapshotId()

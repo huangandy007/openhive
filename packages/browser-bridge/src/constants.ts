@@ -59,6 +59,9 @@ export const PAIR_CODE_ARG = "--pair"
 /** 配对码环境变量名（contracts/bridge-protocol.md §7）。 */
 export const PAIR_CODE_ENV = "OPENHIVE_BRIDGE_PAIR_CODE"
 
+/** 服务端基地址参数名（远端终端显式指定；优先级低于显式注入、高于 env/文件名 origin）。 */
+export const SERVER_URL_ARG = "--server"
+
 /** 服务端基地址覆盖环境变量（部署/本机联调用；显式注入优先级更高）。 */
 export const SERVER_URL_ENV = "OPENHIVE_BRIDGE_SERVER_URL"
 
@@ -66,11 +69,12 @@ export const SERVER_URL_ENV = "OPENHIVE_BRIDGE_SERVER_URL"
 export const PAIR_GUIDANCE =
   "请在 openhive 右侧卡片复制配对码，重新运行本程序：openhive-browser-bridge.exe --pair <配对码>"
 
-/** 下载文件名前缀；完整约定 `openhive-browser-bridge-<code>.exe`。 */
+/** 下载文件名前缀；完整约定 `openhive-browser-bridge-<code>-s-<b64url(origin)>.exe`（旧无 -s- 兼容）。 */
 export const BRIDGE_BINARY_PREFIX = "openhive-browser-bridge"
 
-/** 自身可执行文件名里的配对码正则：支持 `.exe` 后缀，也支持无扩展名（Linux 编译产物）。 */
-export const PAIR_CODE_FILENAME_REGEX = /^openhive-browser-bridge-([A-Z0-9]{8})(?:\.exe)?$/i
+/** 自身可执行文件名里的配对码/服务端 origin 正则：`<code>` + 可选 `-s-<base64url(origin)>` + 可选 `.exe`。 */
+export const PAIR_CODE_FILENAME_REGEX =
+  /^openhive-browser-bridge-([A-Z0-9]{8})(?:-s-([A-Za-z0-9_-]+))?(?:\.exe)?$/i
 
 /** 用户目录下的配置目录/文件名（contracts/bridge-protocol.md §7）。 */
 export const CONFIG_DIR_NAME = "openhive-browser-bridge"

@@ -1,12 +1,13 @@
 import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { BROWSER_SNAPSHOT_MAX_BYTES_ENV, READ_FILL_TOOLS, isWriteTool } from "@opencode-ai/auth/browser-automation"
 import type { VerifiedBrowserBridge } from "@opencode-ai/auth/browser-bridge"
 import { createBrowserMcpServer, type BrowserMcpDeps } from "@/server/openhive/browser-mcp-server"
+import { parseSiteSkill } from "@/server/openhive/browser-site-skill"
 import {
   BRIDGE_READ_TIMEOUT_MS,
   BROWSER_ERROR_MESSAGES,
@@ -796,5 +797,80 @@ describe("028 T009 · 中继读/填工具与身份门", () => {
       expect(reply.body).toMatchObject({ ok: false, code: "bad_input" })
     }
     expect(h.transport!.calls()).toHaveLength(0)
+  })
+
+  test("FR-023 中继侧 open_page 拒绝非 http/https URL（file/data/blob/about/javascript）→ bad_input，不派发桥", async () => {
+    const h = await startHarness({ deps: { timeoutMs: 80 } })
+    for (const url of [
+      "file:///C:/Windows/win.ini",
+      "data:text/html,<h1>x</h1>",
+      "blob:https://pilot.example/abc",
+      "about:blank",
+      "javascript:alert(1)",
+    ]) {
+      const reply = await callTool(h.client, "open_page", { system: "pilot-system", url }, metaFor())
+      expect(reply.isError).toBe(true)
+      expect(reply.body).toMatchObject({ ok: false, code: "bad_input" })
+    }
+    expect(h.transport!.calls()).toHaveLength(0)
+  })
+
+  test("FR-014/FR-015 中继下发站点技能：open_page 派发参数附带真实 pilot-system 技能；缺失时告警并继续", async () => {
+    const skillsRoot = resolve(import.meta.dir, "../../../../skills")
+    const content = readFileSync(join(skillsRoot, "browser-automation", "sites", "pilot-system.md"), "utf8")
+    const parsed = parseSiteSkill(content, "pilot-system")
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    const expectedSkill = {
+      entry_urls: [...parsed.skill.entry_urls],
+      page_fingerprint: [...parsed.skill.page_fingerprint],
+      auth_signals: [...parsed.skill.auth_signals],
+    }
+
+    const h = await startHarness({ env: { OPENHIVE_SYSTEM_SKILLS_ROOT: skillsRoot } })
+    const pending = callTool(h.client, "open_page", { system: "pilot-system" }, metaFor())
+    await waitFor(() => h.transport!.calls().length === 1, "open_page 未到达桥")
+    const call = h.transport!.calls()[0]!
+    expect(call.args).toMatchObject({ system: "pilot-system", _site_skill: expectedSkill })
+    const requestId = typeof call.requestId === "string" ? call.requestId : ""
+    h.session!.receive(
+      JSON.stringify({
+        type: "result",
+        requestId,
+        ok: true,
+        data: { url: "https://pilot.example/records", title: "记录查询", snapshot: fixtureSnapshot() },
+      }),
+    )
+    const reply = await pending
+    expect(reply.isError).toBe(false)
+
+    const originalWarn = console.warn
+    const warns: unknown[][] = []
+    console.warn = (...args: unknown[]) => {
+      warns.push(args)
+    }
+    try {
+      const missing = await startHarness({
+        env: { OPENHIVE_SYSTEM_SKILLS_ROOT: join(WORKSPACE_ROOT, "no-such-skills") },
+      })
+      const missingPending = callTool(missing.client, "open_page", { system: "pilot-system" }, metaFor())
+      await waitFor(() => missing.transport!.calls().length === 1, "缺失技能时 open_page 未派发")
+      const missingCall = missing.transport!.calls()[0]!
+      expect(Object.prototype.hasOwnProperty.call(missingCall.args ?? {}, "_site_skill")).toBe(false)
+      expect(warns.length).toBeGreaterThan(0)
+      const missingId = typeof missingCall.requestId === "string" ? missingCall.requestId : ""
+      missing.session!.receive(
+        JSON.stringify({
+          type: "result",
+          requestId: missingId,
+          ok: true,
+          data: { url: "https://pilot.example/records", title: "记录查询", snapshot: fixtureSnapshot() },
+        }),
+      )
+      const missingReply = await missingPending
+      expect(missingReply.isError).toBe(false)
+    } finally {
+      console.warn = originalWarn
+    }
   })
 })

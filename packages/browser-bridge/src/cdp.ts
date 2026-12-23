@@ -528,6 +528,16 @@ async function attachToPage(client: CdpClient): Promise<string> {
   return sessionId
 }
 
+/** FR-023：页面导航只允许绝对 http/https 地址（拒 file:/data:/blob:/about:/javascript: 等）。 */
+function isHttpNavigationUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim())
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
 const REF_LOOKUP_JS = `var ref = REF_JSON;
 var nodes = document.querySelectorAll("[${SNAPSHOT_REF_ATTR}]");
 var el = null;
@@ -678,6 +688,9 @@ abstract class CdpDriverBase implements BrowserDriver {
     const { client, sessionId } = this.requireSession()
     if (url.trim() === "") {
       throw new BrowserDriverError("cdp_error", "导航地址不能为空。")
+    }
+    if (!isHttpNavigationUrl(url)) {
+      throw new BrowserDriverError("cdp_error", "页面导航只允许 http/https 地址。")
     }
     const result = await client.send("Page.navigate", { url }, sessionId)
     const errorText = isRecord(result) ? result.errorText : undefined

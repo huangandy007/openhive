@@ -36,7 +36,7 @@
 
 `GET /openhive/browser-automation/bridge/download?code=<配对码>`
 
-- 校验当前登录用户正是该配对码的持有者；服务器从部署配置的助手二进制路径（`OPENHIVE_BROWSER_BRIDGE_BIN`）流式返回，`Content-Type: application/octet-stream`，`Content-Disposition: attachment; filename="openhive-browser-bridge-<code>.exe"`。
+- 校验当前登录用户正是该配对码的持有者；服务器从部署配置的助手二进制路径（`OPENHIVE_BROWSER_BRIDGE_BIN`）流式返回，`Content-Type: application/octet-stream`，`Content-Disposition: attachment; filename="openhive-browser-bridge-<code>-s-<base64url(origin)>.exe"`（`origin` 为本请求的 `http(s)://host[:port]`，host 取 `x-forwarded-host` → `host` → 请求 URL，协议取 `x-forwarded-proto` → 请求 URL；仅暴露配对码与服务端 origin，不含 token）。远端终端上的助手据文件名内嵌 origin 找到配对服务端（FR-019）。
 - 未配置二进制 → `404 { "ok": false, "code": "binary_unavailable", "message": "..." }`；下载不消费配对码（配对发生在助手运行后）。
 - 该端点走 cookie 身份门（浏览器下载），不豁免。
 

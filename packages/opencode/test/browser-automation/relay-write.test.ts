@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
@@ -21,6 +21,7 @@ import { startProductionDb } from "@opencode-ai/auth/test-support"
 import type { Config } from "@/config/config"
 import { createBrowserWriteAudit, type BrowserWriteAuditRecord } from "@/server/openhive/browser-audit"
 import { createBrowserMcpServer, type BrowserMcpDeps } from "@/server/openhive/browser-mcp-server"
+import { parseSiteSkill } from "@/server/openhive/browser-site-skill"
 import {
   BRIDGE_WRITE_TIMEOUT_MS,
   BrowserHub,
@@ -453,6 +454,78 @@ describe("028 T011 · 中继写工具与执行审计", () => {
     }
     expect(h.transport!.calls()).toHaveLength(0)
     expect(await auditRows()).toEqual([])
+  })
+
+  test("FR-014 中继派发写工具时附带站点技能（_site_skill），不进入审计 detail；缺失时告警并继续", async () => {
+    const skillsRoot = resolve(import.meta.dir, "../../../../skills")
+    const content = readFileSync(join(skillsRoot, "browser-automation", "sites", "pilot-system.md"), "utf8")
+    const parsed = parseSiteSkill(content, "pilot-system")
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    const expectedSkill = {
+      entry_urls: [...parsed.skill.entry_urls],
+      page_fingerprint: [...parsed.skill.page_fingerprint],
+      auth_signals: [...parsed.skill.auth_signals],
+    }
+    const h = await startHarness({ env: { OPENHIVE_SYSTEM_SKILLS_ROOT: skillsRoot } })
+    const { call, reply } = await dispatchWrite(h, "submit_form", basePayload, {
+      ok: true,
+      data: { ok: true, verification: verificationFixture() },
+    })
+    expect(reply.isError).toBe(false)
+    expect(call.args).toMatchObject({
+      system: basePayload.system,
+      target: basePayload.target,
+      _site_skill: expectedSkill,
+    })
+    const rows = await auditRows()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.result).toBe("ok")
+    expect(JSON.stringify(rows[0]?.detail)).not.toContain("_site_skill")
+
+    const originalWarn = console.warn
+    const warns: unknown[][] = []
+    console.warn = (...args: unknown[]) => {
+      warns.push(args)
+    }
+    try {
+      const missing = await startHarness({
+        env: { OPENHIVE_SYSTEM_SKILLS_ROOT: join(WORKSPACE_ROOT, "no-such-skills") },
+      })
+      const missingResult = await dispatchWrite(missing, "submit_form", basePayload, {
+        ok: true,
+        data: { ok: true, verification: verificationFixture() },
+      })
+      expect(missingResult.reply.isError).toBe(false)
+      expect(
+        Object.prototype.hasOwnProperty.call(missingResult.call.args ?? {}, "_site_skill"),
+      ).toBe(false)
+      expect(warns.length).toBeGreaterThan(0)
+    } finally {
+      console.warn = originalWarn
+    }
+  })
+
+  test("FR-012 可选 snapshot 畸形时丢弃快照、保留 verification 与审计 ok（不改判写失败）", async () => {
+    for (const malformed of ["not-a-snapshot", [], 42, true]) {
+      await database().db.execute(sql`delete from auth.audit_event`)
+      const h = await startHarness()
+      const { reply } = await dispatchWrite(h, "submit_form", basePayload, {
+        ok: true,
+        data: {
+          ok: true,
+          verification: verificationFixture({ evidence: "回读成功-畸形快照" }),
+          snapshot: malformed,
+        },
+      })
+      expect(reply.isError).toBe(false)
+      expect(reply.body.ok).toBe(true)
+      expect(reply.body.verification).toEqual(verificationFixture({ evidence: "回读成功-畸形快照" }))
+      expect(Object.prototype.hasOwnProperty.call(reply.body, "snapshot")).toBe(false)
+      const rows = await auditRows()
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.result).toBe("ok")
+    }
   })
 
   test("FR-012 四个写工具成功：规范化 payload 派发本人桥（写超时 60s）、返回 verification/snapshot、审计 ok", async () => {

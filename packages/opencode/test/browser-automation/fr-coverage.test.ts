@@ -23,6 +23,7 @@ const OWNED_TEST_FILES = [
   "packages/core/test/skill/reserved.test.ts",
   "packages/opencode/test/browser-automation/bridge-ws.test.ts",
   "packages/opencode/test/browser-automation/http-pairing.test.ts",
+  "packages/opencode/test/browser-automation/metrics.test.ts",
   "packages/opencode/test/browser-automation/queue-broker.test.ts",
   "packages/opencode/test/browser-automation/relay-http.test.ts",
   "packages/opencode/test/browser-automation/relay-tools.test.ts",

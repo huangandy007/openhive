@@ -11,7 +11,7 @@
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
 import { BrowserDriverError, type BrowserDriver, type PageInfo, type ScreenshotResult } from "../src/cdp"
 import { createBridgeRuntime } from "../src/index"
@@ -119,15 +119,17 @@ class StubDriver implements BrowserDriver {
   readonly errors: StubErrors
   readonly pageInfo: PageInfo
   readonly shot: ScreenshotResult
+  readonly failEvaluateAt: number[]
 
   constructor(
     pages: unknown[] = [],
-    options: { errors?: StubErrors; pageInfo?: PageInfo; shot?: ScreenshotResult } = {},
+    options: { errors?: StubErrors; pageInfo?: PageInfo; shot?: ScreenshotResult; failEvaluateAt?: number[] } = {},
   ) {
     this.pages = [...pages]
     this.errors = options.errors ?? {}
     this.pageInfo = options.pageInfo ?? { url: "https://pilot.example/records", title: "记录查询" }
     this.shot = options.shot ?? { mimeType: "image/png", data: "QUJD" }
+    this.failEvaluateAt = options.failEvaluateAt ?? []
   }
 
   private nextPage(): unknown {
@@ -148,6 +150,9 @@ class StubDriver implements BrowserDriver {
   async evaluate(expression: string): Promise<unknown> {
     this.evaluateExpressions.push(expression)
     if (this.errors.evaluate !== undefined) throw this.errors.evaluate
+    if (this.failEvaluateAt.includes(this.evaluateExpressions.length)) {
+      throw new BrowserDriverError("cdp_error", "页面脚本执行失败（注入故障）")
+    }
     return this.nextPage()
   }
 
@@ -178,8 +183,62 @@ class StubDriver implements BrowserDriver {
   }
 }
 
+/**
+ * 有状态桩驱动：fill 真实改写页面字段值（像真 DOM 一样），click 默认无效果或按回调改变页面，
+ * 用来钉住「填值已改 DOM 但点击无效果不得判成功」。
+ */
+class StatefulPageDriver implements BrowserDriver {
+  readonly kind = "owned" as const
+  readonly clicks: string[] = []
+  readonly fills: { ref: string; value: string }[] = []
+  readonly navigates: string[] = []
+  page: RawPage
+  onClick: (page: RawPage) => void
+
+  constructor(page: RawPage, onClick: (page: RawPage) => void = () => {}) {
+    this.page = structuredClone(page)
+    this.onClick = onClick
+  }
+
+  async connect(): Promise<void> {}
+
+  async close(): Promise<void> {}
+
+  async evaluate(): Promise<unknown> {
+    return structuredClone(this.page)
+  }
+
+  async navigate(url: string): Promise<PageInfo> {
+    this.navigates.push(url)
+    return { url: this.page.url, title: this.page.title }
+  }
+
+  async currentPage(): Promise<PageInfo> {
+    return { url: this.page.url, title: this.page.title }
+  }
+
+  async click(ref: string): Promise<void> {
+    this.clicks.push(ref)
+    this.onClick(this.page)
+  }
+
+  async fill(ref: string, value: string): Promise<void> {
+    this.fills.push({ ref, value })
+    const forms = this.page.forms ?? []
+    for (const form of forms) {
+      for (const field of form.fields ?? []) {
+        if (field.ref === ref) (field as { value?: string }).value = value
+      }
+    }
+  }
+
+  async screenshot(): Promise<ScreenshotResult> {
+    return { mimeType: "image/png", data: "QUJD" }
+  }
+}
+
 function makeTools(
-  driver: StubDriver,
+  driver: BrowserDriver,
   overrides: Partial<BridgeToolsOptions> = {},
 ): BridgeTools {
   return createBridgeTools({
@@ -381,6 +440,48 @@ describe("T017 tools · FR-007/FR-009 只读与可逆填写", () => {
     }
   })
 
+  test("FR-007 click_navigation 点击后回读失败不静默成功：返回 browser_unavailable", async () => {
+    const driver = new StubDriver([recordsPage()], { failEvaluateAt: [2] })
+    const tools = makeTools(driver)
+    await expectToolError(tools.execute("click_navigation", { ref: "btn_view" }), "browser_unavailable")
+    expect(driver.clicks).toEqual(["btn_view"])
+    expect(driver.evaluateExpressions.length).toBe(2)
+  })
+
+  test("FR-023 open_page 只允许 http/https：file/data/blob/about/javascript 一律 bad_input 且不导航", async () => {
+    for (const url of [
+      "file:///C:/Windows/win.ini",
+      "data:text/html,<h1>x</h1>",
+      "blob:https://pilot.example/abc",
+      "about:blank",
+      "javascript:alert(1)",
+      "  ftp://pilot.example/records  ",
+    ]) {
+      const driver = new StubDriver([recordsPage()])
+      await expectToolError(
+        makeTools(driver).execute("open_page", { system: "pilot-system", url }),
+        "bad_input",
+      )
+      expect(driver.navigates).toEqual([])
+      expect(driver.connects).toEqual([])
+    }
+
+    const skillDriver = new StubDriver([recordsPage()])
+    await expectToolError(
+      makeTools(skillDriver, {
+        siteSkillProvider: () => ({ entry_urls: ["file:///C:/secret.html"] }),
+      }).execute("open_page", { system: "pilot-system" }),
+      "bad_input",
+    )
+    expect(skillDriver.navigates).toEqual([])
+
+    const okDriver = new StubDriver([recordsPage()])
+    await recordOf(
+      makeTools(okDriver).execute("open_page", { system: "pilot-system", url: "http://pilot.example/records" }),
+    )
+    expect(okDriver.navigates).toEqual(["http://pilot.example/records"])
+  })
+
   test("FR-007/FR-008 screenshot 返回 {mimeType,data}；超上限 snapshot_limited；认证页 auth_required 不截图", async () => {
     const driver = new StubDriver([recordsPage()], { shot: { mimeType: "image/png", data: "QUJD" } })
     const tools = makeTools(driver)
@@ -412,6 +513,19 @@ describe("T017 tools · FR-007/FR-009 只读与可逆填写", () => {
 describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
   test("FR-012 写工具应用 changes 并点击 target 一次，等待回读后返回 verification 与非空新 snapshotId", async () => {
     const pre = recordsPage({ text: "记录查询 旧备注" })
+    const afterFill = recordsPage({
+      text: "记录查询 旧备注",
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [
+            { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+            { ref: "field_remark", label: "备注", type: "text", value: "新备注", readonly: false, required: false },
+          ],
+        },
+      ],
+    })
     const post = recordsPage({
       text: "记录查询 新备注 保存成功",
       forms: [
@@ -426,9 +540,9 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
       ],
       notices: ["保存成功"],
     })
-    const driver = new StubDriver([pre, post])
+    const driver = new StubDriver([pre, afterFill, post])
     const tools = makeTools(driver, {
-      generateSnapshotId: sequentialIdGenerator(["snap_pre", "snap_post"]),
+      generateSnapshotId: sequentialIdGenerator(["snap_pre", "snap_after_fill", "snap_post"]),
       writeSettleTimeoutMs: 1000,
     })
     const result = recordOf(await tools.execute("submit_form", WRITE_PAYLOAD))
@@ -447,9 +561,22 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
 
   test("FR-012 写后等待页面稳定：首轮回读未出现预期值时轮询，直到出现后成功（点击仅 1 次）", async () => {
     const pre = recordsPage({ text: "记录查询 旧备注" })
-    const waiting = recordsPage({ text: "记录查询 旧备注" })
+    const filled = recordsPage({
+      text: "记录查询 旧备注",
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [
+            { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+            { ref: "field_remark", label: "备注", type: "text", value: "新备注", readonly: false, required: false },
+          ],
+        },
+      ],
+    })
+    const waiting = filled
     const success = recordsPage({ text: "记录查询 新备注 保存成功", notices: ["保存成功"] })
-    const driver = new StubDriver([pre, waiting, success])
+    const driver = new StubDriver([pre, filled, waiting, success])
     let clock = 0
     const tools = makeTools(driver, {
       now: () => clock,
@@ -463,7 +590,7 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
     const verification = verificationOf(result)
     expect(clock).toBeGreaterThanOrEqual(100)
     expect(driver.clicks).toEqual(["btn_save"])
-    expect(driver.evaluateExpressions.length).toBe(3)
+    expect(driver.evaluateExpressions.length).toBe(4)
     expect(verification.status).toBe("ok")
   })
 
@@ -491,7 +618,7 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
     expect(error.message).toBe("提交后回读结果与预期不符，请立刻停下并报告，不要自动重试。")
     expect(driver.clicks).toEqual(["btn_save"])
     expect(driver.fills).toEqual([{ ref: "field_remark", value: "新备注" }])
-    expect(driver.evaluateExpressions.length).toBe(2)
+    expect(driver.evaluateExpressions.length).toBe(3)
   })
 
   test("FR-013 预期值写前已存在且写后未变化 → 不判成功（result_mismatch/write_failed）", async () => {
@@ -555,6 +682,29 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
         },
       ],
     })
+    const afterFill = recordsPage({
+      text: "记录查询 旧备注 新备注",
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [
+            { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+            { ref: "field_remark", label: "备注", type: "text", value: "新备注", readonly: false, required: false },
+          ],
+        },
+      ],
+      tables: [
+        {
+          ref: "table_records",
+          caption: "记录列表",
+          headers: ["编号", "名称"],
+          rows: [["1", "新备注"]],
+          rowCount: 1,
+          truncated: false,
+        },
+      ],
+    })
     const post = recordsPage({
       text: "记录查询 新备注 保存成功",
       forms: [
@@ -569,7 +719,7 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
       ],
       notices: ["保存成功"],
     })
-    const driver = new StubDriver([pre, post])
+    const driver = new StubDriver([pre, afterFill, post])
     const result = recordOf(await makeTools(driver).execute("submit_form", WRITE_PAYLOAD))
     expect(result.ok).toBe(true)
     expect(verificationOf(result).status).toBe("ok")
@@ -578,13 +728,25 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
 
   test("FR-013 页面报错提示且预期值未出现 → write_failed，不重试", async () => {
     const pre = recordsPage({ text: "记录查询 旧备注" })
+    const afterFill = recordsPage({
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [
+            { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+            { ref: "field_remark", label: "备注", type: "text", value: "新备注", readonly: false, required: false },
+          ],
+        },
+      ],
+    })
     const failed = recordsPage({ text: "记录查询 旧备注 保存失败", notices: ["保存失败：服务器错误"] })
-    const driver = new StubDriver([pre, failed])
+    const driver = new StubDriver([pre, afterFill, failed])
     const tools = makeTools(driver)
     const error = await expectToolError(tools.execute("submit_form", WRITE_PAYLOAD), "write_failed")
     expect(error.message).toContain("保存失败")
     expect(driver.clicks).toEqual(["btn_save"])
-    expect(driver.evaluateExpressions.length).toBe(2)
+    expect(driver.evaluateExpressions.length).toBe(3)
   })
 
   test("FR-013 回读既见预期值又见失败提示（冲突）→ result_mismatch", async () => {
@@ -617,7 +779,7 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
     expect(error.message).toBe("写操作执行失败，请停下并报告，不要自动重试。")
     expect(driver.fills).toEqual([{ ref: "field_remark", value: "新备注" }])
     expect(driver.clicks).toEqual(["btn_save"])
-    expect(driver.evaluateExpressions.length).toBe(1)
+    expect(driver.evaluateExpressions.length).toBe(2)
   })
 
   test("FR-013 写前填值失败 → write_failed / element_not_found 且不点击", async () => {
@@ -656,6 +818,74 @@ describe("T017 tools · FR-009/FR-012/FR-013 写工具与写后回读", () => {
       "element_not_found",
     )
     expect(navigateTarget.clicks).toEqual([])
+  })
+
+  test("FR-012 填值已改 DOM 但点击无效果（无新提示/无列表变化）→ 不得判成功（result_mismatch）", async () => {
+    const driver = new StatefulPageDriver(recordsPage(), () => {
+      // 点击静默无效果：DOM 只在 fill 时改过值。
+    })
+    const tools = makeTools(driver)
+    const error = await expectToolError(tools.execute("submit_form", WRITE_PAYLOAD), "result_mismatch")
+    expect(error.message).toBe("提交后回读结果与预期不符，请立刻停下并报告，不要自动重试。")
+    expect(driver.fills).toEqual([{ ref: "field_remark", value: "新备注" }])
+    expect(driver.clicks).toEqual(["btn_save"])
+  })
+
+  test("FR-012 填值后点击出现成功提示才判成功（以 fill 后为基线比较）", async () => {
+    const driver = new StatefulPageDriver(recordsPage(), (page) => {
+      ;(page.notices as string[]).push("保存成功")
+    })
+    const tools = makeTools(driver)
+    const result = recordOf(await tools.execute("submit_form", WRITE_PAYLOAD))
+    const verification = verificationOf(result)
+    expect(result.ok).toBe(true)
+    expect(verification.status).toBe("ok")
+    expect(verification.evidence).toContain("保存成功")
+    expect(driver.fills).toEqual([{ ref: "field_remark", value: "新备注" }])
+    expect(driver.clicks).toEqual(["btn_save"])
+  })
+
+  test("FR-012 填值后点击只改变列表/新增行（无成功提示）仍判成功", async () => {
+    const driver = new StatefulPageDriver(recordsPage(), (page) => {
+      const table = page.tables?.[0]
+      if (table) {
+        const rows = table.rows as string[][]
+        rows.push(["3", "新备注"])
+        ;(table as { rowCount?: number }).rowCount = rows.length
+      }
+    })
+    const tools = makeTools(driver)
+    const result = recordOf(await tools.execute("submit_form", WRITE_PAYLOAD))
+    expect(result.ok).toBe(true)
+    expect(verificationOf(result).status).toBe("ok")
+    expect(driver.clicks).toEqual(["btn_save"])
+  })
+
+  test("FR-009 只读字段拒绝填写：fill_field 与写工具 changes 目标是只读字段 → bad_input，0 次 fill/click", async () => {
+    const readonlyPage = recordsPage({
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [
+            { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+            { ref: "field_remark", label: "备注", type: "text", value: "旧备注", readonly: true, required: false },
+          ],
+        },
+      ],
+    })
+    const fillDriver = new StubDriver([readonlyPage])
+    await expectToolError(
+      makeTools(fillDriver).execute("fill_field", { ref: "field_remark", value: "新备注" }),
+      "bad_input",
+    )
+    expect(fillDriver.fills).toEqual([])
+    expect(fillDriver.clicks).toEqual([])
+
+    const writeDriver = new StatefulPageDriver(readonlyPage)
+    await expectToolError(makeTools(writeDriver).execute("submit_form", WRITE_PAYLOAD), "bad_input")
+    expect(writeDriver.fills).toEqual([])
+    expect(writeDriver.clicks).toEqual([])
   })
 
   test("FR-012 可选快照形状非法时不随成功结果返回（保留 verification）", () => {
@@ -892,6 +1122,24 @@ describe("T017 tools · FR-014/FR-015/FR-016 认证与异常安全", () => {
     expect(pageSnapshotOf(opened.snapshot).title).toBe("记录查询")
   })
 
+  test("FR-015 page_fingerprint 短英文词按词边界匹配：back 不误命中 Backup", async () => {
+    const backupPage = recordsPage({ title: "Backup" })
+    await expectToolError(
+      makeTools(new StubDriver([backupPage]), {
+        siteSkillProvider: () => ({ page_fingerprint: ["title:back"] }),
+      }).execute("open_page", { system: "pilot-system", url: "https://pilot.example/records" }),
+      "page_mismatch",
+    )
+    const backPage = recordsPage({ title: "Back 记录" })
+    const okDriver = new StubDriver([backPage])
+    const opened = recordOf(
+      await makeTools(okDriver, {
+        siteSkillProvider: () => ({ page_fingerprint: ["title:back"] }),
+      }).execute("open_page", { system: "pilot-system", url: "https://pilot.example/records" }),
+    )
+    expect(pageSnapshotOf(opened.snapshot).title).toBe("Back 记录")
+  })
+
   test("FR-015 page_fingerprint 仅用于 open_page 入口：无引号特征可匹配，子页与写回读结果页不被误拒", async () => {
     const skillProvider = () => ({
       page_fingerprint: ["页面标题含记录查询", "列表表头含编号、名称"],
@@ -936,7 +1184,19 @@ describe("T017 tools · FR-014/FR-015/FR-016 认证与异常安全", () => {
       buttons: [],
       notices: ["保存成功"],
     })
-    const writeDriver = new StubDriver([recordsPage(), resultPage])
+    const filledRecords = recordsPage({
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [
+            { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+            { ref: "field_remark", label: "备注", type: "text", value: "新备注", readonly: false, required: false },
+          ],
+        },
+      ],
+    })
+    const writeDriver = new StubDriver([recordsPage(), filledRecords, resultPage])
     const writeTools = makeTools(writeDriver, { siteSkillProvider: skillProvider })
     const written = recordOf(await writeTools.execute("submit_form", WRITE_PAYLOAD))
     expect(written.ok).toBe(true)
@@ -970,13 +1230,163 @@ describe("T017 tools · FR-014/FR-015/FR-016 认证与异常安全", () => {
 
   test("FR-016 提交后会话失效落到登录页 → auth_required（不判成功、不重试）", async () => {
     const pre = recordsPage()
+    const afterFill = recordsPage({
+      forms: [
+        {
+          ref: "form_search",
+          name: "查询表单",
+          fields: [
+            { ref: "field_name", label: "姓名", type: "text", value: "", readonly: false, required: false },
+            { ref: "field_remark", label: "备注", type: "text", value: "新备注", readonly: false, required: false },
+          ],
+        },
+      ],
+    })
     const post = loginPage()
-    const driver = new StubDriver([pre, post])
+    const driver = new StubDriver([pre, afterFill, post])
     const tools = makeTools(driver)
     await expectToolError(tools.execute("submit_form", WRITE_PAYLOAD), "auth_required")
     expect(driver.fills).toEqual([{ ref: "field_remark", value: "新备注" }])
     expect(driver.clicks).toEqual(["btn_save"])
-    expect(driver.evaluateExpressions.length).toBe(2)
+    expect(driver.evaluateExpressions.length).toBe(3)
+  })
+
+  test("FR-016 默认页面输入活动源：页面快照带近期可信用户输入时间戳 → user_takeover，且无需注入测试 provider", async () => {
+    const recentPage = recordsPage({ lastUserInputAt: 9_500 } as Partial<RawPage>)
+    const recentDriver = new StubDriver([recentPage])
+    const recentTools = makeTools(recentDriver, { now: () => 10_000 })
+    const error = await expectToolError(
+      recentTools.execute("fill_field", { ref: "field_name", value: "张三" }),
+      "user_takeover",
+    )
+    expect(error.message).toBe("用户已接管浏览器，请等待用户操作完成后再继续。")
+    expect(recentDriver.fills).toEqual([])
+    expect(recentDriver.clicks).toEqual([])
+
+    const stalePage = recordsPage({ lastUserInputAt: 1_000 } as Partial<RawPage>)
+    const staleDriver = new StubDriver([stalePage])
+    const result = await makeTools(staleDriver, { now: () => 10_000 }).execute("fill_field", {
+      ref: "field_name",
+      value: "张三",
+    })
+    expect(result).toEqual({ ok: true, ref: "field_name" })
+
+    const script = PAGE_SNAPSHOT_SCRIPT
+    expect(script.includes("isTrusted")).toBe(true)
+    expect(script.includes("pointerdown")).toBe(true)
+    expect(script.includes("mousedown")).toBe(true)
+    expect(script.includes("keydown")).toBe(true)
+    expect(script.includes("lastUserInputAt")).toBe(true)
+  })
+
+  test("FR-016 默认 runtime（createBridgeRuntime 不注入 userActivity）也能从页面输入活动触发 user_takeover", async () => {
+    const driver = new StubDriver([recordsPage({ lastUserInputAt: 9_900 } as Partial<RawPage>)])
+    const runtime = createBridgeRuntime({
+      driver,
+      now: () => 10_000,
+      writeSettleTimeoutMs: 0,
+      writePollIntervalMs: 10,
+      sleep: async () => {},
+    })
+    await expectToolError(runtime.tools.execute("read_page", {}), "user_takeover")
+    expect(driver.clicks).toEqual([])
+  })
+
+  test("FR-014/FR-016 远端桥：中继下发的站点技能随 open_page/写工具参数到达，合并本地并缓存供后续调用使用", async () => {
+    const remoteSkill = {
+      page_fingerprint: ["列表表头含「编号」「名称」"],
+      auth_signals: ["风控提示"],
+    }
+    const driver = new StubDriver([recordsPage(), recordsPage()])
+    const tools = makeTools(driver)
+    // 无本地站点技能 provider：仅凭服务端下发即可完成入口指纹校验。
+    const opened = recordOf(
+      await tools.execute("open_page", {
+        system: "pilot-system",
+        url: "https://pilot.example/records",
+        _site_skill: remoteSkill,
+      }),
+    )
+    expect(pageSnapshotOf(opened.snapshot).title).toBe("记录查询")
+
+    // 缓存的服务端 auth_signals 对后续 read_page 生效。
+    const riskDriver = new StubDriver([
+      recordsPage(),
+      recordsPage({ text: "记录查询 出现风控提示" }),
+    ])
+    const riskTools = makeTools(riskDriver)
+    await recordOf(
+      await riskTools.execute("open_page", {
+        system: "pilot-system",
+        url: "https://pilot.example/records",
+        _site_skill: remoteSkill,
+      }),
+    )
+    await expectToolError(riskTools.execute("read_page", {}), "auth_required")
+
+    // 合并：本地提供入口地址/指纹，服务端下发 auth_signals。
+    const mergeDriver = new StubDriver([recordsPage(), recordsPage({ text: "记录查询 出现风控提示" })])
+    const mergeTools = makeTools(mergeDriver, {
+      siteSkillProvider: () => ({
+        entry_urls: ["https://pilot.example/records"],
+        page_fingerprint: ["列表表头含「编号」「名称」"],
+      }),
+    })
+    await recordOf(
+      await mergeTools.execute("open_page", {
+        system: "pilot-system",
+        _site_skill: { auth_signals: ["风控提示"] },
+      }),
+    )
+    expect(mergeDriver.navigates).toEqual(["https://pilot.example/records"])
+    await expectToolError(mergeTools.execute("read_page", {}), "auth_required")
+
+    // 写工具同样接受服务端下发的 _site_skill，并在填值前做认证门。
+    const writeDriver = new StubDriver([recordsPage({ text: "记录查询 出现风控提示" })])
+    await expectToolError(
+      makeTools(writeDriver).execute("submit_form", {
+        ...WRITE_PAYLOAD,
+        _site_skill: { auth_signals: ["风控提示"] },
+      }),
+      "auth_required",
+    )
+    expect(writeDriver.fills).toEqual([])
+    expect(writeDriver.clicks).toEqual([])
+
+    // 未知字段仍严格拒绝，不能借 _site_skill 放宽 payload 形状。
+    const badDriver = new StubDriver([recordsPage()])
+    await expectToolError(
+      makeTools(badDriver).execute("submit_form", { ...WRITE_PAYLOAD, extra: "field" }),
+      "bad_input",
+    )
+    expect(badDriver.connects).toEqual([])
+  })
+
+  test("FR-014/FR-015/FR-016 真实试点站点技能：加载仓库 pilot-system.md，auth_signals 可命中且 page_fingerprint 可用于入口识别", async () => {
+    const repoSkillsRoot = resolve(import.meta.dir, "../../../skills")
+    const skill = loadLocalSiteSkill("pilot-system", { OPENHIVE_SYSTEM_SKILLS_ROOT: repoSkillsRoot })
+    expect(skill !== null).toBe(true)
+    if (skill === null) return
+    expect(Array.isArray(skill.auth_signals)).toBe(true)
+    expect((skill.auth_signals ?? []).length).toBeGreaterThan(0)
+    expect((skill.page_fingerprint ?? []).length).toBeGreaterThan(0)
+
+    const dynamicCodePage = recordsPage({ text: "记录查询 请提供动态口令" })
+    const authDriver = new StubDriver([dynamicCodePage])
+    const authTools = makeTools(authDriver, { siteSkillProvider: () => skill })
+    await expectToolError(
+      authTools.execute("open_page", { system: "pilot-system", url: "https://pilot.example/records" }),
+      "auth_required",
+    )
+    expect(authDriver.fills).toEqual([])
+
+    const normalPage = recordsPage()
+    const okDriver = new StubDriver([normalPage])
+    const okTools = makeTools(okDriver, { siteSkillProvider: () => skill })
+    const opened = recordOf(
+      await okTools.execute("open_page", { system: "pilot-system", url: "https://pilot.example/records" }),
+    )
+    expect(pageSnapshotOf(opened.snapshot).title).toBe("记录查询")
   })
 
   test("FR-015 本地站点技能读取：合法 id 解析列表字段；非法 id/缺失安全返回 null", () => {

@@ -20,7 +20,7 @@ import {
 import { SESSION_META_KEY } from "../../mcp/openhive-identity"
 import type { BrowserWriteAuditRecord, BrowserWriteAuditSink } from "./browser-audit"
 import { recordSnapshotBytes, recordTaskStep } from "./browser-metrics"
-import { getSiteSkill, listSystems } from "./browser-site-skill"
+import { getSiteSkill, listSystems, loadSiteSkillDocument } from "./browser-site-skill"
 import {
   BRIDGE_READ_TIMEOUT_MS,
   BRIDGE_WRITE_TIMEOUT_MS,
@@ -56,6 +56,8 @@ import { 身份错误, 解析调用身份 } from "./case-mcp-identity"
  *   回读 `data.verification`（`status:"ok"` + `evidence` + `snapshotId`），输出
  *   `{ ok: true, verification, snapshot? }`；回读不符/缺 verification → `result_mismatch`；
  * - 写工具执行结局写 `auth.audit_event`（`browser.write` ok/failed，见 `browser-audit.ts`）；
+ * - `open_page` / 写工具派发时由服务端读取站点技能并以内部参数 `_site_skill` 下发桥侧识别字段
+ *   （缺失/非法显式 `console.warn` 并按无技能继续，不进入 payload/审计）；
  * - 成功返回 MCP text content JSON `{ ok: true, ... }`（读快照为 PageSnapshot 字段）；失败返回
  *   `{ ok: false, code, message }` 且 `isError: true`，不抛未捕获异常。
  *
@@ -287,6 +289,46 @@ export interface BrowserMcpDeps {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/** 桥侧接受的站点技能内部参数名（与 `packages/browser-bridge` 的 SITE_SKILL_ARG 一致）。 */
+const SITE_SKILL_ARG = "_site_skill"
+
+/** 中继随 `open_page`/写工具下发给桥的站点技能字段子集（不含正文/凭据）。 */
+interface DispatchedSiteSkill {
+  readonly entry_urls: readonly string[]
+  readonly page_fingerprint: readonly string[]
+  readonly auth_signals: readonly string[]
+}
+
+/**
+ * 从服务端站点技能目录读取并构造下发给桥的识别字段。
+ * 技能缺失/非法时显式告警并按「无技能」继续派发（fail-open，由桥侧本地技能/通用启发式兜底），
+ * 不因技能文件问题阻断普通页面工具；行为口径见 delivery.md 缺口表与契约。
+ */
+function dispatchedSiteSkill(system: string, env: Record<string, string | undefined>): DispatchedSiteSkill | undefined {
+  const loaded = loadSiteSkillDocument(system, env)
+  if (!loaded.ok) {
+    console.warn("[openhive-browser] 服务端站点技能不可用，按无技能派发到桥", {
+      system,
+      code: loaded.code,
+    })
+    return undefined
+  }
+  return {
+    entry_urls: [...loaded.skill.entry_urls],
+    page_fingerprint: [...loaded.skill.page_fingerprint],
+    auth_signals: [...loaded.skill.auth_signals],
+  }
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value)
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+  } catch {
+    return false
+  }
 }
 
 function stringOf(value: unknown): string {
@@ -619,7 +661,6 @@ class BrowserToolFailure extends Error {
 
 function fallbackMessage(code: BrowserMcpErrorCode): string {
   if (isBrowserErrorCode(code)) return BROWSER_ERROR_MESSAGES[code]
-  if (code === "bad_input") return "工具参数不合法"
   if (code === "identity_required") return "缺少或非法的调用身份"
   if (code === "site_skill_not_found") return "未找到系统站点技能"
   if (code === "site_skill_invalid") return "站点技能格式不合法"
@@ -700,6 +741,9 @@ function normalizeArgs(tool: ReadFillMcpTool, rawArgs: unknown): Record<string, 
       assertOnlyKeys(rawArgs, ["system", "url"])
       const system = requiredNonEmptyString(rawArgs, "system")
       const url = optionalNonEmptyString(rawArgs, "url")
+      if (url !== undefined && !isHttpUrl(url)) {
+        throw new ToolArgumentError("参数「url」只允许 http/https 链接")
+      }
       return { system, ...(url === undefined ? {} : { url }) }
     }
     case "read_page": {
@@ -950,7 +994,29 @@ function buildWriteSuccessResult(data: unknown, maxBytes: number): CallToolResul
     const withoutSnapshot = fitWriteVerification(verification, writeVerificationOnlyBytes, maxBytes)
     return textResult({ ok: true, verification: withoutSnapshot })
   }
-  const snapshot = trimSnapshot(data.snapshot, maxBytes, overhead)
+  // 可选 snapshot 畸形时丢弃快照、保留已完成的 verification（不能把成功写操作改判为失败）。
+  if (
+    !isRecord(data.snapshot) ||
+    !Array.isArray(data.snapshot.forms) ||
+    !Array.isArray(data.snapshot.tables) ||
+    !Array.isArray(data.snapshot.buttons) ||
+    !Array.isArray(data.snapshot.notices)
+  ) {
+    console.warn("[openhive-browser] 写工具返回的可选快照畸形，已丢弃快照并保留 verification")
+    const withoutSnapshot = fitWriteVerification(verification, writeVerificationOnlyBytes, maxBytes)
+    return textResult({ ok: true, verification: withoutSnapshot })
+  }
+  let snapshot: Snapshot
+  try {
+    snapshot = trimSnapshot(data.snapshot, maxBytes, overhead)
+  } catch (error) {
+    if (error instanceof BrowserToolFailure) {
+      console.warn("[openhive-browser] 写工具返回的可选快照畸形，已丢弃快照并保留 verification")
+      const withoutSnapshot = fitWriteVerification(verification, writeVerificationOnlyBytes, maxBytes)
+      return textResult({ ok: true, verification: withoutSnapshot })
+    }
+    throw error
+  }
   // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：单次快照字节计数。
   recordSnapshotBytes(snapshot.bytes)
   return textResult({ ok: true, verification: fitted, snapshot })
@@ -976,6 +1042,10 @@ interface WriteCallContext {
   readonly deps: BrowserMcpDeps
   readonly dispatcher: BrowserCallDispatcher
   readonly maxBytes: number
+  /** 服务端站点技能识别字段（随派发参数下发桥；不进 payload/审计）。 */
+  readonly siteSkill?: DispatchedSiteSkill
+  /** 通过未配对等门禁后包住实际执行（含派发/回读/审计）以记录一次任务步数。 */
+  readonly wrapStep?: (operation: () => Promise<CallToolResult>) => Promise<CallToolResult>
 }
 
 /**
@@ -997,25 +1067,28 @@ async function executeWriteCall(ctx: WriteCallContext): Promise<CallToolResult> 
     if (!paired) return failed("not_paired")
   }
 
-  const outcome = await dispatcher.call({
-    userId,
-    sessionId,
-    tool,
-    args: { ...payload },
-    timeoutMs: deps.timeoutMs ?? BRIDGE_WRITE_TIMEOUT_MS,
-  })
-  if (!outcome.ok) return failed(outcome.code, outcome.message)
+  const execute = async (): Promise<CallToolResult> => {
+    const outcome = await dispatcher.call({
+      userId,
+      sessionId,
+      tool,
+      args: { ...payload, ...(ctx.siteSkill === undefined ? {} : { [SITE_SKILL_ARG]: ctx.siteSkill }) },
+      timeoutMs: deps.timeoutMs ?? BRIDGE_WRITE_TIMEOUT_MS,
+    })
+    if (!outcome.ok) return failed(outcome.code, outcome.message)
 
-  try {
-    const result = buildWriteSuccessResult(outcome.data, maxBytes)
-    await recordWriteAudit(audit, { userId, payload, result: "ok" })
-    return result
-  } catch (error) {
-    if (error instanceof BrowserToolFailure && isBrowserErrorCode(error.code)) {
-      return failed(error.code, error.message)
+    try {
+      const result = buildWriteSuccessResult(outcome.data, maxBytes)
+      await recordWriteAudit(audit, { userId, payload, result: "ok" })
+      return result
+    } catch (error) {
+      if (error instanceof BrowserToolFailure && isBrowserErrorCode(error.code)) {
+        return failed(error.code, error.message)
+      }
+      return failed("browser_unavailable")
     }
-    return failed("browser_unavailable")
   }
+  return ctx.wrapStep === undefined ? execute() : ctx.wrapStep(execute)
 }
 
 function sessionMetaOf(meta: unknown): string | undefined {
@@ -1061,8 +1134,16 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const toolName = request.params.name
-    // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：工具执行步数与单步耗时计量起点。
-    const startedAt = performance.now()
+    // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：通过身份/会话/工具名/参数/未配对门之后的
+    // 实际工具执行才计入一次任务步数与耗时（门禁失败不计；dispatch 返回的业务失败仍算一次执行）。
+    const counted = async (operation: () => Promise<CallToolResult>): Promise<CallToolResult> => {
+      const stepStartedAt = performance.now()
+      try {
+        return await operation()
+      } finally {
+        recordTaskStep(performance.now() - stepStartedAt)
+      }
+    }
     try {
       // ① 身份门：复用案件 MCP 的 `解析调用身份`（用户 + 目录必须在本人沙箱内）。
       let identity: { userId: string; projectId: string }
@@ -1096,8 +1177,9 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
           if (error instanceof ToolArgumentError) return failureResult("bad_input", error.message)
           throw error
         }
-        // ⑤⑥ 写工具：60s 超时、回读校验、不重试、执行结局写审计（T011）。
-        return executeWriteCall({
+        const siteSkill = dispatchedSiteSkill(payload.system, env)
+        // ⑤⑥ 写工具：60s 超时、回读校验、不重试、执行结局写审计（T011）；未配对门在计步之前。
+        return await executeWriteCall({
           tool: writeTool,
           payload,
           userId: identity.userId,
@@ -1105,6 +1187,8 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
           deps,
           dispatcher,
           maxBytes: snapshotMaxBytes(env),
+          ...(siteSkill === undefined ? {} : { siteSkill }),
+          wrapStep: counted,
         })
       }
       if (readFillTool === undefined) return failureResult("unknown_tool", `未知工具：${toolName}`)
@@ -1119,14 +1203,18 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
 
       // ⑤ 本地只读站点技能工具（T013）：读系统技能目录，不派发桥、不要求在线连接；身份/会话门已在上方完成。
       if (readFillTool === "list_systems") {
-        const listed = listSystems(env)
-        if (!listed.ok) return failureResult(listed.code, listed.message)
-        return textResult({ ok: true, systems: listed.systems })
+        return await counted(async () => {
+          const listed = listSystems(env)
+          if (!listed.ok) return failureResult(listed.code, listed.message)
+          return textResult({ ok: true, systems: listed.systems })
+        })
       }
       if (readFillTool === "get_site_skill") {
-        const loaded = getSiteSkill(args.system, env)
-        if (!loaded.ok) return failureResult(loaded.code, loaded.message)
-        return textResult({ ok: true, system: loaded.system, content: loaded.content })
+        return await counted(async () => {
+          const loaded = getSiteSkill(args.system, env)
+          if (!loaded.ok) return failureResult(loaded.code, loaded.message)
+          return textResult({ ok: true, system: loaded.system, content: loaded.content })
+        })
       }
 
       // ⑥ 未配对/绑定已撤销优先于“无在线连接”（需要 caller 提供绑定探测时才启用）。
@@ -1135,35 +1223,38 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
         if (!paired) return failureResult("not_paired")
       }
 
-      // ⑦ 只向 `_meta.openhive/user` 本人对应的在线桥派发。
-      const outcome = await dispatcher.call({
-        userId: identity.userId,
-        sessionId,
-        tool: readFillTool,
-        args,
-        timeoutMs: deps.timeoutMs ?? BRIDGE_READ_TIMEOUT_MS,
-      })
-      if (!outcome.ok) return failureResult(outcome.code, outcome.message)
+      // ⑦ 只向 `_meta.openhive/user` 本人对应的在线桥派发；open_page 附带服务端站点技能识别字段。
+      const dispatchArgs = (() => {
+        if (readFillTool !== "open_page") return args
+        const system = args.system
+        if (typeof system !== "string") return args
+        const siteSkill = dispatchedSiteSkill(system, env)
+        return siteSkill === undefined ? args : { ...args, [SITE_SKILL_ARG]: siteSkill }
+      })()
+      return await counted(async () => {
+        const outcome = await dispatcher.call({
+          userId: identity.userId,
+          sessionId,
+          tool: readFillTool,
+          args: dispatchArgs,
+          timeoutMs: deps.timeoutMs ?? BRIDGE_READ_TIMEOUT_MS,
+        })
+        if (!outcome.ok) return failureResult(outcome.code, outcome.message)
 
-      const maxBytes = snapshotMaxBytes(env)
-      const result = buildSuccessResult(readFillTool, outcome.data, args, maxBytes)
-      // 受信侧最后一道总字节闸：任何读/填文本结果（含包装与外层字段）都不得突破快照上限。
-      if (readFillTool !== "screenshot") {
-        const text = textContentOf(result)
-        if (text !== undefined && Buffer.byteLength(text, "utf8") > maxBytes) {
-          return failureResult("snapshot_limited", "结果超过大小上限，请缩小范围后重试。")
+        const maxBytes = snapshotMaxBytes(env)
+        const result = buildSuccessResult(readFillTool, outcome.data, args, maxBytes)
+        // 受信侧最后一道总字节闸：任何读/填文本结果（含包装与外层字段）都不得突破快照上限。
+        if (readFillTool !== "screenshot") {
+          const text = textContentOf(result)
+          if (text !== undefined && Buffer.byteLength(text, "utf8") > maxBytes) {
+            return failureResult("snapshot_limited", "结果超过大小上限，请缩小范围后重试。")
+          }
         }
-      }
-      return result
+        return result
+      })
     } catch (error) {
       if (error instanceof BrowserToolFailure) return failureResult(error.code, error.message)
       return failureResult("browser_unavailable", "浏览器中继工具执行失败")
-    } finally {
-      // 【保留的定制 · 同步上游时不要丢】028 T018（FR-028）：仅已知浏览器工具的调用计入任务步数
-      // （未知工具/身份门失败不算一次工具执行）。
-      if (isWriteMcpTool(toolName) || isReadFillMcpTool(toolName)) {
-        recordTaskStep(performance.now() - startedAt)
-      }
     }
   })
 

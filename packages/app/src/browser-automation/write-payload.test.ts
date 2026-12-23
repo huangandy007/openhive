@@ -5,6 +5,8 @@
  * 严格校验；本文件钉住「合法 → 规范化对象、非法 → undefined（回落原权限 dock）」。
  */
 
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
 import { BROWSER_WRITE_OPERATIONS, readBrowserWriteMetadata } from "./write-payload"
 
@@ -88,6 +90,38 @@ describe("readBrowserWriteMetadata 合法形状（FR-010 / data-model §3.2）",
     readBrowserWriteMetadata(metadata)
     expect(JSON.stringify(载荷)).toBe(原样)
     expect(readBrowserWriteMetadata({ openhive_browser: 载荷 })?.system).toBe("zj-suspect")
+  })
+})
+
+describe("与 @opencode-ai/auth 共享写载荷样本矩阵（FR-010：防跨包校验漂移）", () => {
+  interface MatrixCase {
+    readonly name: string
+    readonly input: unknown
+    readonly expected?: unknown
+  }
+  const parsed: unknown = JSON.parse(
+    readFileSync(
+      resolve(
+        import.meta.dir,
+        "../../../../docs/superpowers/specs/028-browser-automation/fixtures/write-payload-matrix.json",
+      ),
+      "utf8",
+    ),
+  )
+  const fixture = parsed as { valid: MatrixCase[]; invalid: MatrixCase[] }
+
+  test("FR-010 共享矩阵：合法样本规范化结果与 auth 侧期望一致", () => {
+    expect(fixture.valid.length).toBeGreaterThan(0)
+    for (const item of fixture.valid) {
+      expect(readBrowserWriteMetadata({ openhive_browser: item.input }) as unknown).toEqual(item.expected)
+    }
+  })
+
+  test("FR-010 共享矩阵：非法样本一律返回 undefined", () => {
+    expect(fixture.invalid.length).toBeGreaterThan(0)
+    for (const item of fixture.invalid) {
+      expect(readBrowserWriteMetadata({ openhive_browser: item.input }) === undefined).toBe(true)
+    }
   })
 })
 

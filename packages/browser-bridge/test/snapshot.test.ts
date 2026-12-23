@@ -345,6 +345,41 @@ describe("T016 snapshot · FR-008 密码清空与快照护栏", () => {
     expect(kindOf("保存查询")).toBe("write")
   })
 
+  test("FR-023 可导航链接限制 http/https（相对链接按当前页继承）：file/data/blob/about/javascript 不得标成 navigate", () => {
+    const html = `<html><head><title>链接</title></head><body>
+      <a href="https://pilot.example/ok">查看</a>
+      <a href="http://pilot.example/ok">打开</a>
+      <a href="/records?page=2">下一页</a>
+      <a href="records/detail">详情</a>
+      <a href="file:///C:/Windows/win.ini">查看</a>
+      <a href="data:text/html,<h1>x</h1>">打开</a>
+      <a href="blob:https://pilot.example/abc">打开</a>
+      <a href="about:blank">打开</a>
+      <a href="javascript:alert(1)">查看</a>
+      <a href="javascript:void(0)">删除记录</a>
+      <a href="#section">下一页</a>
+    </body></html>`
+    const snapshot = extractSnapshotFromHtml(html, { url: "https://pilot.example/records" })
+    const kinds = snapshot.buttons.map((button) => [button.label, button.kind] as const)
+    expect(kinds).toEqual([
+      ["查看", "navigate"],
+      ["打开", "navigate"],
+      ["下一页", "navigate"],
+      ["详情", "navigate"],
+      ["查看", "unknown"],
+      ["打开", "unknown"],
+      ["打开", "unknown"],
+      ["打开", "unknown"],
+      ["查看", "unknown"],
+      ["删除记录", "write"],
+      ["下一页", "unknown"],
+    ])
+    for (const button of snapshot.buttons) {
+      if (button.kind === "navigate") expect(isNavigationClickable(button)).toBe(true)
+      else expect(isNavigationClickable(button)).toBe(false)
+    }
+  })
+
   test("FR-006 页面抽取脚本可注入：parseFixtureHtml 产出原始结构且不含脚本/样式文本", () => {
     const raw = parseFixtureHtml(
       `<html><head><title>原始</title><script>const SECRET_SCRIPT = 1</script></head>
@@ -644,6 +679,20 @@ describe("T016 cdp · 驱动接口切换与门控", () => {
     expect(navigateFrame !== undefined).toBe(true)
     expect(paramsOf(navigateFrame).url).toBe("https://example.test/next")
     expect(navigateFrame?.sessionId).toBe("session-1")
+
+    for (const blocked of ["file:///C:/Windows/win.ini", "data:text/html,x", "about:blank", "javascript:alert(1)"]) {
+      let caught: unknown
+      try {
+        await driver.navigate(blocked)
+      } catch (error) {
+        caught = error
+      }
+      expect(caught instanceof BrowserDriverError).toBe(true)
+      expect(errorCodeOf(caught)).toBe("cdp_error")
+    }
+    expect(cdp.sent.filter((message) => message.method === "Page.navigate").map((m) => paramsOf(m).url)).toEqual([
+      "https://example.test/next",
+    ])
 
     expect(await driver.screenshot()).toEqual({ mimeType: "image/png", data: "BASE64_PNG" })
     await driver.close()

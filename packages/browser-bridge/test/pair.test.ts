@@ -44,6 +44,7 @@ import {
   pairBridge,
   pairOnStartup,
   parsePairCodeFromPath,
+  parseServerOriginFromPath,
   removeBridgeConfig,
   resolvePairingCode,
   resolveServerBaseUrl,
@@ -200,6 +201,23 @@ describe("配对码来源解析（FR-019 / bridge-protocol §7）", () => {
     expect(parsePairCodeFromPath("/opt/bin/openhive-browser-bridge-AB12CD345.exe")).toBeNull()
     expect(parsePairCodeFromPath("/opt/bin/openhive-browser-bridge-AB12CD34.exe.bak")).toBeNull()
     expect(parsePairCodeFromPath("/opt/openhive-browser-bridge-AB12CD34.exe/bun")).toBeNull()
+  })
+
+  test("FR-019 下载文件名同时嵌入配对码与 base64url(server origin)：文件名可反解 origin，旧无 origin 文件名仍兼容", () => {
+    const origin = "https://openhive.example:8443"
+    const encoded = Buffer.from(origin, "utf8").toString("base64url")
+    const withOrigin = `C:\\Downloads\\openhive-browser-bridge-7F3K9Q2A-s-${encoded}.exe`
+    expect(parsePairCodeFromPath(withOrigin)).toBe("7F3K9Q2A")
+    expect(parseServerOriginFromPath(withOrigin)).toBe(origin)
+    expect(parsePairCodeFromPath(`/opt/bin/openhive-browser-bridge-7F3K9Q2A-s-${encoded}`)).toBe("7F3K9Q2A")
+    expect(parseServerOriginFromPath(`/opt/bin/openhive-browser-bridge-7F3K9Q2A-s-${encoded}`)).toBe(origin)
+
+    expect(parseServerOriginFromPath("C:\\Downloads\\openhive-browser-bridge-7F3K9Q2A.exe")).toBeNull()
+    expect(parseServerOriginFromPath("C:\\Downloads\\openhive-browser-bridge-7F3K9Q2A-s-@@@@.exe")).toBeNull()
+    for (const badOrigin of ["file:///C:/x", "javascript:alert(1)", "not a url", "ftp://pilot.example"]) {
+      const badEncoded = Buffer.from(badOrigin, "utf8").toString("base64url")
+      expect(parseServerOriginFromPath(`openhive-browser-bridge-7F3K9Q2A-s-${badEncoded}.exe`)).toBeNull()
+    }
   })
 
   test("三个来源都没有 → null；pairOnStartup 给出固定中文指引且不请求服务端、不建配置目录", async () => {
@@ -368,6 +386,68 @@ describe("pairBridge：一次性配对与 token 持久化（FR-004 / FR-019 / FR
     expect(malformed.ok).toBe(false)
     if (!malformed.ok) expect(malformed.kind).toBe("invalid_response")
     expect(existsSync(join(home, CONFIG_DIR_NAME, CONFIG_FILE_NAME))).toBe(false)
+  })
+
+  test("FR-019 服务端地址优先取注入/--server/env，其次文件名内嵌 origin，再次已有配置 origin；缺省回环 4096", () => {
+    const origin = "https://remote.example:9443"
+    const encoded = Buffer.from(origin, "utf8").toString("base64url")
+    const exe = `C:\\Downloads\\openhive-browser-bridge-7F3K9Q2A-s-${encoded}.exe`
+    const cfg = {
+      token: "t",
+      serverUrl: "wss://cfg.example/openhive/browser-automation/bridge/ws",
+      bridgeId: "b",
+      terminalName: "x",
+    }
+    // 显式参数 > --server > env > 文件名 origin > 已有配置 > 缺省。
+    expect(
+      resolveServerBaseUrl({
+        serverBaseUrl: "http://explicit.example",
+        argv: ["--server", "http://argv.example"],
+        env: { [SERVER_URL_ENV]: "http://env.example" },
+        executablePath: exe,
+        config: cfg,
+      }),
+    ).toBe("http://explicit.example")
+    expect(
+      resolveServerBaseUrl({
+        argv: ["--server=http://argv.example/"],
+        env: { [SERVER_URL_ENV]: "http://env.example" },
+        executablePath: exe,
+        config: cfg,
+      }),
+    ).toBe("http://argv.example")
+    expect(
+      resolveServerBaseUrl({
+        argv: ["--server"],
+        env: { [SERVER_URL_ENV]: "http://env.example" },
+        executablePath: exe,
+        config: cfg,
+      }),
+    ).toBe("http://env.example")
+    expect(resolveServerBaseUrl({ env: {}, executablePath: exe, config: cfg })).toBe(origin)
+    expect(resolveServerBaseUrl({ env: {}, executablePath: "C:\\tools\\bun.exe", config: cfg })).toBe(
+      "https://cfg.example",
+    )
+    expect(resolveServerBaseUrl({ env: {}, executablePath: exe })).toBe(origin)
+    expect(resolveServerBaseUrl({ env: {} })).toBe(DEFAULT_SERVER_BASE_URL)
+  })
+
+  test("FR-019 pairOnStartup 从带 -s-<b64url(origin)> 的下载文件名取码并配对到该服务端", async () => {
+    const home = await tempHome()
+    const calls: FetchCall[] = []
+    const origin = "https://remote.example:9443"
+    const encoded = Buffer.from(origin, "utf8").toString("base64url")
+    const result = await pairOnStartup({
+      argv: [],
+      env: {},
+      executablePath: `C:\\Downloads\\openhive-browser-bridge-7F3K9Q2A-s-${encoded}.exe`,
+      homeDir: home,
+      fetch: fakeFetch(200, PAIRED, calls),
+    })
+    expect(result.ok).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.url).toBe(`${origin}${BRIDGE_PAIR_PATH}`)
+    expect(JSON.parse(calls[0]!.init?.body ?? "{}").code).toBe("7F3K9Q2A")
   })
 
   test("服务端地址优先取注入/env，其次复用已有配置的 origin；缺省回环 4096", () => {

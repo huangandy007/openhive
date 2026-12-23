@@ -12,9 +12,12 @@
  * ## 判据来源
  *
  * - 通用启发式：登录页（URL/title/登录提示/密码字段/登录按钮）、验证码、人脸、语音、UKey/证书；
- * - site skill frontmatter `auth_signals`（字符串特征，大小写与空白不敏感；支持 `url:`/`title:`/
- *   `text:`/`field:`/`button:`/`notice:` 前缀限定命中范围，否则全量匹配）；
- * - 用户接管：显式 `manualTakeover`/`recentUserInput`，或 `lastUserInputAt` 落在窗口内。
+ * - site skill frontmatter `auth_signals`（与 page_fingerprint 同风格：引号词或按描述引导/顿号/或拆词，
+ *   任一具体词命中即暂停；支持 `url:`/`title:`/`text:`/`field:`/`button:`/`notice:` 前缀限定范围）；
+ * - 登录文本匹配前剥离「已登录/登录状态/当前登录用户/登录日志/登录记录」等会话状态上下文，
+ *   避免把已登录业务页/登录日志误判为登录页；
+ * - 用户接管：显式 `manualTakeover`/`recentUserInput`，或 `lastUserInputAt`（含页面可信输入监听
+ *   返回的时间戳）落在窗口内。
  *
  * 固定提示与服务端 `browser-relay.ts` 的 `BROWSER_ERROR_MESSAGES` 逐字一致。
  */
@@ -209,9 +212,9 @@ const LOGIN_STATUS_PATTERN =
 const LOGIN_TEXT_PATTERNS: readonly RegExp[] = [
   /请(?:先)?登录/,
   /请重新登录/,
-  /用户登录/,
-  /账号登录/,
-  /登录系统/,
+  /用户登录(?!日志|记录|历史|统计)/,
+  /账号登录(?!日志|记录|历史|统计)/,
+  /登录系统(?!日志|记录|历史|统计)/,
   /登录(?:已)?过期/,
   /重新登录/,
   /尚未登录/,
@@ -229,6 +232,12 @@ const LOGIN_TEXT_PATTERNS: readonly RegExp[] = [
   /\blog\s*in\b/i,
   /\blogon\b/i,
 ]
+
+/** 去掉「已登录/登录状态/当前登录用户/登录日志/登录记录」等会话状态上下文后再匹配登录提示。 */
+function stripLoginStatusContext(text: string): string {
+  const global = new RegExp(LOGIN_STATUS_PATTERN.source, "gi")
+  return text.replace(global, " ")
+}
 
 const LOGIN_BUTTON_PATTERN = /(?:登录|登陆|login|signin)(?:系统)?$/
 
@@ -273,6 +282,38 @@ interface Haystacks {
   readonly all: string
 }
 
+const SIGNAL_QUOTED_PATTERN = /[「『《"'`]([^」』》"'`]+)[」』》"'`]/g
+
+/**
+ * 把一条 auth_signals 特征解析为检索词（与 page_fingerprint 同风格）：
+ * - 有引号词 → 取全部引号词；
+ * - 无引号 → 去掉「出现/包含/显示/为/是」等描述性引导，再按空白/逗号/顿号/分号/竖线/或 拆词；
+ * - 仍为空则退回整条。
+ * auth_signals 是「出现即暂停」的告警特征，故多条检索词按 OR 命中（任意一条出现即命中）。
+ */
+function signalNeedles(raw: string): { scope: string; needles: string[] } {
+  const prefixed = raw.match(/^(url|title|text|notice|field|button):(.*)$/i)
+  const scope = prefixed === null ? "all" : prefixed[1]!.toLowerCase()
+  const body = (prefixed === null ? raw : prefixed[2]!).trim()
+  const needles: string[] = []
+  SIGNAL_QUOTED_PATTERN.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = SIGNAL_QUOTED_PATTERN.exec(body)) !== null) {
+    const term = match[1]!.trim()
+    if (term !== "") needles.push(term)
+  }
+  if (needles.length > 0) return { scope, needles }
+
+  const cue = body.match(/^(?:.*?)(?:包含|含|出现|显示|为|是)(.+)$/)
+  const target = (cue === null ? body : cue[1] ?? body).trim()
+  const parts = target
+    .split(/[\s,，、;；|]+|或/)
+    .map((part) => part.trim())
+    .filter((part) => part !== "")
+  if (parts.length > 0) return { scope, needles: parts }
+  return { scope, needles: body === "" ? [] : [body] }
+}
+
 function matchSiteSkill(signals: readonly string[], stacks: Haystacks): string[] {
   const matched: string[] = []
   const buckets: Record<string, string> = {
@@ -286,12 +327,14 @@ function matchSiteSkill(signals: readonly string[], stacks: Haystacks): string[]
   for (const raw of signals) {
     const signal = raw.trim()
     if (signal === "") continue
-    const prefixed = signal.match(/^(url|title|text|notice|field|button):(.*)$/i)
-    const scope = prefixed === null ? "all" : prefixed[1]!.toLowerCase()
-    const needle = normalizeForMatch(prefixed === null ? signal : prefixed[2]!)
-    if (needle === "") continue
-    const target = scope === "all" ? stacks.all : buckets[scope] ?? ""
-    if (normalizeForMatch(target).includes(needle)) matched.push(`site_skill:${signal}`)
+    const { scope, needles } = signalNeedles(signal)
+    if (needles.length === 0) continue
+    const target = normalizeForMatch(scope === "all" ? stacks.all : buckets[scope] ?? "")
+    const hit = needles.some((needle) => {
+      const normalized = normalizeForMatch(needle)
+      return normalized !== "" && target.includes(normalized)
+    })
+    if (hit) matched.push(`site_skill:${signal}`)
   }
   return matched
 }
@@ -398,7 +441,9 @@ export function detectAuth(input: AuthDetectionInput = {}): AuthDetectionResult 
   const loginTokens: string[] = []
   if (url !== "" && LOGIN_URL_PATTERN.test(url)) loginTokens.push(url)
   if (hasLoginTitle(title)) loginTokens.push(title)
-  loginTokens.push(...matchPatterns([pageText, stacks.notices].join("\n"), LOGIN_TEXT_PATTERNS))
+  loginTokens.push(
+    ...matchPatterns(stripLoginStatusContext([pageText, stacks.notices].join("\n")), LOGIN_TEXT_PATTERNS),
+  )
   const passwordField = fields.find(isPasswordLikeField)
   if (passwordField !== undefined) {
     loginTokens.push(clean(passwordField.label) || clean(passwordField.name) || "password")
