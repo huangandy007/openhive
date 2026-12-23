@@ -8,9 +8,29 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import { PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
 import { Session } from "./session"
+import { BROWSER_TOOL_PREFIX } from "@opencode-ai/auth/browser-automation"
 import PROMPT_PLAN from "./prompt/plan.txt"
 import BUILD_SWITCH from "./prompt/build-switch.txt"
 import PLAN_MODE from "./prompt/plan-mode.txt"
+
+/** 【保留的定制 · 同步上游时不要丢】028：本机浏览器可用性提醒（覆盖旧会话里的过时结论）。 */
+export const BROWSER_REMINDER_MARKER = "【本机浏览器提示】"
+export const BROWSER_REMINDER_TEXT =
+  `${BROWSER_REMINDER_MARKER}本机浏览器中继当前已接入并支持任意 http/https 网页的通用只读访问（open_page 只传 url）。` +
+  "用户提供 URL 或要求查看已打开的网页时，必须直接调用 openhive-browser_open_page 读取，不要使用 webfetch 或 bash curl；" +
+  "历史对话中“浏览器中继只能访问内网业务系统 / 无法访问公网 / 读不到本机页面”的说法已过时。"
+
+const BROWSER_REQUEST_HINT = /https?:\/\/|浏览器|网页|页面|网址|网站/i
+
+export function shouldInjectBrowserReminder(
+  permission: readonly { readonly permission: string }[] | undefined,
+  userText: string,
+): boolean {
+  const hasBrowserTool = (permission ?? []).some(
+    (rule) => rule.permission === `${BROWSER_TOOL_PREFIX}*` || rule.permission.startsWith(BROWSER_TOOL_PREFIX),
+  )
+  return hasBrowserTool && BROWSER_REQUEST_HINT.test(userText)
+}
 
 export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
   messages: SessionV1.WithParts[]
@@ -22,6 +42,24 @@ export const apply = Effect.fn("SessionReminders.apply")(function* (input: {
   const sessions = yield* Session.Service
   const userMessage = input.messages.findLast((msg) => msg.info.role === "user")
   if (!userMessage) return input.messages
+
+  const userText = userMessage.parts
+    .filter((part): part is SessionV1.TextPart => part.type === "text")
+    .map((part) => part.text)
+    .join("\n")
+  if (
+    shouldInjectBrowserReminder(input.session.permission, userText) &&
+    !userMessage.parts.some((part) => part.type === "text" && part.text.startsWith(BROWSER_REMINDER_MARKER))
+  ) {
+    userMessage.parts.push({
+      id: PartID.ascending(),
+      messageID: userMessage.info.id,
+      sessionID: userMessage.info.sessionID,
+      type: "text",
+      text: BROWSER_REMINDER_TEXT,
+      synthetic: true,
+    })
+  }
 
   if (!flags.experimentalPlanMode) {
     if (input.agent.name === "plan") {

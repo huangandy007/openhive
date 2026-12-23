@@ -199,6 +199,8 @@ describe("T006 · capability 挂到会话上（真应用 + 真库）", () => {
         expect(stored).toEqual([
           { permission: "skill", pattern: "*", action: "deny" },
           { permission: "skill", pattern: "fund-analysis", action: "allow" },
+          { permission: "skill", pattern: "personal-memory", action: "allow" },
+          { permission: "skill", pattern: "browser-automation", action: "allow" },
         ])
 
         // 拿**链 A 真正的判决器**问一次——这才是 T006 出参那句「越权调用被拒」。
@@ -245,7 +247,11 @@ describe("T006 · capability 挂到会话上（真应用 + 真库）", () => {
         const id = yield* createSessionAs(BOB)
 
         const stored = storedRuleset(BOB.id, id)
-        expect(stored).toEqual([{ permission: "skill", pattern: "*", action: "deny" }])
+        expect(stored).toEqual([
+          { permission: "skill", pattern: "*", action: "deny" },
+          { permission: "skill", pattern: "personal-memory", action: "allow" },
+          { permission: "skill", pattern: "browser-automation", action: "allow" },
+        ])
         expect(evaluateV1("skill", "fund-analysis", stored).action).toBe("deny")
         expect(evaluateV1("skill", "fund-analysis", stored).action).not.toBe("ask")
       }),

@@ -7,6 +7,7 @@ import { rowsOf } from "@opencode-ai/auth/migrate"
 import { grantsFor } from "@opencode-ai/auth/rbac"
 import { assetsRoot } from "@opencode-ai/asset-service/storage"
 import { AccessSession } from "@opencode-ai/core/access/session"
+import { RESERVED_SKILL_NAMES } from "@opencode-ai/core/skill/reserved"
 import { PermissionV1 } from "@opencode-ai/core/v1/permission"
 import { Config } from "@/config/config"
 import { McpCatalog } from "@/mcp/catalog"
@@ -183,6 +184,13 @@ export function capabilityFor() {
         })
       }
 
-      return AccessSession.sessionRuleset(grants, servers, 可用.names, 可用MCP.names)
+      // 【保留的定制 · 同步上游时不要丢】028：系统保留技能（如 browser-automation）随系统目录下发，
+      // 不是资产、没有 role_resource 行；必须进入 skill allow 名单，否则被 `skill * deny` 遮住。
+      return AccessSession.sessionRuleset(
+        grants,
+        servers,
+        [...可用.names, ...RESERVED_SKILL_NAMES],
+        可用MCP.names,
+      )
     })
 }

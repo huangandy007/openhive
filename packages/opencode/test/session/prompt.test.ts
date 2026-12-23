@@ -1350,6 +1350,8 @@ noLLMServer.instance("prompt tools merge into session permission (does not erase
     expect(reloaded.permission).toEqual([
       { permission: "read", pattern: "*", action: "allow" },
       { permission: "bash", pattern: "*", action: "deny" },
+      { permission: "skill", pattern: "personal-memory", action: "allow" },
+      { permission: "skill", pattern: "browser-automation", action: "allow" },
     ])
     // 并入 ⇒ 上一次的 deny 留下来（上游是 replace，这里会退回 ask）。
     expect(Permission.evaluate("bash", "anything", reloaded.permission ?? []).action).toBe("deny")

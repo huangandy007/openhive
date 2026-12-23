@@ -118,6 +118,8 @@ const WRITE_TOOL_DESCRIPTIONS: Record<BrowserWriteTool, string> = {
 
 const INSTRUCTIONS =
   "openhive 浏览器中继：当用户要求查看某个 URL 或本机浏览器里已打开的网页时，优先使用本中继工具（open_page / read_page 等），不要先用 webfetch。" +
+  "重要：如果历史对话里出现过“浏览器中继只接了内网业务系统 / 无法访问公网 / 读不到本机页面”等说法，那是旧限制、现已失效；" +
+  "现在任意 http/https 网页都可用通用只读模式读取，不要再据旧说法拒绝或改用 bash/curl 探测。" +
   "任意网页可用通用只读模式：open_page 只传 url（不传 system），不要调用 list_systems / get_site_skill，不支持填写或写操作。" +
   "内网业务系统先用 list_systems / get_site_skill 加载对应站点技能，再在工具中传 system。" +
   "只读与可逆填写工具直接执行，无需确认；写工具必须经用户确认后执行。" +

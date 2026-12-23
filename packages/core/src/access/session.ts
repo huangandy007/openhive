@@ -275,6 +275,46 @@ export function sessionRuleset(
 }
 
 /**
+ * 【保留的定制 · 同步上游时不要丢】028：旧会话权限补丁。
+ *
+ * 会话的 `permission` 在创建时冻结（004 T006）。028 新增内建 `openhive-browser` 与系统技能
+ * `browser-automation` 后，**此前创建的会话**规则集里没有它们：浏览器写工具的 ask 规则缺失
+ * （落回 agent `*: allow` 直接放行）、系统技能被 `skill *: deny` 遮住。新会话由
+ * `sessionRuleset` 带齐；旧会话在下一轮 prompt 时由本函数补齐缺失的固定规则，已有规则不动。
+ *
+ * 只补 `builtin` server（不是资产，权限形状固定）与调用方给出的系统技能名；幂等。
+ */
+export function upgradeBuiltinRules(
+  ruleset: PermissionV1.Ruleset,
+  options: {
+    readonly skillNames?: readonly string[]
+    readonly mcp?: readonly McpServerNaming[]
+  } = {},
+): PermissionV1.Rule[] {
+  const next: PermissionV1.Rule[] = [...ruleset]
+  const has = (permission: string, pattern: string) =>
+    next.some((rule) => rule.permission === permission && rule.pattern === pattern)
+
+  for (const name of new Set(options.skillNames ?? [])) {
+    if (!has("skill", name)) next.push({ permission: "skill", pattern: name, action: "allow" })
+  }
+  for (const naming of options.mcp ?? []) {
+    if (naming.builtin !== true) continue
+    if (!has(naming.toolPattern, "*")) {
+      next.push({ permission: naming.toolPattern, pattern: "*", action: "allow" })
+    }
+    for (const tool of naming.askTools ?? []) {
+      if (!has(tool, "*")) next.push({ permission: tool, pattern: "*", action: "ask" })
+    }
+    const resourcePattern = `mcp:${naming.server}:*`
+    if (!has("read", resourcePattern)) {
+      next.push({ permission: "read", pattern: resourcePattern, action: "allow" })
+    }
+  }
+  return next
+}
+
+/**
  * 把**客户端送来的规则**并进既有规则集（capability 必须留到最后）。
  *
  * 🔴 修的是 `packages/opencode/src/session/prompt.ts` 的一处越权：那里在 `input.tools`

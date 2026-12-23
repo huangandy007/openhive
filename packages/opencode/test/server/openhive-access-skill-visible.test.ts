@@ -342,6 +342,8 @@ describe("capability × 资产可见性（真应用 + 真库 + 真落盘）", ()
         expect(stored).toEqual([
           { permission: "skill", pattern: "*", action: "deny" },
           { permission: "skill", pattern: "Global-Skill", action: "allow" },
+          { permission: "skill", pattern: "personal-memory", action: "allow" },
+          { permission: "skill", pattern: "browser-automation", action: "allow" },
         ])
         expect(判决(stored, "Same-Dept-Skill")).toBe("deny")
         expect(判决(stored, "Other-Dept-Skill")).toBe("deny")

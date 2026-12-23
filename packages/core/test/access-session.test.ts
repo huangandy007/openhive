@@ -151,6 +151,42 @@ describe("FR-009/FR-011 sessionRuleset askTools（写工具在 server allow 后�
   })
 })
 
+describe("upgradeBuiltinRules · 旧会话权限补丁（系统技能 + 内建 MCP）", () => {
+  const RESERVED = ["browser-automation"]
+  const WRITES = ["openhive-browser_submit_form"]
+  const BROWSER: AccessSession.McpServerNaming = {
+    server: "openhive-browser",
+    toolPattern: "openhive-browser_*",
+    builtin: true,
+    askTools: WRITES,
+  }
+  const OLD: AccessSession.McpServerNaming = { server: "old-server", toolPattern: "old_server_*" }
+
+  test("缺内建 MCP 与系统技能 allow 的旧规则集 → 追加 allow/ask/read 与系统技能 allow", () => {
+    const oldRules = [{ permission: "skill", pattern: "*", action: "deny" as const }]
+    const upgraded = AccessSession.upgradeBuiltinRules(oldRules, {
+      skillNames: RESERVED,
+      mcp: [BROWSER, OLD],
+    })
+
+    expect(upgraded).toEqual([
+      { permission: "skill", pattern: "*", action: "deny" },
+      { permission: "skill", pattern: "browser-automation", action: "allow" },
+      { permission: "openhive-browser_*", pattern: "*", action: "allow" },
+      { permission: "openhive-browser_submit_form", pattern: "*", action: "ask" },
+      { permission: "read", pattern: "mcp:openhive-browser:*", action: "allow" },
+    ])
+  })
+
+  test("已含完整规则 ⇒ 幂等不变；非 builtin server 不追加", () => {
+    const complete = AccessSession.sessionRuleset([], [BROWSER], RESERVED)
+    expect([...AccessSession.upgradeBuiltinRules(complete, { skillNames: RESERVED, mcp: [BROWSER, OLD] })]).toEqual([
+      ...complete,
+    ])
+    expect(AccessSession.upgradeBuiltinRules([], { mcp: [OLD] })).toEqual([])
+  })
+})
+
 describe("sessionRuleset 第四入参 mcpVisible（可见即可用，spec §3.4.2）", () => {
   const ASSET = naming("asset-abc", "asset_abc_*")
 

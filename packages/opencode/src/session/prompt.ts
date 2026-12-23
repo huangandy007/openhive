@@ -60,6 +60,8 @@ import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 // 【保留的定制 · 同步上游时不要丢】027 个人记忆：回合触发（记住短语/检查点）与 Idle 有界检查点。
+import { BROWSER_MCP_SERVER, BROWSER_TOOL_PREFIX, writeToolNames } from "@opencode-ai/auth/browser-automation"
+import { RESERVED_SKILL_NAMES } from "@opencode-ai/core/skill/reserved"
 import { BackgroundJob } from "@/background/job"
 import { InstanceRef } from "@/effect/instance-ref"
 import { listenIdleCheckpoints, prepareTurnTriggers } from "@/personal-memory/triggers"
@@ -1135,6 +1137,29 @@ const layer = Layer.effect(
         const merged = AccessSession.mergeClientRules(clientRules, session.permission ?? [])
         session.permission = merged
         yield* sessions.setPermission({ sessionID: session.id, permission: merged })
+      }
+
+      // 【保留的定制 · 同步上游时不要丢】028：旧会话补丁（创建早于内建浏览器/系统技能上线）。
+      // 每次 prompt 幂等补齐缺失的固定规则：系统保留技能 allow + 内建浏览器 MCP allow/ask/read。
+      const currentConfig = yield* config.get()
+      const currentPermission = session.permission ?? []
+      const upgraded = AccessSession.upgradeBuiltinRules(currentPermission, {
+        skillNames: RESERVED_SKILL_NAMES,
+        mcp:
+          currentConfig.mcp?.[BROWSER_MCP_SERVER] === undefined
+            ? []
+            : [
+                {
+                  server: BROWSER_MCP_SERVER,
+                  toolPattern: `${BROWSER_TOOL_PREFIX}*`,
+                  builtin: true,
+                  askTools: writeToolNames(),
+                },
+              ],
+      })
+      if (JSON.stringify(upgraded) !== JSON.stringify(currentPermission)) {
+        session.permission = upgraded
+        yield* sessions.setPermission({ sessionID: session.id, permission: upgraded })
       }
 
       if (input.noReply === true) return message
