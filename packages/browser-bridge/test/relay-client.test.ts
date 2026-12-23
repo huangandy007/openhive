@@ -11,9 +11,11 @@
 import { describe, expect, test } from "bun:test"
 import {
   BRIDGE_AUTH_TIMEOUT_MS,
+  BRIDGE_CLOSE_CODES,
   BRIDGE_PING_INTERVAL_MS,
   BRIDGE_RECONNECT_INITIAL_MS,
   BRIDGE_RECONNECT_MAX_MS,
+  BRIDGE_REPLACED_MESSAGE,
   BRIDGE_VERSION,
   DEFAULT_TERMINAL_NAME,
 } from "../src/constants"
@@ -78,17 +80,21 @@ class FakeTimers implements RelayTimers {
 class FakeSocket implements BridgeSocket {
   sent: string[] = []
   closes: { code?: number; reason?: string }[] = []
+  sendError: Error | undefined
+  closeError: Error | undefined
   onOpen?: () => void
   onMessage?: (data: unknown) => void
   onClose?: (code: number, reason: string) => void
   onError?: (error: unknown) => void
 
   send(data: string): void {
+    if (this.sendError !== undefined) throw this.sendError
     this.sent.push(data)
   }
 
   close(code?: number, reason?: string): void {
     this.closes.push({ code, reason })
+    if (this.closeError !== undefined) throw this.closeError
   }
 
   open(): void {
@@ -101,6 +107,10 @@ class FakeSocket implements BridgeSocket {
 
   serverClose(code = 1006, reason = ""): void {
     this.onClose?.(code, reason)
+  }
+
+  serverError(error: unknown): void {
+    this.onError?.(error)
   }
 
   frames(): Record<string, unknown>[] {
@@ -154,6 +164,7 @@ function createClient(options: Partial<RelayClientOptions> = {}) {
   const authenticated: { connectionId: string }[] = []
   const disconnected: { code: number; reason: string }[] = []
   const authFailed: { reason: string }[] = []
+  const replaced: { code: number; reason: string; message: string }[] = []
   const errors: unknown[] = []
   const client = new RelayClient({
     serverUrl: SERVER_URL,
@@ -166,10 +177,11 @@ function createClient(options: Partial<RelayClientOptions> = {}) {
     onAuthenticated: (info) => authenticated.push(info),
     onDisconnected: (info) => disconnected.push(info),
     onAuthFailed: (info) => authFailed.push(info),
+    onReplaced: (info) => replaced.push(info),
     onError: (error) => errors.push(error),
     ...options,
   })
-  return { client, timers, sockets, authenticated, disconnected, authFailed, errors }
+  return { client, timers, sockets, authenticated, disconnected, authFailed, replaced, errors }
 }
 
 async function goOnline(harness: ReturnType<typeof createClient>, connectionId = "bcon_1"): Promise<FakeSocket> {
@@ -404,7 +416,7 @@ describe("call / result 信封与顺序（FR-022）", () => {
     ])
   })
 
-  test("FR-022 调用超时：handler 超过 timeoutMs 后丢弃迟到结果，下一次调用仍正常返回", async () => {
+  test("FR-022 调用超时：到期回 timeout 错误并丢弃迟到结果（幂等），下一次调用正常返回", async () => {
     const slow = deferred<{ late: boolean }>()
     const harness = createClient({
       handlers: {
@@ -417,18 +429,62 @@ describe("call / result 信封与顺序（FR-022）", () => {
     socket.message({ type: "call", requestId: "req_slow", tool: "slow_tool", args: {}, timeoutMs: 100 })
     await flush()
     harness.timers.advance(100)
-    expect(resultFrames(socket)).toEqual([])
+    await flush()
+    const timeoutResult = {
+      type: "result",
+      requestId: "req_slow",
+      ok: false,
+      error: { code: "timeout", message: "工具执行超时" },
+    }
+    expect(resultFrames(socket)).toEqual([timeoutResult])
 
     slow.resolve({ late: true })
     await flush()
-    expect(resultFrames(socket)).toEqual([])
+    expect(resultFrames(socket)).toEqual([timeoutResult])
 
     socket.message({ type: "call", requestId: "req_quick", tool: "quick_tool", args: {}, timeoutMs: 500 })
     await flush()
     expect(resultFrames(socket)).toEqual([
+      timeoutResult,
       { type: "result", requestId: "req_quick", ok: true, data: { fresh: true } },
     ])
-    expect(resultFrames(socket).some((frame) => frame.requestId === "req_slow")).toBe(false)
+  })
+
+  test("FR-022 handler 永不 settle：超时后任务收敛并推进队列，后续排队调用继续执行", async () => {
+    const order: string[] = []
+    const harness = createClient({
+      handlers: {
+        stuck_tool: (call) => {
+          order.push(`start:${call.requestId}`)
+          return new Promise(() => {})
+        },
+        quick_tool: (call) => {
+          order.push(`start:${call.requestId}`)
+          return { done: true }
+        },
+      },
+    })
+    const socket = await goOnline(harness)
+
+    socket.message({ type: "call", requestId: "req_stuck", tool: "stuck_tool", args: {}, timeoutMs: 100 })
+    socket.message({ type: "call", requestId: "req_next", tool: "quick_tool", args: {}, timeoutMs: 500 })
+    await flush()
+    expect(order).toEqual(["start:req_stuck"])
+    expect(resultFrames(socket)).toEqual([])
+
+    harness.timers.advance(100)
+    await flush()
+    expect(order).toEqual(["start:req_stuck", "start:req_next"])
+    expect(resultFrames(socket)).toEqual([
+      {
+        type: "result",
+        requestId: "req_stuck",
+        ok: false,
+        error: { code: "timeout", message: "工具执行超时" },
+      },
+      { type: "result", requestId: "req_next", ok: true, data: { done: true } },
+    ])
+    harness.client.stop()
   })
 
   test("handler 成功结果无法 JSON 序列化时回结构化 internal_error（不炸连接）", async () => {
@@ -543,6 +599,158 @@ describe("断线重连与关闭（FR-020 / FR-022）", () => {
       { type: "result", requestId: "req_new", ok: true, data: { fresh: true } },
     ])
     expect(resultFrames(newSocket).some((frame) => frame.requestId === "req_old")).toBe(false)
+  })
+
+  test("FR-020 断线重连：永不 settle 的旧 handler 不阻塞新连接的调用（epoch 重置队列）", async () => {
+    const order: string[] = []
+    const harness = createClient({
+      handlers: {
+        stuck_tool: (call) => {
+          order.push(`start:${call.requestId}`)
+          return new Promise(() => {})
+        },
+        quick_tool: (call) => {
+          order.push(`start:${call.requestId}`)
+          return { fresh: true }
+        },
+      },
+    })
+    const oldSocket = await goOnline(harness, "bcon_old")
+    oldSocket.message({ type: "call", requestId: "req_old", tool: "stuck_tool", args: {}, timeoutMs: 30000 })
+    await flush()
+    expect(order).toEqual(["start:req_old"])
+
+    oldSocket.serverClose(1006, "gone")
+    await flush()
+    expect(harness.timers.nextDelay()).toBe(1000)
+    harness.timers.advance(1000)
+    await flush()
+
+    const newSocket = harness.sockets.last
+    expect(newSocket).not.toBe(oldSocket)
+    newSocket.open()
+    newSocket.message({ type: "auth_ok", connectionId: "bcon_new" })
+    await flush()
+
+    newSocket.message({ type: "call", requestId: "req_new", tool: "quick_tool", args: {}, timeoutMs: 500 })
+    await flush()
+    expect(order).toEqual(["start:req_old", "start:req_new"])
+    expect(resultFrames(newSocket)).toEqual([
+      { type: "result", requestId: "req_new", ok: true, data: { fresh: true } },
+    ])
+    expect(resultFrames(oldSocket)).toEqual([])
+    harness.client.stop()
+  })
+
+  test("FR-019/020 被新连接替换（4001）：终止重连并回调固定中文提示，避免同 token 双实例互踢", async () => {
+    const harness = createClient()
+    const socket = await goOnline(harness)
+
+    socket.serverClose(BRIDGE_CLOSE_CODES.replaced, "replaced by new connection")
+    await flush()
+
+    expect(harness.replaced).toEqual([
+      {
+        code: BRIDGE_CLOSE_CODES.replaced,
+        reason: "replaced by new connection",
+        message: BRIDGE_REPLACED_MESSAGE,
+      },
+    ])
+    expect(harness.disconnected).toEqual([
+      { code: BRIDGE_CLOSE_CODES.replaced, reason: "replaced by new connection" },
+    ])
+    expect(harness.authFailed).toEqual([])
+    expect(harness.timers.pendingDelays()).toEqual([])
+
+    harness.timers.advance(120000)
+    harness.client.start()
+    expect(harness.sockets.sockets).toHaveLength(1)
+    harness.client.stop()
+    expect(socket.closes).toHaveLength(0)
+  })
+
+  test("保留 4401/4408/1001 语义：4401 回调认证失败并可重连，4408 心跳超时按退避重连，1001 不误判替换", async () => {
+    const harness = createClient()
+    const first = await goOnline(harness, "bcon_1")
+    first.serverClose(BRIDGE_CLOSE_CODES.authFailed, "binding revoked")
+    await flush()
+    expect(harness.authFailed).toEqual([{ reason: "closed_4401" }])
+    expect(harness.replaced).toEqual([])
+    expect(harness.timers.nextDelay()).toBe(1000)
+
+    harness.timers.advance(1000)
+    const second = harness.sockets.last
+    second.open()
+    second.message({ type: "auth_ok", connectionId: "bcon_2" })
+    await flush()
+    second.serverClose(BRIDGE_CLOSE_CODES.heartbeatTimeout, "heartbeat timeout")
+    await flush()
+    expect(harness.authFailed).toHaveLength(1)
+    expect(harness.replaced).toEqual([])
+    expect(harness.timers.nextDelay()).toBe(1000)
+
+    harness.timers.advance(1000)
+    const third = harness.sockets.last
+    third.open()
+    third.message({ type: "auth_ok", connectionId: "bcon_3" })
+    await flush()
+    third.serverClose(BRIDGE_CLOSE_CODES.serverClosing, "server closing")
+    await flush()
+    expect(harness.replaced).toEqual([])
+    expect(harness.timers.nextDelay()).toBe(1000)
+    harness.client.stop()
+  })
+
+  test("FR-022 socket.onError：用合法关闭码 1011 关闭、只 emit 一次错误并进入重连（不泄漏）", async () => {
+    const harness = createClient()
+    const socket = await goOnline(harness)
+    const failure = new Error("network reset")
+
+    socket.serverError(failure)
+    await flush()
+
+    expect(socket.closes).toEqual([{ code: BRIDGE_CLOSE_CODES.internalError, reason: "socket error" }])
+    expect([1004, 1005, 1006, 1015]).not.toContain(socket.closes[0]!.code)
+    expect(harness.errors).toEqual([failure])
+    expect(harness.client.connectionId).toBeUndefined()
+    expect(harness.disconnected).toEqual([
+      { code: BRIDGE_CLOSE_CODES.internalError, reason: "socket error" },
+    ])
+    expect(harness.timers.nextDelay()).toBe(1000)
+    harness.client.stop()
+  })
+
+  test("FR-022 socket.send 抛错：用合法关闭码 1011 关闭、只 emit 一次错误并重连（不泄漏）", async () => {
+    const harness = createClient()
+    const socket = await goOnline(harness)
+    const failure = new Error("write EPIPE")
+    socket.sendError = failure
+
+    harness.timers.advance(BRIDGE_PING_INTERVAL_MS)
+    await flush()
+
+    expect(socket.closes).toEqual([{ code: BRIDGE_CLOSE_CODES.internalError, reason: "send failed" }])
+    expect([1004, 1005, 1006, 1015]).not.toContain(socket.closes[0]!.code)
+    expect(harness.errors).toEqual([failure])
+    expect(harness.client.connectionId).toBeUndefined()
+    expect(harness.timers.nextDelay()).toBe(1000)
+    harness.client.stop()
+  })
+
+  test("FR-022 close 自身抛错时也只 emit 一次原始错误，状态照常清理并重连", async () => {
+    const harness = createClient()
+    const socket = await goOnline(harness)
+    const failure = new Error("boom")
+    socket.closeError = new Error("close failed")
+
+    socket.serverError(failure)
+    await flush()
+
+    expect(socket.closes).toEqual([{ code: BRIDGE_CLOSE_CODES.internalError, reason: "socket error" }])
+    expect(harness.errors).toEqual([failure])
+    expect(harness.client.connectionId).toBeUndefined()
+    expect(harness.timers.nextDelay()).toBe(1000)
+    harness.client.stop()
   })
 
   test("stop() 干净关闭：关闭码 1000、清掉心跳/重连定时器、幂等且不再重连", async () => {

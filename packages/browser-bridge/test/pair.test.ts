@@ -14,10 +14,12 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   BRIDGE_AUTH_TIMEOUT_MS,
+  BRIDGE_CLOSE_CODES,
   BRIDGE_PAIR_PATH,
   BRIDGE_PING_INTERVAL_MS,
   BRIDGE_RECONNECT_INITIAL_MS,
   BRIDGE_RECONNECT_MAX_MS,
+  BRIDGE_REPLACED_MESSAGE,
   BRIDGE_VERSION,
   BRIDGE_WS_PATH,
   BROWSER_MCP_SERVER,
@@ -42,8 +44,10 @@ import {
   pairBridge,
   pairOnStartup,
   parsePairCodeFromPath,
+  removeBridgeConfig,
   resolvePairingCode,
   resolveServerBaseUrl,
+  saveBridgeConfig,
   type BridgeConfig,
   type FetchLike,
 } from "../src/pair"
@@ -123,6 +127,19 @@ describe("browser-bridge 协议常量镜像（独立 exe，不 import 服务端�
     expect(PAIR_GUIDANCE).toBe(
       "请在 openhive 右侧卡片复制配对码，重新运行本程序：openhive-browser-bridge.exe --pair <配对码>",
     )
+    expect(BRIDGE_CLOSE_CODES).toEqual({
+      normal: 1000,
+      serverClosing: 1001,
+      internalError: 1011,
+      replaced: 4001,
+      authFailed: 4401,
+      heartbeatTimeout: 4408,
+    })
+    for (const reserved of [1004, 1005, 1006, 1015]) {
+      expect(Object.values(BRIDGE_CLOSE_CODES)).not.toContain(reserved)
+    }
+    expect(BRIDGE_REPLACED_MESSAGE).toContain("本机助手已在另一处上线")
+    expect(BRIDGE_REPLACED_MESSAGE).toContain("新连接替换")
   })
 })
 
@@ -239,15 +256,21 @@ describe("pairBridge：一次性配对与 token 持久化（FR-004 / FR-019 / FR
       bridgeId: PAIRED.bridgeId,
       terminalName: "办公室电脑",
     }
+    const dir = join(home, CONFIG_DIR_NAME)
     const file = join(home, CONFIG_DIR_NAME, CONFIG_FILE_NAME)
     expect(result).toEqual({ ok: true, config: expected, configPath: file })
-    expect(chmodCalls).toEqual([{ path: file, mode: 0o600 }])
+    expect(chmodCalls).toEqual([
+      { path: dir, mode: 0o700 },
+      { path: file, mode: 0o600 },
+    ])
 
     const text = await readFile(file, "utf8")
     expect(JSON.parse(text)).toEqual(expected)
     expect(text).not.toContain(PAIR_CODE)
     expect(await loadBridgeConfig({ homeDir: home })).toEqual(expected)
     if (process.platform !== "win32") {
+      const dirInfo = await stat(dir)
+      expect(dirInfo.mode & 0o777).toBe(0o700)
       const info = await stat(file)
       expect(info.mode & 0o777).toBe(0o600)
     }
@@ -412,5 +435,21 @@ describe("bridge.json 位置与读取（FR-004）", () => {
 
     await writeFile(file, JSON.stringify({ token: "t", serverUrl: "wss://x/ws" }))
     expect(await loadBridgeConfig({ homeDir: home })).toBeNull()
+  })
+
+  test("removeBridgeConfig 删除陈旧配置；文件不存在也幂等不抛错", async () => {
+    const home = await tempHome()
+    const file = join(home, CONFIG_DIR_NAME, CONFIG_FILE_NAME)
+    await saveBridgeConfig(
+      { token: "tok", serverUrl: "wss://x/ws", bridgeId: "bbr_x", terminalName: "办公室电脑" },
+      { homeDir: home, chmod: async () => {} },
+    )
+    expect(await loadBridgeConfig({ homeDir: home })).not.toBeNull()
+
+    await removeBridgeConfig({ homeDir: home })
+    expect(existsSync(file)).toBe(false)
+    expect(await loadBridgeConfig({ homeDir: home })).toBeNull()
+
+    await removeBridgeConfig({ homeDir: home })
   })
 })

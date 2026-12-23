@@ -18,6 +18,7 @@ import {
   BRIDGE_PING_INTERVAL_MS,
   BRIDGE_RECONNECT_INITIAL_MS,
   BRIDGE_RECONNECT_MAX_MS,
+  BRIDGE_REPLACED_MESSAGE,
   BRIDGE_VERSION,
   DEFAULT_TERMINAL_NAME,
 } from "./constants"
@@ -83,6 +84,8 @@ export interface RelayClientOptions {
   readonly onAuthenticated?: (info: { readonly connectionId: string }) => void
   readonly onDisconnected?: (info: { readonly code: number; readonly reason: string }) => void
   readonly onAuthFailed?: (info: { readonly reason: string }) => void
+  /** 被服务端关闭码 4001 替换（同账号新连接上线）：客户端已终止重连，回调固定中文提示。 */
+  readonly onReplaced?: (info: { readonly code: number; readonly reason: string; readonly message: string }) => void
   readonly onError?: (error: unknown) => void
 }
 
@@ -92,8 +95,9 @@ interface PendingCall {
   readonly call: ToolCall
   readonly epoch: number
   canceled: boolean
-  timedOut: boolean
+  settled: boolean
   timer: unknown
+  resolve?: () => void
 }
 
 type CallOutcome = { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly error: ToolErrorPayload }
@@ -204,6 +208,7 @@ export class RelayClient {
   private readonly onAuthenticated?: (info: { readonly connectionId: string }) => void
   private readonly onDisconnected?: (info: { readonly code: number; readonly reason: string }) => void
   private readonly onAuthFailed?: (info: { readonly reason: string }) => void
+  private readonly onReplaced?: (info: { readonly code: number; readonly reason: string; readonly message: string }) => void
   private readonly onError?: (error: unknown) => void
 
   private phase: Phase = "idle"
@@ -216,7 +221,8 @@ export class RelayClient {
   private reconnectTimer: unknown
   private queue: PendingCall[] = []
   private active: PendingCall | undefined
-  private processing = false
+  /** 当前正在跑队列的连接世代；断线/重连/停止时清空，避免旧世代卡住新连接。 */
+  private processingEpoch: number | undefined
 
   constructor(options: RelayClientOptions) {
     this.serverUrl = options.serverUrl
@@ -233,6 +239,7 @@ export class RelayClient {
     this.onAuthenticated = options.onAuthenticated
     this.onDisconnected = options.onDisconnected
     this.onAuthFailed = options.onAuthFailed
+    this.onReplaced = options.onReplaced
     this.onError = options.onError
     for (const [tool, handler] of Object.entries(options.handlers ?? {})) {
       this.handlers.set(tool, handler)
@@ -321,8 +328,7 @@ export class RelayClient {
 
     socket.onError = (error) => {
       if (this.socket !== socket || this.phase === "stopped") return
-      this.emitError(error)
-      this.failConnection(socket, BRIDGE_CLOSE_CODES.abnormal, "socket error", false)
+      this.failConnection(socket, BRIDGE_CLOSE_CODES.internalError, "socket error", false, error)
     }
   }
 
@@ -370,79 +376,124 @@ export class RelayClient {
       call: { requestId, tool, args, timeoutMs },
       epoch: this.epoch,
       canceled: false,
-      timedOut: false,
+      settled: false,
       timer: undefined,
     })
-    if (!this.processing) void this.processQueue()
+    this.scheduleDrain()
   }
 
-  private async processQueue(): Promise<void> {
-    if (this.processing) return
-    this.processing = true
+  /**
+   * 每个连接世代（epoch）至多一个 drain 循环。
+   * 断线/重连会清空 `processingEpoch` 并让旧任务立即 settle，新世代调用无需等旧 handler。
+   */
+  private scheduleDrain(): void {
+    if (this.processingEpoch === this.epoch) return
+    const runEpoch = this.epoch
+    this.processingEpoch = runEpoch
+    void this.drainQueue(runEpoch)
+  }
+
+  private async drainQueue(runEpoch: number): Promise<void> {
     try {
-      while (this.phase === "online" && this.queue.length > 0) {
+      while (this.epoch === runEpoch && this.phase === "online") {
         const task = this.queue.shift()
         if (task === undefined) break
-        if (task.canceled || task.epoch !== this.epoch) continue
+        if (task.epoch !== runEpoch || task.canceled || task.settled) continue
         this.active = task
         await this.runCall(task)
+        if (this.active === task) this.active = undefined
       }
     } finally {
-      this.processing = false
+      if (this.processingEpoch === runEpoch) this.processingEpoch = undefined
     }
   }
 
-  private async runCall(task: PendingCall): Promise<void> {
-    const socket = this.socket
-    const epoch = this.epoch
-    if (socket === undefined || this.phase !== "online" || task.epoch !== epoch) {
-      if (this.active === task) this.active = undefined
-      return
-    }
+  /**
+   * 执行单个调用：handler 与超时计时赛跑。
+   *
+   * 超时到达即 `settleTask` 回 `timeout` 错误并推进队列，**不等待永不 settle 的 handler**；
+   * handler 若迟到返回/抛错，因 `task.settled` 已置位而丢弃（幂等、不会重复回包）。
+   * 返回值在任务 settle（结果/错误/超时/取消）时 resolve，供 drain 推进下一条。
+   */
+  private runCall(task: PendingCall): Promise<void> {
+    return new Promise<void>((resolve) => {
+      task.resolve = resolve
+      const socket = this.socket
+      const epoch = this.epoch
+      if (socket === undefined || this.phase !== "online" || task.epoch !== epoch) {
+        this.abortTask(task)
+        return
+      }
 
-    task.timer = this.timers.setTimeout(() => {
-      task.timedOut = true
-      task.timer = undefined
-    }, task.call.timeoutMs)
+      task.timer = this.timers.setTimeout(() => {
+        task.timer = undefined
+        this.settleTask(task, socket, epoch, {
+          ok: false,
+          error: { code: "timeout", message: "工具执行超时" },
+        })
+      }, task.call.timeoutMs)
 
-    const handler = this.handlers.get(task.call.tool)
-    try {
+      const handler = this.handlers.get(task.call.tool)
       if (handler === undefined) {
-        this.deliver(task, socket, epoch, {
+        this.settleTask(task, socket, epoch, {
           ok: false,
           error: { code: "unknown_tool", message: `未注册的工具：${task.call.tool || "(空)"}` },
         })
         return
       }
-      let data: unknown
+
+      let returned: unknown
       try {
-        data = await handler(task.call)
+        returned = handler(task.call)
       } catch (error) {
-        this.deliver(task, socket, epoch, { ok: false, error: toToolError(error) })
+        this.settleTask(task, socket, epoch, { ok: false, error: toToolError(error) })
         return
       }
-      this.deliver(task, socket, epoch, { ok: true, data })
-    } finally {
-      if (task.timer !== undefined) {
-        this.timers.clearTimeout(task.timer)
-        task.timer = undefined
-      }
-      if (this.active === task) this.active = undefined
-    }
+      Promise.resolve(returned).then(
+        (data) => this.settleTask(task, socket, epoch, { ok: true, data }),
+        (error: unknown) => this.settleTask(task, socket, epoch, { ok: false, error: toToolError(error) }),
+      )
+    })
   }
 
-  private deliver(task: PendingCall, socket: BridgeSocket, epoch: number, outcome: CallOutcome): void {
-    if (
-      task.timedOut ||
-      task.canceled ||
-      this.socket !== socket ||
-      this.phase !== "online" ||
-      task.epoch !== epoch ||
-      epoch !== this.epoch
-    ) {
-      return
+  private settleTask(task: PendingCall, socket: BridgeSocket, epoch: number, outcome: CallOutcome): void {
+    if (task.settled) return
+    task.settled = true
+    if (task.timer !== undefined) {
+      this.timers.clearTimeout(task.timer)
+      task.timer = undefined
     }
-    const requestId = task.call.requestId
+    if (
+      !task.canceled &&
+      task.epoch === epoch &&
+      epoch === this.epoch &&
+      this.socket === socket &&
+      this.phase === "online"
+    ) {
+      this.sendResult(task.call.requestId, socket, outcome)
+    }
+    this.finishTask(task)
+  }
+
+  /** 取消/失效任务：标记 settled 并立即 resolve 队列等待（不发送任何结果）。 */
+  private abortTask(task: PendingCall): void {
+    task.canceled = true
+    if (task.settled) return
+    task.settled = true
+    if (task.timer !== undefined) {
+      this.timers.clearTimeout(task.timer)
+      task.timer = undefined
+    }
+    this.finishTask(task)
+  }
+
+  private finishTask(task: PendingCall): void {
+    const resolve = task.resolve
+    task.resolve = undefined
+    resolve?.()
+  }
+
+  private sendResult(requestId: string, socket: BridgeSocket, outcome: CallOutcome): void {
     if (outcome.ok) {
       const frame: Record<string, unknown> =
         outcome.data === undefined
@@ -450,7 +501,7 @@ export class RelayClient {
           : { type: "result", requestId, ok: true, data: outcome.data }
       if (!this.sendFrame(socket, frame)) {
         // 序列化失败不炸连接：回结构化错误（传输失败时 failConnection 已摘掉 socket，不会进这里）。
-        if (this.socket === socket && this.phase === "online" && task.epoch === this.epoch) {
+        if (this.socket === socket && this.phase === "online") {
           this.sendFrame(socket, {
             type: "result",
             requestId,
@@ -477,8 +528,7 @@ export class RelayClient {
       socket.send(text)
       return true
     } catch (error) {
-      this.emitError(error)
-      this.failConnection(socket, BRIDGE_CLOSE_CODES.abnormal, "send failed", false)
+      this.failConnection(socket, BRIDGE_CLOSE_CODES.internalError, "send failed", false, error)
       return false
     }
   }
@@ -513,6 +563,21 @@ export class RelayClient {
     this.clearPingTimer()
     this.cancelCalls()
     this.phase = "idle"
+
+    // 4001 = 同账号新连接已上线替换本连接：必须终止而不是回踢重连，否则两个同 token 实例会互踢成死循环。
+    if (code === BRIDGE_CLOSE_CODES.replaced) {
+      this.phase = "stopped"
+      if (wasOnline) this.notify(() => this.onDisconnected?.({ code, reason }))
+      this.notify(() =>
+        this.onReplaced?.({
+          code,
+          reason,
+          message: BRIDGE_REPLACED_MESSAGE,
+        }),
+      )
+      return
+    }
+
     if (wasOnline) this.notify(() => this.onDisconnected?.({ code, reason }))
     if ((wasOnline || wasAuthenticating) && code === BRIDGE_CLOSE_CODES.authFailed) {
       this.notify(() => this.onAuthFailed?.({ reason: `closed_${code}` }))
@@ -521,7 +586,13 @@ export class RelayClient {
     this.scheduleReconnect()
   }
 
-  private failConnection(socket: BridgeSocket, code: number, reason: string, authFailed: boolean): void {
+  private failConnection(
+    socket: BridgeSocket,
+    code: number,
+    reason: string,
+    authFailed: boolean,
+    error?: unknown,
+  ): void {
     if (this.socket !== socket || this.phase === "stopped") return
     const wasOnline = this.phase === "online"
     this.socket = undefined
@@ -531,10 +602,11 @@ export class RelayClient {
     this.clearPingTimer()
     this.cancelCalls()
     this.phase = "idle"
+    if (error !== undefined) this.emitError(error)
     try {
       socket.close(code, reason)
-    } catch (error) {
-      this.emitError(error)
+    } catch {
+      // 关闭是 best-effort：状态与定时器已清理；不重复 emit onError（一次故障只报一次）。
     }
     if (wasOnline) this.notify(() => this.onDisconnected?.({ code, reason }))
     if (authFailed) this.notify(() => this.onAuthFailed?.({ reason }))
@@ -560,15 +632,13 @@ export class RelayClient {
   }
 
   private cancelCalls(): void {
-    for (const task of this.queue) task.canceled = true
+    // 断线/停止：旧世代的排队与在途调用立即失效并 settle，drain 立刻可退出/让位给新世代。
+    this.processingEpoch = undefined
+    for (const task of this.queue) this.abortTask(task)
     this.queue = []
-    if (this.active !== undefined) {
-      this.active.canceled = true
-      if (this.active.timer !== undefined) {
-        this.timers.clearTimeout(this.active.timer)
-        this.active.timer = undefined
-      }
-    }
+    const active = this.active
+    this.active = undefined
+    if (active !== undefined) this.abortTask(active)
   }
 
   private clearAuthTimer(): void {

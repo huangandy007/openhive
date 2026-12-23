@@ -95,9 +95,26 @@ export const BRIDGE_RECONNECT_MAX_MS = 60_000
 /** 未配置服务端地址时的本机缺省（opencode 默认端口；部署用 SERVER_URL_ENV/配置覆盖）。 */
 export const DEFAULT_SERVER_BASE_URL = "http://127.0.0.1:4096"
 
-/** 桥主动关闭连接时使用的 WebSocket 关闭码。 */
+/**
+ * WebSocket 关闭码镜像（独立 exe 无法 import 服务端内部）：
+ * 与 `packages/opencode/src/server/openhive/browser-relay.ts` 的 `BRIDGE_CLOSE` 一致
+ * （authFailed 4401 / heartbeatTimeout 4408 / replaced 4001 / serverClosing 1001）；
+ * 桥另用 normal 1000 与 internalError 1011。
+ *
+ * 1004–1006 / 1015 是保留码，不能作为发送码：Bun 1.4.4 对 1004–1006 调用 `ws.close()` 会抛
+ * `InvalidAccessError`，导致断线路径关闭失败、socket 泄漏到服务端 90s 超时；传输故障统一用 1011。
+ */
 export const BRIDGE_CLOSE_CODES = {
   normal: 1000,
-  abnormal: 1006,
+  serverClosing: 1001,
+  internalError: 1011,
+  replaced: 4001,
   authFailed: 4401,
+  heartbeatTimeout: 4408,
 } as const
+
+/**
+ * 被同用户新连接替换（服务端关闭码 4001）时的固定中文提示。
+ * 契约 §1 一用户至多一条在线连接：旧桥收到后**终止重连**，避免两个同 token 实例互相踢成死循环。
+ */
+export const BRIDGE_REPLACED_MESSAGE = "本机助手已在另一处上线（被新连接替换），本终端已停止重连。"

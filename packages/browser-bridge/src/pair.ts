@@ -11,7 +11,7 @@
  * 配对码与 token 明文绝不出现在错误信息、日志或配置文件里（配置文件只有 token，没有配对码）。
  */
 
-import { chmod as fsChmod, mkdir, readFile, writeFile } from "node:fs/promises"
+import { chmod as fsChmod, mkdir, readFile, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import {
@@ -207,11 +207,17 @@ export async function loadBridgeConfig(location: BridgeConfigLocation = {}): Pro
   }
 }
 
-/** 写入本地 bridge.json（创建目录、0600 写入、chmod 0600 尽力而为），返回文件路径。 */
+/** 写入本地 bridge.json（创建目录、目录 0700 / 文件 0600 尽力收紧），返回文件路径。 */
 export async function saveBridgeConfig(config: BridgeConfig, options: BridgeConfigSaveOptions = {}): Promise<string> {
   const dir = bridgeConfigDir(options)
   const file = bridgeConfigPath(options)
-  await mkdir(dir, { recursive: true })
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const chmodImpl = options.chmod ?? ((path: string, mode: number) => fsChmod(path, mode))
+  try {
+    await chmodImpl(dir, 0o700)
+  } catch {
+    // 权限收紧是 best-effort：Windows/特殊文件系统可能不支持，不阻断配对。
+  }
   const payload = JSON.stringify(
     {
       token: config.token,
@@ -223,13 +229,21 @@ export async function saveBridgeConfig(config: BridgeConfig, options: BridgeConf
     2,
   )
   await writeFile(file, `${payload}\n`, { encoding: "utf8", mode: 0o600 })
-  const chmodImpl = options.chmod ?? ((path: string, mode: number) => fsChmod(path, mode))
   try {
     await chmodImpl(file, 0o600)
   } catch {
-    // 权限收紧是 best-effort：Windows/特殊文件系统可能不支持，不阻断配对。
+    // 同上：文件权限收紧 best-effort。
   }
   return file
+}
+
+/** 删除本地 bridge.json（配对失效时清理陈旧 token）；不存在或删除失败不抛错。 */
+export async function removeBridgeConfig(location: BridgeConfigLocation = {}): Promise<void> {
+  try {
+    await unlink(bridgeConfigPath(location))
+  } catch {
+    // 文件不存在/不可删一律忽略：清理是辅助动作。
+  }
 }
 
 function defaultHttpMessage(status: number): string {
