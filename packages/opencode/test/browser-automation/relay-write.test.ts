@@ -406,11 +406,23 @@ function numberOf(value: unknown): number {
 }
 
 describe("028 T011 · 中继写工具与执行审计", () => {
-  test("FR-009 tools/list 含 4 个写工具（T001 WRITE_TOOLS / writeToolNames 对齐）且读/填 6 个保持", async () => {
+  test("FR-009 tools/list 含 4 个写工具（T001 WRITE_TOOLS / writeToolNames 对齐）且读/填 8 个保持", async () => {
     const h = await startHarness({ online: false })
     const tools = (await h.client.listTools()).tools
     const names = tools.map((tool) => tool.name).sort()
-    expect(names).toEqual([...WRITE_TOOLS, "click_navigation", "fill_field", "open_page", "read_page", "read_table", "screenshot"].sort())
+    expect(names).toEqual(
+      [
+        ...WRITE_TOOLS,
+        "click_navigation",
+        "fill_field",
+        "get_site_skill",
+        "list_systems",
+        "open_page",
+        "read_page",
+        "read_table",
+        "screenshot",
+      ].sort(),
+    )
     expect(writeToolNames()).toEqual(WRITE_TOOLS.map((name) => `openhive-browser_${name}`))
     for (const name of WRITE_TOOLS) {
       expect(isWriteTool(name)).toBe(true)

@@ -299,12 +299,21 @@ async function callAndRespond(
 }
 
 describe("028 T009 · 中继读/填工具与身份门", () => {
-  test("FR-007/FR-009 tools/list 读/填 6 个短名工具保持且都不属于写工具（写工具由 T011 追加）", async () => {
+  test("FR-007/FR-009 tools/list 读/填 8 个短名工具保持且都不属于写工具（写工具由 T011 追加）", async () => {
     const h = await startHarness({ online: false })
     const allTools = (await h.client.listTools()).tools.map((tool) => tool.name).sort()
     const readFillTools = allTools.filter((name) => !isWriteTool(name))
-    // T011 追加了 4 个写工具：读/填清单本身不变，仍与 T001 常量一致且都不属于写工具。
-    expect(readFillTools).toEqual(["click_navigation", "fill_field", "open_page", "read_page", "read_table", "screenshot"])
+    // T011 追加 4 个写工具、T013 追加 list_systems/get_site_skill：读/填清单与 T001 常量一致且都不属于写工具。
+    expect(readFillTools).toEqual([
+      "click_navigation",
+      "fill_field",
+      "get_site_skill",
+      "list_systems",
+      "open_page",
+      "read_page",
+      "read_table",
+      "screenshot",
+    ])
     expect(allTools.filter((name) => isWriteTool(name))).toEqual([
       "click_write_button",
       "delete_record",

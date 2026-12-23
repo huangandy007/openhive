@@ -19,6 +19,7 @@ import {
 } from "@opencode-ai/auth/browser-automation"
 import { SESSION_META_KEY } from "../../mcp/openhive-identity"
 import type { BrowserWriteAuditRecord, BrowserWriteAuditSink } from "./browser-audit"
+import { getSiteSkill, listSystems } from "./browser-site-skill"
 import {
   BRIDGE_READ_TIMEOUT_MS,
   BRIDGE_WRITE_TIMEOUT_MS,
@@ -42,7 +43,8 @@ import { 身份错误, 解析调用身份 } from "./case-mcp-identity"
  * - 工具清单对齐 `contracts/bridge-protocol.md §4`：T009 注册读/导航/可逆填写六个
  *   `open_page / read_page / read_table / fill_field / click_navigation / screenshot`；
  *   T011 注册写工具四个 `submit_form / save_record / delete_record / click_write_button`
- *   （短名取自 T001 `WRITE_TOOLS`，`list_systems / get_site_skill` 归 T013）；
+ *   （短名取自 T001 `WRITE_TOOLS`）；T013 追加只读 `list_systems / get_site_skill`
+ *   （本地读取站点技能文件，不派发桥，身份/会话门同样适用）；
  * - 每次调用先过身份门（复用 `case-mcp-identity.ts` 的 `解析调用身份`，只认 `_meta` 的
  *   `openhive/user` + `openhive/directory`，目录必须正好是 `<workspaceRoot>/<user>/<project>`），
  *   再校验 `_meta` 里的 `openhive/session`（T005 注入；缺失/不符 → `session_mismatch`）；
@@ -66,8 +68,14 @@ import { 身份错误, 解析调用身份 } from "./case-mcp-identity"
  *   不透传整页 HTML 或桥带来的未知字段。
  */
 
-/** 中继单次调用的模型可见错误码（桥/中继码 + 入口校验码）。 */
-export type BrowserMcpErrorCode = BrowserErrorCode | "bad_input" | "identity_required" | "unknown_tool"
+/** 中继单次调用的模型可见错误码（桥/中继码 + 入口校验码 + 站点技能码）。 */
+export type BrowserMcpErrorCode =
+  | BrowserErrorCode
+  | "bad_input"
+  | "identity_required"
+  | "unknown_tool"
+  | "site_skill_not_found"
+  | "site_skill_invalid"
 
 /** 本任务注册的读/填工具短名（必须都在 T001 `READ_FILL_TOOLS` 里，编译期约束防漂移）。 */
 const READ_FILL_MCP_TOOL_NAMES = [
@@ -77,6 +85,8 @@ const READ_FILL_MCP_TOOL_NAMES = [
   "fill_field",
   "click_navigation",
   "screenshot",
+  "list_systems",
+  "get_site_skill",
 ] as const satisfies readonly BrowserReadFillTool[]
 
 type ReadFillMcpTool = (typeof READ_FILL_MCP_TOOL_NAMES)[number]
@@ -103,7 +113,8 @@ const WRITE_TOOL_DESCRIPTIONS: Record<BrowserWriteTool, string> = {
 }
 
 const INSTRUCTIONS =
-  "openhive 浏览器中继：只读与可逆填写工具直接执行，无需确认；写工具必须经用户确认后执行。" +
+  "openhive 浏览器中继：操作任何系统前先用 list_systems / get_site_skill 加载对应站点技能。" +
+  "只读与可逆填写工具直接执行，无需确认；写工具必须经用户确认后执行。" +
   "写工具成功以桥回读 verification 为准；遇到 write_failed / result_mismatch 必须立刻停下并报告，不得自动重试。" +
   "遇到 auth_required 请提示用户在浏览器里完成登录/认证后继续；" +
   "遇到 page_mismatch / element_not_found / result_mismatch 必须停下并报告，不得自行重试或猜测操作。"
@@ -223,6 +234,31 @@ const TOOLS: readonly Tool[] = [
         reason: { type: "string", description: "为什么需要人看截图" },
       },
       required: ["reason"],
+    },
+  },
+  // 【保留的定制 · 同步上游时不要丢】028 T013：站点技能只读工具（本地文件读取，不派发桥）。
+  {
+    name: "list_systems",
+    description:
+      "列出可用的内网业务系统站点技能（返回 { systems: [{ id, name }] }）。只读类，直接执行无需确认；" +
+      "不连接本机助手。不知道目标系统 id 时先调用。",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "get_site_skill",
+    description:
+      "按系统 id 读取该系统站点技能原文（YAML frontmatter + 字段语义对照/流程/禁止事项/降级策略）。" +
+      "只读类，直接执行无需确认；操作任何系统前必须先调用加载指引。非法 id、穿越或不存在返回结构化失败，" +
+      "不得猜测字段或操作。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        system: { type: "string", description: "site skill 的系统 id（[a-z0-9_-]+）" },
+      },
+      required: ["system"],
     },
   },
   // 【保留的定制 · 同步上游时不要丢】028 T011：4 个写工具（提交/保存/删除/确认按钮）。
@@ -584,6 +620,8 @@ function fallbackMessage(code: BrowserMcpErrorCode): string {
   if (isBrowserErrorCode(code)) return BROWSER_ERROR_MESSAGES[code]
   if (code === "bad_input") return "工具参数不合法"
   if (code === "identity_required") return "缺少或非法的调用身份"
+  if (code === "site_skill_not_found") return "未找到系统站点技能"
+  if (code === "site_skill_invalid") return "站点技能格式不合法"
   return "未知工具"
 }
 
@@ -689,6 +727,14 @@ function normalizeArgs(tool: ReadFillMcpTool, rawArgs: unknown): Record<string, 
     case "screenshot": {
       assertOnlyKeys(rawArgs, ["reason"])
       return { reason: requiredNonEmptyString(rawArgs, "reason") }
+    }
+    case "list_systems": {
+      assertOnlyKeys(rawArgs, [])
+      return {}
+    }
+    case "get_site_skill": {
+      assertOnlyKeys(rawArgs, ["system"])
+      return { system: requiredNonEmptyString(rawArgs, "system") }
     }
     default:
       throw new ToolArgumentError(`未处理的工具：${String(tool)}`)
@@ -808,7 +854,7 @@ function buildSuccessResult(
       }
     }
     default:
-      throw new BrowserToolFailure("browser_unavailable", `未处理的工具：${String(tool)}`)
+      throw new BrowserToolFailure("browser_unavailable", `未处理的工具：${JSON.stringify(tool)}`)
   }
 }
 
@@ -1055,13 +1101,25 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
         throw error
       }
 
-      // ⑤ 未配对/绑定已撤销优先于“无在线连接”（需要 caller 提供绑定探测时才启用）。
+      // ⑤ 本地只读站点技能工具（T013）：读系统技能目录，不派发桥、不要求在线连接；身份/会话门已在上方完成。
+      if (readFillTool === "list_systems") {
+        const listed = listSystems(env)
+        if (!listed.ok) return failureResult(listed.code, listed.message)
+        return textResult({ ok: true, systems: listed.systems })
+      }
+      if (readFillTool === "get_site_skill") {
+        const loaded = getSiteSkill(args.system, env)
+        if (!loaded.ok) return failureResult(loaded.code, loaded.message)
+        return textResult({ ok: true, system: loaded.system, content: loaded.content })
+      }
+
+      // ⑥ 未配对/绑定已撤销优先于“无在线连接”（需要 caller 提供绑定探测时才启用）。
       if (deps.isPaired !== undefined) {
         const paired = await deps.isPaired(identity.userId)
         if (!paired) return failureResult("not_paired")
       }
 
-      // ⑥ 只向 `_meta.openhive/user` 本人对应的在线桥派发。
+      // ⑦ 只向 `_meta.openhive/user` 本人对应的在线桥派发。
       const outcome = await dispatcher.call({
         userId: identity.userId,
         sessionId,

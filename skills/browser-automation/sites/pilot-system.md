@@ -1,0 +1,58 @@
+---
+id: pilot-system
+name: 试点业务系统（脱敏示例）
+entry_urls:
+  - https://pilot.example/records
+page_fingerprint:
+  - 页面标题或主标题含「记录查询」
+  - 列表表头含「编号」「名称」
+auth_signals:
+  - 页面出现登录表单或「账号」「口令」输入框
+  - 出现验证码、动态口令、UKey、人脸或语音认证提示
+forbidden:
+  - 删除类按钮与批量删除入口
+  - 权限管理、用户管理与系统配置页面
+  - 任何认证控件（账号口令、验证码、UKey、人脸、语音）
+writes:
+  - 按钮「保存」→ save_record
+  - 按钮「提交」→ submit_form
+  - 按钮「删除」→ delete_record
+  - 按钮「确认」→ click_write_button
+---
+
+# 试点业务系统（pilot-system）
+
+> 脱敏试点占位示例，不含任何真实案件数据。新增系统只需在 `skills/browser-automation/sites/` 增加 `<id>.md`，不改代码。
+
+## 字段语义对照
+
+| 页面标签/字段 | 语义 | 填写要求 |
+|---|---|---|
+| 编号 | 记录唯一标识 | 只读，不修改 |
+| 名称 | 记录名称 | 按用户提供的原文填写，不缩写、不补全 |
+| 状态 | 当前处理状态 | 只读；写操作只选择本文件允许的值 |
+| 备注 | 补充说明 | 原文填写；空值不自行臆造 |
+
+页面字段名以实际快照为准；与上表不一致时按 `page_mismatch` 停下并报告。
+
+## 常见操作流程
+
+1. 先调 `get_site_skill` 读取本文件，按 `entry_urls` 打开页面并用 `page_fingerprint` 核对。
+2. 只读：用 `read_page` / `read_table` 读结构化快照；表格用 `read_table` 分页，不猜行号。
+3. 修改：`open_page` / `click_navigation` 进入目标页 → `read_page` 取快照与 ref → `fill_field` 可逆填写 → 重新读取确认。
+4. 写操作：整理 `BrowserWritePayload`（system/object/operation/target/changes/basis/snapshotId），经用户写前确认卡「确认提交」后调用对应写工具；一张确认卡只对应一次写操作。
+5. 回读：以 `verification.status = ok` 及成功提示/列表变化为准；多条记录逐条确认、逐条留痕。
+
+## 禁止事项
+
+- 不操作 `forbidden` 列出的按钮、页面与认证控件；出现认证信号即按 `auth_required` 暂停并请本人完成，不代填、不绕过。
+- 不批量提交、不跨系统同步、不自动重试写操作。
+- 不写死坐标、XPath、CSS 选择器或硬编码行号；只依据页面快照 ref 与字段标签定位。
+- 页面出现未登记的新按钮或新流程：停下交人判断，不做探索性点击。
+
+## 结构变化降级策略
+
+- 页面标题/关键字段与 `page_fingerprint` 不符 → `page_mismatch`，停下并报告，附快照摘要或截图。
+- 快照中找不到预期字段、按钮或表格 → `element_not_found`，停下并报告，不猜着点。
+- 写后回读与预期不符 → `result_mismatch`，立刻停下并报告，不自动重试。
+- 页面结构变化或本文件指引失效 → 降级为停下并报告，退回人工操作，不自行适配。
