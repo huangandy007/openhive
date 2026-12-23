@@ -1,5 +1,6 @@
 export * as OpenhiveAccess from "./access"
 
+import { BROWSER_MCP_SERVER, writeToolNames } from "@opencode-ai/auth/browser-automation"
 import { BUILTIN_MCP_SERVERS } from "@opencode-ai/auth/builtin-mcp"
 import { connect } from "@opencode-ai/auth/db"
 import { rowsOf } from "@opencode-ai/auth/migrate"
@@ -38,10 +39,14 @@ const toolPatternOf = (server: string) => McpCatalog.toolName(server, "") + "*"
 export function mcpServerNaming(
   mcp: Readonly<Record<string, unknown>> | undefined,
 ): AccessSession.McpServerNaming[] {
+  const browserWrites = writeToolNames()
   return Object.keys(mcp ?? {}).map((server) => ({
     server,
     toolPattern: toolPatternOf(server),
     builtin: BUILTIN_MCP_SERVERS.includes(server),
+    // 【保留的定制 · 同步上游时不要丢】028 T003（FR-009 / FR-011）：浏览器写工具在 server
+    // allow 之后逐条 ask；完整工具名来自 auth 的唯一常量表（连字符原样保留，见该文件头）。
+    ...(server === BROWSER_MCP_SERVER ? { askTools: browserWrites } : {}),
   }))
 }
 

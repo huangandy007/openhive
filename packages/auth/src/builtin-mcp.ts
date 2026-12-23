@@ -38,6 +38,8 @@
  * 拉起任意 local 进程（比工具清单严重得多），所以名单**没有引入新的威胁类别**。
  * 这条前提写进 `docs/superpowers/specs/009-ai-assets/mcp-downlink.md` 的验收清单。
  */
+import { BROWSER_MCP_SERVER } from "./browser-automation"
+
 export const GOVERNANCE_MCP_SERVER = "openhive-governance"
 
 /**
@@ -47,9 +49,23 @@ export const GOVERNANCE_MCP_SERVER = "openhive-governance"
 export const CASE_MCP_SERVER = "openhive-case"
 
 /**
+ * 【保留的定制 · 同步上游时不要丢】028 T003（FR-021）：浏览器自动化 MCP 中继 server。
+ *
+ * 唯一出处是 `browser-automation.ts` 的 `BROWSER_MCP_SERVER`（工具名前缀与配置键共用一份）。
+ * 它进内建名单的前提：中继每次调用做 `_meta` 身份门 ＋ 在线绑定/会话绑定校验，写工具另有
+ * action 级参数规范化校验（第③层）；capability 层在 server allow 之后为 4 个写工具补 `ask`
+ * （见 `packages/core/src/access/session.ts` 的 `askTools`）。
+ */
+export { BROWSER_MCP_SERVER }
+
+/**
  * 不走 `role_resource`、恒由 capability 放行的 server 名单。
  *
  * ⚠️ 往里加名字等于**扩大第①层的放行面**：加之前先确认该 server 内部有动作级硬拦
  * （第③层），并且它的配置由服务端下发。
  */
-export const BUILTIN_MCP_SERVERS: readonly string[] = [GOVERNANCE_MCP_SERVER, CASE_MCP_SERVER]
+export const BUILTIN_MCP_SERVERS: readonly string[] = [
+  GOVERNANCE_MCP_SERVER,
+  CASE_MCP_SERVER,
+  BROWSER_MCP_SERVER,
+]

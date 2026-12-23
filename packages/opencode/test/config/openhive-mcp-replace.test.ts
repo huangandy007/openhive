@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect } from "bun:test"
+import { BROWSER_MCP_SERVER } from "@opencode-ai/auth/browser-automation"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { httpClient } from "@opencode-ai/core/effect/app-node-platform"
 import { Effect, Exit, Layer } from "effect"
@@ -84,6 +85,19 @@ const 初稿含案件 = `{
   }
 }`
 
+/** 【保留的定制 · 同步上游时不要丢】028 T003（FR-021）：浏览器中继 server 也是受保护键。 */
+const 浏览器 = { type: "remote", url: "http://127.0.0.1:4012/mcp" } as const
+
+const 初稿含浏览器 = `{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "test/model",
+  "mcp": {
+    "openhive-governance": { "type": "remote", "url": "http://127.0.0.1:4010/mcp" },
+    "openhive-browser": { "type": "remote", "url": "http://127.0.0.1:4012/mcp" },
+    "asset_old": { "type": "local", "command": ["old"] }
+  }
+}`
+
 const 初稿无治理 = `{
   "$schema": "https://opencode.ai/config.json",
   "model": "test/model",
@@ -154,6 +168,26 @@ describe("Config.replaceGlobalMcp（批次 4 · §3.3.4）", () => {
             asset_new: { type: "remote", url: "https://new.example/mcp" },
             "openhive-governance": 治理,
             "openhive-case": { type: "remote", url: "http://127.0.0.1:4011/mcp" },
+          })
+        }),
+      )
+    }),
+  )
+
+  it.effect("FR-021 浏览器 server 也在受保护名单：同步其它条目后它原样保留", () =>
+    Effect.gen(function* () {
+      const dir = 临时全局目录(初稿含浏览器)
+      yield* withGlobalConfigDir(
+        dir,
+        Effect.gen(function* () {
+          yield* Config.use.replaceGlobalMcp({
+            asset_new: { type: "remote", url: "https://new.example/mcp" },
+          })
+          const 之后 = JSON.parse(读文件(dir))
+          expect(之后.mcp).toEqual({
+            asset_new: { type: "remote", url: "https://new.example/mcp" },
+            "openhive-governance": 治理,
+            [BROWSER_MCP_SERVER]: 浏览器,
           })
         }),
       )

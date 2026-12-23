@@ -1,7 +1,13 @@
 import { describe, expect, it } from "bun:test"
+import {
+  BROWSER_MCP_SERVER,
+  readFillToolNames,
+  writeToolNames,
+} from "@opencode-ai/auth/browser-automation"
 import { GOVERNANCE_MCP_SERVER } from "@opencode-ai/auth/builtin-mcp"
 import { AccessRbac } from "@opencode-ai/core/access/rbac"
 import { AccessSession } from "@opencode-ai/core/access/session"
+import { mcpServerNaming } from "../../src/server/openhive/access"
 import { evaluate as evaluateV1, Permission } from "../../src/permission"
 
 /**
@@ -291,5 +297,75 @@ describe("T007 · mcp 授权行 → 会话规则集（连接级，FR-005/FR-006�
 
     expect(evaluateV1("call_db_query", "*", ruleset).action).toBe("deny")
     expect(evaluateV1("read", "mcp:call.db:ledger", ruleset).action).toBe("deny")
+  })
+})
+
+/**
+ * 【保留的定制 · 同步上游时不要丢】028 T003（FR-007 / FR-009 / FR-011 / FR-021）：
+ * 浏览器 server 的 capability 放行与写工具 `ask` 硬门禁。
+ */
+describe("FR-007/FR-009/FR-011/FR-021 浏览器 server：读/填 allow、写工具 ask、未授权不降级", () => {
+  const BROWSER = (): AccessSession.McpServerNaming =>
+    mcpServerNaming({ [BROWSER_MCP_SERVER]: { type: "remote", url: "http://127.0.0.1:9/mcp" } })[0]
+
+  /**
+   * 接线：`mcpServerNaming` 对浏览器 server 打 `builtin: true` 并填入 4 个完整写工具名；
+   * 其它 server 不带 `askTools`（避免把写工具规则误铺到无关 server）。
+   */
+  it("FR-009 接线：浏览器 server 带 builtin + askTools=4 个写工具名；普通 server 无 askTools", () => {
+    const namings = mcpServerNaming({
+      [BROWSER_MCP_SERVER]: { type: "remote", url: "http://127.0.0.1:9/mcp" },
+      "fund.db": { type: "remote", url: "http://127.0.0.1:9/mcp" },
+    })
+
+    expect(namings[0]).toEqual({
+      server: BROWSER_MCP_SERVER,
+      toolPattern: "openhive-browser_*",
+      builtin: true,
+      askTools: writeToolNames(),
+    })
+    expect(namings[1]).toEqual({ server: "fund.db", toolPattern: "fund_db_*", builtin: false })
+    expect("askTools" in namings[1]).toBe(false)
+  })
+
+  it("FR-007/FR-009 读/填工具全部 allow、写工具全部 ask，且都可见（不被 deny 隐藏）", () => {
+    const ruleset = rulesetOf([], [BROWSER()])
+
+    for (const tool of readFillToolNames()) {
+      expect(evaluateV1(tool, "*", ruleset).action).toBe("allow")
+    }
+    for (const tool of writeToolNames()) {
+      expect(evaluateV1(tool, "*", ruleset).action).toBe("ask")
+    }
+    expect(Permission.disabled([...readFillToolNames(), ...writeToolNames()], ruleset).size).toBe(0)
+    // 资源通道同属 builtin allow（与治理/案件同款）。
+    expect(evaluateV1("read", `mcp:${BROWSER_MCP_SERVER}:doc`, ruleset).action).toBe("allow")
+  })
+
+  it("FR-011 规则顺序：写工具的 ask 在 server allow 之后（删掉或提前 ⇒ 变成 allow）", () => {
+    const ruleset = rulesetOf([], [BROWSER()])
+    const allowAt = ruleset.findIndex(
+      (rule) => rule.permission === "openhive-browser_*" && rule.action === "allow",
+    )
+    const firstAskAt = ruleset.findIndex((rule) => rule.permission === writeToolNames()[0] && rule.action === "ask")
+
+    expect(allowAt).toBeGreaterThanOrEqual(0)
+    expect(firstAskAt).toBeGreaterThan(allowAt)
+  })
+
+  it("FR-021 未授权的非 builtin server 带 askTools：写工具仍 deny（ask 不把 deny 降级）", () => {
+    const ungranted: AccessSession.McpServerNaming = {
+      server: BROWSER_MCP_SERVER,
+      toolPattern: "openhive-browser_*",
+      askTools: writeToolNames(),
+    }
+    const OTHER: AccessSession.McpServerNaming = { server: "call.db", toolPattern: "call_db_*" }
+    const ruleset = rulesetOf([], [ungranted, OTHER])
+
+    for (const tool of writeToolNames()) {
+      expect(evaluateV1(tool, "*", ruleset).action).toBe("deny")
+    }
+    // 对照：未知的其它 server 工具同样 deny。
+    expect(evaluateV1("call_db_unknown", "*", ruleset).action).toBe("deny")
   })
 })
