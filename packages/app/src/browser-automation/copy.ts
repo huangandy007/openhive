@@ -48,6 +48,38 @@ export const BROWSER_COPY = {
   },
 } as const
 
+/**
+ * 写前确认卡片的固定中文短语（T012 / FR-010 / FR-011 / contracts §4）。
+ *
+ * 卡片数据全部来自 `request.metadata.openhive_browser`；此处只放界面固定短语，
+ * 不放 payload 里的值。
+ */
+export const BROWSER_WRITE_CONFIRM_COPY = {
+  title: "确认提交写操作",
+  labels: {
+    system: "目标系统",
+    object: "对象",
+    operation: "操作类型",
+    basis: "变更依据",
+  },
+  diffHeaders: ["字段", "改前", "改后"] as const,
+  operations: {
+    create: "新增",
+    update: "修改",
+    delete: "删除",
+    submit: "提交",
+    confirm: "确认",
+  } as const,
+  actions: {
+    reject: "拒绝",
+    confirm: "确认提交",
+  } as const,
+  /** diff 中 `before` / `after` 为空串或 `null` 时的占位（新增、清空字段）。 */
+  emptyValue: "（空）",
+  /** `click_write_button` 等无字段变更时的固定提示。 */
+  emptyChanges: "无字段变更",
+} as const
+
 /** 客户端三态错误的兜底中文文案（不向用户暴露服务端原始错误或内部术语）。 */
 export const BROWSER_API_COPY = {
   networkFailed: "连接服务失败，请检查网络后重试",
