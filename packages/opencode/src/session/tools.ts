@@ -4,8 +4,9 @@ import { Provider } from "@/provider/provider"
 import { ProviderTransform } from "@/provider/transform"
 import { MCP } from "@/mcp"
 import { McpCatalog } from "@/mcp/catalog"
-import { userMeta } from "@/mcp/openhive-identity"
+import { SESSION_META_KEY, userMeta } from "@/mcp/openhive-identity"
 import { Permission } from "@/permission"
+import { 记浏览器写拒绝 } from "@/permission/browser-write-audit"
 import { Tool } from "@/tool/tool"
 import { ToolJsonSchema } from "@/tool/json-schema"
 import { ToolRegistry } from "@/tool/registry"
@@ -14,7 +15,14 @@ import { Truncate } from "@/tool/truncate"
 import { Plugin } from "@/plugin"
 import type { TaskPromptOps } from "@/tool/task"
 import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions, asSchema } from "ai"
-import { Effect } from "effect"
+import { Cause, Effect } from "effect"
+import { InstanceRef } from "@/effect/instance-ref"
+import { PermissionV1 } from "@opencode-ai/core/v1/permission"
+import {
+  isWriteTool,
+  normalizeWritePayload,
+  type BrowserWritePayload,
+} from "@opencode-ai/auth/browser-automation"
 import { MessageV2 } from "./message-v2"
 import { Session } from "./session"
 import { SessionProcessor } from "./processor"
@@ -59,7 +67,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
   // 【这是要保留的定制】openhive · 004 T007：本请求的 MCP 身份（FR-005）。
   // **取一次、两个 MCP 出口共用**（server 工具 + 资源工具）——两处各取一次是假镜像。
   // 没有 `User.Service` 时是 `undefined` ⇒ 下游一个字节都不多发。见 `@/mcp/openhive-identity`。
-  const mcpMeta = yield* userMeta()
+  // 【保留的定制 · 同步上游时不要丢】028 T005（FR-019）：有身份时再带发起会话 id（中继会话绑定）；
+  // 没身份仍整个 `_meta` 不注入（不制造没有身份的会话声明）。
+  const mcpMeta = yield* userMeta().pipe(
+    Effect.map((meta) => (meta === undefined ? undefined : { ...meta, [SESSION_META_KEY]: input.session.id })),
+  )
 
   const context = (args: Record<string, unknown>, options: ToolExecutionOptions): Tool.Context => ({
     sessionID: input.session.id,
@@ -396,6 +408,50 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
     const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout, mcpMeta)
     const execute = item.execute
     if (!execute) continue
+    // 【保留的定制 · 同步上游时不要丢】028 T005（FR-010 / FR-011）：写工具判定走共享常量表
+    // （运行时全名 `openhive-browser_<short>`），读/填工具保持原有路径不受影响。
+    const browserWrite = isWriteTool(key)
+
+    /**
+     * 【保留的定制 · 同步上游时不要丢】028 T005：MCP 工具前的权限询问。
+     *
+     * - 浏览器写工具：metadata 带规范化 payload（与派发/确认卡同一份）、`always: []`（前端无
+     *   「总是允许」、权限层也不留持久 allow）；用户拒绝（RejectedError）时写 `denied` 审计后原样抛出。
+     * - 其余 MCP 工具：逐字保持上游 `{ metadata: {}, always: ["*"] }`。
+     */
+    const askMcpTool = (
+      ctx: Tool.Context,
+      permissionKey: string,
+      payload: BrowserWritePayload | undefined,
+    ): Effect.Effect<void> => {
+      if (!browserWrite) {
+        return ctx.ask({ permission: permissionKey, metadata: {}, patterns: ["*"], always: ["*"] })
+      }
+      if (payload === undefined) return Effect.die(new Error(`写工具缺少规范化 payload：${permissionKey}`))
+      return ctx
+        .ask({
+          permission: permissionKey,
+          metadata: { openhive_browser: payload },
+          patterns: ["*"],
+          always: [],
+        })
+        .pipe(
+          Effect.catchCause((cause) => {
+            if (!(Cause.squash(cause) instanceof PermissionV1.RejectedError)) return Effect.failCause(cause)
+            return Effect.gen(function* () {
+              const instance = yield* InstanceRef
+              yield* Effect.promise(() =>
+                记浏览器写拒绝({
+                  directory: instance?.directory,
+                  sessionID: input.session.id,
+                  payload,
+                }),
+              )
+              return yield* Effect.failCause(cause)
+            })
+          }),
+        )
+    }
 
     const schema = yield* Effect.promise(() => Promise.resolve(asSchema(item.inputSchema).jsonSchema))
     const transformed = ProviderTransform.schema(input.model, { ...schema, properties: schema.properties ?? {} })
@@ -404,14 +460,18 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
       run.promise(
         Effect.gen(function* () {
           const ctx = context(args, opts)
+          // 【保留的定制 · 同步上游时不要丢】028 T005（FR-010）：畸形 payload 在询问/派发之前
+          // 直接失败，避免确认卡展示一份与执行不一致的内容。
+          const writePayload =
+            browserWrite ? yield* Effect.sync(() => normalizeWritePayload(args)) : undefined
           yield* plugin.trigger(
             "tool.execute.before",
             { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId },
             { args },
           )
           const result: Awaited<ReturnType<NonNullable<typeof execute>>> = yield* Effect.gen(function* () {
-            yield* ctx.ask({ permission: key, metadata: {}, patterns: ["*"], always: ["*"] })
-            return yield* Effect.promise(() => execute(args, opts))
+            yield* askMcpTool(ctx, key, writePayload)
+            return yield* Effect.promise(() => execute(writePayload ?? args, opts))
           }).pipe(
             Effect.withSpan("Tool.execute", {
               attributes: {

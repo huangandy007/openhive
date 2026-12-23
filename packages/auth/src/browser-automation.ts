@@ -70,6 +70,103 @@ export function isWriteTool(name: string): boolean {
   return (WRITE_TOOLS as readonly string[]).includes(short)
 }
 
+// 【保留的定制 · 同步上游时不要丢】028 T005（FR-010 / FR-011）：写工具参数的唯一规范化入口。
+// 内核 `session/tools.ts` 的确认卡 metadata 与中继 `browser-mcp-server.ts` 的执行校验共用这一份
+// （`#002-06`：同一前提只留一处写法）；形状非法时直接抛错，调用方据此在询问/派发之前失败。
+/** 写操作类型闭集（data-model §3.2）。 */
+export const BROWSER_WRITE_OPERATIONS = ["create", "update", "delete", "submit", "confirm"] as const
+export type BrowserWriteOperation = (typeof BROWSER_WRITE_OPERATIONS)[number]
+
+/** 字段级 diff 的一行（data-model §3.2）：新增时 `before` 为空串或 `null`。 */
+export interface BrowserWriteChange {
+  readonly field: string
+  readonly before: string | null
+  readonly after: string | null
+}
+
+/** 写工具参数 & 确认卡 metadata `openhive_browser`（data-model §3.2）。 */
+export interface BrowserWritePayload {
+  readonly system: string
+  readonly object: string
+  readonly operation: BrowserWriteOperation
+  readonly target: string
+  readonly changes: BrowserWriteChange[]
+  readonly basis: string
+  readonly snapshotId: string | null
+}
+
+const WRITE_PAYLOAD_KEYS = new Set(["system", "object", "operation", "target", "changes", "basis", "snapshotId"])
+const WRITE_CHANGE_KEYS = new Set(["field", "before", "after"])
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function recordOf(value: unknown, where: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error(`${where}必须是对象`)
+  return value
+}
+
+function isWriteOperation(value: unknown): value is BrowserWriteOperation {
+  return typeof value === "string" && BROWSER_WRITE_OPERATIONS.some((item) => item === value)
+}
+
+function requiredText(value: unknown, name: string): string {
+  if (typeof value !== "string") throw new Error(`写工具参数 ${name} 必须是字符串`)
+  const trimmed = value.trim()
+  if (trimmed === "") throw new Error(`写工具参数 ${name} 不能为空`)
+  return trimmed
+}
+
+function nullableText(value: unknown, name: string): string | null {
+  if (value === null) return null
+  if (typeof value !== "string") throw new Error(`写工具参数 ${name} 必须是字符串或 null`)
+  return value
+}
+
+/**
+ * 校验并规范化写工具参数（data-model §3.2）。
+ *
+ * - 必填：`system` / `object` / `operation` / `target` / `changes` / `basis`；`snapshotId` 缺省归一为 `null`。
+ * - 多余顶层/change 字段一律拒绝：权限 metadata 与后面派发的入参必须是**同一份**对象，
+ *   多出来的字段会让确认卡展示与实际执行不一致。
+ * - 返回新对象，不在调用方入参上做原地修改。
+ */
+export function normalizeWritePayload(args: unknown): BrowserWritePayload {
+  const raw = recordOf(args, "浏览器写工具参数")
+  for (const key of Object.keys(raw)) {
+    if (!WRITE_PAYLOAD_KEYS.has(key)) throw new Error(`浏览器写工具参数含未知字段：${key}`)
+  }
+
+  const operationRaw = raw.operation
+  if (!isWriteOperation(operationRaw)) {
+    throw new Error(`写工具参数 operation 非法：${String(operationRaw)}`)
+  }
+  if (!Array.isArray(raw.changes)) throw new Error("写工具参数 changes 必须是数组")
+  const changes = raw.changes.map((item, index): BrowserWriteChange => {
+    const change = recordOf(item, `changes[${index}]`)
+    for (const key of Object.keys(change)) {
+      if (!WRITE_CHANGE_KEYS.has(key)) throw new Error(`changes[${index}] 含未知字段：${key}`)
+    }
+    return {
+      field: requiredText(change.field, `changes[${index}].field`),
+      before: nullableText(change.before, `changes[${index}].before`),
+      after: nullableText(change.after, `changes[${index}].after`),
+    }
+  })
+
+  const snapshotRaw = raw.snapshotId
+  return {
+    system: requiredText(raw.system, "system"),
+    object: requiredText(raw.object, "object"),
+    operation: operationRaw,
+    target: requiredText(raw.target, "target"),
+    changes,
+    basis: requiredText(raw.basis, "basis"),
+    snapshotId: snapshotRaw === undefined || snapshotRaw === null ? null : requiredText(snapshotRaw, "snapshotId"),
+  }
+}
+
 /** 功能启用开关（FR-024）：未设 / 非 `"1"` 一律关闭（fail-closed）。 */
 export const BROWSER_AUTOMATION_ENABLED_ENV = "OPENHIVE_BROWSER_AUTOMATION_ENABLED"
 /** 单次页面快照字节上限（FR-008）。 */

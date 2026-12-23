@@ -58,6 +58,14 @@ export const USER_META_KEY = "openhive/user"
 /** 调用方（内核）声明的「当前项目目录」；服务端据此判沙箱边界（不信任值本身，见 asset-service）。 */
 export const DIRECTORY_META_KEY = "openhive/directory"
 
+/**
+ * 【保留的定制 · 同步上游时不要丢】028 T005（FR-019 / data-model §2.2）：发起本次工具调用的
+ * 会话 id，由 `session/tools.ts` 追加进 `mcpMeta`（可选：没有用户身份时整个 `_meta` 不注入）。
+ * 浏览器中继用它把同一用户的浏览器任务绑定到发起会话；不同 sessionID 的任务执行期间调用被拒
+ * （`session_mismatch`）。只在有身份时带——不制造一个没有身份的会话声明。
+ */
+export const SESSION_META_KEY = "openhive/session"
+
 /** 出站 MCP 请求的 `_meta`。形状交给调用方（上游 `convertTool` / `readResource` 认 `Record<string, unknown>`）。 */
 export type Meta = Readonly<Record<string, unknown>>
 
