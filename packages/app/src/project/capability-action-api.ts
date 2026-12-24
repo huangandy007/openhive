@@ -10,8 +10,13 @@
  * 让用户点面板上的「提交审核」重试，而不是再点一次一键入库、多建一份草稿。
  */
 
+/** 可提交入库的资产类型；缺省（不传）仍按服务端的 `skill` 处理。 */
+export type 入库资产类型 = "skill" | "site_skill"
+
 /** 「未入库 → 入库」要交给服务端的字段（设计 §4.4）。 */
 export interface 入库入参 {
+  /** 029：`site_skill` 站点技能；普通技能走既有流程，不传或传 `skill`。 */
+  readonly type?: 入库资产类型
   readonly projectId: string
   /** 相对项目目录的技能目录（内核条目原样透传的 `skillPath`，不从 `location` 反推）。 */
   readonly skillPath: string
