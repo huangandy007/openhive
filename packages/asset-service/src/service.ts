@@ -174,6 +174,10 @@ export interface CreateDraftAssetInput {
   readonly description: string
   /** 业务分类 id，必须在 `categories.ts` 的 seed 里。 */
   readonly category: string
+  /** 资产类型：省略 = `skill`（默认行为完全兼容旧调用方）；`site_skill` 不建项目 skill 链接。 */
+  readonly type?: "skill" | "site_skill"
+  /** 站点技能规范系统标识（frontmatter `id`，029 FR-006）；仅 `type="site_skill"` 使用。 */
+  readonly siteId?: string
   readonly tags?: readonly string[]
   /** 默认个人空间：草稿不该先对全单位可见。 */
   readonly visibility?: AssetVisibility
@@ -208,6 +212,7 @@ export interface CreateDraftAssetInput {
  *
  * 所以这里自己编排三步：**复制到 `/draft/<id>` → 建项目链接 → 写库**；任一步失败就按相反
  * 顺序清掉已做的（清理也失败则抛 `AggregateError`，与 `storeAsset` 同一条纪律）。
+ * `type="site_skill"`（029 FR-006）只做「复制 → 写库」，不建也不摘项目 skill 链接。
  *
  * 走的仍是资产服务的**正式写入路径**：先按 `validateAssetMetadata` 校验（含业务分类字典），
  * 再 `insertAsset`。不是手拼 SQL，也不伪造作者 / 部门 / 状态；校验在复制之前，校验不过一个
@@ -227,11 +232,12 @@ export async function createDraftAsset(input: CreateDraftAssetInput): Promise<As
   }
 
   const now = input.now ?? Math.floor(Date.now() / 1000)
+  const 资产类型 = input.type ?? "skill"
   const metadata: AssetMetadata = {
     id: input.id ?? `asset_${randomUUID()}`,
     name: input.name,
-    type: "skill",
-    siteId: null,
+    type: 资产类型,
+    siteId: 资产类型 === "site_skill" ? (input.siteId ?? null) : null,
     description: input.description,
     summary: "",
     precautions: "",
@@ -261,15 +267,18 @@ export async function createDraftAsset(input: CreateDraftAssetInput): Promise<As
     const { root, sourceDirectory, projectDirectory } = input.storage
     const target = draftDirectory(root, metadata.id)
     assertWithinRoot(root, target, "草稿目录")
+    // 站点技能不进内核普通 skill 扫描面（029 FR-006 / FR-010）：不建项目链接，
+    // 失败补偿也只删副本、不摘链接（那个位置若已有链接，不是我们建的）。
+    const 需项目链接 = metadata.type === "skill"
     await copyDirectory(sourceDirectory, target)
     try {
-      await linkSkill(projectDirectory, metadata.id, target)
+      if (需项目链接) await linkSkill(projectDirectory, metadata.id, target)
       await insertAsset(input.db, metadata)
     } catch (error) {
       // 先摘链接、再删副本：留下链接会指向一个刚被删掉的目录，内核下一次扫描就报错。
       // 清理本身失败不能吞（`#006-28`：空 catch 是盲区），两条都露出来。
       try {
-        await unlinkSkill(projectDirectory, metadata.id)
+        if (需项目链接) await unlinkSkill(projectDirectory, metadata.id)
         await removeDirectory(root, target)
       } catch (cleanupError) {
         // oxlint-disable-next-line preserve-caught-error -- 第三个参数已带 `cause`；规则只认「二参 + cause」写法（实测 oxlint 1.60）。

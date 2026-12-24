@@ -284,6 +284,99 @@ describe("createDraftAsset · 个人草稿在当前项目直接可用（需求 3
   })
 })
 
+describe("createDraftAsset · 站点技能草稿（029 FR-006）", () => {
+  test("FR-006：site_skill 草稿复制到 /draft/<id>、写 type/siteId，且不建项目 skill 链接", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    const project = join(tempRoot(), "sandbox", "u1", "proj_1")
+    const source = join(project, "my-site-skill")
+    await writeSkill(source, "站点技能内容")
+
+    const asset = await createDraftAsset({
+      db,
+      owner: { id: "u1", name: "甲民警", department: "经侦支队" },
+      name: "资金流向站点技能",
+      description: "站点技能草稿",
+      category: "intelligence",
+      id: "asset_site",
+      now: 10,
+      type: "site_skill",
+      siteId: "fund_flow",
+      storage: { root, sourceDirectory: source, projectDirectory: project },
+    })
+
+    expect(asset.type).toBe("site_skill")
+    expect(asset.siteId).toBe("fund_flow")
+    expect(asset.status).toBe("draft")
+    const draft = draftDirectory(root, "asset_site")
+    expect(readFileSync(join(draft, "SKILL.md"), "utf8")).toBe("站点技能内容")
+    expect(readFileSync(join(draft, "references", "notes.txt"), "utf8")).toBe("站点技能内容-notes")
+    // 站点技能不进内核普通 skill 扫描面：项目里既没有链接，也不该建 `.opencode`。
+    expect(existsSync(skillLinkPath(project, "asset_site"))).toBe(false)
+    expect(existsSync(join(project, ".opencode"))).toBe(false)
+    expect(await assetById(db, "asset_site")).toEqual(asset)
+  })
+
+  test("FR-006：省略 type 时仍是普通 skill，照旧建项目链接且 siteId 为 null", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    const project = join(tempRoot(), "sandbox", "u1", "proj_1")
+    const source = join(project, "my-skill")
+    await writeSkill(source, "普通 skill")
+
+    const asset = await createDraftAsset({
+      db,
+      owner: { id: "u1", name: "甲民警", department: "经侦支队" },
+      name: "普通技能",
+      description: "默认类型",
+      category: "intelligence",
+      id: "asset_plain",
+      now: 10,
+      storage: { root, sourceDirectory: source, projectDirectory: project },
+    })
+
+    expect(asset.type).toBe("skill")
+    expect(asset.siteId).toBeNull()
+    expect(readlinkSync(skillLinkPath(project, "asset_plain"))).toBe(draftDirectory(root, "asset_plain"))
+  })
+
+  test("FR-006：site_skill 写库失败只清理草稿副本，不建也不摘项目链接", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    const project = join(tempRoot(), "sandbox", "u1", "proj_1")
+    const source = join(project, "my-site-skill")
+    await writeSkill(source, "站点技能内容")
+    await insertAsset(db, metadata({ id: "asset_site_dup", status: "draft" }))
+
+    // 项目里本来有一条同 id 的链接（别的链路建的）：site_skill 既不建链，失败补偿也不许摘它。
+    const 原有目标 = join(project, "preexisting")
+    await mkdir(原有目标, { recursive: true })
+    await writeFile(join(原有目标, "SKILL.md"), "原有")
+    const 链接 = skillLinkPath(project, "asset_site_dup")
+    await mkdir(dirname(链接), { recursive: true })
+    await symlink(原有目标, 链接, "junction")
+
+    const error = await failure(() =>
+      createDraftAsset({
+        db,
+        owner: { id: "u1", name: "甲民警", department: "经侦支队" },
+        name: "重复站点技能",
+        description: "撞主键",
+        category: "intelligence",
+        id: "asset_site_dup",
+        now: 10,
+        type: "site_skill",
+        siteId: "fund_flow",
+        storage: { root, sourceDirectory: source, projectDirectory: project },
+      }),
+    )
+
+    expect(pgErrorCode(error)).toBe("23505")
+    expect(await exists(draftDirectory(root, "asset_site_dup"))).toBe(false)
+    expect(readlinkSync(链接)).toBe(原有目标)
+  })
+})
+
 describe("storeAsset · 提交 / 复制", () => {
   test("提交：文件复制到目标目录，元数据同时落库", async () => {
     const db = await freshDb()
