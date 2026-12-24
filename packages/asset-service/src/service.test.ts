@@ -375,6 +375,66 @@ describe("createDraftAsset · 站点技能草稿（029 FR-006）", () => {
     expect(await exists(draftDirectory(root, "asset_site_dup"))).toBe(false)
     expect(readlinkSync(链接)).toBe(原有目标)
   })
+
+  test("FR-006：site_skill 缺 siteId ⇒ 元数据校验先于复制，零残留（不建目录、不写行）", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    const project = join(tempRoot(), "sandbox", "u1", "proj_1")
+    const source = join(project, "my-site-skill")
+    await writeSkill(source, "站点技能内容")
+
+    let 抛错: unknown
+    try {
+      await createDraftAsset({
+        db,
+        owner: { id: "u1", name: "甲民警", department: "经侦支队" },
+        name: "缺站点标识的技能",
+        description: "不该落盘",
+        category: "intelligence",
+        id: "asset_site_no_id",
+        now: 10,
+        type: "site_skill",
+        storage: { root, sourceDirectory: source, projectDirectory: project },
+      })
+    } catch (error) {
+      抛错 = error
+    }
+
+    if (!(抛错 instanceof AssetMetadataError)) throw new Error(`期望 AssetMetadataError，得到：${String(抛错)}`)
+    expect(抛错.issues.some((issue) => issue.field === "siteId")).toBe(true)
+    expect(existsSync(draftDirectory(root, "asset_site_no_id"))).toBe(false)
+    expect(await listAssets(db)).toEqual([])
+  })
+
+  test("FR-006：site_skill 缺 siteId 且源目录不存在 ⇒ 先报元数据错（校验在复制 / 读源之前）", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    const project = join(tempRoot(), "sandbox", "u1", "proj_1")
+    const source = join(project, "not-exist")
+
+    let 抛错: unknown
+    try {
+      await createDraftAsset({
+        db,
+        owner: { id: "u1", name: "甲民警", department: "经侦支队" },
+        name: "缺站点标识的技能",
+        description: "不该读取源目录",
+        category: "intelligence",
+        id: "asset_site_missing_source",
+        now: 10,
+        type: "site_skill",
+        storage: { root, sourceDirectory: source, projectDirectory: project },
+      })
+    } catch (error) {
+      抛错 = error
+    }
+
+    // 若校验落后于复制，这里会先撞上源目录不存在（fs 错误）而不是元数据错。
+    if (!(抛错 instanceof AssetMetadataError)) throw new Error(`期望 AssetMetadataError，得到：${String(抛错)}`)
+    expect(抛错.issues.some((issue) => issue.field === "siteId")).toBe(true)
+    expect(existsSync(draftDirectory(root, "asset_site_missing_source"))).toBe(false)
+    expect(await listAssets(db)).toEqual([])
+  })
 })
 
 describe("storeAsset · 提交 / 复制", () => {

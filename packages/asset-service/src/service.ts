@@ -189,6 +189,7 @@ export interface CreateDraftAssetInput {
   /**
    * 让草稿「在当前项目直接可用」（需求 3a，2026-10-27）：给了这一组就把源目录复制进
    * `<root>/draft/<id>`，并在 `<projectDirectory>/.opencode/skill/<id>` 建链接指向它。
+   * `type="site_skill"`（029 FR-006 / FR-010）时只复制、**不建**项目链接。
    *
    * 省略 = 老行为（草稿只停在作者沙箱、共享根里没有副本）。生产路径（MCP
    * `create_skill_draft`）总是给：需求 3a 的验收是「新建草稿 → 当前项目会话可用」。
@@ -214,9 +215,9 @@ export interface CreateDraftAssetInput {
  * 顺序清掉已做的（清理也失败则抛 `AggregateError`，与 `storeAsset` 同一条纪律）。
  * `type="site_skill"`（029 FR-006）只做「复制 → 写库」，不建也不摘项目 skill 链接。
  *
- * 走的仍是资产服务的**正式写入路径**：先按 `validateAssetMetadata` 校验（含业务分类字典），
- * 再 `insertAsset`。不是手拼 SQL，也不伪造作者 / 部门 / 状态；校验在复制之前，校验不过一个
- * 字节都不落盘。
+ * 走的仍是资产服务的**正式写入路径**：先校验分类闭集与 `assertValidAssetMetadata(metadata)`，
+ * 再复制、`insertAsset`。不是手拼 SQL，也不伪造作者 / 部门 / 状态；校验在复制之前，校验不过
+ * 一个字节都不落盘（029 FR-006：缺 `siteId` 的 `site_skill` 也在这里被拒）。
  *
  * ## 不检查同名重复
  *
@@ -263,6 +264,10 @@ export async function createDraftAsset(input: CreateDraftAssetInput): Promise<As
     iterationWorkspace: null,
   }
 
+  // 元数据校验在任何落盘之前（029 FR-006）：缺 `siteId` 的 `site_skill`、空名称等
+  // 都在这里当场拒，不复制、不读源目录、不建库；`insertAsset` 内部仍会再校验一次（写入路径自己的门）。
+  assertValidAssetMetadata(metadata)
+
   if (input.storage !== undefined) {
     const { root, sourceDirectory, projectDirectory } = input.storage
     const target = draftDirectory(root, metadata.id)
@@ -275,8 +280,9 @@ export async function createDraftAsset(input: CreateDraftAssetInput): Promise<As
       if (需项目链接) await linkSkill(projectDirectory, metadata.id, target)
       await insertAsset(input.db, metadata)
     } catch (error) {
-      // 先摘链接、再删副本：留下链接会指向一个刚被删掉的目录，内核下一次扫描就报错。
-      // 清理本身失败不能吞（`#006-28`：空 catch 是盲区），两条都露出来。
+      // 普通 skill 先摘链接、再删副本：留下链接会指向一个刚被删掉的目录，内核下一次扫描就报错；
+      // site_skill 没有项目链接，只删副本。清理本身失败不能吞（`#006-28`：空 catch 是盲区），
+      // 两条都露出来。
       try {
         if (需项目链接) await unlinkSkill(projectDirectory, metadata.id)
         await removeDirectory(root, target)
@@ -284,7 +290,7 @@ export async function createDraftAsset(input: CreateDraftAssetInput): Promise<As
         // oxlint-disable-next-line preserve-caught-error -- 第三个参数已带 `cause`；规则只认「二参 + cause」写法（实测 oxlint 1.60）。
         throw new AggregateError(
           [error, cleanupError],
-          `草稿 ${metadata.id} 建失败，且已复制的目录 / 链接未能清理`,
+          `草稿 ${metadata.id} 建失败，且${需项目链接 ? "已复制的目录 / 链接" : "已复制的草稿目录"}未能清理`,
           { cause: error },
         )
       }
