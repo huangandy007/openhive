@@ -1,5 +1,5 @@
 /**
- * 【保留的定制 · 同步上游时不要丢】029 · 站点技能资产来源（T009 / FR-012~FR-017）。
+ * 【保留的定制 · 同步上游时不要丢】029 · 站点技能资产来源（T009 / FR-012~FR-017 + T010 / FR-022）。
  *
  * 运行时站点技能解析的**单一入口**：把「哪些站点技能对当前用户可见」（`auth.asset` 查询 +
  * `readableAssetCondition`）与「发布文件怎么读、怎么复核」（`publishDirectory` + `parseSiteSkill`）
@@ -15,8 +15,11 @@
  *   读取返回 `site_skill_invalid`、`loadSiteSkillDocument` 返回失败（派发方 fail-open）；
  * - 不做长期缓存：每次调用都按当前库状态与磁盘文件解析，发布 / 迭代 / 下线 / 归档下一次
  *   调用即生效；全封装不抛未捕获的解析/读取异常，统一以 `SiteSkillResult` 返回。
- *
- * T009 只实现资产来源；legacy 文件回退由 T010 在本文追加。
+ * - legacy 过渡回退（T010 / FR-022）：`OPENHIVE_SITE_SKILL_LEGACY_FILES` 默认开启（仅显式
+ *   `"0"` 关闭）；资产库存在同 `site_id` 的 published/iterating 记录时资产权威、坏资产/不可见
+ *   资产均不回落旧文件；库中无该记录且开关开启时复用 `browser-site-skill.ts` 的 legacy 读取
+ *   函数（`systemSkillsRoot(env)/browser-automation/sites/<id>.md`），列表合并旧文件里未在资产
+ *   已发布集合的 id，legacy 读取 / 冲突告警经同一可注入 logger 记录。
  */
 
 import { readFile } from "node:fs/promises"
@@ -26,7 +29,10 @@ import { rowsOf } from "@opencode-ai/auth/migrate"
 import { readableAssetCondition, type AssetViewer } from "@opencode-ai/asset-service/readable-sql"
 import { assetsRoot as defaultAssetsRoot, publishDirectory } from "@opencode-ai/asset-service/storage"
 import {
+  getSiteSkill as readLegacySiteSkill,
   isValidSiteSkillId,
+  listSystems as listLegacySystems,
+  loadSiteSkillDocument as readLegacySiteSkillDocument,
   parseSiteSkill,
   type SiteSkillContentData,
   type SiteSkillDocument,
@@ -46,11 +52,14 @@ export type SiteSkillSourceWarningCode =
   | "site_skill_file_missing"
   | "site_skill_file_unreadable"
   | "site_skill_content_invalid"
+  | "site_skill_legacy_fallback"
+  | "site_skill_legacy_conflict"
+  | "site_skill_legacy_invalid"
 
-/** 发布文件不可用时的结构化告警（不含正文；默认 `console.warn`，测试可注入）。 */
+/** 站点技能来源告警（不含正文；默认 `console.warn`，测试可注入）。legacy 告警 `assetId` 为 null。 */
 export interface SiteSkillSourceWarning {
   readonly code: SiteSkillSourceWarningCode
-  readonly assetId: string
+  readonly assetId: string | null
   readonly siteId: string | null
   readonly message: string
 }
@@ -99,8 +108,10 @@ function failure<T>(code: SiteSkillErrorCode, message: string): SiteSkillResult<
   return { ok: false, code, message }
 }
 
+const LEGACY_FILES_ENV = "OPENHIVE_SITE_SKILL_LEGACY_FILES"
+
 function defaultWarningLog(warning: SiteSkillSourceWarning): void {
-  console.warn("[openhive-browser] 站点技能发布文件不可用，已隔离", warning)
+  console.warn("[openhive-browser] 站点技能来源告警", warning)
 }
 
 function emitWarning(log: (warning: SiteSkillSourceWarning) => void, warning: SiteSkillSourceWarning): void {
@@ -113,6 +124,23 @@ function emitWarning(log: (warning: SiteSkillSourceWarning) => void, warning: Si
 
 function resolveRoot(options: ResolvedOptions): string {
   return options.assetsRoot ?? defaultAssetsRoot(options.env ?? process.env)
+}
+
+/** legacy 旧文件开关：MVP 默认开，仅显式 `"0"` 关闭（未设 / 其它值均视为开）。 */
+function legacyFilesEnabled(options: ResolvedOptions): boolean {
+  const env = options.env ?? process.env
+  return env[LEGACY_FILES_ENV]?.trim() !== "0"
+}
+
+/**
+ * legacy 读取使用的 env：显式 `OPENHIVE_SYSTEM_SKILLS_ROOT` 永远优先；否则在显式给了
+ * `assetsRoot` 时让它同时作为默认旧目录的资产根（`<assetsRoot>/system/skills`）。
+ */
+function resolveLegacyEnv(options: ResolvedOptions): Record<string, string | undefined> {
+  const env = options.env ?? process.env
+  if ((env.OPENHIVE_SYSTEM_SKILLS_ROOT ?? "").trim() !== "") return env
+  if (options.assetsRoot !== undefined) return { ...env, OPENHIVE_ASSETS_ROOT: options.assetsRoot }
+  return env
 }
 
 function rowText(value: unknown): string {
@@ -164,6 +192,34 @@ async function queryCandidateRows(
      order by auth.asset.site_id, auth.asset.id
   `)
   return rowsOf(result).map(toCandidateRow)
+}
+
+/**
+ * 资产库已发布/迭代站点技能的 `site_id → assetId` 索引（**不**按读者可见性过滤）。
+ *
+ * 只用于「资产库是否已有该 site_id 记录」的权威判定：存在即资产优先（坏资产 / 不可见资产
+ * 也不回落旧文件）；列表合并旧文件时也用它去重（契约 `runtime-site-skill.md` §1.5）。
+ */
+async function queryActiveAssetSiteIds(
+  db: SiteSkillSourceTarget,
+  siteId?: string,
+): Promise<Map<string, string>> {
+  const siteFilter = siteId === undefined ? sql`` : sql`and auth.asset.site_id = ${siteId}`
+  const result = await db.execute(sql`
+    select auth.asset.id, auth.asset.site_id
+      from auth.asset
+     where auth.asset.type = 'site_skill'
+       and auth.asset.status in ('published', 'iterating')
+       ${siteFilter}
+     order by auth.asset.site_id, auth.asset.id
+  `)
+  const index = new Map<string, string>()
+  for (const row of rowsOf(result)) {
+    const id = rowNullableText(row.site_id)
+    if (!isValidSiteSkillId(id)) continue
+    if (!index.has(id)) index.set(id, rowText(row.id))
+  }
+  return index
 }
 
 /**
@@ -241,25 +297,83 @@ function normalizeSystemInput(system: unknown): SiteSkillResult<{ readonly id: s
   return { ok: true, id }
 }
 
-async function resolveOne(
+function warnLegacyFallback(options: ResolvedOptions, siteId: string): void {
+  emitWarning(options.log, {
+    code: "site_skill_legacy_fallback",
+    assetId: null,
+    siteId,
+    message: `资产库无站点技能 ${siteId} 的已发布记录，回退读取旧文件`,
+  })
+}
+
+function warnLegacyInvalid(options: ResolvedOptions, siteId: string | null, message: string): void {
+  emitWarning(options.log, {
+    code: "site_skill_legacy_invalid",
+    assetId: null,
+    siteId,
+    message,
+  })
+}
+
+/**
+ * 资产库已有同 `site_id` 记录时，若旧文件也存在则记冲突告警（资产优先）。
+ * 只在开关开启时探测旧文件；探测失败（不存在）不告警，避免无旧文件时污染 T009 用例。
+ */
+function warnLegacyConflict(options: ResolvedOptions, siteId: string, assetId: string | null): void {
+  if (!legacyFilesEnabled(options)) return
+  const legacy = readLegacySiteSkill(siteId, resolveLegacyEnv(options))
+  if (legacy.ok || legacy.code === "site_skill_invalid") {
+    emitWarning(options.log, {
+      code: "site_skill_legacy_conflict",
+      assetId,
+      siteId,
+      message: `资产库与旧文件同时存在站点技能 ${siteId}，以资产库为准`,
+    })
+  }
+}
+
+type OneBase =
+  | { readonly kind: "asset"; readonly loaded: LoadedSiteSkill }
+  | { readonly kind: "legacy" }
+  | { readonly kind: "failure"; readonly code: SiteSkillErrorCode; readonly message: string }
+
+/**
+ * 单个站点的来源判定（资产优先；资产库无 published/iterating 记录且开关开启才走 legacy）。
+ *
+ * - 有可读资产命中：资产权威（坏文件不回落旧文件），并探测旧文件记冲突告警；
+ * - 无可见资产但资产库存在同 site_id 活跃记录（不可见）：统一 not_found，不回落旧文件；
+ * - 资产库无记录且开关开：留给调用方用对应 legacy 读取函数取内容 / 文档；
+ * - 开关关或不存在：`site_skill_not_found`（不泄露资产存在性，FR-013）。
+ */
+async function resolveBase(
   options: ResolvedOptions,
   viewer: AssetViewer,
   id: string,
-): Promise<SiteSkillResult<LoadedSiteSkill>> {
+): Promise<OneBase> {
   const root = resolveRoot(options)
   const rows = await queryCandidateRows(options.db, viewer, id)
-  if (rows.length === 0) {
-    // 不存在 / 不可见 / 状态不允许统一返回未找到，不泄露资产存在性（FR-013）。
-    return failure("site_skill_not_found", `未找到系统站点技能：${id}`)
+  if (rows.length > 0) {
+    warnLegacyConflict(options, id, rows[0]?.assetId ?? null)
+    let lastFailure: { readonly code: SiteSkillErrorCode; readonly message: string } | undefined
+    for (const row of rows) {
+      const loaded = await loadCandidate(options, root, row, id)
+      if (loaded.ok) return { kind: "asset", loaded }
+      lastFailure = loaded
+    }
+    if (lastFailure !== undefined) {
+      return { kind: "failure", code: lastFailure.code, message: lastFailure.message }
+    }
+    return { kind: "failure", code: "site_skill_invalid", message: `站点技能 ${id} 不合法` }
   }
 
-  let lastFailure: SiteSkillResult<LoadedSiteSkill> | undefined
-  for (const row of rows) {
-    const loaded = await loadCandidate(options, root, row, id)
-    if (loaded.ok) return loaded
-    lastFailure = loaded
+  if (!legacyFilesEnabled(options)) {
+    return { kind: "failure", code: "site_skill_not_found", message: `未找到系统站点技能：${id}` }
   }
-  return lastFailure ?? failure("site_skill_invalid", `站点技能 ${id} 不合法`)
+  const activeSites = await queryActiveAssetSiteIds(options.db, id)
+  if (activeSites.has(id)) {
+    return { kind: "failure", code: "site_skill_not_found", message: `未找到系统站点技能：${id}` }
+  }
+  return { kind: "legacy" }
 }
 
 /** 创建资产来源 resolver（只在构造时固化依赖，不缓存查询结果或文件内容）。 */
@@ -283,6 +397,34 @@ export function createSiteSkillSource(options: SiteSkillSourceOptions): SiteSkil
         seen.add(id)
         systems.push({ id, name: loaded.skill.name })
       }
+
+      if (legacyFilesEnabled(resolved)) {
+        const legacyEnv = resolveLegacyEnv(resolved)
+        // 资产库已发布集合（含坏资产 / 不可见资产）优先：旧文件同 id 不得再入列。
+        const activeSites = await queryActiveAssetSiteIds(resolved.db)
+        const legacy = listLegacySystems(legacyEnv)
+        if (!legacy.ok) {
+          warnLegacyInvalid(resolved, null, `读取旧站点技能目录失败：${legacy.message}`)
+        } else {
+          for (const item of legacy.systems) {
+            const assetId = activeSites.get(item.id)
+            if (assetId !== undefined) {
+              emitWarning(resolved.log, {
+                code: "site_skill_legacy_conflict",
+                assetId,
+                siteId: item.id,
+                message: `资产库与旧文件同时存在站点技能 ${item.id}，以资产库为准`,
+              })
+              continue
+            }
+            if (seen.has(item.id)) continue
+            seen.add(item.id)
+            systems.push({ id: item.id, name: item.name })
+            warnLegacyFallback(resolved, item.id)
+          }
+        }
+      }
+
       systems.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
       return { ok: true, systems }
     },
@@ -290,17 +432,35 @@ export function createSiteSkillSource(options: SiteSkillSourceOptions): SiteSkil
     async getSiteSkill(viewer, system) {
       const normalized = normalizeSystemInput(system)
       if (!normalized.ok) return normalized
-      const resolvedSkill = await resolveOne(resolved, viewer, normalized.id)
-      if (!resolvedSkill.ok) return resolvedSkill
-      return { ok: true, system: normalized.id, content: resolvedSkill.content }
+      const base = await resolveBase(resolved, viewer, normalized.id)
+      if (base.kind === "failure") return failure(base.code, base.message)
+      if (base.kind === "asset") {
+        return { ok: true, system: normalized.id, content: base.loaded.content }
+      }
+      const legacy = readLegacySiteSkill(normalized.id, resolveLegacyEnv(resolved))
+      if (!legacy.ok) {
+        if (legacy.code === "site_skill_invalid") warnLegacyInvalid(resolved, normalized.id, legacy.message)
+        return legacy
+      }
+      warnLegacyFallback(resolved, normalized.id)
+      return { ok: true, system: normalized.id, content: legacy.content }
     },
 
     async loadSiteSkillDocument(viewer, system) {
       const normalized = normalizeSystemInput(system)
       if (!normalized.ok) return normalized
-      const resolvedSkill = await resolveOne(resolved, viewer, normalized.id)
-      if (!resolvedSkill.ok) return resolvedSkill
-      return { ok: true, system: normalized.id, skill: resolvedSkill.skill }
+      const base = await resolveBase(resolved, viewer, normalized.id)
+      if (base.kind === "failure") return failure(base.code, base.message)
+      if (base.kind === "asset") {
+        return { ok: true, system: normalized.id, skill: base.loaded.skill }
+      }
+      const legacy = readLegacySiteSkillDocument(normalized.id, resolveLegacyEnv(resolved))
+      if (!legacy.ok) {
+        if (legacy.code === "site_skill_invalid") warnLegacyInvalid(resolved, normalized.id, legacy.message)
+        return legacy
+      }
+      warnLegacyFallback(resolved, normalized.id)
+      return { ok: true, system: normalized.id, skill: legacy.skill }
     },
   }
 }

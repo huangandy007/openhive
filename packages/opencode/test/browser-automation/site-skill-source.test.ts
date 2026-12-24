@@ -1,5 +1,6 @@
 /**
- * 029 T009 · 站点技能资产来源核心（FR-012 / FR-013 / FR-014 / FR-016 / FR-017）。
+ * 029 T009/T010 · 站点技能资产来源核心与 legacy 过渡回退
+ * （FR-012 / FR-013 / FR-014 / FR-016 / FR-017 / FR-022）。
  *
  * 钉住运行时 resolver 的五件事（PGlite + 临时资产根）：
  * 1. FR-012：`listSystems` 只列 `type='site_skill' AND status IN ('published','iterating')`
@@ -12,7 +13,9 @@
  * 4. FR-016：不缓存——`iterating` 继续读旧发布版本，`publish_iteration` 后下一次调用读到
  *    新版本，`abort_iteration` 保持旧版本，下线 / 归档下一次调用立即不可见；
  * 5. FR-017：发布文件缺失 / 内容非法 / frontmatter id 与 `site_id` 不一致时告警并隔离：
- *    列表跳过，读取返回 `site_skill_invalid`，不拖垮其它系统。
+ *    列表跳过，读取返回 `site_skill_invalid`，不拖垮其它系统；
+ * 6. FR-022（T010）：legacy 文件回退默认开启、`"0"` 关闭；同 id 资产优先并记冲突告警，
+ *    坏资产 / 不可见资产不回落旧文件；仅旧文件时回退并记 legacy 告警；list 合并去重。
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
@@ -174,6 +177,36 @@ function 收集告警(): 告警收集器 {
 
 function 来源(root: string, log?: (warning: SiteSkillSourceWarning) => void) {
   return createSiteSkillSource({ db: 数据库(), assetsRoot: root, log })
+}
+
+/** 过渡期旧文件根：显式 `OPENHIVE_SYSTEM_SKILLS_ROOT`，文件落在 `browser-automation/sites/<id>.md`。 */
+function 旧文件根(files: Record<string, string>): string {
+  const root = 资产根()
+  const dir = join(root, "browser-automation", "sites")
+  mkdirSync(dir, { recursive: true })
+  for (const [id, content] of Object.entries(files)) {
+    writeFileSync(join(dir, `${id}.md`), content, "utf8")
+  }
+  return root
+}
+
+function 回退来源(
+  assetRoot: string,
+  legacyRoot: string,
+  options: {
+    readonly switchValue?: string
+    readonly log?: (warning: SiteSkillSourceWarning) => void
+  } = {},
+) {
+  const env: Record<string, string | undefined> = { OPENHIVE_SYSTEM_SKILLS_ROOT: legacyRoot }
+  if (options.switchValue !== undefined) env.OPENHIVE_SITE_SKILL_LEGACY_FILES = options.switchValue
+  return createSiteSkillSource({ db: 数据库(), assetsRoot: assetRoot, env, log: options.log })
+}
+
+type 告警三元组 = readonly [string, string | null, string | null]
+
+function 告警摘要(warnings: readonly SiteSkillSourceWarning[]): 告警三元组[] {
+  return warnings.map((w) => [w.code, w.assetId, w.siteId] as const)
 }
 
 function 过闸(siteId: string): SiteSkillGate {
@@ -583,7 +616,7 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
     expect(
       收集.warnings
         .map((w) => [w.assetId, w.siteId, w.code] as const)
-        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+        .sort((a, b) => ((a[0] ?? "") < (b[0] ?? "") ? -1 : (a[0] ?? "") > (b[0] ?? "") ? 1 : 0)),
     ).toEqual([
       ["asset-corrupt", "site-corrupt", "site_skill_content_invalid"],
       ["asset-mismatch", "site-mismatch", "site_skill_content_invalid"],
@@ -654,7 +687,7 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
     expect(
       收集.warnings
         .map((w) => [w.assetId, w.siteId, w.code] as const)
-        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+        .sort((a, b) => ((a[0] ?? "") < (b[0] ?? "") ? -1 : (a[0] ?? "") > (b[0] ?? "") ? 1 : 0)),
     ).toEqual([
       ["asset-bad-site", "Bad Site", "site_skill_asset_invalid"],
       ["asset-null-site", null, "site_skill_asset_invalid"],
@@ -672,5 +705,225 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
     const 好读取 = await source.getSiteSkill(作者, "site-row-good")
     expect(好读取.ok).toBe(true)
     if (好读取.ok) expect(好读取.content).toBe(站点文档("site-row-good", "正常站点"))
+  })
+})
+
+describe("029 T010 · 站点技能 legacy 过渡回退（FR-022）", () => {
+  test("FR-022：同 id 资产优先于旧文件并告警；未发布草稿仍回退旧文件", async () => {
+    const assetRoot = 资产根()
+    const assetContent = 站点文档("site-both", "资产版名称", "# 资产正文\n")
+    const legacyBoth = 站点文档("site-both", "旧文件版名称", "# 旧文件正文\n")
+    const legacyDraft = 站点文档("site-draft", "旧文件草稿名称", "# 草稿旧文件正文\n")
+    await 建资产(assetRoot, 元数据({ id: "asset-both", siteId: "site-both", status: "published" }), assetContent)
+    // 导入审核期间：草稿不算已发布记录，旧文件继续兜底（spec.md 边界说明）。
+    await 建资产(assetRoot, 元数据({ id: "asset-draft", siteId: "site-draft", status: "draft" }))
+    const legacyRoot = 旧文件根({ "site-both": legacyBoth, "site-draft": legacyDraft })
+
+    const 收集 = 收集告警()
+    const source = 回退来源(assetRoot, legacyRoot, { log: 收集.log })
+    const 列表 = await source.listSystems(同部门)
+    expect(列表.ok).toBe(true)
+    if (!列表.ok) return
+    expect(列表.systems).toEqual([
+      { id: "site-both", name: "资产版名称" },
+      { id: "site-draft", name: "旧文件草稿名称" },
+    ])
+    expect(告警摘要(收集.warnings)).toEqual([
+      ["site_skill_legacy_conflict", "asset-both", "site-both"],
+      ["site_skill_legacy_fallback", null, "site-draft"],
+    ])
+
+    收集.warnings.length = 0
+    const 资产读取 = await source.getSiteSkill(同部门, "site-both")
+    expect(资产读取.ok).toBe(true)
+    if (资产读取.ok) expect(资产读取.content).toBe(assetContent)
+    expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_conflict", "asset-both", "site-both"]])
+
+    收集.warnings.length = 0
+    const 资产加载 = await source.loadSiteSkillDocument(同部门, "site-both")
+    expect(资产加载.ok).toBe(true)
+    if (资产加载.ok) expect(资产加载.skill.name).toBe("资产版名称")
+    expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_conflict", "asset-both", "site-both"]])
+
+    收集.warnings.length = 0
+    const 旧文件读取 = await source.getSiteSkill(同部门, "site-draft")
+    expect(旧文件读取.ok).toBe(true)
+    if (旧文件读取.ok) {
+      expect(旧文件读取.system).toBe("site-draft")
+      expect(旧文件读取.content).toBe(legacyDraft)
+    }
+    expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_fallback", null, "site-draft"]])
+
+    收集.warnings.length = 0
+    const 旧文件加载 = await source.loadSiteSkillDocument(同部门, "site-draft")
+    expect(旧文件加载.ok).toBe(true)
+    if (旧文件加载.ok) expect(旧文件加载.skill.name).toBe("旧文件草稿名称")
+    expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_fallback", null, "site-draft"]])
+  })
+
+  test("FR-022：资产库无同 id 记录且开关默认开启时回退旧文件，list 合并并按 id 排序", async () => {
+    const assetRoot = 资产根()
+    await 建资产(
+      assetRoot,
+      元数据({ id: "asset-beta", siteId: "beta-site", status: "published" }),
+      站点文档("beta-site", "资产版贝塔", "# 贝塔资产正文\n"),
+    )
+    const legacyRoot = 旧文件根({
+      "alpha-site": 站点文档("alpha-site", "旧文件阿尔法", "# 阿尔法正文\n"),
+      "broken-site": "---\nid: broken-site\nname: 缺字段\n---\n",
+      "zeta-site": 站点文档("zeta-site", "旧文件泽塔", "# 泽塔正文\n"),
+    })
+
+    const 收集 = 收集告警()
+    const source = 回退来源(assetRoot, legacyRoot, { log: 收集.log })
+    const 列表 = await source.listSystems(同部门)
+    expect(列表.ok).toBe(true)
+    if (!列表.ok) return
+    expect(列表.systems).toEqual([
+      { id: "alpha-site", name: "旧文件阿尔法" },
+      { id: "beta-site", name: "资产版贝塔" },
+      { id: "zeta-site", name: "旧文件泽塔" },
+    ])
+    expect(告警摘要(收集.warnings)).toEqual([
+      ["site_skill_legacy_fallback", null, "alpha-site"],
+      ["site_skill_legacy_fallback", null, "zeta-site"],
+    ])
+
+    收集.warnings.length = 0
+    const 旧读取 = await source.getSiteSkill(同部门, "alpha-site")
+    expect(旧读取.ok).toBe(true)
+    if (旧读取.ok) {
+      expect(旧读取.system).toBe("alpha-site")
+      expect(旧读取.content).toBe(站点文档("alpha-site", "旧文件阿尔法", "# 阿尔法正文\n"))
+    }
+    expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_fallback", null, "alpha-site"]])
+
+    收集.warnings.length = 0
+    const 旧加载 = await source.loadSiteSkillDocument(同部门, "zeta-site")
+    expect(旧加载.ok).toBe(true)
+    if (旧加载.ok) {
+      expect(旧加载.system).toBe("zeta-site")
+      expect(旧加载.skill.name).toBe("旧文件泽塔")
+    }
+    expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_fallback", null, "zeta-site"]])
+
+    // 损坏的旧文件：list 跳过；读取/加载返回 invalid 并记录 legacy 告警（不伪装成未找到）。
+    收集.warnings.length = 0
+    const 坏读取 = await source.getSiteSkill(同部门, "broken-site")
+    expect(坏读取.ok).toBe(false)
+    if (!坏读取.ok) expect(坏读取.code).toBe("site_skill_invalid")
+    expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_invalid", null, "broken-site"]])
+
+    收集.warnings.length = 0
+    const 坏加载 = await source.loadSiteSkillDocument(同部门, "broken-site")
+    expect(坏加载.ok).toBe(false)
+    if (!坏加载.ok) expect(坏加载.code).toBe("site_skill_invalid")
+    expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_invalid", null, "broken-site"]])
+  })
+
+  test("FR-022：开关显式 \"0\" 时旧文件不可读、不入列表、不产生告警；资产仍可用", async () => {
+    const assetRoot = 资产根()
+    const assetContent = 站点文档("site-both", "资产版名称")
+    await 建资产(assetRoot, 元数据({ id: "asset-both", siteId: "site-both", status: "published" }), assetContent)
+    const legacyRoot = 旧文件根({
+      "site-both": 站点文档("site-both", "旧文件版名称"),
+      "site-legacy": 站点文档("site-legacy", "旧文件专属"),
+    })
+
+    const 收集 = 收集告警()
+    const source = 回退来源(assetRoot, legacyRoot, { switchValue: "0", log: 收集.log })
+    const 列表 = await source.listSystems(同部门)
+    expect(列表.ok).toBe(true)
+    if (列表.ok) expect(列表.systems).toEqual([{ id: "site-both", name: "资产版名称" }])
+    expect(收集.warnings).toEqual([])
+
+    const 旧读取 = await source.getSiteSkill(同部门, "site-legacy")
+    expect(旧读取.ok).toBe(false)
+    if (!旧读取.ok) expect(旧读取.code).toBe("site_skill_not_found")
+    const 旧加载 = await source.loadSiteSkillDocument(同部门, "site-legacy")
+    expect(旧加载.ok).toBe(false)
+    if (!旧加载.ok) expect(旧加载.code).toBe("site_skill_not_found")
+    expect(收集.warnings).toEqual([])
+
+    const 资产读取 = await source.getSiteSkill(同部门, "site-both")
+    expect(资产读取.ok).toBe(true)
+    if (资产读取.ok) expect(资产读取.content).toBe(assetContent)
+    expect(收集.warnings).toEqual([])
+  })
+
+  test("FR-022：资产存在但发布文件坏或对读者不可见时不回落旧文件；list 不并入其旧文件项", async () => {
+    const assetRoot = 资产根()
+    await 建资产(assetRoot, 元数据({ id: "asset-missing", siteId: "site-missing", status: "published" }))
+    await 建资产(
+      assetRoot,
+      元数据({ id: "asset-corrupt", siteId: "site-corrupt", status: "published" }),
+      "---\nid: site-corrupt\nname: 缺字段\n---\n",
+    )
+    await 建资产(
+      assetRoot,
+      元数据({
+        id: "asset-dept",
+        siteId: "site-dept",
+        status: "published",
+        visibility: "department",
+        department: "经侦支队",
+      }),
+      站点文档("site-dept", "部门资产版"),
+    )
+    const legacyRoot = 旧文件根({
+      "site-missing": 站点文档("site-missing", "旧文件不应回落-missing"),
+      "site-corrupt": 站点文档("site-corrupt", "旧文件不应回落-corrupt"),
+      "site-dept": 站点文档("site-dept", "旧文件不应回落-dept"),
+    })
+
+    const 收集 = 收集告警()
+    const source = 回退来源(assetRoot, legacyRoot, { log: 收集.log })
+
+    // 异部门读者：资产库有同 site_id 记录即视为资产权威，不可见时统一 not_found，不回退旧文件。
+    const 异列表 = await source.listSystems(异部门)
+    expect(异列表.ok).toBe(true)
+    if (异列表.ok) expect(异列表.systems).toEqual([])
+    expect(收集.warnings.some((w) => w.code === "site_skill_legacy_fallback")).toBe(false)
+
+    const 异读取 = await source.getSiteSkill(异部门, "site-dept")
+    expect(异读取.ok).toBe(false)
+    if (!异读取.ok) expect(异读取.code).toBe("site_skill_not_found")
+
+    // 同部门：坏资产的发布文件缺失/非法时不回落旧文件（返回 invalid 而非旧文件内容）。
+    for (const [id, expectedAssetCode] of [
+      ["site-missing", "site_skill_file_missing"],
+      ["site-corrupt", "site_skill_content_invalid"],
+    ] as const) {
+      const 开始 = 收集.warnings.length
+      const 读取 = await source.getSiteSkill(同部门, id)
+      expect(读取.ok).toBe(false)
+      if (!读取.ok) expect(读取.code).toBe("site_skill_invalid")
+      const 告警 = 收集.warnings.slice(开始)
+      expect(告警.some((w) => w.code === expectedAssetCode)).toBe(true)
+      expect(告警.some((w) => w.code === "site_skill_legacy_conflict")).toBe(true)
+      expect(告警.some((w) => w.code === "site_skill_legacy_fallback")).toBe(false)
+
+      const 加载开始 = 收集.warnings.length
+      const 加载 = await source.loadSiteSkillDocument(同部门, id)
+      expect(加载.ok).toBe(false)
+      if (!加载.ok) expect(加载.code).toBe("site_skill_invalid")
+      const 加载告警 = 收集.warnings.slice(加载开始)
+      expect(加载告警.some((w) => w.code === expectedAssetCode)).toBe(true)
+      expect(加载告警.some((w) => w.code === "site_skill_legacy_fallback")).toBe(false)
+    }
+
+    // 同部门可见的部门资产仍以资产为准，旧文件不覆盖。
+    const 部门读取 = await source.getSiteSkill(同部门, "site-dept")
+    expect(部门读取.ok).toBe(true)
+    if (部门读取.ok) expect(部门读取.content).toBe(站点文档("site-dept", "部门资产版"))
+
+    // list 只列有效的可见资产；坏资产与不可见资产的旧文件 id 不得被并入。
+    const 列表开始 = 收集.warnings.length
+    const 列表 = await source.listSystems(同部门)
+    expect(列表.ok).toBe(true)
+    if (列表.ok) expect(列表.systems).toEqual([{ id: "site-dept", name: "部门资产版" }])
+    const 列表告警 = 收集.warnings.slice(列表开始)
+    expect(列表告警.some((w) => w.code === "site_skill_legacy_fallback")).toBe(false)
+    expect(列表告警.some((w) => w.code === "site_skill_legacy_conflict")).toBe(true)
   })
 })
