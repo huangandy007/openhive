@@ -1,8 +1,8 @@
 /**
- * 029 T009/T010 · 站点技能资产来源核心与 legacy 过渡回退
- * （FR-012 / FR-013 / FR-014 / FR-016 / FR-017 / FR-022）。
+ * 029 T009/T010/T012 · 站点技能资产来源核心、legacy 过渡回退与可见性矩阵
+ * （FR-011 / FR-012 / FR-013 / FR-014 / FR-015 / FR-016 / FR-017 / FR-022）。
  *
- * 钉住运行时 resolver 的五件事（PGlite + 临时资产根）：
+ * 钉住运行时 resolver 的七件事（PGlite + 临时资产根）：
  * 1. FR-012：`listSystems` 只列 `type='site_skill' AND status IN ('published','iterating')`
  *    且当前用户可读的资产；`draft/in_review/pending_tech/offline/archived`、普通 skill、
  *    不可见部门资产一律不出现；
@@ -15,7 +15,9 @@
  * 5. FR-017：发布文件缺失 / 内容非法 / frontmatter id 与 `site_id` 不一致时告警并隔离：
  *    列表跳过，读取返回 `site_skill_invalid`，不拖垮其它系统；
  * 6. FR-022（T010）：legacy 文件回退默认开启、`"0"` 关闭；同 id 资产优先并记冲突告警，
- *    坏资产 / 不可见资产不回落旧文件；仅旧文件时回退并记 legacy 告警；list 合并去重。
+ *    坏资产 / 不可见资产不回落旧文件；仅旧文件时回退并记 legacy 告警；list 合并去重；
+ * 7. FR-011 / FR-015（T012）：可见性矩阵（global / department / targeted 授权 read→admin 与作者 /
+ *    personal 不可发布且运行时不存在），未授权统一 `site_skill_not_found`，不回落同 id 旧文件。
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
@@ -24,15 +26,24 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { sql } from "drizzle-orm"
 import { insertAsset } from "@opencode-ai/asset-service/asset"
+import {
+  addGroupMember,
+  createAuthorizationGroup,
+  grantAssetToGroup,
+  grantAssetToUser,
+} from "@opencode-ai/asset-service/authorization"
+import { AssetTransitionError } from "@opencode-ai/asset-service/lifecycle"
 import type { AssetMetadata } from "@opencode-ai/asset-service/metadata"
+import type { AssetViewer } from "@opencode-ai/asset-service/readable-sql"
 import { transitionAsset } from "@opencode-ai/asset-service/service"
 import type { SiteSkillGate } from "@opencode-ai/asset-service/site-skill-gate"
 import {
   iterationWorkspaceDirectory,
   iterationWorkspaceRelative,
+  pendingDirectory,
   publishDirectory,
 } from "@opencode-ai/asset-service/storage"
-import { migrate } from "@opencode-ai/auth/migrate"
+import { migrate, rowsOf } from "@opencode-ai/auth/migrate"
 import { startProductionDb, type ProductionDb } from "@opencode-ai/auth/test-support"
 import {
   createSiteSkillSource,
@@ -46,6 +57,13 @@ const 作者 = { userId: "u-ss-owner", department: "经侦支队" } as const
 const 同部门 = { userId: "u-ss-same", department: "经侦支队" } as const
 const 异部门 = { userId: "u-ss-other", department: "刑侦支队" } as const
 const 管理员 = { userId: "u-ss-admin", department: "科信支队" } as const
+// T012 定向授权矩阵：四位被授权用户（各一种 perm）+ 授权组成员 + 错误 resource_type 对照。
+const 定向读 = { userId: "u-ss-target-read", department: "科信支队" } as const
+const 定向写 = { userId: "u-ss-target-write", department: "科信支队" } as const
+const 定向审 = { userId: "u-ss-target-review", department: "科信支队" } as const
+const 定向管 = { userId: "u-ss-target-admin", department: "科信支队" } as const
+const 定向组员 = { userId: "u-ss-target-group", department: "科信支队" } as const
+const 定向错 = { userId: "u-ss-target-wrong", department: "科信支队" } as const
 
 const 项目 = "p-ss"
 const 资产根们: string[] = []
@@ -65,7 +83,7 @@ function 数据库(): ProductionDb["db"] {
 beforeAll(async () => {
   pg = await startProductionDb()
   await migrate(pg.db)
-  for (const user of [作者, 同部门, 异部门, 管理员]) {
+  for (const user of [作者, 同部门, 异部门, 管理员, 定向读, 定向写, 定向审, 定向管, 定向组员, 定向错]) {
     await pg.db.execute(sql`
       insert into auth.user (id, police_no, name, id_card, phone, org, dept, section, status, password_hash, created_at)
       values (${user.userId}, ${`9${user.userId}`}, ${user.userId}, 'x', 'x', '测试单位', ${user.department}, '测试科室', 0, 'h', 0)
@@ -1005,5 +1023,330 @@ describe("029 T010 · 站点技能 legacy 过渡回退（FR-022）", () => {
       if (加载.ok) expect(加载.skill.id).toBe(id)
       expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_fallback", null, id]])
     }
+  })
+})
+
+describe("029 T012 · 运行时可见性矩阵与 viewer（FR-011 / FR-015）", () => {
+  test("FR-015：global 全员、department 同部门、targeted 仅授权（read/write/review/admin）或作者；未授权统一 site_skill_not_found", async () => {
+    const root = 资产根()
+    const 全局文档 = 站点文档("site-global", "全局站点", "# 全局正文\n")
+    const 部门文档 = 站点文档("site-dept", "经侦部门站点", "# 部门正文\n")
+    const 作者定向文档 = 站点文档("site-target-owner", "作者定向站点", "# 作者定向正文\n")
+    const 读文档 = 站点文档("site-target-read", "读授权站点", "# 读授权正文\n")
+    const 写文档 = 站点文档("site-target-write", "写授权站点", "# 写授权正文\n")
+    const 审文档 = 站点文档("site-target-review", "审授权站点", "# 审授权正文\n")
+    const 管文档 = 站点文档("site-target-admin", "管授权站点", "# 管授权正文\n")
+
+    await 建资产(root, 元数据({ id: "asset-global", siteId: "site-global", status: "published" }), 全局文档)
+    await 建资产(
+      root,
+      元数据({ id: "asset-dept", siteId: "site-dept", status: "published", visibility: "department", department: "经侦支队" }),
+      部门文档,
+    )
+    // 所有定向资产的 department 故意写成「经侦支队」：同部门不收定向档的读权，只看授权行 / 作者。
+    await 建资产(
+      root,
+      元数据({ id: "asset-target-owner", siteId: "site-target-owner", status: "published", visibility: "targeted", department: "经侦支队" }),
+      作者定向文档,
+    )
+    await 建资产(
+      root,
+      元数据({ id: "asset-target-read", siteId: "site-target-read", status: "published", visibility: "targeted", department: "经侦支队" }),
+      读文档,
+    )
+    await 建资产(
+      root,
+      元数据({ id: "asset-target-write", siteId: "site-target-write", status: "published", visibility: "targeted", department: "经侦支队" }),
+      写文档,
+    )
+    await 建资产(
+      root,
+      元数据({ id: "asset-target-review", siteId: "site-target-review", status: "published", visibility: "targeted", department: "经侦支队" }),
+      审文档,
+    )
+    await 建资产(
+      root,
+      元数据({ id: "asset-target-admin", siteId: "site-target-admin", status: "published", visibility: "targeted", department: "经侦支队" }),
+      管文档,
+    )
+
+    // 四个 perm 全部经生产授权写入函数落实（与 governance 发布写入同一路径）。
+    await grantAssetToUser(数据库(), { userId: 定向读.userId, assetId: "asset-target-read", perm: "read" })
+    await grantAssetToUser(数据库(), { userId: 定向写.userId, assetId: "asset-target-write", perm: "write" })
+    await grantAssetToUser(数据库(), { userId: 定向审.userId, assetId: "asset-target-review", perm: "review" })
+    await grantAssetToUser(数据库(), { userId: 定向管.userId, assetId: "asset-target-admin", perm: "admin" })
+
+    const source = 来源(root)
+
+    const 列出 = async (viewer: AssetViewer) => {
+      const result = await source.listSystems(viewer)
+      expect(result.ok).toBe(true)
+      return result.ok ? result.systems.map((item) => item.id) : []
+    }
+
+    // 作者：自己的定向资产即使没有任何授权行也可列可读可加载（owner 分支）。
+    expect(await 列出(作者)).toEqual([
+      "site-dept",
+      "site-global",
+      "site-target-admin",
+      "site-target-owner",
+      "site-target-read",
+      "site-target-review",
+      "site-target-write",
+    ])
+    const 作者读取 = await source.getSiteSkill(作者, "site-target-owner")
+    expect(作者读取.ok).toBe(true)
+    if (作者读取.ok) {
+      expect(作者读取.system).toBe("site-target-owner")
+      expect(作者读取.content).toBe(作者定向文档)
+    }
+    const 作者加载 = await source.loadSiteSkillDocument(作者, "site-target-owner")
+    expect(作者加载.ok).toBe(true)
+    if (作者加载.ok) expect(作者加载.skill.name).toBe("作者定向站点")
+
+    // 同部门：只看到 global + department；定向档即便同部门、无授权行也不可见。
+    expect(await 列出(同部门)).toEqual(["site-dept", "site-global"])
+    const 同部门读定向 = await source.getSiteSkill(同部门, "site-target-owner")
+    expect(同部门读定向.ok).toBe(false)
+    if (!同部门读定向.ok) {
+      expect(同部门读定向.code).toBe("site_skill_not_found")
+      expect(同部门读定向.message).toBe("未找到系统站点技能：site-target-owner")
+    }
+    const 同部门加载定向 = await source.loadSiteSkillDocument(同部门, "site-target-owner")
+    expect(同部门加载定向.ok).toBe(false)
+    if (!同部门加载定向.ok) expect(同部门加载定向.code).toBe("site_skill_not_found")
+
+    // 异部门：只看到 global；同部门可读的资产对它不可见，错误形状与「真不存在」一致。
+    expect(await 列出(异部门)).toEqual(["site-global"])
+    expect((await source.getSiteSkill(异部门, "site-global")).ok).toBe(true)
+    const 异部门读部门 = await source.getSiteSkill(异部门, "site-dept")
+    expect(异部门读部门.ok).toBe(false)
+    if (!异部门读部门.ok) {
+      expect(异部门读部门.code).toBe("site_skill_not_found")
+      expect(异部门读部门.message).toBe("未找到系统站点技能：site-dept")
+    }
+
+    // 四种 perm 的授权用户各自看到 global + 自己被授权的那一条。
+    const 授权矩阵 = [
+      [定向读, "site-target-read", 读文档],
+      [定向写, "site-target-write", 写文档],
+      [定向审, "site-target-review", 审文档],
+      [定向管, "site-target-admin", 管文档],
+    ] as const
+    for (const [viewer, siteId, 原文] of 授权矩阵) {
+      expect(await 列出(viewer)).toEqual(["site-global", siteId])
+      const 读取 = await source.getSiteSkill(viewer, siteId)
+      expect(读取.ok).toBe(true)
+      if (读取.ok) {
+        expect(读取.system).toBe(siteId)
+        expect(读取.content).toBe(原文)
+      }
+      const 加载 = await source.loadSiteSkillDocument(viewer, siteId)
+      expect(加载.ok).toBe(true)
+      if (加载.ok) expect(加载.skill.id).toBe(siteId)
+    }
+
+    // 未授权 / 不存在的响应形状完全同构：同为 site_skill_not_found，不带资产存在性信息。
+    const 未授权 = await source.getSiteSkill(定向读, "site-target-write")
+    const 真不存在 = await source.getSiteSkill(定向读, "site-target-ghost")
+    expect(未授权.ok).toBe(false)
+    expect(真不存在.ok).toBe(false)
+    if (!未授权.ok && !真不存在.ok) {
+      expect(未授权.code).toBe("site_skill_not_found")
+      expect(真不存在.code).toBe("site_skill_not_found")
+      expect(未授权.message).toBe("未找到系统站点技能：site-target-write")
+      expect(真不存在.message).toBe("未找到系统站点技能：site-target-ghost")
+      expect(Object.keys(未授权).sort()).toEqual(Object.keys(真不存在).sort())
+    }
+    for (const [viewer, hidden] of [
+      [管理员, "site-target-read"],
+      [定向写, "site-target-read"],
+      [定向读, "site-target-write"],
+    ] as const) {
+      const result = await source.getSiteSkill(viewer, hidden)
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.code).toBe("site_skill_not_found")
+        expect(result.message).toBe(`未找到系统站点技能：${hidden}`)
+      }
+      const loaded = await source.loadSiteSkillDocument(viewer, hidden)
+      expect(loaded.ok).toBe(false)
+      if (!loaded.ok) expect(loaded.code).toBe("site_skill_not_found")
+    }
+  })
+
+  test("FR-015：targeted 授权组生效；resource_type 不等 / 角色未挂成员不生效；未授权不回落同 id 旧文件", async () => {
+    const assetRoot = 资产根()
+    const 组文档 = 站点文档("site-group", "组授权资产版", "# 资产组正文\n")
+    await 建资产(
+      assetRoot,
+      元数据({ id: "asset-group", siteId: "site-group", status: "published", visibility: "targeted", department: "经侦支队" }),
+      组文档,
+    )
+    await 建资产(
+      assetRoot,
+      元数据({ id: "asset-wrong-type", siteId: "site-wrong-type", status: "published", visibility: "targeted", department: "经侦支队" }),
+      站点文档("site-wrong-type", "错误资源类型站点"),
+    )
+    await 建资产(
+      assetRoot,
+      元数据({ id: "asset-orphan-role", siteId: "site-orphan-role", status: "published", visibility: "targeted", department: "经侦支队" }),
+      站点文档("site-orphan-role", "孤儿角色站点"),
+    )
+
+    await createAuthorizationGroup(数据库(), { id: "grp-ss-target", name: "站点定向组" })
+    await addGroupMember(数据库(), { groupId: "grp-ss-target", userId: 定向组员.userId })
+    await grantAssetToGroup(数据库(), { groupId: "grp-ss-target", assetId: "asset-group", perm: "read" })
+
+    // 错误 resource_type：授权行真实存在且用户是真成员，但类型写成了普通 skill。
+    await 数据库().execute(sql`insert into auth.role (id, name) values ('role-ss-wrong-type', '错误类型角色')`)
+    await 数据库().execute(sql`
+      insert into auth.user_role (user_id, role_id) values (${定向错.userId}, 'role-ss-wrong-type')
+    `)
+    await 数据库().execute(sql`
+      insert into auth.role_resource (role_id, resource_type, resource_id, perm)
+      values ('role-ss-wrong-type', 'skill', 'asset-wrong-type', 'read')
+    `)
+    // 角色未挂成员：role_resource 类型正确、资产正确，但 user_role 没有这一行。
+    await 数据库().execute(sql`insert into auth.role (id, name) values ('role-ss-orphan', '孤儿授权角色')`)
+    await 数据库().execute(sql`
+      insert into auth.role_resource (role_id, resource_type, resource_id, perm)
+      values ('role-ss-orphan', 'site_skill', 'asset-orphan-role', 'read')
+    `)
+
+    const 夹具落库 = rowsOf(
+      await 数据库().execute(sql`
+        select role_id, resource_type, resource_id from auth.role_resource
+         where role_id in ('role-ss-wrong-type', 'role-ss-orphan') order by role_id
+      `),
+    ).map((row) => [row.role_id, row.resource_type, row.resource_id])
+    expect(夹具落库).toEqual([
+      ["role-ss-orphan", "site_skill", "asset-orphan-role"],
+      ["role-ss-wrong-type", "skill", "asset-wrong-type"],
+    ])
+
+    // 同 id 旧文件同时存在：未授权者看不到资产，也绝不能回落旧文件（不泄露资产存在性）。
+    const legacyRoot = 旧文件根({
+      "site-group": 站点文档("site-group", "旧文件组站点", "# 旧文件组正文\n"),
+      "site-wrong-type": 站点文档("site-wrong-type", "旧文件错误类型", "# 旧文件错误正文\n"),
+      "site-orphan-role": 站点文档("site-orphan-role", "旧文件孤儿角色", "# 旧文件孤儿正文\n"),
+    })
+    const 收集 = 收集告警()
+    const source = 回退来源(assetRoot, legacyRoot, { log: 收集.log })
+
+    const 组员列表 = await source.listSystems(定向组员)
+    expect(组员列表.ok).toBe(true)
+    if (组员列表.ok) expect(组员列表.systems).toEqual([{ id: "site-group", name: "组授权资产版" }])
+    const 组员读取 = await source.getSiteSkill(定向组员, "site-group")
+    expect(组员读取.ok).toBe(true)
+    if (组员读取.ok) expect(组员读取.content).toBe(组文档)
+    const 组员加载 = await source.loadSiteSkillDocument(定向组员, "site-group")
+    expect(组员加载.ok).toBe(true)
+    if (组员加载.ok) expect(组员加载.skill.name).toBe("组授权资产版")
+
+    // 错误 resource_type 与孤儿角色都不命中；资产库记录阻断旧文件 ⇒ 列表空、读取统一未找到。
+    const 错列表 = await source.listSystems(定向错)
+    expect(错列表.ok).toBe(true)
+    if (错列表.ok) expect(错列表.systems).toEqual([])
+    for (const id of ["site-wrong-type", "site-orphan-role", "site-group"] as const) {
+      const 读取 = await source.getSiteSkill(定向错, id)
+      expect(读取.ok).toBe(false)
+      if (!读取.ok) {
+        expect(读取.code).toBe("site_skill_not_found")
+        expect(读取.message).toBe(`未找到系统站点技能：${id}`)
+      }
+      const 加载 = await source.loadSiteSkillDocument(定向错, id)
+      expect(加载.ok).toBe(false)
+      if (!加载.ok) expect(加载.code).toBe("site_skill_not_found")
+    }
+
+    const 管理员列表 = await source.listSystems(管理员)
+    expect(管理员列表.ok).toBe(true)
+    if (管理员列表.ok) expect(管理员列表.systems).toEqual([])
+
+    // 任何不可见资产都不得经 legacy 旧文件「复活」。
+    expect(收集.warnings.filter((warning) => warning.code === "site_skill_legacy_fallback")).toEqual([])
+  })
+
+  test("FR-011：personal 站点技能不可发布；运行时不存在（列表不出现、非作者统一未找到、不回落旧文件）", async () => {
+    const assetRoot = 资产根()
+    const 全局文档 = 站点文档("site-global", "全局站点", "# 全局正文\n")
+    await 建资产(assetRoot, 元数据({ id: "asset-global", siteId: "site-global", status: "published" }), 全局文档)
+    // 站点技能不可发布 personal；直接种库模拟历史脏数据（绕过发布入口）。
+    await 建资产(
+      assetRoot,
+      元数据({
+        id: "asset-personal",
+        siteId: "site-personal",
+        status: "published",
+        visibility: "personal",
+        department: "",
+      }),
+    )
+
+    // ① 发布入口拒绝 personal（FR-011 前半）：状态与 pending 文件都不动。
+    const pendingRoot = 资产根()
+    const pendingId = "asset-personal-publish"
+    const personalSiteId = "site-personal-publish"
+    await 建资产(
+      pendingRoot,
+      元数据({ id: pendingId, siteId: personalSiteId, status: "pending_tech", visibility: "personal", department: "" }),
+    )
+    const pendingDir = pendingDirectory(pendingRoot, pendingId)
+    mkdirSync(pendingDir, { recursive: true })
+    writeFileSync(join(pendingDir, "SKILL.md"), 站点文档(personalSiteId, "个人待发布"), "utf8")
+
+    let 发布错误: unknown
+    try {
+      await transitionAsset({
+        db: 数据库(),
+        root: pendingRoot,
+        assetId: pendingId,
+        action: "publish_tech",
+        viewer: 管理员,
+        grants: [{ resourceType: "site_skill", resourceId: pendingId, perm: "admin" }],
+        visibility: "personal",
+        siteSkillGate: 过闸(personalSiteId),
+        now: 4_000,
+      })
+    } catch (error) {
+      发布错误 = error
+    }
+    expect(发布错误 instanceof AssetTransitionError ? 发布错误.code : undefined).toBe("personal_asset_not_shared")
+    const pendingRow = rowsOf(await 数据库().execute(sql`select status from auth.asset where id = ${pendingId}`))[0]
+    expect(pendingRow?.status).toBe("pending_tech")
+    expect(rowsOf(await 数据库().execute(sql`select 1 from auth.asset where id = ${pendingId} and status = 'published'`))).toEqual([])
+
+    // ② 运行时：同 id 旧文件也在，personal 资产不得出现在列表，非作者统一 site_skill_not_found。
+    const legacyRoot = 旧文件根({
+      "site-personal": 站点文档("site-personal", "旧文件个人站点", "# 旧文件个人正文\n"),
+    })
+    const 收集 = 收集告警()
+    const source = 回退来源(assetRoot, legacyRoot, { log: 收集.log })
+
+    for (const viewer of [作者, 同部门, 异部门] as const) {
+      const 列表 = await source.listSystems(viewer)
+      expect(列表.ok).toBe(true)
+      if (列表.ok) expect(列表.systems).toEqual([{ id: "site-global", name: "全局站点" }])
+    }
+    for (const viewer of [同部门, 异部门] as const) {
+      const 读取 = await source.getSiteSkill(viewer, "site-personal")
+      expect(读取.ok).toBe(false)
+      if (!读取.ok) {
+        expect(读取.code).toBe("site_skill_not_found")
+        expect(读取.message).toBe("未找到系统站点技能：site-personal")
+      }
+      const 加载 = await source.loadSiteSkillDocument(viewer, "site-personal")
+      expect(加载.ok).toBe(false)
+      if (!加载.ok) expect(加载.code).toBe("site_skill_not_found")
+    }
+    // 作者作为 owner 走 readableAssetCondition 的 owner 分支，但 personal 不可发布 ⇒ 记录不合法隔离，不回正文、不回落旧文件。
+    const 作者读取 = await source.getSiteSkill(作者, "site-personal")
+    expect(作者读取.ok).toBe(false)
+    if (!作者读取.ok) {
+      expect(作者读取.code).toBe("site_skill_invalid")
+      expect(作者读取.message).toBe("站点技能资产记录不合法")
+    }
+    expect(收集.warnings.filter((warning) => warning.code === "site_skill_legacy_fallback")).toEqual([])
   })
 })

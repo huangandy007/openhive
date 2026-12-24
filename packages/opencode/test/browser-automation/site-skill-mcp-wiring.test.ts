@@ -1,7 +1,7 @@
 /**
- * 029 T011 · 浏览器 MCP 与中继接线（FR-012 / FR-013 / FR-014 / FR-016 / FR-018）。
+ * 029 T011/T012 · 浏览器 MCP 与中继接线、运行时可见性矩阵（FR-011 / FR-012 / FR-013 / FR-014 / FR-015 / FR-016 / FR-018）。
  *
- * 钉住五件事（PGlite + 临时资产根 + 真 MCP 握手 / 真 loopback HTTP）：
+ * 钉住六件事（PGlite + 临时资产根 + 真 MCP 握手 / 真 loopback HTTP）：
  * 1. FR-012/FR-013：`list_systems` / `get_site_skill` 经注入的 `SiteSkillSource` 解析，
  *    只返回当前用户可读的 published/iterating 站点技能；不可见 / 下线 / 非发布统一「未找到」；
  * 2. FR-014：`list_systems` / `get_site_skill` / 派发 `_site_skill` 共用同一 resolver 与
@@ -11,7 +11,9 @@
  * 4. FR-018：`list_systems` / `get_site_skill` 本地只读不要求在线/配对；派发仍按
  *    `not_paired` → `bridge_offline` 的既有顺序处理；
  * 5. 未注入 `siteSkills` 时保持 legacy 文件读取（兼容 028）；身份/会话门在技能读取之前；
- *    `createLayer` 用 `OpenhivePg` 惰性构造生产 resolver 并按 `auth.user.dept` 构造 viewer。
+ *    `createLayer` 用 `OpenhivePg` 惰性构造生产 resolver 并按 `auth.user.dept` 构造 viewer；
+ * 6. FR-011/FR-015（T012）：targeted 授权（read/write/review/admin 与作者）在 list/get/派发三处
+ *    使用同一可见集合；未授权统一 `site_skill_not_found`；personal 脏行运行时不可列/读/派发。
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
@@ -23,6 +25,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { sql } from "drizzle-orm"
 import { insertAsset } from "@opencode-ai/asset-service/asset"
+import { grantAssetToUser } from "@opencode-ai/asset-service/authorization"
 import type { AssetMetadata } from "@opencode-ai/asset-service/metadata"
 import type { AssetViewer } from "@opencode-ai/asset-service/readable-sql"
 import { publishDirectory } from "@opencode-ai/asset-service/storage"
@@ -56,6 +59,8 @@ const USER_A = "u-wire-a"
 const USER_B = "u-wire-b"
 /** 夹具资产作者：刻意不是 A/B，避免「作者恒可读」掩盖部门可见性。 */
 const OWNER = "u-wire-owner"
+/** 部门资产的作者（不是 T012 任何被观察读者），避免 owner 分支盖过部门判定。 */
+const OTHER_OWNER = "u-wire-owner-other"
 const DEPT_A = "经侦支队"
 const DEPT_B = "刑侦支队"
 const PROJECT = "project-1"
@@ -84,6 +89,7 @@ beforeAll(async () => {
     [USER_A, DEPT_A],
     [USER_B, DEPT_B],
     [OWNER, "科信支队"],
+    [OTHER_OWNER, "科信支队"],
   ] as const) {
     await pg.db.execute(sql`
       insert into auth.user (id, police_no, name, id_card, phone, org, dept, section, status, password_hash, created_at)
@@ -93,6 +99,9 @@ beforeAll(async () => {
 })
 
 beforeEach(async () => {
+  await db().execute(sql`delete from auth.role_resource`)
+  await db().execute(sql`delete from auth.user_role`)
+  await db().execute(sql`delete from auth.role`)
   await db().execute(sql`delete from auth.asset`)
 })
 
@@ -973,6 +982,19 @@ describe("029 T011 · 中继 HTTP 与生产层接线", () => {
       }),
       siteDoc("site-layer-xz", "层刑侦站点"),
     )
+    // T012：targeted 授权走生产 viewer / resolver / 派发全链路（department 设为 A 的部门，证明同部门不自动放行）。
+    await buildAsset(
+      root,
+      meta({
+        id: "asset-layer-targeted",
+        siteId: "site-layer-targeted",
+        status: "published",
+        visibility: "targeted",
+        department: DEPT_A,
+      }),
+      siteDoc("site-layer-targeted", "层定向站点"),
+    )
+    await grantAssetToUser(db(), { userId: USER_A, assetId: "asset-layer-targeted", perm: "read" })
 
     const hub = new BrowserHub({ authTimeoutMs: 1000, heartbeatTimeoutMs: 30_000, lastSeenWriteIntervalMs: 0 })
     const bridge = await attachBridge(hub, USER_A)
@@ -1008,6 +1030,7 @@ describe("029 T011 · 中继 HTTP 与生产层接线", () => {
           systems: [
             { id: "site-layer-global", name: "层全局站点" },
             { id: "site-layer-jz", name: "层经侦站点" },
+            { id: "site-layer-targeted", name: "层定向站点" },
           ],
         })
         expect(pgCalls).toBeGreaterThan(0)
@@ -1025,19 +1048,31 @@ describe("029 T011 · 中继 HTTP 与生产层接线", () => {
         const hidden = await callTool(client, "get_site_skill", { system: "site-layer-jz" }, metaFor(USER_B))
         expect(hidden.isError).toBe(true)
         expect(hidden.body).toMatchObject({ ok: false, code: "site_skill_not_found" })
+        const hiddenTargeted = await callTool(
+          client,
+          "get_site_skill",
+          { system: "site-layer-targeted" },
+          metaFor(USER_B),
+        )
+        expect(hiddenTargeted.isError).toBe(true)
+        expect(hiddenTargeted.body).toEqual({
+          ok: false,
+          code: "site_skill_not_found",
+          message: "未找到系统站点技能：site-layer-targeted",
+        })
 
-        const pending = callTool(client, "open_page", { system: "site-layer-jz" }, metaFor(USER_A))
+        const pending = callTool(client, "open_page", { system: "site-layer-targeted" }, metaFor(USER_A))
         await waitFor(() => bridge.transport.calls().length === 1, "生产层 open_page 未到达桥")
         const call = bridge.transport.calls()[0]
         expect(skillOf(call).entry_urls).toEqual([
-          "https://site-layer-jz.example.test/records",
+          "https://site-layer-targeted.example.test/records",
         ])
         bridge.session.receive(
           JSON.stringify({
             type: "result",
             requestId: call.requestId,
             ok: true,
-            data: openPageData("https://site-layer-jz.example.test/records", "层经侦站点"),
+            data: openPageData("https://site-layer-targeted.example.test/records", "层定向站点"),
           }),
         )
         const reply = await pending
@@ -1067,5 +1102,290 @@ describe("029 T011 · 中继 HTTP 与生产层接线", () => {
       hub.closeAll()
     }
     expect(writes).toHaveLength(2)
+  })
+})
+
+describe("029 T012 · 运行时可见性矩阵（FR-011 / FR-015）", () => {
+  test("FR-015 targeted：list_systems / get_site_skill / dispatchedSiteSkill 使用同一可见集合（授权 read/write/review/admin 与作者可读，未授权同形未找到且不派发）", async () => {
+    const root = newAssetRoot()
+    const env = envFor(root)
+    const 文档 = new Map<string, string>()
+    const 建定向 = async (siteId: string, name: string): Promise<string> => {
+      const content = siteDoc(siteId, name, `# ${name}正文\n`, `https://${siteId}.example.test/records`)
+      文档.set(siteId, content)
+      const assetId = `asset-${siteId}`
+      await buildAsset(
+        root,
+        meta({
+          id: assetId,
+          siteId,
+          status: "published",
+          visibility: "targeted",
+          department: DEPT_A,
+        }),
+        content,
+      )
+      return assetId
+    }
+
+    const globalContent = siteDoc("site-global", "全局站点", "# 全局正文\n", "https://site-global.example.test/records")
+    文档.set("site-global", globalContent)
+    await buildAsset(
+      root,
+      meta({ id: "asset-global", siteId: "site-global", status: "published" }),
+      globalContent,
+    )
+    const deptContent = siteDoc("site-dept-a", "经侦部门站点", "# 部门正文\n", "https://site-dept-a.example.test/records")
+    文档.set("site-dept-a", deptContent)
+    await buildAsset(
+      root,
+      meta({
+        id: "asset-dept-a",
+        siteId: "site-dept-a",
+        status: "published",
+        visibility: "department",
+        department: DEPT_A,
+        ownerId: OTHER_OWNER,
+        ownerName: OTHER_OWNER,
+      }),
+      deptContent,
+    )
+
+    const 读资产 = await 建定向("site-target-read", "读授权站点")
+    const 写资产 = await 建定向("site-target-write", "写授权站点")
+    const 审资产 = await 建定向("site-target-review", "审授权站点")
+    const 管资产 = await 建定向("site-target-admin", "管授权站点")
+    // 作者本人的定向资产：department 与 USER_A 相同，但没有授权行 ⇒ 同部门不得白拿读权。
+    await 建定向("site-target-owner", "作者定向站点")
+
+    await grantAssetToUser(db(), { userId: USER_A, assetId: 读资产, perm: "read" })
+    await grantAssetToUser(db(), { userId: USER_A, assetId: 写资产, perm: "write" })
+    await grantAssetToUser(db(), { userId: USER_A, assetId: 审资产, perm: "review" })
+    await grantAssetToUser(db(), { userId: USER_A, assetId: 管资产, perm: "admin" })
+
+    const source = sourceFor(root, env, collectWarnings().log)
+    const visibleForA = [
+      "site-dept-a",
+      "site-global",
+      "site-target-admin",
+      "site-target-read",
+      "site-target-review",
+      "site-target-write",
+    ]
+
+    // ── 授权用户 A：四个 perm 都放行，列表 / 读取 / 派发完全一致 ──
+    const hA = await startHarness({ env, deps: { siteSkills: source, siteSkillViewer: viewerFromDb } })
+    const listA = await callTool(hA.client, "list_systems", {}, metaFor(USER_A))
+    expect(listA.isError).toBe(false)
+    expect(listA.body).toEqual({
+      ok: true,
+      systems: [
+        { id: "site-dept-a", name: "经侦部门站点" },
+        { id: "site-global", name: "全局站点" },
+        { id: "site-target-admin", name: "管授权站点" },
+        { id: "site-target-read", name: "读授权站点" },
+        { id: "site-target-review", name: "审授权站点" },
+        { id: "site-target-write", name: "写授权站点" },
+      ],
+    })
+    for (const siteId of visibleForA) {
+      const got = await callTool(hA.client, "get_site_skill", { system: siteId }, metaFor(USER_A))
+      expect(got.isError).toBe(false)
+      expect(got.body).toEqual({ ok: true, system: siteId, content: 文档.get(siteId) })
+    }
+
+    const 读派发 = await callAndRespond(
+      hA,
+      "open_page",
+      { system: "site-target-read" },
+      openPageData("https://site-target-read.example.test/records", "读授权站点"),
+      metaFor(USER_A),
+    )
+    expect(读派发.reply.isError).toBe(false)
+    expect(skillOf(读派发.call).entry_urls).toEqual(["https://site-target-read.example.test/records"])
+    expect(Object.keys(skillOf(读派发.call)).sort()).toEqual([
+      "auth_signals",
+      "entry_urls",
+      "forbidden",
+      "page_fingerprint",
+      "writes",
+    ])
+
+    const 写派发 = await callAndRespond(
+      hA,
+      "submit_form",
+      {
+        system: "site-target-admin",
+        object: "表单：新增记录",
+        operation: "create",
+        target: "form.record",
+        changes: [],
+        basis: "用户提供的记录",
+        snapshotId: null,
+      },
+      { ok: true, verification: { status: "ok", evidence: "列表出现新行", snapshotId: "snap_after" } },
+      metaFor(USER_A),
+    )
+    expect(写派发.reply.isError).toBe(false)
+    expect(skillOf(写派发.call).entry_urls).toEqual(["https://site-target-admin.example.test/records"])
+
+    // 同部门无授权：读取统一 site_skill_not_found（与真不存在同形），派发不带 _site_skill 且继续成功。
+    const 拒绝 = await callTool(hA.client, "get_site_skill", { system: "site-target-owner" }, metaFor(USER_A))
+    const 不存在 = await callTool(hA.client, "get_site_skill", { system: "site-target-ghost" }, metaFor(USER_A))
+    expect(拒绝.isError).toBe(true)
+    expect(不存在.isError).toBe(true)
+    expect(拒绝.body).toEqual({
+      ok: false,
+      code: "site_skill_not_found",
+      message: "未找到系统站点技能：site-target-owner",
+    })
+    expect(不存在.body).toEqual({
+      ok: false,
+      code: "site_skill_not_found",
+      message: "未找到系统站点技能：site-target-ghost",
+    })
+    expect(Object.keys(拒绝.body).sort()).toEqual(Object.keys(不存在.body).sort())
+    expect(拒绝.text).not.toContain("作者定向")
+    expect(拒绝.text).not.toContain("asset-site-target-owner")
+    expect(拒绝.text).not.toContain(DEPT_A)
+
+    const 拒绝派发 = await callAndRespond(
+      hA,
+      "open_page",
+      { system: "site-target-owner" },
+      openPageData("https://site-target-owner.example.test/records", "作者定向站点"),
+      metaFor(USER_A),
+    )
+    expect(拒绝派发.reply.isError).toBe(false)
+    expect(拒绝派发.call.args).toEqual({ system: "site-target-owner" })
+    const 拒绝写发布 = await callAndRespond(
+      hA,
+      "submit_form",
+      {
+        system: "site-target-owner",
+        object: "表单：新增记录",
+        operation: "create",
+        target: "form.record",
+        changes: [],
+        basis: "用户提供的记录",
+        snapshotId: null,
+      },
+      { ok: true, verification: { status: "ok", evidence: "列表出现新行", snapshotId: "snap_after" } },
+      metaFor(USER_A),
+    )
+    expect(拒绝写发布.reply.isError).toBe(false)
+    expect(拒绝写发布.call.args).not.toHaveProperty("_site_skill")
+
+    // ── 未授权用户 B：只剩 global；所有定向/部门都同形未找到，派发也不带技能 ──
+    const hB = await startHarness({ online: USER_B, env, deps: { siteSkills: source, siteSkillViewer: viewerFromDb } })
+    const listB = await callTool(hB.client, "list_systems", {}, metaFor(USER_B))
+    expect(listB.body).toEqual({ ok: true, systems: [{ id: "site-global", name: "全局站点" }] })
+    for (const siteId of ["site-target-read", "site-target-admin", "site-dept-a", "site-target-owner"] as const) {
+      const hidden = await callTool(hB.client, "get_site_skill", { system: siteId }, metaFor(USER_B))
+      expect(hidden.isError).toBe(true)
+      expect(hidden.body).toEqual({
+        ok: false,
+        code: "site_skill_not_found",
+        message: `未找到系统站点技能：${siteId}`,
+      })
+    }
+    const B派发 = await callAndRespond(
+      hB,
+      "open_page",
+      { system: "site-target-read" },
+      openPageData("https://site-target-read.example.test/records", "读授权站点"),
+      metaFor(USER_B),
+    )
+    expect(B派发.reply.isError).toBe(false)
+    expect(B派发.call.args).toEqual({ system: "site-target-read" })
+
+    // ── 作者本人：定向资产无需授权行即可列 / 读 / 派发（owner 分支）──
+    const hOwner = await startHarness({ online: OWNER, env, deps: { siteSkills: source, siteSkillViewer: viewerFromDb } })
+    const listOwner = await callTool(hOwner.client, "list_systems", {}, metaFor(OWNER))
+    expect(listOwner.body).toEqual({
+      ok: true,
+      systems: [
+        { id: "site-global", name: "全局站点" },
+        { id: "site-target-admin", name: "管授权站点" },
+        { id: "site-target-owner", name: "作者定向站点" },
+        { id: "site-target-read", name: "读授权站点" },
+        { id: "site-target-review", name: "审授权站点" },
+        { id: "site-target-write", name: "写授权站点" },
+      ],
+    })
+    const ownerGet = await callTool(hOwner.client, "get_site_skill", { system: "site-target-owner" }, metaFor(OWNER))
+    expect(ownerGet.isError).toBe(false)
+    expect(ownerGet.body).toEqual({ ok: true, system: "site-target-owner", content: 文档.get("site-target-owner") })
+    const owner派发 = await callAndRespond(
+      hOwner,
+      "open_page",
+      { system: "site-target-owner" },
+      openPageData("https://site-target-owner.example.test/records", "作者定向站点"),
+      metaFor(OWNER),
+    )
+    expect(owner派发.reply.isError).toBe(false)
+    expect(skillOf(owner派发.call).entry_urls).toEqual(["https://site-target-owner.example.test/records"])
+  })
+
+  test("FR-011 personal 站点技能运行时不可列、不可读、不派发（脏数据隔离）", async () => {
+    const root = newAssetRoot()
+    const env = envFor(root)
+    await buildAsset(
+      root,
+      meta({
+        id: "asset-personal-mcp",
+        siteId: "site-personal-mcp",
+        status: "published",
+        visibility: "personal",
+        department: "",
+      }),
+    )
+    const source = sourceFor(root, env, collectWarnings().log)
+
+    // 非作者：列表空、读取统一未找到、派发继续但不带 _site_skill。
+    const hA = await startHarness({ env, deps: { siteSkills: source, siteSkillViewer: viewerFromDb } })
+    expect((await callTool(hA.client, "list_systems", {}, metaFor(USER_A))).body).toEqual({
+      ok: true,
+      systems: [],
+    })
+    const hidden = await callTool(hA.client, "get_site_skill", { system: "site-personal-mcp" }, metaFor(USER_A))
+    expect(hidden.isError).toBe(true)
+    expect(hidden.body).toEqual({
+      ok: false,
+      code: "site_skill_not_found",
+      message: "未找到系统站点技能：site-personal-mcp",
+    })
+    const 派发A = await callAndRespond(
+      hA,
+      "open_page",
+      { system: "site-personal-mcp" },
+      openPageData("https://site-personal-mcp.example.test/records", "个人站点"),
+      metaFor(USER_A),
+    )
+    expect(派发A.reply.isError).toBe(false)
+    expect(派发A.call.args).toEqual({ system: "site-personal-mcp" })
+
+    // 作者（owner）：行被 readableAssetCondition 选中，但 personal 不可发布 ⇒ 记录不合法隔离，不回正文、不派发。
+    const hOwner = await startHarness({ online: OWNER, env, deps: { siteSkills: source, siteSkillViewer: viewerFromDb } })
+    expect((await callTool(hOwner.client, "list_systems", {}, metaFor(OWNER))).body).toEqual({
+      ok: true,
+      systems: [],
+    })
+    const ownerGet = await callTool(hOwner.client, "get_site_skill", { system: "site-personal-mcp" }, metaFor(OWNER))
+    expect(ownerGet.isError).toBe(true)
+    expect(ownerGet.body).toEqual({
+      ok: false,
+      code: "site_skill_invalid",
+      message: "站点技能资产记录不合法",
+    })
+    const owner派发 = await callAndRespond(
+      hOwner,
+      "open_page",
+      { system: "site-personal-mcp" },
+      openPageData("https://site-personal-mcp.example.test/records", "个人站点"),
+      metaFor(OWNER),
+    )
+    expect(owner派发.reply.isError).toBe(false)
+    expect(owner派发.call.args).toEqual({ system: "site-personal-mcp" })
   })
 })

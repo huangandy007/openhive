@@ -5,7 +5,8 @@ import { join, resolve } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import { READ_FILL_TOOLS, isWriteTool } from "@opencode-ai/auth/browser-automation"
-import { createBrowserMcpServer } from "@/server/openhive/browser-mcp-server"
+import type { AssetViewer } from "@opencode-ai/asset-service/readable-sql"
+import { createBrowserMcpServer, type BrowserMcpDeps } from "@/server/openhive/browser-mcp-server"
 import { BrowserHub } from "@/server/openhive/browser-relay"
 import {
   SITE_SKILL_FIELDS,
@@ -17,6 +18,7 @@ import {
   parseSiteSkill,
   siteSkillsDir,
 } from "@/server/openhive/browser-site-skill"
+import type { SiteSkillSource } from "@/server/openhive/browser-site-skill-source"
 
 /**
  * 028 T013 · 系统技能与站点技能分发（FR-017 / FR-018）。
@@ -148,9 +150,12 @@ afterEach(async () => {
   }
 })
 
-async function startHarness(env: Record<string, string | undefined> = MAIN_ENV): Promise<Harness> {
+async function startHarness(
+  env: Record<string, string | undefined> = MAIN_ENV,
+  deps: Partial<BrowserMcpDeps> = {},
+): Promise<Harness> {
   const hub = new BrowserHub({ authTimeoutMs: 1000, heartbeatTimeoutMs: 30_000, lastSeenWriteIntervalMs: 0 })
-  const server = createBrowserMcpServer({ hub, workspaceRoot: WORKSPACE_ROOT, env })
+  const server = createBrowserMcpServer({ hub, workspaceRoot: WORKSPACE_ROOT, env, ...deps })
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
   await server.connect(serverSide)
   const client = new Client({ name: "site-skill-test", version: "0.0.0" })
@@ -632,5 +637,64 @@ describe("028 T013 · 仓库系统技能与试点 site skill 文件（FR-017 / F
       expect(body.includes(phrase)).toBe(true)
     }
     expect(content).not.toMatch(/xpath\s*=|css\s*=|querySelector|getElementById|\(\s*\d+\s*,\s*\d+\s*\)/i)
+  })
+})
+
+describe("029 T012 · 站点技能读者解析与可见性接线（FR-015）", () => {
+  test("FR-015 list_systems/get_site_skill 按可信 identity.userId 解析 viewer，不采信请求自带的部门字段，且两工具共用同一 viewer", async () => {
+    const seen: AssetViewer[] = []
+    const source: SiteSkillSource = {
+      async listSystems(viewer) {
+        seen.push(viewer)
+        return { ok: true, systems: [{ id: "site-by-viewer", name: `部门：${viewer.department}` }] }
+      },
+      async getSiteSkill(viewer, system) {
+        seen.push(viewer)
+        if (system !== "site-by-viewer") {
+          return { ok: false, code: "site_skill_not_found", message: `未找到系统站点技能：${String(system)}` }
+        }
+        return { ok: true, system: "site-by-viewer", content: `正文:${viewer.userId}:${viewer.department}` }
+      },
+      async loadSiteSkillDocument(viewer, system) {
+        seen.push(viewer)
+        return { ok: false, code: "site_skill_not_found", message: `未找到系统站点技能：${String(system)}` }
+      },
+    }
+    const h = await startHarness(MAIN_ENV, {
+      siteSkills: source,
+      siteSkillViewer: (userId) => ({ userId, department: "经侦支队" }),
+    })
+
+    const trusted = "user-trusted"
+    const metaWithSpoof = metaFor({
+      "openhive/user": trusted,
+      "openhive/directory": join(WORKSPACE_ROOT, trusted, PROJECT),
+      // 请求里自带部门字段：不得被当作 viewer 的部门采信。
+      "openhive/department": "刑侦支队",
+      "openhive/dept": "刑侦支队",
+    })
+    const listed = await callTool(h.client, "list_systems", {}, metaWithSpoof)
+    expect(listed.isError).toBe(false)
+    expect(listed.body).toEqual({ ok: true, systems: [{ id: "site-by-viewer", name: "部门：经侦支队" }] })
+    expect(seen[0]).toEqual({ userId: trusted, department: "经侦支队" })
+
+    const got = await callTool(h.client, "get_site_skill", { system: "site-by-viewer" }, metaWithSpoof)
+    expect(got.isError).toBe(false)
+    expect(got.body).toEqual({
+      ok: true,
+      system: "site-by-viewer",
+      content: `正文:${trusted}:经侦支队`,
+    })
+    expect(seen[1]).toEqual({ userId: trusted, department: "经侦支队" })
+
+    // 未授权/不存在仍由同一 resolver 给统一错误，MCP 层不补第二套判定。
+    const missing = await callTool(h.client, "get_site_skill", { system: "site-hidden" }, metaWithSpoof)
+    expect(missing.isError).toBe(true)
+    expect(missing.body).toEqual({
+      ok: false,
+      code: "site_skill_not_found",
+      message: "未找到系统站点技能：site-hidden",
+    })
+    expect(seen[2]).toEqual({ userId: trusted, department: "经侦支队" })
   })
 })
