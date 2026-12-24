@@ -98,3 +98,20 @@ cd packages/app && timeout 300 bun run typecheck
 5. 可见性验收：department 仅同部门可见、targeted 仅授权用户可见；普通 AI 资产中心与项目技能启用/自动送达均不出现该资产；
 6. 迁移验收：旧 `systemSkillsRoot/browser-automation/sites/pilot-system.md` 仍可被 legacy 回退读取；导入并发布同 id 资产后资产优先；关闭 `OPENHIVE_SITE_SKILL_LEGACY_FILES=0` 并移除旧文件后仍可读取资产版本；通用 `browser-automation/SKILL.md` 不受影响。
 7. 未在真栈执行的项（如真实多副本等）如实记缺口表，不以单测冒充。
+
+### 5.1 存量站点技能迁移（T016）
+
+自动化迁移验证（PGlite + 临时资产根 + 真实 HTTP 资产/治理出口 + 运行时 resolver；不触碰真实 `D:\assets`、不连远端 PG）：
+
+```bash
+cd packages/opencode && timeout 300 bun test test/browser-automation/site-skill-migration.test.ts
+```
+
+覆盖内容（`FR-022 / FR-023 / FR-024`）：
+
+- 读取仓库 `skills/browser-automation/sites/pilot-system.md`，复制进项目目录后走 `POST /openhive/assets/draft`（`type=site_skill`）→ `POST /openhive/assets/:id/submit` → 业务专家 `approve_business` → 管理员 `publish_tech`（`visibility=global`）；发布目录落 `global/site-skills/<assetId>/SKILL.md`，站点技能草稿不建普通项目 skill 链接。
+- 草稿/审核/待发布期间运行时仍回退旧文件；发布后 `listSystems` / `getSiteSkill` / `loadSiteSkillDocument` 全部切到资产发布版本，内容与旧文件原文一致，`loadSiteSkillDocument` 的 5 字段即 `_site_skill` 下发口径；同 id 旧文件冲突被记录（`site_skill_legacy_conflict`），不再记 fallback。
+- 同 id 旧文件改版后资产仍优先；关闭 `OPENHIVE_SITE_SKILL_LEGACY_FILES=0`（旧文件仍在 / 已移除两态）仍只读资产版本且不再探测旧文件。
+- 通用系统技能 `browser-automation/SKILL.md` 不列入站点技能列表、不能按站点技能 id 读取，迁移前后文件原样保留。
+
+真栈（真实部署资产根 / 远端 PG / 浏览器会话）迁移验收：**未跑**。真栈按 §5 执行时，管理员导入并发布的资产 id 以 `POST /openhive/assets/draft` 响应里的 `assetId` 为准（自动化测试每次运行随机生成，不写死）；建议按 §5 第 6 条顺序核对列表、原文、`_site_skill`、冲突告警与开关关闭后的行为，并把未执行项记入交付缺口表。
