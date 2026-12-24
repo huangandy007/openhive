@@ -68,7 +68,22 @@ export async function 材料视图(
   const rows = rowsOf(
     await db.execute(sql`
       with latest as (
-        select distinct on (path) id, path, kind, parse_status, parse_detail, probe
+        select distinct on (path) id, path, kind, parse_status,
+          -- 【保留的定制 · 同步上游时不要丢】（2026-12-24 真栈实测）：
+          -- 成功文件的大表 parse_detail 带整份 mapping（单行几 KB～几十 KB），前端「材料问题」
+          -- 只认 reason / slices。原样回包 1031 份材料有 3.75MB，每次轮询耗时 ~9s（逼近 10s 超时）；
+          -- 只取这两项后 HTTP 回包 ~510KB（原 3.75MB），轮询不再被大字段拖慢。
+          case
+            when jsonb_typeof(parse_detail) = 'object'
+            then nullif(
+              jsonb_strip_nulls(
+                jsonb_build_object('reason', parse_detail->'reason', 'slices', parse_detail->'slices')
+              ),
+              '{}'::jsonb
+            )
+            else null
+          end as parse_detail,
+          probe
           from auth.case_material
          where project_id = ${projectId}
          order by path, created_at desc, id desc

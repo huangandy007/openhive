@@ -148,11 +148,16 @@ export function 汇总全部(
   extensions: readonly string[],
 ): Map<string, 目录汇总> {
   const 汇 = new Map<string, 目录汇总>()
-  const 行表 = new Map(行们.map((row) => [row.path, row]))
+  // 文件清单来自 `/openhive/project/tree`，在 win32 上是反斜杠原始形状（`资料\甲.csv`）；
+  // 材料行的 `path` 与树节点路径是 `/` 形状。两边都先归一，否则状态匹配全部落空：
+  // 目录汇总找不到、顶部「已解析」恒为 0（真栈 2026-12-24 用户实报）。
+  const 行表 = new Map(行们.map((row) => [归一(row.path), row]))
   const 见过 = new Set<string>()
 
-  for (const path of 文件们) {
-    if (path.endsWith("/")) continue // 目录条目
+  for (const raw of 文件们) {
+    if (尾分隔符.test(raw)) continue // 目录条目（`/` 与 `\` 两种尾分隔符都认）
+    const path = 归一(raw)
+    if (path === "") continue
     if (见过.has(path)) continue
     见过.add(path)
     if (!可解析路径(path, extensions)) continue

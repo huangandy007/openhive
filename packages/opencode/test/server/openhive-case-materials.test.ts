@@ -352,7 +352,45 @@ describe("GET /openhive/case/materials", () => {
       expect(包.materials.map((item) => item.path)).not.toContain("别人/话单.xlsx")
     }))
 
+  it("detail 只回视图要的 reason / slices：大段 parse_detail 映射不进清单回包", () =>
+    Effect.gen(function* () {
+      // 解析成功的大表 parse_detail 里有整份 mapping（单行几 KB～几十 KB），前端 `材料问题`
+      // 只认 reason / slices；原样回包会让 1000 份材料的清单涨到 MB 级、拖慢每次轮询。
+      // 变异：把 SQL 的 detail 裁剪改回 `l.parse_detail` ⇒ 回包多出 mapping/翻译，这条红。
+      const 重 = yield* Effect.promise(() =>
+        种材料({
+          path: "资料/大表.xlsx",
+          status: "有问题",
+          detail: {
+            reason: "有一列没认出来",
+            slices: [{ range: "1-200", reason: "回读失败", count: 2 }],
+            翻译: { 跳过: { 缺对方账号: 720 }, 卡片数: 12 },
+            mapping: { 工作表: { Sheet1: { 列: { 1: "ownerAccount" } } } },
+          },
+        }),
+      )
+      const 无问题明细 = yield* Effect.promise(() =>
+        种材料({
+          path: "资料/已解析.xlsx",
+          status: "已解析",
+          detail: { 翻译: { 卡片数: 18 }, mapping: { 工作表: { sheet: { 列: { 1: "amount" } } } } },
+        }),
+      )
+      void 重
+      void 无问题明细
+
+      const 包 = yield* 读清单回包(yield* 发(我, `/openhive/case/materials?projectId=${项目}`))
+      const 行 = (path: string) => 包.materials.find((item) => item.path === path)
+
+      expect(行("资料/大表.xlsx")?.detail).toEqual({
+        reason: "有一列没认出来",
+        slices: [{ range: "1-200", reason: "回读失败", count: 2 }],
+      })
+      expect(行("资料/已解析.xlsx")?.detail).toBeNull()
+    }))
+
   it("排队位置按**全局**队列序算，取这份材料**最早**那条排队作业", () =>
+
     Effect.gen(function* () {
       const 甲 = yield* Effect.promise(() => 种材料({ path: "资料/甲.xlsx", status: "排队中" }))
       const 乙 = yield* Effect.promise(() => 种材料({ path: "资料/乙.xlsx", status: "排队中" }))

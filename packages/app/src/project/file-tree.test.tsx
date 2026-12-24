@@ -3347,8 +3347,8 @@ describe("FileTree 文件树（FR-005）", () => {
         { path: "资料/乙.xlsx", action: "入队" },
         { path: "资料/丙.csv", action: "入队" },
       ])
-      // 不管成与败都按服务端真实状态重拉，且**只重拉一次**。
-      expect(假.记.重拉).toBe(1)
+      // 首份成功后先重拉一次让状态先显示；跑完再按服务端真实状态重拉一次收尾。
+      expect(假.记.重拉).toBe(2)
       // S + F = N：2 + 1 = 3。
       const 失败话 = 提示文案("error")
       expect(失败话).toContain("成功 2 份；1 份未能入队")
@@ -3375,9 +3375,39 @@ describe("FileTree 文件树（FR-005）", () => {
       await 确认入库()
 
       expect(假.记.解析.length).toBe(3)
-      expect(假.记.重拉).toBe(1)
+      expect(假.记.重拉).toBe(2)
       expect(提示文案("success")).toContain("已加入解析队列（3 个文件）")
       expect(提示文案("error")).toBe("")
+      toaster.clear()
+    })
+
+    test("文件夹批量：首份成功后立刻重拉一次——还没发完，状态就先刷新", async () => {
+      // 大文件夹（847 份）串行入队要十几分钟：只在收尾 reload 的话，期间界面一直看不到状态。
+      // 首份成功就重拉一次，让状态图标先出现（队列里的轮询随后接管），收尾再重拉一次。
+      let 放行第二份!: () => void
+      const 第二份 = new Promise<void>((resolve) => (放行第二份 = resolve))
+      const 假 = 假材料状态()
+      const 状态 = {
+        ...假.状态,
+        parse: async (path: string, action: Parameters<typeof 假.状态.parse>[1]) => {
+          if (path === "资料/乙.xlsx") await 第二份
+          return 假.状态.parse(path, action)
+        },
+      }
+      const host = mount(() => <FileTree paths={["资料/甲.csv", "资料/乙.xlsx"]} caseMaterials={状态} />)
+
+      右键(行按路径(host, "资料"))
+      await 歇一拍()
+      await 开子菜单()
+      await 确认入库()
+      await 等到(() => 假.记.解析.length === 1)
+
+      // 第二份还没发完（仍卡在 第二份），首份成功后已经重拉过一次。
+      expect(假.记.重拉).toBe(1)
+
+      放行第二份()
+      await 等到(() => 假.记.解析.length === 2 && 假.记.重拉 === 2)
+      expect(假.记.重拉).toBe(2)
       toaster.clear()
     })
 
@@ -3590,7 +3620,8 @@ describe("FileTree 文件树（FR-005）", () => {
         { path: "资料/b.xlsx", action: "入队" },
         { path: "资料/没行.xlsx", action: "入队" },
       ])
-      expect(假.记.重拉).toBe(1)
+      // 首份成功先重拉一次（状态先出），收尾再重拉一次。
+      expect(假.记.重拉).toBe(2)
     })
 
     test("文件夹：候选为 0 时仍弹窗，说清「没有需要入队的表格」，确认键置灰", async () => {
@@ -3783,7 +3814,7 @@ describe("FileTree 文件树（FR-005）", () => {
         { path: "乙.csv", action: "入队" },
         { path: "丙.csv", action: "入队" },
       ])
-      expect(假.记.重拉).toBe(1)
+      expect(假.记.重拉).toBe(2)
       const 失败话 = 提示文案("error")
       expect(失败话).toContain("成功 2 份；1 份未能入队")
       expect(失败话).toContain("乙.csv")
@@ -3993,6 +4024,27 @@ describe("FileTree 文件树（FR-005）", () => {
       动作(host, "expand-all")?.click()
       expect(路径(host)).toContain("资料/a.csv")
       expect(文本(host, "file-tree-dir-summary")).toBe("1/3")
+    })
+
+    test("win32 原始反斜杠路径：文件行状态图标、目录汇总与树顶总进度都按 / 匹配材料行", () => {
+      const 假 = 假材料状态({
+        rows: [
+          视图行({ path: "资料/已解析.xlsx", status: "已解析", factCount: 1, numberCount: 1 }),
+          视图行({ path: "资料/排队中.csv", status: "排队中" }),
+        ],
+      })
+      const host = mount(() => (
+        <FileTree paths={["资料\\已解析.xlsx", "资料\\排队中.csv", "资料\\说明.pdf"]} caseMaterials={假.状态} />
+      ))
+
+      expect(文本(host, "file-tree-dir-summary")).toBe("1/2")
+      expect(文本(host, "file-tree-parse-summary")).toBe("已解析 1 / 2")
+
+      动作(host, "expand-all")?.click()
+      const 已解析行 = 行按路径(host, "资料/已解析.xlsx")
+      const 排队行 = 行按路径(host, "资料/排队中.csv")
+      expect(已解析行.querySelector("[data-slot='file-tree-parse-badge']")?.getAttribute("data-status")).toBe("已解析")
+      expect(排队行.querySelector("[data-slot='file-tree-parse-badge']")?.getAttribute("data-status")).toBe("排队中")
     })
 
     test("树顶总进度：已解析 X / Y · N 个有问题；一份表格都没有时不画", () => {

@@ -7,7 +7,7 @@ import { Icon } from "@opencode-ai/ui/icon"
 import { Icon as IconV2 } from "@opencode-ai/ui/v2/icon"
 import { TextInputV2 } from "@opencode-ai/ui/v2/text-input-v2"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
-import { flattenFileTreeV2, type FileTreeV2Node } from "@/components/file-tree-v2-model"
+import { flattenFileTreeV2, normalizeFileTreeV2Path, type FileTreeV2Node } from "@/components/file-tree-v2-model"
 import { buildProjectFileTreeModel, createFileTreeRowStabilizer } from "@/project/file-tree-model"
 import { FileCreateDialog } from "@/project/file-create-dialog"
 import { FileDeleteDialog } from "@/project/file-delete-dialog"
@@ -569,12 +569,12 @@ export function FileTree(props: FileTreeProps) {
    */
   const 行表 = createMemo(() => {
     const map = new Map<string, 材料视图>()
-    for (const row of 材料()?.rows() ?? []) map.set(row.path, row)
+    for (const row of 材料()?.rows() ?? []) map.set(normalizeFileTreeV2Path(row.path), row)
     return map
   })
 
   /** 这份文件在服务端视图里的那一行；没有 = 还没入队（或清单没读到）。 */
-  const 视图行 = (path: string) => 行表().get(path)
+  const 视图行 = (path: string) => 行表().get(normalizeFileTreeV2Path(path))
 
   const 依据 = (path: string, 有对象 = true, 多选 = false): 亮灯依据 => ({
     path,
@@ -688,9 +688,10 @@ export function FileTree(props: FileTreeProps) {
    * 批量入队的**唯一**执行器（文件夹批量与多选共用，契约 C5；`#002-06`）。
    *
    * - 逐份**串行**、保持候选顺序：服务端一次收一个文件（与上传同一条约定）。
+   * - 首份成功后先 `状态.reload()` 一次（大文件夹串行入队可能十几分钟，状态要尽早出），
+   *   收尾再 `状态.reload()` 一次：成与败都已产生服务端事实，界面必须按真实状态重拉。
    * - 一份失败**不中断**后面的候选：只收进 `失败`，继续发。一份坏文件不该让整批作废，
    *   否则用户重试时还得自己找出漏了哪些。
-   * - 收尾 `状态.reload()` **恰好一次**：成与败都已产生服务端事实，界面必须按真实状态重拉。
    * - toast 由这里统一发：`失败 = 0` 走成功文案；否则一条 error 报 `S / F`（`S + F = N`），
    *   带前 3 条原因与固定尾句「重试只补没成功的、不会重复」。
    */
@@ -703,7 +704,13 @@ export function FileTree(props: FileTreeProps) {
     for (const path of 候选) {
       const 结果 = await 状态.parse(path, "入队")
       if (结果.kind === "error") 失败.push({ path, message: 结果.message })
-      else 成功 += 1
+      else {
+        成功 += 1
+        // 大文件夹（真栈实测 847 份）串行入队要十几分钟：只在收尾重拉的话，整个入队期间
+        // 界面一个状态都不显示。首份成功就先重拉一次，让状态图标/轮询立即接上；
+        // 收尾仍再重拉一次，保证最后几份也在服务端权威快照里。
+        if (成功 === 1) 状态.reload()
+      }
     }
     状态.reload()
     if (失败.length === 0) {

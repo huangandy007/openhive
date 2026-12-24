@@ -194,6 +194,64 @@ test("轮询：有排队中/解析中才安排下一拍；没有就不排", asyn
   })
 })
 
+test("轮询：读到 error 回包不停止——旧行仍在排队/解析中，就继续排下一拍直到恢复", async () => {
+  const 跑 = 手动轮询()
+  const { api } = 假api([
+    好([行("a.xlsx", "排队中")]),
+    { kind: "error", message: "请求超时" },
+    好([行("a.xlsx", "已解析")]),
+  ])
+  await createRoot(async (dispose) => {
+    const 状态 = createCaseMaterials(api, { 轮询器: 跑.轮询器 })
+    状态.bind(() => "p1")
+    await new Promise((r) => setTimeout(r, 0))
+    expect(跑.任务).toHaveLength(1)
+
+    await 跑.跑一拍()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(状态.error()).toBe("请求超时")
+    // 超时一次不该把轮询永久停掉：旧行仍是「排队中」，必须继续重试直到恢复。
+    expect(跑.任务).toHaveLength(1)
+
+    await 跑.跑一拍()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(状态.rows()[0]?.status).toBe("已解析")
+    expect(状态.error()).toBeUndefined()
+    expect(跑.任务).toHaveLength(0)
+    dispose()
+  })
+})
+
+test("轮询：read 抛异常也不停止——旧行仍在运行中，继续排下一拍", async () => {
+  const 跑 = 手动轮询()
+  let 第几发 = 0
+  const api: CaseMaterialsApi = {
+    read: async () => {
+      第几发 += 1
+      if (第几发 === 2) throw new Error("网络断了")
+      return 第几发 === 1 ? 好([行("a.xlsx", "排队中")]) : 好([行("a.xlsx", "已解析")])
+    },
+    parse: async () => ({ kind: "ok" }),
+  }
+  await createRoot(async (dispose) => {
+    const 状态 = createCaseMaterials(api, { 轮询器: 跑.轮询器 })
+    状态.bind(() => "p1")
+    await new Promise((r) => setTimeout(r, 0))
+    expect(跑.任务).toHaveLength(1)
+
+    await 跑.跑一拍()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(状态.error()).toBe("加载解析状态失败")
+    expect(跑.任务).toHaveLength(1)
+
+    await 跑.跑一拍()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(状态.rows()[0]?.status).toBe("已解析")
+    expect(跑.任务).toHaveLength(0)
+    dispose()
+  })
+})
+
 test("parse：带当前项目与动作发请求；失败把 code 原样交回；成功不自己重拉", async () => {
   const { api, 记录 } = 假api([好([])])
   await createRoot(async (dispose) => {
