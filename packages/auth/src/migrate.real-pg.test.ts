@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { sql } from "drizzle-orm"
+import { connect } from "./db"
 import { migrate, migrationVersions, rowsOf } from "./migrate"
 import { realPgEnabled, withRealPg } from "./real-pg-test-support"
 
@@ -37,6 +38,7 @@ describe.skipIf(!enabled)("真 PG · 迁移落库", () => {
         "asset_usage_cursor",
         "asset_usage_event",
         "audit_event",
+        "browser_bridge",
         "case_ai_proposal",
         "case_alert",
         "case_card_template",
@@ -83,6 +85,7 @@ describe.skipIf(!enabled)("真 PG · 迁移落库", () => {
         "project_meta",
         "role",
         "role_resource",
+        "skill_quick_use",
         "template",
         "trusted_skill",
         "user",
@@ -125,6 +128,28 @@ describe.skipIf(!enabled)("真 PG · 迁移落库", () => {
     })
     // 远端真 PG：本用例要跑 31 份迁移、两轮、外加几条目录查询，默认 5s 不够
     // （实测本机到远端约 6–8s）。本包 `test` 脚本的默认超时本来也是 30s。
+  }, 30_000)
+
+  test("真 PG 多连接迁移锁：两个 runner 并发 → 锁串行化，只有一个应用全部、另一个看到已应用", async () => {
+    await withRealPg(async ({ db }) => {
+      await db.execute(sql.raw("drop schema if exists auth cascade"))
+      const second = connect(process.env)
+      try {
+        await second.execute(sql`select 1`)
+        const [first, other] = await Promise.all([migrate(db), migrate(second)])
+        const versions = await migrationVersions()
+        const counts = [first.length, other.length].sort((a, b) => a - b)
+        expect(counts).toEqual([0, versions.length])
+        const ledger = rowsOf(
+          await db.execute(sql`select version from auth._migration order by version`),
+        ).map((row) => String(row.version))
+        expect(ledger).toEqual(versions)
+        // lock 释放后再次迁移仍是 no-op
+        expect(await migrate(db)).toEqual([])
+      } finally {
+        await second.$client.close()
+      }
+    })
   }, 30_000)
 
   test("连接角色不是超级用户、也不绕过 RLS", async () => {

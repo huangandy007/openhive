@@ -12,6 +12,7 @@ import { assetById, insertAsset } from "./asset"
 import type { AssetMetadata } from "./metadata"
 import { addFavorite } from "./preferences"
 import { assetLocation, transitionAsset } from "./service"
+import { draftDirectory, pendingDirectory } from "./storage"
 
 /**
  * 真 PostgreSQL 上的资产服务缺口（009 收尾补测 B2 / B3 / B4）。
@@ -268,6 +269,81 @@ describe.skipIf(!enabled)("真 PG · 资产服务缺口补测", () => {
       }
     })
   })
+
+  test("B5 029 站点技能：两条真连接并发提交同 site_id ⇒ 部分唯一索引恰好一个赢家", async () => {
+    await withRealPg(async ({ db }) => {
+      await seedUser(db)
+      const siteId = "site-real-pg"
+      const base = {
+        type: "site_skill" as const,
+        siteId,
+        status: "draft" as const,
+        visibility: "personal" as const,
+        ownerId: "u1",
+        ownerName: "甲民警",
+      }
+      await insertAsset(db, metadata({ ...base, id: "asset_site_a", name: "站点技能甲" }))
+      await insertAsset(db, metadata({ ...base, id: "asset_site_b", name: "站点技能乙" }))
+
+      const root = await tempDir("realpg-site-assets-")
+      try {
+        for (const id of ["asset_site_a", "asset_site_b"]) {
+          await mkdir(draftDirectory(root, id), { recursive: true })
+          await writeFile(join(draftDirectory(root, id), "SKILL.md"), `---\nid: ${siteId}\nname: ${id}\n---\n`)
+        }
+        const gate = {
+          async inspect() {
+            return { ok: true as const, siteId }
+          },
+        }
+        const 另一条 = connect(process.env)
+        try {
+          await 另一条.execute(sql`select 1`)
+          const 跑 = (handle: typeof db, assetId: string) =>
+            transitionAsset({
+              db: handle,
+              root,
+              assetId,
+              action: "submit_review",
+              viewer: { userId: "u1", department: "经侦支队" },
+              grants: [],
+              siteSkillGate: gate,
+              now: 2_000,
+            })
+          const results = await Promise.allSettled([
+            跑(db, "asset_site_a"),
+            跑(另一条, "asset_site_b"),
+          ])
+          const 成功 = results.filter((r) => r.status === "fulfilled")
+          const 失败 = results.filter((r) => r.status === "rejected")
+          expect(成功).toHaveLength(1)
+          expect(失败).toHaveLength(1)
+          expect(codeOf(失败[0]!.reason)).toBe("site_id_conflict")
+
+          const rows = rowsOf(
+            await db.execute(sql`select id, status from auth.asset where id in ('asset_site_a','asset_site_b') order by id`),
+          )
+          const statuses = rows.map((row) => `${String(row.id)}=${String(row.status)}`)
+          expect(statuses.filter((s) => s.endsWith("=in_review"))).toHaveLength(1)
+          expect(statuses.filter((s) => s.endsWith("=draft"))).toHaveLength(1)
+          const winner = statuses.find((s) => s.endsWith("=in_review"))!.split("=")[0]!
+          const loser = statuses.find((s) => s.endsWith("=draft"))!.split("=")[0]!
+          const winnerPending = await readFile(join(pendingDirectory(root, winner), "SKILL.md"), "utf8").catch(
+            () => undefined,
+          )
+          const loserPending = await readFile(join(pendingDirectory(root, loser), "SKILL.md"), "utf8").catch(
+            () => undefined,
+          )
+          expect(winnerPending).toBeDefined()
+          expect(loserPending).toBeUndefined()
+        } finally {
+          await 另一条.$client.close()
+        }
+      } finally {
+        await rm(root, { recursive: true, force: true })
+      }
+    })
+  }, 30_000)
 
   test("B4 stdio 真进程：mcp-main.ts 起得来，身份写入走真库", async () => {
     await withRealPg(async ({ db }) => {

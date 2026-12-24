@@ -216,9 +216,9 @@ describe("migrate", () => {
     `)
     expect(Number(rowsOf(回读)[0]?.["last_updated_sec"])).toBe(现在秒)
 
-    // 只回滚到 0024 就停，不经过更早的迁移：整份逆序回滚那条用例在 0017 的 down 脚本上
-    // 有一条既有红（两条 DROP 挤在一个 chunk ⇒ 42601），把断言挂在它后面就永远执行不到。
-    // 也不写死 `rollback(db, "0024_asset_usage")`：rollback 只认 head，下一条迁移落地当天就假红。
+    // 只回滚到 0024 就停，把这组断言的作用域限定在资产使用记录两张表上（整份逆序回滚
+    // 由前一条用例独立验证）。也不写死 `rollback(db, "0024_asset_usage")`：rollback 只认 head，
+    // 下一条迁移落地当天就假红。
     expect(本次).toContain("0024_asset_usage")
     for (const version of [...本次].reverse()) {
       await rollback(db, version)
@@ -237,8 +237,8 @@ describe("migrate", () => {
     expect(await 资产列(db, "summary")).toBe(1)
     expect(await 资产列(db, "precautions")).toBe(1)
 
-    // 只回滚到 0026 就停：整份逆序回滚那条用例在 0017 的 down 脚本上有既有红（42601），
-    // 写死在它前面的版本就永远执行不到。也不写死 `rollback(db, "0026_...")`——rollback 只认 head。
+    // 只回滚到 0026 就停，把这组断言限定在资产内容字段上（整份逆序回滚由前一条用例独立验证）。
+    // 也不写死 `rollback(db, "0026_...")`——rollback 只认 head。
     for (const version of [...本次].reverse()) {
       await rollback(db, version)
       if (version === "0026_asset_content_fields") break
