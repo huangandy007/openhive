@@ -772,6 +772,30 @@ describe("publish_skill", () => {
     expect(await statusOf(db)).toBe("pending_tech")
   })
 
+  test("site_skill 不走本工具（仍只处理普通 skill）：unsupported_asset_type，状态不动", async () => {
+    const { db, client } = await harness()
+    await insertAsset(
+      db,
+      metadata({ id: "asset_site", name: "站点技能", type: "site_skill", siteId: "pilot-site", status: "pending_tech" }),
+    )
+    // 按真实资产类型授予 admin：若没有工具级类型门，发布本可走通（证明拦它的是类型门）。
+    await db.execute(sql`insert into auth.role (id, name, role_type) values ('role_site_admin', 'role_site_admin', 'group')`)
+    await db.execute(sql`insert into auth.user_role (user_id, role_id) values ('u2', 'role_site_admin')`)
+    await db.execute(sql`
+      insert into auth.role_resource (role_id, resource_type, resource_id, perm)
+      values ('role_site_admin', 'site_skill', 'asset_site', 'admin')
+    `)
+
+    const 发布 = await call(client, "publish_skill", { assetId: "asset_site" }, "u2")
+    expect(发布.isError).toBe(true)
+    expect(发布.text).toContain("unsupported_asset_type")
+
+    const 提交 = await call(client, "submit_skill_for_review", { assetId: "asset_site" }, "u1")
+    expect(提交.isError).toBe(true)
+    expect(提交.text).toContain("unsupported_asset_type")
+    expect(await statusOf(db, "asset_site")).toBe("pending_tech")
+  })
+
   test("只有 review 权限：发布被拒（审 ≠ 管），状态与文件都不动", async () => {
     const { db, root, client } = await harness()
     await insertAsset(db, metadata({ status: "pending_tech" }))

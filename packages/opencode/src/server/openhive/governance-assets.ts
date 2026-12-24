@@ -92,6 +92,7 @@ import { sql } from "drizzle-orm"
 import { Effect, Option, Result } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { OpenhiveAudit } from "./audit"
+import { createSiteSkillGate } from "./browser-site-skill-gate"
 import { 属性归属们, 属性键们 } from "./case-attribute-registry"
 import { GovernanceAuthz } from "./governance-authz"
 import { disposeInstanceDirectory } from "./instance-cache"
@@ -124,6 +125,15 @@ export const PATH = {
  * 全表」的口子，审计也会一次写爆。超了回 400，让前端分批。
  */
 const BATCH_LIMIT = 100
+
+/**
+ * 【保留的定制 · 029】治理出口复用的真实站点技能校验闸（FR-007 / FR-008 / FR-020）。
+ *
+ * 与作者出口（`assets.ts`）同一份 `createSiteSkillGate()` 实现——`parseSiteSkill`（含
+ * 64KiB 上限）是唯一规则来源，治理台不另写第二套解析（`#002-06`）。无状态只读，
+ * 模块级一份即可；`transitionAsset` 不校验类型，注入对普通 skill / MCP 无副作用。
+ */
+const siteSkillGate = createSiteSkillGate()
 
 /**
  * 治理后台能执行的动作：业务审核两道关 ＋ 技术发布 ＋ 上下架 ＋ 归档，
@@ -187,14 +197,15 @@ function ok(value: unknown, status = 200) {
   return HttpServerResponse.jsonUnsafe(value, { status })
 }
 
-function fail(status: number, message: string, field?: string, problems?: readonly string[]) {
+function fail(status: number, message: string, field?: string, problems?: readonly string[], code?: string) {
   // 【保留的定制 · 016】识别卡校验失败的响应带 `code` ＋ 逐条 `problems`（`ingest_gate_failed`）。
   if (problems !== undefined) {
     return HttpServerResponse.jsonUnsafe({ error: message, code: "ingest_gate_failed", problems }, { status })
   }
-  return field === undefined
-    ? HttpServerResponse.jsonUnsafe({ error: message }, { status })
-    : HttpServerResponse.jsonUnsafe({ error: message, field }, { status })
+  return HttpServerResponse.jsonUnsafe(
+    { error: message, ...(field === undefined ? {} : { field }), ...(code === undefined ? {} : { code }) },
+    { status },
+  )
 }
 
 function unauthorized() {
@@ -229,9 +240,10 @@ function 失败(
   field?: string,
   extra?: Record<string, unknown>,
   problems?: readonly string[],
+  code?: string,
 ) {
   return 记账.记失败(deps, userId, base, { status, message, ...(field === undefined ? {} : { field }) }, extra).pipe(
-    Effect.as(fail(status, message, field, problems)),
+    Effect.as(fail(status, message, field, problems, code)),
   )
 }
 
@@ -542,6 +554,9 @@ function handleTransition(request: HttpServerRequest.HttpServerRequest, deps: De
               词汇: { 归属: 属性归属们, 键: 属性键们 },
               已占用id: [],
             },
+            // 【保留的定制 · 029】站点技能校验闸（FR-007 / FR-008 / FR-020）：与作者出口同一份
+            // 实现；只有 `site_skill` 的受闸动作消费，其它类型忽略。
+            siteSkillGate,
           }),
         catch: (error) => error,
       }),
@@ -835,6 +850,8 @@ export function 映射错误(
       readonly field?: string
       /** 【保留的定制 · 016】`ingest_gate_failed` 的逐条问题项，出口原样列给用户。 */
       readonly problems?: readonly string[]
+      /** 【保留的定制 · 029】站点技能校验的稳定业务码（与作者出口同一份契约）。 */
+      readonly code?: string
     }
   | undefined {
   if (error instanceof AssetTransitionError) {
@@ -872,9 +889,9 @@ export function 映射错误(
       // 内容非法 / 超限 / 校验闸缺失 / 迭代改 id 是输入问题（400）；活跃 site_id 冲突 409。
       case "site_skill_invalid":
       case "site_id_immutable":
-        return { status: BAD_REQUEST, message: error.message }
+        return { status: BAD_REQUEST, message: error.message, code: error.code }
       case "site_id_conflict":
-        return { status: CONFLICT, message: error.message }
+        return { status: CONFLICT, message: error.message, code: error.code }
       default: {
         // 编译期闸门（与作者出口 `assets.ts` 的 `失败()` 同款）：`TransitionErrorCode` 新增了
         // 码却没在上面归类 ⇒ `error.code` 不是 `never` ⇒ typecheck 红。没有这道闸，漏映射的码
@@ -907,6 +924,8 @@ function 翻译(
   extra?: Record<string, unknown>,
 ) {
   const mapped = 映射错误(error)
-  if (mapped) return 失败(deps, userId, base, mapped.status, mapped.message, mapped.field, extra, mapped.problems)
+  if (mapped) {
+    return 失败(deps, userId, base, mapped.status, mapped.message, mapped.field, extra, mapped.problems, mapped.code)
+  }
   return Effect.die(error)
 }
