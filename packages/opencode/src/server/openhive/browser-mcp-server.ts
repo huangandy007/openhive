@@ -18,10 +18,12 @@ import {
   type BrowserWritePayload,
   type BrowserWriteTool,
 } from "@opencode-ai/auth/browser-automation"
+import type { AssetViewer } from "@opencode-ai/asset-service/readable-sql"
 import { SESSION_META_KEY } from "../../mcp/openhive-identity"
 import type { BrowserWriteAuditRecord, BrowserWriteAuditSink } from "./browser-audit"
 import { recordSnapshotBytes, recordTaskStep } from "./browser-metrics"
 import { getSiteSkill, isValidSiteSkillId, listSystems, loadSiteSkillDocument } from "./browser-site-skill"
+import type { SiteSkillSource } from "./browser-site-skill-source"
 import {
   BRIDGE_READ_TIMEOUT_MS,
   BRIDGE_WRITE_TIMEOUT_MS,
@@ -290,6 +292,9 @@ export interface BrowserGateRejectRecord {
 
 export type BrowserGateRejectLogger = (record: BrowserGateRejectRecord) => void
 
+/** 029 T011：可信身份 `userId` → 资产读者（部门查 `auth.user.dept`）；生产由中继层注入。 */
+export type SiteSkillViewer = (userId: string) => AssetViewer | Promise<AssetViewer>
+
 export interface BrowserMcpDeps {
   readonly hub: BrowserHub
   readonly workspaceRoot: string
@@ -307,6 +312,13 @@ export interface BrowserMcpDeps {
    * 写入失败只 warn，不影响工具结果。
    */
   readonly audit?: BrowserWriteAuditSink
+  /**
+   * 【保留的定制 · 同步上游时不要丢】029 T011：站点技能资产来源。`list_systems` / `get_site_skill` /
+   * `_site_skill` 三处共用同一 resolver 与同一 viewer；缺省保持 legacy 文件读取（兼容 028 / 未配 PG 场景）。
+   */
+  readonly siteSkills?: SiteSkillSource
+  /** 029 T011：可信身份门后的 `userId` → `AssetViewer`；缺省只带 `userId`、部门空串（仅全局/本人可读）。 */
+  readonly siteSkillViewer?: SiteSkillViewer
   /**
    * 身份/会话/跨会话门拒绝记录器；缺省 console.warn（结构化对象、不含请求路径/页面正文/token）。
    * 不对无效/不可信 user id 写审计（避免冒充操作人）；仅安全日志记录。
@@ -362,26 +374,51 @@ interface DispatchedSiteSkill {
   readonly writes: readonly string[]
 }
 
+/** 以身份门后的可信 `userId` 构造站点技能读者；部门由注入的 viewer 解析器查 `auth.user.dept`。 */
+async function siteSkillViewerOf(deps: BrowserMcpDeps, userId: string): Promise<AssetViewer> {
+  if (deps.siteSkillViewer === undefined) return { userId, department: "" }
+  return await deps.siteSkillViewer(userId)
+}
+
 /**
- * 从服务端站点技能目录读取并构造下发给桥的识别字段。
+ * 从服务端站点技能来源读取并构造下发给桥的识别字段。
  * 技能缺失/非法时显式告警并按「无技能」继续派发（fail-open，由桥侧本地技能/通用启发式兜底），
  * 不因技能文件问题阻断普通页面工具；行为口径见 delivery.md 缺口表与契约。
+ *
+ * 029 T011：注入 `siteSkills` 时使用资产 resolver（与 `list_systems` / `get_site_skill` 同一来源与
+ * viewer）；未注入时保持 legacy 文件读取。解析/读取异常同样 fail-open。
  */
-function dispatchedSiteSkill(system: string, env: Record<string, string | undefined>): DispatchedSiteSkill | undefined {
-  const loaded = loadSiteSkillDocument(system, env)
-  if (!loaded.ok) {
-    console.warn("[openhive-browser] 服务端站点技能不可用，按无技能派发到桥", {
+async function dispatchedSiteSkill(
+  system: string,
+  env: Record<string, string | undefined>,
+  deps: BrowserMcpDeps,
+  userId: string,
+): Promise<DispatchedSiteSkill | undefined> {
+  try {
+    const loaded =
+      deps.siteSkills === undefined
+        ? loadSiteSkillDocument(system, env)
+        : await deps.siteSkills.loadSiteSkillDocument(await siteSkillViewerOf(deps, userId), system)
+    if (!loaded.ok) {
+      console.warn("[openhive-browser] 服务端站点技能不可用，按无技能派发到桥", {
+        system,
+        code: loaded.code,
+      })
+      return undefined
+    }
+    return {
+      entry_urls: [...loaded.skill.entry_urls],
+      page_fingerprint: [...loaded.skill.page_fingerprint],
+      auth_signals: [...loaded.skill.auth_signals],
+      forbidden: [...loaded.skill.forbidden],
+      writes: [...loaded.skill.writes],
+    }
+  } catch (error) {
+    console.warn("[openhive-browser] 服务端站点技能读取异常，按无技能派发到桥", {
       system,
-      code: loaded.code,
+      error: error instanceof Error ? error.name : typeof error,
     })
     return undefined
-  }
-  return {
-    entry_urls: [...loaded.skill.entry_urls],
-    page_fingerprint: [...loaded.skill.page_fingerprint],
-    auth_signals: [...loaded.skill.auth_signals],
-    forbidden: [...loaded.skill.forbidden],
-    writes: [...loaded.skill.writes],
   }
 }
 
@@ -1392,7 +1429,7 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
           if (error instanceof ToolArgumentError) return failureResult("bad_input", error.message)
           throw error
         }
-        const siteSkill = dispatchedSiteSkill(payload.system, env)
+        const siteSkill = await dispatchedSiteSkill(payload.system, env, deps, identity.userId)
         // ⑤⑥ 写工具：60s 超时、回读校验、不重试、执行结局写审计（T011）；未配对门在计步之前。
         return await executeWriteCall({
           tool: writeTool,
@@ -1417,16 +1454,23 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
       }
 
       // ⑤ 本地只读站点技能工具（T013）：读系统技能目录，不派发桥、不要求在线连接；身份/会话门已在上方完成。
+      //    029 T011：注入 `siteSkills` 时由资产 resolver（当前用户可见性）提供，否则保持 legacy 文件读取。
       if (readFillTool === "list_systems") {
         return await counted(sessionId, async () => {
-          const listed = listSystems(env)
+          const listed =
+            deps.siteSkills === undefined
+              ? listSystems(env)
+              : await deps.siteSkills.listSystems(await siteSkillViewerOf(deps, identity.userId))
           if (!listed.ok) return failureResult(listed.code, listed.message)
           return textResult({ ok: true, systems: listed.systems })
         })
       }
       if (readFillTool === "get_site_skill") {
         return await counted(sessionId, async () => {
-          const loaded = getSiteSkill(args.system, env)
+          const loaded =
+            deps.siteSkills === undefined
+              ? getSiteSkill(args.system, env)
+              : await deps.siteSkills.getSiteSkill(await siteSkillViewerOf(deps, identity.userId), args.system)
           if (!loaded.ok) return failureResult(loaded.code, loaded.message)
           return textResult({ ok: true, system: loaded.system, content: loaded.content })
         })
@@ -1439,10 +1483,10 @@ export function createBrowserMcpServer(deps: BrowserMcpDeps): Server {
       }
 
       // ⑦ 只向 `_meta.openhive/user` 本人对应的在线桥派发；open_page 附带服务端站点技能识别字段。
-      const dispatchArgs = (() => {
+      const dispatchArgs = await (async () => {
         const system = args.system
         if (typeof system !== "string") return args
-        const siteSkill = dispatchedSiteSkill(system, env)
+        const siteSkill = await dispatchedSiteSkill(system, env, deps, identity.userId)
         return siteSkill === undefined ? args : { ...args, [SITE_SKILL_ARG]: siteSkill }
       })()
       return await counted(sessionId, async () => {
