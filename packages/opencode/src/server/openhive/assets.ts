@@ -359,7 +359,7 @@ function 读取体(request: HttpServerRequest.HttpServerRequest) {
  * `PATCH /openhive/assets/:id`（2026-10-31）：改介绍 / 功能描述 / 注意事项。
  *
  * 次序是「身份 → 存在 → 授权 → 校验 → 写」：
- * - 不存在回 404（存在性问题，与 `favorites.ts:140` 同一口径）；
+ * - 不存在回 404（存在性问题，与 `favorites.ts` 的 `handleToggle` 同一口径）；
  * - **有资产但无 write 一律 403，先于长度校验的 400**——否则可以靠 400/403 的差别
  *   试探「合法长度是多少」，也等于把校验规则暴露给无权者（`#004-09`）。
  *

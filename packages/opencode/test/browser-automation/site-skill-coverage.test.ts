@@ -229,10 +229,20 @@ interface TestBlock {
   readonly line: number
   readonly hasBody: boolean
   readonly hasAssert: boolean
+  /** 外层 describe 标题链（由外到内；顶层 test/describe 为空）。 */
+  readonly ancestors: readonly string[]
 }
 
 const DECL_RE = /^[ \t]*(test|it|describe)((?:\.[A-Za-z_$][\w$]*)*)\s*\(/gm
 const FORBIDDEN_MODIFIERS = new Set(["skip", "only", "todo"])
+/** 028 共享测试文件（如 `site-skill.test.ts`）的旧 describe 前缀：整组不计入 029 覆盖。 */
+const IGNORED_DESCRIBE_PREFIXES = ["028 "] as const
+
+function isUnderIgnoredDescribe(block: TestBlock): boolean {
+  return block.ancestors.some((title) =>
+    IGNORED_DESCRIBE_PREFIXES.some((prefix) => title.trimStart().startsWith(prefix)),
+  )
+}
 
 /** 在 masked 源码里配平括号，返回与 `open` 匹配的 `)` 下标（找不到为 -1）。 */
 function findClosingParen(masked: string, open: number): number {
@@ -257,7 +267,8 @@ function skipSpaces(source: string, index: number): number {
 /** 从源码里解析静态标题的 test/it/describe 声明（注释/字符串已屏蔽）。 */
 export function parseTestBlocks(source: string): TestBlock[] {
   const masked = maskSource(source)
-  const blocks: TestBlock[] = []
+  const parsed: Omit<TestBlock, "ancestors">[] = []
+  const ranges: { start: number; end: number; kind: "test" | "describe"; title: string }[] = []
   for (const match of masked.matchAll(DECL_RE)) {
     const rawName = match[1]
     const modifiers = (match[2] ?? "")
@@ -302,8 +313,9 @@ export function parseTestBlocks(source: string): TestBlock[] {
     // 断言必须真实出现在回调体内（注释/字符串已在 masked 中清空）。
     const hasAssert =
       /\bexpect\s*\(/.test(bodyMasked) || /\bassert\s*\(/.test(bodyMasked) || /\bassert\.[A-Za-z_$]/.test(bodyMasked)
-    blocks.push({
-      kind: rawName === "describe" ? "describe" : "test",
+    const kind = rawName === "describe" ? "describe" : "test"
+    parsed.push({
+      kind,
       name: rawName,
       modifiers,
       title,
@@ -311,8 +323,16 @@ export function parseTestBlocks(source: string): TestBlock[] {
       hasBody: closeIndex !== -1 && compact.length > 0,
       hasAssert,
     })
+    ranges.push({ start: match.index, end: closeIndex === -1 ? openIndex : closeIndex, kind, title })
   }
-  return blocks
+  const describes = ranges.filter((range) => range.kind === "describe")
+  return parsed.map((block, index) => {
+    const range = ranges[index]
+    const ancestors = describes
+      .filter((describe) => describe.start < range.start && describe.end > range.end)
+      .map((describe) => describe.title)
+    return { ...block, ancestors }
+  })
 }
 
 export interface SourceAnalysis {
@@ -337,6 +357,8 @@ export function analyzeTestSource(relativePath: string, source: string): SourceA
       if (FORBIDDEN_MODIFIERS.has(modifier)) problems.push(`${label} 使用禁止修饰符 .${modifier}`)
     }
     if (block.kind !== "test") continue
+    // 共享测试文件里的 028 describe 整组不属于 029 自有覆盖（其 FR-017/FR-018 编号含义与 029 不同）。
+    if (isUnderIgnoredDescribe(block)) continue
     if (block.title.trim() === "") problems.push(`${label} 标题为空`)
     if (!block.hasBody) problems.push(`${label} 回调体为空（占位用例）`)
     if (!block.hasAssert) problems.push(`${label} 回调体内没有 expect/assert（空转用例）`)
@@ -493,5 +515,29 @@ describe("029 T018 · FR 覆盖审计", () => {
     `
     expect(analyzeTestSource("x.test.ts", conditional).problems).toEqual([])
     expect(analyzeTestSource("x.test.ts", conditional).frs).toEqual(["FR-007"])
+  })
+
+  test("FR-017 028 共享 describe 内的旧 FR-017/FR-018 不计入 029 覆盖，029 describe 照常计入", () => {
+    const shared = `
+      describe("028 T013 · 旧能力（FR-017 / FR-018）", () => {
+        test("FR-017 旧用例", () => { expect(1).toBe(1) })
+        test("FR-018 旧用例", () => { expect(1).toBe(1) })
+        describe("嵌套旧子组", () => {
+          test("FR-018 嵌套旧用例", () => { expect(1).toBe(1) })
+        })
+      })
+      describe("029 T003 · 站点技能上限（FR-002 / FR-004）", () => {
+        test("FR-002/FR-004 新用例", () => { expect(1).toBe(1) })
+      })
+      describe("029 T012 · 读者解析（FR-015）", () => {
+        test("FR-015 新用例", () => { expect(1).toBe(1) })
+      })
+    `
+    const analysis = analyzeTestSource("shared.test.ts", shared)
+    expect(analysis.problems).toEqual([])
+    expect([...analysis.frs].sort()).toEqual(["FR-002", "FR-004", "FR-015"])
+    const blocks = parseTestBlocks(shared)
+    const nested = blocks.find((block) => block.title === "FR-018 嵌套旧用例")
+    expect(nested?.ancestors.length).toBe(2)
   })
 })

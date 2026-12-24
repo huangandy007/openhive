@@ -166,6 +166,7 @@ const 收藏 = (subject: TokenSubject | null, body: unknown) =>
   })
 
 const 结果 = Schema.Struct({ assetId: Schema.String, favorited: Schema.Boolean, favoriteCount: Schema.Number })
+const 错误体 = Schema.Struct({ error: Schema.String })
 const 列表回包 = Schema.Struct({
   assets: Schema.Array(Schema.Struct({ id: Schema.String })),
   favoritedIds: Schema.Array(Schema.String),
@@ -283,11 +284,13 @@ describe("收藏出口 · 站点技能不参与（029 FR-010 / FR-001）", () =>
     Effect.gen(function* () {
       const 收藏被拒 = yield* 收藏(ME, { assetId: IDS.siteSkill, favorited: true })
       expect(收藏被拒.status).toBe(400)
+      expect((yield* json(错误体, 收藏被拒)).error).toBe("站点技能不参与收藏")
       expect(yield* 收藏行数(ME.id, IDS.siteSkill)).toBe(0)
       expect(yield* 缓存计数(IDS.siteSkill)).toBe(0)
 
       const 取消被拒 = yield* 收藏(ME, { assetId: IDS.siteSkill, favorited: false })
       expect(取消被拒.status).toBe(400)
+      expect((yield* json(错误体, 取消被拒)).error).toBe("站点技能不参与收藏")
       expect(yield* 收藏行数(ME.id, IDS.siteSkill)).toBe(0)
 
       const 正常 = yield* json(结果, yield* 收藏(ME, { assetId: IDS.skill, favorited: true }))
@@ -305,6 +308,7 @@ describe("收藏出口 · 站点技能不参与（029 FR-010 / FR-001）", () =>
 
       const 可读但拒收 = yield* 收藏(OUTSIDER, { assetId: IDS.siteSkillOtherDept, favorited: true })
       expect(可读但拒收.status).toBe(400)
+      expect((yield* json(错误体, 可读但拒收)).error).toBe("站点技能不参与收藏")
       expect(yield* 收藏行数(OUTSIDER.id, IDS.siteSkillOtherDept)).toBe(0)
       expect(yield* 缓存计数(IDS.siteSkillOtherDept)).toBe(0)
     }),
