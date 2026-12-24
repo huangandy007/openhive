@@ -65,6 +65,7 @@ import { AssetTransitionError, type SkillAction } from "@opencode-ai/asset-servi
 import {
   ASSET_STATUSES,
   ASSET_TYPES,
+  type AssetMetadata,
   type AssetStatus,
   type AssetType,
 } from "@opencode-ai/asset-service/metadata"
@@ -74,13 +75,16 @@ import {
 } from "@opencode-ai/asset-service/asset-link-fanout"
 import { AssetNotificationError } from "@opencode-ai/asset-service/notify"
 import { authorizeTransition } from "@opencode-ai/asset-service/review"
-import { transitionAsset } from "@opencode-ai/asset-service/service"
+import { assetLocation, transitionAsset } from "@opencode-ai/asset-service/service"
 import {
   assetsRoot,
+  draftDirectory,
   hasPendingContent,
   MissingSourceDirectoryError,
   pendingDirectory,
 } from "@opencode-ai/asset-service/storage"
+import { readFile } from "node:fs/promises"
+import { join } from "node:path"
 import { governanceGrants } from "@opencode-ai/auth/governance"
 import { workspaceRoot } from "@opencode-ai/auth/workspace"
 import { rowsOf } from "@opencode-ai/auth/migrate"
@@ -92,6 +96,7 @@ import { sql } from "drizzle-orm"
 import { Effect, Option, Result } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { OpenhiveAudit } from "./audit"
+import { parseSiteSkill } from "./browser-site-skill"
 import { createSiteSkillGate } from "./browser-site-skill-gate"
 import { 属性归属们, 属性键们 } from "./case-attribute-registry"
 import { GovernanceAuthz } from "./governance-authz"
@@ -116,6 +121,8 @@ export const PATH = {
   batchCategory: `${PREFIX}/batch-category`,
   /** 批次 3：发布弹窗的选人搜索（只回 id / name / dept，不借账号板块的 PII）。 */
   readers: "/openhive/governance/asset-readers",
+  /** 【保留的定制 · 029】治理台站点技能详情预览（T015 / FR-019）：只读，治理 `read` 即可。 */
+  siteSkill: `${PREFIX}/:id/site-skill`,
 } as const
 
 /**
@@ -187,6 +194,7 @@ export const routes = HttpRouter.use((router) =>
     const deps: Deps = { pg: openhivePg.pg, store, config }
 
     yield* router.add("GET", PATH.list, (request) => handleList(request, deps))
+    yield* router.add("GET", PATH.siteSkill, (request) => handleSiteSkillDetail(request, deps))
     yield* router.add("POST", PATH.transition, (request) => handleTransition(request, deps))
     yield* router.add("POST", PATH.batchCategory, (request) => handleBatchCategory(request, deps))
     yield* router.add("GET", PATH.readers, (request) => handleReaders(request, deps))
@@ -324,6 +332,101 @@ function handleList(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
     )
     return ok({ assets: 补迭代状态, total, page: 分页.page, pageSize: 分页.pageSize })
   })
+}
+
+/**
+ * 【保留的定制 · 029】治理台站点技能详情预览（T015 / FR-019）：只读，治理 `read` 权限即可。
+ *
+ * - 内容按资产状态取现有落盘目录（单一来源 `assetLocation`，草稿补 `draftDirectory`）；
+ *   `iterating` 先看 `pending/`（作者已提交的新版本），没有则回退旧发布目录；
+ * - 解析唯一来源仍是 `parseSiteSkill`（`#002-06`）：frontmatter 7 字段与正文原样由内核解析，
+ *   前端不再写第二套 YAML 解析；
+ * - 不做权限外推：`site_skill` 的详情只在治理台出现，普通资产中心不调用这里。
+ */
+function handleSiteSkillDetail(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 身份
+    if (Option.isNone(user)) return unauthorized()
+    if (!(yield* 有权(deps, user.value.id, "read"))) return forbidden()
+
+    const params = yield* HttpRouter.params
+    const assetId = params.id ?? ""
+    const asset = yield* Effect.promise(() => assetById(deps.pg(), assetId))
+    if (!asset) return fail(NOT_FOUND, `资产不存在：${assetId}`)
+    if (asset.type !== "site_skill") return fail(BAD_REQUEST, "该资产不是站点技能，无法预览站点技能详情")
+    if (asset.siteId === null) {
+      return fail(CONFLICT, `站点技能资产缺少系统标识：${assetId}`, undefined, undefined, "site_skill_invalid")
+    }
+
+    const 读取 = yield* Effect.promise(() => 读取站点技能详情内容(assetsRoot(process.env), asset))
+    if (!读取.ok) {
+      if (读取.reason === "unreadable") {
+        yield* Effect.logWarning("读取站点技能详情失败", { assetId, message: 读取.message })
+      }
+      return fail(CONFLICT, 读取.message)
+    }
+
+    const 解析 = parseSiteSkill(读取.content, asset.siteId)
+    if (!解析.ok) {
+      return fail(BAD_REQUEST, `站点技能内容不合法：${解析.message}`, undefined, undefined, "site_skill_invalid")
+    }
+    return ok({
+      siteId: 解析.skill.id,
+      id: 解析.skill.id,
+      name: 解析.skill.name,
+      entry_urls: 解析.skill.entry_urls,
+      page_fingerprint: 解析.skill.page_fingerprint,
+      auth_signals: 解析.skill.auth_signals,
+      forbidden: 解析.skill.forbidden,
+      writes: 解析.skill.writes,
+      body: 解析.body,
+    })
+  })
+}
+
+/** 详情预览的候选目录：草稿看副本，迭代中先看 pending、再回退当前发布目录，其余按 `assetLocation`。 */
+function 站点技能详情候选目录(root: string, asset: AssetMetadata): string[] {
+  if (asset.status === "draft") return [draftDirectory(root, asset.id)]
+  const 当前 = (() => {
+    try {
+      const directory = assetLocation(root, asset)
+      return directory === undefined ? [] : [directory]
+    } catch {
+      return []
+    }
+  })()
+  if (asset.status === "iterating") return [pendingDirectory(root, asset.id), ...当前]
+  return 当前
+}
+
+function 文件错误码(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === "string" ? code : undefined
+}
+
+/** 读取站点技能 `SKILL.md`：缺失 ⇒ `missing`，其它 I/O 错 ⇒ `unreadable`（都不抛到 500）。 */
+async function 读取站点技能详情内容(
+  root: string,
+  asset: AssetMetadata,
+): Promise<
+  { readonly ok: true; readonly content: string } | { readonly ok: false; readonly reason: "missing" | "unreadable"; readonly message: string }
+> {
+  const 目录们 = 站点技能详情候选目录(root, asset)
+  if (目录们.length === 0) {
+    return { ok: false, reason: "missing", message: `站点技能内容不存在：${asset.id}` }
+  }
+  for (const 目录 of 目录们) {
+    try {
+      return { ok: true, content: await readFile(join(目录, "SKILL.md"), "utf8") }
+    } catch (error) {
+      const code = 文件错误码(error)
+      if (code === "ENOENT" || code === "ENOTDIR") continue
+      return { ok: false, reason: "unreadable", message: `读取站点技能内容失败：${asset.id}` }
+    }
+  }
+  // 走到这里：所有候选目录都缺 SKILL.md。细节只回一句人话，不泄露内部路径。
+  return { ok: false, reason: "missing", message: `站点技能内容不存在：${asset.id}` }
 }
 
 /**

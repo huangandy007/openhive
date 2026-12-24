@@ -50,6 +50,7 @@ const 资产 = (id: string, overrides: Partial<AssetRow> = {}): AssetRow => ({
   iterationNote: "",
   iterationWorkspace: null,
   iterationSubmitted: false,
+  siteId: null,
   ...overrides,
 })
 
@@ -81,6 +82,26 @@ describe("资产客户端 · 列表", () => {
   test("空列表是 ok ＋ 空数组，不是 failed", async () => {
     const out = await createAssetApi(替身(() => json({ assets: [] })).send).list()
     expect(out).toEqual({ kind: "ok", value: [] })
+  })
+
+  test("FR-019：siteId 解析——字符串 / null 原样收下，旧内核缺省按 null，类型漂移 ⇒ failed", async () => {
+    const 站点 = { ...资产("ss1"), type: "site_skill", siteId: "pilot-system" }
+    const 旧形状 = { ...资产("a1"), siteId: undefined }
+    const out = await createAssetApi(替身(() => json({ assets: [站点, 旧形状] })).send).list()
+
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok") {
+      expect(out.value[0]?.siteId).toBe("pilot-system")
+      expect(out.value[1]?.siteId).toBeNull()
+    }
+
+    for (const 坏 of [
+      { ...资产("a1"), siteId: 1 },
+      { ...资产("a1"), siteId: {} },
+    ]) {
+      const 结果 = await createAssetApi(替身(() => json({ assets: [坏] })).send).list()
+      expect(结果.kind).toBe("failed")
+    }
   })
 
   test("返回体缺一列 / 枚举越界 ⇒ failed（不猜默认状态）", async () => {
@@ -399,6 +420,46 @@ describe("资产客户端 · 迭代字段（2026-11-01）", () => {
   })
 })
 
+describe("资产客户端 · 站点技能详情（029 T015 / FR-019）", () => {
+  const 详情 = {
+    siteId: "pilot-system",
+    id: "pilot-system",
+    name: "警综系统",
+    entry_urls: ["https://pilot.example/login"],
+    page_fingerprint: ["text=警综"],
+    auth_signals: ["url:/login"],
+    forbidden: ["删除"],
+    writes: ["审批"],
+    body: "# 操作说明\n",
+  }
+
+  test("GET 字面路径（id 转义）；解析出 siteId、7 字段与正文", async () => {
+    const { send, calls } = 替身(() => json(详情))
+
+    const out = await createAssetApi(send).siteSkillDetail("ss 1")
+
+    expect(calls[0]?.input).toBe("/openhive/governance/assets/ss%201/site-skill")
+    expect(calls[0]?.init?.method).toBeUndefined()
+    expect(out).toEqual({ kind: "ok", value: 详情 })
+  })
+
+  test("缺字段 / 列表字段类型漂移 / body 非字符串 ⇒ failed（不猜默认值，也不在前端解析 frontmatter）", async () => {
+    for (const 坏 of [
+      {},
+      { ...详情, siteId: undefined },
+      { ...详情, entry_urls: "https://pilot.example/login" },
+      { ...详情, page_fingerprint: [1] },
+      { ...详情, auth_signals: [null] },
+      { ...详情, forbidden: undefined },
+      { ...详情, writes: "审批" },
+      { ...详情, body: null },
+    ]) {
+      const out = await createAssetApi(替身(() => json(坏)).send).siteSkillDetail("ss1")
+      expect(out.kind).toBe("failed")
+    }
+  })
+})
+
 describe("资产客户端 · 结论三态", () => {
   test("401 ⇒ rejected「登录状态已失效」；403 ⇒ rejected 原样带服务端消息", async () => {
     const 未登录 = await createAssetApi(替身(() => new Response(null, { status: 401 })).send).list()
@@ -416,6 +477,20 @@ describe("资产客户端 · 结论三态", () => {
     ).transition("a1", "reject_business", "  ")
 
     expect(out).toEqual({ kind: "rejected", message: "驳回必须填写理由", field: "reason" })
+  })
+
+  test("409 带 code（site_id_conflict）⇒ rejected 保留业务码，界面据此给冲突提示", async () => {
+    const out = await createAssetApi(
+      替身(() =>
+        json({ error: "站点系统标识 pilot-system 已被其他活跃站点技能占用：asset-other", code: "site_id_conflict" }, 409),
+      ).send,
+    ).transition("a1", "publish_tech")
+
+    expect(out).toEqual({
+      kind: "rejected",
+      message: "站点系统标识 pilot-system 已被其他活跃站点技能占用：asset-other",
+      code: "site_id_conflict",
+    })
   })
 
   test("409 ⇒ rejected（状态已变，不是「没说成」）；5xx 与网络错 ⇒ failed", async () => {

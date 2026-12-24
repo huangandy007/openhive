@@ -27,6 +27,7 @@ const 行 = (id: string, name: string, 覆写: Partial<AssetRow> = {}): AssetRow
   version: 1,
   updatedAt: 1_759_000_000,
   publishedAt: null,
+  siteId: null,
   ...覆写,
 })
 
@@ -58,6 +59,7 @@ function 假后端(失败 = false): AssetApi {
     searchReaders: async () => ({ kind: "ok", value: [] }),
     // Storybook 里点「新建 MCP 资产」→ 创建：内存替身，按成功回一个 id（不连网）。
     createMcpDraft: async () => ({ kind: "ok", value: { assetId: "asset_story_mcp" } }),
+    siteSkillDetail: async () => ({ kind: "failed", message: "story 没有站点技能详情" }),
   }
 }
 

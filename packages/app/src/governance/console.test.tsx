@@ -148,6 +148,7 @@ describe("治理后台 · 全屏骨架", () => {
                 iterationNote: "",
                 iterationWorkspace: null,
                 iterationSubmitted: false,
+                siteId: null,
               },
             ],
           }
@@ -159,6 +160,7 @@ describe("治理后台 · 全屏骨架", () => {
         createMcpDraft: async () => ({ kind: "failed", message: "本用例不新建 MCP" }),
         submit: async () => ({ kind: "failed", message: "本用例不提交审核" }),
         readers: async () => ({ kind: "failed", message: "本用例不读授权对象" }),
+        siteSkillDetail: async () => ({ kind: "failed", message: "本用例不读站点技能详情" }),
       },
     })
     await flush()

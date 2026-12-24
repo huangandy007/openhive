@@ -59,6 +59,7 @@ const TARGET: TokenSubject = {
 /** 客户端契约：字面量，不 import 生产常量（`#003-05`）。 */
 const GOV = "/openhive/governance/assets"
 const transitionUrl = (id: string) => `${GOV}/${id}/transition`
+const detailUrl = (id: string) => `${GOV}/${id}/site-skill`
 
 const ASSETS_ROOT = mkdtempSync(join(tmpdir(), "openhive-gov-site-assets-"))
 const WORKSPACE_ROOT = mkdtempSync(join(tmpdir(), "openhive-gov-site-workspaces-"))
@@ -198,6 +199,17 @@ const ErrorResponse = Schema.Struct({
   error: Schema.String,
   code: Schema.optional(Schema.String),
   field: Schema.optional(Schema.String),
+})
+const SiteSkillDetailResponse = Schema.Struct({
+  siteId: Schema.String,
+  id: Schema.String,
+  name: Schema.String,
+  entry_urls: Schema.Array(Schema.String),
+  page_fingerprint: Schema.Array(Schema.String),
+  auth_signals: Schema.Array(Schema.String),
+  forbidden: Schema.Array(Schema.String),
+  writes: Schema.Array(Schema.String),
+  body: Schema.String,
 })
 const 迭代列表 = Schema.Struct({
   assets: Schema.Array(
@@ -659,6 +671,125 @@ describe("029 · 治理台站点技能生命周期（FR-007 / FR-008 / FR-020 / 
  *    因此冲突的真实入口是「非活跃 → 活跃」（作者 `submit_review`，T006 已测）与并发写
  *    （23505 兜底，T005 服务层已测）。发布出口这里钉的是错误翻译本身（409 + 业务码）。
  */
+describe("029 · 治理台站点技能详情（T015 / FR-019）", () => {
+  it.live("FR-019：按状态读取站点技能内容并经 parseSiteSkill 解析出 siteId、7 字段与正文", () =>
+    Effect.gen(function* () {
+      // 审核中 → pending/<id>/SKILL.md
+      const 审核id = "asset-gov-site-detail-review"
+      const 审核站点 = "site-detail-review"
+      const 审核文档 = 站点技能文档(审核站点, "警综系统", "# 审核版\n第一步\n")
+      // 已发布 → global/site-skills/<id>/SKILL.md
+      const 发布id = "asset-gov-site-detail-published"
+      const 发布站点 = "site-detail-published"
+      const 发布文档 = 站点技能文档(发布站点, "资金查控", "# 发布版\n")
+      // 草稿 → draft/<id>/SKILL.md
+      const 草稿id = "asset-gov-site-detail-draft"
+      const 草稿站点 = "site-detail-draft"
+      const 草稿文档 = 站点技能文档(草稿站点, "草稿站点", "# 草稿版\n")
+      // 迭代中未提交 pending → 回退到旧发布目录
+      const 迭代id = "asset-gov-site-detail-iterating"
+      const 迭代站点 = "site-detail-iterating"
+      const 迭代文档 = 站点技能文档(迭代站点, "迭代旧版", "# 线上旧版\n")
+
+      yield* Effect.promise(async () => {
+        await insertAsset(pg!.db, 资产({ id: 审核id, name: "审核站点详情", status: "in_review", siteId: 审核站点 }))
+        写技能文件(join(ASSETS_ROOT, "pending", 审核id), 审核文档)
+        await insertAsset(
+          pg!.db,
+          资产({ id: 发布id, name: "发布站点详情", status: "published", siteId: 发布站点, publishedAt: 2_000 }),
+        )
+        写技能文件(join(ASSETS_ROOT, "global", "site-skills", 发布id), 发布文档)
+        await insertAsset(pg!.db, 资产({ id: 草稿id, name: "草稿站点详情", status: "draft", siteId: 草稿站点 }))
+        写技能文件(join(ASSETS_ROOT, "draft", 草稿id), 草稿文档)
+        await insertAsset(
+          pg!.db,
+          资产({ id: 迭代id, name: "迭代站点详情", status: "iterating", siteId: 迭代站点, publishedAt: 2_000 }),
+        )
+        写技能文件(join(ASSETS_ROOT, "global", "site-skills", 迭代id), 迭代文档)
+      })
+
+      const 审核 = yield* get(EXPERT, detailUrl(审核id))
+      expect(审核.status).toBe(200)
+      const 审核体 = yield* json(SiteSkillDetailResponse, 审核)
+      expect(审核体.siteId).toBe(审核站点)
+      expect(审核体.id).toBe(审核站点)
+      expect(审核体.name).toBe("警综系统")
+      expect(审核体.entry_urls).toEqual(["https://example.test/login"])
+      expect(审核体.page_fingerprint).toEqual(["text=登录"])
+      expect(审核体.auth_signals).toEqual(["url:/login"])
+      expect(审核体.forbidden).toEqual(["删除"])
+      expect(审核体.writes).toEqual(["审批"])
+      expect(审核体.body).toContain("# 审核版")
+      expect(审核体.body).toContain("第一步")
+
+      const 发布 = yield* get(ADMIN, detailUrl(发布id))
+      expect(发布.status).toBe(200)
+      expect((yield* json(SiteSkillDetailResponse, 发布)).body).toContain("# 发布版")
+
+      const 草稿 = yield* get(EXPERT, detailUrl(草稿id))
+      expect(草稿.status).toBe(200)
+      expect((yield* json(SiteSkillDetailResponse, 草稿)).body).toContain("# 草稿版")
+
+      const 迭代 = yield* get(EXPERT, detailUrl(迭代id))
+      expect(迭代.status).toBe(200)
+      expect((yield* json(SiteSkillDetailResponse, 迭代)).body).toContain("# 线上旧版")
+    }))
+
+  it.live("FR-019：详情只读走治理 read 权限；未登录 401 / 无权限 403 / 非站点技能 400 / 不存在 404", () =>
+    Effect.gen(function* () {
+      const id = "asset-gov-site-detail-auth"
+      const 站点 = "site-detail-auth"
+      yield* Effect.promise(async () => {
+        await insertAsset(pg!.db, 资产({ id, name: "权限站点详情", status: "in_review", siteId: 站点 }))
+        写技能文件(join(ASSETS_ROOT, "pending", id), 站点技能文档(站点, "权限站点", "# 权限\n"))
+        await insertAsset(
+          pg!.db,
+          资产({ id: "asset-gov-site-detail-skill", name: "普通技能", status: "in_review", type: "skill" }),
+        )
+      })
+
+      expect((yield* get(null, detailUrl(id))).status).toBe(401)
+      // OWNER 不是管理员且没有治理角色 ⇒ 治理 read 门拒绝（不是 404）。
+      expect((yield* get(OWNER, detailUrl(id))).status).toBe(403)
+      expect((yield* get(EXPERT, detailUrl(id))).status).toBe(200)
+      expect((yield* get(ADMIN, detailUrl(id))).status).toBe(200)
+
+      const 非站点 = yield* get(EXPERT, detailUrl("asset-gov-site-detail-skill"))
+      expect(非站点.status).toBe(400)
+      expect((yield* json(ErrorResponse, 非站点)).error).toContain("不是站点技能")
+
+      const 不存在 = yield* get(EXPERT, detailUrl("asset-gov-site-detail-missing"))
+      expect(不存在.status).toBe(404)
+    }))
+
+  it.live("FR-019：内容缺失 ⇒ 409；内容非法 / frontmatter id 不一致 ⇒ 400 site_skill_invalid", () =>
+    Effect.gen(function* () {
+      const 缺id = "asset-gov-site-detail-nofile"
+      const 坏id = "asset-gov-site-detail-bad"
+      const 错id = "asset-gov-site-detail-mismatch"
+      yield* Effect.promise(async () => {
+        await insertAsset(pg!.db, 资产({ id: 缺id, name: "缺文件", status: "in_review", siteId: "site-nofile" }))
+        await insertAsset(pg!.db, 资产({ id: 坏id, name: "坏内容", status: "in_review", siteId: "site-bad" }))
+        写技能文件(join(ASSETS_ROOT, "pending", 坏id), "---\nid: site-bad\nname: 缺字段\n---\n")
+        await insertAsset(pg!.db, 资产({ id: 错id, name: "id 不一致", status: "in_review", siteId: "site-a" }))
+        写技能文件(join(ASSETS_ROOT, "pending", 错id), 站点技能文档("site-b"))
+      })
+
+      const 缺失 = yield* get(EXPERT, detailUrl(缺id))
+      expect(缺失.status).toBe(409)
+
+      const 坏 = yield* get(EXPERT, detailUrl(坏id))
+      expect(坏.status).toBe(400)
+      const 坏体 = yield* json(ErrorResponse, 坏)
+      expect(坏体.code).toBe("site_skill_invalid")
+      expect(坏体.error).toContain("frontmatter 缺少字段")
+
+      const 不一致 = yield* get(EXPERT, detailUrl(错id))
+      expect(不一致.status).toBe(400)
+      expect((yield* json(ErrorResponse, 不一致)).code).toBe("site_skill_invalid")
+    }))
+})
+
 describe("FR-020 · 治理出口站点技能错误码映射", () => {
   test("site_skill_invalid / site_id_conflict / site_id_immutable 映射为既有状态码 + 业务码", () => {
     const 用例 = [
