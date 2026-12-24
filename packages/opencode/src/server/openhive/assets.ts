@@ -1052,6 +1052,14 @@ function 失败(error: unknown) {
       // 走不到发布闸；留着是给编译期闸门一个出口（缺席 ⇒ `never` 赋值红）。
       case "ingest_gate_failed":
         return fail(CONFLICT, error.message)
+      // 【保留的定制 · 029】站点技能校验闸（FR-003 / FR-004 / FR-005）：
+      // 内容非法 / 超限 / 校验闸缺失 / 迭代改 id 是输入问题（400）；
+      // 活跃 site_id 冲突是资源冲突（409）。
+      case "site_skill_invalid":
+      case "site_id_immutable":
+        return fail(BAD_REQUEST, error.message)
+      case "site_id_conflict":
+        return fail(CONFLICT, error.message)
       default: {
         const 未覆盖: never = error.code
         throw new Error(`未映射的流转错误码：${String(未覆盖)}`)

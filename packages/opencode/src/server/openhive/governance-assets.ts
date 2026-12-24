@@ -868,6 +868,13 @@ export function 映射错误(
       // 【保留的定制 · 016】入库包识别卡校验未过（M10）：发布前提不成立，409 ＋ 逐条问题项。
       case "ingest_gate_failed":
         return { status: CONFLICT, message: error.message, problems: error.problems ?? [] }
+      // 【保留的定制 · 029】站点技能校验闸（FR-003 / FR-004 / FR-005）：
+      // 内容非法 / 超限 / 校验闸缺失 / 迭代改 id 是输入问题（400）；活跃 site_id 冲突 409。
+      case "site_skill_invalid":
+      case "site_id_immutable":
+        return { status: BAD_REQUEST, message: error.message }
+      case "site_id_conflict":
+        return { status: CONFLICT, message: error.message }
       default: {
         // 编译期闸门（与作者出口 `assets.ts` 的 `失败()` 同款）：`TransitionErrorCode` 新增了
         // 码却没在上面归类 ⇒ `error.code` 不是 `never` ⇒ typecheck 红。没有这道闸，漏映射的码

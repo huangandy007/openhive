@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto"
+import { pgErrorCode } from "@opencode-ai/auth/pg-errors"
 import { grantsFor, type GrantRow } from "@opencode-ai/auth/rbac"
 import {
   AssetMetadataError,
+  activeSiteSkillConflict,
   assertValidAssetMetadata,
   assetById,
   deleteAsset,
@@ -34,6 +36,7 @@ import type { AssetMetadata } from "./metadata"
 import { AssetNotificationError, notifyAssetTransition } from "./notify"
 import { linkSkill, unlinkSkill } from "./project-skill-link"
 import { authorizeTransition } from "./review"
+import type { SiteSkillGate } from "./site-skill-gate"
 import {
   archiveDirectory,
   assertSafeSegment,
@@ -474,6 +477,15 @@ const VERSION_REVERTING_ACTIONS: ReadonlySet<SkillAction> = new Set(["abort_iter
 /** 只有发布类动作可以选可见范围：其它动作带了就是调用方理解错了（不静默忽略）。 */
 const SCOPE_SELECTING_ACTIONS: ReadonlySet<SkillAction> = new Set(["publish_tech", "publish_iteration"])
 
+/** 【保留的定制 · 029】站点技能必须通过校验闸的流转动作（FR-003 / FR-004 / FR-005 / FR-008）。 */
+const SITE_SKILL_GATED_ACTIONS: ReadonlySet<SkillAction> = new Set([
+  "submit_review",
+  "submit_iteration",
+  "publish_tech",
+  "publish_iteration",
+  "bring_online",
+])
+
 /**
  * 解析这次流转的可见范围，返回**生效后**的 metadata（发布时可能替换 `visibility`）。
  *
@@ -600,6 +612,87 @@ function iterationColumnsOf(
   return undefined
 }
 
+/** 【保留的定制 · 029】本次站点技能流转要校验的目录（草稿副本 / 工作副本 / pending / 发布目录）。 */
+function 站点技能校验目录(
+  root: string,
+  asset: AssetMetadata,
+  action: SkillAction,
+  迭代: IterationTarget | undefined,
+): string | undefined {
+  switch (action) {
+    case "submit_review":
+      return draftDirectory(root, asset.id)
+    case "submit_iteration":
+      return 迭代?.directory ?? undefined
+    case "publish_tech":
+    case "publish_iteration":
+      return pendingDirectory(root, asset.id)
+    case "bring_online":
+      return sharedDirectoryOf(root, asset)
+    default:
+      return undefined
+  }
+}
+
+/**
+ * 【保留的定制 · 029】站点技能流转校验闸（FR-003 / FR-004 / FR-005 / FR-008）。
+ *
+ * 在文件步骤与写库之前执行（`#004-09`）：不过闸就一个文件都不搬、状态不动。
+ * - 闸缺失 ⇒ fail-closed `site_skill_invalid`；
+ * - 内容 / 大小非法（由注入实现调 `parseSiteSkill` + `SITE_SKILL_MAX_BYTES`）⇒ `site_skill_invalid`；
+ * - frontmatter `id` 与资产 `siteId` 不一致：迭代动作 ⇒ `site_id_immutable`，其余 ⇒ `site_skill_invalid`；
+ * - 活跃状态内 `site_id` 冲突（排除自身）⇒ `site_id_conflict`。
+ *
+ * 文件缺失时（除 `bring_online`）不在这里抢既有文件步骤的错误码
+ * （`draft_content_missing` / `iteration_not_submitted` / `invalid_source` /
+ * `source_directory_required`）；`bring_online` 没有文件步骤，由闸直接判定发布目录内容。
+ */
+async function 校验站点技能流转(input: {
+  readonly db: AssetTarget
+  readonly root: string
+  readonly asset: AssetMetadata
+  readonly action: SkillAction
+  readonly 迭代: IterationTarget | undefined
+  readonly gate: SiteSkillGate | undefined
+}): Promise<void> {
+  const { db, root, asset, action, 迭代, gate } = input
+  if (gate === undefined) {
+    throw new AssetTransitionError(
+      "site_skill_invalid",
+      `站点技能 ${action} 缺少校验闸（fail-closed）：${asset.id}`,
+    )
+  }
+  const 目录 = 站点技能校验目录(root, asset, action, 迭代)
+  if (目录 === undefined) return
+  if (action !== "bring_online" && !(await directoryExists(目录))) return
+
+  const 校验 = await gate.inspect(目录)
+  if (!校验.ok) {
+    throw new AssetTransitionError(
+      "site_skill_invalid",
+      `站点技能校验未过：${校验.problems.join("；")}`,
+    )
+  }
+
+  const 迭代动作 = action === "submit_iteration" || action === "publish_iteration"
+  if (asset.siteId === null || 校验.siteId !== asset.siteId) {
+    throw new AssetTransitionError(
+      迭代动作 ? "site_id_immutable" : "site_skill_invalid",
+      迭代动作
+        ? `迭代不可修改站点系统标识：资产 ${asset.siteId ?? "（空）"}，内容为 ${校验.siteId}`
+        : `站点技能 frontmatter id 与资产站点标识不一致：${校验.siteId} ≠ ${asset.siteId ?? "（空）"}`,
+    )
+  }
+
+  const 占用 = await activeSiteSkillConflict(db, asset.siteId, asset.id)
+  if (占用 !== undefined) {
+    throw new AssetTransitionError(
+      "site_id_conflict",
+      `站点系统标识 ${asset.siteId} 已被其他活跃站点技能占用：${占用.id}`,
+    )
+  }
+}
+
 export interface TransitionAssetInput {
   readonly db: AssetTarget
   readonly root: string
@@ -635,6 +728,15 @@ export interface TransitionAssetInput {
    * `asset-service` 不依赖它 ⇒ 由出口拼好传进来。发布闸只认这一份校验（`ingest-gate.ts`）。
    */
   readonly ingestGate?: Pick<IngestGateInput, "词汇" | "已占用id">
+  /**
+   * 【保留的定制 · 029】站点技能校验闸（FR-003 / FR-004 / FR-005 / FR-008）。
+   *
+   * `site_skill` 的 submit_review / submit_iteration / publish_tech / publish_iteration /
+   * bring_online 在文件步骤与写库之前调用它校验内容与大小、frontmatter id 不可变与活跃
+   * `site_id` 冲突。校验规则唯一来源在 opencode 的 `parseSiteSkill`，这里只收注入结果；
+   * 缺省即 fail-closed（`site_skill_invalid`），不因为出口漏接线而悄悄放行。
+   */
+  readonly siteSkillGate?: SiteSkillGate
 }
 
 /** 一次已落地的文件步骤；`commit` 清理备份，`rollback` 把文件退回原样。 */
@@ -679,6 +781,8 @@ interface StorageStep {
  * ## 类型边界
  *
  * Skill 与 MCP 共用 7 状态机；MCP 只是不落文件（`prepareStorageStep` 开头短路）。
+ * 【保留的定制 · 029】`site_skill` 同样复用 7 状态机（FR-007），额外在文件步骤前过
+ * `siteSkillGate` 校验闸（见 `校验站点技能流转`）。
  * 知识库的简化生命周期未实现，继续抛 `unsupported_asset_type`。
  */
 export async function transitionAsset(input: TransitionAssetInput): Promise<AssetMetadata> {
@@ -709,11 +813,12 @@ export async function transitionAsset(input: TransitionAssetInput): Promise<Asse
   // 迭代三条动作要碰工作副本；落点在这里一次算定（授权之后、搬运之前，`#004-09`）。
   // 判据写「存储意图 + 源要从工作副本取」，而不是动作列表：**存储意图才是「要不要搬文件」
   // 的真相**，按动作列表写第二份判断就是两份口径（`#002-06`）。
+  // 【保留的定制 · 029】`site_skill` 复用 Skill 的迭代工作副本（FR-007）。
   // 【保留的定制 · 同步上游时不要丢】MCP 没有工作副本（设计 §3.1.4）：
   // 迭代三条动作对它是空操作，不能走 `迭代目标()`——那个函数对 `start_iteration`
   // 强制要求 workspaceRoot / projectId，对 MCP 是编码错误而不是缺参数。
   const 迭代 =
-    asset.type === "skill" &&
+    (asset.type === "skill" || asset.type === "site_skill") &&
     (applied.storage === "copy_publish_to_workspace" ||
       applied.storage === "discard_pending" ||
       applied.action === "submit_iteration")
@@ -772,6 +877,17 @@ export async function transitionAsset(input: TransitionAssetInput): Promise<Asse
       )
     }
   }
+  // 【保留的定制 · 029】站点技能校验闸：在文件步骤与写库之前（`#004-09`）。
+  if (asset.type === "site_skill" && SITE_SKILL_GATED_ACTIONS.has(applied.action)) {
+    await 校验站点技能流转({
+      db,
+      root,
+      asset: 生效,
+      action: applied.action,
+      迭代,
+      gate: input.siteSkillGate,
+    })
+  }
 
   const step = await prepareStorageStep(root, 生效, applied, asset, 迭代, input.workspaceRoot)
 
@@ -821,6 +937,16 @@ export async function transitionAsset(input: TransitionAssetInput): Promise<Asse
 
     if (step?.commit !== undefined) await step.commit()
   } catch (error) {
+    // 【保留的定制 · 029】应用层预检之外，迁移的部分唯一索引是并发兜底：
+    // 并发抢到同一 `site_id` 时把裸 23505 映射成 `site_id_conflict`（出口 409），
+    // 而不是从出口漏成 500；文件步骤仍按既有 rollback 收回。
+    const 映射后错误 =
+      asset.type === "site_skill" && pgErrorCode(error) === "23505"
+        ? new AssetTransitionError(
+            "site_id_conflict",
+            `站点系统标识 ${asset.siteId ?? "（空）"} 已被其他活跃站点技能占用（并发写入）：${asset.id}`,
+          )
+        : error
     if (step !== undefined) {
       try {
         if (他人已落地) await step.commit?.()
@@ -828,13 +954,13 @@ export async function transitionAsset(input: TransitionAssetInput): Promise<Asse
       } catch (rollbackError) {
         // oxlint-disable-next-line preserve-caught-error -- 第三个参数已带 `cause`；规则只认「二参 + cause」写法（实测 oxlint 1.60）。
         throw new AggregateError(
-          [error, rollbackError],
+          [映射后错误, rollbackError],
           `资产 ${asset.id} 的 ${applied.action} 失败，且文件收尾未完成`,
-          { cause: error },
+          { cause: 映射后错误 },
         )
       }
     }
-    throw error
+    throw 映射后错误
   }
 
   // 通知在流转**提交之后**写（T010）。失败不能回滚已生效的状态——那会让文件与元数据
@@ -1120,17 +1246,22 @@ async function prepareStorageStep(
           if (applied.action === "publish_tech" || applied.action === "publish_iteration") {
             if (workspaceRoot !== undefined) {
               const 草稿 = draftDirectory(root, asset.id)
-              try {
-                const 重指 = await retargetAssetLinksAcrossWorkspaces(workspaceRoot, asset.id, 草稿, target)
-                for (const 失败 of 重指.failed) {
-                  console.warn(
-                    `[openhive-asset-publish] 资产 ${asset.id} 发布后重指链接失败：${失败.directory}`,
-                    失败.error,
-                  )
+              // 【保留的定制 · 029】普通 skill 发布后重指项目 `.opencode/skill` 链接；
+              // `site_skill` 不参与内核普通 skill 扫描（FR-010），不得触碰项目 skill 链接——
+              // 只按既有 workspaceRoot 语义清理草稿副本。
+              if (asset.type === "skill") {
+                try {
+                  const 重指 = await retargetAssetLinksAcrossWorkspaces(workspaceRoot, asset.id, 草稿, target)
+                  for (const 失败 of 重指.failed) {
+                    console.warn(
+                      `[openhive-asset-publish] 资产 ${asset.id} 发布后重指链接失败：${失败.directory}`,
+                      失败.error,
+                    )
+                  }
+                } catch (error) {
+                  // 有意不冒出去：见上。整段抛错（理论上只有编码错误）同样要留痕。
+                  console.warn(`[openhive-asset-publish] 资产 ${asset.id} 发布后重指链接失败`, error)
                 }
-              } catch (error) {
-                // 有意不冒出去：见上。整段抛错（理论上只有编码错误）同样要留痕。
-                console.warn(`[openhive-asset-publish] 资产 ${asset.id} 发布后重指链接失败`, error)
               }
               try {
                 if (await directoryExists(草稿)) await removeDirectory(root, 草稿)

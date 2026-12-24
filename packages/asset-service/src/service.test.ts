@@ -20,10 +20,12 @@ import {
   storeAsset,
   transitionAsset,
 } from "./service"
+import type { SiteSkillGate } from "./site-skill-gate"
 import {
   archiveDirectory,
   copyDirectory,
   draftDirectory,
+  iterationWorkspaceDirectory,
   pendingDirectory,
   publishDirectory,
 } from "./storage"
@@ -2124,6 +2126,508 @@ describe("transitionAsset · 生命周期流转（T008）", () => {
 
     expect(codeOf(error)).toBe("visibility_not_applicable")
     expect((await assetById(db, "asset_1"))?.status).toBe("in_review")
+  })
+})
+
+describe("transitionAsset · 站点技能校验闸与生命周期（029 FR-003/004/005/007/008/011）", () => {
+  const 作者 = { userId: "u1", department: "经侦支队" }
+  const 业务管理员 = { userId: "u2", department: "法制支队" }
+  const 系统管理员 = { userId: "u3", department: "科信支队" }
+  const 资产 = "asset_site"
+  const 站点 = "pilot-system"
+  const 审 = [{ resourceType: "site_skill", resourceId: 资产, perm: "review" }]
+  const 管 = [{ resourceType: "site_skill", resourceId: 资产, perm: "admin" }]
+  const 迭代相对路径 = "u1/p1/.openhive/iterations/asset_site"
+
+  function codeOf(error: Error): string | undefined {
+    return error instanceof AssetTransitionError ? error.code : undefined
+  }
+
+  function 站点元数据(overrides: Partial<AssetMetadata> = {}): AssetMetadata {
+    return metadata({
+      id: 资产,
+      name: "资金流向站点技能",
+      type: "site_skill",
+      siteId: 站点,
+      visibility: "department",
+      ...overrides,
+    })
+  }
+
+  async function seedSite(
+    db: ProductionDb["db"],
+    overrides: Partial<AssetMetadata> = {},
+  ): Promise<void> {
+    await insertAsset(db, 站点元数据(overrides))
+  }
+
+  const 站点发布目录 = (root: string, id = 资产) =>
+    publishDirectory(root, "site_skill", { visibility: "department", department: "经侦支队" }, id)
+  const 站点待审目录 = (root: string, id = 资产) => pendingDirectory(root, id)
+
+  function 过闸(siteId = 站点, 记录?: string[]): SiteSkillGate {
+    return {
+      async inspect(dir) {
+        记录?.push(dir)
+        return { ok: true, siteId }
+      },
+    }
+  }
+
+  function 拒绝闸(
+    problems: readonly string[] = ["缺少字段：writes", "站点技能内容超过大小上限：70000 字节"],
+  ): SiteSkillGate {
+    return {
+      async inspect() {
+        return { ok: false, problems }
+      },
+    }
+  }
+
+  /**
+   * 让生命周期 UPDATE 执行前先插一条并发写入（按 SQL 文本识别，不依赖查询次数）。
+   * 用于验证「文件先、元数据后」在站点技能上仍会回滚搬走的目录。
+   */
+  function 更新前抢改(real: AssetTarget, before: SQL): AssetTarget {
+    return {
+      async execute(query) {
+        if (typeof query === "object" && query !== null) {
+          const chunks: unknown = Reflect.get(query, "queryChunks")
+          const first: unknown = Array.isArray(chunks) ? chunks[0] : undefined
+          const value: unknown =
+            typeof first === "object" && first !== null ? Reflect.get(first, "value") : undefined
+          const 是更新 =
+            Array.isArray(value) &&
+            value.some((part) => typeof part === "string" && part.includes("update auth.asset"))
+          if (是更新) await real.execute(before)
+        }
+        return real.execute(query)
+      },
+    }
+  }
+
+  test("FR-007：site_skill 走通提交→业务通过→技术发布，目录按 site-skills 落盘且每步过闸", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, { status: "draft" })
+    const 草稿 = draftDirectory(root, 资产)
+    await writeSkill(草稿, "站点技能 v1")
+    const 看到: string[] = []
+    const gate = 过闸(站点, 看到)
+
+    const submitted = await transitionAsset({
+      db,
+      root,
+      assetId: 资产,
+      action: "submit_review",
+      viewer: 作者,
+      grants: [],
+      siteSkillGate: gate,
+      now: 2_000,
+    })
+    expect(submitted.status).toBe("in_review")
+    expect(看到).toEqual([草稿])
+    expect(await readFile(join(站点待审目录(root), "SKILL.md"), "utf8")).toBe("站点技能 v1")
+
+    const approved = await transitionAsset({
+      db,
+      root,
+      assetId: 资产,
+      action: "approve_business",
+      viewer: 业务管理员,
+      grants: 审,
+      now: 2_001,
+    })
+    expect(approved.status).toBe("pending_tech")
+
+    const published = await transitionAsset({
+      db,
+      root,
+      assetId: 资产,
+      action: "publish_tech",
+      viewer: 系统管理员,
+      grants: 管,
+      siteSkillGate: gate,
+      now: 2_002,
+    })
+    expect(published.status).toBe("published")
+    expect(published.publishedAt).toBe(2_002)
+    expect(看到).toEqual([草稿, 站点待审目录(root)])
+    expect(await readFile(join(站点发布目录(root), "SKILL.md"), "utf8")).toBe("站点技能 v1")
+    expect(await exists(站点待审目录(root))).toBe(false)
+  })
+
+  test("FR-004：site_skill 缺校验闸 ⇒ fail-closed site_skill_invalid，状态与目录零副作用", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, { status: "draft" })
+    await writeSkill(draftDirectory(root, 资产), "站点技能 v1")
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db,
+        root,
+        assetId: 资产,
+        action: "submit_review",
+        viewer: 作者,
+        grants: [],
+        now: 2_000,
+      }),
+    )
+    expect(codeOf(错误)).toBe("site_skill_invalid")
+    expect((await assetById(db, 资产))?.status).toBe("draft")
+    expect(await exists(站点待审目录(root))).toBe(false)
+  })
+
+  test("FR-004：site_skill 内容非法/超限由注入闸拒绝 ⇒ site_skill_invalid，不复制不进审核", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, { status: "draft" })
+    await writeSkill(draftDirectory(root, 资产), "站点技能内容")
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db,
+        root,
+        assetId: 资产,
+        action: "submit_review",
+        viewer: 作者,
+        grants: [],
+        siteSkillGate: 拒绝闸(),
+        now: 2_000,
+      }),
+    )
+    expect(codeOf(错误)).toBe("site_skill_invalid")
+    expect(错误.message).toContain("缺少字段：writes")
+    expect(错误.message).toContain("超过大小上限")
+    expect((await assetById(db, 资产))?.status).toBe("draft")
+    expect(await exists(站点待审目录(root))).toBe(false)
+  })
+
+  test("FR-003：活跃站点技能占用同一 site_id ⇒ 提交审核 site_id_conflict，不进入审核", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, { status: "draft" })
+    await insertAsset(db, 站点元数据({ id: "asset_other", name: "占用者", status: "published" }))
+    await writeSkill(draftDirectory(root, 资产), "站点技能内容")
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db,
+        root,
+        assetId: 资产,
+        action: "submit_review",
+        viewer: 作者,
+        grants: [],
+        siteSkillGate: 过闸(),
+        now: 2_000,
+      }),
+    )
+    expect(codeOf(错误)).toBe("site_id_conflict")
+    expect((await assetById(db, 资产))?.status).toBe("draft")
+    expect(await exists(站点待审目录(root))).toBe(false)
+  })
+
+  test("FR-003：并发写入占用同一 site_id 撞部分唯一索引 ⇒ 仍映射 site_id_conflict 并回滚文件", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, { status: "draft" })
+    // 预检时它还是 archived（不占用）；在本次 UPDATE 前一刻被并发写者改成 published 抢到 site_id。
+    await insertAsset(db, 站点元数据({ id: "asset_racer", name: "并发占用者", status: "archived" }))
+    await writeSkill(draftDirectory(root, 资产), "站点技能内容")
+    const 抢占 = 更新前抢改(db, sql`update auth.asset set status = 'published' where id = 'asset_racer'`)
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db: 抢占,
+        root,
+        assetId: 资产,
+        action: "submit_review",
+        viewer: 作者,
+        grants: [],
+        siteSkillGate: 过闸(),
+        now: 2_000,
+      }),
+    )
+    expect(codeOf(错误)).toBe("site_id_conflict")
+    expect((await assetById(db, 资产))?.status).toBe("draft")
+    expect(await exists(站点待审目录(root))).toBe(false)
+    expect((await assetById(db, "asset_racer"))?.status).toBe("published")
+  })
+
+  test("FR-008：技术发布前重校验 pending；闸拒绝 ⇒ site_skill_invalid，不搬目录不改状态", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, { status: "pending_tech" })
+    await writeSkill(站点待审目录(root), "待发布内容")
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db,
+        root,
+        assetId: 资产,
+        action: "publish_tech",
+        viewer: 系统管理员,
+        grants: 管,
+        siteSkillGate: 拒绝闸(["frontmatter 缺少字段：writes"]),
+        now: 2_100,
+      }),
+    )
+    expect(codeOf(错误)).toBe("site_skill_invalid")
+    expect(错误.message).toContain("缺少字段：writes")
+    expect((await assetById(db, 资产))?.status).toBe("pending_tech")
+    expect(await readFile(join(站点待审目录(root), "SKILL.md"), "utf8")).toBe("待发布内容")
+    expect(await exists(站点发布目录(root))).toBe(false)
+  })
+
+  test("FR-004/FR-008：迭代发布闸拒绝 ⇒ 不替换发布目录，旧版与 iterating 状态不变", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, {
+      status: "iterating",
+      version: 2,
+      publishedAt: 1_500,
+      iterationNote: "补一条规则",
+      iterationWorkspace: 迭代相对路径,
+    })
+    await writeSkill(站点发布目录(root), "v1")
+    await writeSkill(站点待审目录(root), "v2-超限或非法")
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db,
+        root,
+        assetId: 资产,
+        action: "publish_iteration",
+        viewer: 系统管理员,
+        grants: 管,
+        siteSkillGate: 拒绝闸(["站点技能内容超过大小上限：70000 字节"]),
+        now: 2_200,
+      }),
+    )
+    expect(codeOf(错误)).toBe("site_skill_invalid")
+    const 现状 = await assetById(db, 资产)
+    expect(现状?.status).toBe("iterating")
+    expect(现状?.version).toBe(2)
+    expect(await readFile(join(站点发布目录(root), "SKILL.md"), "utf8")).toBe("v1")
+    expect(await readFile(join(站点待审目录(root), "SKILL.md"), "utf8")).toBe("v2-超限或非法")
+  })
+
+  test("FR-005：提交迭代改动 frontmatter id ⇒ site_id_immutable，旧发布版保持可用", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    const 沙箱根 = tempRoot()
+    const 工作副本 = iterationWorkspaceDirectory(沙箱根, 迭代相对路径)
+    await seedSite(db, {
+      status: "iterating",
+      version: 2,
+      publishedAt: 1_500,
+      iterationNote: "改系统标识",
+      iterationWorkspace: 迭代相对路径,
+    })
+    await writeSkill(站点发布目录(root), "v1")
+    await writeSkill(工作副本, "v2-换了 id")
+    const 看到: string[] = []
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db,
+        root,
+        assetId: 资产,
+        action: "submit_iteration",
+        viewer: 作者,
+        grants: [],
+        workspaceRoot: 沙箱根,
+        siteSkillGate: 过闸("other-site", 看到),
+        now: 2_300,
+      }),
+    )
+    expect(codeOf(错误)).toBe("site_id_immutable")
+    expect(看到).toEqual([工作副本])
+    const 现状 = await assetById(db, 资产)
+    expect(现状?.status).toBe("iterating")
+    expect(现状?.version).toBe(2)
+    expect(await readFile(join(站点发布目录(root), "SKILL.md"), "utf8")).toBe("v1")
+    expect(await exists(站点待审目录(root))).toBe(false)
+  })
+
+  test("FR-007：site_skill 支持发起迭代、提交迭代与迭代发布（工作副本与 pending 均过闸）", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    const 沙箱根 = tempRoot()
+    await seedSite(db, { status: "published", version: 1, publishedAt: 1_500 })
+    await writeSkill(站点发布目录(root), "v1")
+    const 看到: string[] = []
+    const gate = 过闸(站点, 看到)
+    const 工作副本 = iterationWorkspaceDirectory(沙箱根, 迭代相对路径)
+
+    const iterating = await transitionAsset({
+      db,
+      root,
+      assetId: 资产,
+      action: "start_iteration",
+      viewer: 作者,
+      grants: [],
+      reason: "补一条口径",
+      workspaceRoot: 沙箱根,
+      projectId: "p1",
+      now: 3_000,
+    })
+    expect(iterating.status).toBe("iterating")
+    expect(iterating.version).toBe(2)
+    expect(iterating.iterationWorkspace).toBe(迭代相对路径)
+    expect(await readFile(join(工作副本, "SKILL.md"), "utf8")).toBe("v1")
+
+    await writeFile(join(工作副本, "SKILL.md"), "v2")
+    const submitted = await transitionAsset({
+      db,
+      root,
+      assetId: 资产,
+      action: "submit_iteration",
+      viewer: 作者,
+      grants: [],
+      workspaceRoot: 沙箱根,
+      siteSkillGate: gate,
+      now: 3_001,
+    })
+    expect(submitted.status).toBe("iterating")
+    expect(submitted.version).toBe(2)
+    expect(看到).toEqual([工作副本])
+    expect(await readFile(join(站点待审目录(root), "SKILL.md"), "utf8")).toBe("v2")
+
+    const published = await transitionAsset({
+      db,
+      root,
+      assetId: 资产,
+      action: "publish_iteration",
+      viewer: 系统管理员,
+      grants: 管,
+      siteSkillGate: gate,
+      now: 3_002,
+    })
+    expect(published.status).toBe("published")
+    expect(published.version).toBe(2)
+    expect(看到).toEqual([工作副本, 站点待审目录(root)])
+    expect(await readFile(join(站点发布目录(root), "SKILL.md"), "utf8")).toBe("v2")
+    expect(await exists(站点待审目录(root))).toBe(false)
+  })
+
+  test("FR-007：下线后重新上线需再次过闸；内容非法保持 offline，合法才回 published", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, { status: "offline", version: 1, publishedAt: 1_500 })
+    await writeSkill(站点发布目录(root), "v1")
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db,
+        root,
+        assetId: 资产,
+        action: "bring_online",
+        viewer: 作者,
+        grants: [],
+        siteSkillGate: 拒绝闸(),
+        now: 2_200,
+      }),
+    )
+    expect(codeOf(错误)).toBe("site_skill_invalid")
+    expect((await assetById(db, 资产))?.status).toBe("offline")
+
+    const 看到: string[] = []
+    const 上线 = await transitionAsset({
+      db,
+      root,
+      assetId: 资产,
+      action: "bring_online",
+      viewer: 作者,
+      grants: [],
+      siteSkillGate: 过闸(站点, 看到),
+      now: 2_201,
+    })
+    expect(上线.status).toBe("published")
+    expect(上线.publishedAt).toBe(2_201)
+    expect(看到).toEqual([站点发布目录(root)])
+    expect(await readFile(join(站点发布目录(root), "SKILL.md"), "utf8")).toBe("v1")
+  })
+
+  test("FR-008：site_skill 发布写库失败 ⇒ 文件随回滚退回 pending，状态保持 pending_tech", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, { status: "pending_tech" })
+    await writeSkill(站点待审目录(root), "待发布内容")
+    const 看到: string[] = []
+    const 抢改 = 更新前抢改(db, sql`update auth.asset set status = 'offline' where id = ${资产}`)
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db: 抢改,
+        root,
+        assetId: 资产,
+        action: "publish_tech",
+        viewer: 系统管理员,
+        grants: 管,
+        siteSkillGate: 过闸(站点, 看到),
+        now: 2_400,
+      }),
+    )
+    expect(codeOf(错误)).toBe("concurrent_transition")
+    expect(看到).toEqual([站点待审目录(root)])
+    expect((await assetById(db, 资产))?.status).toBe("offline")
+    expect(await readFile(join(站点待审目录(root), "SKILL.md"), "utf8")).toBe("待发布内容")
+    expect(await exists(站点发布目录(root))).toBe(false)
+  })
+
+  test("FR-010：site_skill 发布不重指项目 skill 链接；草稿副本按 workspaceRoot 语义清理", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    const 沙箱根 = tempRoot()
+    const 项目 = join(沙箱根, 作者.userId, "p1")
+    await seedSite(db, { status: "pending_tech" })
+    await writeSkill(站点待审目录(root), "待发布内容")
+    const 草稿 = draftDirectory(root, 资产)
+    await writeSkill(草稿, "草稿副本")
+    const 链接 = join(项目, ".opencode", "skill", 资产)
+    await mkdir(dirname(链接), { recursive: true })
+    await symlink(草稿, 链接, "junction")
+
+    await transitionAsset({
+      db,
+      root,
+      assetId: 资产,
+      action: "publish_tech",
+      viewer: 系统管理员,
+      grants: 管,
+      workspaceRoot: 沙箱根,
+      siteSkillGate: 过闸(),
+      now: 2_500,
+    })
+
+    expect(readlinkSync(链接)).toBe(草稿)
+    expect(await exists(草稿)).toBe(false)
+    expect(await readFile(join(站点发布目录(root), "SKILL.md"), "utf8")).toBe("待发布内容")
+  })
+
+  test("FR-011：personal 站点技能发布被拒 ⇒ personal_asset_not_shared，状态与文件不动", async () => {
+    const db = await freshDb()
+    const root = tempRoot()
+    await seedSite(db, { status: "pending_tech", visibility: "personal" })
+    await writeSkill(站点待审目录(root), "个人站点技能")
+
+    const 错误 = await failure(() =>
+      transitionAsset({
+        db,
+        root,
+        assetId: 资产,
+        action: "publish_tech",
+        viewer: 系统管理员,
+        grants: 管,
+        siteSkillGate: 过闸(),
+        now: 2_600,
+      }),
+    )
+    expect(codeOf(错误)).toBe("personal_asset_not_shared")
+    expect((await assetById(db, 资产))?.status).toBe("pending_tech")
+    expect(await readFile(join(站点待审目录(root), "SKILL.md"), "utf8")).toBe("个人站点技能")
   })
 })
 
