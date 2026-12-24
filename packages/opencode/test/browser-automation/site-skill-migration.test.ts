@@ -10,7 +10,10 @@
  * 2. FR-023：站点技能草稿不建普通项目 skill 链接，发布落 `global/site-skills/<assetId>`；
  * 3. FR-022：同 id 资产与旧文件并存时资产优先并记冲突告警（旧文件改版也不影响资产）；
  *    移除旧文件并关闭 `OPENHIVE_SITE_SKILL_LEGACY_FILES=0` 后仍只读资产版本；
- * 4. FR-023 / FR-024：通用系统技能 `browser-automation/SKILL.md` 既不进入站点技能列表 /
+ * 4. FR-022 / FR-023（T017）：迁移发布后按部署清理步骤关闭开关并移除旧 `sites/` 目录
+ *    （保留通用 `browser-automation/SKILL.md` 与仓库模板）后，发布资产仍可读、legacy-only
+ *    站点 id 从列表与读取面消失、零 legacy 告警；
+ * 5. FR-023 / FR-024：通用系统技能 `browser-automation/SKILL.md` 既不进入站点技能列表 /
  *    读取面，也不受迁移影响（文件原样保留）。
  *
  * 真栈（真实 PG / 真实资产根 / 浏览器会话）未在本自动化环境执行，缺口表见
@@ -180,12 +183,36 @@ const 读json = <A>(schema: Schema.Codec<A>, response: Response) =>
     return Schema.decodeUnknownSync(schema)(JSON.parse(yield* Effect.promise(() => response.text())))
   })
 
-/** 把仓库存量文件放到临时 legacy 默认目录：`<资产根>/system/skills/browser-automation/sites/`。 */
-function 写旧站点文件(content: string = 仓库站点原文): void {
+/** 把存量文件放到临时 legacy 默认目录：`<资产根>/system/skills/browser-automation/sites/<id>.md`。 */
+function 写旧站点文件(content: string = 仓库站点原文, id: string = 站点ID): void {
   const dir = join(资产根, "system", "skills", "browser-automation", "sites")
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, `${站点ID}.md`), content, "utf8")
+  writeFileSync(join(dir, `${id}.md`), content, "utf8")
 }
+
+/** 仅存在于旧目录、尚未迁移的站点技能（T017 清理后必须从运行时消失）。 */
+const 旧独有站点ID = "legacy-only"
+const 旧独有原文 = [
+  "---",
+  `id: ${旧独有站点ID}`,
+  "name: 仅旧文件存在的站点",
+  "entry_urls:",
+  `  - https://${旧独有站点ID}.example.test/records`,
+  "page_fingerprint:",
+  "  - 标题含「旧站点」",
+  "auth_signals:",
+  "  - 出现登录表单",
+  "forbidden:",
+  "  - 删除按钮",
+  "writes:",
+  '  - 按钮「保存」→ save_record',
+  "---",
+  "",
+  "# 仅旧文件站点",
+  "",
+  "> 未迁移的存量站点，清理后应不可见。",
+  "",
+].join("\n")
 
 /** 通用系统技能放在 `<legacy>/browser-automation/SKILL.md`（不属于 sites/）。 */
 function 写通用系统技能(content: string = 仓库通用原文): void {
@@ -425,6 +452,117 @@ describe("029 T016 · 存量站点技能迁移导入（FR-022 / FR-023 / FR-024�
       const 移除后文档 = yield* Effect.promise(() => 移除后来源.loadSiteSkillDocument(普通读者, 站点ID))
       expect(移除后文档.ok).toBe(true)
       expect(移除后收集.warnings).toEqual([])
+    }),
+  )
+
+  it.live("FR-022 / FR-023：迁移发布后关闭 legacy 开关并移除旧 sites 目录，发布资产仍可读而 legacy-only 站点消失", () =>
+    Effect.gen(function* () {
+      const sites目录 = join(资产根, "system", "skills", "browser-automation", "sites")
+      写旧站点文件()
+      写旧站点文件(旧独有原文, 旧独有站点ID)
+      写通用系统技能()
+      const genericFile = join(资产根, "system", "skills", "browser-automation", "SKILL.md")
+      expect(readFileSync(genericFile, "utf8")).toBe(仓库通用原文)
+
+      // 迁移前（开关默认开）：两个旧文件站点都能列出/读取，legacy-only 仅靠旧文件服务。
+      const 迁移前收集 = 收集告警()
+      const 迁移前来源 = 来源(迁移前收集)
+      const 迁移前列表 = yield* Effect.promise(() => 迁移前来源.listSystems(普通读者))
+      expect(迁移前列表).toEqual({
+        ok: true,
+        systems: [
+          { id: 旧独有站点ID, name: "仅旧文件存在的站点" },
+          { id: 站点ID, name: 旧文件摘要.name },
+        ],
+      })
+      expect(yield* Effect.promise(() => 迁移前来源.getSiteSkill(普通读者, 旧独有站点ID))).toEqual({
+        ok: true,
+        system: 旧独有站点ID,
+        content: 旧独有原文,
+      })
+      expect(
+        迁移前收集.warnings.some((w) => w.code === "site_skill_legacy_fallback" && w.siteId === 旧独有站点ID),
+      ).toBe(true)
+
+      // 导入并发布 pilot-system（复用 §5.1 的真实 HTTP 资产流程）。
+      const assetId = yield* 导入发布(准备导入源())
+
+      // 发布后、清理前：资产优先（冲突告警），尚未迁移的 legacy-only 仍由旧文件兜底。
+      const 发布后收集 = 收集告警()
+      const 发布后来源 = 来源(发布后收集)
+      expect(yield* Effect.promise(() => 发布后来源.listSystems(普通读者))).toEqual({
+        ok: true,
+        systems: [
+          { id: 旧独有站点ID, name: "仅旧文件存在的站点" },
+          { id: 站点ID, name: 旧文件摘要.name },
+        ],
+      })
+      expect(
+        发布后收集.warnings.some(
+          (w) => w.code === "site_skill_legacy_conflict" && w.assetId === assetId && w.siteId === 站点ID,
+        ),
+      ).toBe(true)
+      expect(
+        发布后收集.warnings.some((w) => w.code === "site_skill_legacy_fallback" && w.siteId === 旧独有站点ID),
+      ).toBe(true)
+
+      // 清理步骤 1：关闭开关（旧文件此时仍在）→ 运行时只读资产库，legacy-only 消失且不再探测旧目录。
+      const 关开关收集 = 收集告警()
+      const 关开关来源 = 来源(关开关收集, "0")
+      const 关开关列表 = yield* Effect.promise(() => 关开关来源.listSystems(普通读者))
+      expect(关开关列表).toEqual({ ok: true, systems: [{ id: 站点ID, name: 旧文件摘要.name }] })
+      expect(yield* Effect.promise(() => 关开关来源.getSiteSkill(普通读者, 站点ID))).toEqual({
+        ok: true,
+        system: 站点ID,
+        content: 仓库站点原文,
+      })
+      expect(
+        yield* Effect.promise(() => 关开关来源.getSiteSkill(普通读者, 旧独有站点ID)),
+      ).toMatchObject({ ok: false, code: "site_skill_not_found" })
+      expect(
+        yield* Effect.promise(() => 关开关来源.loadSiteSkillDocument(普通读者, 旧独有站点ID)),
+      ).toMatchObject({ ok: false, code: "site_skill_not_found" })
+      expect(关开关收集.warnings).toEqual([])
+
+      // 清理步骤 2：移除旧 sites/ 目录（仅删 sites 子目录，通用 SKILL.md 保留）。
+      rmSync(sites目录, { recursive: true, force: true })
+      expect(existsSync(sites目录)).toBe(false)
+      expect(readFileSync(genericFile, "utf8")).toBe(仓库通用原文)
+
+      const 清理后收集 = 收集告警()
+      const 清理后来源 = 来源(清理后收集, "0")
+      const 清理后列表 = yield* Effect.promise(() => 清理后来源.listSystems(普通读者))
+      expect(清理后列表).toEqual({ ok: true, systems: [{ id: 站点ID, name: 旧文件摘要.name }] })
+      expect(yield* Effect.promise(() => 清理后来源.getSiteSkill(普通读者, 站点ID))).toEqual({
+        ok: true,
+        system: 站点ID,
+        content: 仓库站点原文,
+      })
+      expect(yield* Effect.promise(() => 清理后来源.loadSiteSkillDocument(普通读者, 站点ID))).toEqual({
+        ok: true,
+        system: 站点ID,
+        skill: {
+          id: 旧文件摘要.id,
+          name: 旧文件摘要.name,
+          entry_urls: [...旧文件摘要.entry_urls],
+          page_fingerprint: [...旧文件摘要.page_fingerprint],
+          auth_signals: [...旧文件摘要.auth_signals],
+          forbidden: [...旧文件摘要.forbidden],
+          writes: [...旧文件摘要.writes],
+        },
+      })
+      expect(
+        yield* Effect.promise(() => 清理后来源.getSiteSkill(普通读者, 旧独有站点ID)),
+      ).toMatchObject({ ok: false, code: "site_skill_not_found" })
+      expect(
+        yield* Effect.promise(() => 清理后来源.loadSiteSkillDocument(普通读者, 旧独有站点ID)),
+      ).toMatchObject({ ok: false, code: "site_skill_not_found" })
+      // 通用系统技能仍未进入站点技能面；仓库模板（导入来源）仍在。
+      expect(
+        yield* Effect.promise(() => 清理后来源.getSiteSkill(普通读者, "browser-automation")),
+      ).toMatchObject({ ok: false, code: "site_skill_not_found" })
+      expect(readFileSync(仓库站点文件, "utf8")).toBe(仓库站点原文)
+      expect(清理后收集.warnings).toEqual([])
     }),
   )
 

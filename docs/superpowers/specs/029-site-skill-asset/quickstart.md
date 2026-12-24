@@ -115,3 +115,41 @@ cd packages/opencode && timeout 300 bun test test/browser-automation/site-skill-
 - 通用系统技能 `browser-automation/SKILL.md` 不列入站点技能列表、不能按站点技能 id 读取，迁移前后文件原样保留。
 
 真栈（真实部署资产根 / 远端 PG / 浏览器会话）迁移验收：**未跑**。真栈按 §5 执行时，管理员导入并发布的资产 id 以 `POST /openhive/assets/draft` 响应里的 `assetId` 为准（自动化测试每次运行随机生成，不写死）；建议按 §5 第 6 条顺序核对列表、原文、`_site_skill`、冲突告警与开关关闭后的行为，并把未执行项记入交付缺口表。
+
+### 5.2 迁移后清理 legacy 来源（T017，部署步骤）
+
+> 口径（台账裁定）：本 feature **保留** `browser-site-skill-source.ts` 的 legacy 回退实现与
+> `OPENHIVE_SITE_SKILL_LEGACY_FILES` 开关（MVP FR-022 需要，便于回滚与兼容旧部署），T017 **不删代码**；
+> 清理是部署期操作——用「关闭开关 + 移除旧 `sites/` 目录」把运行面收口为「仅从资产库解析」。
+
+按顺序执行（每步可停/可回滚）：
+
+1. **确认存量已全部导入并发布**：对部署资产根下的
+   `${OPENHIVE_SYSTEM_SKILLS_ROOT:-<assets>/system/skills}/browser-automation/sites/*.md` 逐个按 §5.1
+   走草稿 → 提交 → 业务审核 → 技术发布；登记每个草稿响应的 `assetId`。用普通民警会话核对
+   `list_systems`、`get_site_skill`、`_site_skill`（5 字段与旧文件解析一致）均来自资产发布版本。
+2. **关闭 legacy 开关**：在内核进程环境设置 `OPENHIVE_SITE_SKILL_LEGACY_FILES=0`（仅显式 `"0"` 关闭；
+   未设或其它值仍视为开启；真实环境变量或内核工作目录下的 `packages/opencode/.env` 生效，见
+   `CONFIG.md` §1–§2），并**重启内核**（内核不热重载）。此时即使旧目录还在，运行时也不再读取/
+   探测旧文件：未迁移的 legacy-only 站点 id 从 `list_systems` 消失，`get_site_skill` 与运行时
+   resolver `loadSiteSkillDocument` 返回 `site_skill_not_found`，且不再产生 `site_skill_legacy_*` 告警。
+3. **复核资产面**：再次核对 `list_systems` 只剩已发布资产、`get_site_skill` 原文与发布目录一致、
+   `_site_skill` 5 字段正常、日志无 legacy 告警。
+4. **移除旧 `sites/` 目录**：删除 `<legacy>/browser-automation/sites/`（含其中全部 `*.md`）。
+   **只删 `sites/` 子目录，不要动同级的 `browser-automation/SKILL.md`**——通用系统技能与站点技能
+   是两个面，须保持原样（FR-024）。
+5. **紧急回滚**：若仍有未迁移旧文件需要回退，恢复旧 `sites/` 目录，并把开关改回未设/非 `"0"` 后重启内核。
+6. **保留仓库模板**：仓库内 `skills/browser-automation/sites/*.md`（当前 `pilot-system.md`）作为
+   站点技能模板 / 导入来源继续保留，**不随部署清理删除**；新增站点仍按该格式编写后走资产导入流程，
+   不要直接放回部署旧目录。同样不要删除或改写仓库的 `skills/browser-automation/SKILL.md`。
+
+自动化清理验证（与 §5.1 同一夹具；开关 `0` 且旧 `sites/` 仍在 / 已移除两态）：
+
+```bash
+cd packages/opencode && timeout 300 bun test test/browser-automation/site-skill-migration.test.ts
+```
+
+`FR-022 / FR-023` 清理用例逐段断言：迁移前旧文件站点（含 legacy-only）可列可读 → 发布后资产优先且
+legacy-only 仍可取 → 开关 `0`（旧文件仍在）时列表只剩已发布资产、legacy-only 置 `not_found`、零告警 →
+移除旧 `sites/` 目录后发布资产仍可读（原文与 7 字段文档不变）、legacy-only 仍不出现、通用
+`browser-automation/SKILL.md` 原样保留、仓库模板仍在。真栈执行以上部署清理步骤的验收同样记入缺口表。
