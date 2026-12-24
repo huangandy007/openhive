@@ -117,6 +117,7 @@ import { sql } from "drizzle-orm"
 import { Effect, Option, Result } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { create抽取时控, 用量统计 } from "./asset-usage"
+import { createSiteSkillGate } from "./browser-site-skill-gate"
 import { GovernanceAuthz } from "./governance-authz"
 import { OpenhivePg } from "./pg"
 
@@ -479,7 +480,9 @@ function handleCreateDraft(request: HttpServerRequest.HttpServerRequest, deps: D
     if (!isRecord(body)) return fail(BAD_REQUEST, "请求体不是 JSON 对象")
 
     const 类型 = body["type"]
-    if (类型 !== undefined && 类型 !== "skill" && 类型 !== "mcp") return fail(BAD_REQUEST, "未知资产类型")
+    if (类型 !== undefined && 类型 !== "skill" && 类型 !== "mcp" && 类型 !== "site_skill") {
+      return fail(BAD_REQUEST, "未知资产类型")
+    }
     // MCP 只能由治理管理员创建（设计 §5.3）：local 等于在内核宿主执行任意命令，
     // remote 等于向任意地址发请求。授权门放在任何字段校验之前。
     if (类型 === "mcp") {
@@ -532,10 +535,22 @@ function handleCreateDraft(request: HttpServerRequest.HttpServerRequest, deps: D
       return fail(FORBIDDEN, "源目录必须在项目目录之内")
     }
 
-    // 【保留的定制 · 同步上游时不要丢】027 · 保留名拦截（C-SKILL-1 / FR-010）：
-    // 排在复制之前——拒绝时 `<资产根>/draft` 与资产表都零新增。
-    const 保留 = yield* 保留名拒绝(源)
-    if (保留 !== undefined) return 保留
+    // 【保留的定制 · 029】站点技能（FR-006）：复制前读源目录 `SKILL.md` 并按 `parseSiteSkill`
+    // （含 64KiB 上限）校验；`siteId` 取 frontmatter `id`。普通 skill 的保留名拦截（C-SKILL-1）
+    // 只针对普通 skill——站点技能沿用浏览器自动化命名，不能被它误伤（契约 §1）。
+    let 站点: { readonly type: "site_skill"; readonly siteId: string } | undefined
+    if (类型 === "site_skill") {
+      const 校验 = yield* Effect.promise(() => createSiteSkillGate().inspect(源))
+      if (!校验.ok) {
+        return fail(BAD_REQUEST, `站点技能校验未过：${校验.problems.join("；")}`, "site_skill_invalid")
+      }
+      站点 = { type: "site_skill", siteId: 校验.siteId }
+    } else {
+      // 【保留的定制 · 同步上游时不要丢】027 · 保留名拦截（C-SKILL-1 / FR-010）：
+      // 排在复制之前——拒绝时 `<资产根>/draft` 与资产表都零新增。
+      const 保留 = yield* 保留名拒绝(源)
+      if (保留 !== undefined) return 保留
+    }
 
     const 部门 = yield* 取部门(deps, userId)
     const 结果 = yield* Effect.result(
@@ -548,6 +563,7 @@ function handleCreateDraft(request: HttpServerRequest.HttpServerRequest, deps: D
             description: 字段.描述,
             category: 字段.分类,
             visibility: 字段.可见,
+            ...(站点 === undefined ? {} : 站点),
             // 必传：草稿副本落进 `<资产根>/draft/<id>`，提交审核只认这一份。
             storage: { root: assetsRoot(process.env), sourceDirectory: 源, projectDirectory: 项目目录 },
           }),
@@ -905,6 +921,9 @@ function handleIteration(
             workspaceRoot: 沙箱根,
             ...(note === undefined ? {} : { reason: note }),
             ...(projectId === undefined ? {} : { projectId }),
+            // 【保留的定制 · 029】站点技能迭代提交也过真实校验闸（FR-004 / FR-005 / FR-008）；
+            // 其它类型忽略。
+            siteSkillGate: createSiteSkillGate(),
           }),
         catch: (error) => error,
       }),
@@ -965,16 +984,20 @@ function handleSubmit(deps: Deps) {
     if (Result.isFailure(预检)) return 失败(预检.failure)
 
     // 【保留的定制 · 同步上游时不要丢】MCP 也走业务审核（设计 §3.1.4）：只拒 knowledge_base。
+    // 【保留的定制 · 029】站点技能复用同一提交入口（FR-007）。
     // 位置放在授权预检之后：否则会把「这是个知识库资产」泄漏给没有写权的人（`#004-09`）。
-    if (asset.type !== "skill" && asset.type !== "mcp") {
-      return 失败(new AssetTransitionError("unsupported_asset_type", `该接口只提交 skill / mcp：${assetId}`))
+    if (asset.type !== "skill" && asset.type !== "mcp" && asset.type !== "site_skill") {
+      return 失败(new AssetTransitionError("unsupported_asset_type", `该接口只提交 skill / mcp / site_skill：${assetId}`))
     }
 
     // 【保留的定制 · 同步上游时不要丢】027 · 保留名拦截（C-SKILL-1 / FR-010）：
     // 提交只认 `<资产根>/draft/<id>`；排在流转之前——拒绝时库内状态/版本与 pending 都不动。
+    // 【保留的定制 · 029】站点技能跳过普通 skill 保留名拦截（FR-006 / 契约 §2）。
     const root = assetsRoot(process.env)
-    const 保留 = yield* 保留名拒绝(draftDirectory(root, assetId))
-    if (保留 !== undefined) return 保留
+    if (asset.type !== "site_skill") {
+      const 保留 = yield* 保留名拒绝(draftDirectory(root, assetId))
+      if (保留 !== undefined) return 保留
+    }
 
     const 结果 = yield* Effect.result(
       Effect.tryPromise({
@@ -986,6 +1009,9 @@ function handleSubmit(deps: Deps) {
             action: "submit_review",
             viewer,
             grants,
+            // 【保留的定制 · 029】站点技能提交审核重校验草稿副本（FR-004 / FR-008）；
+            // 其它类型忽略。
+            siteSkillGate: createSiteSkillGate(),
           }),
         catch: (error) => error,
       }),
@@ -1054,12 +1080,12 @@ function 失败(error: unknown) {
         return fail(CONFLICT, error.message)
       // 【保留的定制 · 029】站点技能校验闸（FR-003 / FR-004 / FR-005）：
       // 内容非法 / 超限 / 校验闸缺失 / 迭代改 id 是输入问题（400）；
-      // 活跃 site_id 冲突是资源冲突（409）。
+      // 活跃 site_id 冲突是资源冲突（409）。三条都带业务错误码回给调用方（T006 契约）。
       case "site_skill_invalid":
       case "site_id_immutable":
-        return fail(BAD_REQUEST, error.message)
+        return fail(BAD_REQUEST, error.message, error.code)
       case "site_id_conflict":
-        return fail(CONFLICT, error.message)
+        return fail(CONFLICT, error.message, error.code)
       default: {
         const 未覆盖: never = error.code
         throw new Error(`未映射的流转错误码：${String(未覆盖)}`)

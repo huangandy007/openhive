@@ -44,6 +44,7 @@ const IDS = {
 
 const 资产 = (over: Partial<AssetMetadata> & Pick<AssetMetadata, "id" | "name" | "ownerId" | "ownerName">): AssetMetadata => ({
   type: "mcp",
+  siteId: null,
   description: "测试用 MCP",
   summary: "",
   precautions: "",
@@ -185,11 +186,11 @@ describe("MCP 提交审核", () => {
     }),
   )
 
-  it.live("作者提交 knowledge_base ⇒ 400（类型门只放行 skill / mcp）", () =>
+  it.live("作者提交 knowledge_base ⇒ 400（类型门只放行 skill / mcp / site_skill）", () =>
     Effect.gen(function* () {
       const res = yield* 提交(作者, IDS.kbOwned)
       expect(res.status).toBe(400)
-      expect((yield* 读错误(res))).toContain("只提交 skill / mcp")
+      expect((yield* 读错误(res))).toContain("只提交 skill / mcp / site_skill")
       expect((yield* 读行(IDS.kbOwned))?.status).toBe("draft")
     }),
   )
