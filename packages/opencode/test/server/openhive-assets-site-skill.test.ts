@@ -310,6 +310,46 @@ describe("POST /openhive/assets/draft · type=site_skill（029 FR-006）", () =>
     }),
   )
 
+  it.live("C1：源目录内 SKILL.md 是指向项目外的符号链接 ⇒ 403，零副作用且不回显目标内容", () =>
+    Effect.gen(function* () {
+      const 目标 = join(项目外, "outside-draft-skill.md")
+      writeFileSync(目标, 站点技能文档("site-outside-target", "越界目标", "# OUTSIDE-DRAFT-SECRET\n"), "utf8")
+      const 源 = join(沙箱根, 作者.id, 我的项目, "site-skill-md-link")
+      mkdirSync(源, { recursive: true })
+      symlinkSync(目标, join(源, "SKILL.md"), "file")
+
+      const 前目录 = 草稿目录数()
+      const 前行数 = yield* 站点资产数()
+      const res = yield* 入库(作者, 请求体({ skillPath: "site-skill-md-link", name: "链接技能文件" }))
+      expect(res.status).toBe(403)
+      const 文本 = yield* Effect.promise(() => res.text())
+      expect(文本.includes("OUTSIDE-DRAFT-SECRET")).toBe(false)
+      expect(文本.includes(目标)).toBe(false)
+      expect(草稿目录数()).toBe(前目录)
+      expect(yield* 站点资产数()).toBe(前行数)
+    }),
+  )
+
+  it.live("C1：源目录内附带指向项目外的符号链接 ⇒ 403，零副作用不复制目标", () =>
+    Effect.gen(function* () {
+      const 秘密 = join(项目外, "outside-draft-secret.txt")
+      writeFileSync(秘密, "LEAK-DRAFT-SECRET", "utf8")
+      const 源 = join(沙箱根, 作者.id, 我的项目, "site-extra-link")
+      写技能文件(源, 站点技能文档("site-extra-link", "附带链接技能"))
+      mkdirSync(join(源, "references"), { recursive: true })
+      symlinkSync(秘密, join(源, "references", "leak.txt"), "file")
+
+      const 前目录 = 草稿目录数()
+      const 前行数 = yield* 站点资产数()
+      const res = yield* 入库(作者, 请求体({ skillPath: "site-extra-link", name: "附带链接技能" }))
+      expect(res.status).toBe(403)
+      const 文本 = yield* Effect.promise(() => res.text())
+      expect(文本.includes("LEAK-DRAFT-SECRET")).toBe(false)
+      expect(草稿目录数()).toBe(前目录)
+      expect(yield* 站点资产数()).toBe(前行数)
+    }),
+  )
+
   it.live("普通 skill 的保留名拦截保持生效（回归：站点技能跳过不影响普通 skill）", () =>
     Effect.gen(function* () {
       const 源 = join(沙箱根, 作者.id, 我的项目, "ordinary-reserved")
@@ -419,6 +459,72 @@ describe("POST /openhive/assets/:id/submit · site_skill（029 FR-007 / FR-008�
       const 错误 = yield* 读错误(res)
       expect(错误.code).toBe("site_skill_invalid")
       expect(错误.error).toContain("超过大小上限")
+      expect((yield* 读行(id))?.status).toBe("draft")
+      expect(existsSync(join(资产根, "pending", id))).toBe(false)
+    }),
+  )
+
+  it.live("C1：提交审核时草稿 SKILL.md 被换成指向外部的符号链接 ⇒ 400 site_skill_invalid，不落 pending", () =>
+    Effect.gen(function* () {
+      const id = "asset-site-submit-symlink"
+      const siteId = "site-submit-symlink"
+      const 目标 = join(项目外, "outside-submit-skill.md")
+      writeFileSync(目标, 站点技能文档(siteId, "外部目标", "# OUTSIDE-SUBMIT-SECRET\n"), "utf8")
+      yield* Effect.promise(() =>
+        insertAsset(
+          pg!.db,
+          资产({
+            id,
+            name: "草稿技能文件是符号链接",
+            siteId,
+            ownerId: 作者.id,
+            ownerName: 作者.name,
+            status: "draft",
+            visibility: "personal",
+          }),
+        ),
+      )
+      const 草稿 = join(资产根, "draft", id)
+      mkdirSync(草稿, { recursive: true })
+      symlinkSync(目标, join(草稿, "SKILL.md"), "file")
+
+      const res = yield* 提交审核(作者, id)
+      expect(res.status).toBe(400)
+      const 文本 = yield* Effect.promise(() => res.text())
+      expect(文本.includes("OUTSIDE-SUBMIT-SECRET")).toBe(false)
+      expect(文本.includes(目标)).toBe(false)
+      expect(Schema.decodeUnknownSync(错误体)(JSON.parse(文本)).code).toBe("site_skill_invalid")
+      expect((yield* 读行(id))?.status).toBe("draft")
+      expect(existsSync(join(资产根, "pending", id))).toBe(false)
+    }),
+  )
+
+  it.live("I1：提交审核时 SKILL.md 缺失 ⇒ 400 通用错误，不回显绝对路径或 ENOENT", () =>
+    Effect.gen(function* () {
+      const id = "asset-site-submit-missing-file"
+      yield* Effect.promise(() =>
+        insertAsset(
+          pg!.db,
+          资产({
+            id,
+            name: "缺少技能文件",
+            siteId: "site-submit-missing",
+            ownerId: 作者.id,
+            ownerName: 作者.name,
+            status: "draft",
+            visibility: "personal",
+          }),
+        ),
+      )
+      mkdirSync(join(资产根, "draft", id), { recursive: true })
+
+      const res = yield* 提交审核(作者, id)
+      expect(res.status).toBe(400)
+      const 文本 = yield* Effect.promise(() => res.text())
+      expect(文本.includes(资产根)).toBe(false)
+      expect(文本.includes("ENOENT")).toBe(false)
+      const 错误 = Schema.decodeUnknownSync(错误体)(JSON.parse(文本))
+      expect(错误.code).toBe("site_skill_invalid")
       expect((yield* 读行(id))?.status).toBe("draft")
       expect(existsSync(join(资产根, "pending", id))).toBe(false)
     }),
@@ -630,6 +736,51 @@ describe("POST /openhive/assets/:id/iteration · site_skill（029 FR-007 / FR-00
       const 错误 = yield* 读错误(res)
       expect(错误.code).toBe("site_skill_invalid")
       expect(错误.error).toContain("超过大小上限")
+      const 行 = yield* 读行(id)
+      expect(行?.status).toBe("iterating")
+      expect(行?.version).toBe(2)
+      expect(existsSync(join(资产根, "pending", id))).toBe(false)
+      expect(readFileSync(join(线上目录(id), "SKILL.md"), "utf8")).toBe(旧版)
+    }),
+  )
+
+  it.live("C1：提交迭代时工作副本 SKILL.md 被换成指向外部的符号链接 ⇒ 400 site_skill_invalid，状态/目录不变", () =>
+    Effect.gen(function* () {
+      const id = "asset-site-iter-symlink"
+      const siteId = "site-iter-symlink"
+      const 旧版 = 站点技能文档(siteId, "站点技能", "# v1\n")
+      const 相对 = `${作者.id}/${我的项目}/.openhive/iterations/${id}`
+      const 工作副本 = join(沙箱根, 作者.id, 我的项目, ".openhive", "iterations", id)
+      const 目标 = join(项目外, "outside-iter-skill.md")
+      writeFileSync(目标, 站点技能文档(siteId, "外部目标", "# OUTSIDE-ITER-SECRET\n"), "utf8")
+      yield* Effect.promise(() =>
+        insertAsset(
+          pg!.db,
+          资产({
+            id,
+            name: "工作副本技能文件是符号链接",
+            siteId,
+            ownerId: 作者.id,
+            ownerName: 作者.name,
+            status: "iterating",
+            version: 2,
+            visibility: "global",
+            publishedAt: 1_500,
+            iterationNote: "换技能文件",
+            iterationWorkspace: 相对,
+          }),
+        ),
+      )
+      写技能文件(线上目录(id), 旧版)
+      mkdirSync(工作副本, { recursive: true })
+      symlinkSync(目标, join(工作副本, "SKILL.md"), "file")
+
+      const res = yield* 提交迭代(作者, id)
+      expect(res.status).toBe(400)
+      const 文本 = yield* Effect.promise(() => res.text())
+      expect(文本.includes("OUTSIDE-ITER-SECRET")).toBe(false)
+      expect(文本.includes(目标)).toBe(false)
+      expect(Schema.decodeUnknownSync(错误体)(JSON.parse(文本)).code).toBe("site_skill_invalid")
       const 行 = yield* 读行(id)
       expect(行?.status).toBe("iterating")
       expect(行?.version).toBe(2)

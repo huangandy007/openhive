@@ -16,6 +16,13 @@
 /** `inspect` 的输入：站点技能目录绝对路径（目录内固定文件名 `SKILL.md`）。 */
 export type SiteSkillGateInput = string
 
+/**
+ * 可选的允许根（资产根 / 项目目录 / 沙箱根）。提供时实现须同时校验：
+ * - 目录真身仍落在这个根内（整目录被换成指向外面的链接也要拒绝）；
+ * - `<dir>/SKILL.md` 是普通文件且不是符号链接。
+ */
+export type SiteSkillGateAllowedRoot = string
+
 /** 校验通过：`siteId` 为 frontmatter 的 `id`（规范系统标识）。 */
 export interface SiteSkillGateSuccess {
   readonly ok: true
@@ -32,5 +39,5 @@ export type SiteSkillGateResult = SiteSkillGateSuccess | SiteSkillGateFailure
 
 /** 可被调用方注入的站点技能校验闸。实现须只读、不写盘、不抛未捕获异常。 */
 export interface SiteSkillGate {
-  inspect(dir: SiteSkillGateInput): Promise<SiteSkillGateResult>
+  inspect(dir: SiteSkillGateInput, allowedRoot?: SiteSkillGateAllowedRoot): Promise<SiteSkillGateResult>
 }

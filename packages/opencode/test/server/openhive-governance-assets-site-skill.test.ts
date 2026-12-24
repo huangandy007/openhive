@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
+import * as fsPromises from "node:fs/promises"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -95,6 +96,13 @@ function 站点技能文档(id: string, 名称 = "站点技能", 正文 = "# 操
     "---",
     正文,
   ].join("\n")
+}
+
+function 路径文本(value: unknown): string {
+  if (typeof value === "string") return value
+  if (value instanceof URL) return value.pathname
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("utf8")
+  return ""
 }
 
 function 写技能文件(directory: string, content: string) {
@@ -733,6 +741,31 @@ describe("029 · 治理台站点技能详情（T015 / FR-019）", () => {
       const 迭代 = yield* get(EXPERT, detailUrl(迭代id))
       expect(迭代.status).toBe(200)
       expect((yield* json(SiteSkillDetailResponse, 迭代)).body).toContain("# 线上旧版")
+    }))
+
+  it.live("I2：详情内容超 64KiB 先按大小拒绝，不 readFile 读整份内容", () =>
+    Effect.gen(function* () {
+      const id = "asset-gov-site-detail-oversized"
+      const siteId = "site-detail-oversized"
+      const 文件 = join(ASSETS_ROOT, "pending", id, "SKILL.md")
+      yield* Effect.promise(async () => {
+        await insertAsset(pg!.db, 资产({ id, name: "超限站点详情", status: "in_review", siteId }))
+        写技能文件(join(ASSETS_ROOT, "pending", id), 站点技能文档(siteId, "超限详情", "x".repeat(70_000)))
+      })
+      const spy = spyOn(fsPromises, "readFile")
+      try {
+        const 详情 = yield* get(EXPERT, detailUrl(id))
+        expect(详情.status).toBe(400)
+        const 体 = yield* json(ErrorResponse, 详情)
+        expect(体.code).toBe("site_skill_invalid")
+        expect(体.error).toContain("超过大小上限")
+        expect(体.error.includes(ASSETS_ROOT)).toBe(false)
+        expect(体.error).not.toContain("70000")
+        expect(spy.mock.calls.some((args) => 路径文本(args[0]) === 文件)).toBe(false)
+        expect(spy.mock.calls.some((args) => 路径文本(args[0]).includes("SKILL.md"))).toBe(false)
+      } finally {
+        spy.mockRestore()
+      }
     }))
 
   it.live("FR-019：iterating 且 pending/ 新版本与发布目录旧版本并存 ⇒ 详情优先返回 pending 新正文", () =>

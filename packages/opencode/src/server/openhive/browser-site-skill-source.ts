@@ -23,7 +23,7 @@
  *   id，legacy 读取 / 冲突告警经同一可注入 logger 记录。
  */
 
-import { readFile } from "node:fs/promises"
+import { readFile, stat } from "node:fs/promises"
 import { join } from "node:path"
 import { sql, type SQL } from "drizzle-orm"
 import { rowsOf } from "@opencode-ai/auth/migrate"
@@ -35,6 +35,8 @@ import {
   listSystems as listLegacySystems,
   loadSiteSkillDocument as readLegacySiteSkillDocument,
   parseSiteSkill,
+  SITE_SKILL_MAX_BYTES,
+  SITE_SKILL_TOO_LARGE_MESSAGE,
   type SiteSkillContentData,
   type SiteSkillDocument,
   type SiteSkillErrorCode,
@@ -284,7 +286,13 @@ async function loadCandidate(
 
   let content: string
   try {
-    content = await readFile(join(directory, "SKILL.md"), "utf8")
+    const file = join(directory, "SKILL.md")
+    const info = await stat(file)
+    if (info.size > SITE_SKILL_MAX_BYTES) {
+      warn("site_skill_content_invalid", SITE_SKILL_TOO_LARGE_MESSAGE)
+      return failure("site_skill_invalid", `站点技能 ${siteId} 不合法：${SITE_SKILL_TOO_LARGE_MESSAGE}`)
+    }
+    content = await readFile(file, "utf8")
   } catch (error) {
     const missing = isMissingFsError(error)
     // 细节（含绝对路径 / ENOENT）只进告警日志；调用方只拿到不泄露磁盘结构的通用错误。

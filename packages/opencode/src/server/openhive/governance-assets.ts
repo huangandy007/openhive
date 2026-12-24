@@ -83,7 +83,7 @@ import {
   MissingSourceDirectoryError,
   pendingDirectory,
 } from "@opencode-ai/asset-service/storage"
-import { readFile } from "node:fs/promises"
+import { readFile, stat } from "node:fs/promises"
 import { join } from "node:path"
 import { governanceGrants } from "@opencode-ai/auth/governance"
 import { workspaceRoot } from "@opencode-ai/auth/workspace"
@@ -96,7 +96,7 @@ import { sql } from "drizzle-orm"
 import { Effect, Option, Result } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { OpenhiveAudit } from "./audit"
-import { parseSiteSkill } from "./browser-site-skill"
+import { parseSiteSkill, SITE_SKILL_MAX_BYTES, SITE_SKILL_TOO_LARGE_MESSAGE } from "./browser-site-skill"
 import { createSiteSkillGate } from "./browser-site-skill-gate"
 import { 属性归属们, 属性键们 } from "./case-attribute-registry"
 import { GovernanceAuthz } from "./governance-authz"
@@ -363,6 +363,9 @@ function handleSiteSkillDetail(request: HttpServerRequest.HttpServerRequest, dep
       if (读取.reason === "unreadable") {
         yield* Effect.logWarning("读取站点技能详情失败", { assetId, message: 读取.message, cause: 读取.cause })
       }
+      if (读取.reason === "invalid") {
+        return fail(BAD_REQUEST, `站点技能内容不合法：${读取.message}`, undefined, undefined, "site_skill_invalid")
+      }
       return fail(CONFLICT, 读取.message)
     }
 
@@ -417,8 +420,9 @@ type 详情读取结果 =
   | { readonly ok: true; readonly content: string }
   | { readonly ok: false; readonly reason: "missing"; readonly message: string }
   | { readonly ok: false; readonly reason: "unreadable"; readonly message: string; readonly cause: unknown }
+  | { readonly ok: false; readonly reason: "invalid"; readonly message: string }
 
-/** 读取站点技能 `SKILL.md`：缺失 ⇒ `missing`，目录/读取错误 ⇒ `unreadable`（都不抛到 500）。 */
+/** 读取站点技能 `SKILL.md`：缺失 ⇒ `missing`，读取错误 ⇒ `unreadable`，超限 ⇒ `invalid`（都不抛到 500）。 */
 async function 读取站点技能详情内容(root: string, asset: AssetMetadata): Promise<详情读取结果> {
   const 候选 = 站点技能详情候选目录(root, asset)
   if (!候选.ok) {
@@ -428,8 +432,13 @@ async function 读取站点技能详情内容(root: string, asset: AssetMetadata
     return { ok: false, reason: "missing", message: `站点技能内容不存在：${asset.id}` }
   }
   for (const 目录 of 候选.directories) {
+    const 文件 = join(目录, "SKILL.md")
     try {
-      return { ok: true, content: await readFile(join(目录, "SKILL.md"), "utf8") }
+      const info = await stat(文件)
+      if (info.size > SITE_SKILL_MAX_BYTES) {
+        return { ok: false, reason: "invalid", message: SITE_SKILL_TOO_LARGE_MESSAGE }
+      }
+      return { ok: true, content: await readFile(文件, "utf8") }
     } catch (error) {
       const code = 文件错误码(error)
       if (code === "ENOENT" || code === "ENOTDIR") continue

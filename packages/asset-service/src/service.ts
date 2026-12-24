@@ -612,23 +612,23 @@ function iterationColumnsOf(
   return undefined
 }
 
-/** 【保留的定制 · 029】本次站点技能流转要校验的目录（草稿副本 / 工作副本 / pending / 发布目录）。 */
-function 站点技能校验目录(
+/** 【保留的定制 · 029】本次站点技能流转要校验的目录与允许根（草稿副本 / 工作副本 / pending / 发布目录）。 */
+function 站点技能校验范围(
   root: string,
   asset: AssetMetadata,
   action: SkillAction,
   迭代: IterationTarget | undefined,
-): string | undefined {
+): { readonly directory: string; readonly root: string } | undefined {
   switch (action) {
     case "submit_review":
-      return draftDirectory(root, asset.id)
+      return { directory: draftDirectory(root, asset.id), root }
     case "submit_iteration":
-      return 迭代?.directory ?? undefined
+      return 迭代?.directory ? { directory: 迭代.directory, root: 迭代.root } : undefined
     case "publish_tech":
     case "publish_iteration":
-      return pendingDirectory(root, asset.id)
+      return { directory: pendingDirectory(root, asset.id), root }
     case "bring_online":
-      return sharedDirectoryOf(root, asset)
+      return { directory: sharedDirectoryOf(root, asset), root }
     default:
       return undefined
   }
@@ -662,11 +662,11 @@ async function 校验站点技能流转(input: {
       `站点技能 ${action} 缺少校验闸（fail-closed）：${asset.id}`,
     )
   }
-  const 目录 = 站点技能校验目录(root, asset, action, 迭代)
-  if (目录 === undefined) return
-  if (action !== "bring_online" && !(await directoryExists(目录))) return
+  const 范围 = 站点技能校验范围(root, asset, action, 迭代)
+  if (范围 === undefined) return
+  if (action !== "bring_online" && !(await directoryExists(范围.directory))) return
 
-  const 校验 = await gate.inspect(目录)
+  const 校验 = await gate.inspect(范围.directory, 范围.root)
   if (!校验.ok) {
     throw new AssetTransitionError(
       "site_skill_invalid",

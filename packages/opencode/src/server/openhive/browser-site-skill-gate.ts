@@ -8,27 +8,93 @@
  *
  * 约束：只读、不写盘、不抛未捕获异常——任何读取/解析失败都以 `{ ok: false, problems }`
  * 返回，由 service 翻成 `site_skill_invalid` 并在文件搬运/写库之前拒绝（`#004-09`）。
+ *
+ * 边界（C1 / I1 / I2）：
+ * - `SKILL.md` 必须是普通文件，`lstat` 直接拒绝符号链接（读取目标文件会把任意服务器文件
+ *   带进校验 / 复制路径）；
+ * - 给了 `allowedRoot` 时，目录真身必须仍在该根内（工作副本整个目录被换成 junction 也在
+ *   这里挡住）；
+ * - 读取前先按文件大小拒绝超限文件，避免把超大文件整份读进内存；
+ * - 面向调用方的 `problems` 只给通用原因，绝对路径 / ENOENT 等细节只进服务端日志。
  */
 
-import { readFile } from "node:fs/promises"
-import { join } from "node:path"
-import type { SiteSkillGate } from "@opencode-ai/asset-service/site-skill-gate"
-import { parseSiteSkill } from "./browser-site-skill"
+import { lstat, readFile, realpath } from "node:fs/promises"
+import { isAbsolute, join, relative } from "node:path"
+import type { SiteSkillGate, SiteSkillGateFailure } from "@opencode-ai/asset-service/site-skill-gate"
+import { parseSiteSkill, SITE_SKILL_MAX_BYTES, SITE_SKILL_TOO_LARGE_MESSAGE } from "./browser-site-skill"
+
+export interface SiteSkillGateOptions {
+  /** 记录读取失败细节（绝对路径 / ENOENT 等）；缺省 `console.warn`。 */
+  readonly log?: (message: string, detail?: unknown) => void
+}
+
+function defaultLog(message: string, detail?: unknown): void {
+  console.warn(message, detail)
+}
+
+function safeLog(log: (message: string, detail?: unknown) => void, message: string, detail?: unknown): void {
+  try {
+    log(message, detail)
+  } catch {
+    // 日志失败不能改变校验结论
+  }
+}
+
+/** 真身路径是否严格落在根内（不等于根本身、不含 `..`、不跨盘符）。 */
+function 路径在根内(root: string, target: string): boolean {
+  const rel = relative(root, target)
+  if (rel === "" || isAbsolute(rel)) return false
+  return !rel.split(/[\\/]+/).includes("..")
+}
 
 /** 建一份真实站点技能校验闸：读 `<dir>/SKILL.md`，用 `parseSiteSkill`（含 64KiB 上限）校验。 */
-export function createSiteSkillGate(): SiteSkillGate {
+export function createSiteSkillGate(options: SiteSkillGateOptions = {}): SiteSkillGate {
+  const log = options.log ?? defaultLog
   return {
-    async inspect(dir) {
+    async inspect(dir, allowedRoot) {
+      const fail = (problem: string): SiteSkillGateFailure => ({ ok: false, problems: [problem] })
+
+      if (allowedRoot !== undefined) {
+        const [真根, 真目录] = await Promise.all([
+          realpath(allowedRoot).catch(() => undefined),
+          realpath(dir).catch(() => undefined),
+        ])
+        // 根自身取不到真身 ⇒ fail-closed；目录取不到真身（缺失 / 断链）交给下面的读取报通用失败。
+        if (真根 === undefined || (真目录 !== undefined && !路径在根内(真根, 真目录))) {
+          safeLog(log, `站点技能目录不在允许的根目录内：${dir}（根：${allowedRoot}）`, { 真根, 真目录 })
+          return fail("站点技能目录不在允许的根目录内")
+        }
+      }
+
+      const file = join(dir, "SKILL.md")
+      let info: Awaited<ReturnType<typeof lstat>>
+      try {
+        info = await lstat(file)
+      } catch (error) {
+        safeLog(log, `读取站点技能文件失败：${file}`, error)
+        return fail("读取站点技能文件 SKILL.md 失败")
+      }
+      if (!info.isFile() || info.isSymbolicLink()) {
+        safeLog(log, `站点技能文件不是普通文件：${file}`, {
+          isFile: info.isFile(),
+          isSymbolicLink: info.isSymbolicLink(),
+        })
+        return fail("站点技能文件 SKILL.md 必须是普通文件")
+      }
+      if (info.size > SITE_SKILL_MAX_BYTES) {
+        return fail(SITE_SKILL_TOO_LARGE_MESSAGE)
+      }
+
       let content: string
       try {
-        content = await readFile(join(dir, "SKILL.md"), "utf8")
+        content = await readFile(file, "utf8")
       } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        return { ok: false, problems: [`读取站点技能文件 SKILL.md 失败：${reason}`] }
+        safeLog(log, `读取站点技能文件失败：${file}`, error)
+        return fail("读取站点技能文件 SKILL.md 失败")
       }
 
       const parsed = parseSiteSkill(content)
-      if (!parsed.ok) return { ok: false, problems: [parsed.message] }
+      if (!parsed.ok) return fail(parsed.message)
       return { ok: true, siteId: parsed.skill.id }
     },
   }

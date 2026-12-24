@@ -20,7 +20,8 @@
  *    personal 不可发布且运行时不存在），未授权统一 `site_skill_not_found`，不回落同 id 旧文件。
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test"
+import * as fsPromises from "node:fs/promises"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -49,7 +50,7 @@ import {
   createSiteSkillSource,
   type SiteSkillSourceWarning,
 } from "@/server/openhive/browser-site-skill-source"
-import { parseSiteSkill } from "@/server/openhive/browser-site-skill"
+import { SITE_SKILL_MAX_BYTES, parseSiteSkill } from "@/server/openhive/browser-site-skill"
 
 setDefaultTimeout(60_000)
 
@@ -191,6 +192,13 @@ interface 告警收集器 {
 function 收集告警(): 告警收集器 {
   const warnings: SiteSkillSourceWarning[] = []
   return { warnings, log: (warning) => warnings.push(warning) }
+}
+
+function 路径文本(value: unknown): string {
+  if (typeof value === "string") return value
+  if (value instanceof URL) return value.pathname
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("utf8")
+  return ""
 }
 
 function 来源(root: string, log?: (warning: SiteSkillSourceWarning) => void) {
@@ -690,6 +698,40 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
     const 再次列表 = await source.listSystems(同部门)
     expect(再次列表.ok).toBe(true)
     if (再次列表.ok) expect(再次列表.systems.map((item) => item.id)).toEqual(["site-good"])
+  })
+
+  test("I2：发布文件超 64KiB 先按大小拒绝，不 readFile 读整份内容且不回显绝对路径", async () => {
+    const root = 资产根()
+    const id = "asset-source-oversized"
+    const siteId = "site-source-oversized"
+    await 建资产(
+      root,
+      元数据({ id, siteId, status: "published" }),
+      站点文档(siteId, "超限站点", "x".repeat(70_000)),
+    )
+    const file = join(
+      publishDirectory(root, "site_skill", { visibility: "global", department: "经侦支队" }, id),
+      "SKILL.md",
+    )
+    const spy = spyOn(fsPromises, "readFile")
+    try {
+      const 收集 = 收集告警()
+      const source = 来源(root, 收集.log)
+      const result = await source.getSiteSkill(同部门, siteId)
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.code).toBe("site_skill_invalid")
+        expect(result.message).toContain("超过大小上限")
+        expect(result.message.includes(root)).toBe(false)
+        expect(result.message).not.toContain(String(SITE_SKILL_MAX_BYTES + 1))
+      }
+      expect(spy.mock.calls.some((args) => 路径文本(args[0]) === file)).toBe(false)
+      expect(spy.mock.calls.some((args) => 路径文本(args[0]).endsWith("SKILL.md"))).toBe(false)
+      expect(收集.warnings).toHaveLength(1)
+      expect(收集.warnings[0]?.code).toBe("site_skill_content_invalid")
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   test("FR-017：资产记录本身的 site_id / visibility 不合法时告警隔离（防御分支）", async () => {

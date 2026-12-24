@@ -64,8 +64,8 @@ export * as OpenhiveAssets from "./assets"
  * 次序恒定「身份 → 存在 → 授权 → 校验 → 写」——**授权先于校验**（见 `handleContent`）。
  */
 
-import { realpath, stat } from "node:fs/promises"
-import { join, relative } from "node:path"
+import { lstat, readdir, realpath, stat } from "node:fs/promises"
+import { isAbsolute, join, relative } from "node:path"
 import {
   AssetMetadataError,
   assetById,
@@ -538,13 +538,21 @@ function handleCreateDraft(request: HttpServerRequest.HttpServerRequest, deps: D
     if (!(yield* 真身在目录内(项目目录, 源))) {
       return fail(FORBIDDEN, "源目录必须在项目目录之内")
     }
+    // ③b `SKILL.md` 的真身也必须仍在项目内；且源目录（会被 `copyDirectory(dereference: true)`
+    // 整树复制）不能夹带任何符号链接，否则一条链接就能把服务端任意文件带进共享资产卷。
+    if (!(yield* Effect.promise(() => 真路径在目录内(项目目录, join(源, "SKILL.md"))))) {
+      return fail(FORBIDDEN, "源目录必须在项目目录之内")
+    }
+    if (!(yield* Effect.promise(() => 目录无符号链接(源)))) {
+      return fail(FORBIDDEN, "源目录不能包含符号链接")
+    }
 
     // 【保留的定制 · 029】站点技能（FR-006）：复制前读源目录 `SKILL.md` 并按 `parseSiteSkill`
     // （含 64KiB 上限）校验；`siteId` 取 frontmatter `id`。普通 skill 的保留名拦截（C-SKILL-1）
     // 只针对普通 skill——站点技能沿用浏览器自动化命名，不能被它误伤（契约 §1）。
     let 站点: { readonly type: "site_skill"; readonly siteId: string } | undefined
     if (类型 === "site_skill") {
-      const 校验 = yield* Effect.promise(() => createSiteSkillGate().inspect(源))
+      const 校验 = yield* Effect.promise(() => createSiteSkillGate().inspect(源, 项目目录))
       if (!校验.ok) {
         return fail(BAD_REQUEST, `站点技能校验未过：${校验.problems.join("；")}`, "site_skill_invalid")
       }
@@ -837,6 +845,34 @@ function 真身在目录内(root: string, source: string) {
     if (真根 === undefined || 真源 === undefined) return false
     return 真源 === join(真根, relative(root, source))
   })
+}
+
+/** 单个路径（如 `SKILL.md`）的真身是否仍严格落在 `root` 真身之内；取不到真身 fail-closed。 */
+async function 真路径在目录内(root: string, target: string): Promise<boolean> {
+  const [真根, 真目标] = await Promise.all([
+    realpath(root).catch(() => undefined),
+    realpath(target).catch(() => undefined),
+  ])
+  if (真根 === undefined || 真目标 === undefined) return false
+  const rel = relative(真根, 真目标)
+  if (rel === "" || isAbsolute(rel)) return false
+  return !rel.split(/[\\/]+/).includes("..")
+}
+
+/** 源目录树（不含源目录本身，它的真身已单独判过）里不能有任何符号链接。 */
+async function 目录无符号链接(directory: string): Promise<boolean> {
+  try {
+    const entries = await readdir(directory, { withFileTypes: true })
+    for (const entry of entries) {
+      const 路径 = join(directory, entry.name)
+      const info = await lstat(路径)
+      if (info.isSymbolicLink()) return false
+      if (info.isDirectory() && !(await 目录无符号链接(路径))) return false
+    }
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**

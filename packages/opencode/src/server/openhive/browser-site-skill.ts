@@ -13,7 +13,7 @@
  * 新增系统只加 `<id>.md` 文件，不改代码；本模块不写盘、不缓存。
  */
 
-import { readFileSync, readdirSync, realpathSync } from "node:fs"
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import matter from "gray-matter"
 import { systemSkillsRoot } from "@/personal-memory/constants"
@@ -23,6 +23,12 @@ export const SITE_SKILL_ID_PATTERN = /^[a-z0-9_-]+$/
 
 /** 站点技能文件单一大小上限（FR-004 / data-model §1.2）：草稿、提交、发布、迭代共用。 */
 export const SITE_SKILL_MAX_BYTES = 64 * 1024
+
+/**
+ * 读取前按文件大小预检超限时的通用错误（不暴露实际体积 / 绝对路径）。
+ * `parseSiteSkill` 内的字节校验仍保留为读取后的最终防线（TOCTOU）。
+ */
+export const SITE_SKILL_TOO_LARGE_MESSAGE = `站点技能内容超过大小上限（上限 ${SITE_SKILL_MAX_BYTES} 字节）`
 
 /** 站点技能 frontmatter 固定字段（data-model §4，顺序即校验顺序）。 */
 export const SITE_SKILL_FIELDS = [
@@ -226,6 +232,16 @@ function readSiteSkillFile(dir: string, id: string): SiteSkillResult<SiteSkillFi
   }
   if (linkEscapesRoot(dir, file)) {
     return failure("bad_input", "系统 id 不合法：链接指向目录外")
+  }
+
+  try {
+    const info = statSync(file)
+    if (info.size > SITE_SKILL_MAX_BYTES) {
+      return failure("site_skill_invalid", `站点技能 ${id} 不合法：${SITE_SKILL_TOO_LARGE_MESSAGE}`)
+    }
+  } catch (error) {
+    if (isMissingFsError(error)) return failure("site_skill_not_found", `未找到系统站点技能：${id}`)
+    return failure("site_skill_invalid", `读取系统站点技能失败：${id}`)
   }
 
   let content: string

@@ -1,5 +1,6 @@
-import { afterAll, describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { afterAll, describe, expect, spyOn, test } from "bun:test"
+import * as fsPromises from "node:fs/promises"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createSiteSkillGate } from "../../src/server/openhive/browser-site-skill-gate"
@@ -20,6 +21,13 @@ function 建目录(name: string, content?: string): string {
   mkdirSync(directory, { recursive: true })
   if (content !== undefined) writeFileSync(join(directory, "SKILL.md"), content, "utf8")
   return directory
+}
+
+function 路径文本(value: unknown): string {
+  if (typeof value === "string") return value
+  if (value instanceof URL) return value.pathname
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("utf8")
+  return ""
 }
 
 function 站点技能(id: string, 正文 = "# 正文\n") {
@@ -76,6 +84,80 @@ describe("createSiteSkillGate · 站点技能校验闸（029 FR-004 / FR-007）"
       const result = await gate.inspect(directory)
       expect(result.ok).toBe(false)
       if (!result.ok) expect(result.problems.length).toBeGreaterThan(0)
+    }
+  })
+
+  test("C1：SKILL.md 是符号链接（指向目录外合法文件）⇒ ok false，且不泄露目标内容", async () => {
+    const gate = createSiteSkillGate()
+    const directory = 建目录("skill-link-out")
+    const outsideTarget = join(根, "outside-target.md")
+    writeFileSync(outsideTarget, 站点技能("outside-site", "# OUTSIDE-TARGET-SECRET\n"), "utf8")
+    symlinkSync(outsideTarget, join(directory, "SKILL.md"), "file")
+
+    const result = await gate.inspect(directory, 根)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      const problems = result.problems.join("；")
+      expect(problems).not.toContain("OUTSIDE-TARGET-SECRET")
+      expect(problems).not.toContain(outsideTarget)
+    }
+  })
+
+  test("C1：目录本身是符号链接且真身逃出 allowedRoot ⇒ ok false", async () => {
+    const gate = createSiteSkillGate()
+    const outsideRoot = join(根, "outside-root")
+    const outsideDir = join(outsideRoot, "linked-skill")
+    mkdirSync(outsideDir, { recursive: true })
+    writeFileSync(join(outsideDir, "SKILL.md"), 站点技能("linked-site"), "utf8")
+    const allowedRoot = join(根, "allowed-root")
+    mkdirSync(allowedRoot, { recursive: true })
+    const linkDir = join(allowedRoot, "skill-via-link")
+    symlinkSync(outsideDir, linkDir, "junction")
+
+    const result = await gate.inspect(linkDir, allowedRoot)
+    expect(result.ok).toBe(false)
+  })
+
+  test("I1：读取失败只回通用问题，绝对路径/ENOENT 只进注入日志", async () => {
+    const logs: string[] = []
+    const gate = createSiteSkillGate({
+      log: (message, detail) => {
+        const detailText =
+          detail instanceof Error ? detail.message : typeof detail === "string" ? detail : ""
+        logs.push(`${message} ${detailText}`)
+      },
+    })
+    const directory = 建目录("missing-with-log")
+
+    const result = await gate.inspect(directory)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      const problems = result.problems.join("；")
+      expect(problems.includes(根)).toBe(false)
+      expect(problems.includes("ENOENT")).toBe(false)
+      expect(problems.length).toBeGreaterThan(0)
+    }
+    expect(logs.some((message) => message.includes(directory))).toBe(true)
+    expect(logs.some((message) => message.includes("ENOENT"))).toBe(true)
+  })
+
+  test("I2：超 64KiB 先按文件大小拒绝，不调用 readFile 读整份内容", async () => {
+    const gate = createSiteSkillGate()
+    const directory = 建目录("oversized-noread", 站点技能("funds-flow", "x".repeat(70_000)))
+    const target = join(directory, "SKILL.md")
+    const spy = spyOn(fsPromises, "readFile")
+    try {
+      const result = await gate.inspect(directory)
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        const problems = result.problems.join("；")
+        expect(problems).toContain("超过大小上限")
+        expect(problems).not.toContain("70000")
+      }
+      expect(spy.mock.calls.some((args) => 路径文本(args[0]).includes("SKILL.md"))).toBe(false)
+      expect(spy.mock.calls.some((args) => 路径文本(args[0]) === target)).toBe(false)
+    } finally {
+      spy.mockRestore()
     }
   })
 })

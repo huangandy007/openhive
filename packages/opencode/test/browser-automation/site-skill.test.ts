@@ -1,4 +1,5 @@
-import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
+import { afterAll, afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test"
+import * as nodeFs from "node:fs"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -45,6 +46,13 @@ afterAll(() => {
   rmSync(WORKSPACE_ROOT, { recursive: true, force: true })
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
+
+function 路径文本(value: unknown): string {
+  if (typeof value === "string") return value
+  if (value instanceof URL) return value.pathname
+  if (value instanceof Uint8Array) return Buffer.from(value).toString("utf8")
+  return ""
+}
 
 function siteContent(id: string, name: string, body = "## 字段语义对照\n\n正文自由"): string {
   return [
@@ -430,6 +438,27 @@ describe("029 T003 · 站点技能大小上限与唯一校验规则（FR-002 / F
     const listed = listSystems(env)
     expect(listed.ok).toBe(true)
     if (listed.ok) expect(listed.systems.map((item) => item.id)).toEqual(["within"])
+  })
+
+  test("I2：legacy 读取超 64KiB 先按大小拒绝，不 readFileSync 读整份内容", () => {
+    const root = makeRoot({
+      "oversized.md": siteContentOfBytes("oversized", "超限系统", SITE_SKILL_MAX_BYTES + 1),
+    })
+    const file = join(root, "browser-automation", "sites", "oversized.md")
+    const spy = spyOn(nodeFs, "readFileSync")
+    try {
+      const result = getSiteSkill("oversized", envFor(root))
+      expect(result.ok).toBe(false)
+      if (!result.ok) {
+        expect(result.code).toBe("site_skill_invalid")
+        expect(result.message).toContain("超过大小上限")
+        expect(result.message).not.toContain(String(SITE_SKILL_MAX_BYTES + 1))
+      }
+      expect(spy.mock.calls.some((args) => 路径文本(args[0]) === file)).toBe(false)
+      expect(spy.mock.calls.some((args) => 路径文本(args[0]).includes("oversized.md"))).toBe(false)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })
 
