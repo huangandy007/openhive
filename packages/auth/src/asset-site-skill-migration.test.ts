@@ -202,7 +202,7 @@ describe("0053_asset_site_skill 迁移（FR-001 / FR-003）", () => {
     expect(pgErrorCode(thrown)).toBe("23514")
   })
 
-  test("0053 回滚 fail-closed：仍有 site_skill 授权行时，在删索引 / site_id 列之前失败", async () => {
+  test("0053 回滚 fail-closed：仍有 site_skill 授权行时零 DDL 变化，清理后可重试成功", async () => {
     const db = freshDb()
     await migrate(db)
     await db.execute(sql`insert into auth.role (id, name) values ('r_site', '站点技能审核员')`)
@@ -213,10 +213,80 @@ describe("0053_asset_site_skill 迁移（FR-001 / FR-003）", () => {
 
     await failureOf(rollback(db, VERSION))
 
-    // 破坏性的两步没执行（rollback() 不包事务，靠 down 脚本把约束收窄排在前面）。
+    // 预检在任何 DDL 之前失败：两条约束保持迁移后的闭集（不是缺约束 / 被收窄），
+    // 索引、site_id 列、记账行都原样（rollback() 不包事务，靠 down 脚本自证原子）。
+    expect(await assetTypeCheckLiterals(db)).toEqual([
+      "knowledge_base",
+      "mcp",
+      "site_skill",
+      "skill",
+    ])
+    expect(await roleResourceTypeLiterals(db)).toEqual([
+      "governance",
+      "knowledge_base",
+      "mcp",
+      "site_skill",
+      "skill",
+    ])
     expect(await siteSkillIndex(db)).toBeDefined()
     expect(await assetColumns(db)).toEqual([
       { column_name: "site_id", data_type: "text", is_nullable: "YES" },
     ])
+    expect(
+      rowsOf(await db.execute(sql`select version from auth._migration where version = ${VERSION}`)),
+    ).toHaveLength(1)
+
+    // 清理阻塞行后**重试**应成功（上次失败没有留下缺约束 / 半套 DDL）。
+    await db.execute(sql`delete from auth.role_resource where role_id = 'r_site' and resource_type = 'site_skill'`)
+    await rollback(db, VERSION)
+
+    expect(await siteSkillIndex(db)).toBeUndefined()
+    expect(await assetColumns(db)).toEqual([])
+    expect(await assetTypeCheckLiterals(db)).toEqual(["knowledge_base", "mcp", "skill"])
+    expect(await roleResourceTypeLiterals(db)).toEqual(["governance", "knowledge_base", "mcp", "skill"])
+    expect(
+      rowsOf(await db.execute(sql`select version from auth._migration where version = ${VERSION}`)),
+    ).toEqual([])
+  })
+
+  test("0053 回滚 fail-closed：仍有 site_skill 资产行时零 DDL 变化，清理后可重试成功", async () => {
+    const db = freshDb()
+    await migrate(db)
+    await seedUser(db)
+    await insertAsset(db, { id: "a_site_blocked", status: "draft", siteId: "sys_blocked" })
+
+    await failureOf(rollback(db, VERSION))
+
+    expect(await assetTypeCheckLiterals(db)).toEqual([
+      "knowledge_base",
+      "mcp",
+      "site_skill",
+      "skill",
+    ])
+    expect(await roleResourceTypeLiterals(db)).toEqual([
+      "governance",
+      "knowledge_base",
+      "mcp",
+      "site_skill",
+      "skill",
+    ])
+    expect(await siteSkillIndex(db)).toBeDefined()
+    expect(await assetColumns(db)).toEqual([
+      { column_name: "site_id", data_type: "text", is_nullable: "YES" },
+    ])
+    expect(
+      rowsOf(await db.execute(sql`select version from auth._migration where version = ${VERSION}`)),
+    ).toHaveLength(1)
+
+    await db.execute(sql`delete from auth.asset where id = 'a_site_blocked'`)
+    await rollback(db, VERSION)
+
+    expect(await siteSkillIndex(db)).toBeUndefined()
+    expect(await assetColumns(db)).toEqual([])
+    expect(await assetTypeCheckLiterals(db)).toEqual(["knowledge_base", "mcp", "skill"])
+    expect(await roleResourceTypeLiterals(db)).toEqual(["governance", "knowledge_base", "mcp", "skill"])
+    expect(
+      rowsOf(await db.execute(sql`select version from auth._migration where version = ${VERSION}`)),
+    ).toEqual([])
   })
 })
