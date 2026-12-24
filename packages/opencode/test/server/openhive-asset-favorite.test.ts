@@ -81,6 +81,11 @@ const IDS = {
   othersPersonal: "asset-fav-personal-other",
   mcp: "asset-fav-mcp",
   kb: "asset-fav-kb",
+  skill: "asset-fav-skill",
+  /** 029 FR-010：站点技能不参与普通资产中心收藏（全局可见、读者读得到）。 */
+  siteSkill: "asset-fav-site-skill",
+  /** 029 FR-010：异部门的站点技能，用来钉「授权先于类型判断」的次序。 */
+  siteSkillOtherDept: "asset-fav-site-skill-other-dept",
 } as const
 
 let pg: Awaited<ReturnType<typeof startProductionDb>> | undefined
@@ -107,6 +112,22 @@ beforeAll(async () => {
   await insertAsset(pg.db, 资产({ id: IDS.othersPersonal, name: "别人的个人稿件", visibility: "personal", ownerId: MATE.id }))
   await insertAsset(pg.db, 资产({ id: IDS.mcp, name: "话单查询 MCP", type: "mcp" }))
   await insertAsset(pg.db, 资产({ id: IDS.kb, name: "涉案财物清单", type: "knowledge_base" }))
+  await insertAsset(pg.db, 资产({ id: IDS.skill, name: "普通技能", type: "skill" }))
+  await insertAsset(
+    pg.db,
+    资产({ id: IDS.siteSkill, name: "全局站点技能", type: "site_skill", siteId: "site-fav-global" }),
+  )
+  await insertAsset(
+    pg.db,
+    资产({
+      id: IDS.siteSkillOtherDept,
+      name: "乙部门站点技能",
+      type: "site_skill",
+      siteId: "site-fav-dept-other",
+      visibility: "department",
+      department: "乙部门",
+    }),
+  )
 })
 
 const OPEN: Record<string, string | undefined> = {
@@ -253,6 +274,39 @@ describe("收藏出口 · 写与幂等", () => {
         const body = yield* json(结果, yield* 收藏(ME, { assetId, favorited: true }))
         expect(body).toEqual({ assetId, favorited: true, favoriteCount: 1 })
       }
+    }),
+  )
+})
+
+describe("收藏出口 · 站点技能不参与（029 FR-010 / FR-001）", () => {
+  it.live("FR-010 / FR-001：site_skill 不参与收藏——读得到的也 400 拒绝且零写入，普通 skill 照常", () =>
+    Effect.gen(function* () {
+      const 收藏被拒 = yield* 收藏(ME, { assetId: IDS.siteSkill, favorited: true })
+      expect(收藏被拒.status).toBe(400)
+      expect(yield* 收藏行数(ME.id, IDS.siteSkill)).toBe(0)
+      expect(yield* 缓存计数(IDS.siteSkill)).toBe(0)
+
+      const 取消被拒 = yield* 收藏(ME, { assetId: IDS.siteSkill, favorited: false })
+      expect(取消被拒.status).toBe(400)
+      expect(yield* 收藏行数(ME.id, IDS.siteSkill)).toBe(0)
+
+      const 正常 = yield* json(结果, yield* 收藏(ME, { assetId: IDS.skill, favorited: true }))
+      expect(正常).toEqual({ assetId: IDS.skill, favorited: true, favoriteCount: 1 })
+      expect(yield* 收藏行数(ME.id, IDS.skill)).toBe(1)
+      yield* json(结果, yield* 收藏(ME, { assetId: IDS.skill, favorited: false }))
+    }),
+  )
+
+  it.live("FR-010：site_skill 的类型拒绝排在授权之后——读不到先 403，不靠 400/403 泄露类型", () =>
+    Effect.gen(function* () {
+      const 越权 = yield* 收藏(ME, { assetId: IDS.siteSkillOtherDept, favorited: true })
+      expect(越权.status).toBe(403)
+      expect(yield* 收藏行数(ME.id, IDS.siteSkillOtherDept)).toBe(0)
+
+      const 可读但拒收 = yield* 收藏(OUTSIDER, { assetId: IDS.siteSkillOtherDept, favorited: true })
+      expect(可读但拒收.status).toBe(400)
+      expect(yield* 收藏行数(OUTSIDER.id, IDS.siteSkillOtherDept)).toBe(0)
+      expect(yield* 缓存计数(IDS.siteSkillOtherDept)).toBe(0)
     }),
   )
 })

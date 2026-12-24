@@ -945,8 +945,10 @@ describe("资产治理页 · 三态", () => {
     )
 
     await 等到(() => 有("[data-slot='asset-loading']") !== null)
+    expect(有("[data-slot='asset-loading']") !== null).toBe(true)
     放行()
     await 等到(() => 有("[data-slot='asset-row']") !== null)
+    expect(有("[data-slot='asset-row']") !== null).toBe(true)
   })
 })
 

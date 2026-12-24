@@ -23,6 +23,12 @@ export * as OpenhiveAssetFavorite from "./favorites"
  * 「按空间猜」的第二套规则（`#002-06`）。读不到的资产回 403 且**一行都不写**：收藏行若
  * 落进库里，将来它可能被当成「我关注过」漏给别的出口。
  *
+ * ## 站点技能不参与收藏（029 FR-010）
+ *
+ * 普通资产中心不展示站点技能，也不接受收藏：`site_skill` 一律回 400 且零写入。
+ * 类型判定排在授权之后——读不到先 403，不靠 400/403 的差别泄露资产类型。
+ * 普通 skill / mcp / knowledge_base 行为不变。
+ *
  * ## 回包给的是**读回来的真状态**
  *
  * 不是「我送了什么就回什么」：写完之后一条 SQL 同时读 `favorite_count` 与「我有没有收藏」，
@@ -143,6 +149,10 @@ function handleToggle(request: HttpServerRequest.HttpServerRequest, deps: Deps) 
     const grants = yield* Effect.promise(() => grantsFor(deps.pg(), userId))
     // R6：授权组必须进可见性判定——判据只有 `canReadAsset()` 一份（与 `project-assets.ts` 同源）。
     if (!canReadAsset({ userId, department }, asset, grants)) return fail(FORBIDDEN, "无权使用该资产")
+
+    // 029 FR-010 / spec 澄清：站点技能只在治理台/审核管理列表出现，普通资产中心不参与收藏。
+    // 类型判定排在授权之后：读不到先 403，不靠 400/403 的差别泄露资产类型（与 `assets.ts` 同口径）。
+    if (asset.type === "site_skill") return fail(BAD_REQUEST, "站点技能不参与收藏")
 
     // 目标态幂等：重复送同一个值不会让计数翻倍，也不会把状态翻回去。
     yield* Effect.promise(() =>
