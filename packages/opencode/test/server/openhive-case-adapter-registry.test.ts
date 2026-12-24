@@ -70,6 +70,7 @@ const 资产 = (over: Partial<AssetMetadata> & Pick<AssetMetadata, "id" | "name"
   iterationNote: "",
   iterationWorkspace: null,
   ...over,
+  siteId: over.siteId ?? null,
 })
 
 /** 合法 converter 识别卡；版本同长度（1.0.0 / 2.0.0）⇒ mtime 用例不靠 size 取胜。 */

@@ -104,6 +104,7 @@ const 资产 = (over: Partial<AssetMetadata> & Pick<AssetMetadata, "id" | "name"
   updatedAt: 1_000,
   publishedAt: 900,
   archivedAt: null,
+  siteId: null,
   iterationNote: "",
   iterationWorkspace: null,
   ...over,
@@ -123,6 +124,7 @@ const IDS = {
   offline: "asset-read-offline",
   archived: "asset-read-archived",
   mcp: "asset-read-mcp",
+  siteSkill: "asset-read-site-skill",
 } as const
 
 let pg: Awaited<ReturnType<typeof startProductionDb>> | undefined
@@ -175,6 +177,11 @@ beforeAll(async () => {
   await insertAsset(pg.db, 资产({ id: IDS.offline, name: "已下线", status: "offline" }))
   await insertAsset(pg.db, 资产({ id: IDS.archived, name: "已归档", status: "archived" }))
   await insertAsset(pg.db, 资产({ id: IDS.mcp, name: "话单查询 MCP", type: "mcp", status: "published" }))
+  // 029 FR-001 / FR-010：已发布的站点技能同样可见，但普通 AI 资产中心必须排除它。
+  await insertAsset(
+    pg.db,
+    资产({ id: IDS.siteSkill, name: "站点技能夹具", type: "site_skill", siteId: "fund_system", status: "published" }),
+  )
 
   // 单条授权行：GRANTED 对 ME 的个人资产有 `read`——用来证明「授权行能越过空间判据」。
   await pg.db.execute(sql`insert into auth.role (id, name) values ('test-asset-reader', '单条资产只读')`)
@@ -302,6 +309,27 @@ describe("T017 · 使用面资产列表", () => {
       const bad = yield* get(ME, `${LIST}?type=unknown`)
       expect(bad.status).toBe(400)
       expect((yield* json(错误, bad)).error).toContain("未知资产类型")
+    }),
+  )
+
+  it.live("FR-001 / FR-010：普通资产中心固定排除 site_skill；点名 type=site_skill 也回空集且 total 一致", () =>
+    Effect.gen(function* () {
+      const 默认 = yield* json(分页列表, yield* get(ME, `${LIST}?pageSize=100`))
+      const 默认ids = idsOf(默认)
+      expect(默认ids).not.toContain(IDS.siteSkill)
+      expect(默认.total).toBe(默认ids.length)
+      // 普通类型不受影响：排除不是「整条列表变空」。
+      expect(默认ids).toContain(IDS.global)
+      expect(默认ids).toContain(IDS.mcp)
+
+      // 即使调用方明确点名 site_skill：类型本身合法（不 400），但普通出口不回它。
+      const 点名 = yield* json(分页列表, yield* get(ME, `${LIST}?type=site_skill`))
+      expect(点名.assets).toEqual([])
+      expect(点名.total).toBe(0)
+
+      // 点名 mcp 仍正常；排除条件不能把别的类型一起挡掉。
+      const 仅mcp = yield* json(分页列表, yield* get(ME, `${LIST}?type=mcp`))
+      expect(idsOf(仅mcp)).toEqual([IDS.mcp])
     }),
   )
 

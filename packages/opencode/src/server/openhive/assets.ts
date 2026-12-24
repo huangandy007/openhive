@@ -243,6 +243,10 @@ function handleList(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
       // （`assetLocation` 对 iterating 返回发布目录），摘掉它 = 迭代期间资产从所有人眼前
       // 消失；`readable-sql.ts` 的 `SHARED_STATUSES` 也早把 iterating 当共享状态。
       status: ["published", "iterating"],
+      // 【保留的定制 · 029】FR-001 / FR-010：普通 AI 资产中心固定排除站点技能（契约 §5）。
+      // 即使请求方点名 `type=site_skill`，两个条件相交为空 ⇒ 回空列表；`site_skill` 只在
+      // 治理台与浏览器站点技能运行时出现，不向普通资产中心暴露。
+      excludeTypes: ["site_skill"],
       ...(type === "" ? {} : { type }),
       ...(search === "" ? {} : { search }),
       ...(category === ""

@@ -43,9 +43,10 @@ describe("启用按钮的共用判断", () => {
    * 服务端 `handleToggle` 对非 skill 直接 409「只有 skill 能装进项目」——MCP 与知识库的卡片/详情
    * 却照着画了一颗按钮，点了必然红。判断抽到这里，卡片、详情、story 共用一份（`#002-06`）。
    */
-  test("可启用：只有 skill 为真，MCP / 知识库都为假", () => {
+  test("可启用：只有 skill 为真，MCP / 知识库 / 站点技能都为假", () => {
     expect(可启用({ type: "skill" })).toBe(true)
     expect(可启用({ type: "mcp" })).toBe(false)
     expect(可启用({ type: "knowledge_base" })).toBe(false)
+    expect(可启用({ type: "site_skill" })).toBe(false)
   })
 })

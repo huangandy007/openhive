@@ -1,12 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
-import {
-  ASSET_TYPE_LABELS,
-  ASSET_TYPES,
-  ASSET_VISIBILITIES,
-  ASSET_VISIBILITY_LABELS,
-} from "@opencode-ai/asset-service/metadata"
+import { ASSET_VISIBILITIES, ASSET_VISIBILITY_LABELS } from "@opencode-ai/asset-service/metadata"
 import { AssetNav } from "./asset-nav"
 import type { AssetCategoryRow } from "./category-api"
 import { createAssetFilter } from "./filter"
@@ -100,14 +95,15 @@ describe("AI 资产左栏导航", () => {
     expect(filter.spaces()).toEqual([...ASSET_VISIBILITIES])
   })
 
-  test("类型 Tab：Skill / MCP / 知识库，默认选中 Skill", () => {
+  test("FR-010：类型 Tab 只有 Skill / MCP / 知识库——普通资产中心不提供站点技能入口", () => {
     const host = mount()
     const tabs = 槽(host, "asset-type-tab")
 
     expect(host.querySelector("[role='tablist']")).not.toBeNull()
-    expect(tabs.map((el) => el.textContent?.trim())).toEqual(
-      ASSET_TYPES.map((type) => ASSET_TYPE_LABELS[type]),
-    )
+    // 客户端契约写字面量（`#003-05`）：ASSET_TYPES 已含 site_skill，但普通资产中心必须排除它。
+    expect(tabs.map((el) => el.textContent?.trim())).toEqual(["Skill", "MCP", "知识库"])
+    expect(tabs.map((el) => el.getAttribute("data-type"))).toEqual(["skill", "mcp", "knowledge_base"])
+    expect(tabs.some((el) => el.getAttribute("data-type") === "site_skill")).toBe(false)
     expect(tabs.map((el) => el.getAttribute("aria-selected"))).toEqual(["true", "false", "false"])
   })
 

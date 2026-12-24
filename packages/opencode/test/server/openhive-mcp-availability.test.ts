@@ -70,6 +70,7 @@ const 资产 = (overrides: Partial<AssetMetadata> & Pick<AssetMetadata, "id">): 
   iterationNote: "",
   iterationWorkspace: null,
   ...overrides,
+  siteId: overrides.siteId ?? null,
 })
 
 const U1 = { userId: "u1", department: "经侦支队" }

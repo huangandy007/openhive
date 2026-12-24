@@ -2,10 +2,10 @@ import { Icon } from "@opencode-ai/ui/icon"
 import { For, Show, type Accessor, type JSX } from "solid-js"
 import {
   ASSET_TYPE_LABELS,
-  ASSET_TYPES,
   ASSET_VISIBILITIES,
   ASSET_VISIBILITY_LABELS,
 } from "@opencode-ai/asset-service/metadata"
+import { 普通资产类型 } from "./asset-types"
 import type { AssetCategoryRow } from "./category-api"
 import { 兜底分类ID, type AssetFilter } from "./filter"
 
@@ -72,7 +72,7 @@ export function AssetNav(props: AssetNavProps): JSX.Element {
       </div>
 
       <div role="tablist" aria-label="资产类型" data-slot="asset-type-tabs" class="flex gap-1">
-        <For each={ASSET_TYPES}>
+        <For each={普通资产类型}>
           {(type) => (
             <button
               type="button"

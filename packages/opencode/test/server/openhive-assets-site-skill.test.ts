@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect } from "bun:test"
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import {
   existsSync,
   mkdirSync,
@@ -637,4 +637,30 @@ describe("POST /openhive/assets/:id/iteration · site_skill（029 FR-007 / FR-00
       expect(readFileSync(join(线上目录(id), "SKILL.md"), "utf8")).toBe(旧版)
     }),
   )
+})
+
+
+/**
+ * 029 T013 · FR-010：普通 Skill 消费面源码层面**不得**为 `site_skill` 开特判。
+ *
+ * 这条是结构守卫：`project-assets.ts` / `auto-delivery.ts` / `skill-availability.ts` 的判据
+ * 本来就只认 `type='skill'`，`skill/index.ts` 只扫 `{skill,skills}` 与 `skills.paths` 根。
+ * 一旦有人在其中塞进 `site_skill` / `site-skills` 的特判（放宽或额外分支），这里当场红——
+ * 行为侧由 `openhive-project-assets.test.ts` 与 `auto-delivery.test.ts` 另钉一层。
+ */
+describe("029 FR-010 · 普通 Skill 消费面不出现 site_skill 特判", () => {
+  test("四个普通消费面的源码都不含 site_skill / site-skills", () => {
+    const here = import.meta.dir
+    const files: readonly (readonly [string, string])[] = [
+      ["project-assets.ts", join(here, "../../src/server/openhive/project-assets.ts")],
+      ["skill-availability.ts", join(here, "../../src/server/openhive/skill-availability.ts")],
+      ["auto-delivery.ts", join(here, "../../../asset-service/src/auto-delivery.ts")],
+      ["skill/index.ts", join(here, "../../src/skill/index.ts")],
+    ]
+    for (const [name, path] of files) {
+      const source = readFileSync(path, "utf8")
+      expect(source.includes("site_skill"), `${name} 出现 site_skill 特判`).toBe(false)
+      expect(source.includes("site-skills"), `${name} 出现 site-skills 特判`).toBe(false)
+    }
+  })
 })

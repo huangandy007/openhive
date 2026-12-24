@@ -51,6 +51,7 @@ const 资产 = (id: string, overrides: Partial<AssetMetadata> = {}): AssetMetada
   updatedAt: 1_700_000_100,
   publishedAt: 1_700_000_100,
   archivedAt: null,
+  siteId: null,
   iterationNote: "",
   iterationWorkspace: null,
   ...overrides,
@@ -251,6 +252,37 @@ describe("使用面资产客户端", () => {
       const { send } = 替身(() => json({ assets: [bad], total: 1, page: 1, pageSize: 20 }))
       const out = await createCatalogApi(send).list()
       expect(out.kind).toBe("failed")
+    }
+  })
+
+  // 029 T013：ASSET_TYPES 新增 site_skill 后，解析闭集必须同步（否则新类型整页被判格式错）。
+  test("FR-001：site_skill 是合法资产类型且带 siteId，不被判成坏行", async () => {
+    const 站点 = 资产("s1", { type: "site_skill", siteId: "fund_system" })
+    const { send } = 替身(() =>
+      json({ assets: [站点], total: 1, page: 1, pageSize: 20 }),
+    )
+    const out = await createCatalogApi(send).list()
+
+    expect(out.kind).toBe("ok")
+    if (out.kind !== "ok") return
+    expect(out.value.assets[0]?.type).toBe("site_skill")
+    expect(out.value.assets[0]?.siteId).toBe("fund_system")
+  })
+
+  test("siteId：旧内核缺列 ⇒ null；给了必须是 string|null（类型漂移 ⇒ failed）", async () => {
+    const 缺列 = { ...资产("a1") } as Record<string, unknown>
+    delete 缺列["siteId"]
+    const 旧 = await createCatalogApi(
+      替身(() => json({ assets: [缺列], total: 1, page: 1, pageSize: 20 })).send,
+    ).list()
+    expect(旧.kind).toBe("ok")
+    if (旧.kind === "ok") expect(旧.value.assets[0]?.siteId).toBeNull()
+
+    for (const bad of [123, true, {}, []]) {
+      const out = await createCatalogApi(
+        替身(() => json({ assets: [{ ...资产("a1"), siteId: bad }], total: 1, page: 1, pageSize: 20 })).send,
+      ).list()
+      expect(out.kind, `siteId=${JSON.stringify(bad)} 被当成合法行了`).toBe("failed")
     }
   })
 })

@@ -211,6 +211,7 @@ describe("AssetCenter · 「其他」桶标原分类（需求 2）", () => {
     archivedAt: null,
     iterationNote: "",
     iterationWorkspace: null,
+    siteId: null,
   })
 
   const 选择 = (category: string) => {
@@ -287,6 +288,7 @@ describe("AssetCenter · 项目级启用（2026-10-27）", () => {
     archivedAt: null,
     iterationNote: "",
     iterationWorkspace: null,
+    siteId: null,
   })
 
   /**
@@ -537,6 +539,7 @@ const 资产 = (id: string): AssetMetadata => ({
   archivedAt: null,
   iterationNote: "",
   iterationWorkspace: null,
+  siteId: null,
 })
 
 const 开卡 = (host: HTMLElement, id: string) => {
@@ -792,6 +795,7 @@ describe("AssetCenter · MCP 连接（2026-11-02 设计 §3.1.2）", () => {
     archivedAt: null,
     iterationNote: "",
     iterationWorkspace: null,
+    siteId: null,
   }
 
   /** 每次 `setTimeout(0)` 一拍，直到条件成立（上限 1s，避免挂死时无限等）。 */

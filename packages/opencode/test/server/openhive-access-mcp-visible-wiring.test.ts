@@ -104,6 +104,7 @@ const 资产 = (overrides: Partial<AssetMetadata> & Pick<AssetMetadata, "id">): 
   iterationNote: "",
   iterationWorkspace: null,
   ...overrides,
+  siteId: overrides.siteId ?? null,
 })
 
 beforeAll(async () => {

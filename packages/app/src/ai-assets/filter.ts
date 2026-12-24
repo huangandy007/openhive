@@ -1,10 +1,6 @@
 import { createSignal, type Accessor } from "solid-js"
-import {
-  ASSET_TYPES,
-  ASSET_VISIBILITIES,
-  type AssetType,
-  type AssetVisibility,
-} from "@opencode-ai/asset-service/metadata"
+import { ASSET_VISIBILITIES, type AssetVisibility } from "@opencode-ai/asset-service/metadata"
+import { 普通资产类型 } from "./asset-types"
 
 /**
  * AI 资产左栏的筛选条件（009 T005）。
@@ -32,12 +28,12 @@ export const 兜底分类ID = "__other__"
 export interface AssetFilter {
   /** 已选空间，恒按 `ASSET_VISIBILITIES` 的顺序。 */
   readonly spaces: Accessor<readonly AssetVisibility[]>
-  readonly type: Accessor<AssetType>
+  readonly type: Accessor<普通资产类型>
   /** 当前展开的分类 id；`undefined` = 全部收起。 */
   readonly category: Accessor<string | undefined>
   readonly spaceOn: (space: AssetVisibility) => boolean
   readonly toggleSpace: (space: AssetVisibility) => void
-  readonly selectType: (type: AssetType) => void
+  readonly selectType: (type: 普通资产类型) => void
   /** 单开手风琴：点同一项收起，点另一项换过去。 */
   readonly selectCategory: (id: string) => void
   /**
@@ -66,7 +62,7 @@ export interface AssetFilter {
  */
 export function createAssetFilter(): AssetFilter {
   const [spaces, setSpaces] = createSignal<readonly AssetVisibility[]>([...ASSET_VISIBILITIES])
-  const [type, setType] = createSignal<AssetType>(ASSET_TYPES[0])
+  const [type, setType] = createSignal<普通资产类型>(普通资产类型[0] ?? "skill")
   const [category, setCategory] = createSignal<string | undefined>(undefined)
 
   return {
