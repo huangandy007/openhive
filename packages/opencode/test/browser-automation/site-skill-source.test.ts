@@ -176,7 +176,13 @@ function 收集告警(): 告警收集器 {
 }
 
 function 来源(root: string, log?: (warning: SiteSkillSourceWarning) => void) {
-  return createSiteSkillSource({ db: 数据库(), assetsRoot: root, log })
+  // 显式旧文件目录（指向不存在的子目录），避免 T009 用例受运行机 process.env 泄漏影响。
+  return createSiteSkillSource({
+    db: 数据库(),
+    assetsRoot: root,
+    env: { OPENHIVE_SYSTEM_SKILLS_ROOT: join(root, ".no-legacy") },
+    log,
+  })
 }
 
 /** 过渡期旧文件根：显式 `OPENHIVE_SYSTEM_SKILLS_ROOT`，文件落在 `browser-automation/sites/<id>.md`。 */
@@ -253,7 +259,10 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
     const 收集 = 收集告警()
     const source = createSiteSkillSource({
       db: 数据库(),
-      env: { OPENHIVE_ASSETS_ROOT: root },
+      env: {
+        OPENHIVE_ASSETS_ROOT: root,
+        OPENHIVE_SYSTEM_SKILLS_ROOT: join(root, ".no-legacy"),
+      },
       log: 收集.log,
     })
     const 同部门结果 = await source.listSystems(同部门)
@@ -925,5 +934,76 @@ describe("029 T010 · 站点技能 legacy 过渡回退（FR-022）", () => {
     const 列表告警 = 收集.warnings.slice(列表开始)
     expect(列表告警.some((w) => w.code === "site_skill_legacy_fallback")).toBe(false)
     expect(列表告警.some((w) => w.code === "site_skill_legacy_conflict")).toBe(true)
+  })
+
+  test("FR-022：offline/archived 资产不因同 id 旧文件复活；草稿/审核中/待发布仍回退旧文件", async () => {
+    const assetRoot = 资产根()
+    await 建资产(
+      assetRoot,
+      元数据({ id: "asset-offline", siteId: "site-offline", status: "offline" }),
+      站点文档("site-offline", "下线资产版"),
+    )
+    await 建资产(
+      assetRoot,
+      元数据({ id: "asset-archived", siteId: "site-archived", status: "archived" }),
+      站点文档("site-archived", "归档资产版"),
+    )
+    await 建资产(assetRoot, 元数据({ id: "asset-draft", siteId: "site-draft", status: "draft" }))
+    await 建资产(assetRoot, 元数据({ id: "asset-review", siteId: "site-review", status: "in_review" }))
+    await 建资产(assetRoot, 元数据({ id: "asset-pending", siteId: "site-pending", status: "pending_tech" }))
+    const 旧文档: Record<string, string> = {
+      "site-offline": 站点文档("site-offline", "旧文件下线"),
+      "site-archived": 站点文档("site-archived", "旧文件归档"),
+      "site-draft": 站点文档("site-draft", "旧文件草稿", "# 草稿旧正文\n"),
+      "site-review": 站点文档("site-review", "旧文件审核", "# 审核旧正文\n"),
+      "site-pending": 站点文档("site-pending", "旧文件待发布", "# 待发布旧正文\n"),
+    }
+    const legacyRoot = 旧文件根(旧文档)
+
+    const 收集 = 收集告警()
+    const source = 回退来源(assetRoot, legacyRoot, { log: 收集.log })
+
+    // 下线/归档资产在资产库有记录：旧文件同 id 不得复活它；未发布草稿类仍按旧文件服务。
+    const 列表 = await source.listSystems(同部门)
+    expect(列表.ok).toBe(true)
+    if (!列表.ok) return
+    expect(列表.systems).toEqual([
+      { id: "site-draft", name: "旧文件草稿" },
+      { id: "site-pending", name: "旧文件待发布" },
+      { id: "site-review", name: "旧文件审核" },
+    ])
+    expect(告警摘要(收集.warnings)).toEqual([
+      ["site_skill_legacy_fallback", null, "site-draft"],
+      ["site_skill_legacy_fallback", null, "site-pending"],
+      ["site_skill_legacy_fallback", null, "site-review"],
+    ])
+
+    for (const id of ["site-offline", "site-archived"] as const) {
+      收集.warnings.length = 0
+      const 读取 = await source.getSiteSkill(同部门, id)
+      expect(读取.ok).toBe(false)
+      if (!读取.ok) expect(读取.code).toBe("site_skill_not_found")
+      const 加载 = await source.loadSiteSkillDocument(同部门, id)
+      expect(加载.ok).toBe(false)
+      if (!加载.ok) expect(加载.code).toBe("site_skill_not_found")
+      expect(告警摘要(收集.warnings)).toEqual([])
+    }
+
+    for (const id of ["site-draft", "site-review", "site-pending"] as const) {
+      收集.warnings.length = 0
+      const 读取 = await source.getSiteSkill(同部门, id)
+      expect(读取.ok).toBe(true)
+      if (读取.ok) {
+        expect(读取.system).toBe(id)
+        expect(读取.content).toBe(旧文档[id])
+      }
+      expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_fallback", null, id]])
+
+      收集.warnings.length = 0
+      const 加载 = await source.loadSiteSkillDocument(同部门, id)
+      expect(加载.ok).toBe(true)
+      if (加载.ok) expect(加载.skill.id).toBe(id)
+      expect(告警摘要(收集.warnings)).toEqual([["site_skill_legacy_fallback", null, id]])
+    }
   })
 })

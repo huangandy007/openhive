@@ -16,10 +16,11 @@
  * - 不做长期缓存：每次调用都按当前库状态与磁盘文件解析，发布 / 迭代 / 下线 / 归档下一次
  *   调用即生效；全封装不抛未捕获的解析/读取异常，统一以 `SiteSkillResult` 返回。
  * - legacy 过渡回退（T010 / FR-022）：`OPENHIVE_SITE_SKILL_LEGACY_FILES` 默认开启（仅显式
- *   `"0"` 关闭）；资产库存在同 `site_id` 的 published/iterating 记录时资产权威、坏资产/不可见
- *   资产均不回落旧文件；库中无该记录且开关开启时复用 `browser-site-skill.ts` 的 legacy 读取
- *   函数（`systemSkillsRoot(env)/browser-automation/sites/<id>.md`），列表合并旧文件里未在资产
- *   已发布集合的 id，legacy 读取 / 冲突告警经同一可注入 logger 记录。
+ *   `"0"` 关闭）；资产库存在同 `site_id` 的 published/iterating/offline/archived 记录时资产权威
+ *   （坏文件 / 不可见 / 下线 / 归档都不回落旧文件），仅 draft/in_review/pending_tech 未发布资产
+ *   允许旧文件兜底；库中无阻断记录且开关开启时复用 `browser-site-skill.ts` 的 legacy 读取函数
+ *   （`systemSkillsRoot(env)/browser-automation/sites/<id>.md`），列表合并旧文件里未在阻断集合的
+ *   id，legacy 读取 / 冲突告警经同一可注入 logger 记录。
  */
 
 import { readFile } from "node:fs/promises"
@@ -194,30 +195,46 @@ async function queryCandidateRows(
   return rowsOf(result).map(toCandidateRow)
 }
 
+interface LegacyBlockingRecord {
+  readonly assetId: string
+  readonly active: boolean
+}
+
 /**
- * 资产库已发布/迭代站点技能的 `site_id → assetId` 索引（**不**按读者可见性过滤）。
+ * 会阻断 legacy 旧文件回退的资产记录：`site_id → { assetId, active }`（**不**按读者可见性过滤）。
  *
- * 只用于「资产库是否已有该 site_id 记录」的权威判定：存在即资产优先（坏资产 / 不可见资产
- * 也不回落旧文件）；列表合并旧文件时也用它去重（契约 `runtime-site-skill.md` §1.5）。
+ * - 阻断集合 = `published / iterating / offline / archived`：已发布过的站点即使下线 / 归档，
+ *   同 id 旧文件也不得把它重新顶出来（FR-012 / FR-016 / SC-002 / SC-004）；
+ * - `draft / in_review / pending_tech` **不**阻断：存量导入尚未发布前仍由旧文件服务
+ *   （spec.md Edge Cases「草稿/审核中未发布则回退旧文件」）；
+ * - 排序让 published / iterating 优先成为冲突告警里的实际命中资产 id，其次 offline / archived。
  */
-async function queryActiveAssetSiteIds(
+async function queryLegacyBlockedSites(
   db: SiteSkillSourceTarget,
   siteId?: string,
-): Promise<Map<string, string>> {
+): Promise<Map<string, LegacyBlockingRecord>> {
   const siteFilter = siteId === undefined ? sql`` : sql`and auth.asset.site_id = ${siteId}`
   const result = await db.execute(sql`
-    select auth.asset.id, auth.asset.site_id
+    select auth.asset.id, auth.asset.site_id, auth.asset.status
       from auth.asset
      where auth.asset.type = 'site_skill'
-       and auth.asset.status in ('published', 'iterating')
+       and auth.asset.status in ('published', 'iterating', 'offline', 'archived')
        ${siteFilter}
-     order by auth.asset.site_id, auth.asset.id
+     order by auth.asset.site_id,
+       case when auth.asset.status in ('published', 'iterating') then 0 else 1 end,
+       auth.asset.id
   `)
-  const index = new Map<string, string>()
+  const index = new Map<string, LegacyBlockingRecord>()
   for (const row of rowsOf(result)) {
     const id = rowNullableText(row.site_id)
     if (!isValidSiteSkillId(id)) continue
-    if (!index.has(id)) index.set(id, rowText(row.id))
+    if (!index.has(id)) {
+      const status = rowText(row.status)
+      index.set(id, {
+        assetId: rowText(row.id),
+        active: status === "published" || status === "iterating",
+      })
+    }
   }
   return index
 }
@@ -338,11 +355,12 @@ type OneBase =
   | { readonly kind: "failure"; readonly code: SiteSkillErrorCode; readonly message: string }
 
 /**
- * 单个站点的来源判定（资产优先；资产库无 published/iterating 记录且开关开启才走 legacy）。
+ * 单个站点的来源判定（资产优先；资产库无阻断记录且开关开启才走 legacy）。
  *
- * - 有可读资产命中：资产权威（坏文件不回落旧文件），并探测旧文件记冲突告警；
- * - 无可见资产但资产库存在同 site_id 活跃记录（不可见）：统一 not_found，不回落旧文件；
- * - 资产库无记录且开关开：留给调用方用对应 legacy 读取函数取内容 / 文档；
+ * - 有可读资产命中：资产权威（坏文件不回落旧文件），并按实际命中行 assetId 探测旧文件记冲突告警；
+ * - 无可见资产但资产库存在同 site_id 阻断记录（published/iterating 不可见，或 offline/archived）：
+ *   统一 not_found，不回落旧文件（下线/归档不得被旧文件复活）；
+ * - 资产库无阻断记录（不存在或仅 draft/in_review/pending_tech）且开关开：走 legacy 读取；
  * - 开关关或不存在：`site_skill_not_found`（不泄露资产存在性，FR-013）。
  */
 async function resolveBase(
@@ -353,13 +371,18 @@ async function resolveBase(
   const root = resolveRoot(options)
   const rows = await queryCandidateRows(options.db, viewer, id)
   if (rows.length > 0) {
-    warnLegacyConflict(options, id, rows[0]?.assetId ?? null)
+    let matchedAssetId: string | null = rows[0]?.assetId ?? null
     let lastFailure: { readonly code: SiteSkillErrorCode; readonly message: string } | undefined
     for (const row of rows) {
       const loaded = await loadCandidate(options, root, row, id)
-      if (loaded.ok) return { kind: "asset", loaded }
+      if (loaded.ok) {
+        matchedAssetId = row.assetId
+        warnLegacyConflict(options, id, matchedAssetId)
+        return { kind: "asset", loaded }
+      }
       lastFailure = loaded
     }
+    warnLegacyConflict(options, id, matchedAssetId)
     if (lastFailure !== undefined) {
       return { kind: "failure", code: lastFailure.code, message: lastFailure.message }
     }
@@ -369,8 +392,8 @@ async function resolveBase(
   if (!legacyFilesEnabled(options)) {
     return { kind: "failure", code: "site_skill_not_found", message: `未找到系统站点技能：${id}` }
   }
-  const activeSites = await queryActiveAssetSiteIds(options.db, id)
-  if (activeSites.has(id)) {
+  const blockedSites = await queryLegacyBlockedSites(options.db, id)
+  if (blockedSites.has(id)) {
     return { kind: "failure", code: "site_skill_not_found", message: `未找到系统站点技能：${id}` }
   }
   return { kind: "legacy" }
@@ -400,21 +423,23 @@ export function createSiteSkillSource(options: SiteSkillSourceOptions): SiteSkil
 
       if (legacyFilesEnabled(resolved)) {
         const legacyEnv = resolveLegacyEnv(resolved)
-        // 资产库已发布集合（含坏资产 / 不可见资产）优先：旧文件同 id 不得再入列。
-        const activeSites = await queryActiveAssetSiteIds(resolved.db)
+        // 资产库阻断集合（含坏资产 / 不可见资产 / 下线 / 归档）优先：旧文件同 id 不得再入列。
+        const blockedSites = await queryLegacyBlockedSites(resolved.db)
         const legacy = listLegacySystems(legacyEnv)
         if (!legacy.ok) {
           warnLegacyInvalid(resolved, null, `读取旧站点技能目录失败：${legacy.message}`)
         } else {
           for (const item of legacy.systems) {
-            const assetId = activeSites.get(item.id)
-            if (assetId !== undefined) {
-              emitWarning(resolved.log, {
-                code: "site_skill_legacy_conflict",
-                assetId,
-                siteId: item.id,
-                message: `资产库与旧文件同时存在站点技能 ${item.id}，以资产库为准`,
-              })
+            const blocked = blockedSites.get(item.id)
+            if (blocked !== undefined) {
+              if (blocked.active) {
+                emitWarning(resolved.log, {
+                  code: "site_skill_legacy_conflict",
+                  assetId: blocked.assetId,
+                  siteId: item.id,
+                  message: `资产库与旧文件同时存在站点技能 ${item.id}，以资产库为准`,
+                })
+              }
               continue
             }
             if (seen.has(item.id)) continue
