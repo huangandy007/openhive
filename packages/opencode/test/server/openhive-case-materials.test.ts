@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { sql, type SQL } from "drizzle-orm"
@@ -387,6 +387,74 @@ describe("GET /openhive/case/materials", () => {
         slices: [{ range: "1-200", reason: "回读失败", count: 2 }],
       })
       expect(行("资料/已解析.xlsx")?.detail).toBeNull()
+    }))
+
+  it("平台外移动：按内容指纹重关联材料路径（状态保留，排队作业 source_path 一起跟）", () =>
+    Effect.gen(function* () {
+      // 模拟 AI / 脚本 / 资源管理器在平台外把文件搬进子目录：不经过 file.ts 的改名/移动出口，
+      // 库里的 path / source_path 还停在旧位置；材料清单读取时应按内容指纹自动找回新路径。
+      const 唯一 = crypto.randomUUID()
+      const 名 = `移动-${唯一}.xlsx`
+      const 旧路径 = `资料/${名}`
+      const 新目录 = `资料/已归位-${唯一}`
+      const 新路径 = `${新目录}/${名}`
+      writeFileSync(join(项目根, ...旧路径.split("/")), `平台外移动内容-${唯一}`)
+      const 材料id = yield* Effect.promise(() =>
+        种材料({ path: 旧路径, status: "排队中", fingerprint: 文件指纹(旧路径) }),
+      )
+      const 作业id = yield* Effect.promise(() => 种作业({ materialId: 材料id, queuedAt: 11 }))
+      yield* Effect.promise(() =>
+        库().execute(
+          sql`update auth.case_ingest_job set source_path = ${`${我.id}/${项目}/${旧路径}`} where id = ${作业id}`,
+        ),
+      )
+      mkdirSync(join(项目根, ...新目录.split("/")), { recursive: true })
+      renameSync(join(项目根, ...旧路径.split("/")), join(项目根, ...新路径.split("/")))
+
+      const 包 = yield* 读清单回包(yield* 发(我, `/openhive/case/materials?projectId=${项目}`))
+      expect(包.materials.find((item) => item.id === 材料id)).toMatchObject({ path: 新路径, status: "排队中" })
+      expect(包.materials.some((item) => item.path === 旧路径)).toBe(false)
+      const 作业 = yield* Effect.promise(async () =>
+        rowsOf(await 库().execute(sql`select source_path from auth.case_ingest_job where id = ${作业id}`)),
+      )
+      expect(作业[0]?.source_path).toBe(`${我.id}/${项目}/${新路径}`)
+    }))
+
+  it("平台外移动：同内容多候选时选与原路径共享目录前缀最长的位置", () =>
+    Effect.gen(function* () {
+      const 唯一 = crypto.randomUUID()
+      const 名 = `同名-${唯一}.xlsx`
+      const 旧路径 = `资料/源-${唯一}/甲/${名}`
+      const 候选近 = `资料/源-${唯一}/甲/归档/${名}`
+      const 候选远 = `资料/源-${唯一}/乙/${名}`
+      const 内容 = `同内容-${唯一}`
+      for (const 相对 of [候选近, 候选远]) {
+        mkdirSync(join(项目根, ...相对.split("/").slice(0, -1)), { recursive: true })
+        writeFileSync(join(项目根, ...相对.split("/")), 内容)
+      }
+      const 指纹 = 文件指纹(候选近)
+      const 材料id = yield* Effect.promise(() => 种材料({ path: 旧路径, status: "已解析", fingerprint: 指纹 }))
+
+      const 包 = yield* 读清单回包(yield* 发(我, `/openhive/case/materials?projectId=${项目}`))
+      expect(包.materials.find((item) => item.id === 材料id)).toMatchObject({ path: 候选近, status: "已解析" })
+    }))
+
+  it("平台外移动：同名但内容不同不重关联，保留旧路径", () =>
+    Effect.gen(function* () {
+      // 变异：去掉指纹比对、只看同名 ⇒ 这条会红（材料被错误关联到另一份同名文件）。
+      const 唯一 = crypto.randomUUID()
+      const 名 = `同名异容-${唯一}.xlsx`
+      const 旧路径 = `资料/原-${唯一}/${名}`
+      const 候选 = `资料/他-${唯一}/${名}`
+      mkdirSync(join(项目根, ...候选.split("/").slice(0, -1)), { recursive: true })
+      writeFileSync(join(项目根, ...候选.split("/")), `另一份内容-${唯一}`)
+      const 材料id = yield* Effect.promise(() =>
+        种材料({ path: 旧路径, status: "已解析", fingerprint: `fp-不匹配-${唯一}` }),
+      )
+
+      const 包 = yield* 读清单回包(yield* 发(我, `/openhive/case/materials?projectId=${项目}`))
+      expect(包.materials.find((item) => item.id === 材料id)?.path).toBe(旧路径)
+      expect(包.materials.some((item) => item.path === 候选)).toBe(false)
     }))
 
   it("排队位置按**全局**队列序算，取这份材料**最早**那条排队作业", () =>

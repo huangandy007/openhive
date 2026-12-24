@@ -15,7 +15,7 @@ import { 读模板行 } from "./case-card-template-store"
 import { 是用户模板id } from "./case-card-template"
 import { 人工解析动作, 该动作可用, isRunning, nextStatus } from "./case-status"
 import { 入队材料, 读项目内文件 } from "./file"
-import { 材料视图 } from "./case-materials"
+import { 材料视图, 重关联移动材料 } from "./case-materials"
 import { OpenhivePg } from "./pg"
 import { 成员角色 as 成员角色共享, 项目属主 } from "./project-actor"
 
@@ -82,6 +82,23 @@ function handleMaterials(request: HttpServerRequest.HttpServerRequest, deps: Dep
     if (!是合法段(projectId)) return fail(400, "projectId 非法", "bad_request")
     if ((yield* 成员角色(deps, user.value.id, projectId)) === undefined)
       return fail(403, "不是该项目成员", "forbidden")
+
+    // 平台外移动（AI / 脚本 / 资源管理器）不会经过 `file.ts` 的改名/移动出口：读清单前按内容
+    // 指纹把失联材料行重关联回当前路径，否则新位置图标消失、目录汇总把已解析算成未入队。
+    // 已对齐时只做目录扫描（不读文件内容）；失败不阻断清单读取。
+    const 属主 = yield* Effect.promise(() => 项目属主(deps.pg(), user.value.id, projectId))
+    yield* Effect.promise(() =>
+      重关联移动材料(deps.pg(), {
+        projectId,
+        项目目录: projectDirectory(deps.root, 属主, projectId),
+        作业目录: `${属主}/${projectId}`,
+      }).catch((error) => {
+        console.warn(
+          "[openhive-case-materials] 重关联移动材料失败",
+          error instanceof Error ? error.message : String(error),
+        )
+      }),
+    )
 
     // 「未识别」筛选只认 `=1`（其余取值按不带处理，不报错）。
     const materials = yield* Effect.promise(() =>

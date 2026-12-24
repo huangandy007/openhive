@@ -49,7 +49,7 @@ export const 默认上限 = 50000
  * ⚠️ 不是安全边界：拦改动的是 `file.ts` 那八个守卫；`.opencode` 服务端没有任何守卫，
  * 这里只是不画、不遍历。
  */
-function 隐藏根(path: string): boolean {
+export function 隐藏根(path: string): boolean {
   const 首段 = (path.split(/[\\/]/)[0] ?? "").toLowerCase()
   return 首段 === ".git" || 首段 === ".opencode"
 }
