@@ -54,6 +54,9 @@ export const asset = assetSchema.table("asset", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
   type: text("type").notNull(),
+  // 【保留的定制 · 同步上游时不要丢】站点技能（029）。迁移在
+  // `packages/auth/src/migrations/0053_asset_site_skill.sql`，两处必须同名同可空性。
+  siteId: text("site_id"),
   description: text("description").notNull(),
   summary: text("summary").notNull(),
   precautions: text("precautions").notNull(),
@@ -143,6 +146,7 @@ function toMetadata(row: Record<string, unknown>): AssetMetadata {
     id: String(row.id),
     name: String(row.name),
     type: closedValue(ASSET_TYPES, row.type, "type"),
+    siteId: row.site_id === null || row.site_id === undefined ? null : String(row.site_id),
     description: String(row.description),
     summary: String(row.summary),
     precautions: String(row.precautions),
@@ -170,7 +174,7 @@ function toMetadata(row: Record<string, unknown>): AssetMetadata {
 }
 
 const COLUMNS = sql`
-  id, name, type, description, summary, precautions, icon, category, tags,
+  id, name, type, site_id, description, summary, precautions, icon, category, tags,
   owner_id, owner_name, department, visibility, version, status, favorite_count,
   usage_count, rating, rating_count, feedback_count, created_at, updated_at,
   published_at, archived_at, iteration_note, iteration_workspace
@@ -187,14 +191,15 @@ const COLUMNS = sql`
  */
 export async function insertAsset(db: AssetTarget, input: AssetMetadata): Promise<void> {
   assertValidAssetMetadata(input)
+  const siteId = input.siteId ?? null
   await db.execute(sql`
     insert into auth.asset (
-      id, name, type, description, summary, precautions, icon, category, tags,
+      id, name, type, site_id, description, summary, precautions, icon, category, tags,
       owner_id, owner_name, department, visibility, version, status, favorite_count,
       usage_count, rating, rating_count, feedback_count, created_at, updated_at,
       published_at, archived_at, iteration_note, iteration_workspace
     ) values (
-      ${input.id}, ${input.name}, ${input.type}, ${input.description}, ${input.summary},
+      ${input.id}, ${input.name}, ${input.type}, ${siteId}, ${input.description}, ${input.summary},
       ${input.precautions}, ${input.icon}, ${input.category}, ${tagsLiteral(input.tags)},
       ${input.ownerId}, ${input.ownerName}, ${input.department}, ${input.visibility},
       ${input.version}, ${input.status}, ${input.favoriteCount}, ${input.usageCount},
@@ -203,6 +208,52 @@ export async function insertAsset(db: AssetTarget, input: AssetMetadata): Promis
       ${input.iterationNote}, ${input.iterationWorkspace}
     )
   `)
+}
+
+/**
+ * 占用 `site_id` 的活跃状态（029 FR-003）。
+ *
+ * 与 `0053_asset_site_skill.sql` 的部分唯一索引谓词**同一组值**：
+ * `draft` 允许试验、`archived` 释放，其余五个状态占用。
+ * 迁移测试 `asset-site-skill-migration.test.ts` 与 `asset.test.ts` 各自逐状态钉住。
+ */
+const ACTIVE_SITE_SKILL_STATUSES: readonly AssetStatus[] = [
+  "in_review",
+  "pending_tech",
+  "published",
+  "iterating",
+  "offline",
+]
+
+/**
+ * 查 `siteId` 在活跃状态内是否已被别的站点技能占用（029 FR-003）。
+ *
+ * `excludeAssetId` 用于迭代 / 重新上线等「自己占着自己」的场景，必须传当前资产 id。
+ * 命中返回那条占用的资产（调用方据此报冲突 / 展示占用者），没有返回 `undefined`。
+ * 这只是应用层预检：并发写入的最终兜底仍是迁移里的部分唯一索引。
+ */
+export async function activeSiteSkillConflict(
+  db: AssetTarget,
+  siteId: string,
+  excludeAssetId?: string,
+): Promise<AssetMetadata | undefined> {
+  const statusCondition = sql`status in (${sql.join(
+    ACTIVE_SITE_SKILL_STATUSES.map((status) => sql`${status}`),
+    sql`, `,
+  )})`
+  const excludeCondition = excludeAssetId === undefined ? sql`` : sql`and id <> ${excludeAssetId}`
+  const rows = rowsOf(await db.execute(sql`
+    select ${COLUMNS}
+    from auth.asset
+    where type = 'site_skill'
+      and site_id = ${siteId}
+      and ${statusCondition}
+      ${excludeCondition}
+    order by updated_at desc, id asc
+    limit 1
+  `))
+  const [row] = rows
+  return row === undefined ? undefined : toMetadata(row)
 }
 
 /**
@@ -274,6 +325,14 @@ export async function updateAssetCategories(
 export interface AssetListFilters {
   readonly type?: AssetType
   /**
+   * 排除指定类型（029 FR-001）：普通 AI 资产中心固定传 `["site_skill"]`，把站点技能
+   * 挡在普通资产浏览面之外。下推为 `type not in (...)`，不在内存过滤。
+   *
+   * 与 `status` / `visibility` 的空数组语义**不同**：这里空数组是「不排除任何类型」，
+   * 即不产生条件（`not in ()` 本来就是非法 SQL）。
+   */
+  readonly excludeTypes?: readonly AssetType[]
+  /**
    * 状态过滤。**单个值或数组**都收（版本迭代，2026-11-01）：使用面要同时列
    * 「已发布 + 迭代中」——迭代中的内容仍是线上那一份（`assetLocation` 对 iterating 返回
    * 发布目录），把它从浏览面摘掉等于「迭代期间资产从所有人眼前消失」。
@@ -331,6 +390,14 @@ export interface AssetPage {
 function assetConditions(filters: AssetListFilters): SQL[] {
   const conditions: SQL[] = []
   if (filters.type !== undefined) conditions.push(sql`type = ${filters.type}`)
+  if (filters.excludeTypes !== undefined && filters.excludeTypes.length > 0) {
+    conditions.push(
+      sql`type not in (${sql.join(
+        filters.excludeTypes.map((type) => sql`${type}`),
+        sql`, `,
+      )})`,
+    )
+  }
   if (filters.status !== undefined) {
     // 单值保持等值（既有 SQL 形状不变）；数组逐个占位符 + `in`——原因同下面 `visibility`：
     // 把 JS 数组直接塞进模板，drizzle 会展开成行构造器，`$1, $2` 变成 `status = ($1, $2)`

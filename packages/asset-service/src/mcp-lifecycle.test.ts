@@ -70,6 +70,7 @@ function 资产(over: Partial<AssetMetadata> = {}): AssetMetadata {
     updatedAt: 1000,
     publishedAt: null,
     archivedAt: null,
+    siteId: null,
     iterationNote: "",
     iterationWorkspace: null,
     ...over,

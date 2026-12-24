@@ -97,6 +97,7 @@ function metadata(overrides: Partial<AssetMetadata> = {}): AssetMetadata {
     updatedAt: 1000,
     publishedAt: null,
     archivedAt: null,
+    siteId: null,
     iterationNote: "",
     iterationWorkspace: null,
     ...overrides,

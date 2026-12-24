@@ -102,6 +102,7 @@ function metadata(over: Partial<AssetMetadata> = {}): AssetMetadata {
     updatedAt: 1_000,
     publishedAt: null,
     archivedAt: null,
+    siteId: null,
     iterationNote: "",
     iterationWorkspace: null,
     ...over,

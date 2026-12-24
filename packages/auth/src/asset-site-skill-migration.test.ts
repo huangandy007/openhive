@@ -8,11 +8,12 @@ import { pgErrorCode } from "./pg-errors"
 /**
  * 029 T001 · `0053_asset_site_skill` 迁移（FR-001 / FR-003）。
  *
- * 三件事分开钉：
+ * 四件事分开钉：
  * ① 类型闭集：`asset_type_check` 接受 `'site_skill'`、仍拒绝未知类型；
  * ② `site_id` 与部分唯一索引：活跃状态（in_review/pending_tech/published/iterating/offline）
  *    占用，`draft` 允许多份草稿，`archived` 释放，非 site_skill 行不参与；
- * ③ down 脚本真的把三处改动撤掉（不是只断言「回滚没报错」，`LEARNINGS #004-03`）。
+ * ③ `role_resource.resource_type` 闭集同步加入 `'site_skill'`（保留 governance）；
+ * ④ down 脚本真的把四处改动撤掉（不是只断言「回滚没报错」，`LEARNINGS #004-03`）。
  */
 
 const VERSION = "0053_asset_site_skill"
@@ -53,16 +54,19 @@ const insertAsset = (
        'u1', '张三', 'global', ${input.status}, 1000, 1000, ${input.siteId})
   `)
 
-async function assetTypeCheckLiterals(db: Db): Promise<string[]> {
+async function constraintLiterals(db: Db, name: string): Promise<string[]> {
   const result = await db.execute(sql`
     select pg_get_constraintdef(oid) as def
     from pg_constraint
-    where conname = 'asset_type_check'
+    where conname = ${name}
   `)
   const [row] = rowsOf(result)
-  if (row === undefined) throw new Error("asset_type_check 不存在（迁移没建出来）")
+  if (row === undefined) throw new Error(`${name} 不存在（迁移没建出来）`)
   return [...String(row.def).matchAll(/'([^']*)'/g)].map((match) => match[1]!).sort()
 }
+
+const assetTypeCheckLiterals = (db: Db) => constraintLiterals(db, "asset_type_check")
+const roleResourceTypeLiterals = (db: Db) => constraintLiterals(db, "role_resource_resource_type_check")
 
 async function assetColumns(db: Db): Promise<Record<string, unknown>[]> {
   const result = await db.execute(sql`
@@ -142,7 +146,36 @@ describe("0053_asset_site_skill 迁移（FR-001 / FR-003）", () => {
     await insertAsset(db, { id: "s2", type: "skill", status: "published", siteId: "sys_release" })
   })
 
-  test("0053 回滚：撤掉索引 / site_id 列，并把 asset_type_check 收回三值", async () => {
+  test("FR-001 / FR-003：0053 同时把 role_resource.resource_type 闭集扩为含 site_skill（保留 governance）", async () => {
+    const db = freshDb()
+    await migrate(db)
+
+    expect(await roleResourceTypeLiterals(db)).toEqual([
+      "governance",
+      "knowledge_base",
+      "mcp",
+      "site_skill",
+      "skill",
+    ])
+
+    await db.execute(sql`insert into auth.role (id, name) values ('r_site', '站点技能审核员')`)
+    await seedUser(db)
+    await insertAsset(db, { id: "a_site_role", status: "published", siteId: "sys_role" })
+    await db.execute(sql`
+      insert into auth.role_resource (role_id, resource_type, resource_id, perm)
+      values ('r_site', 'site_skill', 'a_site_role', 'read')
+    `)
+
+    const thrown = await failureOf(
+      db.execute(sql`
+        insert into auth.role_resource (role_id, resource_type, resource_id, perm)
+        values ('r_site', 'telepathy', 'a_site_role', 'read')
+      `),
+    )
+    expect(pgErrorCode(thrown)).toBe("23514")
+  })
+
+  test("0053 回滚：撤掉索引 / site_id 列，并把两个闭集收回旧值", async () => {
     const db = freshDb()
     const applied = await migrate(db)
     expect(applied.at(-1)).toBe(VERSION)
@@ -152,6 +185,8 @@ describe("0053_asset_site_skill 迁移（FR-001 / FR-003）", () => {
     expect(await siteSkillIndex(db)).toBeUndefined()
     expect(await assetColumns(db)).toEqual([])
     expect(await assetTypeCheckLiterals(db)).toEqual(["knowledge_base", "mcp", "skill"])
+    // 0013 仍生效：governance 保留在旧闭集里。
+    expect(await roleResourceTypeLiterals(db)).toEqual(["governance", "knowledge_base", "mcp", "skill"])
 
     await seedUser(db)
     const thrown = await failureOf(
@@ -165,5 +200,23 @@ describe("0053_asset_site_skill 迁移（FR-001 / FR-003）", () => {
       `),
     )
     expect(pgErrorCode(thrown)).toBe("23514")
+  })
+
+  test("0053 回滚 fail-closed：仍有 site_skill 授权行时，在删索引 / site_id 列之前失败", async () => {
+    const db = freshDb()
+    await migrate(db)
+    await db.execute(sql`insert into auth.role (id, name) values ('r_site', '站点技能审核员')`)
+    await db.execute(sql`
+      insert into auth.role_resource (role_id, resource_type, resource_id, perm)
+      values ('r_site', 'site_skill', 'a_site_role', 'read')
+    `)
+
+    await failureOf(rollback(db, VERSION))
+
+    // 破坏性的两步没执行（rollback() 不包事务，靠 down 脚本把约束收窄排在前面）。
+    expect(await siteSkillIndex(db)).toBeDefined()
+    expect(await assetColumns(db)).toEqual([
+      { column_name: "site_id", data_type: "text", is_nullable: "YES" },
+    ])
   })
 })

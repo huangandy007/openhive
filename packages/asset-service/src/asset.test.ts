@@ -5,6 +5,7 @@ import { migrate, rowsOf } from "@opencode-ai/auth/migrate"
 import { pgErrorCode } from "@opencode-ai/auth/pg-errors"
 import { startProductionDb, type ProductionDb } from "@opencode-ai/auth/test-support"
 import {
+  activeSiteSkillConflict,
   asset,
   assetById,
   AssetMetadataError,
@@ -58,6 +59,7 @@ function metadata(overrides: Partial<AssetMetadata> = {}): AssetMetadata {
     id: "asset_1",
     name: "资金流水分析",
     type: "skill",
+    siteId: null,
     description: "按账户汇总流水",
     summary: "",
     precautions: "",
@@ -371,6 +373,107 @@ describe("资产仓储（T003）", () => {
     expect(await deleteAsset(db, "missing")).toBe(false)
     expect(await deleteAsset(db, "asset_1")).toBe(true)
     expect(await assetById(db, "asset_1")).toBeUndefined()
+  })
+
+  test("FR-001：site_skill 的 siteId 读写往返；普通资产读回 null", async () => {
+    const db = await freshDb()
+    const 站点 = metadata({
+      id: "site_skill_1",
+      name: "京综系统",
+      type: "site_skill",
+      siteId: "jingzong_system",
+      status: "draft",
+    })
+    await insertAsset(db, 站点)
+    expect(await assetById(db, "site_skill_1")).toEqual(站点)
+
+    const 普通 = metadata({ id: "normal_1", type: "skill", siteId: null })
+    await insertAsset(db, 普通)
+    expect((await assetById(db, "normal_1"))?.siteId).toBeNull()
+  })
+
+  test("FR-001：excludeTypes 下推 type not in（普通资产中心排除站点技能），count 与 list 同口径", async () => {
+    const db = await freshDb()
+    await insertAsset(db, metadata({ id: "a_skill", type: "skill", updatedAt: 3_000 }))
+    await insertAsset(db, metadata({ id: "a_mcp", type: "mcp", updatedAt: 2_000 }))
+    await insertAsset(
+      db,
+      metadata({
+        id: "a_site",
+        type: "site_skill",
+        siteId: "site_a",
+        status: "draft",
+        updatedAt: 1_000,
+      }),
+    )
+
+    const ids = (rows: AssetMetadata[]) => rows.map((row) => row.id)
+
+    expect(ids(await listAssets(db))).toEqual(["a_skill", "a_mcp", "a_site"])
+    expect(ids(await listAssets(db, { excludeTypes: ["site_skill"] }))).toEqual(["a_skill", "a_mcp"])
+    expect(await countAssets(db, { excludeTypes: ["site_skill"] })).toBe(2)
+    // 空数组 = 不排除任何类型（不是空集）。
+    expect(ids(await listAssets(db, { excludeTypes: [] }))).toEqual(["a_skill", "a_mcp", "a_site"])
+    // 与显式 type 相交为空：即使点名要 site_skill，也被排除条件挡掉。
+    expect(ids(await listAssets(db, { type: "site_skill", excludeTypes: ["site_skill"] }))).toEqual([])
+    expect(ids(await listAssets(db, { excludeTypes: ["mcp", "knowledge_base"] }))).toEqual([
+      "a_skill",
+      "a_site",
+    ])
+  })
+
+  test("FR-003：activeSiteSkillConflict 找出活跃占用并排除自身；draft / archived / 普通资产不算", async () => {
+    const db = await freshDb()
+
+    for (const status of ["in_review", "pending_tech", "published", "iterating", "offline"] as const) {
+      const id = `occ_${status}`
+      const siteId = `sys_${status}`
+      await insertAsset(db, metadata({ id, type: "site_skill", siteId, status }))
+      expect((await activeSiteSkillConflict(db, siteId))?.id).toBe(id)
+      expect(await activeSiteSkillConflict(db, siteId, id)).toBeUndefined()
+    }
+
+    // draft 不占位：两份同 siteId 草稿同时存在，冲突查询返回 undefined。
+    await insertAsset(db, metadata({ id: "draft_1", type: "site_skill", siteId: "sys_draft", status: "draft" }))
+    await insertAsset(db, metadata({ id: "draft_2", type: "site_skill", siteId: "sys_draft", status: "draft" }))
+    expect(await activeSiteSkillConflict(db, "sys_draft")).toBeUndefined()
+
+    // 活跃占用 + 同 siteId 草稿：查询返回活跃那条；排除活跃那条自身后只剩不占位的草稿 ⇒ undefined。
+    await insertAsset(db, metadata({ id: "draft_3", type: "site_skill", siteId: "sys_published", status: "draft" }))
+    expect((await activeSiteSkillConflict(db, "sys_published"))?.id).toBe("occ_published")
+    expect((await activeSiteSkillConflict(db, "sys_published", "draft_3"))?.id).toBe("occ_published")
+    expect(await activeSiteSkillConflict(db, "sys_published", "occ_published")).toBeUndefined()
+
+    // archived 释放占用。
+    await db.execute(sql`update auth.asset set status = 'archived', archived_at = 9_000 where id = 'occ_offline'`)
+    expect(await activeSiteSkillConflict(db, "sys_offline")).toBeUndefined()
+
+    // 非 site_skill 行即使库里带了同 site_id 也不参与（历史脏数据 / 直写库）。
+    await insertAsset(db, metadata({ id: "plain_skill", type: "skill", siteId: null, status: "published" }))
+    await db.execute(sql`update auth.asset set site_id = 'sys_plain' where id = 'plain_skill'`)
+    expect(await activeSiteSkillConflict(db, "sys_plain")).toBeUndefined()
+  })
+
+  test("FR-003：活跃状态同 siteId 由部分唯一索引兜底，insertAsset 第二条被拒；archived 后释放", async () => {
+    const db = await freshDb()
+    await insertAsset(
+      db,
+      metadata({ id: "site_1", type: "site_skill", siteId: "sys_unique", status: "in_review" }),
+    )
+
+    const error = await failure(() =>
+      insertAsset(
+        db,
+        metadata({ id: "site_2", type: "site_skill", siteId: "sys_unique", status: "published" }),
+      ),
+    )
+    expect(errorCode(error)).toBe("23505")
+
+    await db.execute(sql`update auth.asset set status = 'archived', archived_at = 5_000 where id = 'site_1'`)
+    await insertAsset(
+      db,
+      metadata({ id: "site_2", type: "site_skill", siteId: "sys_unique", status: "published" }),
+    )
   })
 })
 

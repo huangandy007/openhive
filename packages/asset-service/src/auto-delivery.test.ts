@@ -55,6 +55,7 @@ function metadata(over: Partial<AssetMetadata> & Pick<AssetMetadata, "id" | "nam
     updatedAt: 1_000,
     publishedAt: 1_000,
     archivedAt: null,
+    siteId: null,
     iterationNote: "",
     iterationWorkspace: null,
     ...over,

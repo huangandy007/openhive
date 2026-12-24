@@ -11,6 +11,7 @@ export const DEFAULT_ASSETS_ROOT = "/assets"
 
 const ASSET_TYPE_DIRS: Record<AssetType, string> = {
   skill: "skills",
+  site_skill: "site-skills",
   mcp: "mcp",
   knowledge_base: "knowledge-base",
 }
