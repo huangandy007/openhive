@@ -114,6 +114,28 @@ describe("资产共享根（D0-2）", () => {
     )
   })
 
+  test("FR-009：站点技能发布目录按可见范围布局到 site-skills（global / department / targeted）", () => {
+    const root = tempRoot()
+
+    expect(publishDirectory(root, "site_skill", { visibility: "global" }, "asset_1")).toBe(
+      join(root, "global", "site-skills", "asset_1"),
+    )
+    expect(
+      publishDirectory(
+        root,
+        "site_skill",
+        { visibility: "department", department: "经侦支队" },
+        "asset_1",
+      ),
+    ).toBe(join(root, "dept", "经侦支队", "site-skills", "asset_1"))
+    expect(publishDirectory(root, "site_skill", { visibility: "targeted" }, "asset_1")).toBe(
+      join(root, "targeted", "site-skills", "asset_1"),
+    )
+    expect(() =>
+      publishDirectory(root, "site_skill", { visibility: "personal" }, "asset_1"),
+    ).toThrow("个人资产不发布")
+  })
+
   test("路径段不允许越界，错误里点名是哪个字段", () => {
     const root = tempRoot()
 

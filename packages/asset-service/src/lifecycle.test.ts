@@ -232,4 +232,9 @@ describe("Skill 7 状态机（FR-004 / D0-7）", () => {
     expect(错误.code).toBe("ingest_gate_failed")
     expect(错误.problems).toEqual(["缺少四件套：test/"])
   })
+
+  test("029 站点技能校验错误码已登记（FR-003 / FR-004 / FR-005）", () => {
+    const 码 = ["site_skill_invalid", "site_id_conflict", "site_id_immutable"] as const
+    expect(码.map((code) => new AssetTransitionError(code, code).code)).toEqual([...码])
+  })
 })

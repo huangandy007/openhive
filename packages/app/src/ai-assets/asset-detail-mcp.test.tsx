@@ -51,6 +51,7 @@ function 资产(over: Partial<AssetMetadata> = {}): AssetMetadata {
     iterationNote: "",
     iterationWorkspace: null,
     ...over,
+    siteId: over.siteId ?? null,
   }
 }
 

@@ -116,6 +116,7 @@ Z = from.env.local        ← .env.local 更大
 | `OPENHIVE_BROWSER_BRIDGE_BIN` | `packages/auth/src/browser-automation.ts:183` | 服务端下发下载的本机助手 exe 路径；未配置时下载端点 404 `binary_unavailable` |
 | `OPENHIVE_BROWSER_METRICS_INTERVAL_MS` | `packages/auth/src/browser-automation.ts:185` | fix wave2 FR-028：进程内中继指标（在线连接数/转发请求/任务步数与耗时/快照字节/确认拒绝率）周期日志间隔（毫秒），默认 **60000**；`startBrowserRelayHttp` 用注入 logger（默认 `console.log("[openhive-browser-metrics]", JSON)`），`stop()` 时补打最终快照；非法值回落默认；不持久化、重启归零 |
 | `OPENHIVE_BROWSER_RELAY_PORT` | `packages/opencode/src/server/openhive/browser-relay-http.ts:50` | 中继 loopback MCP 监听端口；缺省/非法为 `0`（系统分配）。中继仅随内核进程在 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 时启动 |
+| `OPENHIVE_SITE_SKILL_LEGACY_FILES` | `packages/opencode/src/server/openhive/browser-site-skill-source.ts:114` | 029 站点技能 legacy 文件回退开关，**MVP 默认开启**；仅显式 `"0"` 关闭（其余取值视为开启）。关闭后运行时只从资产库解析已发布/迭代中站点技能，旧 `systemSkillsRoot/browser-automation/sites/` 文件不再读取（迁移收口部署项） |
 | ~~`OPENHIVE_CASE_EXTRACT_MODEL`~~ | 已废弃（2026-11-08，模型统一配置 D5） | 只保留一条启动 WARN，**不再生效**。案件抽取模型改在 `opencode.jsonc` 的 `task_model`（缺省回落 `model`） |
 
 > **升级须知（2026-11-08 起，模型统一配置）**：配了 `PG_*` 的部署**必须在全局**

@@ -50,6 +50,7 @@ function metadata(id: string): AssetMetadata {
     updatedAt: 1_000,
     publishedAt: 1_000,
     archivedAt: null,
+    siteId: null,
     iterationNote: "",
     iterationWorkspace: null,
   }

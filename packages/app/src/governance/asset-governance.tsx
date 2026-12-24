@@ -32,14 +32,17 @@ import { For, Show, createSignal, onMount, type JSX } from "solid-js"
 import { 格式化时间 } from "./account-manage"
 import {
   ASSET_STATUSES,
+  ASSET_TYPES,
   STATUS_LABELS,
   TYPE_LABELS,
   type AssetApi,
   type AssetReader,
   type AssetRow,
   type AssetStatus,
+  type AssetType,
   type CreateMcpDraftInput,
   type GovernanceAction,
+  type SiteSkillDetail,
 } from "./asset-api"
 import type { CategoryAdminApi, CategoryAdminRow } from "./category-api"
 import { AssetReaderPicker } from "./asset-reader-picker"
@@ -124,6 +127,9 @@ export function 可用动作(status: AssetStatus): readonly 动作[] {
 /** 下拉框的值是裸字符串；只有闭集里的才算状态，其余一律当「全部状态」。 */
 const 是状态 = (value: string): value is AssetStatus => ASSET_STATUSES.some((status) => status === value)
 
+/** 类型筛选同理：闭集外的值一律当「全部类型」。 */
+const 是类型 = (value: string): value is AssetType => ASSET_TYPES.some((type) => type === value)
+
 /** 确认框里的后果说明（不用「确定吗」）。 */
 const 动作说明: Record<GovernanceAction, string> = {
   approve_business: "通过后进入「待技术发布」，由系统管理员发布；这一步只审内容，不发版。",
@@ -153,6 +159,7 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
   const [错误, 设错误] = createSignal<string>()
   const [提示, 设提示] = createSignal<string>()
   const [筛选, 设筛选] = createSignal<"" | AssetStatus>("in_review")
+  const [类型筛选, 设类型筛选] = createSignal<"" | AssetType>("")
 
   /**
    * 批量改分类（需求 2）：勾了谁、改成哪一类、这条动作错了什么。
@@ -189,17 +196,31 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
   const [提交中, 设提交中] = createSignal<string>()
   const [提交错误, 设提交错误] = createSignal<{ readonly id: string; readonly message: string }>()
 
+  /** 站点技能详情预览（029 T015 / FR-019）：目标行、数据、加载态与读错误。 */
+  const [详情目标, 设详情目标] = createSignal<{ readonly id: string; readonly name: string }>()
+  const [详情, 设详情] = createSignal<SiteSkillDetail>()
+  const [详情加载, 设详情加载] = createSignal(false)
+  const [详情错误, 设详情错误] = createSignal<string>()
+  /** 发布撞活跃系统标识冲突（`site_id_conflict`）：单独一块提示，明说发布未生效。 */
+  const [冲突错误, 设冲突错误] = createSignal<string>()
+
   /** 读列表的代次：只认最新一代的回包（文件头「代次守卫」）。 */
   let 代次 = 0
   /** 预填读者的代次：关掉弹窗 / 换一行后，旧回包不能落进来（`#008-03`）。 */
   let 读者代次 = 0
+  /** 站点技能详情的代次：连续点两行时，先发后回的那份丢掉（同 `#008-03`）。 */
+  let 详情代次 = 0
 
   async function 读() {
     const 本次 = ++代次
     设加载(true)
     设错误(undefined)
     const 状态 = 筛选()
-    const out = await props.api.list(状态 === "" ? {} : { status: 状态 })
+    const 类型 = 类型筛选()
+    const out = await props.api.list({
+      ...(状态 === "" ? {} : { status: 状态 }),
+      ...(类型 === "" ? {} : { type: 类型 }),
+    })
     if (本次 !== 代次) return
     设加载(false)
     if (out.kind !== "ok") {
@@ -271,6 +292,8 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
     设新建开(false)
     // 新建的一定是草稿：直接切到草稿队列，管理员不必自己找。
     // 次序不能反：`换筛选` 会清掉提示，先设提示等于白设。
+    // 类型筛选也要清掉，否则停在「站点技能」时新建的 MCP 会被筛没。
+    设类型筛选("")
     换筛选("draft")
     设提示(`已新建 MCP 资产「${input.name}」`)
     await 读()
@@ -280,6 +303,14 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
   function 换筛选(value: string) {
     设筛选(是状态(value) ? value : "")
     设提示(undefined)
+    关详情()
+    void 读()
+  }
+
+  function 换类型筛选(value: string) {
+    设类型筛选(是类型(value) ? value : "")
+    设提示(undefined)
+    关详情()
     void 读()
   }
 
@@ -318,6 +349,7 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
   function 打开确认(row: AssetRow, action: GovernanceAction) {
     设提示(undefined)
     设动作错误(undefined)
+    设冲突错误(undefined)
     设理由("")
     设理由错误(undefined)
     设范围错误(undefined)
@@ -336,10 +368,36 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
   function 关确认() {
     设确认(undefined)
     设动作错误(undefined)
+    设冲突错误(undefined)
     设理由错误(undefined)
     设范围错误(undefined)
     设发布范围(undefined)
     清空读者()
+  }
+
+  /** 打开某行站点技能详情；先发后回时只认最新一次（`#008-03`）。 */
+  async function 查看详情(row: AssetRow) {
+    const 本次 = ++详情代次
+    设详情目标({ id: row.id, name: row.name })
+    设详情(undefined)
+    设详情错误(undefined)
+    设详情加载(true)
+    const out = await props.api.siteSkillDetail(row.id)
+    if (本次 !== 详情代次) return
+    设详情加载(false)
+    if (out.kind !== "ok") {
+      设详情错误(out.message)
+      return
+    }
+    设详情(out.value)
+  }
+
+  function 关详情() {
+    详情代次 += 1
+    设详情目标(undefined)
+    设详情(undefined)
+    设详情加载(false)
+    设详情错误(undefined)
   }
 
   function 选发布范围(value: "department" | "global" | "targeted" | "personal") {
@@ -388,6 +446,7 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
       return
     }
     设提示(`已提交审核「${row.name}」`)
+    关详情()
     await 读()
   }
 
@@ -416,6 +475,7 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
 
     设处理中(true)
     设动作错误(undefined)
+    设冲突错误(undefined)
     设理由错误(undefined)
     设范围错误(undefined)
     const out = await props.api.transition(
@@ -430,11 +490,13 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
 
     if (out.kind !== "ok") {
       if (out.kind === "rejected" && out.field === "reason") 设理由错误(out.message)
+      else if (out.kind === "rejected" && out.code === "site_id_conflict") 设冲突错误(out.message)
       else 设动作错误(out.message)
       return
     }
 
     设确认(undefined)
+    关详情()
     const 名 = out.value.asset.name
     设提示(
       out.value.notice === undefined
@@ -477,6 +539,18 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
             onChange={(event) => 换筛选(event.currentTarget.value)}
           >
             <For each={筛选选项}>{(项) => <option value={项.value}>{项.label}</option>}</For>
+          </select>
+        </label>
+        <label class="flex items-center gap-2 text-[13px] text-v2-text-text-muted">
+          类型
+          <select
+            data-slot="asset-filter-type"
+            class="h-8 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 text-[13px] text-v2-text-text-base"
+            value={类型筛选()}
+            onChange={(event) => 换类型筛选(event.currentTarget.value)}
+          >
+            <option value="">全部类型</option>
+            <For each={ASSET_TYPES}>{(type) => <option value={type}>{TYPE_LABELS[type]}</option>}</For>
           </select>
         </label>
         <Show when={行们()}>
@@ -706,6 +780,18 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
                         <td class="px-3 tabular-nums text-v2-text-text-muted">{格式化时间(row.updatedAt)}</td>
                         <td class="px-3">
                           <div class="flex justify-end gap-2">
+                            <Show when={row.type === "site_skill"}>
+                              <ButtonV2
+                                data-slot="asset-site-skill-detail"
+                                data-id={row.id}
+                                type="button"
+                                variant="neutral"
+                                size="small"
+                                onClick={() => void 查看详情(row)}
+                              >
+                                查看详情
+                              </ButtonV2>
+                            </Show>
                             <Show when={可提交审核(row)}>
                               <ButtonV2
                                 data-slot="asset-submit-review"
@@ -743,7 +829,7 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
                                 )
                               }}
                             </For>
-                            <Show when={可用动作(row.status).length === 0 && !可提交审核(row)}>
+                            <Show when={可用动作(row.status).length === 0 && !可提交审核(row) && row.type !== "site_skill"}>
                               <span data-slot="asset-no-action" class="text-[12px] text-v2-text-text-muted">
                                 无可执行动作
                               </span>
@@ -768,6 +854,82 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
               </table>
             </div>
           </Show>
+        )}
+      </Show>
+
+      {/* 站点技能详情预览（029 T015 / FR-019）：按需读取，字段由服务端 `parseSiteSkill` 解析。 */}
+      <Show when={详情目标()}>
+        {(目标) => (
+          <section
+            data-slot="site-skill-detail"
+            data-id={目标().id}
+            class="flex flex-col gap-3 rounded-xl border border-v2-border-border-muted bg-v2-background-bg-base p-4"
+          >
+            <div class="flex items-center gap-3">
+              <h2 class="min-w-0 flex-1 text-[15px] font-semibold text-v2-text-text-base">
+                站点技能详情「{目标().name}」
+              </h2>
+              <ButtonV2
+                data-slot="site-skill-detail-close"
+                type="button"
+                variant="neutral"
+                size="small"
+                onClick={关详情}
+              >
+                关闭详情
+              </ButtonV2>
+            </div>
+            <Show when={详情加载()}>
+              <div data-slot="site-skill-detail-loading" class="text-[13px] text-v2-text-text-muted">
+                正在读取站点技能详情…
+              </div>
+            </Show>
+            <Show when={详情错误()}>
+              {(message) => (
+                <div
+                  data-slot="site-skill-detail-error"
+                  role="alert"
+                  class="rounded-lg bg-v2-state-bg-danger px-3 py-2 text-[13px] text-v2-state-fg-danger"
+                >
+                  {message()}
+                </div>
+              )}
+            </Show>
+            <Show when={详情()}>
+              {(d) => (
+                <>
+                  <dl class="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div class="flex flex-col gap-1">
+                      <dt class="text-[12px] text-v2-text-text-muted">系统标识</dt>
+                      <dd data-slot="site-skill-site-id" class="text-[13px] text-v2-text-text-base">
+                        {d().siteId}
+                      </dd>
+                    </div>
+                    <div class="flex flex-col gap-1">
+                      <dt class="text-[12px] text-v2-text-text-muted">名称</dt>
+                      <dd data-slot="site-skill-name" class="text-[13px] text-v2-text-text-base">
+                        {d().name}
+                      </dd>
+                    </div>
+                    <摘要列表 label="入口 URL" slot="site-skill-entry-urls" items={d().entry_urls} />
+                    <摘要列表 label="页面指纹" slot="site-skill-page-fingerprint" items={d().page_fingerprint} />
+                    <摘要列表 label="认证信号" slot="site-skill-auth-signals" items={d().auth_signals} />
+                    <摘要列表 label="禁止项" slot="site-skill-forbidden" items={d().forbidden} />
+                    <摘要列表 label="写映射" slot="site-skill-writes" items={d().writes} />
+                  </dl>
+                  <div class="flex flex-col gap-1">
+                    <div class="text-[12px] text-v2-text-text-muted">正文预览</div>
+                    <pre
+                      data-slot="site-skill-body"
+                      class="max-h-64 overflow-auto rounded-lg border border-v2-border-border-muted bg-v2-background-bg-layer-01 p-3 text-[12px] whitespace-pre-wrap text-v2-text-text-base"
+                    >
+                      {d().body}
+                    </pre>
+                  </div>
+                </>
+              )}
+            </Show>
+          </section>
         )}
       </Show>
 
@@ -929,6 +1091,14 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
                   </div>
                 )}
               </Show>
+
+              <Show when={冲突错误()}>
+                {(message) => (
+                  <div data-slot="asset-conflict-error" role="alert" class="text-[13px] text-v2-state-fg-danger">
+                    发布未生效：{message()}
+                  </div>
+                )}
+              </Show>
             </div>
             <div class="flex justify-end gap-2 border-t border-v2-border-border-muted px-5 py-3">
               <ButtonV2 type="button" variant="neutral" autofocus disabled={处理中()} onClick={关确认}>
@@ -987,6 +1157,22 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
           </Kobalte.Content>
         </Kobalte.Portal>
       </Kobalte>
+    </div>
+  )
+}
+
+/** 站点技能详情里的字符串列表字段（空数组显式显示「（无）」，不画空 dd）。 */
+function 摘要列表(props: { readonly label: string; readonly slot: string; readonly items: readonly string[] }) {
+  return (
+    <div class="flex flex-col gap-1">
+      <dt class="text-[12px] text-v2-text-text-muted">{props.label}</dt>
+      <dd data-slot={props.slot} class="text-[13px] text-v2-text-text-base">
+        <Show when={props.items.length > 0} fallback={<span class="text-v2-text-text-muted">（无）</span>}>
+          <ul class="list-disc pl-5">
+            <For each={props.items}>{(项) => <li>{项}</li>}</For>
+          </ul>
+        </Show>
+      </dd>
     </div>
   )
 }

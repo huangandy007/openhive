@@ -29,7 +29,7 @@ export const ASSET_STATUSES = [
 ] as const
 export type AssetStatus = (typeof ASSET_STATUSES)[number]
 
-export const ASSET_TYPES = ["skill", "mcp", "knowledge_base"] as const
+export const ASSET_TYPES = ["skill", "mcp", "knowledge_base", "site_skill"] as const
 export type AssetType = (typeof ASSET_TYPES)[number]
 
 export const ASSET_VISIBILITIES = ["global", "department", "targeted", "personal"] as const
@@ -69,6 +69,7 @@ export const TYPE_LABELS: Record<AssetType, string> = {
   skill: "Skill",
   mcp: "MCP",
   knowledge_base: "知识库",
+  site_skill: "站点技能",
 }
 
 /** 服务端 `AssetMetadata` 中本页用到的那些列（其余列前端不猜、也不展示）。 */
@@ -106,6 +107,11 @@ export interface AssetRow {
    * 这里再判一次就是两份口径（`#002-06`）。
    */
   readonly iterationSubmitted: boolean
+  /**
+   * 站点标识（029 FR-001 / FR-019）：仅 `site_skill` 有值，其余类型为 `null`。
+   * 旧内核不回这一列时按 `null` 收下。
+   */
+  readonly siteId: string | null
 }
 
 export interface AssetQuery {
@@ -116,10 +122,28 @@ export interface AssetQuery {
 
 export type AssetOutcome<T> =
   | { readonly kind: "ok"; readonly value: T }
-  /** 服务端明确拒绝（4xx）。`field` 只在字段校验失败时出现。 */
-  | { readonly kind: "rejected"; readonly message: string; readonly field?: string }
+  /** 服务端明确拒绝（4xx）。`field` 只在字段校验失败时出现；`code` 是稳定业务码（如 `site_id_conflict`）。 */
+  | { readonly kind: "rejected"; readonly message: string; readonly field?: string; readonly code?: string }
   /** 没说成：网络 / 超时 / 5xx / 返回体形状不对。 */
   | { readonly kind: "failed"; readonly message: string }
+
+/**
+ * 站点技能详情（029 T015 / FR-019）。
+ *
+ * 服务端用 `parseSiteSkill` 解析后给出——frontmatter 的解析与校验**只有内核那一份**
+ * （`#002-06`），前端不自己拆 YAML，也不猜缺省值。`body` 是解析后的正文原文（正文预览）。
+ */
+export interface SiteSkillDetail {
+  readonly siteId: string
+  readonly id: string
+  readonly name: string
+  readonly entry_urls: readonly string[]
+  readonly page_fingerprint: readonly string[]
+  readonly auth_signals: readonly string[]
+  readonly forbidden: readonly string[]
+  readonly writes: readonly string[]
+  readonly body: string
+}
 
 /**
  * 授权组（需求 3b）：「指定人员」发布时可选的那份名单。
@@ -239,6 +263,11 @@ export interface AssetApi {
    * 回包只取 `assetId`：新行由列表刷新取，前端不拿半截对象拼列表。
    */
   createMcpDraft(input: CreateMcpDraftInput): Promise<AssetOutcome<{ readonly assetId: string }>>
+  /**
+   * 读取站点技能详情（029 T015 / FR-019）：治理 read 权限即可，只读。
+   * 返回服务端经 `parseSiteSkill` 解析的 7 字段摘要与正文预览。
+   */
+  siteSkillDetail(id: string): Promise<AssetOutcome<SiteSkillDetail>>
 }
 
 /** 只用到的那一小片 `fetch`（类型与 `GovernanceFetch` 逐字相同，便于注入同一个替身）。 */
@@ -262,6 +291,8 @@ export const PATH = {
   submit: (id: string) => `/openhive/assets/${encodeURIComponent(id)}/submit`,
   /** 当前授权对象（发布弹窗预填）。与内核新增的 `PATH.readers` 逐字对应。 */
   assetReaders: (id: string) => `/openhive/assets/${encodeURIComponent(id)}/readers`,
+  /** 站点技能详情预览（029 T015）。与内核治理出口 `PATH.siteSkill` 逐字对应。 */
+  siteSkill: (id: string) => `${PREFIX}/${encodeURIComponent(id)}/site-skill`,
 } as const
 
 /** 一次请求的上限：与 `account-api.ts` 同值同理由。 */
@@ -318,6 +349,9 @@ function 行(value: unknown): AssetRow | undefined {
   // 不把它静默当成 false（那会让一次后端改名表现为「所有按钮都点不动」而不是一条错误）。
   const iterationSubmitted = value["iterationSubmitted"]
   if (iterationSubmitted !== undefined && typeof iterationSubmitted !== "boolean") return undefined
+  // 站点标识（029 FR-019）：旧内核不回这一列时按 null 收下；给了但不是 string / null 就是形状漂了。
+  const siteId = value["siteId"]
+  if (siteId !== undefined && siteId !== null && typeof siteId !== "string") return undefined
   return {
     id,
     name,
@@ -334,6 +368,7 @@ function 行(value: unknown): AssetRow | undefined {
     iterationNote: iterationNote ?? "",
     iterationWorkspace: iterationWorkspace ?? null,
     iterationSubmitted: iterationSubmitted === true,
+    siteId: siteId ?? null,
   }
 }
 
@@ -364,6 +399,11 @@ function 消息(body: unknown, response: Response): string {
 
 function 字段(body: unknown): string | undefined {
   if (isRecord(body) && typeof body["field"] === "string") return body["field"]
+  return undefined
+}
+
+function 业务码(body: unknown): string | undefined {
+  if (isRecord(body) && typeof body["code"] === "string" && body["code"].length > 0) return body["code"]
   return undefined
 }
 
@@ -398,7 +438,15 @@ function 错误结论(result: 取回成功): AssetOutcome<never> | undefined {
   const { response, body } = result
   if (response.status === 401) return { kind: "rejected", message: "登录状态已失效，请重新登录" }
   if (response.status >= 500) return { kind: "failed", message: 消息(body, response) }
-  if (!response.ok) return { kind: "rejected", message: 消息(body, response), field: 字段(body) }
+  if (!response.ok) {
+    const code = 业务码(body)
+    return {
+      kind: "rejected",
+      message: 消息(body, response),
+      field: 字段(body),
+      ...(code === undefined ? {} : { code }),
+    }
+  }
   return undefined
 }
 
@@ -485,6 +533,35 @@ function 读者结果(value: unknown): AssetReaders | undefined {
   return { groups, users }
 }
 
+/** 站点技能详情：9 列全部必填且类型严判（列表字段必须是字符串数组）。 */
+function 站点技能详情(value: unknown): SiteSkillDetail | undefined {
+  if (!isRecord(value)) return undefined
+  const { siteId, id, name, body } = value
+  if (typeof siteId !== "string" || typeof id !== "string" || typeof name !== "string" || typeof body !== "string") {
+    return undefined
+  }
+  const 字符串数组 = (raw: unknown): readonly string[] | undefined => {
+    if (!Array.isArray(raw)) return undefined
+    if (!raw.every((item): item is string => typeof item === "string")) return undefined
+    return raw
+  }
+  const entry_urls = 字符串数组(value["entry_urls"])
+  const page_fingerprint = 字符串数组(value["page_fingerprint"])
+  const auth_signals = 字符串数组(value["auth_signals"])
+  const forbidden = 字符串数组(value["forbidden"])
+  const writes = 字符串数组(value["writes"])
+  if (
+    entry_urls === undefined ||
+    page_fingerprint === undefined ||
+    auth_signals === undefined ||
+    forbidden === undefined ||
+    writes === undefined
+  ) {
+    return undefined
+  }
+  return { siteId, id, name, entry_urls, page_fingerprint, auth_signals, forbidden, writes, body }
+}
+
 /** 建一份客户端。`send` 省略 = 真实 `fetch` ＋ 超时（测试注入替身）。 */
 export function createAssetApi(send: GovernanceFetch = 默认发送): AssetApi {
   return {
@@ -530,5 +607,6 @@ export function createAssetApi(send: GovernanceFetch = 默认发送): AssetApi {
         },
         草稿结果,
       ),
+    siteSkillDetail: (id) => 请求(send, PATH.siteSkill(id), undefined, 站点技能详情),
   }
 }

@@ -48,6 +48,7 @@ const 资产 = (id: string, name: string, description = ""): AssetMetadata => ({
   archivedAt: null,
   iterationNote: "",
   iterationWorkspace: null,
+  siteId: null,
 })
 
 function 假接口(结果: CatalogOutcome<CatalogPage>, 记录?: { 次数: number; 查询?: unknown }): CatalogApi {

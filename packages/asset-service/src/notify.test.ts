@@ -67,6 +67,7 @@ function metadata(overrides: Partial<AssetMetadata> = {}): AssetMetadata {
     updatedAt: 1_000,
     publishedAt: null,
     archivedAt: null,
+    siteId: null,
     iterationNote: "",
     iterationWorkspace: null,
     ...overrides,
@@ -74,13 +75,19 @@ function metadata(overrides: Partial<AssetMetadata> = {}): AssetMetadata {
 }
 
 /** 直接写授权行：组的 role_type 不影响 `grantsFor` / 收件人解析，都只看两张关系表。 */
-async function grant(db: ProductionDb["db"], userId: string, perm: string, assetId = "asset_1") {
+async function grant(
+  db: ProductionDb["db"],
+  userId: string,
+  perm: string,
+  assetId = "asset_1",
+  resourceType = "skill",
+) {
   const roleId = `role_${userId}_${perm}_${assetId}`
   await db.execute(sql`insert into auth.role (id, name, role_type) values (${roleId}, ${roleId}, 'group')`)
   await db.execute(sql`insert into auth.user_role (user_id, role_id) values (${userId}, ${roleId})`)
   await db.execute(sql`
     insert into auth.role_resource (role_id, resource_type, resource_id, perm)
-    values (${roleId}, 'skill', ${assetId}, ${perm})
+    values (${roleId}, ${resourceType}, ${assetId}, ${perm})
   `)
 }
 
@@ -278,6 +285,24 @@ describe("收件人矩阵（design §2.6）", () => {
     // u3（管理员）下线：作者 u1 与收藏者 u2 收到，发起人 u3 被排除。
     expect(await notify(db, "take_offline", { actorId: "u3" })).toBe(2)
     expect((await rows(db)).map((row) => row.recipient_id)).toEqual(["u1", "u2"])
+  })
+
+  test("site_skill 待审核通知文案使用「站点技能」而非「skill」", async () => {
+    const db = await freshDb()
+    const asset = metadata({
+      id: "asset_site",
+      name: "资金查控站点技能",
+      type: "site_skill",
+      siteId: "pilot-site",
+      status: "draft",
+    })
+    await insertAsset(db, asset)
+    await grant(db, "u2", "review", "asset_site", "site_skill")
+
+    expect(await notify(db, "submit_review", { asset, actorId: "u1" })).toBe(1)
+    const [row] = await rows(db)
+    expect(row!.title).toBe("有站点技能待审核")
+    expect(row!.title).not.toContain("skill")
   })
 
   test("重新上线：只通知收藏者，不通知作者（作者没收藏就不该收到）", async () => {

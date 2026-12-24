@@ -19,6 +19,7 @@ import { DatabaseRouter } from "@opencode-ai/core/database/router"
 import { WorkspaceRoot } from "@opencode-ai/core/workspace-root"
 import { GlobalBus, type GlobalEvent } from "../../src/bus/global"
 import { UserIdentity } from "../../src/server/user-identity"
+import { OpenhiveSkillAvailability } from "../../src/server/openhive/skill-availability"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { testEffect } from "../lib/effect"
 
@@ -133,6 +134,12 @@ const 限额项目 = "proj_enable_limit"
 /** 自动送达预算用例的独立项目（限额项目已被上限用例占了 20 行，且不清）。 */
 const 预算项目 = "proj_auto_budget"
 const 审计项目 = "proj_enable_audit"
+/** 029 FR-010：站点技能不参与普通 Skill 启用 / 自动送达 / 内核清单。 */
+const 站点技能项目 = "proj_site_skill_isolation"
+/** 已发布的部门站点技能：可见、名字可读，但不是普通 skill。 */
+const 站点技能资产 = "asset_site_skill_isolation"
+const 站点技能名字 = "站点浏览器技能"
+const 站点技能站点 = "site_isolation_demo"
 /** 沙箱里的 `.opencode/skill` 被做成**普通文件** ⇒ 对账的 `mkdir` 必抛（终审 I3 的夹具）。 */
 const 对账失败项目 = "proj_enable_reconcile_broken"
 /** 设计 §12 三条后端用例的专用项目（自带一条手写技能，启用/停用不干扰其它用例）。 */
@@ -237,6 +244,7 @@ const 资产 = (over: Partial<AssetMetadata> & Pick<AssetMetadata, "id" | "name"
   iterationNote: "",
   iterationWorkspace: null,
   ...over,
+  siteId: over.siteId ?? null,
 })
 
 /**
@@ -327,6 +335,7 @@ beforeAll(async () => {
     兜底项目,
     阴影项目,
     重扫项目,
+    站点技能项目,
   ]) {
     await addMember(pg.db, { projectId, userId: 我.id, role: "owner", timeCreated: 1_000 })
   }
@@ -419,6 +428,22 @@ beforeAll(async () => {
   await insertAsset(pg.db, 资产({ id: 迭代资产, name: "迭代中的研判", status: "iterating", visibility: "global" }))
   await insertAsset(pg.db, 资产({ id: 归档资产, name: "归档的研判", status: "archived", visibility: "global" }))
   await insertAsset(pg.db, 资产({ id: 审计资产, name: "审计停用", status: "published", visibility: "global" }))
+  // 029 FR-010：已发布的部门站点技能——可见性/状态都满足自动送达候选，但类型不是 skill。
+  await insertAsset(
+    pg.db,
+    资产({
+      id: 站点技能资产,
+      name: "站点技能隔离夹具",
+      type: "site_skill",
+      siteId: 站点技能站点,
+      status: "published",
+      visibility: "department",
+      department: "甲部门",
+      ownerId: 别人.id,
+      ownerName: 别人.name,
+      icon: "window-cursor",
+    }),
+  )
   for (const id of 限额资产) {
     await insertAsset(pg.db, 资产({ id, name: `限额 ${id}`, status: "published", visibility: "global" }))
   }
@@ -469,6 +494,20 @@ beforeAll(async () => {
   const 审计目标 = publishDirectory(assetsRoot(process.env), "skill", { visibility: "global" }, 审计资产)
   mkdirSync(审计目标, { recursive: true })
   writeFileSync(join(审计目标, "SKILL.md"), "---\nname: 审计停用\ndescription: 测试\n---\n\n正文\n", "utf8")
+
+  // 站点技能发布目录在 `site-skills/` 下，不是 `.opencode/skill/`；frontmatter 按站点技能规范写。
+  const 站点技能目标 = publishDirectory(
+    assetsRoot(process.env),
+    "site_skill",
+    { visibility: "department", department: "甲部门" },
+    站点技能资产,
+  )
+  mkdirSync(站点技能目标, { recursive: true })
+  writeFileSync(
+    join(站点技能目标, "SKILL.md"),
+    `---\nid: ${站点技能站点}\nname: ${站点技能名字}\ndescription: 测试站点技能\nentry_urls:\n  - https://example.invalid\npage_fingerprint:\n  - 示例站点\nauth_signals: []\nforbidden: []\nwrites: []\n---\n\n正文\n`,
+    "utf8",
+  )
 
   // 设计 §12 ②：**手写**在项目目录里的技能（不是从库里链进来的）。
   // 它与「库内技能」的唯一区别是：库里没有这份资产 ⇒ 回包只有 `assetId`、没有 `assetName`。
@@ -1119,6 +1158,64 @@ describe("项目级 skill 启用（真应用）", () => {
           ),
         )
         expect(行).toEqual([])
+      }),
+    30_000,
+  )
+
+  /**
+   * 029 FR-010：`site_skill` 与普通 Skill 消费面隔离。
+   *
+   * 部门内已发布的站点技能在**可见性 / 状态**上与 `部门资产` 完全同档——唯一的差别是类型。
+   * 所以只要哪一处漏了 `type='skill'` / `asset.type !== "skill"` 这道闸，它就会顺着普通路径
+   * 出现：自动送达候选、手动启用、内核 `skills` 清单、`skill-availability` 的 allow 名单。
+   */
+  it.live(
+    "FR-010：site_skill 不参与普通 Skill 启用 / 自动送达 / 内核清单 / skill-availability",
+    () =>
+      Effect.gen(function* () {
+        // 预置一条「站点技能已被启用」的脏行：GET 对账必须按不可送达自愈收回。
+        yield* Effect.promise(() =>
+          pg!.db.execute(sql`
+            insert into auth.project_asset_enablement (project_id, asset_id, enabled_by, enabled_at)
+            values (${站点技能项目}, ${站点技能资产}, ${我.id}, 5)
+          `),
+        )
+
+        const body = yield* json(状态, yield* as(我, `${STATE}?projectId=${站点技能项目}`))
+        expect(body.auto).not.toContain(站点技能资产)
+        expect(body.enabled).not.toContain(站点技能资产)
+        expect(existsSync(链接路径(站点技能项目, 站点技能资产))).toBe(false)
+        expect((body.skills ?? []).some((skill) => skill.assetId === 站点技能资产)).toBe(false)
+        // 普通部门 skill 照常自动送达：不是一刀切把部门内候选都挡掉。
+        expect(body.auto).toContain(部门资产)
+        expect(existsSync(链接路径(站点技能项目, 部门资产))).toBe(true)
+
+        // 脏启用行已被收回（自愈），库里一条都不剩。
+        const 行 = rowsOf(
+          yield* Effect.promise(() =>
+            pg!.db.execute(sql`
+              select 1 from auth.project_asset_enablement
+               where project_id = ${站点技能项目} and asset_id = ${站点技能资产}
+            `),
+          ),
+        )
+        expect(行).toEqual([])
+
+        // 手动启用出口：在状态/可见性闸之前就按类型拒绝（不是 404 / 文件缺失）。
+        const 拒绝 = yield* post(我, ENABLE, { projectId: 站点技能项目, assetId: 站点技能资产 })
+        expect(拒绝.status).toBe(409)
+        expect((yield* json(错误, 拒绝)).code).toBe("asset_not_skill")
+
+        // skill-availability：同一份 `type='skill'` 判据，站点技能不进可用清单 / 授权名字。
+        const 读者 = { userId: 我.id, department: "甲部门" }
+        const 可用 = yield* Effect.promise(() => OpenhiveSkillAvailability.usableSkillAssets(pg!.db, 读者))
+        expect(可用.map((item) => item.id)).toContain(部门资产)
+        expect(可用.map((item) => item.id)).not.toContain(站点技能资产)
+        const 扫描 = yield* Effect.promise(() =>
+          OpenhiveSkillAvailability.scanUsableSkills(pg!.db, 读者, assetsRoot(process.env)),
+        )
+        expect(扫描.names).toContain("部门研判")
+        expect(扫描.names).not.toContain(站点技能名字)
       }),
     30_000,
   )

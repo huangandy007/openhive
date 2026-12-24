@@ -16,11 +16,11 @@ afterEach(() => {
   globalThis.fetch = 原f
 })
 
-/** 把进程的 `fetch` 换成一个按 URL 回包的替身（只用到 `url` 这一参）。 */
-function 设服务(回: (url: string) => Response) {
-  const 替身 = async (input: string | URL | Request) => {
+/** 把进程的 `fetch` 换成一个按 URL / 请求体回包的替身。 */
+function 设服务(回: (url: string, init?: RequestInit) => Response) {
+  const 替身 = async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
-    return 回(url)
+    return 回(url, init)
   }
   // Bun 的 `typeof fetch` 还带一个 `preconnect` 命名空间（`bun-types` 的扩展）；
   // 原样借过来，就不用 `as unknown as typeof fetch` 那句断言。
@@ -86,6 +86,82 @@ describe("入库并提交（设计 §4.3：两段串行，不做假原子）", (
 
     expect("error" in 结果 && 结果.error).toContain("这个分类已停用")
     expect("assetId" in 结果).toBe(false)
+  })
+})
+
+describe("入库并提交 · 站点技能 type 透传（FR-006）", () => {
+  const 解析体 = (init?: RequestInit): unknown => {
+    if (typeof init?.body !== "string") throw new Error("请求体应是 JSON 字符串")
+    return JSON.parse(init.body)
+  }
+
+  test("FR-006：站点技能入库把 type=site_skill 与原样 skillPath 传给 POST /openhive/assets/draft", async () => {
+    const 体们: Array<{ url: string; body: unknown }> = []
+    设服务((url, init) => {
+      体们.push({ url, body: 解析体(init) })
+      if (url.endsWith("/assets/draft")) {
+        return new Response(JSON.stringify({ assetId: "a-site" }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ assetId: "a-site", status: "in_review" }), { status: 200 })
+    })
+
+    const 结果 = await 入库并提交({
+      type: "site_skill",
+      projectId: "p1",
+      skillPath: "站点技能/jingzong",
+      name: "京综站点",
+      description: "京综系统查询与办理",
+      category: "intelligence",
+      visibility: "global",
+    })
+
+    expect(结果).toEqual({ assetId: "a-site" })
+    expect(体们).toEqual([
+      {
+        url: "/openhive/assets/draft",
+        body: {
+          type: "site_skill",
+          projectId: "p1",
+          skillPath: "站点技能/jingzong",
+          name: "京综站点",
+          description: "京综系统查询与办理",
+          category: "intelligence",
+          visibility: "global",
+        },
+      },
+      { url: "/openhive/assets/a-site/submit", body: {} },
+    ])
+  })
+
+  test("FR-006：普通技能不传 type（默认 skill）⇒ 入库请求体没有 type 键", async () => {
+    const 体们: unknown[] = []
+    设服务((url, init) => {
+      体们.push(解析体(init))
+      if (url.endsWith("/assets/draft")) {
+        return new Response(JSON.stringify({ assetId: "a-skill" }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ assetId: "a-skill", status: "in_review" }), { status: 200 })
+    })
+
+    const 结果 = await 入库并提交({
+      projectId: "p1",
+      skillPath: "md-to-word",
+      name: "MD转Word",
+      description: "把 Markdown 转成 Word 文档",
+      category: "intelligence",
+      visibility: "personal",
+    })
+
+    expect(结果).toEqual({ assetId: "a-skill" })
+    expect(体们[0]).toEqual({
+      projectId: "p1",
+      skillPath: "md-to-word",
+      name: "MD转Word",
+      description: "把 Markdown 转成 Word 文档",
+      category: "intelligence",
+      visibility: "personal",
+    })
+    expect(Object.prototype.hasOwnProperty.call(体们[0], "type")).toBe(false)
   })
 })
 

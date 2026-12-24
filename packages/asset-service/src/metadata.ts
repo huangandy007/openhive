@@ -19,11 +19,12 @@
  */
 const 是绝对路径 = (value: string) => /^(?:[A-Za-z]:[\\/]|[\\/])/.test(value)
 
-export const ASSET_TYPES = ["skill", "mcp", "knowledge_base"] as const
+export const ASSET_TYPES = ["skill", "site_skill", "mcp", "knowledge_base"] as const
 export type AssetType = (typeof ASSET_TYPES)[number]
 
 export const ASSET_TYPE_LABELS: Record<AssetType, string> = {
   skill: "Skill",
+  site_skill: "站点技能",
   mcp: "MCP",
   knowledge_base: "知识库",
 }
@@ -83,6 +84,11 @@ export interface AssetMetadata {
   id: string
   name: string
   type: AssetType
+  /**
+   * 站点技能规范系统标识（frontmatter `id`，029 FR-001 / FR-003）。
+   * `type === "site_skill"` 时必填且非空；其余资产恒为 `null`。
+   */
+  siteId: string | null
   description: string
   /** 一句话功能描述，专供左栏悬停浮层（2026-10-31）。空串 = 未填，悬停回落到 SKILL.md。 */
   summary: string
@@ -189,6 +195,16 @@ export function validateAssetMetadata(input: AssetMetadata): MetadataIssue[] {
 
   if (!isOneOf(ASSET_TYPES, input.type)) {
     issues.push({ field: "type", message: `必须是 ${ASSET_TYPES.join(" / ")} 之一` })
+  }
+  // 站点标识与资产类型的绑定（029 FR-001 / FR-003）：`site_skill` 必须有非空 `siteId`，
+  // 其余类型不得携带（库里 `site_id` 可空、没有跨列 CHECK，应用层是唯一一道门）。
+  // `undefined` 按 `null` 处理，兼容旧调用方尚未显式填 `siteId` 的夹具 / 历史构造。
+  if (input.type === "site_skill") {
+    if (typeof input.siteId !== "string" || input.siteId.trim() === "") {
+      issues.push({ field: "siteId", message: "站点技能必须填写站点标识" })
+    }
+  } else if (input.siteId !== null && input.siteId !== undefined) {
+    issues.push({ field: "siteId", message: "仅站点技能可以填写站点标识" })
   }
   if (!isOneOf(ASSET_STATUSES, input.status)) {
     issues.push({ field: "status", message: `必须是 ${ASSET_STATUSES.join(" / ")} 之一` })

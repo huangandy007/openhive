@@ -7263,6 +7263,7 @@ describe("AI 资产中栏（009 T006 / T007）", () => {
       iterationNote: "",
       iterationWorkspace: null,
       ...over,
+      siteId: over.siteId ?? null,
     }
   }
 

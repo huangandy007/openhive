@@ -78,6 +78,7 @@ const 资产 = (overrides: Partial<AssetMetadata> & Pick<AssetMetadata, "id">): 
   iterationNote: "",
   iterationWorkspace: null,
   ...overrides,
+  siteId: overrides.siteId ?? null,
 })
 
 type 库 = ProductionDb["db"]

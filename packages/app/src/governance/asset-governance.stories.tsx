@@ -27,6 +27,7 @@ const 行 = (id: string, name: string, 覆写: Partial<AssetRow> = {}): AssetRow
   version: 1,
   updatedAt: 1_759_000_000,
   publishedAt: null,
+  siteId: null,
   ...覆写,
 })
 
@@ -38,8 +39,12 @@ const 样本: readonly AssetRow[] = [
 ]
 
 function 假后端(失败 = false): AssetApi {
-  const 筛选 = (query: { status?: string } = {}) =>
-    query.status === undefined ? [...样本] : 样本.filter((row) => row.status === query.status)
+  const 筛选 = (query: { status?: string; type?: string } = {}) =>
+    样本.filter(
+      (row) =>
+        (query.status === undefined || row.status === query.status) &&
+        (query.type === undefined || row.type === query.type),
+    )
   return {
     list: async (query) => {
       if (失败) return { kind: "failed", message: "连接服务失败，请检查网络后重试" }
@@ -58,6 +63,7 @@ function 假后端(失败 = false): AssetApi {
     searchReaders: async () => ({ kind: "ok", value: [] }),
     // Storybook 里点「新建 MCP 资产」→ 创建：内存替身，按成功回一个 id（不连网）。
     createMcpDraft: async () => ({ kind: "ok", value: { assetId: "asset_story_mcp" } }),
+    siteSkillDetail: async () => ({ kind: "failed", message: "story 没有站点技能详情" }),
   }
 }
 

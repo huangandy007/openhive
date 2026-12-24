@@ -27,9 +27,18 @@ afterEach(() => {
 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
+type 测试条 = 自带条目 | { readonly kind: "site_skill"; readonly name: string }
+
 interface 剧本 {
-  条?: 自带条目
-  onConfirm?: (输入: 入库入参) => string | undefined | Promise<string | undefined>
+  条?: 测试条
+  onConfirm?: (
+    输入: 入库入参,
+    选项?: { readonly existingAssetId: string },
+  ) =>
+    | string
+    | { readonly error: string; readonly assetId: string }
+    | undefined
+    | Promise<string | { readonly error: string; readonly assetId: string } | undefined>
   /** 分类行；省略 = 两条夹具。要测「空 / 读不到」时显式传 `[]`。 */
   categories?: readonly AssetCategoryRow[]
   /** 分类接口最近一次失败的那句话；省略 = 没有错。 */
@@ -41,7 +50,7 @@ interface 剧本 {
 
 async function 打开(剧本: 剧本 = {}): Promise<入库入参[]> {
   const 收到: 入库入参[] = []
-  const 条: 自带条目 = 剧本.条 ?? { kind: "local", name: "话单分析", skillPath: ".opencode/skill/话单分析" }
+  const 条: 测试条 = 剧本.条 ?? { kind: "local", name: "话单分析", skillPath: ".opencode/skill/话单分析" }
   const trigger = (): JSX.Element => {
     const dialog = useDialog()
     return (
@@ -61,9 +70,9 @@ async function 打开(剧本: 剧本 = {}): Promise<入库入参[]> {
               categoriesError={剧本.categoriesError}
               categoriesLoaded={剧本.categoriesLoaded}
               onRetryCategories={剧本.onRetryCategories}
-              onConfirm={(输入) => {
+              onConfirm={(输入, 选项) => {
                 收到.push(输入)
-                return 剧本.onConfirm?.(输入)
+                return 剧本.onConfirm?.(输入, 选项)
               }}
             />
           ))
@@ -88,6 +97,8 @@ function 框<T extends Element>(selector: string, 构造: new () => T): T {
 }
 
 const 名称 = () => 框("input[name='capability-submit-name']", HTMLInputElement)
+const 类型 = () => 框("[data-slot='capability-submit-type']", HTMLSelectElement)
+const 源目录 = () => 框("input[name='capability-submit-skill-path']", HTMLInputElement)
 const 描述 = () => 框("textarea[name='capability-submit-description']", HTMLTextAreaElement)
 const 分类 = () => 框("[data-slot='capability-submit-category']", HTMLSelectElement)
 const 可见 = () => 框("[data-slot='capability-submit-visibility']", HTMLSelectElement)
@@ -305,5 +316,144 @@ describe("入库表单（CapabilitySubmitDialog）", () => {
     // 名称框已经是 `!w-full`：两个文本字段必须同一个写法，否则改一个漏一个。
     const 名称框 = document.body.querySelector("[data-component='text-input-v2']")
     expect(名称框?.className ?? "").toContain("!w-full")
+  })
+})
+
+describe("站点技能提交入口（FR-006）", () => {
+  test("FR-006：站点技能入口默认「站点技能」，源目录必填；填齐后提交 type=site_skill 与 trim 后的路径", async () => {
+    const 收到 = await 打开({ 条: { kind: "site_skill", name: "" } })
+
+    expect(类型().value).toBe("site_skill")
+
+    填(名称(), "京综站点")
+    填(描述(), "京综系统查询与办理")
+    选(分类(), "intelligence")
+    选(可见(), "global")
+    // 源目录还空着 ⇒ 交不出去（服务端必填，前端不替它编一个落点）。
+    expect(确定().disabled).toBe(true)
+
+    填(源目录(), "   ")
+    expect(确定().disabled).toBe(true)
+
+    填(源目录(), "  站点技能/jingzong  ")
+    expect(确定().disabled).toBe(false)
+
+    提交()
+    await flush()
+    await flush()
+
+    expect(收到).toHaveLength(1)
+    expect(收到[0]).toEqual({
+      type: "site_skill",
+      projectId: "p1",
+      skillPath: "站点技能/jingzong",
+      name: "京综站点",
+      description: "京综系统查询与办理",
+      category: "intelligence",
+      visibility: "global",
+    })
+  })
+
+  test("FR-006：普通技能默认「技能」、不显示源目录输入，提交不带 type（回归不变）", async () => {
+    const 收到 = await 打开({ 条: { kind: "local", name: "话单分析", skillPath: ".opencode/skill/话单分析" } })
+
+    expect(类型().value).toBe("skill")
+    // 布尔比较，不用 toBeNull（#013-12：happy-dom 下 toBeNull 有假绿）。
+    expect(document.body.querySelector("input[name='capability-submit-skill-path']") === null).toBe(true)
+
+    await 填齐()
+    提交()
+    await flush()
+    await flush()
+
+    expect(收到).toHaveLength(1)
+    expect(收到[0]).toEqual({
+      projectId: "p1",
+      skillPath: ".opencode/skill/话单分析",
+      name: "话单分析",
+      description: "把话单按时间段切片并统计",
+      category: "intelligence",
+      visibility: "personal",
+    })
+    expect(Object.prototype.hasOwnProperty.call(收到[0], "type")).toBe(false)
+  })
+
+  test("FR-006：在现有弹窗里切到「站点技能」⇒ 出现源目录输入，空路径仍禁用，提交带 type=site_skill", async () => {
+    const 收到 = await 打开({ 条: { kind: "local", name: "话单分析", skillPath: ".opencode/skill/话单分析" } })
+
+    选(类型(), "site_skill")
+    // 普通技能自带的 skillPath 不能被当成站点技能源目录悄悄交出去。
+    expect(源目录().value).toBe("")
+
+    await 填齐()
+    expect(确定().disabled).toBe(true)
+
+    填(源目录(), "站点技能/huadan")
+    expect(确定().disabled).toBe(false)
+
+    提交()
+    await flush()
+    await flush()
+
+    expect(收到).toHaveLength(1)
+    expect(收到[0]).toEqual({
+      type: "site_skill",
+      projectId: "p1",
+      skillPath: "站点技能/huadan",
+      name: "话单分析",
+      description: "把话单按时间段切片并统计",
+      category: "intelligence",
+      visibility: "personal",
+    })
+
+    // 切回普通技能 ⇒ 源目录输入收掉，按原条目路径交（不残留站点技能 type）。
+    选(类型(), "skill")
+    expect(document.body.querySelector("input[name='capability-submit-skill-path']") === null).toBe(true)
+  })
+
+  test("I-3：两段式提交失败后弹窗保留并切「重试提交」，重试只带 existingAssetId 不重复建草稿", async () => {
+    const 调用: Array<{ 输入: 入库入参; 选项?: { readonly existingAssetId: string } }> = []
+    await 打开({
+      条: { kind: "site_skill", name: "" },
+      onConfirm: (输入, 选项) => {
+        调用.push({ 输入, ...(选项 === undefined ? {} : { 选项 }) })
+        if (调用.length === 1) return { error: "已入库，但提交失败：站点标识冲突", assetId: "asset_saved" }
+        return undefined
+      },
+    })
+    填(名称(), "京综站点")
+    填(描述(), "京综系统查询与办理")
+    选(分类(), "intelligence")
+    选(可见(), "global")
+    填(源目录(), "站点技能/jingzong")
+    提交()
+    await flush()
+    await flush()
+
+    expect(调用).toHaveLength(1)
+    expect(调用[0]?.选项).toBeUndefined()
+    expect(文案("capability-submit-error")).toContain("提交失败")
+    expect(文案("capability-submit-ok")).toBe("重试提交")
+    expect(类型().disabled).toBe(true)
+    expect(document.body.querySelector("[data-slot='capability-submit-retry-note']") !== null).toBe(true)
+
+    提交()
+    await flush()
+    await flush()
+    // 弹窗关闭有关闭动画（100ms 后才从 DOM 卸掉）。
+    await new Promise((resolve) => setTimeout(resolve, 150))
+
+    expect(调用).toHaveLength(2)
+    expect(调用[1]?.选项).toEqual({ existingAssetId: "asset_saved" })
+    expect(document.body.querySelector("[data-slot='capability-submit-dialog']") === null).toBe(true)
+  })
+
+  test("I-3：站点技能入口不允许再切回普通技能（无 skillPath 会走进死胡同）", async () => {
+    await 打开({ 条: { kind: "site_skill", name: "" } })
+    const 技能选项 = document.body.querySelector<HTMLOptionElement>(
+      "[data-slot='capability-submit-type'] option[value='skill']",
+    )
+    expect(技能选项?.disabled).toBe(true)
+    expect(类型().disabled).toBe(true)
   })
 })

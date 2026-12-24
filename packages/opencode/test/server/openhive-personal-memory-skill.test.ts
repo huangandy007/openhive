@@ -91,6 +91,7 @@ const 资产 = (over: Partial<AssetMetadata> & Pick<AssetMetadata, "id" | "name"
   iterationNote: "",
   iterationWorkspace: null,
   ...over,
+  siteId: over.siteId ?? null,
 })
 
 function 写技能(directory: string, name: string) {

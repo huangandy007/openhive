@@ -55,6 +55,7 @@ function metadata(over: Partial<AssetMetadata> & Pick<AssetMetadata, "id" | "nam
     updatedAt: 1_000,
     publishedAt: 1_000,
     archivedAt: null,
+    siteId: null,
     iterationNote: "",
     iterationWorkspace: null,
     ...over,
@@ -69,6 +70,7 @@ const 个人 = "asset_auto_personal"
 const 定向 = "asset_auto_targeted"
 const 未授权定向 = "asset_auto_targeted_denied"
 const 非skill = "asset_auto_mcp"
+const 站点技能 = "asset_auto_site_skill"
 const 较新 = "asset_auto_newer"
 
 beforeAll(async () => {
@@ -101,6 +103,11 @@ beforeAll(async () => {
   await insertAsset(db, metadata({ id: 全局, name: "全局研判", visibility: "global" }))
   await insertAsset(db, metadata({ id: 个人, name: "个人研判", visibility: "personal", ownerId: "u1", ownerName: "甲民警" }))
   await insertAsset(db, metadata({ id: 非skill, name: "MCP 工具", type: "mcp" }))
+  // 029 FR-010：部门内已发布的站点技能（可见性/状态与 `部门内` 同档，只差类型）也不该被送。
+  await insertAsset(
+    db,
+    metadata({ id: 站点技能, name: "站点技能工具", type: "site_skill", siteId: "site_auto_demo" }),
+  )
   // 定向：u1 有授权行 ⇒ 送；没有 ⇒ 不送（读权只来自授权行）。
   await insertAsset(db, metadata({ id: 定向, name: "定向研判", visibility: "targeted" }))
   await insertAsset(
@@ -155,6 +162,14 @@ describe("自动送达候选集", () => {
   test("只含读得到的、已发布的部门/定向 skill", async () => {
     const 候选 = await autoDeliverableAssets(db, 读者, { limit: 20 })
     expect(候选.map((item) => item.id)).toEqual([较新, 部门内, 定向])
+  })
+
+  test("FR-010：site_skill 同部门已发布也绝不进自动送达候选集", async () => {
+    const 候选 = await autoDeliverableAssets(db, 读者, { limit: 20 })
+    const ids = 候选.map((item) => item.id)
+    expect(ids).not.toContain(站点技能)
+    // 同档的普通 skill 仍在：排除不是把整个部门候选清空。
+    expect(ids).toContain(部门内)
   })
 
   test("按发布时间倒序（同时间按 id 升序，保证稳定）", async () => {

@@ -1233,6 +1233,55 @@ describe("能力面板阶段角标与唯一主动作（2026-11-01）", () => {
     expect(host.querySelector('[data-slot="capability-submit"]')).toBe(null)
   })
 
+  test("FR-006：接线时技能组提供「提交站点技能」入口，点击交出站点技能提交条", () => {
+    const 收到: unknown[] = []
+    const host = 面板({
+      enabled: () => new Set(),
+      enabledCount: () => 0,
+      skills: () => [],
+      onCreateAndSubmit: (条) => {
+        收到.push(条)
+      },
+    })
+
+    const 钮 = host.querySelector<HTMLButtonElement>("[data-slot='capability-submit-site-skill']")
+    expect(钮 !== null, "接线后应出现站点技能入口").toBe(true)
+    expect(钮!.textContent ?? "").toContain("提交站点技能")
+
+    钮!.click()
+    expect(收到).toEqual([{ kind: "site_skill", name: "" }])
+  })
+
+  test("FR-006：没接线时不画站点技能入口（不放假按钮）", () => {
+    const host = 面板({ enabled: () => new Set(), enabledCount: () => 0, skills: () => [] })
+    expect(host.querySelector("[data-slot='capability-submit-site-skill']") === null).toBe(true)
+  })
+
+  test("FR-006：站点技能入口在飞期间禁用，连点不会再触发一次", async () => {
+    let 放行: (() => void) | undefined
+    const 在飞 = new Promise<void>((resolve) => (放行 = resolve))
+    let 调用 = 0
+    const host = 面板({
+      enabled: () => new Set(),
+      enabledCount: () => 0,
+      skills: () => [],
+      onCreateAndSubmit: () => {
+        调用 += 1
+        return 在飞
+      },
+    })
+
+    const 钮 = host.querySelector<HTMLButtonElement>("[data-slot='capability-submit-site-skill']")!
+    钮.click()
+    expect(钮.disabled).toBe(true)
+    钮.click()
+    expect(调用).toBe(1)
+
+    放行?.()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(钮.disabled).toBe(false)
+  })
+
   test("提交请求在飞时按钮禁用，再点不再触发", async () => {
     let 调用 = 0
     let 放行: (() => void) | undefined

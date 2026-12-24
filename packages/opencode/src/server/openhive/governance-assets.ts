@@ -65,6 +65,7 @@ import { AssetTransitionError, type SkillAction } from "@opencode-ai/asset-servi
 import {
   ASSET_STATUSES,
   ASSET_TYPES,
+  type AssetMetadata,
   type AssetStatus,
   type AssetType,
 } from "@opencode-ai/asset-service/metadata"
@@ -74,13 +75,16 @@ import {
 } from "@opencode-ai/asset-service/asset-link-fanout"
 import { AssetNotificationError } from "@opencode-ai/asset-service/notify"
 import { authorizeTransition } from "@opencode-ai/asset-service/review"
-import { transitionAsset } from "@opencode-ai/asset-service/service"
+import { assetLocation, transitionAsset } from "@opencode-ai/asset-service/service"
 import {
   assetsRoot,
+  draftDirectory,
   hasPendingContent,
   MissingSourceDirectoryError,
   pendingDirectory,
 } from "@opencode-ai/asset-service/storage"
+import { lstat, readFile } from "node:fs/promises"
+import { join } from "node:path"
 import { governanceGrants } from "@opencode-ai/auth/governance"
 import { workspaceRoot } from "@opencode-ai/auth/workspace"
 import { rowsOf } from "@opencode-ai/auth/migrate"
@@ -92,6 +96,8 @@ import { sql } from "drizzle-orm"
 import { Effect, Option, Result } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { OpenhiveAudit } from "./audit"
+import { parseSiteSkill, SITE_SKILL_MAX_BYTES, SITE_SKILL_TOO_LARGE_MESSAGE } from "./browser-site-skill"
+import { createSiteSkillGate } from "./browser-site-skill-gate"
 import { 属性归属们, 属性键们 } from "./case-attribute-registry"
 import { GovernanceAuthz } from "./governance-authz"
 import { disposeInstanceDirectory } from "./instance-cache"
@@ -115,6 +121,8 @@ export const PATH = {
   batchCategory: `${PREFIX}/batch-category`,
   /** 批次 3：发布弹窗的选人搜索（只回 id / name / dept，不借账号板块的 PII）。 */
   readers: "/openhive/governance/asset-readers",
+  /** 【保留的定制 · 029】治理台站点技能详情预览（T015 / FR-019）：只读，治理 `read` 即可。 */
+  siteSkill: `${PREFIX}/:id/site-skill`,
 } as const
 
 /**
@@ -124,6 +132,15 @@ export const PATH = {
  * 全表」的口子，审计也会一次写爆。超了回 400，让前端分批。
  */
 const BATCH_LIMIT = 100
+
+/**
+ * 【保留的定制 · 029】治理出口复用的真实站点技能校验闸（FR-007 / FR-008 / FR-020）。
+ *
+ * 与作者出口（`assets.ts`）同一份 `createSiteSkillGate()` 实现——`parseSiteSkill`（含
+ * 64KiB 上限）是唯一规则来源，治理台不另写第二套解析（`#002-06`）。无状态只读，
+ * 模块级一份即可；`transitionAsset` 不校验类型，注入对普通 skill / MCP 无副作用。
+ */
+const siteSkillGate = createSiteSkillGate()
 
 /**
  * 治理后台能执行的动作：业务审核两道关 ＋ 技术发布 ＋ 上下架 ＋ 归档，
@@ -177,6 +194,7 @@ export const routes = HttpRouter.use((router) =>
     const deps: Deps = { pg: openhivePg.pg, store, config }
 
     yield* router.add("GET", PATH.list, (request) => handleList(request, deps))
+    yield* router.add("GET", PATH.siteSkill, (request) => handleSiteSkillDetail(request, deps))
     yield* router.add("POST", PATH.transition, (request) => handleTransition(request, deps))
     yield* router.add("POST", PATH.batchCategory, (request) => handleBatchCategory(request, deps))
     yield* router.add("GET", PATH.readers, (request) => handleReaders(request, deps))
@@ -187,14 +205,15 @@ function ok(value: unknown, status = 200) {
   return HttpServerResponse.jsonUnsafe(value, { status })
 }
 
-function fail(status: number, message: string, field?: string, problems?: readonly string[]) {
+function fail(status: number, message: string, field?: string, problems?: readonly string[], code?: string) {
   // 【保留的定制 · 016】识别卡校验失败的响应带 `code` ＋ 逐条 `problems`（`ingest_gate_failed`）。
   if (problems !== undefined) {
     return HttpServerResponse.jsonUnsafe({ error: message, code: "ingest_gate_failed", problems }, { status })
   }
-  return field === undefined
-    ? HttpServerResponse.jsonUnsafe({ error: message }, { status })
-    : HttpServerResponse.jsonUnsafe({ error: message, field }, { status })
+  return HttpServerResponse.jsonUnsafe(
+    { error: message, ...(field === undefined ? {} : { field }), ...(code === undefined ? {} : { code }) },
+    { status },
+  )
 }
 
 function unauthorized() {
@@ -229,9 +248,10 @@ function 失败(
   field?: string,
   extra?: Record<string, unknown>,
   problems?: readonly string[],
+  code?: string,
 ) {
   return 记账.记失败(deps, userId, base, { status, message, ...(field === undefined ? {} : { field }) }, extra).pipe(
-    Effect.as(fail(status, message, field, problems)),
+    Effect.as(fail(status, message, field, problems, code)),
   )
 }
 
@@ -312,6 +332,129 @@ function handleList(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
     )
     return ok({ assets: 补迭代状态, total, page: 分页.page, pageSize: 分页.pageSize })
   })
+}
+
+/**
+ * 【保留的定制 · 029】治理台站点技能详情预览（T015 / FR-019）：只读，治理 `read` 权限即可。
+ *
+ * - 内容按资产状态取现有落盘目录（单一来源 `assetLocation`，草稿补 `draftDirectory`）；
+ *   `iterating` 先看 `pending/`（作者已提交的新版本），没有则回退旧发布目录；
+ * - 解析唯一来源仍是 `parseSiteSkill`（`#002-06`）：frontmatter 7 字段与正文原样由内核解析，
+ *   前端不再写第二套 YAML 解析；
+ * - 不做权限外推：`site_skill` 的详情只在治理台出现，普通资产中心不调用这里。
+ */
+function handleSiteSkillDetail(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const user = yield* 身份
+    if (Option.isNone(user)) return unauthorized()
+    if (!(yield* 有权(deps, user.value.id, "read"))) return forbidden()
+
+    const params = yield* HttpRouter.params
+    const assetId = params.id ?? ""
+    const asset = yield* Effect.promise(() => assetById(deps.pg(), assetId))
+    if (!asset) return fail(NOT_FOUND, `资产不存在：${assetId}`)
+    if (asset.type !== "site_skill") return fail(BAD_REQUEST, "该资产不是站点技能，无法预览站点技能详情")
+    if (asset.siteId === null) {
+      return fail(BAD_REQUEST, `站点技能资产缺少系统标识：${assetId}`, undefined, undefined, "site_skill_invalid")
+    }
+
+    const 读取 = yield* Effect.promise(() => 读取站点技能详情内容(assetsRoot(process.env), asset))
+    if (!读取.ok) {
+      if (读取.reason === "unreadable") {
+        yield* Effect.logWarning("读取站点技能详情失败", { assetId, message: 读取.message, cause: 读取.cause })
+      }
+      if (读取.reason === "invalid") {
+        return fail(BAD_REQUEST, `站点技能内容不合法：${读取.message}`, undefined, undefined, "site_skill_invalid")
+      }
+      return fail(CONFLICT, 读取.message)
+    }
+
+    const 解析 = parseSiteSkill(读取.content, asset.siteId)
+    if (!解析.ok) {
+      return fail(BAD_REQUEST, `站点技能内容不合法：${解析.message}`, undefined, undefined, "site_skill_invalid")
+    }
+    return ok({
+      siteId: 解析.skill.id,
+      id: 解析.skill.id,
+      name: 解析.skill.name,
+      entry_urls: 解析.skill.entry_urls,
+      page_fingerprint: 解析.skill.page_fingerprint,
+      auth_signals: 解析.skill.auth_signals,
+      forbidden: 解析.skill.forbidden,
+      writes: 解析.skill.writes,
+      body: 解析.body,
+    })
+  })
+}
+
+/**
+ * 详情预览的候选目录：草稿看副本，迭代中先看 pending、再回退当前发布目录，其余按 `assetLocation`。
+ * 目录计算失败（如非法路径段 / 个人资产无共享目录）把错误带回调用方记告警，不静默吞掉。
+ */
+function 站点技能详情候选目录(
+  root: string,
+  asset: AssetMetadata,
+):
+  | { readonly ok: true; readonly directories: readonly string[] }
+  | { readonly ok: false; readonly error: unknown } {
+  try {
+    if (asset.status === "draft") return { ok: true, directories: [draftDirectory(root, asset.id)] }
+    const 当前 = assetLocation(root, asset)
+    const 当前们 = 当前 === undefined ? [] : [当前]
+    if (asset.status === "iterating") {
+      return { ok: true, directories: [pendingDirectory(root, asset.id), ...当前们] }
+    }
+    return { ok: true, directories: 当前们 }
+  } catch (error) {
+    return { ok: false, error }
+  }
+}
+
+function 文件错误码(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === "string" ? code : undefined
+}
+
+type 详情读取结果 =
+  | { readonly ok: true; readonly content: string }
+  | { readonly ok: false; readonly reason: "missing"; readonly message: string }
+  | { readonly ok: false; readonly reason: "unreadable"; readonly message: string; readonly cause: unknown }
+  | { readonly ok: false; readonly reason: "invalid"; readonly message: string }
+
+/** 读取站点技能 `SKILL.md`：缺失 ⇒ `missing`，读取错误 ⇒ `unreadable`，超限 ⇒ `invalid`（都不抛到 500）。 */
+async function 读取站点技能详情内容(root: string, asset: AssetMetadata): Promise<详情读取结果> {
+  const 候选 = 站点技能详情候选目录(root, asset)
+  if (!候选.ok) {
+    return { ok: false, reason: "unreadable", message: `站点技能内容目录不可用：${asset.id}`, cause: 候选.error }
+  }
+  if (候选.directories.length === 0) {
+    return { ok: false, reason: "missing", message: `站点技能内容不存在：${asset.id}` }
+  }
+  for (const 目录 of 候选.directories) {
+    const 文件 = join(目录, "SKILL.md")
+    try {
+      const info = await lstat(文件)
+      if (info.isSymbolicLink() || !info.isFile()) {
+        return {
+          ok: false,
+          reason: "unreadable",
+          message: `站点技能内容不可用：${asset.id}`,
+          cause: new Error("SKILL.md 不是普通文件"),
+        }
+      }
+      if (info.size > SITE_SKILL_MAX_BYTES) {
+        return { ok: false, reason: "invalid", message: SITE_SKILL_TOO_LARGE_MESSAGE }
+      }
+      return { ok: true, content: await readFile(文件, "utf8") }
+    } catch (error) {
+      const code = 文件错误码(error)
+      if (code === "ENOENT" || code === "ENOTDIR") continue
+      return { ok: false, reason: "unreadable", message: `读取站点技能内容失败：${asset.id}`, cause: error }
+    }
+  }
+  // 走到这里：所有候选目录都缺 SKILL.md。细节只回一句人话，不泄露内部路径。
+  return { ok: false, reason: "missing", message: `站点技能内容不存在：${asset.id}` }
 }
 
 /**
@@ -542,6 +685,9 @@ function handleTransition(request: HttpServerRequest.HttpServerRequest, deps: De
               词汇: { 归属: 属性归属们, 键: 属性键们 },
               已占用id: [],
             },
+            // 【保留的定制 · 029】站点技能校验闸（FR-007 / FR-008 / FR-020）：与作者出口同一份
+            // 实现；只有 `site_skill` 的受闸动作消费，其它类型忽略。
+            siteSkillGate,
           }),
         catch: (error) => error,
       }),
@@ -835,6 +981,8 @@ export function 映射错误(
       readonly field?: string
       /** 【保留的定制 · 016】`ingest_gate_failed` 的逐条问题项，出口原样列给用户。 */
       readonly problems?: readonly string[]
+      /** 【保留的定制 · 029】站点技能校验的稳定业务码（与作者出口同一份契约）。 */
+      readonly code?: string
     }
   | undefined {
   if (error instanceof AssetTransitionError) {
@@ -868,6 +1016,13 @@ export function 映射错误(
       // 【保留的定制 · 016】入库包识别卡校验未过（M10）：发布前提不成立，409 ＋ 逐条问题项。
       case "ingest_gate_failed":
         return { status: CONFLICT, message: error.message, problems: error.problems ?? [] }
+      // 【保留的定制 · 029】站点技能校验闸（FR-003 / FR-004 / FR-005）：
+      // 内容非法 / 超限 / 校验闸缺失 / 迭代改 id 是输入问题（400）；活跃 site_id 冲突 409。
+      case "site_skill_invalid":
+      case "site_id_immutable":
+        return { status: BAD_REQUEST, message: error.message, code: error.code }
+      case "site_id_conflict":
+        return { status: CONFLICT, message: error.message, code: error.code }
       default: {
         // 编译期闸门（与作者出口 `assets.ts` 的 `失败()` 同款）：`TransitionErrorCode` 新增了
         // 码却没在上面归类 ⇒ `error.code` 不是 `never` ⇒ typecheck 红。没有这道闸，漏映射的码
@@ -900,6 +1055,8 @@ function 翻译(
   extra?: Record<string, unknown>,
 ) {
   const mapped = 映射错误(error)
-  if (mapped) return 失败(deps, userId, base, mapped.status, mapped.message, mapped.field, extra, mapped.problems)
+  if (mapped) {
+    return 失败(deps, userId, base, mapped.status, mapped.message, mapped.field, extra, mapped.problems, mapped.code)
+  }
   return Effect.die(error)
 }

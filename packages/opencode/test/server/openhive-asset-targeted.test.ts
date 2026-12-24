@@ -110,6 +110,7 @@ const 资产 = (over: Partial<AssetMetadata> & Pick<AssetMetadata, "id" | "name"
   iterationNote: "",
   iterationWorkspace: null,
   ...over,
+  siteId: over.siteId ?? null,
 })
 
 function 造目录(directory: string, content = "# 成果\n") {

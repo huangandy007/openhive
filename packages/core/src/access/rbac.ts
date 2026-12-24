@@ -33,7 +33,8 @@ import type { Permission } from "@opencode-ai/schema/permission"
 /**
  * 资源类型（design-v2 §14.3 的三类 ＋ 010 加的治理板块）。
  * 这些值是**DB 里 CHECK 约束钉住的**（`0004_rbac.sql` 建约束、`0013_governance.sql` 加
- * `'governance'`），这里复述一份是为了让 core 侧的类型与那个约束同名、同值。
+ * `'governance'`、`0053_asset_site_skill.sql` 加 `'site_skill'`），这里复述一份是为了让
+ * core 侧的类型与那个约束同名、同值。
  *
  * ⚠️ `'governance'` 与另外三个**不同类**：它不是资产，是治理后台的板块（`resource_id` =
  * 板块 id、`perm` = 四动作里的一个）。它出现在这张表里，只为两件事：
@@ -47,7 +48,7 @@ import type { Permission } from "@opencode-ai/schema/permission"
  * 钉住这条镜像的是 `packages/opencode/test/server/openhive-rbac-closed-set.test.ts`
  * （全仓只有 `packages/opencode` 同时看得见 auth 的库与 core 的值，见本文件头部）。
  */
-export const RESOURCE_TYPES = ["skill", "mcp", "knowledge_base", "governance"] as const
+export const RESOURCE_TYPES = ["skill", "site_skill", "mcp", "knowledge_base", "governance"] as const
 export type ResourceType = (typeof RESOURCE_TYPES)[number]
 
 /**

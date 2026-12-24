@@ -4,6 +4,7 @@ import { resolve } from "node:path"
 import {
   ASSET_STATUSES,
   ASSET_STATUS_LABELS,
+  ASSET_TYPE_LABELS,
   ASSET_TYPES,
   ASSET_VISIBILITIES,
   ASSET_VISIBILITY_LABELS,
@@ -16,6 +17,7 @@ function validMetadata(): AssetMetadata {
     id: "asset_fund-analysis",
     name: "资金分析",
     type: "skill",
+    siteId: null,
     description: "从银行流水中识别可疑资金链路",
     summary: "",
     precautions: "",
@@ -66,7 +68,8 @@ describe("资产统一元数据（FR-001）", () => {
       "已下线",
       "已归档",
     ])
-    expect(ASSET_TYPES).toEqual(["skill", "mcp", "knowledge_base"])
+    expect(ASSET_TYPES).toEqual(["skill", "site_skill", "mcp", "knowledge_base"])
+    expect(ASSET_TYPE_LABELS["site_skill"]).toBe("站点技能")
     // 需求 3b：第四档「指定人员」。它不靠空间授权，只靠授权行（`authorization.ts`）。
     expect(ASSET_VISIBILITIES).toEqual(["global", "department", "targeted", "personal"])
     expect(ASSET_VISIBILITY_LABELS["targeted"]).toBe("指定人员")
@@ -195,6 +198,26 @@ describe("资产统一元数据（FR-001）", () => {
     const 源 = readFileSync(new URL("./metadata.ts", import.meta.url), "utf8")
     const 引入 = [...源.matchAll(/import\s+[^;]*?from\s+["'](node:[^"']+)["']/g)].map((m) => m[1])
     expect(引入).toEqual([])
+  })
+
+  /**
+   * FR-001 / FR-003（029）：`site_id` 是站点技能的系统身份，元数据层必须兜住
+   * 「站点技能有且非空、普通资产不带」这条业务约束——DB 的 `site_id` 列可空，
+   * 单靠它拦不住「site_skill 缺 site_id」与「skill 冒用站点标识」。
+   */
+  test("FR-001 / FR-003：站点技能必须填写非空 siteId，普通资产不得携带 siteId", () => {
+    const 字段 = (input: AssetMetadata) => validateAssetMetadata(input).map((issue) => issue.field)
+
+    const 站点技能 = { ...validMetadata(), type: "site_skill" as const, siteId: "fund_system" }
+    expect(validateAssetMetadata(站点技能)).toEqual([])
+    expect(字段({ ...站点技能, siteId: null })).toContain("siteId")
+    expect(字段({ ...站点技能, siteId: "" })).toContain("siteId")
+    expect(字段({ ...站点技能, siteId: "   " })).toContain("siteId")
+    expect(字段({ ...站点技能, siteId: 123 as unknown as string })).toContain("siteId")
+
+    // 普通资产带 siteId（哪怕来自历史脏数据 / 直写库）必须拒绝，不能静默忽略。
+    expect(字段({ ...validMetadata(), siteId: "fund_system" })).toContain("siteId")
+    expect(validateAssetMetadata({ ...validMetadata(), siteId: null })).toEqual([])
   })
 
   test("已归档时间只能是 null 或 Unix 秒", () => {

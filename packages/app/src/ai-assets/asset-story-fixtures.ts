@@ -37,6 +37,7 @@ export function 样例资产(over: Partial<AssetMetadata> & Pick<AssetMetadata, 
     iterationNote: "",
     iterationWorkspace: null,
     ...over,
+    siteId: over.siteId ?? null,
   }
 }
 

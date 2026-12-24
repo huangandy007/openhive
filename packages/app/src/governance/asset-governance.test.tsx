@@ -18,6 +18,7 @@ import type {
   AssetRow,
   CreateMcpDraftInput,
   GovernanceAction,
+  SiteSkillDetail,
 } from "./asset-api"
 import type { CategoryAdminApi, CategoryAdminRow } from "./category-api"
 import { AssetGovernance } from "./asset-governance"
@@ -58,6 +59,7 @@ const 资产 = (id: string, overrides: Partial<AssetRow> = {}): AssetRow => ({
   iterationNote: "",
   iterationWorkspace: null,
   iterationSubmitted: false,
+  siteId: null,
   ...overrides,
 })
 
@@ -112,6 +114,8 @@ interface 记录 {
   readonly submit: string[]
   /** 发布弹窗预填读了几次授权对象（按资产 id）。 */
   readonly readers: string[]
+  /** 站点技能详情读了几次（按资产 id）。 */
+  readonly detail: string[]
   /** 「指定人员」弹窗拉了几次组清单：不点这一档就不该拉（白拉一次网）。 */
   groupCalls: number
   /** 选人搜索框发过哪些关键词（空串不该发请求）。 */
@@ -133,6 +137,7 @@ function 假后端(
     createMcp: [],
     submit: [],
     readers: [],
+    detail: [],
     groupCalls: 0,
     readerQueries: [],
   }
@@ -175,6 +180,11 @@ function 假后端(
       记录.readers.push(id)
       return { kind: "ok", value: { groups: [], users: [] } }
     },
+    // 默认没有站点技能详情：要钉预览的用例自己覆写；默认回 failed，避免「点了没请求」被漏掉。
+    siteSkillDetail: async (id) => {
+      记录.detail.push(id)
+      return { kind: "failed", message: "本用例未提供站点技能详情" }
+    },
     listGroups: async () => {
       记录.groupCalls += 1
       return { kind: "ok", value: 授权组 }
@@ -213,6 +223,13 @@ function 点单选(selector: string) {
 function 选状态(value: string) {
   const 目标 = 有("[data-slot='asset-filter-status']")
   if (!(目标 instanceof HTMLSelectElement)) throw new Error("找不到状态筛选")
+  目标.value = value
+  目标.dispatchEvent(new Event("change", { bubbles: true }))
+}
+
+function 选类型(value: string) {
+  const 目标 = 有("[data-slot='asset-filter-type']")
+  if (!(目标 instanceof HTMLSelectElement)) throw new Error("找不到类型筛选")
   目标.value = value
   目标.dispatchEvent(new Event("change", { bubbles: true }))
 }
@@ -277,6 +294,197 @@ describe("资产治理页 · 队列与筛选", () => {
     选状态("")
     await 等到(() => 记录.list.length === 2)
     expect(记录.list[1]).toEqual({})
+  })
+})
+
+describe("资产治理页 · 站点技能类型（029 T014 / FR-001 / FR-019）", () => {
+  const 站点待审 = 资产("ss1", { name: "警综系统", type: "site_skill" })
+  const 站点待发布 = 资产("ss2", { name: "资金查控平台", type: "site_skill", status: "pending_tech" })
+  const 普通技能 = 资产("sk1", { name: "话单分析", type: "skill" })
+
+  const 按类型与状态过滤 = (query: AssetQuery) =>
+    [站点待审, 站点待发布, 普通技能].filter(
+      (row) =>
+        (query.status === undefined || row.status === query.status) &&
+        (query.type === undefined || row.type === query.type),
+    )
+
+  test("FR-001：site_skill 行显示「站点技能」标签，并复用既有审核 / 发布按钮与动作", async () => {
+    const { api, 记录 } = 假后端(async (query) => ({ kind: "ok", value: 按类型与状态过滤(query) }))
+    挂上(api)
+    await 等到(() => 有("[data-slot='asset-row'][data-id='ss1']") !== null)
+
+    expect(文章("[data-slot='asset-row'][data-id='ss1']")).toContain("站点技能")
+    // 审核按钮按状态画，不因类型是 site_skill 而缺席（权限门在服务端）。
+    expect(有("[data-slot='asset-row'][data-id='ss1'] [data-slot='asset-action-approve_business']") !== null).toBe(
+      true,
+    )
+    expect(有("[data-slot='asset-row'][data-id='ss1'] [data-slot='asset-action-reject_business']") !== null).toBe(
+      true,
+    )
+
+    点击("[data-slot='asset-row'][data-id='ss1'] [data-slot='asset-action-approve_business']")
+    点击("[data-slot='asset-confirm-submit']")
+    await 等到(() => 记录.transition.length === 1)
+    expect(记录.transition[0]).toEqual({ id: "ss1", action: "approve_business" })
+
+    选状态("pending_tech")
+    await 等到(() => 有("[data-slot='asset-row'][data-id='ss2']") !== null)
+    expect(有("[data-slot='asset-row'][data-id='ss2'] [data-slot='asset-action-publish_tech']") !== null).toBe(true)
+  })
+
+  test("FR-019：类型筛选列出站点技能，选它后用 type=site_skill 重拉并只展示站点技能行", async () => {
+    const { api, 记录 } = 假后端(async (query) => ({ kind: "ok", value: 按类型与状态过滤(query) }))
+    挂上(api)
+    await 等到(() => document.querySelectorAll("[data-slot='asset-row']").length === 2)
+
+    const 类型框 = 有("[data-slot='asset-filter-type']")
+    if (!(类型框 instanceof HTMLSelectElement)) throw new Error("找不到类型筛选")
+    expect([...类型框.options].map((项) => 项.textContent)).toEqual(["全部类型", "Skill", "MCP", "知识库", "站点技能"])
+    // 默认不带类型：与状态筛选并存，不凭空收窄。
+    expect(记录.list[0]).toEqual({ status: "in_review" })
+
+    选类型("site_skill")
+    await 等到(() => 记录.list.length === 2)
+    expect(记录.list[1]).toEqual({ status: "in_review", type: "site_skill" })
+    await 等到(() => document.querySelectorAll("[data-slot='asset-row']").length === 1)
+    expect(有("[data-slot='asset-row'][data-id='ss1']") !== null).toBe(true)
+    expect(有("[data-slot='asset-row'][data-id='sk1']") === null).toBe(true)
+    expect(文章("[data-slot='asset-row']")).toContain("站点技能")
+
+    选类型("")
+    await 等到(() => 记录.list.length === 3)
+    expect(记录.list[2]).toEqual({ status: "in_review" })
+  })
+})
+
+describe("资产治理页 · 站点技能详情与冲突提示（029 T015 / FR-019 / FR-020）", () => {
+  const 站点详情: SiteSkillDetail = {
+    siteId: "pilot-system",
+    id: "pilot-system",
+    name: "警综系统",
+    entry_urls: ["https://pilot.example/login", "https://pilot.example/home"],
+    page_fingerprint: ["text=警综平台", "url:/home"],
+    auth_signals: ["url:/login", "text=登录"],
+    forbidden: ["删除案件", "修改账户"],
+    writes: ["新建案件"],
+    body: "# 操作说明\n\n1. 登录系统后进入案件列表。",
+  }
+
+  test("FR-019：站点技能行可查看详情，展示 siteId、7 字段摘要与正文预览；非站点技能不画入口", async () => {
+    const 站点行 = 资产("ss1", { name: "警综系统", type: "site_skill", siteId: "pilot-system" })
+    const 普通行 = 资产("sk1", { name: "话单分析", type: "skill" })
+    const { api, 记录 } = 假后端(async () => ({ kind: "ok", value: [站点行, 普通行] }), {
+      siteSkillDetail: async (id) => {
+        记录.detail.push(id)
+        return { kind: "ok", value: 站点详情 }
+      },
+    })
+    挂上(api)
+    await 等到(() => 有("[data-slot='asset-row'][data-id='ss1']") !== null)
+
+    // 入口只在站点技能行上——普通 skill 没有「站点技能详情」可看。
+    expect(有("[data-slot='asset-row'][data-id='ss1'] [data-slot='asset-site-skill-detail']") !== null).toBe(true)
+    expect(有("[data-slot='asset-row'][data-id='sk1'] [data-slot='asset-site-skill-detail']") === null).toBe(true)
+
+    点击("[data-slot='asset-row'][data-id='ss1'] [data-slot='asset-site-skill-detail']")
+    await 等到(() => 有("[data-slot='site-skill-detail']") !== null && 文章("[data-slot='site-skill-site-id']") !== "")
+
+    expect(记录.detail).toEqual(["ss1"])
+    expect(文章("[data-slot='site-skill-site-id']")).toBe("pilot-system")
+    expect(文章("[data-slot='site-skill-name']")).toBe("警综系统")
+    expect(文章("[data-slot='site-skill-entry-urls']")).toContain("https://pilot.example/login")
+    expect(文章("[data-slot='site-skill-entry-urls']")).toContain("https://pilot.example/home")
+    expect(文章("[data-slot='site-skill-page-fingerprint']")).toContain("text=警综平台")
+    expect(文章("[data-slot='site-skill-page-fingerprint']")).toContain("url:/home")
+    expect(文章("[data-slot='site-skill-auth-signals']")).toContain("url:/login")
+    expect(文章("[data-slot='site-skill-auth-signals']")).toContain("text=登录")
+    expect(文章("[data-slot='site-skill-forbidden']")).toContain("删除案件")
+    expect(文章("[data-slot='site-skill-forbidden']")).toContain("修改账户")
+    expect(文章("[data-slot='site-skill-writes']")).toContain("新建案件")
+    expect(文章("[data-slot='site-skill-body']")).toContain("# 操作说明")
+    expect(文章("[data-slot='site-skill-body']")).toContain("登录系统后进入案件列表")
+
+    点击("[data-slot='site-skill-detail-close']")
+    await 等到(() => 有("[data-slot='site-skill-detail']") === null)
+  })
+
+  test("FR-019：详情读取失败 ⇒ 面板内显示错误，不吞成空白预览", async () => {
+    const 站点行 = 资产("ss1", { name: "警综系统", type: "site_skill", siteId: "pilot-system" })
+    const { api } = 假后端(async () => ({ kind: "ok", value: [站点行] }), {
+      siteSkillDetail: async () => ({ kind: "rejected", message: "站点技能内容不存在：ss1" }),
+    })
+    挂上(api)
+    await 等到(() => 有("[data-slot='asset-row'][data-id='ss1']") !== null)
+
+    点击("[data-slot='asset-row'][data-id='ss1'] [data-slot='asset-site-skill-detail']")
+    await 等到(() => 有("[data-slot='site-skill-detail-error']") !== null)
+
+    expect(文章("[data-slot='site-skill-detail-error']")).toContain("站点技能内容不存在")
+    expect(有("[data-slot='site-skill-body']") === null).toBe(true)
+  })
+
+  test("FR-020：发布撞 site_id_conflict ⇒ 明确冲突提示且发布未生效（框不关、不重拉、行仍是待技术发布）", async () => {
+    const 站点行 = 资产("ss2", { name: "资金查控平台", type: "site_skill", status: "pending_tech", siteId: "pilot-system" })
+    const { api, 记录 } = 假后端(async () => ({ kind: "ok", value: [站点行] }), {
+      transition: async (id, action) => {
+        记录.transition.push({ id, action })
+        return {
+          kind: "rejected",
+          message: "站点系统标识 pilot-system 已被其他活跃站点技能占用：asset-other",
+          code: "site_id_conflict",
+        }
+      },
+    })
+    挂上(api)
+    await 等到(() => 有("[data-slot='asset-row'][data-id='ss2']") !== null)
+    expect(记录.list.length).toBe(1)
+
+    点击("[data-slot='asset-row'][data-id='ss2'] [data-slot='asset-action-publish_tech']")
+    await 等到(() => 有("[data-slot='asset-confirm']") !== null)
+    点击("[data-slot='asset-confirm-submit']")
+    await 等到(() => 有("[data-slot='asset-conflict-error']") !== null)
+
+    expect(文章("[data-slot='asset-conflict-error']")).toContain("已被其他活跃站点技能占用")
+    expect(文章("[data-slot='asset-conflict-error']")).toContain("发布未生效")
+    expect(框已关()).toBe(false)
+    expect(记录.transition).toEqual([{ id: "ss2", action: "publish_tech" }])
+    // 发布没生效：不重拉列表（行没变），行上的发布按钮仍在。
+    expect(记录.list.length).toBe(1)
+    expect(有("[data-slot='asset-row'][data-id='ss2'] [data-slot='asset-action-publish_tech']") !== null).toBe(true)
+  })
+
+  test("FR-020：站点技能的审核/发布/迭代/下线/归档按钮沿用既有状态动作表", async () => {
+    const 行集合 = [
+      资产("r1", { type: "site_skill", status: "in_review" }),
+      资产("r2", { type: "site_skill", status: "pending_tech" }),
+      资产("r3", { type: "site_skill", status: "iterating", iterationSubmitted: true }),
+      资产("r4", { type: "site_skill", status: "published" }),
+      资产("r5", { type: "site_skill", status: "offline" }),
+      资产("r6", { type: "site_skill", status: "draft" }),
+      资产("r7", { type: "site_skill", status: "archived" }),
+    ]
+    const { api } = 假后端(async () => ({ kind: "ok", value: 行集合 }))
+    挂上(api)
+    await 等到(() => document.querySelectorAll("[data-slot='asset-row']").length === 7)
+
+    const 有动作 = (id: string, action: GovernanceAction) =>
+      有(`[data-slot='asset-row'][data-id='${id}'] [data-slot='asset-action-${action}']`) !== null
+    expect(有动作("r1", "approve_business")).toBe(true)
+    expect(有动作("r1", "reject_business")).toBe(true)
+    expect(有动作("r2", "publish_tech")).toBe(true)
+    expect(有动作("r3", "publish_iteration")).toBe(true)
+    expect(有动作("r3", "abort_iteration")).toBe(true)
+    expect(有动作("r4", "take_offline")).toBe(true)
+    expect(有动作("r4", "archive")).toBe(true)
+    expect(有动作("r5", "bring_online")).toBe(true)
+    expect(有动作("r5", "archive")).toBe(true)
+
+    // 草稿 / 归档站点技能没有治理动作，但有「查看详情」：不能再画「无可执行动作」（两句话打架）。
+    for (const id of ["r6", "r7"]) {
+      expect(有(`[data-slot='asset-row'][data-id='${id}'] [data-slot='asset-site-skill-detail']`) !== null).toBe(true)
+      expect(有(`[data-slot='asset-row'][data-id='${id}'] [data-slot='asset-no-action']`) === null).toBe(true)
+    }
   })
 })
 
@@ -714,6 +922,7 @@ describe("资产治理页 · 三态", () => {
       searchReaders: () => 失败一次.api.searchReaders(""),
       submit: (id) => 失败一次.api.submit(id),
       readers: (id) => 失败一次.api.readers(id),
+      siteSkillDetail: (id) => 失败一次.api.siteSkillDetail(id),
     })
     await 等到(() => 有("[data-slot='asset-error']") !== null)
     expect(文章("[data-slot='asset-error']")).toContain("连接服务失败")
@@ -736,8 +945,10 @@ describe("资产治理页 · 三态", () => {
     )
 
     await 等到(() => 有("[data-slot='asset-loading']") !== null)
+    expect(有("[data-slot='asset-loading']") !== null).toBe(true)
     放行()
     await 等到(() => 有("[data-slot='asset-row']") !== null)
+    expect(有("[data-slot='asset-row']") !== null).toBe(true)
   })
 })
 

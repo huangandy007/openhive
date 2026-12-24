@@ -6,19 +6,29 @@
  * - `<id>` 只允许 `[a-z0-9_-]`，拒绝空值、路径穿越、绝对路径与符号链接越界；
  * - 校验固定 YAML frontmatter 字段（`id/name/entry_urls/page_fingerprint/auth_signals/forbidden/writes`），
  *   正文自由，原样返回（不裁剪、不改写）；
+ * - 单一大小上限 `SITE_SKILL_MAX_BYTES`（64KiB，029 FR-004），在 `parseSiteSkill` 唯一入口按 UTF-8 字节校验；
  * - `listSystems` 列出目录内可用系统（仅 `{ id, name }`；缺失目录 fail-safe 为空列表）；
  * - 全部失败以结构化 `{ ok: false, code, message }` 返回，不抛未捕获异常（缺文件/非法输入/格式损坏）。
  *
  * 新增系统只加 `<id>.md` 文件，不改代码；本模块不写盘、不缓存。
  */
 
-import { readFileSync, readdirSync, realpathSync } from "node:fs"
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import matter from "gray-matter"
 import { systemSkillsRoot } from "@/personal-memory/constants"
 
 /** 站点系统 id 合法字符集（data-model §4）：仅小写字母、数字、下划线和连字符。 */
 export const SITE_SKILL_ID_PATTERN = /^[a-z0-9_-]+$/
+
+/** 站点技能文件单一大小上限（FR-004 / data-model §1.2）：草稿、提交、发布、迭代共用。 */
+export const SITE_SKILL_MAX_BYTES = 64 * 1024
+
+/**
+ * 读取前按文件大小预检超限时的通用错误（不暴露实际体积 / 绝对路径）。
+ * `parseSiteSkill` 内的字节校验仍保留为读取后的最终防线（TOCTOU）。
+ */
+export const SITE_SKILL_TOO_LARGE_MESSAGE = `站点技能内容超过大小上限（上限 ${SITE_SKILL_MAX_BYTES} 字节）`
 
 /** 站点技能 frontmatter 固定字段（data-model §4，顺序即校验顺序）。 */
 export const SITE_SKILL_FIELDS = [
@@ -131,14 +141,35 @@ function normalizeListField(data: Record<string, unknown>, field: (typeof LIST_F
   return values
 }
 
+/** 入口 URL 只允许 http/https：桥侧浏览与站点指纹匹配只对这两类 scheme 有意义。 */
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return url.protocol === "http:" || url.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
 /**
- * 解析并校验站点技能文件（frontmatter 固定 7 字段 + 自由正文）。
+ * 解析并校验站点技能文件（大小上限 + frontmatter 固定 7 字段 + 自由正文）。
  * `expectedId` 给出时同时校验 `id` 与文件名一致。
+ *
+ * 大小上限（FR-004）放在唯一校验入口：草稿/提交/发布闸通过 `SiteSkillGate` 调用它，
+ * legacy 读取也经由它，因此各条链路对「超 64KiB」的判定只有这一份。
  */
 export function parseSiteSkill(
   content: string,
   expectedId?: string,
 ): SiteSkillResult<{ readonly skill: SiteSkillDocument; readonly body: string }> {
+  const bytes = Buffer.byteLength(content, "utf8")
+  if (bytes > SITE_SKILL_MAX_BYTES) {
+    return failure(
+      "site_skill_invalid",
+      `站点技能内容超过大小上限：${bytes} 字节（上限 ${SITE_SKILL_MAX_BYTES} 字节）`,
+    )
+  }
+
   let parsed: ReturnType<typeof matter>
   try {
     parsed = matter(content)
@@ -186,6 +217,12 @@ export function parseSiteSkill(
     if (typeof normalized === "string") return failure("site_skill_invalid", normalized)
     lists[field] = normalized
   }
+  // 029 FR-002：entry_urls 只接受 http/https 绝对 URL；其他列表字段保持现有规则（允许空数组）。
+  for (const entry of lists.entry_urls) {
+    if (!isHttpUrl(entry)) {
+      return failure("site_skill_invalid", `字段 entry_urls 的每一项必须是 http/https URL：${entry}`)
+    }
+  }
 
   const skill: SiteSkillDocument = {
     id,
@@ -211,6 +248,16 @@ function readSiteSkillFile(dir: string, id: string): SiteSkillResult<SiteSkillFi
   }
   if (linkEscapesRoot(dir, file)) {
     return failure("bad_input", "系统 id 不合法：链接指向目录外")
+  }
+
+  try {
+    const info = statSync(file)
+    if (info.size > SITE_SKILL_MAX_BYTES) {
+      return failure("site_skill_invalid", `站点技能 ${id} 不合法：${SITE_SKILL_TOO_LARGE_MESSAGE}`)
+    }
+  } catch (error) {
+    if (isMissingFsError(error)) return failure("site_skill_not_found", `未找到系统站点技能：${id}`)
+    return failure("site_skill_invalid", `读取系统站点技能失败：${id}`)
   }
 
   let content: string

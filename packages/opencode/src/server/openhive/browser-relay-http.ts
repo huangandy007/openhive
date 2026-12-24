@@ -37,11 +37,14 @@ import {
   metricsIntervalMs as metricsIntervalMsOf,
 } from "@opencode-ai/auth/browser-automation"
 import { getActiveBridgeByUser } from "@opencode-ai/auth/browser-bridge"
+import { rowsOf } from "@opencode-ai/auth/migrate"
 import { workspaceRoot as workspaceRootOf } from "@opencode-ai/auth/workspace"
+import { sql } from "drizzle-orm"
 import { Cause, Effect, Layer } from "effect"
 import { Config } from "@/config/config"
 import { createBrowserWriteAudit, type BrowserWriteAuditSink } from "./browser-audit"
-import { createBrowserMcpServer } from "./browser-mcp-server"
+import { createBrowserMcpServer, type SiteSkillViewer } from "./browser-mcp-server"
+import { createSiteSkillSource, type SiteSkillSource } from "./browser-site-skill-source"
 import { snapshotBrowserMetrics, type BrowserMetricsSnapshot } from "./browser-metrics"
 import type { BrowserBroker, LocalBrokerBridge } from "./browser-broker"
 import { BrowserCallDispatcher, browserHub, type BrowserHub } from "./browser-relay"
@@ -208,6 +211,10 @@ export interface BrowserRelayHttpOptions {
   ) => BrowserBroker
   /** 【保留的定制 · 同步上游时不要丢】028 T011：写工具执行审计写入器（缺省不写；层注入 PG 实现）。 */
   readonly audit?: BrowserWriteAuditSink
+  /** 【保留的定制 · 同步上游时不要丢】029 T011：站点技能资产来源（测试可注入）；缺省保持 legacy 文件读取。 */
+  readonly siteSkills?: SiteSkillSource
+  /** 029 T011：可信 `userId` → 读者（含部门；测试可注入）；缺省只带 `userId`、部门空串。 */
+  readonly siteSkillViewer?: SiteSkillViewer
   /** 测试可注入 MCP server 工厂；缺省用 T009 `createBrowserMcpServer` + 生产依赖。 */
   readonly createServer?: () => Server
   /**
@@ -261,6 +268,8 @@ function resolveServerFactory(
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options.isPaired === undefined ? {} : { isPaired: options.isPaired }),
       ...(options.audit === undefined ? {} : { audit: options.audit }),
+      ...(options.siteSkills === undefined ? {} : { siteSkills: options.siteSkills }),
+      ...(options.siteSkillViewer === undefined ? {} : { siteSkillViewer: options.siteSkillViewer }),
       dispatcher,
     })
   return { createServer, dispatcher }
@@ -391,6 +400,22 @@ export interface BrowserRelayLayerOptions {
   readonly port?: number
   /** 【保留的定制 · 同步上游时不要丢】028 T011：写工具执行审计覆盖（测试用）；缺省基于 `OpenhivePg`。 */
   readonly audit?: BrowserWriteAuditSink
+  /** 029 T011：站点技能资产来源覆盖（测试用）；缺省基于 `OpenhivePg` 惰性构造。 */
+  readonly siteSkills?: SiteSkillSource
+  /** 029 T011：读者解析覆盖（测试用）；缺省按 `auth.user.dept` 查部门。 */
+  readonly siteSkillViewer?: SiteSkillViewer
+}
+
+/** 029 T011：按 `assets.ts 取部门` 同一 SQL 模式查 `auth.user.dept`（惰性 `pg()`）。 */
+async function siteSkillDepartmentOf(pgService: OpenhivePg.Interface, userId: string): Promise<string> {
+  const rows = rowsOf(await pgService.pg().execute(sql`select dept from auth.user where id = ${userId}`))
+  const department = rows[0]?.["dept"]
+  return typeof department === "string" ? department : ""
+}
+
+/** 029 T011：生产 `AssetViewer` 解析器（启动期不触库，请求期才查部门）。 */
+function siteSkillViewerFromPg(pgService: OpenhivePg.Interface): SiteSkillViewer {
+  return async (userId) => ({ userId, department: await siteSkillDepartmentOf(pgService, userId) })
 }
 
 /** 进程级「已挂载」标记，随作用域收尾复位（同治理/案件监督器：两份 routes 图不起两个中继）。 */
@@ -425,6 +450,12 @@ export function createLayer(options: BrowserRelayLayerOptions = {}) {
       // 【保留的定制 · 同步上游时不要丢】028 T011：写工具执行审计复用业务 PG 服务（惰性取连接，
       // 不在模块里另建第二套连接池；启动期不取 `pg()`，避免未配 PG 的测试桩被提前触发）。
       const audit = options.audit ?? createBrowserWriteAudit(() => pgService.pg())
+      // 【保留的定制 · 同步上游时不要丢】029 T011：站点技能资产来源与读者部门同样复用业务 PG
+      // 且惰性取连接（启动期不触库）；`siteSkills` / `siteSkillViewer` 可测试注入。
+      const siteSkills =
+        options.siteSkills ??
+        createSiteSkillSource({ db: { execute: (query) => pgService.pg().execute(query) }, env })
+      const siteSkillViewer = options.siteSkillViewer ?? siteSkillViewerFromPg(pgService)
 
       const handle = yield* Effect.acquireRelease(
         Effect.promise(() =>
@@ -435,6 +466,8 @@ export function createLayer(options: BrowserRelayLayerOptions = {}) {
             config,
             isPaired,
             audit,
+            siteSkills,
+            siteSkillViewer,
             ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
             ...(options.port === undefined ? {} : { port: options.port }),
           }),

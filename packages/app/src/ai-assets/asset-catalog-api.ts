@@ -23,7 +23,13 @@
  * 变成一条可见的 `failed`。
  */
 
-import type { AssetMetadata, AssetStatus, AssetType, AssetVisibility } from "@opencode-ai/asset-service/metadata"
+import {
+  ASSET_TYPES,
+  type AssetMetadata,
+  type AssetStatus,
+  type AssetType,
+  type AssetVisibility,
+} from "@opencode-ai/asset-service/metadata"
 
 /** 与内核 `OpenhiveAssets.PATH` 逐字对应（刻意不共享，前端不 import 内核源码，`#003-05`）。 */
 export const PATH = { list: "/openhive/assets" } as const
@@ -39,8 +45,13 @@ export const TIMEOUT_MS = 10_000
 export const PAGE_SIZES = [20, 50, 100] as const
 export const DEFAULT_PAGE_SIZE = PAGE_SIZES[0]
 
-/** 服务端闭集（与 009 的 `ASSET_*` 逐字相同，另写一份）。 */
-const TYPES = ["skill", "mcp", "knowledge_base"] as const satisfies readonly AssetType[]
+/**
+ * 服务端闭集（状态 / 可见性与 009 的 `ASSET_*` 逐字相同，另写一份）。
+ *
+ * 029 T013：资产类型闭集直接取共享的 `ASSET_TYPES`（已含 `site_skill`）——普通资产中心的
+ * 「不展示站点技能」由服务端固定 `excludeTypes` 保证，不靠前端二次过滤（`#002-06`）；
+ * 这里若还写旧的三项闭集，新类型一出现就会把整页判成「数据格式不对」。
+ */
 const STATUSES = [
   "draft",
   "in_review",
@@ -194,7 +205,7 @@ export function 解析资产行(value: unknown): AssetMetadata | undefined {
   if (typeof ownerId !== "string" || typeof ownerName !== "string" || typeof department !== "string") {
     return undefined
   }
-  if (!闭集(TYPES, type) || !闭集(STATUSES, status) || !闭集(VISIBILITIES, visibility)) return undefined
+  if (!闭集(ASSET_TYPES, type) || !闭集(STATUSES, status) || !闭集(VISIBILITIES, visibility)) return undefined
   if (!Array.isArray(tags) || !tags.every((tag): tag is string => typeof tag === "string")) return undefined
   if (!数(version) || !数(favoriteCount) || !数(usageCount)) return undefined
   if (!数(rating) || !数(ratingCount) || !数(feedbackCount)) return undefined
@@ -211,6 +222,11 @@ export function 解析资产行(value: unknown): AssetMetadata | undefined {
   if (iterationWorkspace !== undefined && iterationWorkspace !== null && typeof iterationWorkspace !== "string") {
     return undefined
   }
+  // 【保留的定制 · 029】站点标识（`AssetMetadata.siteId`）：`site_skill` 非空字符串，
+  // 其余为 null。旧内核没这列 ⇒ null（同 summary / precautions 的缺列口径）；
+  // 给了但不是 string / null ⇒ 坏行，不吞成 null（不然「契约漂移」会伪装成「普通资产」）。
+  const siteId = value["siteId"]
+  if (siteId !== undefined && siteId !== null && typeof siteId !== "string") return undefined
   return {
     id,
     name,
@@ -236,6 +252,7 @@ export function 解析资产行(value: unknown): AssetMetadata | undefined {
     updatedAt,
     publishedAt,
     archivedAt,
+    siteId: siteId ?? null,
     iterationNote: iterationNote ?? "",
     iterationWorkspace: iterationWorkspace ?? null,
   }

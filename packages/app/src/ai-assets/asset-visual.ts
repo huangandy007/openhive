@@ -9,6 +9,7 @@ import type { AssetType } from "@opencode-ai/asset-service/metadata"
  */
 export const 资产类型图标: Record<AssetType, IconProps["name"]> = {
   skill: "brain",
+  site_skill: "window-cursor",
   mcp: "mcp",
   knowledge_base: "folder",
 }

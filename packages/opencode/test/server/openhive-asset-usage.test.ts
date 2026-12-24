@@ -90,6 +90,7 @@ const 资产 = (over: Partial<AssetMetadata> & Pick<AssetMetadata, "id" | "name"
   iterationNote: "",
   iterationWorkspace: null,
   ...over,
+  siteId: over.siteId ?? null,
 })
 
 /** 每个用例自己建作者，避免删账号用例被 asset.owner_id 的外键挡住。 */

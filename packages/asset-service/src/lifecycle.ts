@@ -199,6 +199,13 @@ export type TransitionErrorCode =
   // 词表外键 / adapter id 与本项目已启用包冲突。逐条问题项走 `AssetTransitionError.problems`，
   // **不为每个问题项各加一个码**。
   | "ingest_gate_failed"
+  // 【保留的定制 · 029】站点技能校验闸（FR-003 / FR-004 / FR-005）：
+  /** 站点技能解析失败 / 内容超限 / 校验闸缺失 / frontmatter id 与资产站点标识不一致。 */
+  | "site_skill_invalid"
+  /** 活跃状态（审核中 / 待发布 / 已发布 / 迭代中 / 已下线）已占用同一站点系统标识。 */
+  | "site_id_conflict"
+  /** 迭代内容改了 frontmatter id（站点系统标识不可变）。 */
+  | "site_id_immutable"
 
 export class AssetTransitionError extends Error {
   constructor(

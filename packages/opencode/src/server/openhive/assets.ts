@@ -64,8 +64,8 @@ export * as OpenhiveAssets from "./assets"
  * 次序恒定「身份 → 存在 → 授权 → 校验 → 写」——**授权先于校验**（见 `handleContent`）。
  */
 
-import { realpath, stat } from "node:fs/promises"
-import { join, relative } from "node:path"
+import { lstat, readdir, realpath, stat } from "node:fs/promises"
+import { isAbsolute, join, relative } from "node:path"
 import {
   AssetMetadataError,
   assetById,
@@ -117,6 +117,7 @@ import { sql } from "drizzle-orm"
 import { Effect, Option, Result } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { create抽取时控, 用量统计 } from "./asset-usage"
+import { createSiteSkillGate } from "./browser-site-skill-gate"
 import { GovernanceAuthz } from "./governance-authz"
 import { OpenhivePg } from "./pg"
 
@@ -242,6 +243,10 @@ function handleList(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
       // （`assetLocation` 对 iterating 返回发布目录），摘掉它 = 迭代期间资产从所有人眼前
       // 消失；`readable-sql.ts` 的 `SHARED_STATUSES` 也早把 iterating 当共享状态。
       status: ["published", "iterating"],
+      // 【保留的定制 · 029】FR-001 / FR-010：普通 AI 资产中心固定排除站点技能（契约 §5）。
+      // 即使请求方点名 `type=site_skill`，两个条件相交为空 ⇒ 回空列表；`site_skill` 只在
+      // 治理台与浏览器站点技能运行时出现，不向普通资产中心暴露。
+      excludeTypes: ["site_skill"],
       ...(type === "" ? {} : { type }),
       ...(search === "" ? {} : { search }),
       ...(category === ""
@@ -354,7 +359,7 @@ function 读取体(request: HttpServerRequest.HttpServerRequest) {
  * `PATCH /openhive/assets/:id`（2026-10-31）：改介绍 / 功能描述 / 注意事项。
  *
  * 次序是「身份 → 存在 → 授权 → 校验 → 写」：
- * - 不存在回 404（存在性问题，与 `favorites.ts:140` 同一口径）；
+ * - 不存在回 404（存在性问题，与 `favorites.ts` 的 `handleToggle` 同一口径）；
  * - **有资产但无 write 一律 403，先于长度校验的 400**——否则可以靠 400/403 的差别
  *   试探「合法长度是多少」，也等于把校验规则暴露给无权者（`#004-09`）。
  *
@@ -479,7 +484,9 @@ function handleCreateDraft(request: HttpServerRequest.HttpServerRequest, deps: D
     if (!isRecord(body)) return fail(BAD_REQUEST, "请求体不是 JSON 对象")
 
     const 类型 = body["type"]
-    if (类型 !== undefined && 类型 !== "skill" && 类型 !== "mcp") return fail(BAD_REQUEST, "未知资产类型")
+    if (类型 !== undefined && 类型 !== "skill" && 类型 !== "mcp" && 类型 !== "site_skill") {
+      return fail(BAD_REQUEST, "未知资产类型")
+    }
     // MCP 只能由治理管理员创建（设计 §5.3）：local 等于在内核宿主执行任意命令，
     // remote 等于向任意地址发请求。授权门放在任何字段校验之前。
     if (类型 === "mcp") {
@@ -531,11 +538,36 @@ function handleCreateDraft(request: HttpServerRequest.HttpServerRequest, deps: D
     if (!(yield* 真身在目录内(项目目录, 源))) {
       return fail(FORBIDDEN, "源目录必须在项目目录之内")
     }
-
-    // 【保留的定制 · 同步上游时不要丢】027 · 保留名拦截（C-SKILL-1 / FR-010）：
-    // 排在复制之前——拒绝时 `<资产根>/draft` 与资产表都零新增。
-    const 保留 = yield* 保留名拒绝(源)
-    if (保留 !== undefined) return 保留
+    // ③b 【保留的定制 · 029】站点技能额外做严格源目录校验：
+    // - 源目录不能是项目根本身（`skillPath="."`）——否则会把整棵树复制成草稿；
+    // - `SKILL.md` 真身必须仍在项目内；
+    // - 源目录树（会被 `copyDirectory(dereference: true)` 整树复制）不能夹带任何符号链接。
+    // 普通 skill 保持既有行为（FR-010 / FR-024：允许项目内合法符号链接），不套用这一道收紧。
+    let 站点: { readonly type: "site_skill"; readonly siteId: string } | undefined
+    if (类型 === "site_skill") {
+      if (relative(项目目录, 源) === "") {
+        return fail(BAD_REQUEST, "站点技能源目录不能是项目根目录，请使用子目录", "site_skill_invalid")
+      }
+      if (!(yield* Effect.promise(() => 真路径在目录内(项目目录, join(源, "SKILL.md"))))) {
+        return fail(FORBIDDEN, "源目录必须在项目目录之内")
+      }
+      if (!(yield* Effect.promise(() => 目录无符号链接(源)))) {
+        return fail(FORBIDDEN, "源目录不能包含符号链接")
+      }
+      // 复制前读源目录 `SKILL.md` 并按 `parseSiteSkill`（含 64KiB 上限）校验；
+      // `siteId` 取 frontmatter `id`。普通 skill 的保留名拦截（C-SKILL-1）只针对普通 skill——
+      // 站点技能沿用浏览器自动化命名，不能被它误伤（契约 §1）。
+      const 校验 = yield* Effect.promise(() => createSiteSkillGate().inspect(源, 项目目录))
+      if (!校验.ok) {
+        return fail(BAD_REQUEST, `站点技能校验未过：${校验.problems.join("；")}`, "site_skill_invalid")
+      }
+      站点 = { type: "site_skill", siteId: 校验.siteId }
+    } else {
+      // 【保留的定制 · 同步上游时不要丢】027 · 保留名拦截（C-SKILL-1 / FR-010）：
+      // 排在复制之前——拒绝时 `<资产根>/draft` 与资产表都零新增。
+      const 保留 = yield* 保留名拒绝(源)
+      if (保留 !== undefined) return 保留
+    }
 
     const 部门 = yield* 取部门(deps, userId)
     const 结果 = yield* Effect.result(
@@ -548,6 +580,7 @@ function handleCreateDraft(request: HttpServerRequest.HttpServerRequest, deps: D
             description: 字段.描述,
             category: 字段.分类,
             visibility: 字段.可见,
+            ...(站点 === undefined ? {} : 站点),
             // 必传：草稿副本落进 `<资产根>/draft/<id>`，提交审核只认这一份。
             storage: { root: assetsRoot(process.env), sourceDirectory: 源, projectDirectory: 项目目录 },
           }),
@@ -819,6 +852,34 @@ function 真身在目录内(root: string, source: string) {
   })
 }
 
+/** 单个路径（如 `SKILL.md`）的真身是否仍严格落在 `root` 真身之内；取不到真身 fail-closed。 */
+async function 真路径在目录内(root: string, target: string): Promise<boolean> {
+  const [真根, 真目标] = await Promise.all([
+    realpath(root).catch(() => undefined),
+    realpath(target).catch(() => undefined),
+  ])
+  if (真根 === undefined || 真目标 === undefined) return false
+  const rel = relative(真根, 真目标)
+  if (rel === "" || isAbsolute(rel)) return false
+  return !rel.split(/[\\/]+/).includes("..")
+}
+
+/** 源目录树（不含源目录本身，它的真身已单独判过）里不能有任何符号链接。 */
+async function 目录无符号链接(directory: string): Promise<boolean> {
+  try {
+    const entries = await readdir(directory, { withFileTypes: true })
+    for (const entry of entries) {
+      const 路径 = join(directory, entry.name)
+      const info = await lstat(路径)
+      if (info.isSymbolicLink()) return false
+      if (info.isDirectory() && !(await 目录无符号链接(路径))) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * 迭代三个端点共用一个处理函数（`#002-06`：同一件事只该有一条实现）。
  *
@@ -905,6 +966,9 @@ function handleIteration(
             workspaceRoot: 沙箱根,
             ...(note === undefined ? {} : { reason: note }),
             ...(projectId === undefined ? {} : { projectId }),
+            // 【保留的定制 · 029】站点技能迭代提交也过真实校验闸（FR-004 / FR-005 / FR-008）；
+            // 其它类型忽略。
+            siteSkillGate: createSiteSkillGate(),
           }),
         catch: (error) => error,
       }),
@@ -965,16 +1029,20 @@ function handleSubmit(deps: Deps) {
     if (Result.isFailure(预检)) return 失败(预检.failure)
 
     // 【保留的定制 · 同步上游时不要丢】MCP 也走业务审核（设计 §3.1.4）：只拒 knowledge_base。
+    // 【保留的定制 · 029】站点技能复用同一提交入口（FR-007）。
     // 位置放在授权预检之后：否则会把「这是个知识库资产」泄漏给没有写权的人（`#004-09`）。
-    if (asset.type !== "skill" && asset.type !== "mcp") {
-      return 失败(new AssetTransitionError("unsupported_asset_type", `该接口只提交 skill / mcp：${assetId}`))
+    if (asset.type !== "skill" && asset.type !== "mcp" && asset.type !== "site_skill") {
+      return 失败(new AssetTransitionError("unsupported_asset_type", `该接口只提交 skill / mcp / site_skill：${assetId}`))
     }
 
     // 【保留的定制 · 同步上游时不要丢】027 · 保留名拦截（C-SKILL-1 / FR-010）：
     // 提交只认 `<资产根>/draft/<id>`；排在流转之前——拒绝时库内状态/版本与 pending 都不动。
+    // 【保留的定制 · 029】站点技能跳过普通 skill 保留名拦截（FR-006 / 契约 §2）。
     const root = assetsRoot(process.env)
-    const 保留 = yield* 保留名拒绝(draftDirectory(root, assetId))
-    if (保留 !== undefined) return 保留
+    if (asset.type !== "site_skill") {
+      const 保留 = yield* 保留名拒绝(draftDirectory(root, assetId))
+      if (保留 !== undefined) return 保留
+    }
 
     const 结果 = yield* Effect.result(
       Effect.tryPromise({
@@ -986,6 +1054,9 @@ function handleSubmit(deps: Deps) {
             action: "submit_review",
             viewer,
             grants,
+            // 【保留的定制 · 029】站点技能提交审核重校验草稿副本（FR-004 / FR-008）；
+            // 其它类型忽略。
+            siteSkillGate: createSiteSkillGate(),
           }),
         catch: (error) => error,
       }),
@@ -1052,6 +1123,14 @@ function 失败(error: unknown) {
       // 走不到发布闸；留着是给编译期闸门一个出口（缺席 ⇒ `never` 赋值红）。
       case "ingest_gate_failed":
         return fail(CONFLICT, error.message)
+      // 【保留的定制 · 029】站点技能校验闸（FR-003 / FR-004 / FR-005）：
+      // 内容非法 / 超限 / 校验闸缺失 / 迭代改 id 是输入问题（400）；
+      // 活跃 site_id 冲突是资源冲突（409）。三条都带业务错误码回给调用方（T006 契约）。
+      case "site_skill_invalid":
+      case "site_id_immutable":
+        return fail(BAD_REQUEST, error.message, error.code)
+      case "site_id_conflict":
+        return fail(CONFLICT, error.message, error.code)
       default: {
         const 未覆盖: never = error.code
         throw new Error(`未映射的流转错误码：${String(未覆盖)}`)

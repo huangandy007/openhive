@@ -70,6 +70,7 @@ const 资产接口: AssetApi = {
   createMcpDraft: 不写,
   submit: 不写,
   readers: 不写,
+  siteSkillDetail: 不写,
 }
 
 const 项目接口: ProjectApi = {

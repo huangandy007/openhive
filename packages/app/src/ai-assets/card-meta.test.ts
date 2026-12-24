@@ -48,6 +48,15 @@ describe("卡片统计 · 使用次数", () => {
     expect(统计.title).toBe("收藏：3 人")
   })
 
+  test("FR-010：site_skill 有记录也不显示普通使用段（普通抽取器不统计它）", () => {
+    const 统计 = 卡片统计(
+      资产({ type: "site_skill", siteId: "fund_system" }),
+      用量(30, { a1: { users: 3, calls: 12 } }),
+    )
+    expect(统计.使用).toBeUndefined()
+    expect(统计.title).toBe("收藏：3 人")
+  })
+
   test("usage 缺省（旧内核没给 usageStats）⇒ 不显示使用段，title 只有收藏", () => {
     // 「没有这个信息」≠「没人用过」：不能显示 0 次。
     const 统计 = 卡片统计(资产({ favoriteCount: 0 }), undefined)

@@ -38,6 +38,7 @@ const 资产 = (id: string): AssetMetadata => ({
   archivedAt: null,
   iterationNote: "",
   iterationWorkspace: null,
+  siteId: null,
 })
 
 const 页 = (

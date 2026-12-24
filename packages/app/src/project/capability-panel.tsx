@@ -5,6 +5,7 @@ import { ASSET_STATUS_LABELS, type AssetStatus } from "@opencode-ai/asset-servic
 import type { 内核技能, 被覆盖技能 } from "@/ai-assets/enable-api"
 import type { McpCapabilityItem } from "@/ai-assets/mcp-capability"
 import { 合并能力, 计数, 阶段, type 能力条目, type 库内条目, type 自带条目 } from "./capability-source"
+import type { 站点技能提交入口条, 提交入口条 } from "./capability-submit-dialog"
 import { 贴底组头样式 as 贴底头, 组头样式 as 头 } from "./capability-header-style"
 import { 技能句子, 技能载荷, 技能载荷型 } from "@/ai-session/skill-drop"
 
@@ -74,8 +75,11 @@ export interface CapabilityPanelProps {
    * 省略 = 没接线：草稿行仍然画角标，但不给一颗点了没反应的按钮（`#002-02`）。
    */
   readonly onSubmit?: (条: 库内条目) => void | Promise<void>
-  /** 未入库 → 打开入库表单（设计 §4.3）。省略 = 同一条规矩，不画按钮。 */
-  readonly onCreateAndSubmit?: (条: 自带条目) => void | Promise<void>
+  /**
+   * 未入库 → 打开入库表单（设计 §4.3）；也是站点技能手动提交入口的宿主接线。
+   * 省略 = 同一条规矩，不画按钮。
+   */
+  readonly onCreateAndSubmit?: (条: 提交入口条) => void | Promise<void>
   /**
    * 【保留的定制 · 同步上游时不要丢】有权使用的 MCP 清单（2026-11-03）。
    *
@@ -586,6 +590,27 @@ export function CapabilityPanel(props: CapabilityPanelProps): JSX.Element {
           >
             <div class="flex flex-col gap-1.5">
               <For each={清单()}>{(条) => 一条(条)}</For>
+            </div>
+          </Show>
+          {/* 029 FR-006：站点技能不在内核普通技能扫描里，给一个手动入口；复用同一提交弹窗
+              （类型默认「站点技能」、源目录在表单里填），不新建页面/在线编辑器。
+              没接线时同其它可选动作：不画按钮（`#002-02`）。 */}
+          <Show when={props.onCreateAndSubmit !== undefined}>
+            <div class="px-1 pt-1.5">
+              <button
+                type="button"
+                data-slot="capability-submit-site-skill"
+                disabled={有动作在飞()}
+                class={小钮}
+                onClick={() => {
+                  const 动作 = props.onCreateAndSubmit
+                  if (动作 === undefined) return
+                  const 条: 站点技能提交入口条 = { kind: "site_skill", name: "" }
+                  跑动作("local:site-skill", () => 动作(条))
+                }}
+              >
+                提交站点技能
+              </button>
             </div>
           </Show>
         </Show>
