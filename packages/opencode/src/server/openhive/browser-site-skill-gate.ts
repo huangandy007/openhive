@@ -12,13 +12,15 @@
  * 边界（C1 / I1 / I2）：
  * - `SKILL.md` 必须是普通文件，`lstat` 直接拒绝符号链接（读取目标文件会把任意服务器文件
  *   带进校验 / 复制路径）；
+ * - **整棵目录树**不允许出现任何符号链接（含嵌套目录里的非 `SKILL.md` 文件）：复制链路
+ *   会对整树 `dereference`，只查 `SKILL.md` 挡不住夹带外部文件；
  * - 给了 `allowedRoot` 时，目录真身必须仍在该根内（工作副本整个目录被换成 junction 也在
  *   这里挡住）；
  * - 读取前先按文件大小拒绝超限文件，避免把超大文件整份读进内存；
  * - 面向调用方的 `problems` 只给通用原因，绝对路径 / ENOENT 等细节只进服务端日志。
  */
 
-import { lstat, readFile, realpath } from "node:fs/promises"
+import { lstat, readdir, readFile, realpath } from "node:fs/promises"
 import { isAbsolute, join, relative } from "node:path"
 import type { SiteSkillGate, SiteSkillGateFailure } from "@opencode-ai/asset-service/site-skill-gate"
 import { parseSiteSkill, SITE_SKILL_MAX_BYTES, SITE_SKILL_TOO_LARGE_MESSAGE } from "./browser-site-skill"
@@ -45,6 +47,30 @@ function 路径在根内(root: string, target: string): boolean {
   const rel = relative(root, target)
   if (rel === "" || isAbsolute(rel)) return false
   return !rel.split(/[\\/]+/).includes("..")
+}
+
+/**
+ * 扫描目录树内第一个符号链接（含嵌套目录）。C1 残留：复制链路对整树 dereference，
+ * 只检查 `SKILL.md` 挡不住别处夹带链接。
+ */
+async function 首个符号链接(
+  directory: string,
+): Promise<{ readonly ok: true; readonly link?: string } | { readonly ok: false; readonly error: unknown }> {
+  try {
+    const entries = await readdir(directory, { withFileTypes: true })
+    for (const entry of entries) {
+      const path = join(directory, entry.name)
+      const info = await lstat(path)
+      if (info.isSymbolicLink()) return { ok: true, link: path }
+      if (info.isDirectory()) {
+        const nested = await 首个符号链接(path)
+        if (!nested.ok || nested.link !== undefined) return nested
+      }
+    }
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error }
+  }
 }
 
 /** 建一份真实站点技能校验闸：读 `<dir>/SKILL.md`，用 `parseSiteSkill`（含 64KiB 上限）校验。 */
@@ -83,6 +109,16 @@ export function createSiteSkillGate(options: SiteSkillGateOptions = {}): SiteSki
       }
       if (info.size > SITE_SKILL_MAX_BYTES) {
         return fail(SITE_SKILL_TOO_LARGE_MESSAGE)
+      }
+      // C1：整棵目录树不允许任何符号链接（复制链路会 dereference 整树）。
+      const 链接扫描 = await 首个符号链接(dir)
+      if (!链接扫描.ok) {
+        safeLog(log, `扫描站点技能目录失败：${dir}`, 链接扫描.error)
+        return fail("读取站点技能目录失败")
+      }
+      if (链接扫描.link !== undefined) {
+        safeLog(log, `站点技能目录包含符号链接：${链接扫描.link}`)
+        return fail("站点技能目录不能包含符号链接")
       }
 
       let content: string

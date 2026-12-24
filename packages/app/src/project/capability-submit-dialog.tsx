@@ -58,6 +58,22 @@ export interface 站点技能提交入口条 {
 
 export type 提交入口条 = 自带条目 | 站点技能提交入口条
 
+/**
+ * `onConfirm` 的回话：
+ * - `undefined`：成功，关闭弹窗；
+ * - `string`：失败且没有可重试的草稿，错误就地显示；
+ * - `{ error, assetId }`：第一段已建草稿、第二段提交失败；弹窗保留并锁定为「重试提交」，
+ *   下一次确认只调 `onConfirm(input, { existingAssetId })`，不重复建草稿（I-3 修复）。
+ */
+export type 提交结果 =
+  | string
+  | { readonly error: string; readonly assetId: string }
+  | undefined
+
+export interface 提交重试选项 {
+  readonly existingAssetId: string
+}
+
 export interface CapabilitySubmitDialogProps {
   /** 要提交的入口：未入库技能（预填名称/描述/目录）或站点技能手动入口。 */
   readonly 条: 提交入口条
@@ -81,9 +97,13 @@ export interface CapabilitySubmitDialogProps {
   readonly onRetryCategories?: () => void
   /**
    * 回话约定（与 `FileCreateDialog.onConfirm` 同形）：**回一句字符串 = 没办成**，
-   * 那句话就地显示、弹窗不关；`undefined` / `void` = 收工（弹窗关掉）。
+   * 那句话就地显示、弹窗不关；`{ error, assetId }` = 草稿已建、提交失败，可原地重试；
+   * `undefined` / `void` = 收工（弹窗关掉）。
    */
-  readonly onConfirm: (输入: 入库入参) => string | undefined | Promise<string | undefined>
+  readonly onConfirm: (
+    输入: 入库入参,
+    选项?: 提交重试选项,
+  ) => 提交结果 | Promise<提交结果>
 }
 
 export function CapabilitySubmitDialog(props: CapabilitySubmitDialogProps): JSX.Element {
@@ -100,6 +120,8 @@ export function CapabilitySubmitDialog(props: CapabilitySubmitDialogProps): JSX.
   const [可见, set可见] = createSignal("")
   /** 上一次没办成的那句话；用户一动任一字段就清掉。 */
   const [失败话, set失败话] = createSignal<string | undefined>()
+  /** 第一段已建好的草稿 id：非空时表单只重试提交审核，不再重复建草稿。 */
+  const [待重试草稿, set待重试草稿] = createSignal<string | undefined>()
   const [忙, set忙] = createSignal(false)
 
   const 是站点技能 = () => 类型() === "site_skill"
@@ -137,18 +159,22 @@ export function CapabilitySubmitDialog(props: CapabilitySubmitDialogProps): JSX.
     const 路径 = 有效目录()
     if (路径 === undefined || !能交()) return
     set忙(true)
-    let 回话: string | undefined | void
+    let 回话: 提交结果
     try {
-      回话 = await props.onConfirm({
-        // 普通技能保持既有请求契约（不传 type，服务端默认 skill）。
-        ...(是站点技能() ? { type: "site_skill" as const } : {}),
-        projectId: props.projectId,
-        skillPath: 路径,
-        name: 名称().trim(),
-        description: 描述().trim(),
-        category: 分类(),
-        visibility: 可见(),
-      })
+      const 草稿编号 = 待重试草稿()
+      回话 = await props.onConfirm(
+        {
+          // 普通技能保持既有请求契约（不传 type，服务端默认 skill）。
+          ...(是站点技能() ? { type: "site_skill" as const } : {}),
+          projectId: props.projectId,
+          skillPath: 路径,
+          name: 名称().trim(),
+          description: 描述().trim(),
+          category: 分类(),
+          visibility: 可见(),
+        },
+        草稿编号 === undefined ? undefined : { existingAssetId: 草稿编号 },
+      )
     } catch (err) {
       // 抛错 = 我们这边坏了：关掉弹窗，别让用户对着一个「填好了却没反应」的框。
       dialog.close()
@@ -156,11 +182,16 @@ export function CapabilitySubmitDialog(props: CapabilitySubmitDialogProps): JSX.
     } finally {
       set忙(false)
     }
-    if (typeof 回话 !== "string") {
-      dialog.close()
+    if (typeof 回话 === "object" && 回话 !== null) {
+      set待重试草稿(回话.assetId)
+      set失败话(回话.error)
       return
     }
-    set失败话(回话)
+    if (typeof 回话 === "string") {
+      set失败话(回话)
+      return
+    }
+    dialog.close()
   }
 
   // `fit`：容器默认写死 `height: 368px`（`dialog-v2.css:24`），而这个表单 6 个字段 ＋ 提示语
@@ -188,7 +219,7 @@ export function CapabilitySubmitDialog(props: CapabilitySubmitDialogProps): JSX.
             <select
               data-slot="capability-submit-type"
               aria-label="资产类型"
-              disabled={忙()}
+              disabled={忙() || 待重试草稿() !== undefined || 是站点入口()}
               value={类型()}
               onChange={(event) => {
                 set类型(event.currentTarget.value === "site_skill" ? "site_skill" : "skill")
@@ -196,7 +227,9 @@ export function CapabilitySubmitDialog(props: CapabilitySubmitDialogProps): JSX.
               }}
               class="h-8 rounded-[6px] border border-v2-border-border-muted bg-v2-background-bg-layer-02 px-2 text-[13px] text-v2-text-text-base"
             >
-              <option value="skill">技能</option>
+              <option value="skill" disabled={是站点入口()}>
+                技能
+              </option>
               <option value="site_skill">站点技能</option>
             </select>
           </label>
@@ -349,6 +382,11 @@ export function CapabilitySubmitDialog(props: CapabilitySubmitDialogProps): JSX.
             </Show>
           </Show>
 
+          <Show when={待重试草稿()}>
+            <p data-slot="capability-submit-retry-note" class="text-[11px] text-v2-text-text-muted">
+              草稿已入库，当前按钮只重试提交审核；如需修改内容请取消后重新提交。
+            </p>
+          </Show>
           <Show when={失败话()}>
             {(话) => (
               <p data-slot="capability-submit-error" role="alert" class="text-[13px] text-v2-state-fg-danger">
@@ -367,7 +405,7 @@ export function CapabilitySubmitDialog(props: CapabilitySubmitDialogProps): JSX.
             variant={忙() ? "loading" : "contrast"}
             disabled={!能交()}
           >
-            提交审核
+            {待重试草稿() === undefined ? "提交审核" : "重试提交"}
           </ButtonV2>
         </DialogFooter>
       </form>

@@ -2324,6 +2324,8 @@ describe("transitionAsset · 站点技能校验闸与生命周期（029 FR-003/0
       }),
     )
     expect(codeOf(错误)).toBe("site_id_conflict")
+    expect(错误.message).toContain("占用者")
+    expect(错误.message).toContain("published")
     expect((await assetById(db, 资产))?.status).toBe("draft")
     expect(await exists(站点待审目录(root))).toBe(false)
   })

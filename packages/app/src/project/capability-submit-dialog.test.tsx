@@ -31,7 +31,14 @@ type 测试条 = 自带条目 | { readonly kind: "site_skill"; readonly name: st
 
 interface 剧本 {
   条?: 测试条
-  onConfirm?: (输入: 入库入参) => string | undefined | Promise<string | undefined>
+  onConfirm?: (
+    输入: 入库入参,
+    选项?: { readonly existingAssetId: string },
+  ) =>
+    | string
+    | { readonly error: string; readonly assetId: string }
+    | undefined
+    | Promise<string | { readonly error: string; readonly assetId: string } | undefined>
   /** 分类行；省略 = 两条夹具。要测「空 / 读不到」时显式传 `[]`。 */
   categories?: readonly AssetCategoryRow[]
   /** 分类接口最近一次失败的那句话；省略 = 没有错。 */
@@ -63,9 +70,9 @@ async function 打开(剧本: 剧本 = {}): Promise<入库入参[]> {
               categoriesError={剧本.categoriesError}
               categoriesLoaded={剧本.categoriesLoaded}
               onRetryCategories={剧本.onRetryCategories}
-              onConfirm={(输入) => {
+              onConfirm={(输入, 选项) => {
                 收到.push(输入)
-                return 剧本.onConfirm?.(输入)
+                return 剧本.onConfirm?.(输入, 选项)
               }}
             />
           ))
@@ -402,5 +409,51 @@ describe("站点技能提交入口（FR-006）", () => {
     // 切回普通技能 ⇒ 源目录输入收掉，按原条目路径交（不残留站点技能 type）。
     选(类型(), "skill")
     expect(document.body.querySelector("input[name='capability-submit-skill-path']") === null).toBe(true)
+  })
+
+  test("I-3：两段式提交失败后弹窗保留并切「重试提交」，重试只带 existingAssetId 不重复建草稿", async () => {
+    const 调用: Array<{ 输入: 入库入参; 选项?: { readonly existingAssetId: string } }> = []
+    await 打开({
+      条: { kind: "site_skill", name: "" },
+      onConfirm: (输入, 选项) => {
+        调用.push({ 输入, ...(选项 === undefined ? {} : { 选项 }) })
+        if (调用.length === 1) return { error: "已入库，但提交失败：站点标识冲突", assetId: "asset_saved" }
+        return undefined
+      },
+    })
+    填(名称(), "京综站点")
+    填(描述(), "京综系统查询与办理")
+    选(分类(), "intelligence")
+    选(可见(), "global")
+    填(源目录(), "站点技能/jingzong")
+    提交()
+    await flush()
+    await flush()
+
+    expect(调用).toHaveLength(1)
+    expect(调用[0]?.选项).toBeUndefined()
+    expect(文案("capability-submit-error")).toContain("提交失败")
+    expect(文案("capability-submit-ok")).toBe("重试提交")
+    expect(类型().disabled).toBe(true)
+    expect(document.body.querySelector("[data-slot='capability-submit-retry-note']") !== null).toBe(true)
+
+    提交()
+    await flush()
+    await flush()
+    // 弹窗关闭有关闭动画（100ms 后才从 DOM 卸掉）。
+    await new Promise((resolve) => setTimeout(resolve, 150))
+
+    expect(调用).toHaveLength(2)
+    expect(调用[1]?.选项).toEqual({ existingAssetId: "asset_saved" })
+    expect(document.body.querySelector("[data-slot='capability-submit-dialog']") === null).toBe(true)
+  })
+
+  test("I-3：站点技能入口不允许再切回普通技能（无 skillPath 会走进死胡同）", async () => {
+    await 打开({ 条: { kind: "site_skill", name: "" } })
+    const 技能选项 = document.body.querySelector<HTMLOptionElement>(
+      "[data-slot='capability-submit-type'] option[value='skill']",
+    )
+    expect(技能选项?.disabled).toBe(true)
+    expect(类型().disabled).toBe(true)
   })
 })

@@ -23,6 +23,7 @@
 - **治理台**：复用现有资产审核/发布页与动作，增加 `site_skill` 类型展示、筛选与站点技能字段摘要预览。
 - **迁移**：过渡期「已发布资产优先，旧文件系统 `sites/` 目录兜底」，同 id 资产库优先并告警；存量文件经草稿/审核/发布导入后关闭并移除文件系统来源；通用系统技能 `browser-automation/SKILL.md` 不迁入资产库。
 - **明确不做（v1）**：不改普通 Skill 项目启用/自动送达；不做站点技能在线编辑器/自动生成/版本 diff 视图；不改本机助手协议、`_site_skill` 字段、写前确认卡与桥侧 `forbidden_action` 硬拦；不把站点技能纳入内核普通 skill 扫描。
+- **MVP 作者 UI 边界（代码审查裁定）**：作者侧站点技能 UI 在 MVP 只覆盖「首次入库并提交」（两段式第二段失败时弹窗保留「重试提交」，不重复建草稿）；业务驳回后作者可修正项目源目录重新走该入口建新草稿，原草稿保留待查；驳回草稿复用入口与站点技能迭代的作者侧界面列入 M2，MVP 迭代（发起/提交/放弃）通过既有作者 HTTP 迭代端点完成。
 - Q: 站点技能资产化的 MVP 应交付到哪一层，治理台界面与存量迁移清理是否必须纳入 MVP？ → A: MVP 为 P1 后端闭环（US1–US3 + legacy 过渡：类型/生命周期/校验/发布存储/运行时解析与可见性/`_site_skill` 下发）；治理台站点技能 UI（US4）与存量导入清理（US5）列为 M2，不阻塞 MVP 验收。
 - Q: MVP 中作者提交站点技能草稿需要提供怎样的入口？ → A: 复用现有项目技能提交入口（增加站点技能类型选项/按钮）+ 扩展 `POST /openhive/assets/draft` 支持 `type=site_skill`；不新建在线编辑器。
 - Q: 普通用户的 AI 资产中心是否需要展示站点技能资产？ → A: 仅治理台/审核管理列表展示与筛选；普通 AI 资产中心浏览不展示，不参与收藏/项目启用/自动送达。
@@ -127,7 +128,7 @@ AI 在浏览器自动化会话中调用 `list_systems`、`get_site_skill` 或触
 - 站点技能处于 `offline` 时再次上线：仍需通过技术发布校验与 `id` 唯一检查；期间 id 被保留，不能提交同 id 新资产。
 - `archived` 后释放 `id`：允许后续新建同 id 站点技能，但历史归档资产仍可查询且不进入运行时。
 - 同一资产的可见范围从 `global` 改为 `department` 或反之：发布目录与运行时可见性按变更后范围生效；旧范围目录不得继续被读取（沿用资产迭代/发布约束）。
-- 站点技能文件包含非 `http/https` 入口 URL 或空列表字段：拒绝于草稿/发布校验，不进入运行时。
+- 站点技能文件的 `entry_urls` 含非 `http/https` 绝对 URL（如 `ftp://`、`javascript:`、相对路径）：拒绝于草稿/发布校验，不进入运行时；其余列表字段为空数组沿用现有 `parseSiteSkill` 语义允许（与 FR-002 / FR-024 及 028 既有测试一致）。
 - 未登录/身份缺失调用 `list_systems`、`get_site_skill`：保持现有身份门拒绝行为，不泄露资产存在性。
 - 无本机助手在线时调用 `list_systems` / `get_site_skill`：仍可本地读取已发布站点技能，不要求桥在线；派发浏览器工具则按现有未配对/离线逻辑拒绝。
 - 站点技能内容较大或大量站点技能：受单文件大小上限约束，运行时每次按当前资产读取，不使用过期进程内缓存。
@@ -142,14 +143,14 @@ AI 在浏览器自动化会话中调用 `list_systems`、`get_site_skill` 或触
 #### 资产类型与内容
 
 - **FR-001**: 系统 MUST 提供独立的 `site_skill` 资产类型（显示标签「站点技能」），支持治理台/审核管理列表的列表、详情与类型筛选；普通 AI 资产中心浏览列表 MUST NOT 展示站点技能资产；MUST NOT 以 `type='skill'` 替代。
-- **FR-002**: 站点技能内容 MUST 继续使用现有 7 字段 frontmatter（`id/name/entry_urls/page_fingerprint/auth_signals/forbidden/writes`）+ 自由正文；系统 MUST 以现有 `parseSiteSkill` 规则作为唯一校验来源，未知字段、缺字段、字段类型错误或非法 `id` 均拒绝。
+- **FR-002**: 站点技能内容 MUST 继续使用现有 7 字段 frontmatter（`id/name/entry_urls/page_fingerprint/auth_signals/forbidden/writes`）+ 自由正文；系统 MUST 以现有 `parseSiteSkill` 规则作为唯一校验来源，未知字段、缺字段、字段类型错误或非法 `id` 均拒绝；`entry_urls` 的每一项 MUST 是 `http/https` 绝对 URL（其余列表字段允许空数组）。
 - **FR-003**: 系统 MUST 为 `site_skill` 维护规范系统标识（frontmatter `id`）并保证其在活跃状态（`in_review / pending_tech / published / iterating / offline` 中占用；`archived` 释放）内唯一；冲突时 MUST 拒绝提交/发布并返回明确冲突错误。
 - **FR-004**: 站点技能文件 MUST 受单一大小上限约束（设计建议 64 KiB），在草稿创建、提交审核、发布与迭代提交时 MUST 一致校验；超过上限拒绝且不改变资产状态或发布目录。
 - **FR-005**: 站点技能 `id` 在迭代期间 MUST 不可变；提交迭代时若 frontmatter `id` 与资产规范系统标识不一致，MUST 拒绝且旧发布版本保持可用。
 
 #### 草稿、审核与发布
 
-- **FR-006**: 现有资产草稿提交流程 MUST 支持 `type=site_skill`：沿用项目内源目录 + `SKILL.md` + 资产表单字段（名称/描述/分类/可见范围），并在现有项目技能提交入口提供站点技能类型选项/按钮（不新建在线编辑器）；草稿创建前 MUST 完成源目录边界（含符号链接真身）校验与 `parseSiteSkill` 校验；任何拒绝 MUST 发生在复制/建库之前，失败时零副作用。
+- **FR-006**: 现有资产草稿提交流程 MUST 支持 `type=site_skill`：沿用项目内源目录 + `SKILL.md` + 资产表单字段（名称/描述/分类/可见范围），并在现有项目技能提交入口提供站点技能类型选项/按钮（不新建在线编辑器）；草稿创建前 MUST 完成源目录边界（源目录不能是项目根、含符号链接真身与整树无符号链接）校验与 `parseSiteSkill` 校验；任何拒绝 MUST 发生在复制/建库之前，失败时零副作用；普通 `skill` 的既有源目录处理保持回归不变。
 - **FR-007**: `site_skill` MUST 复用现有 Skill 的 7 状态生命周期与审核角色/动作（`submit_review`、`approve_business`、`reject_business`、`publish_tech`、`start_iteration`、`submit_iteration`、`abort_iteration`、`publish_iteration`、`take_offline`、`bring_online`、`archive`）；`mcp` / `knowledge_base` 仍不支持该生命周期。
 - **FR-008**: 提交审核与技术发布 MUST 再次校验 pending 内容合法性、大小上限与规范系统标识冲突；发布 MUST 使用现有「文件先、元数据后」与失败回滚机制；校验失败 MUST 不发布、不破坏既有发布版本。
 - **FR-009**: 站点技能发布目录 MUST 按现有资产可见范围布局：全局 `<assets>/global/site-skills/<assetId>/SKILL.md`、部门 `<assets>/dept/<department>/site-skills/<assetId>/SKILL.md`、指定人员 `<assets>/targeted/site-skills/<assetId>/SKILL.md`；草稿/待审/归档目录沿用既有资产目录约定。
@@ -215,7 +216,7 @@ AI 在浏览器自动化会话中调用 `list_systems`、`get_site_skill` 或触
 | 真栈验收 | 真栈：提交/审核/发布→用户可见→`_site_skill`→迭代硬拦→下线→迁移清理 | 端到端/人工验收 | FR-006～FR-018、FR-022、FR-024 |
 | TDD 审计 | 检查 FR 编号覆盖、红/绿/变异记录与「未跑」声明 | 流程审计 | TDD-001～010 |
 
-> **分期映射**：**MVP（M1 核心闭环）** = P1 后端闭环（US1–US3 + legacy 过渡：`site_skill` 类型/存储/生命周期/校验/运行时资产解析与可见性/`_site_skill` 下发）；**M2 管理体验与收尾** = 治理台站点技能 UI（US4：类型筛选/详情预览）、存量迁移导入与 legacy 清理（US5）、真栈全流程验收。US1/US2/US3 为 P1，US4/US5 为 P2；P2 不阻塞 MVP 验收，但必须按设计完成。
+> **分期映射**：**MVP（M1 核心闭环）** = P1 后端闭环（US1–US3 + legacy 过渡：`site_skill` 类型/存储/生命周期/校验/运行时资产解析与可见性/`_site_skill` 下发）；**M2 管理体验与收尾** = 治理台站点技能 UI（US4：类型筛选/详情预览）、作者侧站点技能迭代与驳回草稿复用界面、存量迁移导入与 legacy 清理（US5）、真栈全流程验收。US1/US2/US3 为 P1，US4/US5 为 P2；P2 不阻塞 MVP 验收，但必须按设计完成。
 
 ## Success Criteria *(mandatory)*
 
@@ -252,6 +253,7 @@ AI 在浏览器自动化会话中调用 `list_systems`、`get_site_skill` 或触
 - 站点技能版本 diff 对比视图、审核变更对比界面；
 - 站点技能模板/导入导出与资产复用统计；
 - 普通 Skill 的项目启用、自动送达、内核扫描机制改造；
+- 作者侧站点技能迭代界面与驳回草稿复用入口（MVP 迭代走既有作者 HTTP API；驳回后重新走提交入口建新草稿）；
 - 本机助手协议、`_site_skill` 下发字段、桥侧 `forbidden_action`、写前确认卡与操作审计结构改造；
 - 通用系统技能 `browser-automation/SKILL.md` 迁移进资产库；
 - 独立站点技能分类与审核清单模板之外的额外管理功能。

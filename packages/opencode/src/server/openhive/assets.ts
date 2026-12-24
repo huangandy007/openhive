@@ -538,20 +538,25 @@ function handleCreateDraft(request: HttpServerRequest.HttpServerRequest, deps: D
     if (!(yield* 真身在目录内(项目目录, 源))) {
       return fail(FORBIDDEN, "源目录必须在项目目录之内")
     }
-    // ③b `SKILL.md` 的真身也必须仍在项目内；且源目录（会被 `copyDirectory(dereference: true)`
-    // 整树复制）不能夹带任何符号链接，否则一条链接就能把服务端任意文件带进共享资产卷。
-    if (!(yield* Effect.promise(() => 真路径在目录内(项目目录, join(源, "SKILL.md"))))) {
-      return fail(FORBIDDEN, "源目录必须在项目目录之内")
-    }
-    if (!(yield* Effect.promise(() => 目录无符号链接(源)))) {
-      return fail(FORBIDDEN, "源目录不能包含符号链接")
-    }
-
-    // 【保留的定制 · 029】站点技能（FR-006）：复制前读源目录 `SKILL.md` 并按 `parseSiteSkill`
-    // （含 64KiB 上限）校验；`siteId` 取 frontmatter `id`。普通 skill 的保留名拦截（C-SKILL-1）
-    // 只针对普通 skill——站点技能沿用浏览器自动化命名，不能被它误伤（契约 §1）。
+    // ③b 【保留的定制 · 029】站点技能额外做严格源目录校验：
+    // - 源目录不能是项目根本身（`skillPath="."`）——否则会把整棵树复制成草稿；
+    // - `SKILL.md` 真身必须仍在项目内；
+    // - 源目录树（会被 `copyDirectory(dereference: true)` 整树复制）不能夹带任何符号链接。
+    // 普通 skill 保持既有行为（FR-010 / FR-024：允许项目内合法符号链接），不套用这一道收紧。
     let 站点: { readonly type: "site_skill"; readonly siteId: string } | undefined
     if (类型 === "site_skill") {
+      if (relative(项目目录, 源) === "") {
+        return fail(BAD_REQUEST, "站点技能源目录不能是项目根目录，请使用子目录", "site_skill_invalid")
+      }
+      if (!(yield* Effect.promise(() => 真路径在目录内(项目目录, join(源, "SKILL.md"))))) {
+        return fail(FORBIDDEN, "源目录必须在项目目录之内")
+      }
+      if (!(yield* Effect.promise(() => 目录无符号链接(源)))) {
+        return fail(FORBIDDEN, "源目录不能包含符号链接")
+      }
+      // 复制前读源目录 `SKILL.md` 并按 `parseSiteSkill`（含 64KiB 上限）校验；
+      // `siteId` 取 frontmatter `id`。普通 skill 的保留名拦截（C-SKILL-1）只针对普通 skill——
+      // 站点技能沿用浏览器自动化命名，不能被它误伤（契约 §1）。
       const 校验 = yield* Effect.promise(() => createSiteSkillGate().inspect(源, 项目目录))
       if (!校验.ok) {
         return fail(BAD_REQUEST, `站点技能校验未过：${校验.problems.join("；")}`, "site_skill_invalid")

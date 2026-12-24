@@ -346,6 +346,52 @@ function siteContentOfBytes(id: string, name: string, bytes: number): string {
 }
 
 describe("029 T003 · 站点技能大小上限与唯一校验规则（FR-002 / FR-004）", () => {
+  test("FR-002 entry_urls 仅允许 http/https URL；其余列表字段仍允许空数组（沿用现有规则）", () => {
+    const accepted = parseSiteSkill(
+      siteContent("urls-ok", "合法 URL").replace(
+        "  - https://urls-ok.example/records",
+        "  - http://urls-ok.example/records\n  - HTTPS://URLS-OK.EXAMPLE/records",
+      ),
+      "urls-ok",
+    )
+    expect(accepted.ok).toBe(true)
+    if (accepted.ok) {
+      expect(accepted.skill.entry_urls).toEqual([
+        "http://urls-ok.example/records",
+        "HTTPS://URLS-OK.EXAMPLE/records",
+      ])
+    }
+
+    for (const badUrl of ["ftp://urls.example/file", "javascript:alert(1)", "file:///etc/passwd", "not-a-url", "//urls.example/x"]) {
+      const rejected = parseSiteSkill(
+        siteContent("urls-bad", "非法 URL").replace("  - https://urls-bad.example/records", `  - ${badUrl}`),
+        "urls-bad",
+      )
+      expect(rejected.ok, `应拒绝 ${badUrl}`).toBe(false)
+      if (!rejected.ok) {
+        expect(rejected.code).toBe("site_skill_invalid")
+        expect(rejected.message).toContain("http/https")
+      }
+    }
+
+    const emptyLists = [
+      "---",
+      "id: urls-empty",
+      "name: 空列表系统",
+      "entry_urls: []",
+      "page_fingerprint: []",
+      "auth_signals: []",
+      "forbidden: []",
+      "writes: []",
+      "---",
+      "",
+      "空列表字段沿用现有 parseSiteSkill 语义。",
+      "",
+    ].join("\n")
+    const parsed = parseSiteSkill(emptyLists, "urls-empty")
+    expect(parsed.ok).toBe(true)
+  })
+
   test("FR-002/FR-004 上限内非法 frontmatter 仍由 parseSiteSkill 拒绝，超 64KiB 一律拒绝", () => {
     const unknownField = siteContent("bad-frontmatter", "非法", "正文").replace(
       "writes:",

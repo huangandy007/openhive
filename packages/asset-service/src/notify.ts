@@ -147,43 +147,46 @@ export async function resolveNotificationRecipients(
 function messageOf(notice: AssetTransitionNotice): { title: string; body: string } {
   const name = notice.asset.name
   const reason = notice.applied.reason?.trim() ?? ""
+  const 站点技能 = notice.asset.type === "site_skill"
+  const 对象 = 站点技能 ? "站点技能" : "skill"
+  const 空格 = 站点技能 ? "" : " "
 
   switch (notice.applied.action) {
     case "submit_review":
       return {
-        title: "有 skill 待审核",
+        title: 站点技能 ? "有站点技能待审核" : "有 skill 待审核",
         body: `${name} 已提交业务审核，请审核内容正确性与可泛化性。`,
       }
     case "approve_business":
-      return { title: "skill 已过业务审核", body: `${name} 已通过业务审核，等待技术发布。` }
+      return { title: `${对象}${空格}已过业务审核`, body: `${name} 已通过业务审核，等待技术发布。` }
     case "reject_business":
       return {
-        title: "skill 被驳回",
+        title: `${对象}${空格}被驳回`,
         body: reason === "" ? `${name} 被驳回。` : `${name} 被驳回：${reason}`,
       }
     case "publish_tech":
-      return { title: "skill 已发布", body: `${name} 已发布上线。` }
+      return { title: `${对象}${空格}已发布`, body: `${name} 已发布上线。` }
     case "publish_iteration":
       return {
-        title: "skill 新版本已发布",
+        title: `${对象}${空格}新版本已发布`,
         body: `${name} 第 ${notice.asset.version} 版已发布上线。`,
       }
     case "take_offline":
       return {
-        title: "skill 已下线",
+        title: `${对象}${空格}已下线`,
         body: reason === "" ? `${name} 已下线。` : `${name} 已下线。原因：${reason}`,
       }
     case "bring_online":
-      return { title: "skill 已重新上线", body: `${name} 已重新上线，可以继续使用。` }
+      return { title: `${对象}${空格}已重新上线`, body: `${name} 已重新上线，可以继续使用。` }
     case "archive":
-      return { title: "skill 已归档", body: `${name} 已归档。` }
+      return { title: `${对象}${空格}已归档`, body: `${name} 已归档。` }
     // 没有收件人（见 TRANSITION_RECIPIENTS）；返回什么都写不进库。
     case "start_iteration":
-      return { title: "skill 状态变化", body: `${name} 已开始迭代。` }
+      return { title: `${对象}${空格}状态变化`, body: `${name} 已开始迭代。` }
     case "submit_iteration":
-      return { title: "skill 状态变化", body: `${name} 已提交新版本，等待发布。` }
+      return { title: `${对象}${空格}状态变化`, body: `${name} 已提交新版本，等待发布。` }
     case "abort_iteration":
-      return { title: "skill 状态变化", body: `${name} 已放弃本次迭代。` }
+      return { title: `${对象}${空格}状态变化`, body: `${name} 已放弃本次迭代。` }
     default: {
       const action: never = notice.applied.action
       throw new Error(`未知生命周期动作：${String(action)}`)

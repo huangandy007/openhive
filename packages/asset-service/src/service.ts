@@ -688,7 +688,7 @@ async function 校验站点技能流转(input: {
   if (占用 !== undefined) {
     throw new AssetTransitionError(
       "site_id_conflict",
-      `站点系统标识 ${asset.siteId} 已被其他活跃站点技能占用：${占用.id}`,
+      `站点系统标识 ${asset.siteId} 已被其他活跃站点技能占用：${占用.name}（${占用.id}，状态 ${占用.status}）`,
     )
   }
 }
@@ -1059,7 +1059,7 @@ async function moveWithinTransition(
     if (error instanceof MissingSourceDirectoryError) {
       throw new AssetTransitionError(
         "invalid_source",
-        `${action} 的源目录已不存在（可能已被并发流转搬走）：${source}`,
+        `${action} 的源目录已不存在（可能已被并发流转搬走）`,
       )
     }
     throw error
@@ -1148,7 +1148,7 @@ async function prepareStorageStep(
       if (!(await directoryExists(source))) {
         throw new AssetTransitionError(
           提交迭代 ? "source_directory_required" : "draft_content_missing",
-          提交迭代 ? `工作副本不存在（可能已被删除或换了落盘根）：${source}` : "草稿内容不存在，请重新建草稿",
+          提交迭代 ? "工作副本不存在（可能已被删除或换了落盘根）" : "草稿内容不存在，请重新建草稿",
         )
       }
       const target = pendingDirectory(root, asset.id)

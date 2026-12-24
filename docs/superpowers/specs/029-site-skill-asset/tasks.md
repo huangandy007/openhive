@@ -116,7 +116,7 @@ description: "Task list for 站点技能资产化（029）"
 
 - [ ] T016 [US5] 存量迁移导入与真栈验证：按 `quickstart.md` §5 用现有资产/治理 HTTP API 将 `skills/browser-automation/sites/*.md`（先以 `pilot-system.md` 为例）以管理员身份走草稿/提交/审核/发布；核对资产版 `list_systems`/`get_site_skill`/`_site_skill` 与旧文件一致；验证同 id 资产优先与告警，通用系统技能 `browser-automation/SKILL.md` 不受影响；记录验证结果与未验证项（缺口表）。入参：管理员会话、旧站点文件、真栈环境；出参：已发布站点技能资产 id 列表 + 验证记录。验证：先由 T010/T012 的迁移相关测试覆盖优先/回退逻辑，真栈按 quickstart 执行并如实记录（未跑写「未跑」）。
 
-- [ ] T017 [US5] 迁移后清理 legacy 来源：在 `browser-site-skill-source.ts` 关闭/移除 legacy 旧文件读取分支与 `OPENHIVE_SITE_SKILL_LEGACY_FILES` 开关（在 T016 迁移验证通过后），保留仓库 `skills/browser-automation/sites/` 作为模板/导入来源说明；更新 `site-skill-source.test.ts`（legacy-only 返回未找到、不再读取旧目录）与 `docs`/`quickstart` 部署说明。入参：已迁移完成的资产库与旧目录清理结果；出参：运行时仅从资产库解析（无 legacy 回退），测试/类型检查通过。验证：先调整 `FR-022/FR-023` 用例至红→绿，跑 `cd packages/opencode && timeout 300 bun test test/browser-automation` 与 `cd packages/opencode && timeout 300 bun run typecheck`。
+- [ ] T017 [US5] 迁移后清理 legacy 来源（**台账裁定：本 feature 保留 legacy 回退实现与 `OPENHIVE_SITE_SKILL_LEGACY_FILES` 开关以满足 FR-022，不在本任务删除 resolver 回退代码**）：在 T016 迁移验证通过后交付部署期收口——关闭开关（`=0`）+ 移除旧 `sites/` 目录的操作说明与自动化验证（旧文件仍在/已移除两态均只读资产发布版本）；保留仓库 `skills/browser-automation/sites/` 作为模板/导入来源说明；更新 `site-skill-source.test.ts` 与 `docs`/`quickstart` 部署说明。入参：已迁移完成的资产库与旧目录清理结果；出参：关闭开关后运行时仅从资产库解析，测试/类型检查通过。验证：先调整 `FR-022/FR-023` 用例至红→绿，跑 `cd packages/opencode && timeout 300 bun test test/browser-automation` 与 `cd packages/opencode && timeout 300 bun run typecheck`。
 
 **Checkpoint**: US5 完成迁移与单来源收口（M2）。
 

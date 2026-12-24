@@ -39,8 +39,12 @@ const 样本: readonly AssetRow[] = [
 ]
 
 function 假后端(失败 = false): AssetApi {
-  const 筛选 = (query: { status?: string } = {}) =>
-    query.status === undefined ? [...样本] : 样本.filter((row) => row.status === query.status)
+  const 筛选 = (query: { status?: string; type?: string } = {}) =>
+    样本.filter(
+      (row) =>
+        (query.status === undefined || row.status === query.status) &&
+        (query.type === undefined || row.type === query.type),
+    )
   return {
     list: async (query) => {
       if (失败) return { kind: "failed", message: "连接服务失败，请检查网络后重试" }

@@ -103,6 +103,24 @@ describe("createSiteSkillGate · 站点技能校验闸（029 FR-004 / FR-007）"
     }
   })
 
+  test("C1：目录树内嵌套的其他符号链接（非 SKILL.md）⇒ ok false，且复制前就被拒绝", async () => {
+    const gate = createSiteSkillGate()
+    const directory = 建目录("nested-link", 站点技能("nested-link"))
+    const outsideTarget = join(根, "outside-extra.txt")
+    writeFileSync(outsideTarget, "OUTSIDE-EXTRA-SECRET", "utf8")
+    mkdirSync(join(directory, "references"), { recursive: true })
+    symlinkSync(outsideTarget, join(directory, "references", "leak.txt"), "file")
+
+    const result = await gate.inspect(directory, 根)
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      const problems = result.problems.join("；")
+      expect(problems).not.toContain("OUTSIDE-EXTRA-SECRET")
+      expect(problems).not.toContain(outsideTarget)
+      expect(problems).toContain("符号链接")
+    }
+  })
+
   test("C1：目录本身是符号链接且真身逃出 allowedRoot ⇒ ok false", async () => {
     const gate = createSiteSkillGate()
     const outsideRoot = join(根, "outside-root")

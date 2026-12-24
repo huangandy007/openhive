@@ -22,7 +22,7 @@
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import * as fsPromises from "node:fs/promises"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { sql } from "drizzle-orm"
@@ -632,6 +632,36 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
     const 归档加载 = await source.loadSiteSkillDocument(同部门, siteId)
     expect(归档加载.ok).toBe(false)
     if (!归档加载.ok) expect(归档加载.code).toBe("site_skill_not_found")
+  })
+
+  test("FR-017：发布 SKILL.md 是符号链接 ⇒ 按不可读隔离，不读取目标内容", async () => {
+    const root = 资产根()
+    const asset = 元数据({ id: "asset-link", siteId: "site-link", status: "published" })
+    await 建资产(root, asset)
+    const target = join(root, "outside-link-target.md")
+    writeFileSync(target, 站点文档("site-link", "外部目标", "# OUTSIDE-LINK-SECRET\n"), "utf8")
+    const publishDir = publishDirectory(
+      root,
+      "site_skill",
+      { visibility: asset.visibility, department: asset.department },
+      asset.id,
+    )
+    mkdirSync(publishDir, { recursive: true })
+    symlinkSync(target, join(publishDir, "SKILL.md"), "file")
+
+    const 收集 = 收集告警()
+    const source = 来源(root, 收集.log)
+    const 列表 = await source.listSystems(同部门)
+    expect(列表.ok).toBe(true)
+    if (列表.ok) expect(列表.systems).toEqual([])
+    const 读取 = await source.getSiteSkill(同部门, "site-link")
+    expect(读取.ok).toBe(false)
+    if (!读取.ok) {
+      expect(读取.code).toBe("site_skill_invalid")
+      expect(读取.message.includes("OUTSIDE-LINK-SECRET")).toBe(false)
+      expect(读取.message.includes(target)).toBe(false)
+    }
+    expect(收集.warnings.some((w) => w.code === "site_skill_file_unreadable")).toBe(true)
   })
 
   test("FR-017：发布文件缺失/内容非法/id 不一致时告警并隔离，不拖垮其它系统", async () => {

@@ -7,13 +7,15 @@ import type {
 } from "./site-skill-gate"
 
 /**
- * 029 T003 · 站点技能校验闸契约（FR-004）。
+ * 029 T003 · 站点技能校验闸**类型契约**（typecheck-only，不计入 FR 覆盖）。
  *
- * 纯契约用例：不连库、不读盘。具体闸实现（读目录 `SKILL.md` → `parseSiteSkill` + 大小上限）
- * 由 opencode 侧在后续任务注入；本文件钉住「入参、成功/失败形状、缺 gate 不可冒充实现」。
+ * 本文件只有类型导入与本地假对象，运行时不会调用 `site-skill-gate.ts` 的真实实现；
+ * 真正的校验行为由 `packages/opencode/test/server/openhive-assets-site-skill-gate.test.ts`
+ * 与 `packages/asset-service/src/service.test.ts` 的行为用例覆盖。删掉该模块时这里是
+ * `tsgo` 红而不是 `bun test` 红——因此**不要**在本文件的用例标题里写 `FR-NNN`。
  */
-describe("029 T003 · SiteSkillGate 注入闸契约（FR-004 / FR-007）", () => {
-  test("FR-004 闸以站点技能目录为输入：成功返回 siteId，失败返回可读 problems", async () => {
+describe("029 T003 · SiteSkillGate 注入闸类型契约（typecheck-only，不计入 FR 覆盖）", () => {
+  test("闸以站点技能目录为输入：成功返回 siteId，失败返回可读 problems", async () => {
     const seen: SiteSkillGateInput[] = []
     const gate: SiteSkillGate = {
       async inspect(dir) {
@@ -35,7 +37,7 @@ describe("029 T003 · SiteSkillGate 注入闸契约（FR-004 / FR-007）", () =>
     }
   })
 
-  test("FR-004 缺 gate 类型断言：缺 inspect 不是校验闸，成功/失败分支字段不可缺", () => {
+  test("缺 gate 类型断言：缺 inspect 不是校验闸，成功/失败分支字段不可缺", () => {
     // @ts-expect-error — 成功分支必须给出 siteId
     const noSiteId: SiteSkillGateResult = { ok: true }
     // @ts-expect-error — 失败分支必须给出 problems

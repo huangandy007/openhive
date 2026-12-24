@@ -20,9 +20,11 @@
 `type=site_skill` 的额外行为：
 
 - 源目录必须含 `SKILL.md`（文件），读取后按 `parseSiteSkill(content)` + `SITE_SKILL_MAX_BYTES` 校验；
+- 源目录不能是项目根（`skillPath="."`）；源目录树内不得包含任何符号链接（复制链路整树 dereference），`SKILL.md` 真身必须仍在项目内；
 - 从 frontmatter 读取 `id` 作为 `site_id`；不执行普通 skill 的保留名拦截；
 - 复用 `createDraftAsset` 复制到 `<assets>/draft/<assetId>/SKILL.md`，**不**建立 `<project>/.opencode/skill/<assetId>` 链接；
-- 资产元数据 `type='site_skill'`、`site_id=<frontmatter id>`、`status='draft'`。
+- 资产元数据 `type='site_skill'`、`site_id=<frontmatter id>`、`status='draft'`；
+- 普通 `skill` / `mcp` 的既有源目录边界与符号链接行为保持不变（普通 `skill` 允许项目内合法符号链接）。
 
 响应（200）：沿用现有草稿响应，包含 `assetId`（及现有字段）。
 
@@ -31,8 +33,10 @@
 | 条件 | 状态码 / 错误 | 副作用 |
 |---|---|---|
 | 源目录不存在/不是目录/无 `SKILL.md` | 400 | 零新增（不复制、不建库） |
+| 站点技能 `skillPath="."`（项目根） | 400 `site_skill_invalid` | 零新增 |
 | 越界 / 符号链接越界 | 403 | 零新增 |
-| 站点技能格式非法/缺字段/未知字段/非法 `id`/超 64KiB | 400（消息含 `parseSiteSkill` 原因） | 零新增 |
+| 站点技能源目录树内含任意符号链接 | 403 | 零新增 |
+| 站点技能格式非法/缺字段/未知字段/非法 `id`/非 http/https `entry_urls`/超 64KiB | 400（消息含 `parseSiteSkill` 原因） | 零新增 |
 | 分类非法/表单缺失 | 400 | 零新增 |
 | 普通 skill 保留名（`type=skill` 时） | 400 `reserved_name` | 零新增 |
 
@@ -41,8 +45,8 @@
 沿用现有端点，允许 `asset.type = 'site_skill'`：
 
 - 授权检查（`authorizeTransition`）先于类型/校验；
-- 对 `site_skill`：不执行普通 skill 的保留名拦截；调用 `transitionAsset` 时传入 `siteSkillGate`（opencode 侧基于 `parseSiteSkill` 的读取校验实现）；
-- 校验 `draft/<assetId>/SKILL.md`：格式合法、大小 ≤ 64KiB、frontmatter `id === asset.siteId`；活跃状态 `site_id` 冲突（排除自身）→ 409 `site_id_conflict`；
+- 对 `site_skill`：不执行普通 skill 的保留名拦截；调用 `transitionAsset` 时传入 `siteSkillGate`（opencode 侧基于 `parseSiteSkill` 的读取校验实现）；校验闸同时扫描目录树，任何符号链接（含非 `SKILL.md` 文件）均拒绝；
+- 校验 `draft/<assetId>/SKILL.md`：格式合法、大小 ≤ 64KiB、frontmatter `id === asset.siteId`；活跃状态 `site_id` 冲突（排除自身）→ 409 `site_id_conflict`（错误消息包含占用资产名称/状态/id）；
 - 成功状态 `in_review`、版本不变；失败时状态/版本/`pending/` 目录不变。
 
 错误映射：
@@ -65,9 +69,10 @@
 `site_skill` 行为：
 
 - 迭代条件纳入 `site_skill`（工作副本沿用 `.openhive/iterations/<assetId>`）；
-- `submit_iteration` 传入 `siteSkillGate` 校验工作副本；frontmatter `id !== asset.siteId` → 400 `site_id_immutable`；活跃 `site_id` 冲突（排除自身）→ 409 `site_id_conflict`；
+- `submit_iteration` 传入 `siteSkillGate` 校验工作副本（含整树无符号链接）；frontmatter `id !== asset.siteId` → 400 `site_id_immutable`；活跃 `site_id` 冲突（排除自身）→ 409 `site_id_conflict`；
 - `abort_iteration` 沿用删除 pending、清迭代字段、保留旧发布目录；
 - `start_iteration` 后运行时仍从旧发布目录读取；`publish_iteration` 后读取新版本。
+- MVP 作者侧 UI 不提供站点技能迭代界面，作者通过上述既有迭代 HTTP 端点操作（M2 再补界面）。
 
 ## 4. 治理审核/发布/下线/归档：`POST /openhive/governance/assets/:id/transition`
 
@@ -91,9 +96,19 @@
 - 列表项/详情沿用 `AssetMetadata` 序列化，新增 `siteId` 字段（可为 null，仅 site_skill 有值）；
 - 治理台 UI 的 `site_skill` 类型标签/筛选/详情摘要属 M2（`packages/app/src/governance/asset-api.ts` 的 `ASSET_TYPES` 与 `TYPE_LABELS` 同步扩展）。
 
+## 6.1 治理台站点技能详情预览：`GET /openhive/governance/assets/:id/site-skill`
+
+只读端点，鉴权沿用治理 `read` 权限（未登录 401；无权限 403；非 `site_skill` 400；不存在 404）。
+
+- 候选内容目录按资产状态选择：`draft → draft/<id>`；`in_review/pending_tech → pending/<id>`；`published/offline → 发布目录`；`iterating → 优先 pending/<id>，缺失则回退旧发布目录`；`archived → archive/<id>`；
+- 读取 `SKILL.md` 前 `lstat` 拒绝符号链接/非普通文件，并按 `SITE_SKILL_MAX_BYTES` 预检大小；内容经 `parseSiteSkill` 解析（唯一规则来源）；
+- 成功 200 返回 `siteId/id/name/entry_urls/page_fingerprint/auth_signals/forbidden/writes/body`；内容缺失 409；内容非法/超限 400 `site_skill_invalid`；读取失败消息不泄露绝对路径（细节只记服务端日志）。
+
 ## 7. 前端作者提交入口
 
 - 复用 `packages/app/src/project/capability-submit-dialog.tsx` 与 `capability-action-api.ts`：
   - 增加站点技能提交入口/类型选择；`site_skill` 模式允许填写项目内相对源目录 `skillPath`（表单校验非空、仍由服务端做边界与格式校验）；
   - `入库入参` 增加可选 `type?: "skill" | "site_skill"` 并原样传给 `POST /openhive/assets/draft`；既有普通技能提交行为不变；
-  - MVP 不新建在线编辑器；治理台站点技能详情/筛选 UI 属 M2。
+  - 两段式提交中第一段草稿已建、第二段 `submit` 失败时，弹窗保留并切为「重试提交」；重试只调用 `POST /openhive/assets/:id/submit`（`existingAssetId`），不重复创建草稿；
+  - 站点技能入口禁止切回普通技能（无 `skillPath` 会形成不可提交的死胡同）；
+  - MVP 不新建在线编辑器；驳回草稿复用入口、站点技能迭代作者界面与治理台详情/筛选 UI 属 M2（治理台详情/筛选已随本分支先行实现）。

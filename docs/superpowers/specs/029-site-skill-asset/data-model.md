@@ -50,7 +50,7 @@ CREATE UNIQUE INDEX asset_site_skill_active_site_id
 ---
 id: <site_id>               # 必须匹配 [a-z0-9_-]+
 name: <显示名称>
-entry_urls: [<url>, ...]    # 非空字符串数组
+entry_urls: [<url>, ...]    # http/https 绝对 URL 字符串数组；其余列表字段允许空数组
 page_fingerprint: [<文本>, ...]
 auth_signals: [<文本>, ...]
 forbidden: [<规则>, ...]
@@ -59,7 +59,7 @@ writes: [<“按钮「X」→ save_record”>, ...]
 <自由正文：字段语义对照、常见流程、禁止事项、降级策略>
 ```
 
-- 唯一校验器：`packages/opencode/src/server/openhive/browser-site-skill.ts` 的 `parseSiteSkill(content, expectedId?)`；序列化/反序列化不改写正文。
+- 唯一校验器：`packages/opencode/src/server/openhive/browser-site-skill.ts` 的 `parseSiteSkill(content, expectedId?)`；序列化/反序列化不改写正文；`entry_urls` 仅接受 `http/https` 绝对 URL，其余列表字段沿用现有规则允许空数组。
 - 大小上限：`SITE_SKILL_MAX_BYTES = 64 * 1024`，草稿创建、提交审核、提交迭代、技术发布、重新上线共用同一常量。
 - 资产元数据中的 `name/description/category/visibility` 仍由作者表单提供（`name` 为资产显示名；`list_systems` 返回 frontmatter `name` 与 `id`，与现行站点技能列表口径一致）。
 

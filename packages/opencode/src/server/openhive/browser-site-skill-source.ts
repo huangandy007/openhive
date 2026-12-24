@@ -23,7 +23,7 @@
  *   id，legacy 读取 / 冲突告警经同一可注入 logger 记录。
  */
 
-import { readFile, stat } from "node:fs/promises"
+import { lstat, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { sql, type SQL } from "drizzle-orm"
 import { rowsOf } from "@opencode-ai/auth/migrate"
@@ -287,7 +287,11 @@ async function loadCandidate(
   let content: string
   try {
     const file = join(directory, "SKILL.md")
-    const info = await stat(file)
+    const info = await lstat(file)
+    if (info.isSymbolicLink() || !info.isFile()) {
+      warn("site_skill_file_unreadable", `发布文件不是普通文件：${file}`)
+      return failure("site_skill_invalid", `站点技能 ${siteId} 的发布文件不可用`)
+    }
     if (info.size > SITE_SKILL_MAX_BYTES) {
       warn("site_skill_content_invalid", SITE_SKILL_TOO_LARGE_MESSAGE)
       return failure("site_skill_invalid", `站点技能 ${siteId} 不合法：${SITE_SKILL_TOO_LARGE_MESSAGE}`)

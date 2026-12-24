@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
 import * as fsPromises from "node:fs/promises"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { sql } from "drizzle-orm"
@@ -665,7 +665,7 @@ describe("029 · 治理台站点技能生命周期（FR-007 / FR-008 / FR-020 / 
       expect(通知).toHaveLength(1)
       expect(String(通知[0]?.["recipient_id"])).toBe(OWNER.id)
       expect(String(通知[0]?.["action"])).toBe("publish_tech")
-      expect(String(通知[0]?.["title"])).toBe("skill 已发布")
+      expect(String(通知[0]?.["title"])).toBe("站点技能已发布")
       expect(String(通知[0]?.["asset_name"])).toBe(名称)
     }),
   )
@@ -843,6 +843,47 @@ describe("029 · 治理台站点技能详情（T015 / FR-019）", () => {
       const 不一致 = yield* get(EXPERT, detailUrl(错id))
       expect(不一致.status).toBe(400)
       expect((yield* json(ErrorResponse, 不一致)).code).toBe("site_skill_invalid")
+    }))
+
+  it.live("FR-019：详情读取 SKILL.md 为符号链接 ⇒ 409，不回显目标内容/路径；offline/archived 目录可读", () =>
+    Effect.gen(function* () {
+      const 链接id = "asset-gov-site-detail-symlink"
+      const 离线id = "asset-gov-site-detail-offline"
+      const 归档id = "asset-gov-site-detail-archived"
+      const 目标 = join(ASSETS_ROOT, "outside-detail-secret.md")
+      yield* Effect.promise(async () => {
+        writeFileSync(目标, 站点技能文档("site-secret", "外部目标", "# OUTSIDE-DETAIL-SECRET\n"), "utf8")
+        await insertAsset(pg!.db, 资产({ id: 链接id, name: "链接详情", status: "in_review", siteId: "site-link-detail" }))
+        const 链接目录 = join(ASSETS_ROOT, "pending", 链接id)
+        mkdirSync(链接目录, { recursive: true })
+        symlinkSync(目标, join(链接目录, "SKILL.md"), "file")
+
+        await insertAsset(
+          pg!.db,
+          资产({ id: 离线id, name: "离线详情", status: "offline", siteId: "site-offline-detail", publishedAt: 2_000 }),
+        )
+        写技能文件(join(ASSETS_ROOT, "global", "site-skills", 离线id), 站点技能文档("site-offline-detail", "离线详情", "# 离线正文\n"))
+
+        await insertAsset(
+          pg!.db,
+          资产({ id: 归档id, name: "归档详情", status: "archived", siteId: "site-archived-detail", archivedAt: 2_000 }),
+        )
+        写技能文件(join(ASSETS_ROOT, "archive", 归档id), 站点技能文档("site-archived-detail", "归档详情", "# 归档正文\n"))
+      })
+
+      const 链接 = yield* get(EXPERT, detailUrl(链接id))
+      expect(链接.status).toBe(409)
+      const 文本 = yield* Effect.promise(() => 链接.text())
+      expect(文本.includes("OUTSIDE-DETAIL-SECRET")).toBe(false)
+      expect(文本.includes(目标)).toBe(false)
+
+      const 离线 = yield* get(EXPERT, detailUrl(离线id))
+      expect(离线.status).toBe(200)
+      expect((yield* json(SiteSkillDetailResponse, 离线)).body).toContain("# 离线正文")
+
+      const 归档 = yield* get(EXPERT, detailUrl(归档id))
+      expect(归档.status).toBe(200)
+      expect((yield* json(SiteSkillDetailResponse, 归档)).body).toContain("# 归档正文")
     }))
 })
 

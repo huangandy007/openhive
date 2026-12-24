@@ -2549,19 +2549,27 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
                                 categoriesError={props.categories?.error()}
                                 categoriesLoaded={props.categories?.loaded() ?? true}
                                 onRetryCategories={() => props.categories?.reload()}
-                                onConfirm={async (输入) => {
+                                onConfirm={async (输入, 选项) => {
+                                  // 第一段草稿已建、第二段提交失败：重试只调 submit，不重复建草稿。
+                                  if (选项?.existingAssetId !== undefined) {
+                                    const 交 = await 提交审核(选项.existingAssetId)
+                                    if (!交.ok) return `已入库，但提交失败：${交.message}。请稍后重试。`
+                                    props.enablement?.reload()
+                                    showToast({ variant: "success", title: "已提交审核" })
+                                    return undefined
+                                  }
                                   const 结果 = await 入库并提交(输入)
                                   if (!("error" in 结果)) {
                                     props.enablement?.reload()
                                     showToast({ variant: "success", title: "已提交审核" })
                                     return undefined
                                   }
-                                  // 第一段成功、第二段失败：草稿已经建出来了 ⇒ 关框、刷新成「草稿」，
-                                  // 让用户点面板上的「提交审核」重试。不留在框里再按一次——那会多建一份草稿。
+                                  // 第一段成功、第二段失败：草稿已经建出来了 ⇒ 弹窗保留并切到「重试提交」，
+                                  // 宿主下一次只调 submit；仍是「不入框再按一次会多建草稿」的纪律。
                                   if (结果.assetId !== undefined) {
                                     props.enablement?.reload()
                                     showToast({ variant: "error", title: "已入库，但提交失败", description: 结果.error })
-                                    return undefined
+                                    return { error: 结果.error, assetId: 结果.assetId }
                                   }
                                   // 第一段就失败了：什么都没建，话就地留在框里，用户改完能再交。
                                   return 结果.error

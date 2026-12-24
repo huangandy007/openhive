@@ -16,6 +16,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync, readdirSync, statSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
+import * as ts from "typescript"
 
 const REPO_ROOT = resolve(import.meta.dir, "../../../..")
 const SELF_RELATIVE = "packages/opencode/test/browser-automation/site-skill-coverage.test.ts"
@@ -47,6 +48,7 @@ const OWNED_TEST_FILES = [
   "packages/opencode/test/server/openhive-project-assets.test.ts",
   "packages/asset-service/src/asset.test.ts",
   "packages/asset-service/src/auto-delivery.test.ts",
+  "packages/asset-service/src/governance.test.ts",
   "packages/asset-service/src/lifecycle.test.ts",
   "packages/asset-service/src/metadata.test.ts",
   "packages/asset-service/src/service.test.ts",
@@ -233,8 +235,115 @@ interface TestBlock {
   readonly ancestors: readonly string[]
 }
 
+/** 取 CallExpression 的根 callee 名（`test` / `it` / `describe`，含 `.skipIf(...)` 包装）。 */
+function rootCalleeName(expr: ts.Expression): string | undefined {
+  if (ts.isIdentifier(expr)) return expr.text
+  if (ts.isPropertyAccessExpression(expr)) return rootCalleeName(expr.expression)
+  if (ts.isCallExpression(expr)) return rootCalleeName(expr.expression)
+  return undefined
+}
+
+type CallbackLike = ts.ArrowFunction | ts.FunctionExpression
+
+function isCallbackLike(node: ts.Node): node is CallbackLike {
+  return ts.isArrowFunction(node) || ts.isFunctionExpression(node)
+}
+
+function isFunctionLike(node: ts.Node): node is ts.FunctionLikeDeclaration {
+  return (
+    isCallbackLike(node) ||
+    ts.isFunctionDeclaration(node) ||
+    ts.isMethodDeclaration(node)
+  )
+}
+
+/** 嵌套函数是否会被调用：IIFE 或作为某次 CallExpression 的参数（forEach/map/Effect.gen 等）。 */
+function isInvokedFunction(node: ts.FunctionLikeDeclaration): boolean {
+  let current: ts.Node = node
+  let parent = node.parent
+  while (parent && (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent) || ts.isNonNullExpression(parent))) {
+    current = parent
+    parent = parent.parent
+  }
+  if (parent && ts.isCallExpression(parent)) {
+    if (parent.expression === current) return true
+    if (parent.arguments.some((arg) => arg === current)) return true
+  }
+  return false
+}
+
+function isAlwaysFalsy(expr: ts.Expression): boolean {
+  if (expr.kind === ts.SyntaxKind.FalseKeyword) return true
+  return ts.isNumericLiteral(expr) && Number(expr.text) === 0
+}
+
+function isAssertionCall(node: ts.CallExpression): boolean {
+  const callee = node.expression
+  if (ts.isIdentifier(callee)) return callee.text === "expect" || callee.text === "assert"
+  if (ts.isPropertyAccessExpression(callee)) {
+    return rootCalleeName(callee) === "assert" || rootCalleeName(callee) === "expect"
+  }
+  return false
+}
+
+/**
+ * 断言可达性（I-5）：不接受只在「定义了但从未调用的嵌套函数」里出现的 expect/assert，
+ * 也不接受 `if (false)` / `false ?` 死分支里的断言。
+ */
+function hasReachableAssertion(callback: ts.FunctionLikeDeclaration): boolean {
+  let found = false
+  const visit = (node: ts.Node): void => {
+    if (found) return
+    if (ts.isCallExpression(node) && isAssertionCall(node)) {
+      found = true
+      return
+    }
+    if (ts.isIfStatement(node) && isAlwaysFalsy(node.expression)) {
+      if (node.elseStatement) visit(node.elseStatement)
+      return
+    }
+    if (ts.isConditionalExpression(node) && isAlwaysFalsy(node.condition)) {
+      visit(node.whenFalse)
+      return
+    }
+    if (node !== callback && isFunctionLike(node) && !isInvokedFunction(node)) return
+    ts.forEachChild(node, visit)
+  }
+  if (callback.body) visit(callback.body)
+  return found
+}
+
+/** 用 TypeScript AST 检查每个 test/it 回调里的断言是否真实可达；按声明行号建表。 */
+function reachableAssertionsByLine(source: string, relativePath: string): Map<number, boolean> {
+  const kind = relativePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  const sourceFile = ts.createSourceFile(relativePath, source, ts.ScriptTarget.Latest, true, kind)
+  const result = new Map<number, boolean>()
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const name = rootCalleeName(node.expression)
+      const first = node.arguments[0]
+      if ((name === "test" || name === "it") && first !== undefined) {
+        const hasStaticTitle =
+          ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)
+        if (hasStaticTitle) {
+          const callback = node.arguments.find(
+            (arg): arg is CallbackLike => isCallbackLike(arg),
+          )
+          const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1
+          result.set(line, callback !== undefined && hasReachableAssertion(callback))
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sourceFile)
+  return result
+}
+
 const DECL_RE = /^[ \t]*(test|it|describe)((?:\.[A-Za-z_$][\w$]*)*)\s*\(/gm
 const FORBIDDEN_MODIFIERS = new Set(["skip", "only", "todo"])
+/** 条件包装修饰符：FR 覆盖用例禁止条件跳过；非 029 的既有平台条件测试（无 FR 编号）仍允许。 */
+const CONDITIONAL_MODIFIERS = new Set(["skipIf", "todoIf", "onlyIf"])
 /** 028 共享测试文件（如 `site-skill.test.ts`）的旧 describe 前缀：整组不计入 029 覆盖。 */
 const IGNORED_DESCRIBE_PREFIXES = ["028 "] as const
 
@@ -345,6 +454,7 @@ export function analyzeTestSource(relativePath: string, source: string): SourceA
   const masked = maskSource(source)
   const problems: string[] = []
   const blocks = parseTestBlocks(source)
+  const reachable = reachableAssertionsByLine(source, relativePath)
   const frs = new Set<string>()
   // 全局兜底：任何位置出现 test/it/describe 的 skip/only/todo 都拒绝。
   for (const forbidden of masked.matchAll(/\b(test|it|describe)((?:\.[A-Za-z_$][\w$]*)*)\.(skip|only|todo)\b/g)) {
@@ -353,15 +463,27 @@ export function analyzeTestSource(relativePath: string, source: string): SourceA
   }
   for (const block of blocks) {
     const label = `${relativePath}:${block.line} ${block.kind}(${JSON.stringify(block.title)})`
+    const 有条件修饰符 = block.modifiers.filter((modifier) => CONDITIONAL_MODIFIERS.has(modifier))
     for (const modifier of block.modifiers) {
       if (FORBIDDEN_MODIFIERS.has(modifier)) problems.push(`${label} 使用禁止修饰符 .${modifier}`)
+    }
+    if (有条件修饰符.length > 0) {
+      const 属于029 =
+        block.kind === "describe"
+          ? true
+          : /\bFR-\d{3}\b/.test(block.title) || block.ancestors.some((title) => title.trimStart().startsWith("029 "))
+      if (属于029) {
+        for (const modifier of 有条件修饰符) problems.push(`${label} 使用禁止的条件修饰符 .${modifier}`)
+      }
     }
     if (block.kind !== "test") continue
     // 共享测试文件里的 028 describe 整组不属于 029 自有覆盖（其 FR-017/FR-018 编号含义与 029 不同）。
     if (isUnderIgnoredDescribe(block)) continue
     if (block.title.trim() === "") problems.push(`${label} 标题为空`)
     if (!block.hasBody) problems.push(`${label} 回调体为空（占位用例）`)
-    if (!block.hasAssert) problems.push(`${label} 回调体内没有 expect/assert（空转用例）`)
+    const astReachable = reachable.get(block.line)
+    const hasAssert = astReachable === undefined ? block.hasAssert : astReachable
+    if (!hasAssert) problems.push(`${label} 回调体内没有 expect/assert（空转/死分支用例）`)
     for (const hit of block.title.matchAll(/\bFR-(\d{3})\b/g)) {
       frs.add(`FR-${hit[1]}`)
     }
@@ -407,7 +529,8 @@ describe("029 T018 · FR 覆盖审计", () => {
     if (problems.length > 0) {
       throw new Error(`029 自有测试存在 TDD 完整性问题（共 ${problems.length} 条）：\n${problems.join("\n")}`)
     }
-    expect(files.length).toBeGreaterThanOrEqual(25)
+    // 文件集合必须与显式登记清单精确一致：新增/删除 029 测试文件时审计门必红，不能靠 >= 数字放行。
+    expect(files).toEqual([...OWNED_TEST_FILES].sort())
     const covered = new Set<string>()
     for (const [fr, paths] of coverage.entries()) {
       if (paths.length > 0) covered.add(fr)
@@ -487,6 +610,26 @@ describe("029 T018 · FR 覆盖审计", () => {
       })
     `
     expect(analyzeTestSource("x.test.ts", withRegexAndTemplate).problems).toEqual([])
+
+    // I-5：断言藏在「定义了但没调用」的嵌套函数或 `if (false)` 死分支里，不算真实覆盖。
+    const deadAssertions = `
+      test("FR-008 嵌套未调用", () => {
+        const fake = () => { expect(1).toBe(1) }
+        void fake
+      })
+      test("FR-008 死分支", () => {
+        if (false) { expect(1).toBe(1) }
+      })
+    `
+    const deadAnalysis = analyzeTestSource("x.test.ts", deadAssertions)
+    expect(deadAnalysis.problems.filter((item) => item.includes("没有 expect/assert")).length).toBe(2)
+
+    const invokedCallback = `
+      test("FR-008 回调可达", () => {
+        ;[1, 2].forEach((value) => { expect(value).toBeGreaterThan(0) })
+      })
+    `
+    expect(analyzeTestSource("x.test.ts", invokedCallback).problems).toEqual([])
   })
 
   test("FR-001/fix wave2 skip / only / todo（test/it/describe）一律拒绝；describe 标题不计入 FR 覆盖", () => {
@@ -513,8 +656,27 @@ describe("029 T018 · FR 覆盖审计", () => {
         expect(1).toBe(1)
       })
     `
-    expect(analyzeTestSource("x.test.ts", conditional).problems).toEqual([])
-    expect(analyzeTestSource("x.test.ts", conditional).frs).toEqual(["FR-007"])
+    // FR 覆盖用例禁止条件跳过（I-5）：条件跳过会让「标题在、实际没跑」冒充已覆盖。
+    const conditionalAnalysis = analyzeTestSource("x.test.ts", conditional)
+    expect(conditionalAnalysis.problems.some((item) => item.includes("skipIf"))).toBe(true)
+    expect(conditionalAnalysis.frs).toEqual(["FR-007"])
+
+    const describeConditional = `
+      describe.skipIf(process.platform !== "linux")("029 T999 · 条件组（FR-008）", () => {
+        test("FR-008 条件组内用例", () => { expect(1).toBe(1) })
+      })
+    `
+    expect(analyzeTestSource("x.test.ts", describeConditional).problems.some((item) => item.includes("skipIf"))).toBe(
+      true,
+    )
+
+    // 既有非 FR 的平台条件用例（例如 storage.test.ts 的跨卷 skipIf）不属于 029 覆盖，不误伤。
+    const existingNonFr = `
+      test.skipIf(process.platform === "win32")("跨卷平台条件", () => {
+        expect(1).toBe(1)
+      })
+    `
+    expect(analyzeTestSource("x.test.ts", existingNonFr).problems).toEqual([])
   })
 
   test("FR-017 028 共享 describe 内的旧 FR-017/FR-018 不计入 029 覆盖，029 describe 照常计入", () => {

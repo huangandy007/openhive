@@ -48,8 +48,9 @@ cd packages/opencode && timeout 300 bun run typecheck
 
 1. `POST /openhive/assets/draft` `type=site_skill`：
    - 合法站内目录 → 200，生成 `site_skill` 草稿（`site_id` 写入，无项目 skill 链接）；
-   - 非法 frontmatter/缺字段/非法 id/超 64KiB → 400，且资产表/草稿目录零新增；
-   - 路径越界/符号链接越界 → 403；普通 skill 保留名检查不误伤站点技能。
+   - 非法 frontmatter/缺字段/非法 id/`entry_urls` 非 http/https/超 64KiB → 400，且资产表/草稿目录零新增；
+   - 路径越界/符号链接越界/源目录树任意符号链接 → 403；`skillPath="."` → 400 `site_skill_invalid`；无 `SKILL.md` → 400；
+   - 普通 skill 保留名检查不误伤站点技能；普通 skill 源目录内项目合法符号链接仍可入库（FR-010/FR-024 回归）。
 2. `POST /openhive/assets/:id/submit`：
    - 合法 → `in_review`；非法/缺 gate → 400 `site_skill_invalid`；冲突 → 409 `site_id_conflict`；迭代改 id → 400 `site_id_immutable`。
 3. `POST /openhive/governance/assets/:id/transition`：
@@ -86,6 +87,18 @@ cd packages/app && timeout 300 bun run typecheck
 
 - MVP：现有项目技能提交对话框增加站点技能入口/类型选项，可录入/提交 `type=site_skill` 草稿；普通 skill 提交路径回归不变；普通 AI 资产中心不出现站点技能类型入口/卡片。
 - M2（治理台）：资产列表出现「站点技能」标签与筛选；详情展示 id/name/入口/指纹/认证信号/禁止项/写映射与正文预览；审核/发布动作按角色可用；发布冲突提示正确。
+
+### 4.1 FR 覆盖审计与作者提交重试
+
+```bash
+cd packages/opencode && timeout 120 bun test test/browser-automation/site-skill-coverage.test.ts
+cd packages/app && timeout 180 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts ./src/project/capability-submit-dialog.test.tsx
+```
+
+- 覆盖审计检查 FR-001..FR-024 标题覆盖、测试文件清单精确一致、禁止 `.skip/.only/.todo` 与 FR 用例条件跳过（`skipIf` 等）、断言可达性（嵌套未调用函数/死分支里的 `expect` 不算）；
+- typecheck-only 契约测试 `packages/asset-service/src/site-skill-gate.test.ts` 不计入 FR 覆盖（行为由 opencode 真闸测试与 asset-service 行为用例覆盖）；
+- 作者提交弹窗在两段式第二段失败后保留弹窗并切「重试提交」，重试只调 submit 不重复建草稿；站点技能入口不允许切回普通技能；
+- MVP 作者 UI 边界：仅首次入库提交（含第二段失败重试）；驳回后作者修正项目源目录重新走提交入口建新草稿；站点技能迭代在 MVP 通过既有作者 HTTP 迭代端点操作，作者侧迭代界面与驳回草稿复用入口列 M2。
 
 ## 5. 真栈验收（M1/M2 收尾）
 

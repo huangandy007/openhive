@@ -83,7 +83,7 @@ import {
   MissingSourceDirectoryError,
   pendingDirectory,
 } from "@opencode-ai/asset-service/storage"
-import { readFile, stat } from "node:fs/promises"
+import { lstat, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { governanceGrants } from "@opencode-ai/auth/governance"
 import { workspaceRoot } from "@opencode-ai/auth/workspace"
@@ -434,7 +434,15 @@ async function 读取站点技能详情内容(root: string, asset: AssetMetadata
   for (const 目录 of 候选.directories) {
     const 文件 = join(目录, "SKILL.md")
     try {
-      const info = await stat(文件)
+      const info = await lstat(文件)
+      if (info.isSymbolicLink() || !info.isFile()) {
+        return {
+          ok: false,
+          reason: "unreadable",
+          message: `站点技能内容不可用：${asset.id}`,
+          cause: new Error("SKILL.md 不是普通文件"),
+        }
+      }
       if (info.size > SITE_SKILL_MAX_BYTES) {
         return { ok: false, reason: "invalid", message: SITE_SKILL_TOO_LARGE_MESSAGE }
       }

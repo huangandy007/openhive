@@ -141,6 +141,16 @@ function normalizeListField(data: Record<string, unknown>, field: (typeof LIST_F
   return values
 }
 
+/** 入口 URL 只允许 http/https：桥侧浏览与站点指纹匹配只对这两类 scheme 有意义。 */
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return url.protocol === "http:" || url.protocol === "https:"
+  } catch {
+    return false
+  }
+}
+
 /**
  * 解析并校验站点技能文件（大小上限 + frontmatter 固定 7 字段 + 自由正文）。
  * `expectedId` 给出时同时校验 `id` 与文件名一致。
@@ -206,6 +216,12 @@ export function parseSiteSkill(
     const normalized = normalizeListField(data, field)
     if (typeof normalized === "string") return failure("site_skill_invalid", normalized)
     lists[field] = normalized
+  }
+  // 029 FR-002：entry_urls 只接受 http/https 绝对 URL；其他列表字段保持现有规则（允许空数组）。
+  for (const entry of lists.entry_urls) {
+    if (!isHttpUrl(entry)) {
+      return failure("site_skill_invalid", `字段 entry_urls 的每一项必须是 http/https URL：${entry}`)
+    }
   }
 
   const skill: SiteSkillDocument = {
