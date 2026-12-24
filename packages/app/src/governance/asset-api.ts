@@ -29,7 +29,7 @@ export const ASSET_STATUSES = [
 ] as const
 export type AssetStatus = (typeof ASSET_STATUSES)[number]
 
-export const ASSET_TYPES = ["skill", "mcp", "knowledge_base"] as const
+export const ASSET_TYPES = ["skill", "mcp", "knowledge_base", "site_skill"] as const
 export type AssetType = (typeof ASSET_TYPES)[number]
 
 export const ASSET_VISIBILITIES = ["global", "department", "targeted", "personal"] as const
@@ -69,6 +69,7 @@ export const TYPE_LABELS: Record<AssetType, string> = {
   skill: "Skill",
   mcp: "MCP",
   knowledge_base: "知识库",
+  site_skill: "站点技能",
 }
 
 /** 服务端 `AssetMetadata` 中本页用到的那些列（其余列前端不猜、也不展示）。 */

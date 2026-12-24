@@ -10,7 +10,14 @@
 import { describe, expect, test } from "bun:test"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
-import { createAssetApi, GOVERNANCE_ACTIONS, type AssetRow, type GovernanceFetch } from "./asset-api"
+import {
+  ASSET_TYPES,
+  TYPE_LABELS,
+  createAssetApi,
+  GOVERNANCE_ACTIONS,
+  type AssetRow,
+  type GovernanceFetch,
+} from "./asset-api"
 
 function 替身(应答: (call: { input: string; init?: RequestInit }) => Response | Promise<Response>): {
   send: GovernanceFetch
@@ -89,6 +96,27 @@ describe("资产客户端 · 列表", () => {
     ]) {
       const out = await createAssetApi(替身(() => json(坏)).send).list()
       expect(out.kind).toBe("failed")
+    }
+  })
+})
+
+describe("资产客户端 · 站点技能类型（029 T014 / FR-001 / FR-019）", () => {
+  test("FR-001：ASSET_TYPES 含 site_skill，TYPE_LABELS 给「站点技能」", () => {
+    expect([...ASSET_TYPES]).toContain("site_skill")
+    expect(TYPE_LABELS.site_skill).toBe("站点技能")
+  })
+
+  test("FR-019：列表按 type=site_skill 筛选进查询串；回包里的 site_skill 行不被判坏", async () => {
+    const 站点 = 资产("ss1", { name: "警综系统", type: "site_skill" })
+    const { send, calls } = 替身(() => json({ assets: [站点] }))
+
+    const out = await createAssetApi(send).list({ status: "in_review", type: "site_skill" })
+
+    expect(calls[0]?.input).toBe("/openhive/governance/assets?status=in_review&type=site_skill")
+    expect(out.kind).toBe("ok")
+    if (out.kind === "ok") {
+      expect(out.value).toHaveLength(1)
+      expect(out.value[0]?.type).toBe("site_skill")
     }
   })
 })

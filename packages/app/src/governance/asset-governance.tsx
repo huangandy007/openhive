@@ -32,12 +32,14 @@ import { For, Show, createSignal, onMount, type JSX } from "solid-js"
 import { 格式化时间 } from "./account-manage"
 import {
   ASSET_STATUSES,
+  ASSET_TYPES,
   STATUS_LABELS,
   TYPE_LABELS,
   type AssetApi,
   type AssetReader,
   type AssetRow,
   type AssetStatus,
+  type AssetType,
   type CreateMcpDraftInput,
   type GovernanceAction,
 } from "./asset-api"
@@ -124,6 +126,9 @@ export function 可用动作(status: AssetStatus): readonly 动作[] {
 /** 下拉框的值是裸字符串；只有闭集里的才算状态，其余一律当「全部状态」。 */
 const 是状态 = (value: string): value is AssetStatus => ASSET_STATUSES.some((status) => status === value)
 
+/** 类型筛选同理：闭集外的值一律当「全部类型」。 */
+const 是类型 = (value: string): value is AssetType => ASSET_TYPES.some((type) => type === value)
+
 /** 确认框里的后果说明（不用「确定吗」）。 */
 const 动作说明: Record<GovernanceAction, string> = {
   approve_business: "通过后进入「待技术发布」，由系统管理员发布；这一步只审内容，不发版。",
@@ -153,6 +158,7 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
   const [错误, 设错误] = createSignal<string>()
   const [提示, 设提示] = createSignal<string>()
   const [筛选, 设筛选] = createSignal<"" | AssetStatus>("in_review")
+  const [类型筛选, 设类型筛选] = createSignal<"" | AssetType>("")
 
   /**
    * 批量改分类（需求 2）：勾了谁、改成哪一类、这条动作错了什么。
@@ -199,7 +205,11 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
     设加载(true)
     设错误(undefined)
     const 状态 = 筛选()
-    const out = await props.api.list(状态 === "" ? {} : { status: 状态 })
+    const 类型 = 类型筛选()
+    const out = await props.api.list({
+      ...(状态 === "" ? {} : { status: 状态 }),
+      ...(类型 === "" ? {} : { type: 类型 }),
+    })
     if (本次 !== 代次) return
     设加载(false)
     if (out.kind !== "ok") {
@@ -271,6 +281,8 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
     设新建开(false)
     // 新建的一定是草稿：直接切到草稿队列，管理员不必自己找。
     // 次序不能反：`换筛选` 会清掉提示，先设提示等于白设。
+    // 类型筛选也要清掉，否则停在「站点技能」时新建的 MCP 会被筛没。
+    设类型筛选("")
     换筛选("draft")
     设提示(`已新建 MCP 资产「${input.name}」`)
     await 读()
@@ -279,6 +291,12 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
 
   function 换筛选(value: string) {
     设筛选(是状态(value) ? value : "")
+    设提示(undefined)
+    void 读()
+  }
+
+  function 换类型筛选(value: string) {
+    设类型筛选(是类型(value) ? value : "")
     设提示(undefined)
     void 读()
   }
@@ -477,6 +495,18 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
             onChange={(event) => 换筛选(event.currentTarget.value)}
           >
             <For each={筛选选项}>{(项) => <option value={项.value}>{项.label}</option>}</For>
+          </select>
+        </label>
+        <label class="flex items-center gap-2 text-[13px] text-v2-text-text-muted">
+          类型
+          <select
+            data-slot="asset-filter-type"
+            class="h-8 rounded-lg border border-v2-border-border-muted bg-v2-background-bg-base px-2 text-[13px] text-v2-text-text-base"
+            value={类型筛选()}
+            onChange={(event) => 换类型筛选(event.currentTarget.value)}
+          >
+            <option value="">全部类型</option>
+            <For each={ASSET_TYPES}>{(type) => <option value={type}>{TYPE_LABELS[type]}</option>}</For>
           </select>
         </label>
         <Show when={行们()}>
