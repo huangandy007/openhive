@@ -182,20 +182,17 @@ async function loadCandidate(
     emitWarning(options.log, { code, assetId: row.assetId, siteId: row.siteId, message })
 
   if (row.siteId === null || !isValidSiteSkillId(row.siteId)) {
-    const message = `资产 site_id 缺失或不合法：${String(row.siteId)}`
-    warn("site_skill_asset_invalid", message)
-    return failure("site_skill_invalid", message)
+    warn("site_skill_asset_invalid", `资产 site_id 缺失或不合法：${String(row.siteId)}`)
+    return failure("site_skill_invalid", "站点技能资产记录不合法")
   }
   const siteId = row.siteId
   if (expectedSiteId !== null && siteId !== expectedSiteId) {
-    const message = `资产 site_id 与请求不一致：${siteId} ≠ ${expectedSiteId}`
-    warn("site_skill_asset_invalid", message)
-    return failure("site_skill_invalid", message)
+    warn("site_skill_asset_invalid", `资产 site_id 与请求不一致：${siteId} ≠ ${expectedSiteId}`)
+    return failure("site_skill_invalid", "站点技能资产记录不合法")
   }
   if (!isPublishVisibility(row.visibility)) {
-    const message = `资产可见范围不可发布到共享目录：${row.visibility}`
-    warn("site_skill_asset_invalid", message)
-    return failure("site_skill_invalid", message)
+    warn("site_skill_asset_invalid", `资产可见范围不可发布到共享目录：${row.visibility}`)
+    return failure("site_skill_invalid", "站点技能资产记录不合法")
   }
 
   let directory: string
@@ -207,9 +204,9 @@ async function loadCandidate(
       row.assetId,
     )
   } catch (error) {
-    const message = `构造发布目录失败：${errorMessage(error)}`
-    warn("site_skill_asset_invalid", message)
-    return failure("site_skill_invalid", message)
+    // 细节（含路径）只进告警日志；返回给 MCP 调用方的消息保持通用，不泄露内部落盘路径。
+    warn("site_skill_asset_invalid", `构造发布目录失败：${errorMessage(error)}`)
+    return failure("site_skill_invalid", `站点技能 ${siteId} 的发布目录不可用`)
   }
 
   let content: string
@@ -217,9 +214,12 @@ async function loadCandidate(
     content = await readFile(join(directory, "SKILL.md"), "utf8")
   } catch (error) {
     const missing = isMissingFsError(error)
-    const message = `读取发布文件 SKILL.md 失败：${errorMessage(error)}`
-    warn(missing ? "site_skill_file_missing" : "site_skill_file_unreadable", message)
-    return failure("site_skill_invalid", `站点技能 ${siteId} 的发布文件不可用：${message}`)
+    // 细节（含绝对路径 / ENOENT）只进告警日志；调用方只拿到不泄露磁盘结构的通用错误。
+    warn(
+      missing ? "site_skill_file_missing" : "site_skill_file_unreadable",
+      `读取发布文件 SKILL.md 失败：${errorMessage(error)}`,
+    )
+    return failure("site_skill_invalid", `站点技能 ${siteId} 的发布文件不可用`)
   }
 
   const parsed = parseSiteSkill(content, siteId)

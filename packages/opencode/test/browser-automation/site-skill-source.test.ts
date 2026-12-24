@@ -203,18 +203,26 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
     }
     await 建资产(root, 元数据({ id: "asset-dept-jz", siteId: "site-dept-jz", status: "published", visibility: "department", department: "经侦支队" }), 站点文档("site-dept-jz", "经侦站点"))
     await 建资产(root, 元数据({ id: "asset-dept-xz", siteId: "site-dept-xz", status: "published", visibility: "department", department: "刑侦支队" }), 站点文档("site-dept-xz", "刑侦站点"))
-    // 普通 skill：夹具故意把合法站点文档放到 site-skills 路径——缺 type 过滤就会漏进来。
+    // 普通 skill：夹具故意把合法站点文档放到 site-skills 路径，并绕过应用层校验回填
+    // 与内容一致的 site_id——缺 `type='site_skill'` 过滤时它就会入列（否则会因 site_id
+    // 为空被 loadCandidate 跳过，type 过滤就测不到）。
     await 建资产(
       root,
       {
         ...元数据({ id: "asset-skill", siteId: null, status: "published" }),
         type: "skill",
       },
-      站点文档("site-pub", "普通技能不应出现"),
+      站点文档("site-skill", "普通技能不应出现"),
     )
+    await 数据库().execute(sql`update auth.asset set site_id = 'site-skill' where id = 'asset-skill'`)
 
     // env 路径：资产根可由 OPENHIVE_ASSETS_ROOT 提供。
-    const source = createSiteSkillSource({ db: 数据库(), env: { OPENHIVE_ASSETS_ROOT: root } })
+    const 收集 = 收集告警()
+    const source = createSiteSkillSource({
+      db: 数据库(),
+      env: { OPENHIVE_ASSETS_ROOT: root },
+      log: 收集.log,
+    })
     const 同部门结果 = await source.listSystems(同部门)
     expect(同部门结果.ok).toBe(true)
     if (!同部门结果.ok) return
@@ -223,6 +231,7 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
       { id: "site-iterating", name: "迭代中旧版" },
       { id: "site-pub", name: "已发布站点" },
     ])
+    expect(收集.warnings).toEqual([])
 
     // 作者本人：草稿/审核中/待发布虽可读，仍必须被状态过滤挡掉；部门资产作者也可读。
     const 作者结果 = await source.listSystems(作者)
@@ -234,6 +243,7 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
       "site-iterating",
       "site-pub",
     ])
+    expect(收集.warnings).toEqual([])
 
     // 异部门看不到经侦部门资产（site-dept-jz），但能看到自己刑侦部门的站点与 global 项。
     const 异部门结果 = await source.listSystems(异部门)
@@ -591,14 +601,28 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
       收集.warnings.length = 0
       const 读取 = await source.getSiteSkill(同部门, badId)
       expect(读取.ok).toBe(false)
-      if (!读取.ok) expect(读取.code).toBe("site_skill_invalid")
+      if (!读取.ok) {
+        expect(读取.code).toBe("site_skill_invalid")
+        // 返回给调用方的消息不暴露发布根绝对路径 / 底层文件错误（细节只留在告警日志）。
+        expect(读取.message.includes(root)).toBe(false)
+        expect(读取.message.includes("SKILL.md")).toBe(false)
+        expect(读取.message.includes("ENOENT")).toBe(false)
+      }
       expect(收集.warnings.length).toBe(1)
       expect(收集.warnings[0]?.siteId).toBe(badId)
+      if (badId === "site-missing") {
+        // 告警日志仍保留可定位细节（路径 / 文件错误）。
+        expect(收集.warnings[0]?.message).toContain("SKILL.md")
+        expect(收集.warnings[0]?.message).toContain(root)
+      }
 
       收集.warnings.length = 0
       const 加载 = await source.loadSiteSkillDocument(同部门, badId)
       expect(加载.ok).toBe(false)
-      if (!加载.ok) expect(加载.code).toBe("site_skill_invalid")
+      if (!加载.ok) {
+        expect(加载.code).toBe("site_skill_invalid")
+        expect(加载.message.includes(root)).toBe(false)
+      }
       expect(收集.warnings.length).toBe(1)
     }
 
@@ -606,5 +630,47 @@ describe("029 T009 · 站点技能资产来源（SiteSkillSource）", () => {
     const 再次列表 = await source.listSystems(同部门)
     expect(再次列表.ok).toBe(true)
     if (再次列表.ok) expect(再次列表.systems.map((item) => item.id)).toEqual(["site-good"])
+  })
+
+  test("FR-017：资产记录本身的 site_id / visibility 不合法时告警隔离（防御分支）", async () => {
+    const root = 资产根()
+    await 建资产(root, 元数据({ id: "asset-row-good", siteId: "site-row-good", status: "published" }), 站点文档("site-row-good", "正常站点"))
+    // site_id 不符合 [a-z0-9_-]+（应用层 metadata 校验只要求非空，不校验字符集）。
+    await 建资产(root, 元数据({ id: "asset-bad-site", siteId: "Bad Site", status: "published" }))
+    // 站点技能不可发布 personal；直接种库（绕过发布入口）模拟历史脏数据。
+    await 建资产(
+      root,
+      元数据({ id: "asset-personal", siteId: "site-personal", status: "published", visibility: "personal", department: "" }),
+    )
+    // site_id 为 NULL 的脏行：先按合法元数据插入，再绕过应用层改成 NULL。
+    await 建资产(root, 元数据({ id: "asset-null-site", siteId: "site-will-null", status: "published" }))
+    await 数据库().execute(sql`update auth.asset set site_id = null where id = 'asset-null-site'`)
+
+    const 收集 = 收集告警()
+    const source = 来源(root, 收集.log)
+    const 列表 = await source.listSystems(作者)
+    expect(列表.ok).toBe(true)
+    if (列表.ok) expect(列表.systems).toEqual([{ id: "site-row-good", name: "正常站点" }])
+    expect(
+      收集.warnings
+        .map((w) => [w.assetId, w.siteId, w.code] as const)
+        .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+    ).toEqual([
+      ["asset-bad-site", "Bad Site", "site_skill_asset_invalid"],
+      ["asset-null-site", null, "site_skill_asset_invalid"],
+      ["asset-personal", "site-personal", "site_skill_asset_invalid"],
+    ])
+
+    // personal 脏行对作者可读（owner 分支），读取按记录不合法隔离，且不把内部可见范围回给调用方。
+    const 个人读取 = await source.getSiteSkill(作者, "site-personal")
+    expect(个人读取.ok).toBe(false)
+    if (!个人读取.ok) {
+      expect(个人读取.code).toBe("site_skill_invalid")
+      expect(个人读取.message).toBe("站点技能资产记录不合法")
+    }
+    // 好站点不受影响。
+    const 好读取 = await source.getSiteSkill(作者, "site-row-good")
+    expect(好读取.ok).toBe(true)
+    if (好读取.ok) expect(好读取.content).toBe(站点文档("site-row-good", "正常站点"))
   })
 })
