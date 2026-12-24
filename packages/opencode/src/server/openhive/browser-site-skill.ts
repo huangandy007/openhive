@@ -6,6 +6,7 @@
  * - `<id>` 只允许 `[a-z0-9_-]`，拒绝空值、路径穿越、绝对路径与符号链接越界；
  * - 校验固定 YAML frontmatter 字段（`id/name/entry_urls/page_fingerprint/auth_signals/forbidden/writes`），
  *   正文自由，原样返回（不裁剪、不改写）；
+ * - 单一大小上限 `SITE_SKILL_MAX_BYTES`（64KiB，029 FR-004），在 `parseSiteSkill` 唯一入口按 UTF-8 字节校验；
  * - `listSystems` 列出目录内可用系统（仅 `{ id, name }`；缺失目录 fail-safe 为空列表）；
  * - 全部失败以结构化 `{ ok: false, code, message }` 返回，不抛未捕获异常（缺文件/非法输入/格式损坏）。
  *
@@ -19,6 +20,9 @@ import { systemSkillsRoot } from "@/personal-memory/constants"
 
 /** 站点系统 id 合法字符集（data-model §4）：仅小写字母、数字、下划线和连字符。 */
 export const SITE_SKILL_ID_PATTERN = /^[a-z0-9_-]+$/
+
+/** 站点技能文件单一大小上限（FR-004 / data-model §1.2）：草稿、提交、发布、迭代共用。 */
+export const SITE_SKILL_MAX_BYTES = 64 * 1024
 
 /** 站点技能 frontmatter 固定字段（data-model §4，顺序即校验顺序）。 */
 export const SITE_SKILL_FIELDS = [
@@ -132,13 +136,24 @@ function normalizeListField(data: Record<string, unknown>, field: (typeof LIST_F
 }
 
 /**
- * 解析并校验站点技能文件（frontmatter 固定 7 字段 + 自由正文）。
+ * 解析并校验站点技能文件（大小上限 + frontmatter 固定 7 字段 + 自由正文）。
  * `expectedId` 给出时同时校验 `id` 与文件名一致。
+ *
+ * 大小上限（FR-004）放在唯一校验入口：草稿/提交/发布闸通过 `SiteSkillGate` 调用它，
+ * legacy 读取也经由它，因此各条链路对「超 64KiB」的判定只有这一份。
  */
 export function parseSiteSkill(
   content: string,
   expectedId?: string,
 ): SiteSkillResult<{ readonly skill: SiteSkillDocument; readonly body: string }> {
+  const bytes = Buffer.byteLength(content, "utf8")
+  if (bytes > SITE_SKILL_MAX_BYTES) {
+    return failure(
+      "site_skill_invalid",
+      `站点技能内容超过大小上限：${bytes} 字节（上限 ${SITE_SKILL_MAX_BYTES} 字节）`,
+    )
+  }
+
   let parsed: ReturnType<typeof matter>
   try {
     parsed = matter(content)

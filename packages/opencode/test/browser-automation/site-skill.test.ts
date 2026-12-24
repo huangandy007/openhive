@@ -9,9 +9,11 @@ import { createBrowserMcpServer } from "@/server/openhive/browser-mcp-server"
 import { BrowserHub } from "@/server/openhive/browser-relay"
 import {
   SITE_SKILL_FIELDS,
+  SITE_SKILL_MAX_BYTES,
   getSiteSkill,
   isValidSiteSkillId,
   listSystems,
+  loadSiteSkillDocument,
   parseSiteSkill,
   siteSkillsDir,
 } from "@/server/openhive/browser-site-skill"
@@ -320,6 +322,109 @@ describe("028 T013 · 站点技能安全读取（FR-017）", () => {
     expect(parsed.skill.entry_urls).toEqual(["https://parsed.example/"])
     expect(parsed.skill.auth_signals).toEqual([])
     expect(parsed.body).toContain("任意正文，原样保留。")
+  })
+})
+
+function siteContentOfBytes(id: string, name: string, bytes: number): string {
+  const base = siteContent(id, name, "")
+  const padding = bytes - Buffer.byteLength(base, "utf8")
+  if (padding < 0) throw new Error(`基准内容已超过目标字节数：${bytes}`)
+  return base + "a".repeat(padding)
+}
+
+describe("029 T003 · 站点技能大小上限与唯一校验规则（FR-002 / FR-004）", () => {
+  test("FR-002/FR-004 上限内非法 frontmatter 仍由 parseSiteSkill 拒绝，超 64KiB 一律拒绝", () => {
+    const unknownField = siteContent("bad-frontmatter", "非法", "正文").replace(
+      "writes:",
+      "extra: 多余\nwrites:",
+    )
+    const rejectedUnknown = parseSiteSkill(unknownField, "bad-frontmatter")
+    expect(rejectedUnknown.ok).toBe(false)
+    if (!rejectedUnknown.ok) {
+      expect(rejectedUnknown.code).toBe("site_skill_invalid")
+      expect(rejectedUnknown.message).toContain("未知字段")
+    }
+
+    const missingField = siteContent("missing-field", "缺字段", "正文").replace("forbidden:\n  - 删除按钮\n", "")
+    const rejectedMissing = parseSiteSkill(missingField, "missing-field")
+    expect(rejectedMissing.ok).toBe(false)
+    if (!rejectedMissing.ok) {
+      expect(rejectedMissing.code).toBe("site_skill_invalid")
+      expect(rejectedMissing.message).toContain("缺少字段")
+    }
+
+    const badId = siteContent("合法id", "非法 id", "正文")
+    const rejectedId = parseSiteSkill(badId)
+    expect(rejectedId.ok).toBe(false)
+    if (!rejectedId.ok) {
+      expect(rejectedId.code).toBe("site_skill_invalid")
+    }
+
+    const over = siteContentOfBytes("too-big-frontmatter", "超限系统", SITE_SKILL_MAX_BYTES + 1)
+    const rejectedOver = parseSiteSkill(over, "too-big-frontmatter")
+    expect(rejectedOver.ok).toBe(false)
+    if (!rejectedOver.ok) {
+      expect(rejectedOver.code).toBe("site_skill_invalid")
+      expect(rejectedOver.message).toContain("大小上限")
+    }
+  })
+
+  test("FR-004 上限常量为 64KiB：恰好 64KiB 接受，多 1 字节拒绝", () => {
+    expect(SITE_SKILL_MAX_BYTES).toBe(64 * 1024)
+
+    const exact = siteContentOfBytes("limit-exact", "边界系统", SITE_SKILL_MAX_BYTES)
+    expect(Buffer.byteLength(exact, "utf8")).toBe(SITE_SKILL_MAX_BYTES)
+    const accepted = parseSiteSkill(exact, "limit-exact")
+    expect(accepted.ok).toBe(true)
+    if (accepted.ok) expect(accepted.skill.id).toBe("limit-exact")
+
+    const over = siteContentOfBytes("limit-over", "边界系统", SITE_SKILL_MAX_BYTES + 1)
+    expect(Buffer.byteLength(over, "utf8")).toBe(SITE_SKILL_MAX_BYTES + 1)
+    const rejected = parseSiteSkill(over, "limit-over")
+    expect(rejected.ok).toBe(false)
+    if (!rejected.ok) {
+      expect(rejected.code).toBe("site_skill_invalid")
+      expect(rejected.message).toContain("大小上限")
+    }
+  })
+
+  test("FR-004 上限按 UTF-8 字节而非字符数：中文正文超限但字符数未超也必须拒绝", () => {
+    const base = siteContent("multi-byte", "多字节系统", "")
+    const baseBytes = Buffer.byteLength(base, "utf8")
+    const content = base + "中".repeat(Math.ceil((SITE_SKILL_MAX_BYTES - baseBytes + 2) / 3))
+    expect(content.length).toBeLessThan(SITE_SKILL_MAX_BYTES)
+    expect(Buffer.byteLength(content, "utf8")).toBeGreaterThan(SITE_SKILL_MAX_BYTES)
+
+    const parsed = parseSiteSkill(content, "multi-byte")
+    expect(parsed.ok).toBe(false)
+    if (!parsed.ok) {
+      expect(parsed.code).toBe("site_skill_invalid")
+      expect(parsed.message).toContain("大小上限")
+    }
+  })
+
+  test("FR-004 读取链路统一受上限约束：getSiteSkill / loadSiteSkillDocument / listSystems", () => {
+    const root = makeRoot({
+      "within.md": siteContentOfBytes("within", "上限内系统", SITE_SKILL_MAX_BYTES),
+      "over.md": siteContentOfBytes("over", "超限系统", SITE_SKILL_MAX_BYTES + 1),
+    })
+    const env = envFor(root)
+
+    expect(getSiteSkill("within", env).ok).toBe(true)
+    const overGet = getSiteSkill("over", env)
+    expect(overGet.ok).toBe(false)
+    if (!overGet.ok) {
+      expect(overGet.code).toBe("site_skill_invalid")
+      expect(overGet.message).toContain("大小上限")
+    }
+
+    const overDocument = loadSiteSkillDocument("over", env)
+    expect(overDocument.ok).toBe(false)
+    if (!overDocument.ok) expect(overDocument.code).toBe("site_skill_invalid")
+
+    const listed = listSystems(env)
+    expect(listed.ok).toBe(true)
+    if (listed.ok) expect(listed.systems.map((item) => item.id)).toEqual(["within"])
   })
 })
 
