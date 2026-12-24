@@ -35,6 +35,8 @@ curl -s --max-time 3 http://127.0.0.1:8765/healthz   # GoNavi
 - **要测语音**，真栈必须**从一开始**带 `OPENHIVE_VOICE_ENABLED=1` 与 `REAL_STACK_STT_PORT=8002` 起
   （见下方「语音联调变体」）。栈已经在跑时这两个变量加不进去，只能重启栈，或临时开 3012 前门
   （见 `../启动_stt-server.md` 第八节）。
+- **要测浏览器自动化（本机助手）**，真栈必须带 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 起（已含在「本机唯一启动命令」里）；
+  漏了不会报错，只是 `/openhive/browser-automation/status` 返回 `enabled:false`、前端按设计隐藏入口。
 - **不要重复启动**：3010/4711 有残留先按「改代码怎么生效」里的端口检查杀掉；8765 由计划任务常驻，
   不要再手工跑 `start-gonavi-mcp.cmd`。
 
@@ -61,16 +63,18 @@ cd packages/app
 REAL_STACK_STATE_DIR="D:/openhive-stack-state" \
 OPENHIVE_ASSETS_ROOT="D:/assets" \
 REAL_STACK_DB=remote \
+OPENHIVE_BROWSER_AUTOMATION_ENABLED=1 \
 bun e2e/real-stack/stack.ts
 ```
 
-三个变量各自防一种「悄悄跑偏」，**漏一个都不会报错**，只是落到了别处：
+四个变量各自防一种「悄悄跑偏」，**漏一个都不会报错**，只是落到了别处或静默关掉功能：
 
 | 变量 | 漏了会怎样 | 取值理由 |
 |---|---|---|
 | `REAL_STACK_DB=remote` | 静默回退到本地 PGlite，页面照开，库不是你以为了那个 | 本机固定连远端 `openhive_dev`（2026-10-26 定规） |
 | `REAL_STACK_STATE_DIR` | 用 `mkdtempSync` 临时目录，**一停栈沙箱/工作区全没** | 固定 `D:\openhive-stack-state`：`%TEMP%` 下那份曾被 C 盘清理删掉过一次 |
 | `OPENHIVE_ASSETS_ROOT` | 回落到 `/assets`，在 Windows 上解析成**当前盘符根**（现在恰好也是 `D:\assets`） | 显式钉死，免得哪天 cwd 换盘就指向别处、AI 资产「凭空消失」 |
+| `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` | 后端 `/openhive/browser-automation/status` 返回 `enabled:false`，前端**按设计隐藏**浏览器助手入口 / 引导卡（默认关闭，fail-closed），本机助手中继也不启动 | 本地验收浏览器自动化（028 本机助手）必须开；仅精确 `"1"` 生效，未设或其他值都等于关闭 |
 
 ### 语音联调变体（要测语音转文字时用这一条）
 
@@ -81,6 +85,7 @@ cd packages/app
 REAL_STACK_STATE_DIR="D:/openhive-stack-state" \
 OPENHIVE_ASSETS_ROOT="D:/assets" \
 REAL_STACK_DB=remote \
+OPENHIVE_BROWSER_AUTOMATION_ENABLED=1 \
 OPENHIVE_VOICE_ENABLED=1 \
 REAL_STACK_STT_PORT=8002 \
 bun e2e/real-stack/stack.ts
@@ -94,6 +99,21 @@ bun e2e/real-stack/stack.ts
 - 前提：8002 已 `readyz`（启动方法见 `../启动_stt-server.md`）；stt-server 与栈谁先起都行，但**栈必须带变量起**。
 - 不设 `REAL_STACK_STT_PORT` 时行为与原来完全一致，真栈不依赖 stt-server 是否在跑。
 - 栈已经在跑且没带变量 ⇒ 只能重启栈，或临时开 3012 前门（`../启动_stt-server.md` 第八节）。
+- 这组语音变量与 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 互不影响，可同时带。
+
+### 浏览器自动化（本机助手）开关
+
+浏览器自动化（028 本机助手）的功能总开关是 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1`，**默认关闭（fail-closed）**：
+未设或不是精确 `"1"` 都当关闭（`packages/auth/src/browser-automation.ts` 的 `browserAutomationEnabled()`）。
+
+- 关闭时：后端 `GET /openhive/browser-automation/status` 返回 `{"enabled":false,"state":"unpaired"}`，
+  本机助手中继不启动、配对等接口返回「功能关闭」；前端收到 `enabled:false` 后**按设计隐藏**浏览器助手入口与引导卡（FR-024）。
+- 开启时：同一接口返回 `{"enabled":true,"state":"unpaired"|"pairing"|"offline"|"ready",...}`，再在界面里配对本机助手并恢复连接。
+- 开关每请求现读 `process.env`，但**内核没有 watch** ⇒ 栈已经在跑时变量加不进去，**只能带变量重启整栈**。
+- 起栈后核对（需先登录拿 cookie）：`GET /openhive/browser-automation/status` 的 `enabled` 应为 `true`；
+  返回 `enabled:false` 就说明起栈漏了这个变量。
+
+
 
 **起栈后核对** `STACK_READY` 那行：
 
@@ -330,6 +350,7 @@ D:\project\study\openhive\tools\sysmon\sysmon.cmd stop
 | **重启后项目 / 会话全没了** | 漏了 `REAL_STACK_STATE_DIR` ⇒ 起在了 `mkdtempSync` 临时沙箱 | 按「本机唯一启动命令」重起；临时沙箱一停就删，**找不回** |
 | 资产中心有记录，但点开 / 启用全失败 | `OPENHIVE_ASSETS_ROOT` 没设或指错 | 应为 `D:\assets`；核对目录里有 `global\` `draft\` `pending\` 三兄弟 |
 | 数据面一片 401 | 是不是跨源了 | 确认浏览器开的是 **:3010 前门**，不是 Vite :3000 |
+| 浏览器助手按钮 / 引导卡不出现，`/openhive/browser-automation/status` 返回 `enabled:false` | 起栈时漏了 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1`（默认关闭，fail-closed） | 带该变量重启整栈（见「本机唯一启动命令」），再配对本机助手并恢复连接 |
 | 停在登录页，但接口看着正常 | `auth.user.status` 不是 1 | `serve.ts` 已显式种 `status=1`；自己改种子时别漏 |
 | 点击被 `aria-modal` 截获 | `must_change_pw` 是 1（强制改密） | `serve.ts` 已显式种 `0`；自己改种子时别漏 |
 | 输对口令仍报「账号或密码错误」 | `password_hash` 种的是占位符 | 必须种**真哈希**（`hashPassword`），否则 `Bun.password.verify` 把异常吞成「密码不匹配」 |
