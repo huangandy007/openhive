@@ -735,6 +735,29 @@ describe("029 · 治理台站点技能详情（T015 / FR-019）", () => {
       expect((yield* json(SiteSkillDetailResponse, 迭代)).body).toContain("# 线上旧版")
     }))
 
+  it.live("FR-019：iterating 且 pending/ 新版本与发布目录旧版本并存 ⇒ 详情优先返回 pending 新正文", () =>
+    Effect.gen(function* () {
+      const id = "asset-gov-site-detail-iterating-pending"
+      const siteId = "site-detail-iterating-pending"
+      const 新文档 = 站点技能文档(siteId, "迭代新版", "# 待发布新版本\n")
+      const 旧文档 = 站点技能文档(siteId, "迭代旧版", "# 线上旧版本\n")
+      yield* Effect.promise(async () => {
+        await insertAsset(
+          pg!.db,
+          资产({ id, name: "迭代优先站点", status: "iterating", siteId, publishedAt: 2_000 }),
+        )
+        写技能文件(join(ASSETS_ROOT, "pending", id), 新文档)
+        写技能文件(join(ASSETS_ROOT, "global", "site-skills", id), 旧文档)
+      })
+
+      const 详情 = yield* get(EXPERT, detailUrl(id))
+      expect(详情.status).toBe(200)
+      const 体 = yield* json(SiteSkillDetailResponse, 详情)
+      expect(体.name).toBe("迭代新版")
+      expect(体.body).toContain("# 待发布新版本")
+      expect(体.body).not.toContain("# 线上旧版本")
+    }))
+
   it.live("FR-019：详情只读走治理 read 权限；未登录 401 / 无权限 403 / 非站点技能 400 / 不存在 404", () =>
     Effect.gen(function* () {
       const id = "asset-gov-site-detail-auth"

@@ -303,12 +303,14 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
   function 换筛选(value: string) {
     设筛选(是状态(value) ? value : "")
     设提示(undefined)
+    关详情()
     void 读()
   }
 
   function 换类型筛选(value: string) {
     设类型筛选(是类型(value) ? value : "")
     设提示(undefined)
+    关详情()
     void 读()
   }
 
@@ -444,6 +446,7 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
       return
     }
     设提示(`已提交审核「${row.name}」`)
+    关详情()
     await 读()
   }
 
@@ -493,6 +496,7 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
     }
 
     设确认(undefined)
+    关详情()
     const 名 = out.value.asset.name
     设提示(
       out.value.notice === undefined
@@ -825,7 +829,7 @@ export function AssetGovernance(props: AssetGovernanceProps): JSX.Element {
                                 )
                               }}
                             </For>
-                            <Show when={可用动作(row.status).length === 0 && !可提交审核(row)}>
+                            <Show when={可用动作(row.status).length === 0 && !可提交审核(row) && row.type !== "site_skill"}>
                               <span data-slot="asset-no-action" class="text-[12px] text-v2-text-text-muted">
                                 无可执行动作
                               </span>

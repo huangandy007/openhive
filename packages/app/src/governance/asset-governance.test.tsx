@@ -461,10 +461,12 @@ describe("资产治理页 · 站点技能详情与冲突提示（029 T015 / FR-0
       资产("r3", { type: "site_skill", status: "iterating", iterationSubmitted: true }),
       资产("r4", { type: "site_skill", status: "published" }),
       资产("r5", { type: "site_skill", status: "offline" }),
+      资产("r6", { type: "site_skill", status: "draft" }),
+      资产("r7", { type: "site_skill", status: "archived" }),
     ]
     const { api } = 假后端(async () => ({ kind: "ok", value: 行集合 }))
     挂上(api)
-    await 等到(() => document.querySelectorAll("[data-slot='asset-row']").length === 5)
+    await 等到(() => document.querySelectorAll("[data-slot='asset-row']").length === 7)
 
     const 有动作 = (id: string, action: GovernanceAction) =>
       有(`[data-slot='asset-row'][data-id='${id}'] [data-slot='asset-action-${action}']`) !== null
@@ -477,6 +479,12 @@ describe("资产治理页 · 站点技能详情与冲突提示（029 T015 / FR-0
     expect(有动作("r4", "archive")).toBe(true)
     expect(有动作("r5", "bring_online")).toBe(true)
     expect(有动作("r5", "archive")).toBe(true)
+
+    // 草稿 / 归档站点技能没有治理动作，但有「查看详情」：不能再画「无可执行动作」（两句话打架）。
+    for (const id of ["r6", "r7"]) {
+      expect(有(`[data-slot='asset-row'][data-id='${id}'] [data-slot='asset-site-skill-detail']`) !== null).toBe(true)
+      expect(有(`[data-slot='asset-row'][data-id='${id}'] [data-slot='asset-no-action']`) === null).toBe(true)
+    }
   })
 })
 

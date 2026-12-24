@@ -355,13 +355,13 @@ function handleSiteSkillDetail(request: HttpServerRequest.HttpServerRequest, dep
     if (!asset) return fail(NOT_FOUND, `资产不存在：${assetId}`)
     if (asset.type !== "site_skill") return fail(BAD_REQUEST, "该资产不是站点技能，无法预览站点技能详情")
     if (asset.siteId === null) {
-      return fail(CONFLICT, `站点技能资产缺少系统标识：${assetId}`, undefined, undefined, "site_skill_invalid")
+      return fail(BAD_REQUEST, `站点技能资产缺少系统标识：${assetId}`, undefined, undefined, "site_skill_invalid")
     }
 
     const 读取 = yield* Effect.promise(() => 读取站点技能详情内容(assetsRoot(process.env), asset))
     if (!读取.ok) {
       if (读取.reason === "unreadable") {
-        yield* Effect.logWarning("读取站点技能详情失败", { assetId, message: 读取.message })
+        yield* Effect.logWarning("读取站点技能详情失败", { assetId, message: 读取.message, cause: 读取.cause })
       }
       return fail(CONFLICT, 读取.message)
     }
@@ -384,19 +384,27 @@ function handleSiteSkillDetail(request: HttpServerRequest.HttpServerRequest, dep
   })
 }
 
-/** 详情预览的候选目录：草稿看副本，迭代中先看 pending、再回退当前发布目录，其余按 `assetLocation`。 */
-function 站点技能详情候选目录(root: string, asset: AssetMetadata): string[] {
-  if (asset.status === "draft") return [draftDirectory(root, asset.id)]
-  const 当前 = (() => {
-    try {
-      const directory = assetLocation(root, asset)
-      return directory === undefined ? [] : [directory]
-    } catch {
-      return []
+/**
+ * 详情预览的候选目录：草稿看副本，迭代中先看 pending、再回退当前发布目录，其余按 `assetLocation`。
+ * 目录计算失败（如非法路径段 / 个人资产无共享目录）把错误带回调用方记告警，不静默吞掉。
+ */
+function 站点技能详情候选目录(
+  root: string,
+  asset: AssetMetadata,
+):
+  | { readonly ok: true; readonly directories: readonly string[] }
+  | { readonly ok: false; readonly error: unknown } {
+  try {
+    if (asset.status === "draft") return { ok: true, directories: [draftDirectory(root, asset.id)] }
+    const 当前 = assetLocation(root, asset)
+    const 当前们 = 当前 === undefined ? [] : [当前]
+    if (asset.status === "iterating") {
+      return { ok: true, directories: [pendingDirectory(root, asset.id), ...当前们] }
     }
-  })()
-  if (asset.status === "iterating") return [pendingDirectory(root, asset.id), ...当前]
-  return 当前
+    return { ok: true, directories: 当前们 }
+  } catch (error) {
+    return { ok: false, error }
+  }
 }
 
 function 文件错误码(error: unknown): string | undefined {
@@ -405,24 +413,27 @@ function 文件错误码(error: unknown): string | undefined {
   return typeof code === "string" ? code : undefined
 }
 
-/** 读取站点技能 `SKILL.md`：缺失 ⇒ `missing`，其它 I/O 错 ⇒ `unreadable`（都不抛到 500）。 */
-async function 读取站点技能详情内容(
-  root: string,
-  asset: AssetMetadata,
-): Promise<
-  { readonly ok: true; readonly content: string } | { readonly ok: false; readonly reason: "missing" | "unreadable"; readonly message: string }
-> {
-  const 目录们 = 站点技能详情候选目录(root, asset)
-  if (目录们.length === 0) {
+type 详情读取结果 =
+  | { readonly ok: true; readonly content: string }
+  | { readonly ok: false; readonly reason: "missing"; readonly message: string }
+  | { readonly ok: false; readonly reason: "unreadable"; readonly message: string; readonly cause: unknown }
+
+/** 读取站点技能 `SKILL.md`：缺失 ⇒ `missing`，目录/读取错误 ⇒ `unreadable`（都不抛到 500）。 */
+async function 读取站点技能详情内容(root: string, asset: AssetMetadata): Promise<详情读取结果> {
+  const 候选 = 站点技能详情候选目录(root, asset)
+  if (!候选.ok) {
+    return { ok: false, reason: "unreadable", message: `站点技能内容目录不可用：${asset.id}`, cause: 候选.error }
+  }
+  if (候选.directories.length === 0) {
     return { ok: false, reason: "missing", message: `站点技能内容不存在：${asset.id}` }
   }
-  for (const 目录 of 目录们) {
+  for (const 目录 of 候选.directories) {
     try {
       return { ok: true, content: await readFile(join(目录, "SKILL.md"), "utf8") }
     } catch (error) {
       const code = 文件错误码(error)
       if (code === "ENOENT" || code === "ENOTDIR") continue
-      return { ok: false, reason: "unreadable", message: `读取站点技能内容失败：${asset.id}` }
+      return { ok: false, reason: "unreadable", message: `读取站点技能内容失败：${asset.id}`, cause: error }
     }
   }
   // 走到这里：所有候选目录都缺 SKILL.md。细节只回一句人话，不泄露内部路径。
