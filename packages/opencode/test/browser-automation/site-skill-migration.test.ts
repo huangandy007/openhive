@@ -3,9 +3,10 @@
  *
  * 用**仓库里的真实存量文件** `skills/browser-automation/sites/pilot-system.md` 走一遍
  * 现有 HTTP 资产流程（草稿 → 提交 → 业务审核 → 技术发布），再经运行时 resolver 核对：
- * 1. FR-023：发布前草稿 / 审核期仍由 legacy 旧文件兜底；技术发布后 `listSystems` /
- *    `getSiteSkill` / `loadSiteSkillDocument` 全部切到资产发布版本，内容与旧文件一致，
- *    且 `loadSiteSkillDocument` 的 5 字段就是 `_site_skill` 下发口径；
+ * 1. FR-023：发布前草稿 / 审核期 / 待发布期仍由 legacy 旧文件兜底；技术发布后 `listSystems` /
+ *    `getSiteSkill` / `loadSiteSkillDocument` 全部切到资产发布版本，内容与旧文件一致；
+ *    `loadSiteSkillDocument` 返回 7 字段（`id` / `name` + 5 个列表字段），其中 5 个列表字段
+ *    即 `_site_skill` 下发子集（派发接线由 `site-skill-mcp-wiring.test.ts` 覆盖）；
  * 2. FR-023：站点技能草稿不建普通项目 skill 链接，发布落 `global/site-skills/<assetId>`；
  * 3. FR-022：同 id 资产与旧文件并存时资产优先并记冲突告警（旧文件改版也不影响资产）；
  *    移除旧文件并关闭 `OPENHIVE_SITE_SKILL_LEGACY_FILES=0` 后仍只读资产版本；
@@ -16,7 +17,7 @@
  * `docs/superpowers/specs/029-site-skill-asset/quickstart.md` §5 与 T016 报告。
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -39,6 +40,7 @@ import {
 import { testEffect } from "../lib/effect"
 
 const it = testEffect(Layer.empty)
+setDefaultTimeout(60_000)
 const SECRET = "m1i2g3r4a5t6e7s8i9t0e1a2s3s4e5t6"
 
 const 管理员: TokenSubject = { id: "u-mig-admin", policeNo: "980001", name: "迁移管理员", isAdmin: true }
@@ -90,6 +92,9 @@ afterAll(() => {
   try {
     rmSync(数据根, { recursive: true, force: true })
   } catch {} // Windows 上 SQLite 句柄可能仍被持有，清理失败不该变成测试失败
+})
+afterAll(async () => {
+  await pg?.stop()
 })
 
 let pg: Awaited<ReturnType<typeof startProductionDb>> | undefined
@@ -212,41 +217,37 @@ function 准备导入源(): string {
 /** 走真实 HTTP 资产流程：草稿 → 提交 → 业务审核 → 技术发布（global）。 */
 function 导入发布(skillPath: string) {
   return Effect.gen(function* () {
-    const 草稿 = yield* 读json(
-      草稿回包,
-      yield* postJson(管理员, "/openhive/assets/draft", {
-        type: "site_skill",
-        projectId: 管理项目,
-        skillPath,
-        name: "试点业务系统（脱敏示例）",
-        description: "029 T016 存量迁移导入",
-        category: "intelligence",
-        visibility: "global",
-      }),
-    )
+    const 草稿响应 = yield* postJson(管理员, "/openhive/assets/draft", {
+      type: "site_skill",
+      projectId: 管理项目,
+      skillPath,
+      name: "试点业务系统（脱敏示例）",
+      description: "029 T016 存量迁移导入",
+      category: "intelligence",
+      visibility: "global",
+    })
+    expect(草稿响应.status).toBe(200)
+    const 草稿 = yield* 读json(草稿回包, 草稿响应)
     expect(草稿.status).toBe("draft")
 
-    const 提交 = yield* 读json(
-      提交回包,
-      yield* 发(管理员, `/openhive/assets/${草稿.assetId}/submit`, { method: "POST" }),
-    )
+    const 提交响应 = yield* 发(管理员, `/openhive/assets/${草稿.assetId}/submit`, { method: "POST" })
+    expect(提交响应.status).toBe(200)
+    const 提交 = yield* 读json(提交回包, 提交响应)
     expect(提交.status).toBe("in_review")
 
-    const 审核 = yield* 读json(
-      流转回包,
-      yield* postJson(业务专家, `/openhive/governance/assets/${草稿.assetId}/transition`, {
-        action: "approve_business",
-      }),
-    )
+    const 审核响应 = yield* postJson(业务专家, `/openhive/governance/assets/${草稿.assetId}/transition`, {
+      action: "approve_business",
+    })
+    expect(审核响应.status).toBe(200)
+    const 审核 = yield* 读json(流转回包, 审核响应)
     expect(审核.asset.status).toBe("pending_tech")
 
-    const 发布 = yield* 读json(
-      流转回包,
-      yield* postJson(管理员, `/openhive/governance/assets/${草稿.assetId}/transition`, {
-        action: "publish_tech",
-        visibility: "global",
-      }),
-    )
+    const 发布响应 = yield* postJson(管理员, `/openhive/governance/assets/${草稿.assetId}/transition`, {
+      action: "publish_tech",
+      visibility: "global",
+    })
+    expect(发布响应.status).toBe(200)
+    const 发布 = yield* 读json(流转回包, 发布响应)
     expect(发布.asset.type).toBe("site_skill")
     expect(发布.asset.siteId).toBe(站点ID)
     expect(发布.asset.status).toBe("published")
@@ -279,24 +280,23 @@ describe("029 T016 · 存量站点技能迁移导入（FR-022 / FR-023 / FR-024�
 
       // 草稿：库里有 site_skill 行与 draft 副本，但不建普通项目 skill 链接（FR-010 / FR-023）。
       const skillPath = 准备导入源()
-      const 草稿 = yield* 读json(
-        草稿回包,
-        yield* postJson(管理员, "/openhive/assets/draft", {
-          type: "site_skill",
-          projectId: 管理项目,
-          skillPath,
-          name: "试点业务系统（脱敏示例）",
-          description: "029 T016 存量迁移导入",
-          category: "intelligence",
-          visibility: "global",
-        }),
-      )
+      const 草稿响应 = yield* postJson(管理员, "/openhive/assets/draft", {
+        type: "site_skill",
+        projectId: 管理项目,
+        skillPath,
+        name: "试点业务系统（脱敏示例）",
+        description: "029 T016 存量迁移导入",
+        category: "intelligence",
+        visibility: "global",
+      })
+      expect(草稿响应.status).toBe(200)
+      const 草稿 = yield* 读json(草稿回包, 草稿响应)
       const assetId = 草稿.assetId
       const 草稿行 = yield* Effect.promise(() => assetById(pg!.db, assetId))
       expect(草稿行?.type).toBe("site_skill")
       expect(草稿行?.siteId).toBe(站点ID)
       expect(草稿行?.status).toBe("draft")
-      expect(existsSync(join(资产根, "draft", assetId, "SKILL.md"))).toBe(true)
+      expect(readFileSync(join(资产根, "draft", assetId, "SKILL.md"), "utf8")).toBe(仓库站点原文)
       expect(existsSync(join(沙箱根, 管理员.id, 管理项目, ".opencode", "skill", assetId))).toBe(false)
 
       // 草稿未发布：运行时仍回退旧文件（直到发布后才切换）。
@@ -304,34 +304,34 @@ describe("029 T016 · 存量站点技能迁移导入（FR-022 / FR-023 / FR-024�
       expect(草稿期读取).toEqual({ ok: true, system: 站点ID, content: 仓库站点原文 })
 
       // 提交审核 → 业务审核 → 技术发布。
-      const 提交 = yield* 读json(
-        提交回包,
-        yield* 发(管理员, `/openhive/assets/${assetId}/submit`, { method: "POST" }),
-      )
+      const 提交响应 = yield* 发(管理员, `/openhive/assets/${assetId}/submit`, { method: "POST" })
+      expect(提交响应.status).toBe(200)
+      const 提交 = yield* 读json(提交回包, 提交响应)
       expect(提交).toEqual({ assetId, status: "in_review", version: 1 })
       const 审核期读取 = yield* Effect.promise(() => source.getSiteSkill(普通读者, 站点ID))
       expect(审核期读取).toEqual({ ok: true, system: 站点ID, content: 仓库站点原文 })
 
-      const 审核 = yield* 读json(
-        流转回包,
-        yield* postJson(业务专家, `/openhive/governance/assets/${assetId}/transition`, {
-          action: "approve_business",
-        }),
-      )
+      const 审核响应 = yield* postJson(业务专家, `/openhive/governance/assets/${assetId}/transition`, {
+        action: "approve_business",
+      })
+      expect(审核响应.status).toBe(200)
+      const 审核 = yield* 读json(流转回包, 审核响应)
       expect(审核.asset.status).toBe("pending_tech")
-      const 发布 = yield* 读json(
-        流转回包,
-        yield* postJson(管理员, `/openhive/governance/assets/${assetId}/transition`, {
-          action: "publish_tech",
-          visibility: "global",
-        }),
-      )
+      const 待发布期读取 = yield* Effect.promise(() => source.getSiteSkill(普通读者, 站点ID))
+      expect(待发布期读取).toEqual({ ok: true, system: 站点ID, content: 仓库站点原文 })
+
+      const 发布响应 = yield* postJson(管理员, `/openhive/governance/assets/${assetId}/transition`, {
+        action: "publish_tech",
+        visibility: "global",
+      })
+      expect(发布响应.status).toBe(200)
+      const 发布 = yield* 读json(流转回包, 发布响应)
       expect(发布.asset.status).toBe("published")
       expect(发布.asset.siteId).toBe(站点ID)
       expect(readFileSync(join(资产根, "global", "site-skills", assetId, "SKILL.md"), "utf8")).toBe(仓库站点原文)
       expect(existsSync(join(资产根, "pending", assetId))).toBe(false)
 
-      // 发布后：list / get / load 都来自资产发布版本，与旧文件原文一致；load 的 5 字段即 _site_skill。
+      // 发布后：list / get / load 都来自资产发布版本，与旧文件原文一致；load 的 7 字段含 _site_skill 的 5 字段子集。
       const 发布后collector = 收集告警()
       const 发布后source = 来源(发布后collector)
       const 发布后列表 = yield* Effect.promise(() => 发布后source.listSystems(普通读者))

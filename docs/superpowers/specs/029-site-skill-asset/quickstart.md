@@ -110,7 +110,7 @@ cd packages/opencode && timeout 300 bun test test/browser-automation/site-skill-
 覆盖内容（`FR-022 / FR-023 / FR-024`）：
 
 - 读取仓库 `skills/browser-automation/sites/pilot-system.md`，复制进项目目录后走 `POST /openhive/assets/draft`（`type=site_skill`）→ `POST /openhive/assets/:id/submit` → 业务专家 `approve_business` → 管理员 `publish_tech`（`visibility=global`）；发布目录落 `global/site-skills/<assetId>/SKILL.md`，站点技能草稿不建普通项目 skill 链接。
-- 草稿/审核/待发布期间运行时仍回退旧文件；发布后 `listSystems` / `getSiteSkill` / `loadSiteSkillDocument` 全部切到资产发布版本，内容与旧文件原文一致，`loadSiteSkillDocument` 的 5 字段即 `_site_skill` 下发口径；同 id 旧文件冲突被记录（`site_skill_legacy_conflict`），不再记 fallback。
+- 草稿/审核/待发布期间运行时仍回退旧文件；发布后 `listSystems` / `getSiteSkill` / `loadSiteSkillDocument` 全部切到资产发布版本，内容与旧文件原文一致；`loadSiteSkillDocument` 返回 7 字段（`id` / `name` + 5 个列表字段），其中 5 个列表字段即 `_site_skill` 下发子集（派发接线由 `site-skill-mcp-wiring.test.ts` 覆盖）；同 id 旧文件冲突被记录（`site_skill_legacy_conflict`），不再记 fallback。
 - 同 id 旧文件改版后资产仍优先；关闭 `OPENHIVE_SITE_SKILL_LEGACY_FILES=0`（旧文件仍在 / 已移除两态）仍只读资产版本且不再探测旧文件。
 - 通用系统技能 `browser-automation/SKILL.md` 不列入站点技能列表、不能按站点技能 id 读取，迁移前后文件原样保留。
 
