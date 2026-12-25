@@ -339,4 +339,15 @@ describe("MemoryImportDialog 提交失败与取消（失败不改展示、取消
     expect(调用.filter((x) => x.startsWith("commit:")).length).toBe(1)
     expect(文(取("memory-import-rollback"))).toBe("回滚点：rb_20261220_0001")
   })
+
+  test("弹窗内容超高时封顶到视口高度、由 body 纵向滚动：底部确认/取消按钮不被裁掉", async () => {
+    const { api } = 造替身()
+    await 打开({ api })
+
+    const 容器 = 取("dialog-container")!
+    expect(容器.classList.contains("max-h-[calc(100vh-2rem)]")).toBe(true)
+    const 体 = 取("dialog-body")!
+    expect(体.classList.contains("!overflow-y-auto")).toBe(true)
+    expect(体.classList.contains("min-h-0")).toBe(true)
+  })
 })

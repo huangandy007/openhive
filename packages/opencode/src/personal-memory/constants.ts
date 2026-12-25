@@ -144,8 +144,8 @@ export interface PersonalMemoryConfig extends PersonalMemoryLimits {
 }
 
 export const DEFAULT_LIMITS: PersonalMemoryLimits = {
-  rulesBudgetChars: 1500,
-  rulesMaxEntries: 30,
+  rulesBudgetChars: 5000,
+  rulesMaxEntries: 50,
   proposeCallLimit: 3,
   cardsPerSession: 2,
   sessionSearchBudget: 6000,

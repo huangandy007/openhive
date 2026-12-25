@@ -280,4 +280,14 @@ describe("MemoryFootprint 关闭 / 重开开关（C-UI-7 / FR-046 / FR-047）", 
     ])
     expect(取(host, "memory-footprint-disabled") === null).toBe(true)
   })
+
+  test("页面根容器占满高度并可纵向滚动：时间线变长时能滚到页面底部", async () => {
+    const { api, 偏好 } = 造替身()
+    const host = 挂({ api, preferences: 偏好 })
+    await 等(() => 取(host, "memory-footprint-bar") !== null)
+
+    const 根 = 取(host, "memory-footprint")!
+    expect(根.classList.contains("h-full")).toBe(true)
+    expect(根.classList.contains("overflow-y-auto")).toBe(true)
+  })
 })

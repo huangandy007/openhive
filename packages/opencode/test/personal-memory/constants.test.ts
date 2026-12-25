@@ -109,8 +109,8 @@ describe("环境变量默认值与读取", () => {
   test("未配置时全部落到契约默认值", () => {
     const config = personalMemoryConfig({})
     expect(config).toEqual({
-      rulesBudgetChars: 1500,
-      rulesMaxEntries: 30,
+      rulesBudgetChars: 5000,
+      rulesMaxEntries: 50,
       proposeCallLimit: 3,
       cardsPerSession: 2,
       sessionSearchBudget: 6000,
@@ -167,8 +167,8 @@ describe("环境变量默认值与读取", () => {
       [ENV.CARDS_PER_SESSION]: "2.5",
       [ENV.SESSION_SEARCH_BUDGET]: "",
     })
-    expect(config.rulesBudgetChars).toBe(1500)
-    expect(config.rulesMaxEntries).toBe(30)
+    expect(config.rulesBudgetChars).toBe(5000)
+    expect(config.rulesMaxEntries).toBe(50)
     expect(config.proposeCallLimit).toBe(3)
     expect(config.cardsPerSession).toBe(2)
     expect(config.sessionSearchBudget).toBe(6000)

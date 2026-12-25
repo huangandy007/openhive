@@ -137,7 +137,7 @@ export function MemoryImportDialog(props: MemoryImportDialogProps): JSX.Element 
   }
 
   return (
-    <DialogV2 fit class="w-[min(34rem,calc(100vw-3rem))]">
+    <DialogV2 fit containerClass="max-h-[calc(100vh-2rem)]" class="w-[min(34rem,calc(100vw-3rem))]">
       <form
         data-slot="memory-import-dialog"
         class="contents"
@@ -151,7 +151,7 @@ export function MemoryImportDialog(props: MemoryImportDialogProps): JSX.Element 
           </DialogTitle>
         </DialogHeader>
 
-        <DialogBody class="flex w-full flex-col gap-3 px-4 pt-4 pb-2 !overflow-y-auto text-[12px] text-v2-text-text-base">
+        <DialogBody class="flex min-h-0 w-full flex-col gap-3 px-4 pt-4 pb-2 !overflow-y-auto text-[12px] text-v2-text-text-base">
           <p data-slot="memory-import-intro" class="text-v2-text-text-muted">
             {IMPORT_COPY.intro}
           </p>

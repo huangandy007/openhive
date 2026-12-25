@@ -2906,7 +2906,7 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
               </Show>
               <Show keyed when={记忆.form()}>
                 {(state) => (
-                  <div data-slot="memory-edit-panel" class="px-4 pt-4">
+                  <div data-slot="memory-edit-panel" class="min-h-0 overflow-y-auto px-4 py-4">
                     <MemoryForm
                       mode={state.mode}
                       initial={{
@@ -3116,7 +3116,7 @@ function MemoryExportDialog(props: { api: Pick<MemoryApi, "exportArchive"> }) {
   }
 
   return (
-    <DialogV2 fit class="w-[min(32rem,calc(100vw-3rem))]">
+    <DialogV2 fit containerClass="max-h-[calc(100vh-2rem)]" class="w-[min(32rem,calc(100vw-3rem))]">
       <form
         data-slot="memory-export-dialog"
         class="contents"
@@ -3129,7 +3129,7 @@ function MemoryExportDialog(props: { api: Pick<MemoryApi, "exportArchive"> }) {
             <span data-slot="memory-export-title">{EXPORT_COPY.title}</span>
           </DialogTitle>
         </DialogHeader>
-        <DialogBody class="flex w-full flex-col gap-3 px-4 pt-4 pb-2 !overflow-y-auto text-[12px] text-v2-text-text-base">
+        <DialogBody class="flex min-h-0 w-full flex-col gap-3 px-4 pt-4 pb-2 !overflow-y-auto text-[12px] text-v2-text-text-base">
           <p data-slot="memory-export-intro" class="text-v2-text-text-muted">
             {EXPORT_COPY.intro}
           </p>

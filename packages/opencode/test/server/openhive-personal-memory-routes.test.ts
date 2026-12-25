@@ -185,7 +185,7 @@ const 造提议 = (userId: string, input: Partial<CreateProposalInput> = {}) => 
 
 function 塞满常驻预算(userId: string) {
   return Effect.promise(async () => {
-    for (let i = 0; i < 8; i += 1) {
+    for (let i = 0; i < 40; i += 1) {
       const r = await 造条目(userId, {
         id: `pm_tr${i.toString().padStart(10, "0")}`,
         kind: "iron_rule",
@@ -212,8 +212,8 @@ describe("027 · 个人记忆 HTTP 出口", () => {
         usage: {
           rules_chars: 0,
           rules_count: 0,
-          rules_budget_chars: 1500,
-          rules_budget_count: 30,
+          rules_budget_chars: 5000,
+          rules_budget_count: 50,
           truncated_count: 0,
           scope_distribution: { global: 0, scenario: 0, project: 0 },
         },
@@ -329,9 +329,9 @@ describe("027 · 个人记忆 HTTP 出口", () => {
   it("overview：常驻预算超限时按条/字数整条截断并给出 truncated_count", () =>
     Effect.gen(function* () {
       const userId = 预算用户.id
-      // 8 条 150 字正文的 global 规矩，全量渲染必然超过 1500 字默认预算。
+      // 40 条 140 字正文的 global 规矩，全量渲染必然超过 5000 字默认预算（条数未超 50）。
       yield* Effect.promise(async () => {
-        for (let i = 0; i < 8; i += 1) {
+        for (let i = 0; i < 40; i += 1) {
           const r = await 造条目(userId, {
             id: `pm_tr${i.toString().padStart(10, "0")}`,
             kind: "iron_rule",
@@ -347,11 +347,11 @@ describe("027 · 个人记忆 HTTP 出口", () => {
       const body = yield* 读回<{
         usage: { rules_chars: number; rules_count: number; rules_budget_chars: number; truncated_count: number }
       }>(res)
-      expect(body.usage.rules_count).toBe(8)
-      expect(body.usage.rules_budget_chars).toBe(1500)
-      expect(body.usage.rules_chars).toBeGreaterThan(1500)
+      expect(body.usage.rules_count).toBe(40)
+      expect(body.usage.rules_budget_chars).toBe(5000)
+      expect(body.usage.rules_chars).toBeGreaterThan(5000)
       expect(body.usage.truncated_count).toBeGreaterThan(0)
-      expect(body.usage.truncated_count).toBeLessThan(8)
+      expect(body.usage.truncated_count).toBeLessThan(40)
     }),
   )
 
@@ -567,11 +567,11 @@ describe("027 · 个人记忆条目出口（C-API-2）", () => {
       expect(body.code).toBe("rules_budget_exceeded")
       expect(typeof body.error).toBe("string")
       expect(body.usage).toBeDefined()
-      expect(body.usage!.rules_budget_chars).toBe(1500)
-      expect(body.usage!.rules_budget_count).toBe(30)
-      // 领域预算判定的 usage 按「加入候选之后」计算（8 条已有 + 1 条候选 = 9）。
-      expect(body.usage!.rules_count).toBe(9)
-      expect(body.usage!.rules_chars).toBeGreaterThan(1500)
+      expect(body.usage!.rules_budget_chars).toBe(5000)
+      expect(body.usage!.rules_budget_count).toBe(50)
+      // 领域预算判定的 usage 按「加入候选之后」计算（40 条已有 + 1 条候选 = 41）。
+      expect(body.usage!.rules_count).toBe(41)
+      expect(body.usage!.rules_chars).toBeGreaterThan(5000)
     }),
   )
 
@@ -1892,7 +1892,7 @@ describe("027 fix wave · 路由层修复", () => {
 
   it("Minor 1 GET /entries：常驻预算截断时默认隐藏未加载规则，include_truncated 返回且 loaded=false", () =>
     Effect.gen(function* () {
-      const 总数 = 8
+      const 总数 = 40
       yield* Effect.promise(async () => {
         for (let index = 0; index < 总数; index += 1) {
           const created = await 造条目(截断用户.id, {

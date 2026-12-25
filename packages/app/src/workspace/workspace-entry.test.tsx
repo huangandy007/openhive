@@ -7168,6 +7168,10 @@ describe("个人记忆数据接线（027 T009b）", () => {
 
     // 独立编辑表单与中栏并存；初始值来自 getEntry 详情
     expect(不存在(host, "[data-slot='memory-edit-panel']")).toBe(false)
+    const 编辑面板 = host.querySelector<HTMLElement>("[data-slot='memory-edit-panel']")!
+    // 编辑面板在独立编辑表单上方、不在中栏滚动区内：内容超过可视高度时必须能自己滚动到保存按钮。
+    expect(编辑面板.classList.contains("min-h-0")).toBe(true)
+    expect(编辑面板.classList.contains("overflow-y-auto")).toBe(true)
     expect(host.querySelector("[data-slot='memory-center']") !== null).toBe(true)
     const 标题 = host.querySelector<HTMLInputElement>("[data-slot='memory-form-title']")
     const 正文 = host.querySelector<HTMLTextAreaElement>("[data-slot='memory-form-body']")
@@ -8476,6 +8480,9 @@ describe("个人记忆辅助视图接线（027 T017）", () => {
     try {
       host.querySelector<HTMLElement>("[data-slot='memory-nav-export']")!.click()
       await 等到(() => 页面槽("memory-export-dialog") !== null)
+      // fit 弹窗必须封顶到视口高度，否则内容超高时底部关闭按钮会被裁到屏幕外。
+      const 导出容器 = document.body.querySelector<HTMLElement>("[data-slot='dialog-container']")
+      expect(导出容器?.classList.contains("max-h-[calc(100vh-2rem)]")).toBe(true)
       expect(文本在页("memory-export-zip")).toBe("导出（压缩包）")
       expect(文本在页("memory-export-zip-note")).toBe("完整导出包，可再次导入恢复")
       expect(文本在页("memory-export-markdown")).toBe("导出（阅读版 Markdown）")

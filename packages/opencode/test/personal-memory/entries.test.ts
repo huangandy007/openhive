@@ -453,10 +453,10 @@ describe("FR-028 常驻渲染契约与使用量单一计算", () => {
 })
 
 describe("FR-023 / FR-028 写入期常驻预算（全量 active 常驻条目）", () => {
-  test("FR-028 默认 30 条上限：全作用域合计 30 条通过，第 31 条拒绝；资料类不受常驻预算限制", async () => {
+  test("FR-028 默认 50 条上限：全作用域合计 50 条通过，第 51 条拒绝；资料类不受常驻预算限制", async () => {
     const root = await tempDir()
     const scopes = ["global", "scenario:private", "project:proj-a"]
-    for (let index = 0; index < 30; index++) {
+    for (let index = 0; index < 50; index++) {
       const result = await createEntry(
         root,
         USER_ID,
@@ -465,11 +465,11 @@ describe("FR-023 / FR-028 写入期常驻预算（全量 active 常驻条目）"
       )
       expectOk(result)
     }
-    const indexAfter30 = await readIndex(root, USER_ID)
-    expect(indexAfter30.ok).toBe(true)
-    if (!indexAfter30.ok) return
-    expect(indexAfter30.index.usage.rules_count).toBe(30)
-    expect(indexAfter30.index.usage.rules_chars <= 1500).toBe(true)
+    const indexAfter50 = await readIndex(root, USER_ID)
+    expect(indexAfter50.ok).toBe(true)
+    if (!indexAfter50.ok) return
+    expect(indexAfter50.index.usage.rules_count).toBe(50)
+    expect(indexAfter50.index.usage.rules_chars <= 5000).toBe(true)
 
     const over = await createEntry(
       root,
@@ -480,8 +480,8 @@ describe("FR-023 / FR-028 写入期常驻预算（全量 active 常驻条目）"
     expectFailure(over)
     expect(over.code).toBe("rules_budget_exceeded")
     expect(over.message).toBe("常驻规则已达上限，请合并、缩小范围或替换已有条目；编辑缩小、停用、删除、降级作用域始终允许")
-    expect(over.usage?.rules_count).toBe(31)
-    expect(over.usage?.rules_budget_count).toBe(30)
+    expect(over.usage?.rules_count).toBe(51)
+    expect(over.usage?.rules_budget_count).toBe(50)
 
     const memory = await createEntry(
       root,
@@ -493,15 +493,15 @@ describe("FR-023 / FR-028 写入期常驻预算（全量 active 常驻条目）"
     const indexAfterMemory = await readIndex(root, USER_ID)
     expect(indexAfterMemory.ok).toBe(true)
     if (!indexAfterMemory.ok) return
-    expect(indexAfterMemory.index.usage.rules_count).toBe(30)
-    expect(Object.keys(indexAfterMemory.index.entries).length).toBe(31)
+    expect(indexAfterMemory.index.usage.rules_count).toBe(50)
+    expect(Object.keys(indexAfterMemory.index.entries).length).toBe(51)
   })
 
-  test("FR-028 默认 1500 字上限：按渲染契约累计，超限拒绝新增且磁盘不落新条目", async () => {
+  test("FR-028 默认 5000 字上限：按渲染契约累计，超限拒绝新增且磁盘不落新条目", async () => {
     const root = await tempDir()
     let successes = 0
     let failure: Extract<Awaited<ReturnType<typeof createEntry>>, { ok: false }> | undefined
-    for (let index = 0; index < 15; index++) {
+    for (let index = 0; index < 50; index++) {
       const result = await createEntry(
         root,
         USER_ID,
@@ -516,21 +516,21 @@ describe("FR-023 / FR-028 写入期常驻预算（全量 active 常驻条目）"
       break
     }
     expect(successes > 0).toBe(true)
-    expect(successes < 30).toBe(true)
+    expect(successes < 50).toBe(true)
     expect(failure !== undefined).toBe(true)
     if (failure === undefined) return
     expect(failure.code).toBe("rules_budget_exceeded")
     expect(failure.message).toBe("常驻规则已达上限，请合并、缩小范围或替换已有条目；编辑缩小、停用、删除、降级作用域始终允许")
-    expect(failure.usage?.rules_chars).toBeGreaterThan(1500)
+    expect(failure.usage?.rules_chars).toBeGreaterThan(5000)
     expect(failure.usage?.rules_count).toBe(successes + 1)
-    expect(failure.usage?.rules_budget_chars).toBe(1500)
-    expect(failure.usage?.rules_budget_count).toBe(30)
+    expect(failure.usage?.rules_budget_chars).toBe(5000)
+    expect(failure.usage?.rules_budget_count).toBe(50)
 
     const indexAfterSuccesses = await readIndex(root, USER_ID)
     expect(indexAfterSuccesses.ok).toBe(true)
     if (!indexAfterSuccesses.ok) return
     expect(indexAfterSuccesses.index.usage.rules_count).toBe(successes)
-    expect(indexAfterSuccesses.index.usage.rules_chars <= 1500).toBe(true)
+    expect(indexAfterSuccesses.index.usage.rules_chars <= 5000).toBe(true)
     expect(Object.keys(indexAfterSuccesses.index.entries).length).toBe(successes)
   })
 

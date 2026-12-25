@@ -440,7 +440,11 @@ describe("C-INJ-2 预算整条截取、纳入优先级与 C-INJ-5 日志/统计"
       )
     }
     await writeFixtures(root, fixtures)
-    const result = await renderPersonalMemoryInjection(root, USER_ID, injectionOptions().options)
+    const result = await renderPersonalMemoryInjection(
+      root,
+      USER_ID,
+      injectionOptions({ env: { [ENV.RULES_MAX_ENTRIES]: "30" } }).options,
+    )
     expect(result.injectedCount).toBe(30)
     expect(result.truncatedCount).toBe(2)
     const expectedIds = fixtures.slice(0, 30).map((item) => item.id)
@@ -467,7 +471,11 @@ describe("C-INJ-2 预算整条截取、纳入优先级与 C-INJ-5 日志/统计"
       )
     }
     await writeFixtures(root, fixtures)
-    const result = await renderPersonalMemoryInjection(root, USER_ID, injectionOptions().options)
+    const result = await renderPersonalMemoryInjection(
+      root,
+      USER_ID,
+      injectionOptions({ env: { [ENV.RULES_BUDGET]: "1500" } }).options,
+    )
     const line = (index: number) =>
       `- [铁律] 规矩${titles[0]![index - 1]}：${body}（id: pm_${String(index).padStart(12, "0")}）`
     const expected = [...HEADER_LINES, "[全局]", line(1), line(2), line(3), line(4), line(5), line(6), line(7)].join(

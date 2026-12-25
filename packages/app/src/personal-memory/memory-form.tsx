@@ -99,6 +99,14 @@ export function MemoryForm(props: MemoryFormProps) {
   const [复核已改, set复核已改] = createSignal(false)
 
   const 上限 = createMemo(() => KIND_LIMITS[类别()])
+  const 类别标题id = `memory-form-kind-heading-${实例}`
+  const 编辑标题id = `memory-form-edit-heading-${实例}`
+  const 编辑区标题 = () =>
+    模式() === "rescope" ? FORM_COPY.modes.rescope.title : `填写「${KIND_COPY[类别()].label}」`
+  const 编辑区说明 = () =>
+    模式() === "rescope"
+      ? "只改变这条记忆的生效范围，不改标题和正文。"
+      : `按「${KIND_COPY[类别()].label}」填写：${KIND_COPY[类别()].mnemonic}`
   const 标题超长 = () => 标题().length > 上限().title
   const 正文超长 = () => 正文().length > 上限().body
   const 可提交 = () => {
@@ -161,11 +169,7 @@ export function MemoryForm(props: MemoryFormProps) {
   }
 
   return (
-    <form
-      data-slot="memory-form"
-      class="flex flex-col gap-3 rounded-lg border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base p-4 text-v2-text-text-base"
-      onSubmit={提交}
-    >
+    <form data-slot="memory-form" class="flex flex-col gap-3 text-v2-text-text-base" onSubmit={提交}>
       <div class="flex flex-col gap-1">
         <p data-slot="memory-form-positioning" class="text-[11px] text-v2-text-text-muted">
           {FORM_COPY.positioning}
@@ -184,9 +188,28 @@ export function MemoryForm(props: MemoryFormProps) {
       </div>
 
       <Show when={模式() !== "rescope"}>
-        <div class="flex flex-col gap-1.5">
-          <span class="text-[12px] font-medium">{FORM_COPY.kindLabel}</span>
-          <div role="radiogroup" aria-label={FORM_COPY.kindLabel} class="grid grid-cols-2 gap-1.5">
+        <section
+          data-slot="memory-form-kind-section"
+          aria-labelledby={类别标题id}
+          class="flex flex-col gap-2.5 rounded-lg border border-[var(--v2-border-border-muted)] bg-v2-background-bg-layer-02 p-3"
+        >
+          <header class="flex items-start gap-2">
+            <span
+              aria-hidden="true"
+              class="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--v2-brand-gold)] text-[11px] font-semibold text-white"
+            >
+              1
+            </span>
+            <div class="flex min-w-0 flex-col gap-0.5">
+              <h3 id={类别标题id} data-slot="memory-form-kind-heading" class="text-[13px] font-semibold">
+                选择类别
+              </h3>
+              <p data-slot="memory-form-kind-hint" class="text-[11px] text-v2-text-text-muted">
+                先选一个最贴近的类别，下面的填写提示和字数上限会跟着切换。
+              </p>
+            </div>
+          </header>
+          <div role="radiogroup" aria-label={FORM_COPY.kindLabel} class="grid grid-cols-2 gap-2 sm:grid-cols-3">
             <For each={KIND_IDS}>
               {(kind) => (
                 <button
@@ -195,153 +218,188 @@ export function MemoryForm(props: MemoryFormProps) {
                   aria-checked={类别() === kind ? "true" : "false"}
                   data-slot="memory-form-kind"
                   data-kind={kind}
-                  class={`flex flex-col items-start gap-0.5 rounded-md border px-2 py-1.5 text-left ${
+                  class={`relative flex flex-col items-start gap-0.5 rounded-md border p-2.5 text-left transition-colors ${
                     类别() === kind
-                      ? "border-[var(--v2-brand-gold)] bg-v2-background-bg-accent-soft"
-                      : "border-[var(--v2-border-border-muted)]"
+                      ? "border-[var(--v2-brand-gold)] bg-v2-background-bg-base shadow-sm"
+                      : "border-[var(--v2-border-border-muted)] bg-v2-background-bg-base/60 hover:bg-v2-background-bg-base"
                   }`}
                   onClick={() => 选类别(kind)}
                 >
-                  <span data-slot="memory-form-kind-label" class="text-[12px] font-medium">
+                  <Show when={类别() === kind}>
+                    <span
+                      data-slot="memory-form-kind-check"
+                      class="absolute top-1.5 right-1.5 rounded-full bg-[var(--v2-brand-gold)] px-1.5 py-0.5 text-[10px] leading-none font-medium text-white"
+                    >
+                      已选
+                    </span>
+                  </Show>
+                  <span data-slot="memory-form-kind-label" class="pr-8 text-[12px] font-medium">
                     {KIND_COPY[kind].label}
                   </span>
-                  <span data-slot="memory-form-kind-mnemonic" class="text-[11px] text-v2-text-text-muted">
+                  <span data-slot="memory-form-kind-mnemonic" class="text-[11px] leading-snug text-v2-text-text-muted">
                     {KIND_COPY[kind].mnemonic}
                   </span>
                 </button>
               )}
             </For>
           </div>
-          <Show when={类别() === "knowledge" || 类别() === "method"}>
-            <p
-              data-slot="memory-form-pointer-hint"
-              class="rounded-md bg-v2-background-bg-accent-soft px-2 py-1.5 text-[12px] text-[var(--v2-brand-gold-deep)]"
+        </section>
+      </Show>
+
+      <section
+        data-slot="memory-form-edit-section"
+        aria-labelledby={编辑标题id}
+        class="flex flex-col gap-3 rounded-lg border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base p-3"
+      >
+        <header class="flex items-start gap-2">
+          <Show when={模式() !== "rescope"}>
+            <span
+              aria-hidden="true"
+              class="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--v2-brand-gold)] text-[11px] font-semibold text-white"
             >
-              {FORM_COPY.pointerHint}
-            </p>
-          </Show>
-        </div>
-
-        <div class="flex flex-col gap-1">
-          <div class="flex items-center justify-between">
-            <label class="text-[12px] font-medium" for={标题id}>
-              {FORM_COPY.titleLabel}
-            </label>
-            <span data-slot="memory-form-title-count" class="text-[11px] text-v2-text-text-muted">
-              {FORM_COPY.charCount(标题().length, 上限().title)}
+              2
             </span>
-          </div>
-          <input
-            id={标题id}
-            type="text"
-            data-slot="memory-form-title"
-            placeholder={FORM_COPY.titlePlaceholder}
-            value={标题()}
-            onInput={(event) => set标题(event.currentTarget.value)}
-            class="rounded-md border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base px-2 py-1.5 text-[13px]"
-          />
-          <Show when={标题超长()}>
-            <p data-slot="memory-form-title-too-long" class="text-[11px] text-[var(--v2-brand-gold-deep)]">
-              {FORM_COPY.titleTooLong(上限().title)}
-            </p>
           </Show>
-        </div>
-
-        <div class="flex flex-col gap-1">
-          <div class="flex items-center justify-between">
-            <label class="text-[12px] font-medium" for={正文id}>
-              {FORM_COPY.bodyLabel}
-            </label>
-            <span data-slot="memory-form-body-count" class="text-[11px] text-v2-text-text-muted">
-              {FORM_COPY.charCount(正文().length, 上限().body)}
-            </span>
-          </div>
-          <textarea
-            id={正文id}
-            data-slot="memory-form-body"
-            rows={4}
-            placeholder={FORM_COPY.bodyPlaceholder}
-            value={正文()}
-            onInput={(event) => set正文(event.currentTarget.value)}
-            class="rounded-md border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base px-2 py-1.5 text-[13px]"
-          />
-          <Show when={正文超长()}>
-            <p data-slot="memory-form-body-too-long" class="text-[11px] text-[var(--v2-brand-gold-deep)]">
-              {FORM_COPY.bodyTooLong(上限().body)}
+          <div class="flex min-w-0 flex-col gap-0.5">
+            <h3 id={编辑标题id} data-slot="memory-form-edit-heading" class="text-[13px] font-semibold">
+              {编辑区标题()}
+            </h3>
+            <p data-slot="memory-form-edit-subtitle" class="text-[11px] text-v2-text-text-muted">
+              {编辑区说明()}
             </p>
-          </Show>
-        </div>
-      </Show>
+          </div>
+        </header>
 
-      <Show when={模式() === "rescope"}>
+        <Show when={模式() !== "rescope"}>
+          <div class="flex flex-col gap-1">
+            <div class="flex items-center justify-between">
+              <label class="text-[12px] font-medium" for={标题id}>
+                {FORM_COPY.titleLabel}
+              </label>
+              <span data-slot="memory-form-title-count" class="text-[11px] text-v2-text-text-muted">
+                {FORM_COPY.charCount(标题().length, 上限().title)}
+              </span>
+            </div>
+            <input
+              id={标题id}
+              type="text"
+              data-slot="memory-form-title"
+              placeholder={FORM_COPY.titlePlaceholder}
+              value={标题()}
+              onInput={(event) => set标题(event.currentTarget.value)}
+              class="rounded-md border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base px-2 py-1.5 text-[13px]"
+            />
+            <Show when={标题超长()}>
+              <p data-slot="memory-form-title-too-long" class="text-[11px] text-[var(--v2-brand-gold-deep)]">
+                {FORM_COPY.titleTooLong(上限().title)}
+              </p>
+            </Show>
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <div class="flex items-center justify-between">
+              <label class="text-[12px] font-medium" for={正文id}>
+                {FORM_COPY.bodyLabel}
+              </label>
+              <span data-slot="memory-form-body-count" class="text-[11px] text-v2-text-text-muted">
+                {FORM_COPY.charCount(正文().length, 上限().body)}
+              </span>
+            </div>
+            <textarea
+              id={正文id}
+              data-slot="memory-form-body"
+              rows={4}
+              placeholder={FORM_COPY.bodyPlaceholder}
+              value={正文()}
+              onInput={(event) => set正文(event.currentTarget.value)}
+              class="rounded-md border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base px-2 py-1.5 text-[13px]"
+            />
+            <Show when={正文超长()}>
+              <p data-slot="memory-form-body-too-long" class="text-[11px] text-[var(--v2-brand-gold-deep)]">
+                {FORM_COPY.bodyTooLong(上限().body)}
+              </p>
+            </Show>
+            <Show when={类别() === "knowledge" || 类别() === "method"}>
+              <p
+                data-slot="memory-form-pointer-hint"
+                class="rounded-md bg-v2-background-bg-accent-soft px-2 py-1.5 text-[12px] text-[var(--v2-brand-gold-deep)]"
+              >
+                {FORM_COPY.pointerHint}
+              </p>
+            </Show>
+          </div>
+        </Show>
+
+        <Show when={模式() === "rescope"}>
+          <div class="flex flex-col gap-1">
+            <span class="text-[12px] font-medium">{FORM_COPY.titleLabel}</span>
+            <p data-slot="memory-form-rescope-summary" class={徽标}>
+              {标题()}
+            </p>
+          </div>
+        </Show>
+
         <div class="flex flex-col gap-1">
-          <span class="text-[12px] font-medium">{FORM_COPY.titleLabel}</span>
-          <p data-slot="memory-form-rescope-summary" class={徽标}>
-            {标题()}
-          </p>
-        </div>
-      </Show>
-
-      <div class="flex flex-col gap-1">
-        <label class="text-[12px] font-medium" for={作用域id}>
-          {FORM_COPY.scopeLabel}
-        </label>
-        <select
-          id={作用域id}
-          data-slot="memory-form-scope"
-          value={作用域()}
-          onChange={(event) => 选作用域(event.currentTarget.value)}
-          class="rounded-md border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base px-2 py-1.5 text-[13px]"
-        >
-          <For each={作用域选项()}>
-            {(option) => <option value={option.value}>{option.label}</option>}
-          </For>
-        </select>
-      </div>
-
-      <Show when={模式() !== "rescope"}>
-        <div class="flex flex-col gap-1">
-          <label class="text-[12px] font-medium" for={复核id}>
-            {FORM_COPY.reviewAtLabel}
+          <label class="text-[12px] font-medium" for={作用域id}>
+            {FORM_COPY.scopeLabel}
           </label>
-          <input
-            id={复核id}
-            type="date"
-            data-slot="memory-form-review-at"
-            value={复核()}
-            onInput={(event) => {
-              set复核(event.currentTarget.value)
-              set复核已改(true)
-            }}
+          <select
+            id={作用域id}
+            data-slot="memory-form-scope"
+            value={作用域()}
+            onChange={(event) => 选作用域(event.currentTarget.value)}
             class="rounded-md border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base px-2 py-1.5 text-[13px]"
-          />
+          >
+            <For each={作用域选项()}>
+              {(option) => <option value={option.value}>{option.label}</option>}
+            </For>
+          </select>
         </div>
-      </Show>
 
-      <Show when={(props.error ?? "").length > 0}>
-        <p data-slot="memory-form-error" class="text-[12px] text-[var(--v2-brand-gold-deep)]">
-          {props.error}
-        </p>
-      </Show>
+        <Show when={模式() !== "rescope"}>
+          <div class="flex flex-col gap-1">
+            <label class="text-[12px] font-medium" for={复核id}>
+              {FORM_COPY.reviewAtLabel}
+            </label>
+            <input
+              id={复核id}
+              type="date"
+              data-slot="memory-form-review-at"
+              value={复核()}
+              onInput={(event) => {
+                set复核(event.currentTarget.value)
+                set复核已改(true)
+              }}
+              class="rounded-md border border-[var(--v2-border-border-muted)] bg-v2-background-bg-base px-2 py-1.5 text-[13px]"
+            />
+          </div>
+        </Show>
 
-      <div class="flex items-center justify-end gap-2">
-        <button
-          type="button"
-          data-slot="memory-form-cancel"
-          class="rounded-md border border-[var(--v2-border-border-muted)] px-3 py-1.5 text-[12px]"
-          onClick={() => props.onCancel?.()}
-        >
-          {FORM_COPY.cancel}
-        </button>
-        <button
-          type="submit"
-          data-slot="memory-form-submit"
-          disabled={!可提交()}
-          class="rounded-md bg-[var(--v2-brand-gold)] px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-50"
-        >
-          {FORM_COPY.modes[模式()].submit}
-        </button>
-      </div>
+        <Show when={(props.error ?? "").length > 0}>
+          <p data-slot="memory-form-error" class="text-[12px] text-[var(--v2-brand-gold-deep)]">
+            {props.error}
+          </p>
+        </Show>
+
+        <div class="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            data-slot="memory-form-cancel"
+            class="rounded-md border border-[var(--v2-border-border-muted)] px-3 py-1.5 text-[12px]"
+            onClick={() => props.onCancel?.()}
+          >
+            {FORM_COPY.cancel}
+          </button>
+          <button
+            type="submit"
+            data-slot="memory-form-submit"
+            disabled={!可提交()}
+            class="rounded-md bg-[var(--v2-brand-gold)] px-3 py-1.5 text-[12px] font-medium text-white disabled:opacity-50"
+          >
+            {FORM_COPY.modes[模式()].submit}
+          </button>
+        </div>
+      </section>
     </form>
   )
 }

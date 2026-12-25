@@ -142,6 +142,54 @@ describe("MemoryForm 默认态与字段", () => {
     expect(变更).toEqual(["knowledge", "method", "preference"])
     dispose()
   })
+
+  test("新增记忆：类别选择区与信息编辑区是两个独立分区，编辑区标题随所选类别变化", () => {
+    const { host, dispose } = 挂({
+      initial: { kind: "preference", title: "标题", body: "正文" },
+    })
+    const 类别区 = 取(host, "memory-form-kind-section")
+    const 编辑区 = 取(host, "memory-form-edit-section")
+    expect(类别区 === null).toBe(false)
+    expect(编辑区 === null).toBe(false)
+    expect(类别区!.contains(编辑区!)).toBe(false)
+    expect(编辑区!.contains(类别区!)).toBe(false)
+    expect(取(host, "memory-form-kind-heading")?.textContent?.trim()).toBe("选择类别")
+    expect(取(host, "memory-form-kind-hint")?.textContent?.trim()).toBe(
+      "先选一个最贴近的类别，下面的填写提示和字数上限会跟着切换。",
+    )
+    expect(取(host, "memory-form-edit-heading")?.textContent?.trim()).toBe("填写「我的偏好」")
+    expect(取(host, "memory-form-edit-subtitle")?.textContent?.trim()).toContain(
+      "对回答 / 成果的具体喜好",
+    )
+
+    // 类别按钮只在类别区；标题/正文/作用域只在编辑区。
+    expect(类别区!.querySelector('[data-slot="memory-form-kind"][data-kind="iron_rule"]') !== null).toBe(true)
+    expect(编辑区!.querySelector('[data-slot="memory-form-kind"]') === null).toBe(true)
+    expect(编辑区!.querySelector('[data-slot="memory-form-title"]') !== null).toBe(true)
+    expect(编辑区!.querySelector('[data-slot="memory-form-body"]') !== null).toBe(true)
+    expect(编辑区!.querySelector('[data-slot="memory-form-scope"]') !== null).toBe(true)
+
+    // 点击另一个类别 ⇒ 编辑区标题与说明跟着切换到「铁律」。
+    类别区!.querySelector<HTMLButtonElement>('[data-slot="memory-form-kind"][data-kind="iron_rule"]')!.click()
+    expect(取(host, "memory-form-edit-heading")?.textContent?.trim()).toBe("填写「铁律」")
+    expect(取(host, "memory-form-edit-subtitle")?.textContent?.trim()).toContain("任何情况都不可违反的红线")
+    dispose()
+  })
+
+  test("改作用域模式：不显示类别选择区，只显示编辑区", () => {
+    const { host, dispose } = 挂({
+      mode: "rescope",
+      initial: { kind: "experience", scope: "project:p-9", title: "教训", body: "正文" },
+      scopeOptions: [
+        { value: "global", label: "全局（所有项目）" },
+        { value: "project:p-9", label: "当前项目" },
+      ],
+    })
+    expect(取(host, "memory-form-kind-section") === null).toBe(true)
+    expect(取(host, "memory-form-edit-section") === null).toBe(false)
+    expect(取(host, "memory-form-edit-heading")?.textContent?.trim()).toBe("调整作用域")
+    dispose()
+  })
 })
 
 describe("MemoryForm 长度限制与禁用态", () => {

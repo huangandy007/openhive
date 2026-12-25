@@ -487,11 +487,11 @@ describe("FR-049 · 记忆体检（checkup.ts）", () => {
     expect(result.issues.some((issue) => issue.type === "archived_project_ref")).toBe(true)
   })
 
-  it("over_budget_rules 按 1500 字预算报告超限（条数未超也检出）", async () => {
+  it("over_budget_rules 按 5000 字预算报告超限（条数未超也检出）", async () => {
     const root = await tempRoot()
     const longBody = "规".repeat(140)
     const entries: Entry[] = []
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 40; i++) {
       entries.push(
         baseEntry(150 + i, { kind: "conduct", title: `字数预算规则${i}`, body: longBody }),
       )
@@ -510,8 +510,8 @@ describe("FR-049 · 记忆体检（checkup.ts）", () => {
     expect(over.length).toBeGreaterThan(0)
     const issue = over[0]
     expect(issue.entry_ids.slice().sort()).toEqual(entries.map((entry) => entry.id).sort())
-    const match = /^常驻规则超出上限（12 条、(\d+) 字）/.exec(issue.message)
+    const match = /^常驻规则超出上限（40 条、(\d+) 字）/.exec(issue.message)
     expect(match !== null).toBe(true)
-    if (match !== null) expect(Number(match[1])).toBeGreaterThan(1500)
+    if (match !== null) expect(Number(match[1])).toBeGreaterThan(5000)
   })
 })

@@ -130,7 +130,7 @@ export function MemoryFootprint(props: MemoryFootprintProps): JSX.Element {
   return (
     <section
       data-slot="memory-footprint"
-      class="flex flex-col gap-3 rounded-lg bg-v2-background-bg-base p-4 text-v2-text-text-base"
+      class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto rounded-lg bg-v2-background-bg-base p-4 text-v2-text-text-base"
     >
       <Show when={加载态() === "loading"}>
         <p data-slot="memory-footprint-loading" class="py-4 text-center text-[13px] text-v2-text-text-muted">

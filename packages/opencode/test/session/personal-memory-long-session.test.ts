@@ -5,7 +5,7 @@
  * 不联网、不调真实模型、不碰真实 PG；循环固定 100 回合、有界。
  *
  * 覆盖：
- * - 每回合常驻注入 ≤1500 字 / ≤30 条，固定标题与 3 行声明逐字，未变化时字节稳定且命中缓存；
+ * - 每回合常驻注入 ≤5000 字 / ≤50 条，固定标题与 3 行声明逐字，未变化时字节稳定且命中缓存；
  * - 100 条待确认提议（_inbox/）绝不进入系统提示注入；
  * - 会话消息历史（发给模型的 user/assistant 文本）不含卡片/提示行/待确认内容/注入正文/
  *   生效标记/`oh_personal_memory` 回流；提示行只放当回合临时系统区，不累加；
@@ -263,7 +263,7 @@ const SEARCH_KEYWORDS = ["清单", "核对", "摘要", "模板", "口径", "流�
 
 describe("T018 100 回合确定性长会话仿真", () => {
   it.effect(
-    "FR-018/FR-024/FR-025/FR-026/FR-027/FR-028/FR-029/FR-032/FR-033/FR-034/FR-035 100 回合：注入≤1500字/30条且字节稳定、历史零回灌、会话预算≤6000、提议上限3次、100条待确认不进提示词、日志无正文",
+    "FR-018/FR-024/FR-025/FR-026/FR-027/FR-028/FR-029/FR-032/FR-033/FR-034/FR-035 100 回合：注入≤5000字/50条且字节稳定、历史零回灌、会话预算≤6000、提议上限3次、100条待确认不进提示词、日志无正文",
     () =>
       Effect.gen(function* () {
         const root = yield* Effect.promise(tempDir)
@@ -271,10 +271,10 @@ describe("T018 100 回合确定性长会话仿真", () => {
         clearTriggerState(SESSION_ID)
 
         // ------------------------------------------------------------------
-        // 1. 夹具：常驻规矩（超 1500 字 / 30 条上限）+ 不可注入项 + 资料条目 + 100 条待确认
+        // 1. 夹具：常驻规矩（超 5000 字 / 50 条上限）+ 不可注入项 + 资料条目 + 100 条待确认
         // ------------------------------------------------------------------
         const visibleRuleEntries: Entry[] = []
-        for (let index = 1; index <= 36; index += 1) {
+        for (let index = 1; index <= 60; index += 1) {
           visibleRuleEntries.push(
             makeEntry(index, RULE_KIND_CYCLE[(index - 1) % RULE_KIND_CYCLE.length]!, SCOPES[(index - 1) % SCOPES.length]!),
           )
@@ -474,9 +474,9 @@ describe("T018 100 回合确定性长会话仿真", () => {
           )
           expect(injection.rendered).toBeDefined()
           const rendered = injection.rendered ?? ""
-          expect(charLength(rendered)).toBeLessThanOrEqual(1500)
+          expect(charLength(rendered)).toBeLessThanOrEqual(5000)
           expect(injection.injectedChars).toBe(charLength(rendered))
-          expect(injection.injectedCount).toBeLessThanOrEqual(30)
+          expect(injection.injectedCount).toBeLessThanOrEqual(50)
           expect(injection.injectedCount).toBeGreaterThan(0)
           expect(injection.truncatedCount).toBeGreaterThan(0)
           expect(injection.errorCode).toBeUndefined()
@@ -532,7 +532,7 @@ describe("T018 100 回合确定性长会话仿真", () => {
           const systemPrompt = [rendered, ...triggers.hintLines].join("\n\n")
           systemPrompts.push(systemPrompt)
           if (turn > 1) {
-            expect(systemPrompt.length).toBeLessThanOrEqual(1500 + 512)
+            expect(systemPrompt.length).toBeLessThanOrEqual(5000 + 512)
           }
 
           // ---- 工具调用（按固定日程）----

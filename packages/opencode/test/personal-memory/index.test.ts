@@ -121,8 +121,8 @@ describe("FR-003 / FR-009 目录初始化", () => {
     expect(index.usage).toEqual({
       rules_chars: 0,
       rules_count: 0,
-      rules_budget_chars: 1500,
-      rules_budget_count: 30,
+      rules_budget_chars: 5000,
+      rules_budget_count: 50,
       rules_truncated_count: 0,
     })
 
