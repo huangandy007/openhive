@@ -18,8 +18,8 @@ import { GENERIC_MODULE, type CapabilityManifest, type SkillCapability } from ".
 import { projectCapabilities } from "./projection"
 import { 取最近回复, 发送失败提示, 发送到会话, 登记待预填, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
 import { 技能句子 } from "./skill-drop"
-import type { VoiceRuntimeDeps } from "./voice/support"
-import type { ProofreadApi, ProofreadOutcome } from "./voice/proofread-api"
+import type { VoiceRuntimeDeps } from "@/voice/support"
+import type { ProofreadApi, ProofreadOutcome } from "@/voice/proofread-api"
 import type {
   ConflictChoice,
   MemoryApi,

@@ -5,7 +5,7 @@ import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/languag
 import { PlatformProvider, type Platform } from "@/context/platform"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { VoiceProofreadStrip } from "./voice-proofread-strip"
-import type { ProofreadPhase } from "./proofread-run"
+import type { ProofreadPhase } from "./types"
 
 /**
  * 40px 校对状态带（025 扩展，2026-12-13）。

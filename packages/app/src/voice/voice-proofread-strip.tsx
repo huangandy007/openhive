@@ -1,6 +1,6 @@
 import { type JSX, Show } from "solid-js"
 import { useLanguage } from "@/context/language"
-import type { ProofreadPhase } from "./proofread-run"
+import type { ProofreadPhase } from "./types"
 
 /**
  * 40px 校对状态带（025 扩展，2026-12-13）。

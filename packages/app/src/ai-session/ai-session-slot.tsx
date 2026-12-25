@@ -38,7 +38,7 @@ import { 删除后去哪, 在途守卫, 导出会话, 建会话, 删会话, 重�
 import { SessionDocks } from "./session-docks"
 import { 技能快捷二簇 } from "./skill-buttons"
 import { SessionPanel } from "./session-panel"
-import { isVoiceSupported } from "./voice/support"
+import { isVoiceSupported } from "@/voice/support"
 import { submitRightPanePrompt } from "./submit-prompt"
 
 /**

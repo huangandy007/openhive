@@ -18,3 +18,6 @@ export interface VoiceState {
 export interface VoiceFeatures {
   voice?: boolean
 }
+
+/** 语音定稿校对的相位词表（025 扩展，2026-12-13）。`undefined` 表示清掉状态带。 */
+export type ProofreadPhase = "checking" | "corrected" | "skipped" | "failed"

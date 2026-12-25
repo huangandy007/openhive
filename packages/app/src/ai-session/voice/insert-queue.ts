@@ -1,4 +1,4 @@
-import { VOICE_ERROR } from "./controller"
+import { VOICE_ERROR } from "@/voice/controller"
 
 /**
  * 语音 final 的插入队列（025 T009 / US1）。
