@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, Show, type JSX } from "solid-js"
 import { useLanguage } from "@/context/language"
+import type { dict as en } from "@/i18n/en"
 import { showToast } from "@/utils/toast"
 import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
@@ -85,7 +86,7 @@ const 校对文案键 = {
   skipped: "voice.document.proofreadSkipped",
   failed: "voice.proofread.failed",
   unavailable: "voice.document.proofreadUnavailable",
-} as const satisfies Record<Exclude<VoiceProofreadStatus, "idle">, string>
+} as const satisfies Record<Exclude<VoiceProofreadStatus, "idle">, keyof typeof en>
 
 const 钮类 =
   "flex h-7 cursor-pointer items-center rounded px-2 text-[13px] text-v2-text-text-muted transition-colors hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-base disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-v2-text-text-muted"
@@ -398,7 +399,11 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
               {language.t("voice.document.insert")}
             </button>
             <Show when={占用()}>
-              <span id={面板提示id} data-slot="voice-capture-busy" class="text-[12px] text-v2-state-fg-danger">
+              <span
+                id={面板提示id}
+                data-slot="voice-capture-busy"
+                class="shrink-0 whitespace-nowrap text-[12px] text-v2-state-fg-danger"
+              >
                 {占用提示()}
               </span>
             </Show>

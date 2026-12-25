@@ -502,7 +502,9 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     await 歇两拍()
     expect(有槽(宿主, "voice-proofread-strip")).toBe(true)
     expect(有槽(宿主, "voice-preview-strip")).toBe(false)
-    expect(取槽(宿主, "voice-proofread-status").textContent).toBe("正在校对…")
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe(
+      中文词典["voice.document.proofreadChecking"],
+    )
   })
 
   test("[FR-004] 操作栏同一行：flex-nowrap + overflow-x-auto，按钮不折行", async () => {
@@ -584,6 +586,9 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     const 提示 = 取槽(宿主, "voice-capture-busy")
     expect(话筒.disabled).toBe(true)
     expect(提示.textContent).toBe("另一处正在语音输入")
+    const 提示类 = 提示.className.split(/\s+/)
+    expect(提示类.includes("shrink-0")).toBe(true)
+    expect(提示类.includes("whitespace-nowrap")).toBe(true)
     expect(话筒.getAttribute("title")).toBe("另一处正在语音输入")
     const 指向 = 话筒.getAttribute("aria-describedby")
     expect(指向 !== null).toBe(true)
@@ -634,18 +639,24 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     expect(假.calls.clear).toBe(1)
     expect(有槽(宿主, "document-voice-panel")).toBe(true)
     expect(取语音框(宿主).value).toBe("")
+    // 清空后空文本 + idle：插入必须禁用（空文本守卫不可只靠录音阶段）。
+    expect(取按钮(宿主, "document-voice-insert").disabled).toBe(true)
   })
 
-  test("[FR-004] 插入按钮禁用规则：空文本、recording、finalizing 禁用；有文本且 idle/checking 可用", async () => {
+  test("[FR-004] 插入按钮禁用规则：空文本与 recording/finalizing 禁用；有文本且 checking/corrected/skipped/failed/unavailable 可用", async () => {
     await 准备中文()
     const { 宿主, 假 } = 挂面板()
     取按钮(宿主, "document-voice-entry").click()
     await 歇两拍()
 
     const 插入 = () => 取按钮(宿主, "document-voice-insert")
-    expect(插入().disabled).toBe(true) // 空文本
+    // 无草稿点击入口会让假控制器进入 recording；先显式回 idle，单独钉「空文本 + idle」。
+    假.setPhase("idle")
+    await 歇两拍()
+    expect(假.controller.state().phase).toBe("idle")
+    expect(插入().disabled).toBe(true)
 
-    // 空文本但 recording 也禁用（两条都覆盖）。
+    // 空文本 + recording 也禁用（两条都覆盖）。
     假.setPhase("recording")
     await 歇两拍()
     expect(插入().disabled).toBe(true)
