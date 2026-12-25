@@ -1,0 +1,793 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { createSignal, type JSX } from "solid-js"
+import { render } from "solid-js/web"
+import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/language"
+import { PlatformProvider, type Platform } from "@/context/platform"
+import { dict as 中文词典 } from "@/i18n/zh"
+import { createVoiceCaptureCoordinator } from "@/voice/capture-coordinator"
+import type { VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
+import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
+import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
+import type { 文档语音控制器 } from "./voice-draft-controller"
+import {
+  清空全部语音草稿,
+  清空语音草稿,
+  设语音草稿校对,
+  设语音草稿文本,
+  语音草稿字数,
+} from "./voice-draft-store"
+import {
+  语音框默认字号,
+  语音框最大字号,
+  语音框最小字号,
+  语音框最小高度,
+  重置语音面板偏好仅测试,
+  设语音框高度,
+  语音框字号,
+} from "./voice-panel-prefs"
+import { DocumentVoice, type DocumentVoiceProps } from "./voice-panel"
+
+/**
+ * 文档语音面板 UI（030 T009 / 契约 §6 / FR-003、FR-004、FR-008、FR-022）。
+ *
+ * 用假 `文档语音控制器` + 真实草稿 store 驱动组件；不碰真实麦克风 / 网络 / 校对 / Toast。
+ * 组件依赖 `useLanguage()`，无 provider 会当场抛，所以统一套 Platform + Language 两层；
+ * 「不存在」一律断布尔或 `querySelector === null`（`LEARNINGS #013-12`）。
+ *
+ * 配对说明：控制器创建接线用可注入的底层 `createVoiceController` 替身验证（T009 还不做
+ * `insert()`，组件不假设控制器类型上有 `insert`，只在运行期探测可选方法或经 `onInsert` 回调）。
+ */
+
+const 路径 = "docs/note.md"
+
+/** 挂过的卸载函数，`afterEach` 里统一收（`LEARNINGS #005-03`：先 dispose、再摘节点）。 */
+const 挂过的: Array<() => void> = []
+
+beforeEach(() => {
+  清空全部语音草稿()
+  重置语音面板偏好仅测试()
+})
+
+afterEach(() => {
+  while (挂过的.length) 挂过的.pop()!()
+  document.body.innerHTML = ""
+  清空全部语音草稿()
+  重置语音面板偏好仅测试()
+})
+
+/** `LanguageProvider` 的 `init` 会取 platform；本文件不测平台行为，只要一个 web 壳。 */
+// oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- `Platform` 是巨型联合类型，本文件只用到 `platform` 字段。
+const 假平台 = { platform: "web" } as unknown as Platform
+
+/** 渲染进 body，统一套 Platform + Language 两层 provider；`locale` 默认 zh。 */
+function 挂到(内容: () => JSX.Element, locale: Locale = "zh") {
+  const 宿主 = document.createElement("div")
+  document.body.appendChild(宿主)
+  let 已卸 = false
+  const 停 = render(
+    () => (
+      <PlatformProvider value={假平台}>
+        <LanguageProvider locale={locale}>{内容()}</LanguageProvider>
+      </PlatformProvider>
+    ),
+    宿主,
+  )
+  const 卸载 = () => {
+    if (已卸) return
+    已卸 = true
+    停()
+    宿主.remove()
+  }
+  挂过的.push(卸载)
+  return { 宿主, 卸载 }
+}
+
+interface 假控制器调用 {
+  toggleRecording: number
+  cancelRecording: number
+  userEditedText: string[]
+  setComposing: boolean[]
+  clear: number
+  cancelForLifecycle: number
+  dispose: number
+  insert: number
+}
+
+interface 假控制器 {
+  controller: 文档语音控制器 & { insert?: () => boolean }
+  calls: 假控制器调用
+  setPhase(phase: VoicePhase): void
+  setElapsed(ms: number): void
+  setPreview(stable: string, volatile: string): void
+  setBlocked(blocked: boolean): void
+}
+
+function 建假控制器(选项: { 带插入?: boolean; 插入结果?: boolean } = {}): 假控制器 {
+  const [状态, 写状态] = createSignal<VoiceState>({ phase: "idle" })
+  const [耗时, 写耗时] = createSignal(0)
+  const [预览, 写预览] = createSignal({ stable: "", volatile: "" })
+  const [占用, 写占用] = createSignal(false)
+  const calls: 假控制器调用 = {
+    toggleRecording: 0,
+    cancelRecording: 0,
+    userEditedText: [],
+    setComposing: [],
+    clear: 0,
+    cancelForLifecycle: 0,
+    dispose: 0,
+    insert: 0,
+  }
+  const 插入结果 = 选项.插入结果 ?? true
+
+  const controller: 文档语音控制器 & { insert?: () => boolean } = {
+    state: () => 状态(),
+    elapsedMs: () => 耗时(),
+    preview: () => 预览(),
+    blocked: () => 占用(),
+    toggleRecording() {
+      calls.toggleRecording++
+      const phase = 状态().phase
+      if (phase === "idle" || phase === "error") 写状态({ phase: "recording" })
+      else if (phase === "recording") 写状态({ phase: "finalizing" })
+    },
+    cancelRecording() {
+      calls.cancelRecording++
+      写状态({ phase: "idle" })
+      写预览({ stable: "", volatile: "" })
+    },
+    userEditedText(text) {
+      calls.userEditedText.push(text)
+      设语音草稿文本(路径, text)
+    },
+    setComposing(composing) {
+      calls.setComposing.push(composing)
+    },
+    clear() {
+      calls.clear++
+      清空语音草稿(路径)
+    },
+    cancelForLifecycle() {
+      calls.cancelForLifecycle++
+      写状态({ phase: "idle" })
+    },
+    dispose() {
+      calls.dispose++
+      写状态({ phase: "idle" })
+    },
+  }
+  if (选项.带插入) {
+    controller.insert = () => {
+      calls.insert++
+      if (插入结果) 清空语音草稿(路径)
+      return 插入结果
+    }
+  }
+
+  return {
+    controller,
+    calls,
+    setPhase: (phase) => 写状态({ phase }),
+    setElapsed: 写耗时,
+    setPreview: (stable, volatile) => 写预览({ stable, volatile }),
+    setBlocked: 写占用,
+  }
+}
+
+function 准备草稿(文本: string, 状态: VoiceProofreadStatus = "idle") {
+  设语音草稿文本(路径, 文本)
+  if (状态 !== "idle") 设语音草稿校对(路径, 状态)
+}
+
+interface 挂面板选项 {
+  覆盖?: Partial<DocumentVoiceProps>
+  假?: 假控制器
+  locale?: Locale
+}
+
+function 挂面板(选项: 挂面板选项 = {}) {
+  const 假 = 选项.假 ?? 建假控制器()
+  const props: DocumentVoiceProps = {
+    path: 路径,
+    controller: 假.controller,
+    ...选项.覆盖,
+  }
+  const { 宿主, 卸载 } = 挂到(() => <DocumentVoice {...props} />, 选项.locale ?? "zh")
+  return { 宿主, 假, 卸载 }
+}
+
+const 槽 = (宿主: HTMLElement, 名: string) => 宿主.querySelector<HTMLElement>(`[data-slot='${名}']`)
+/** 「某处有 / 没有」一律断布尔（`LEARNINGS #013-12`）。 */
+const 有槽 = (宿主: HTMLElement, 名: string) => 槽(宿主, 名) !== null
+
+function 取槽(宿主: HTMLElement, 名: string): HTMLElement {
+  expect(有槽(宿主, 名)).toBe(true)
+  const 元素 = 槽(宿主, 名)
+  if (元素 === null) throw new Error(`缺少 [data-slot='${名}']`)
+  return 元素
+}
+
+function 取动作(宿主: HTMLElement, 动作: string): HTMLButtonElement {
+  const 钮 = 宿主.querySelector<HTMLButtonElement>(`[data-action='${动作}']`)
+  expect(钮 !== null).toBe(true)
+  if (钮 === null) throw new Error(`缺少 [data-action='${动作}']`)
+  return 钮
+}
+
+function 取按钮(宿主: HTMLElement, 名: string): HTMLButtonElement {
+  const 钮 = 宿主.querySelector<HTMLButtonElement>(`[data-slot='${名}']`)
+  expect(钮 !== null).toBe(true)
+  if (钮 === null) throw new Error(`缺少 button[data-slot='${名}']`)
+  return 钮
+}
+
+/** 取语音文本框（`<textarea>`），先断存在再返回。 */
+function 取语音框(宿主: HTMLElement): HTMLTextAreaElement {
+  const 框 = 宿主.querySelector<HTMLTextAreaElement>("[data-slot='document-voice-text']")
+  expect(框 !== null).toBe(true)
+  if (框 === null) throw new Error("缺少 textarea[data-slot='document-voice-text']")
+  return 框
+}
+
+/** 让 Solid 的渲染队列跑完（同 `voice-preview-strip.test.tsx` 的等法）。 */
+const 歇两拍 = async () => {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+/** 轮询等待条件成立（计时器用例用；避免写死 sleep 时长）。 */
+async function 等到(条件: () => boolean, 超时毫秒 = 1000) {
+  const 截止 = Date.now() + 超时毫秒
+  while (!条件()) {
+    if (Date.now() > 截止) throw new Error("等待条件超时")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+async function 准备中文() {
+  await loadLocaleDict("zh")
+}
+
+describe("[FR-003] 入口文案与点击行为", () => {
+  test("[FR-003] 无草稿：入口显示「🎤 语音输入」，点击展开面板并开始录音", async () => {
+    await 准备中文()
+    const { 宿主, 假 } = 挂面板()
+
+    expect(有槽(宿主, "document-voice-panel")).toBe(false)
+    const 入口 = 取按钮(宿主, "document-voice-entry")
+    expect(入口.textContent).toBe(`🎤 ${中文词典["voice.button.label"]}`)
+    expect(入口.textContent?.includes("语音输入")).toBe(true)
+    expect(入口.getAttribute("aria-label")?.includes(中文词典["voice.button.label"])).toBe(true)
+    expect(假.calls.toggleRecording).toBe(0)
+
+    入口.click()
+    await 歇两拍()
+
+    expect(假.calls.toggleRecording).toBe(1)
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(有槽(宿主, "document-voice-entry")).toBe(false)
+  })
+
+  test("[FR-003] 有草稿：入口显示「语音草稿待插入 · N 字」（Unicode 码点），点击只展开不自动录音", async () => {
+    await 准备中文()
+    准备草稿("你好😀")
+    const { 宿主, 假 } = 挂面板()
+
+    const 入口 = 取按钮(宿主, "document-voice-entry")
+    const 期望 = 中文词典["voice.document.pending"].replace("{{n}}", String(语音草稿字数("你好😀")))
+    expect(入口.textContent).toBe(期望)
+    expect(入口.textContent).toBe("语音草稿待插入 · 3 字")
+
+    入口.click()
+    await 歇两拍()
+
+    expect(假.calls.toggleRecording).toBe(0)
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(取槽(宿主, "document-voice-text").textContent).toBe("")
+    // 文本框是 textarea，value 才是草稿文本。
+    expect(取语音框(宿主).value).toBe("你好😀")
+  })
+
+  test("[FR-003] 被占用：入口禁用 + 可见提示，title / aria-describedby 指向提示，点击不触发", async () => {
+    await 准备中文()
+    const { 宿主, 假 } = 挂面板()
+    假.setBlocked(true)
+    await 歇两拍()
+
+    const 入口 = 取按钮(宿主, "document-voice-entry")
+    const 提示 = 取槽(宿主, "voice-capture-busy")
+    expect(入口.disabled).toBe(true)
+    expect(提示.textContent).toBe("另一处正在语音输入")
+    expect(入口.getAttribute("title")).toBe("另一处正在语音输入")
+    const 指向 = 入口.getAttribute("aria-describedby")
+    expect(指向 !== null).toBe(true)
+    expect(指向 === 提示.id).toBe(true)
+
+    // 即便用程序化事件绕过 disabled，也不得触发录音。
+    入口.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 歇两拍()
+    expect(假.calls.toggleRecording).toBe(0)
+    expect(有槽(宿主, "document-voice-panel")).toBe(false)
+  })
+
+  test("[FR-003] 未注入控制器：按 path 创建真实控制器获取唯一 ownerId，卸载时释放采集权", async () => {
+    const 协调器: VoiceCaptureCoordinator = createVoiceCaptureCoordinator()
+    let 捕获依赖: VoiceControllerDeps | undefined
+    let 底层切换 = 0
+    const 底层: VoiceController = {
+      toggle: () => {
+        底层切换++
+      },
+      cancel: () => {},
+      dispose: () => {},
+      state: () => ({ phase: "idle" }),
+      elapsedMs: () => 0,
+      droppedFrames: () => 0,
+    }
+    const { 宿主, 卸载 } = 挂到(
+      () => (
+        <DocumentVoice
+          path={路径}
+          coordinator={协调器}
+          createVoiceController={(deps) => {
+            捕获依赖 = deps
+            return 底层
+          }}
+          proofreadApi={{ async proofread() { return { kind: "failed" } } }}
+          currentModel={() => undefined}
+        />
+      ),
+      "en",
+    )
+
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    expect(捕获依赖 !== undefined).toBe(true)
+    expect(typeof 捕获依赖?.onFinal).toBe("function")
+    expect(typeof 捕获依赖?.onPreview).toBe("function")
+    expect(typeof 捕获依赖?.onStateChange).toBe("function")
+    expect(底层切换).toBe(1)
+    const 持有者 = 协调器.activeOwner()
+    expect(持有者 !== undefined).toBe(true)
+    expect(/^document:docs\/note\.md#\d+$/.test(持有者 ?? "")).toBe(true)
+
+    卸载()
+    await 歇两拍()
+    expect(协调器.activeOwner()).toBe(undefined)
+  })
+})
+
+describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
+  test("[FR-004] 展开面板：文本框/操作栏齐全，操作按钮全是原生 button 且 mousedown 阻止默认", async () => {
+    await 准备中文()
+    准备草稿("草稿")
+    const { 宿主 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(有槽(宿主, "document-voice-text")).toBe(true)
+    expect(有槽(宿主, "document-voice-actions")).toBe(true)
+    const 钮们: HTMLButtonElement[] = [
+      取按钮(宿主, "document-voice-mic"),
+      取动作(宿主, "voice-font-smaller"),
+      取动作(宿主, "voice-font-larger"),
+      取按钮(宿主, "document-voice-clear"),
+      取按钮(宿主, "document-voice-insert"),
+    ]
+    for (const 钮 of 钮们) {
+      expect(钮.tagName).toBe("BUTTON")
+      expect(钮.type).toBe("button")
+      expect(钮.tabIndex >= 0).toBe(true)
+      const 按下 = new MouseEvent("mousedown", { bubbles: true, cancelable: true })
+      钮.dispatchEvent(按下)
+      expect(按下.defaultPrevented).toBe(true)
+    }
+  })
+
+  test("[FR-004] 预览条与校对状态条互斥：recording 只显示预览条，其余按校对态显示，idle 都不显示", async () => {
+    await 准备中文()
+    准备草稿("已经定稿", "corrected")
+    const { 宿主, 假 } = 挂面板()
+    假.setPreview("稳定句", "波动句")
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    // 非录音 + 校对态：只显示校对条。
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(true)
+    expect(有槽(宿主, "voice-preview-strip")).toBe(false)
+
+    // 进入 recording：只显示预览条，校对条让位。
+    假.setElapsed(65_000)
+    假.setPhase("recording")
+    await 歇两拍()
+    expect(有槽(宿主, "voice-preview-strip")).toBe(true)
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
+    expect(取槽(宿主, "voice-preview-stable").textContent).toBe("稳定句")
+    expect(取槽(宿主, "voice-preview-volatile").textContent).toBe("波动句")
+    expect(取槽(宿主, "voice-preview-timer").textContent).toBe("01:05")
+
+    // 预览条取消按钮回调到 controller.cancelRecording。
+    const 取消 = 宿主.querySelector<HTMLButtonElement>("button[aria-label='取消语音输入']")
+    expect(取消 !== null).toBe(true)
+    取消?.click()
+    expect(假.calls.cancelRecording).toBe(1)
+
+    // 回到 idle 且校对态归 idle：两条都消失。
+    假.setPhase("idle")
+    设语音草稿校对(路径, "idle")
+    await 歇两拍()
+    expect(有槽(宿主, "voice-preview-strip")).toBe(false)
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
+  })
+
+  test("[FR-004] 话筒按钮：阶段文案、aria-pressed 仅 recording 为 true、finalizing 禁用", async () => {
+    await 准备中文()
+    准备草稿("草稿")
+    const { 宿主, 假 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 话筒 = () => 取按钮(宿主, "document-voice-mic")
+    expect(话筒().textContent).toBe("开始录音")
+    expect(话筒().getAttribute("aria-pressed")).toBe("false")
+    expect(话筒().disabled).toBe(false)
+
+    for (const 相位 of ["requesting_permission", "connecting"] as const) {
+      假.setPhase(相位)
+      await 歇两拍()
+      expect(话筒().textContent).toBe("开始录音")
+      expect(话筒().getAttribute("aria-pressed")).toBe("false")
+    }
+
+    假.setPhase("recording")
+    await 歇两拍()
+    expect(话筒().textContent).toBe("停止录音")
+    expect(话筒().getAttribute("aria-pressed")).toBe("true")
+    expect(话筒().disabled).toBe(false)
+
+    话筒().click()
+    expect(假.calls.toggleRecording).toBe(1)
+
+    假.setPhase("finalizing")
+    await 歇两拍()
+    expect(话筒().textContent).toBe("正在完成…")
+    expect(话筒().getAttribute("aria-pressed")).toBe("false")
+    expect(话筒().disabled).toBe(true)
+  })
+
+  test("[FR-004] 面板内被占用：话筒禁用 + 可见提示 + title / aria-describedby 指向提示", async () => {
+    await 准备中文()
+    准备草稿("草稿")
+    const { 宿主, 假 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    假.setBlocked(true)
+    await 歇两拍()
+
+    const 话筒 = 取按钮(宿主, "document-voice-mic")
+    const 提示 = 取槽(宿主, "voice-capture-busy")
+    expect(话筒.disabled).toBe(true)
+    expect(提示.textContent).toBe("另一处正在语音输入")
+    expect(话筒.getAttribute("title")).toBe("另一处正在语音输入")
+    const 指向 = 话筒.getAttribute("aria-describedby")
+    expect(指向 !== null).toBe(true)
+    expect(指向 === 提示.id).toBe(true)
+
+    话筒.click()
+    await 歇两拍()
+    expect(假.calls.toggleRecording).toBe(0)
+  })
+
+  test("[FR-004] 文本框：placeholder / value / class，input 与输入法组合事件接到 controller", async () => {
+    await 准备中文()
+    准备草稿("初稿")
+    const { 宿主, 假 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 框 = 取语音框(宿主)
+    expect(框.tagName).toBe("TEXTAREA")
+    expect(框.placeholder).toBe(中文词典["voice.document.placeholder"])
+    expect(框.value).toBe("初稿")
+    const 类 = 框.className.split(/\s+/)
+    for (const 名 of ["resize-y", "min-h-16", "max-h-[50vh]"]) {
+      expect(类.includes(名)).toBe(true)
+    }
+
+    框.value = "人工改过"
+    框.dispatchEvent(new Event("input", { bubbles: true }))
+    框.dispatchEvent(new Event("compositionstart", { bubbles: true }))
+    框.dispatchEvent(new Event("compositionend", { bubbles: true }))
+    await 歇两拍()
+
+    expect(假.calls.userEditedText).toEqual(["人工改过"])
+    expect(假.calls.setComposing).toEqual([true, false])
+    expect(框.value).toBe("人工改过")
+  })
+
+  test("[FR-004] 清空按钮调用 controller.clear 且面板保持展开", async () => {
+    await 准备中文()
+    准备草稿("要清掉的")
+    const { 宿主, 假 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    取按钮(宿主, "document-voice-clear").click()
+    await 歇两拍()
+
+    expect(假.calls.clear).toBe(1)
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(取语音框(宿主).value).toBe("")
+  })
+
+  test("[FR-004] 插入按钮禁用规则：空文本、recording、finalizing 禁用；有文本且 idle/checking 可用", async () => {
+    await 准备中文()
+    const { 宿主, 假 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 插入 = () => 取按钮(宿主, "document-voice-insert")
+    expect(插入().disabled).toBe(true) // 空文本
+
+    // 空文本但 recording 也禁用（两条都覆盖）。
+    假.setPhase("recording")
+    await 歇两拍()
+    expect(插入().disabled).toBe(true)
+
+    假.setPhase("idle")
+    设语音草稿文本(路径, "有内容")
+    await 歇两拍()
+    expect(插入().disabled).toBe(false)
+
+    for (const 相位 of ["recording", "finalizing"] as const) {
+      假.setPhase(相位)
+      await 歇两拍()
+      expect(插入().disabled).toBe(true)
+    }
+
+    假.setPhase("idle")
+    设语音草稿校对(路径, "checking")
+    await 歇两拍()
+    expect(插入().disabled).toBe(false)
+  })
+
+  test("[FR-004] 无 insert 方法时经 onInsert 回调：成功收起面板，失败保留草稿与面板", async () => {
+    await 准备中文()
+    准备草稿("要插入")
+    const 调用: string[] = []
+    let 结果 = true
+    const { 宿主 } = 挂面板({
+      覆盖: {
+        onInsert: (text) => {
+          调用.push(text)
+          if (结果) 清空语音草稿(路径)
+          return 结果
+        },
+      },
+    })
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    取按钮(宿主, "document-voice-insert").click()
+    await 歇两拍()
+    expect(调用).toEqual(["要插入"])
+    expect(有槽(宿主, "document-voice-panel")).toBe(false)
+    expect(有槽(宿主, "document-voice-entry")).toBe(true)
+
+    // 失败路径：重新准备草稿并展开，onInsert 返回 false ⇒ 保持面板与草稿。
+    结果 = false
+    准备草稿("插不进去")
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    取按钮(宿主, "document-voice-insert").click()
+    await 歇两拍()
+    expect(调用).toEqual(["要插入", "插不进去"])
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(取语音框(宿主).value).toBe("插不进去")
+  })
+
+  test("[FR-004] 控制器提供 insert() 时优先走它，成功收起面板", async () => {
+    await 准备中文()
+    准备草稿("走控制器")
+    const 假 = 建假控制器({ 带插入: true, 插入结果: true })
+    const { 宿主 } = 挂面板({ 假 })
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    取按钮(宿主, "document-voice-insert").click()
+    await 歇两拍()
+
+    expect(假.calls.insert).toBe(1)
+    expect(有槽(宿主, "document-voice-panel")).toBe(false)
+    expect(有槽(宿主, "document-voice-entry")).toBe(true)
+  })
+
+  test("[FR-004] recording/finalizing 期间按 100ms 驱动 elapsedMs，离开阶段与卸载时清理间隔计时器", async () => {
+    await 准备中文()
+    准备草稿("计时")
+    const 原set = globalThis.setInterval
+    const 原clear = globalThis.clearInterval
+    const 我们建的 = new Set<unknown>()
+    let 建数 = 0
+    let 清数 = 0
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试替身，仅计数 100ms 间隔
+    globalThis.setInterval = ((handler: TimerHandler, timeout?: number) => {
+      const id = 原set(handler, timeout)
+      if (timeout === 100) {
+        建数++
+        我们建的.add(id)
+      }
+      return id
+    }) as unknown as typeof setInterval
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试替身，配合上面的计数
+    globalThis.clearInterval = ((id: number | undefined) => {
+      if (我们建的.has(id)) 清数++
+      return 原clear(id)
+    }) as unknown as typeof clearInterval
+
+    try {
+      const { 宿主, 假, 卸载 } = 挂面板()
+      取按钮(宿主, "document-voice-entry").click()
+      await 歇两拍()
+      expect(建数).toBe(0) // idle：不建计时器
+
+      假.setPhase("recording")
+      await 歇两拍()
+      expect(建数).toBe(1)
+      expect(取槽(宿主, "voice-preview-timer").textContent).toBe("00:00")
+
+      假.setElapsed(1500)
+      await 等到(() => 取槽(宿主, "voice-preview-timer").textContent === "00:01")
+
+      假.setPhase("finalizing")
+      await 歇两拍()
+      expect(建数).toBe(1) // recording → finalizing 不重建
+      expect(清数).toBe(0)
+
+      假.setPhase("idle")
+      await 歇两拍()
+      expect(清数).toBe(1)
+
+      假.setPhase("recording")
+      await 歇两拍()
+      expect(建数).toBe(2)
+
+      卸载()
+      await 歇两拍()
+      expect(清数).toBe(建数)
+    } finally {
+      globalThis.setInterval = 原set
+      globalThis.clearInterval = 原clear
+    }
+  })
+})
+
+describe("[FR-008] 高度与字号", () => {
+  test("[FR-008] 文本框 height/font-size style 跟偏好走，class 含 resize-y min-h-16 max-h-[50vh]", async () => {
+    await 准备中文()
+    准备草稿("样式")
+    const 目标高 = Math.min(160, Math.max(64, Math.floor(window.innerHeight * 0.5)))
+    设语音框高度(目标高)
+    const { 宿主 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 框 = 取语音框(宿主)
+    expect(框.style.height).toBe(`${目标高}px`)
+    expect(框.style.fontSize || 框.style.getPropertyValue("font-size")).toBe(`${语音框默认字号}px`)
+    const 类 = 框.className.split(/\s+/)
+    for (const 名 of ["resize-y", "min-h-16", "max-h-[50vh]"]) {
+      expect(类.includes(名)).toBe(true)
+    }
+
+    设语音框高度(语音框最小高度)
+    await 歇两拍()
+    expect(框.style.height).toBe("64px")
+  })
+
+  test("[FR-008] A-/A+ 每次步进 2px，到 12/24 边界禁用；文案与 aria-label 固定", async () => {
+    await 准备中文()
+    准备草稿("字号")
+    const { 宿主 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 缩小 = () => 取动作(宿主, "voice-font-smaller")
+    const 放大 = () => 取动作(宿主, "voice-font-larger")
+    const 框 = 取语音框(宿主)
+    const 当前字号 = () => 框.style.fontSize || 框.style.getPropertyValue("font-size")
+
+    expect(缩小().textContent).toBe("A-")
+    expect(放大().textContent).toBe("A+")
+    expect(缩小().getAttribute("aria-label")).toBe(中文词典["voice.document.fontSmaller"])
+    expect(放大().getAttribute("aria-label")).toBe(中文词典["voice.document.fontLarger"])
+    expect(当前字号()).toBe(`${语音框默认字号}px`)
+    expect(缩小().disabled).toBe(false)
+    expect(放大().disabled).toBe(false)
+
+    缩小().click()
+    await 歇两拍()
+    expect(语音框字号()).toBe(语音框最小字号)
+    expect(当前字号()).toBe(`${语音框最小字号}px`)
+    expect(缩小().disabled).toBe(true)
+    expect(放大().disabled).toBe(false)
+
+    // 从 12 一路放大到 24（6 次 × 2px）。
+    for (let 次 = 0; 次 < 6; 次++) {
+      放大().click()
+      await 歇两拍()
+    }
+    expect(语音框字号()).toBe(语音框最大字号)
+    expect(当前字号()).toBe(`${语音框最大字号}px`)
+    expect(放大().disabled).toBe(true)
+    expect(缩小().disabled).toBe(false)
+
+    // 边界上再触发（disabled 的按钮不响应 click）也停住。
+    放大().click()
+    await 歇两拍()
+    expect(语音框字号()).toBe(语音框最大字号)
+  })
+})
+
+describe("[FR-022] 固定中文文案", () => {
+  test("[FR-022] 入口/话筒/清空/插入/占用/占位文案逐字一致", async () => {
+    await 准备中文()
+    const 空 = 挂面板()
+    expect(取按钮(空.宿主, "document-voice-entry").textContent).toBe("🎤 语音输入")
+    空.卸载()
+
+    const { 宿主, 假 } = 挂面板()
+    假.setBlocked(true)
+    await 歇两拍()
+    expect(取槽(宿主, "voice-capture-busy").textContent).toBe("另一处正在语音输入")
+    假.setBlocked(false)
+    准备草稿("待插入文案")
+    await 歇两拍()
+    expect(取按钮(宿主, "document-voice-entry").textContent).toBe("语音草稿待插入 · 5 字")
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    expect(取槽(宿主, "document-voice-text").getAttribute("placeholder")).toBe("语音识别文字会显示在这里")
+    expect(取按钮(宿主, "document-voice-mic").textContent).toBe("开始录音")
+    expect(取按钮(宿主, "document-voice-clear").textContent).toBe("清空")
+    expect(取按钮(宿主, "document-voice-insert").textContent).toBe("插入")
+    expect(取动作(宿主, "voice-font-smaller").textContent).toBe("A-")
+    expect(取动作(宿主, "voice-font-larger").textContent).toBe("A+")
+
+    假.setPhase("recording")
+    await 歇两拍()
+    expect(取按钮(宿主, "document-voice-mic").textContent).toBe("停止录音")
+
+    假.setPhase("finalizing")
+    await 歇两拍()
+    expect(取按钮(宿主, "document-voice-mic").textContent).toBe("正在完成…")
+  })
+
+  test("[FR-022] 校对状态固定文案逐字一致，idle 不渲染状态条", async () => {
+    await 准备中文()
+    const 期望: Array<[Exclude<VoiceProofreadStatus, "idle">, string]> = [
+      ["checking", "正在校对…"],
+      ["corrected", "已校对"],
+      ["skipped", "校对已跳过"],
+      ["failed", "校对未完成，已保留原文"],
+      ["unavailable", "未校对：未选择模型，已保留原文"],
+    ]
+    for (const [状态, 文案] of 期望) {
+      清空全部语音草稿()
+      准备草稿("校对文案", 状态)
+      const { 宿主, 卸载 } = 挂面板()
+      取按钮(宿主, "document-voice-entry").click()
+      await 歇两拍()
+      expect(取槽(宿主, "voice-proofread-status").textContent).toBe(文案)
+      卸载()
+    }
+
+    清空全部语音草稿()
+    准备草稿("无状态")
+    const { 宿主 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
+  })
+})

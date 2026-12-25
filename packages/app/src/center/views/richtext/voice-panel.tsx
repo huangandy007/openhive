@@ -1,0 +1,356 @@
+import { createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, Show, type JSX } from "solid-js"
+import { useLanguage } from "@/context/language"
+import { showToast } from "@/utils/toast"
+import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
+import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
+import { currentVoiceModel, type VoiceModelRef } from "@/voice/model-source"
+import { createProofreadApi, type ProofreadApi } from "@/voice/proofread-api"
+import type { VoiceRuntimeDeps } from "@/voice/support"
+import type { VoiceProofreadStatus } from "@/voice/types"
+import { VoicePreviewStrip } from "@/voice/voice-preview-strip"
+import { VoiceProofreadStrip } from "@/voice/voice-proofread-strip"
+import {
+  创建文档语音控制器,
+  type 文档语音控制器,
+  type 文档语音草稿存储,
+} from "./voice-draft-controller"
+import { 取语音草稿, 语音草稿字数 } from "./voice-draft-store"
+import {
+  语音框最大字号,
+  语音框最小字号,
+  语音框字号,
+  语音框高度,
+  步进语音框字号,
+  设语音框字号,
+} from "./voice-panel-prefs"
+
+/**
+ * 文档编辑语音面板（030 T009 / 契约 §6 / FR-003、FR-004、FR-008、FR-022）。
+ *
+ * 【保留的定制 · 同步上游时不要丢】—— openhive 文档编辑语音输入。
+ *
+ * ## 结构
+ *
+ * - 收起态：`document-voice-entry` 入口（无草稿「🎤 语音输入」；有草稿「语音草稿待插入 · N 字」）。
+ *   无草稿点击 = 展开 + 开始录音；有草稿点击 = 只展开（不自动录音）。
+ * - 展开态：`document-voice-panel`，自上而下 状态槽（预览条 / 校对条互斥）、语音文本框、
+ *   操作栏（话筒、A-/A+、清空、插入；全部原生 button + `onMouseDown preventDefault`）。
+ * - 被占用（协调器）时入口/话筒禁用并显示 `voice-capture-busy`，`title`/`aria-describedby` 指向它。
+ *
+ * ## 与 T008 的边界
+ *
+ * T008 控制器核心还没有 `insert()`（T014 补）：这里**不在类型上假设它存在**，运行期探测
+ * 控制器上的可选 `insert()`，否则退回 `onInsert` 回调；成功才收起面板，失败保留草稿。
+ * T014 把 `insert()` 接到控制器上后，这里无需改结构即可走控制器路径。
+ *
+ * ## 计时
+ *
+ * T008 的 `elapsedMs()` 不是响应式信号，而 `VoicePreviewStrip` 需要持续刷新计时。这里在
+ * 阶段为 `recording` / `finalizing` 时每 100ms 递增一个本地节拍信号驱动重读；离开阶段或
+ * 卸载时清理间隔计时器（`#005-03`：cleanup 必须挂在 effect owner 上）。
+ *
+ * 真几何（拖动高度、50vh 上限、字体实际渲染）归真浏览器 e2e；happy-dom 只钉 style/类名。
+ */
+
+export interface DocumentVoiceProps {
+  /** 文档路径，同时也是语音草稿 store 的键。 */
+  path: string
+  /** 注入控制器（测试/集成）；省略时按下方依赖创建真实控制器。 */
+  controller?: 文档语音控制器
+  /** 注入草稿存储（测试替身）；省略时读写模块级 `voice-draft-store`。 */
+  store?: 文档语音草稿存储
+  /** 以下四项仅在未注入 `controller` 时用于创建真实控制器。 */
+  runtime?: VoiceRuntimeDeps
+  createVoiceController?: (deps: VoiceControllerDeps) => VoiceController
+  proofreadApi?: ProofreadApi
+  currentModel?: () => VoiceModelRef | undefined
+  coordinator?: VoiceCaptureCoordinator
+  /** 转发给控制器 `applyInsert`（T010/T014 接正文插入）。 */
+  applyInsert?: (text: string) => boolean
+  /** T009 阶段的可选插入回落（控制器还没有 `insert()` 时用）。 */
+  onInsert?: (text: string) => boolean
+}
+
+/** 运行期探测的可选插入方法（T014 在控制器上补齐）。 */
+interface 可插入文档语音控制器 extends 文档语音控制器 {
+  insert?: () => boolean
+}
+
+/** 校对状态 → FR-022 固定中文（T012 复核；`idle` 不渲染状态条）。 */
+const 校对固定文案: Record<Exclude<VoiceProofreadStatus, "idle">, string> = {
+  checking: "正在校对…",
+  corrected: "已校对",
+  skipped: "校对已跳过",
+  failed: "校对未完成，已保留原文",
+  unavailable: "未校对：未选择模型，已保留原文",
+}
+
+const 钮类 =
+  "flex h-7 cursor-pointer items-center rounded px-2 text-[13px] text-v2-text-text-muted transition-colors hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-base disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-v2-text-text-muted"
+
+/** 每实例唯一的采集 owner 序号（data-model §4；同路径分屏也不可同时持有）。 */
+let 实例序号 = 0
+const 取ownerId = (path: string) => `document:${path}#${++实例序号}`
+
+export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
+  const language = useLanguage()
+  const [展开, 设展开] = createSignal(false)
+
+  let 语音框: HTMLTextAreaElement | undefined
+
+  /** 交给控制器的语音文本框选区/滚动适配器（T008 `draftView`）。 */
+  const 草稿视图 = {
+    getSelection: () =>
+      语音框 ? { start: 语音框.selectionStart, end: 语音框.selectionEnd } : undefined,
+    setSelection: (范围: { start: number; end: number }) => {
+      const 框 = 语音框
+      if (!框) return
+      const 长 = 框.value.length
+      const start = Math.max(0, Math.min(长, 范围.start))
+      const end = Math.max(start, Math.min(长, 范围.end))
+      框.setSelectionRange(start, end)
+    },
+    scrollToEnd: () => {
+      const 框 = 语音框
+      if (!框) return
+      框.scrollTop = 框.scrollHeight
+    },
+  }
+
+  const 控制器 = createMemo<文档语音控制器>(() => {
+    const 注入 = props.controller
+    if (注入) return 注入
+    const 路径 = props.path
+    return 创建文档语音控制器({
+      path: 路径,
+      ownerId: 取ownerId(路径),
+      coordinator: props.coordinator ?? voiceCaptureCoordinator,
+      runtime: props.runtime,
+      createVoiceController: props.createVoiceController,
+      proofreadApi: props.proofreadApi ?? createProofreadApi(),
+      currentModel: props.currentModel ?? currentVoiceModel,
+      toast: (key) => showToast(language.t(key as Parameters<typeof language.t>[0])),
+      applyInsert: (text) =>
+        props.applyInsert ? props.applyInsert(text) : props.onInsert ? props.onInsert(text) : false,
+      store: props.store,
+      draftView: 草稿视图,
+    })
+  })
+
+  // 生命周期：切换文档 / 路径变化 / 卸载时取消录音与在途校对并释放采集权（草稿保留）。
+  createEffect(() => {
+    const 当前 = 控制器()
+    onCleanup(() => 当前.cancelForLifecycle())
+  })
+
+  // 切换文档：面板收起（本地展开状态不跨文档保留）。
+  createEffect(
+    on(
+      () => props.path,
+      () => 设展开(false),
+      { defer: true },
+    ),
+  )
+
+  // T008 elapsedMs 非响应式：录音/定稿期间每 100ms 滴答一次驱动重读，离开阶段或卸载即清理。
+  const [计时滴, 设计时滴] = createSignal(0)
+  const 计时中 = createMemo(() => {
+    const phase = 控制器().state().phase
+    return phase === "recording" || phase === "finalizing"
+  })
+  createEffect(() => {
+    if (!计时中()) return
+    const id = setInterval(() => 设计时滴((n) => n + 1), 100)
+    onCleanup(() => clearInterval(id))
+  })
+  const 耗时 = () => {
+    计时滴()
+    return 控制器().elapsedMs()
+  }
+
+  const 入口提示id = `document-voice-entry-busy-${createUniqueId()}`
+  const 面板提示id = `document-voice-panel-busy-${createUniqueId()}`
+
+  const 草稿 = () => (props.store ? props.store.get(props.path) : 取语音草稿(props.path))
+  const 草稿文本 = () => 草稿()?.text ?? ""
+  const 阶段 = () => 控制器().state().phase
+  const 录音阶段 = () => {
+    const phase = 阶段()
+    return phase === "recording" || phase === "finalizing"
+  }
+  const 占用 = () => 控制器().blocked()
+  const 占用提示 = () => language.t("voice.capture.busy")
+
+  const 入口文案 = () => {
+    const 文本 = 草稿文本()
+    if (文本 !== "") return language.t("voice.document.pending", { n: 语音草稿字数(文本) })
+    return `🎤 ${language.t("voice.button.label")}`
+  }
+
+  const 点入口 = () => {
+    if (占用()) return
+    const 有草稿 = 草稿文本() !== ""
+    设展开(true)
+    if (!有草稿) 控制器().toggleRecording()
+  }
+
+  const 话筒禁用 = () => 阶段() === "finalizing" || 占用()
+  const 话筒文案 = () => {
+    const phase = 阶段()
+    if (phase === "finalizing") return language.t("voice.preview.finalizing")
+    if (phase === "recording") return language.t("voice.document.stop")
+    return language.t("voice.document.start")
+  }
+  const 点话筒 = () => {
+    if (话筒禁用()) return
+    控制器().toggleRecording()
+  }
+
+  const 缩小字号 = () => 设语音框字号(步进语音框字号(语音框字号(), -1))
+  const 放大字号 = () => 设语音框字号(步进语音框字号(语音框字号(), 1))
+
+  const 点清空 = () => 控制器().clear()
+
+  const 插入禁用 = () => {
+    const phase = 阶段()
+    return 草稿文本() === "" || phase === "recording" || phase === "finalizing"
+  }
+  const 点插入 = () => {
+    if (插入禁用()) return
+    const 当前: 可插入文档语音控制器 = 控制器()
+    let 成功 = false
+    if (typeof 当前.insert === "function") 成功 = 当前.insert()
+    else if (props.onInsert) 成功 = props.onInsert(草稿文本())
+    if (成功) 设展开(false)
+  }
+
+  const 校对显示 = () => {
+    const 状态 = 草稿()?.proofread.status ?? "idle"
+    if (状态 === "idle") return undefined
+    return { phase: 状态, text: 校对固定文案[状态] }
+  }
+
+  return (
+    <>
+      <Show when={!展开()}>
+        <div class="flex items-center gap-2 py-2">
+          <button
+            type="button"
+            data-slot="document-voice-entry"
+            aria-label={入口文案()}
+            title={占用() ? 占用提示() : undefined}
+            aria-describedby={占用() ? 入口提示id : undefined}
+            disabled={占用()}
+            onClick={点入口}
+            class={钮类}
+          >
+            {入口文案()}
+          </button>
+          <Show when={占用()}>
+            <span id={入口提示id} data-slot="voice-capture-busy" class="text-[12px] text-v2-state-fg-danger">
+              {占用提示()}
+            </span>
+          </Show>
+        </div>
+      </Show>
+
+      <Show when={展开()}>
+        <div
+          data-slot="document-voice-panel"
+          class="flex w-full flex-col gap-2 rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-2"
+        >
+          {/* 状态槽互斥：录音/定稿只显示预览条；其余阶段才按校对态显示校对条。 */}
+          <Show when={录音阶段()}>
+            <VoicePreviewStrip
+              phase={阶段() === "finalizing" ? "finalizing" : "recording"}
+              stable={控制器().preview().stable}
+              volatile={控制器().preview().volatile}
+              elapsedMs={耗时()}
+              onCancel={() => 控制器().cancelRecording()}
+            />
+          </Show>
+          <Show when={!录音阶段() && 校对显示()}>
+            {(信息) => <VoiceProofreadStrip phase={信息().phase} text={信息().text} />}
+          </Show>
+
+          <textarea
+            data-slot="document-voice-text"
+            ref={(el) => {
+              语音框 = el
+            }}
+            value={草稿文本()}
+            placeholder={language.t("voice.document.placeholder")}
+            style={{ height: `${语音框高度()}px`, "font-size": `${语音框字号()}px` }}
+            class="w-full resize-y min-h-16 max-h-[50vh] rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-3 font-sans text-v2-text-text-base outline-none"
+            onInput={(事件) => 控制器().userEditedText(事件.currentTarget.value)}
+            onCompositionStart={() => 控制器().setComposing(true)}
+            onCompositionEnd={() => 控制器().setComposing(false)}
+          />
+
+          <div data-slot="document-voice-actions" class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-slot="document-voice-mic"
+              aria-pressed={阶段() === "recording"}
+              aria-label={话筒文案()}
+              title={占用() ? 占用提示() : undefined}
+              aria-describedby={占用() ? 面板提示id : undefined}
+              disabled={话筒禁用()}
+              onMouseDown={(事件) => 事件.preventDefault()}
+              onClick={点话筒}
+              class={钮类}
+            >
+              {话筒文案()}
+            </button>
+            <button
+              type="button"
+              data-action="voice-font-smaller"
+              aria-label={language.t("voice.document.fontSmaller")}
+              disabled={语音框字号() <= 语音框最小字号}
+              onMouseDown={(事件) => 事件.preventDefault()}
+              onClick={缩小字号}
+              class={钮类}
+            >
+              A-
+            </button>
+            <button
+              type="button"
+              data-action="voice-font-larger"
+              aria-label={language.t("voice.document.fontLarger")}
+              disabled={语音框字号() >= 语音框最大字号}
+              onMouseDown={(事件) => 事件.preventDefault()}
+              onClick={放大字号}
+              class={钮类}
+            >
+              A+
+            </button>
+            <button
+              type="button"
+              data-slot="document-voice-clear"
+              onMouseDown={(事件) => 事件.preventDefault()}
+              onClick={点清空}
+              class={钮类}
+            >
+              {language.t("voice.document.clear")}
+            </button>
+            <button
+              type="button"
+              data-slot="document-voice-insert"
+              disabled={插入禁用()}
+              onMouseDown={(事件) => 事件.preventDefault()}
+              onClick={点插入}
+              class={钮类}
+            >
+              {language.t("voice.document.insert")}
+            </button>
+            <Show when={占用()}>
+              <span id={面板提示id} data-slot="voice-capture-busy" class="text-[12px] text-v2-state-fg-danger">
+                {占用提示()}
+              </span>
+            </Show>
+          </div>
+        </div>
+      </Show>
+    </>
+  )
+}
