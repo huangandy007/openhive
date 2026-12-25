@@ -3,15 +3,17 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import * as solidClient from "solid-js/dist/solid.js"
 import type { VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
+import type { VoiceModelRef } from "@/voice/model-source"
+import type { ProofreadApi, ProofreadOutcome, ProofreadRequest } from "@/voice/proofread-api"
 import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
 import type { VoiceDraft } from "./voice-draft-store"
 import type { 文档语音控制器依赖, 文档语音草稿存储 } from "./voice-draft-controller"
 
 /**
- * 文档语音控制器核心（030 T008 / 契约 §5 / FR-005/006/007/012/016/019）。
+ * 文档语音控制器核心（030 T008 / T011 / 契约 §5 / FR-005/006/007/009/010/011/012/016/019/020）。
  *
- * 全部用替身：假 `createVoiceController`、假 coordinator、假草稿 store、假 `draftView`
- * 与 `applyInsert` 探针。不碰真实麦克风 / 定时器 / 音频；不测校对编排（T011）与插入（T014）。
+ * 全部用替身：假 `createVoiceController`、假 coordinator、假草稿 store、假 `draftView`、
+ * 可控假 `ProofreadApi` 与 `applyInsert` 探针。不碰真实麦克风 / 定时器 / 音频；不测插入（T014）。
  *
  * 行为断言不依赖 Solid 响应式：本文件只验控制器行为；响应式读取归浏览器条件组件测试
  * （参照 T003/T005 的说明）。但控制器与真实 store 都在**模块求值期**建 signal，与 T005
@@ -202,13 +204,19 @@ function 建假选区视图() {
   }
 }
 
-function 建环境(选项: { 注入草稿存储?: boolean } = {}) {
+interface 建环境选项 {
+  注入草稿存储?: boolean
+  proofreadApi?: ProofreadApi
+  currentModel?: () => VoiceModelRef | undefined
+}
+
+function 建环境(选项: 建环境选项 = {}) {
   const store = 建假草稿存储()
   const coordinator = 建假协调器()
   const draftView = 建假选区视图()
   const toast: string[] = []
   const inserted: string[] = []
-  const proofreadCalls: unknown[] = []
+  const proofreadCalls: ProofreadRequest[] = []
   let voice: 假语音控制器 | undefined
 
   const createVoiceController = (deps: VoiceControllerDeps): VoiceController => {
@@ -221,13 +229,13 @@ function 建环境(选项: { 注入草稿存储?: boolean } = {}) {
     ownerId: 所有者,
     coordinator: coordinator.coordinator,
     createVoiceController,
-    proofreadApi: {
+    proofreadApi: 选项.proofreadApi ?? {
       async proofread(input) {
         proofreadCalls.push(input)
         return { kind: "failed" }
       },
     },
-    currentModel: () => undefined,
+    currentModel: 选项.currentModel ?? (() => undefined),
     toast: (key) => {
       toast.push(key)
     },
@@ -242,6 +250,65 @@ function 建环境(选项: { 注入草稿存储?: boolean } = {}) {
   const controller = 创建文档语音控制器(deps)
   if (!voice) throw new Error("假 controller 未被创建")
   return { controller, voice, store, coordinator, draftView, toast, inserted, proofreadCalls }
+}
+
+const 测试模型: VoiceModelRef = { providerID: "provider-a", modelID: "model-a" }
+
+interface 假校对接口 {
+  api: ProofreadApi
+  requests: ProofreadRequest[]
+  resolve(index: number, outcome: ProofreadOutcome): void
+  reject(index: number, reason?: unknown): void
+}
+
+/** 手动落定的假校对 API：请求挂起直到测试调用 resolve/reject，用于钉竞态。 */
+function 建假校对接口(): 假校对接口 {
+  const requests: ProofreadRequest[] = []
+  const 待决: Array<{
+    resolve: (outcome: ProofreadOutcome) => void
+    reject: (reason: unknown) => void
+  }> = []
+  return {
+    requests,
+    api: {
+      proofread(input) {
+        requests.push(input)
+        return new Promise<ProofreadOutcome>((resolve, reject) => {
+          待决.push({ resolve, reject })
+        })
+      },
+    },
+    resolve(index, outcome) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决校对请求`)
+      项.resolve(outcome)
+    },
+    reject(index, reason = new Error("proofread boom")) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决校对请求`)
+      项.reject(reason)
+    },
+  }
+}
+
+/** 排空微任务：自然收尾的校对触发延迟到微任务（等同步 onError 置抑制）。 */
+async function 冲刷微任务() {
+  for (let i = 0; i < 5; i++) await Promise.resolve()
+}
+
+/** 从已有草稿起跑「开始录音 → 追加 final → 自然收尾」并等到校对请求发出。 */
+async function 起校对(文本: string) {
+  const api = 建假校对接口()
+  const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+  env.store.map.set(路径, { text: 文本, proofread: { status: "idle" } })
+  env.controller.toggleRecording()
+  env.voice.enterPhase("recording")
+  env.voice.enterPhase("finalizing")
+  env.voice.enterPhase("idle")
+  await 冲刷微任务()
+  expect(api.requests.length).toBe(1)
+  expect(env.store.map.get(路径)?.proofread.status).toBe("checking")
+  return { env, api }
 }
 
 beforeEach(() => {
@@ -552,16 +619,19 @@ describe("输入法组合 [FR-006]", () => {
 })
 
 describe("预览条取消 [FR-007]", () => {
-  test("[FR-007] 保留已入文本框 final、丢弃 pending、释放 owner、清预览、不触发校对/正文", () => {
-    const env = 建环境()
+  test("[FR-007] 保留已入文本框 final、丢弃 pending、释放 owner、清预览、定稿中取消不触发校对/正文", async () => {
+    // 定稿中取消：fake cancel 会把 finalizing→idle 推给 onStateChange；必须被抑制，不能被当成自然收尾。
+    const env = 建环境({ currentModel: () => 测试模型 })
     env.controller.toggleRecording()
     env.voice.enterPhase("recording")
     env.voice.final("已定稿")
     env.controller.setComposing(true)
     env.voice.final("暂存")
     env.voice.partial("稳定", "波动")
+    env.voice.enterPhase("finalizing")
 
     env.controller.cancelRecording()
+    await 冲刷微任务()
 
     expect(env.voice.calls.cancel).toBe(1)
     expect(env.coordinator.owner()).toBe(undefined)
@@ -574,9 +644,11 @@ describe("预览条取消 [FR-007]", () => {
     const 选区写入数 = env.draftView.setCalls.length
     const 滚动数 = env.draftView.scrollCount()
     env.controller.setComposing(false)
+    await 冲刷微任务()
     expect(env.store.map.get(路径)?.text).toBe("已定稿")
     expect(env.draftView.setCalls.length).toBe(选区写入数)
     expect(env.draftView.scrollCount()).toBe(滚动数)
+    expect(env.proofreadCalls).toEqual([])
   })
 
   test("[FR-007] 取消后再次录音继续追加到已有内容之后", () => {
@@ -684,16 +756,18 @@ describe("人工编辑 [FR-006]", () => {
 })
 
 describe("生命周期与销毁 [FR-016]", () => {
-  test("[FR-016] cancelForLifecycle：取消录音、释放 owner、清 pending/预览，保留草稿", () => {
-    const env = 建环境()
+  test("[FR-016] cancelForLifecycle：取消录音、释放 owner、清 pending/预览，保留草稿，定稿中切换不触发校对", async () => {
+    const env = 建环境({ currentModel: () => 测试模型 })
     env.controller.toggleRecording()
     env.voice.enterPhase("recording")
     env.voice.final("已入")
     env.controller.setComposing(true)
     env.voice.final("暂存")
     env.voice.partial("稳定", "波动")
+    env.voice.enterPhase("finalizing")
 
     env.controller.cancelForLifecycle()
+    await 冲刷微任务()
 
     expect(env.voice.calls.cancel).toBe(1)
     expect(env.coordinator.owner()).toBe(undefined)
@@ -704,7 +778,9 @@ describe("生命周期与销毁 [FR-016]", () => {
     expect(env.proofreadCalls).toEqual([])
 
     env.controller.setComposing(false)
+    await 冲刷微任务()
     expect(env.store.map.get(路径)?.text).toBe("已入")
+    expect(env.proofreadCalls).toEqual([])
   })
 
   test("[FR-016] cancelForLifecycle：已完成状态保留；checking→idle；空 checking 不留残影", () => {
@@ -728,17 +804,19 @@ describe("生命周期与销毁 [FR-016]", () => {
     expect(空在途.store.map.get(路径)).toBe(undefined)
   })
 
-  test("[FR-016] dispose：调用 dispose、释放 owner、清 pending/预览，保留文本与已完成状态", () => {
-    const env = 建环境()
+  test("[FR-016] dispose：调用 dispose、释放 owner、清 pending/预览，保留文本与已完成状态，定稿中卸载不触发校对", async () => {
+    const env = 建环境({ currentModel: () => 测试模型 })
     env.controller.toggleRecording()
     env.voice.enterPhase("recording")
     env.voice.final("已入")
     env.controller.setComposing(true)
     env.voice.final("暂存")
     env.voice.partial("稳定", "波动")
+    env.voice.enterPhase("finalizing")
     env.store.map.set(路径, { text: "已入", proofread: { status: "corrected" } })
 
     env.controller.dispose()
+    await 冲刷微任务()
 
     expect(env.voice.calls.dispose).toBe(1)
     expect(env.voice.calls.cancel).toBe(0)
@@ -747,14 +825,19 @@ describe("生命周期与销毁 [FR-016]", () => {
     expect(env.controller.preview()).toEqual({ stable: "", volatile: "" })
     expect(env.store.map.get(路径)).toEqual({ text: "已入", proofread: { status: "corrected" } })
     expect(env.inserted).toEqual([])
+    expect(env.proofreadCalls).toEqual([])
 
     env.controller.setComposing(false)
+    await 冲刷微任务()
     expect(env.store.map.get(路径)?.text).toBe("已入")
+    expect(env.proofreadCalls).toEqual([])
 
     // 幂等：重复 dispose 不抛错、不破坏已保留草稿
     expect(() => env.controller.dispose()).not.toThrow()
+    await 冲刷微任务()
     expect(env.store.map.get(路径)).toEqual({ text: "已入", proofread: { status: "corrected" } })
     expect(env.coordinator.owner()).toBe(undefined)
+    expect(env.proofreadCalls).toEqual([])
   })
 
   test("[FR-016] dispose：checking→idle，其它已完成状态保留", () => {
@@ -764,5 +847,378 @@ describe("生命周期与销毁 [FR-016]", () => {
     env.controller.dispose()
 
     expect(env.store.map.get(路径)).toEqual({ text: "在途", proofread: { status: "idle" } })
+  })
+})
+
+describe("自动校对触发 [FR-009]", () => {
+  test("[FR-009] 自然收尾：对当前文本框全文（含既有文本与人工编辑）发起一次校对，不占用采集权", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+    env.store.map.set(路径, { text: "既有", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.controller.userEditedText("既有+人工")
+    env.voice.final("+语音")
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+
+    expect(env.coordinator.owner()).toBe(undefined)
+    await 冲刷微任务()
+
+    expect(api.requests).toEqual([
+      { text: "既有+人工+语音", providerID: 测试模型.providerID, modelID: 测试模型.modelID },
+    ])
+    expect(env.store.map.get(路径)).toEqual({ text: "既有+人工+语音", proofread: { status: "checking" } })
+    expect(env.coordinator.owner()).toBe(undefined)
+    expect(env.inserted).toEqual([])
+
+    api.resolve(0, { kind: "ok", text: "校对后全文", corrected: true })
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)).toEqual({ text: "校对后全文", proofread: { status: "corrected" } })
+    expect(env.inserted).toEqual([])
+  })
+
+  test("[FR-009] 仅 finalizing→idle 自然收尾触发：recording→idle 不校对", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+    env.store.map.set(路径, { text: "草稿", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+
+    expect(api.requests).toEqual([])
+    expect(env.store.map.get(路径)).toEqual({ text: "草稿", proofread: { status: "idle" } })
+  })
+
+  test("[FR-009] 空草稿或仅空白草稿：不发起请求、不改文本、不显示校对状态（含无模型）", async () => {
+    for (const 文本 of [undefined, "  \n\t "] as const) {
+      const api = 建假校对接口()
+      const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+      if (文本 !== undefined) env.store.map.set(路径, { text: 文本, proofread: { status: "idle" } })
+      env.controller.toggleRecording()
+      env.voice.enterPhase("recording")
+      env.voice.enterPhase("finalizing")
+      env.voice.enterPhase("idle")
+      await 冲刷微任务()
+
+      expect(api.requests).toEqual([])
+      expect(env.store.map.get(路径)).toEqual(
+        文本 === undefined ? undefined : { text: 文本, proofread: { status: "idle" } },
+      )
+    }
+
+    // 空/空白优先于「无模型」：不得显示 unavailable。
+    const 无模型api = 建假校对接口()
+    const 无模型env = 建环境({ proofreadApi: 无模型api.api, currentModel: () => undefined })
+    无模型env.store.map.set(路径, { text: "   ", proofread: { status: "idle" } })
+    无模型env.controller.toggleRecording()
+    无模型env.voice.enterPhase("recording")
+    无模型env.voice.enterPhase("finalizing")
+    无模型env.voice.enterPhase("idle")
+    await 冲刷微任务()
+
+    expect(无模型api.requests).toEqual([])
+    expect(无模型env.store.map.get(路径)).toEqual({ text: "   ", proofread: { status: "idle" } })
+  })
+
+  test("[FR-009] 组合队列未清空：自然收尾等待 flush 后按全文校对一次", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+    env.store.map.set(路径, { text: "前", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.controller.setComposing(true)
+    env.voice.final("甲")
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+
+    expect(env.coordinator.owner()).toBe(undefined)
+    expect(api.requests).toEqual([])
+    expect(env.store.map.get(路径)).toEqual({ text: "前", proofread: { status: "idle" } })
+
+    env.controller.setComposing(false)
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)?.text).toBe("前甲")
+    expect(api.requests.map((r) => r.text)).toEqual(["前甲"])
+    expect(env.store.map.get(路径)?.proofread.status).toBe("checking")
+
+    api.resolve(0, { kind: "ok", text: "前甲（校）", corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: "前甲（校）", proofread: { status: "corrected" } })
+  })
+
+  test("[FR-009] 组合队列为空时自然收尾立即校对；随后 compositionend 不重复校对", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+    env.store.map.set(路径, { text: "完整稿", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.controller.setComposing(true)
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+    expect(api.requests.length).toBe(1)
+
+    env.controller.setComposing(false)
+    await 冲刷微任务()
+    expect(api.requests.length).toBe(1)
+    expect(env.store.map.get(路径)?.proofread.status).toBe("checking")
+  })
+
+  test("[FR-009] 再次录音后再关闭：重新对当前全文校对并可再次替换", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+    env.store.map.set(路径, { text: "第一段", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+    expect(api.requests.map((r) => r.text)).toEqual(["第一段"])
+    api.resolve(0, { kind: "ok", text: "第一段（校）", corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: "第一段（校）", proofread: { status: "corrected" } })
+
+    env.controller.toggleRecording()
+    expect(env.store.map.get(路径)).toEqual({ text: "第一段（校）", proofread: { status: "idle" } })
+    env.voice.enterPhase("recording")
+    env.voice.final("第二段")
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+
+    expect(api.requests.map((r) => r.text)).toEqual(["第一段", "第一段（校）第二段"])
+    expect(env.store.map.get(路径)?.proofread.status).toBe("checking")
+    api.resolve(1, { kind: "ok", text: "最终稿", corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: "最终稿", proofread: { status: "corrected" } })
+  })
+
+  test("[FR-009] 定稿中清空：自然收尾不触发校对，草稿保持清空", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.voice.final("将被清空")
+    env.voice.enterPhase("finalizing")
+    env.controller.clear()
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+
+    expect(api.requests).toEqual([])
+    expect(env.store.map.get(路径)).toBe(undefined)
+    expect(env.inserted).toEqual([])
+  })
+
+  test("[FR-009][FR-019] 定稿中失败（error / idle 落点，onStateChange 早于 onError）：不触发校对，保留草稿并提示", async () => {
+    for (const 落点 of ["error", "idle"] as const) {
+      const api = 建假校对接口()
+      const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+      env.controller.toggleRecording()
+      env.voice.enterPhase("recording")
+      env.voice.final("已识别")
+      env.voice.enterPhase("finalizing")
+      const key = 落点 === "error" ? "voice.error.network" : "voice.error.sessionTimeout"
+      env.voice.fail(key, 落点)
+      await 冲刷微任务()
+
+      expect(api.requests).toEqual([])
+      expect(env.store.map.get(路径)).toEqual({ text: "已识别", proofread: { status: "idle" } })
+      expect(env.toast).toEqual([key])
+      expect(env.coordinator.owner()).toBe(undefined)
+      expect(env.controller.state().phase).toBe(落点)
+    }
+  })
+})
+
+describe("校对模型与请求内容 [FR-010][FR-020]", () => {
+  test("[FR-010][FR-020] 模型取自注入的 currentModel（收尾时实时解析），请求只含草稿全文与 provider/model", async () => {
+    const api = 建假校对接口()
+    let 模型: VoiceModelRef | undefined = { providerID: "p-a", modelID: "m-a" }
+    let 读取次数 = 0
+    const env = 建环境({
+      proofreadApi: api.api,
+      currentModel: () => {
+        读取次数++
+        return 模型
+      },
+    })
+    env.store.map.set(路径, { text: "第一行\n第二行", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    模型 = { providerID: "p-b", modelID: "m-b" }
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+
+    expect(读取次数).toBeGreaterThan(0)
+    expect(api.requests).toEqual([{ text: "第一行\n第二行", providerID: "p-b", modelID: "m-b" }])
+    expect(Object.keys(api.requests[0]).sort()).toEqual(["modelID", "providerID", "text"])
+    expect(env.inserted).toEqual([])
+  })
+
+  test("[FR-010] 无可用模型：不发起请求、保留原文、显示 unavailable", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => undefined })
+    env.store.map.set(路径, { text: "原文保留", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+
+    expect(api.requests).toEqual([])
+    expect(env.store.map.get(路径)).toEqual({ text: "原文保留", proofread: { status: "unavailable" } })
+  })
+
+  test("[FR-010] 模型解析抛错按无模型处理：不抛错、不发起请求、保留原文并 unavailable", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({
+      proofreadApi: api.api,
+      currentModel: () => {
+        throw new Error("model source failed")
+      },
+    })
+    env.store.map.set(路径, { text: "原文保留", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+
+    expect(api.requests).toEqual([])
+    expect(env.store.map.get(路径)).toEqual({ text: "原文保留", proofread: { status: "unavailable" } })
+  })
+})
+
+describe("校对结果与竞态 [FR-011]", () => {
+  test("[FR-011] corrected：返回修改文本时替换全文并显示已校对", async () => {
+    const { env, api } = await 起校对("原稿甲")
+    api.resolve(0, { kind: "ok", text: "校对稿乙", corrected: true })
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)).toEqual({ text: "校对稿乙", proofread: { status: "corrected" } })
+    expect(env.inserted).toEqual([])
+  })
+
+  test("[FR-011] skipped：corrected=false 或结果与原文相同都保留原文并显示已跳过", async () => {
+    const 不改 = await 起校对("原稿")
+    不改.api.resolve(0, { kind: "ok", text: "别本", corrected: false })
+    await 冲刷微任务()
+    expect(不改.env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "skipped" } })
+
+    const 同文 = await 起校对("原稿")
+    同文.api.resolve(0, { kind: "ok", text: "原稿", corrected: true })
+    await 冲刷微任务()
+    expect(同文.env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "skipped" } })
+  })
+
+  test("[FR-011] failed：请求失败、抛错、空结果或仅空白结果都保留原文并显示未完成", async () => {
+    const 情形: Array<{ 名称: string; 落定: (api: 假校对接口) => void }> = [
+      { 名称: "failed", 落定: (api) => api.resolve(0, { kind: "failed" }) },
+      { 名称: "throw", 落定: (api) => api.reject(0, new Error("network")) },
+      { 名称: "空串", 落定: (api) => api.resolve(0, { kind: "ok", text: "", corrected: true }) },
+      { 名称: "空白", 落定: (api) => api.resolve(0, { kind: "ok", text: " \n\t ", corrected: true }) },
+      { 名称: "空白且未改", 落定: (api) => api.resolve(0, { kind: "ok", text: "   ", corrected: false }) },
+    ]
+    for (const { 名称, 落定 } of 情形) {
+      const { env, api } = await 起校对(`原文-${名称}`)
+      落定(api)
+      await 冲刷微任务()
+
+      expect(env.store.map.get(路径)).toEqual({ text: `原文-${名称}`, proofread: { status: "failed" } })
+      expect(env.toast).toEqual([])
+      expect(env.inserted).toEqual([])
+    }
+  })
+
+  test("[FR-011] 校对期间用户编辑：旧结果作废、不覆盖当前文本、状态归 idle", async () => {
+    const { env, api } = await 起校对("原稿")
+    env.controller.userEditedText("用户改")
+    expect(env.store.map.get(路径)).toEqual({ text: "用户改", proofread: { status: "idle" } })
+
+    api.resolve(0, { kind: "ok", text: "校对稿", corrected: true })
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)).toEqual({ text: "用户改", proofread: { status: "idle" } })
+  })
+
+  test("[FR-011] 校对期间清空：旧结果作废、不重建草稿、不留过期状态", async () => {
+    const { env, api } = await 起校对("原稿")
+    env.controller.clear()
+    expect(env.store.map.get(路径)).toBe(undefined)
+
+    api.resolve(0, { kind: "ok", text: "校对稿", corrected: true })
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)).toBe(undefined)
+  })
+
+  test("[FR-011] 校对期间重新开始录音：旧结果作废、状态归 idle、不覆盖既有文本", async () => {
+    const { env, api } = await 起校对("原稿")
+    env.controller.toggleRecording()
+    expect(env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "idle" } })
+
+    api.resolve(0, { kind: "ok", text: "校对稿", corrected: true })
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "idle" } })
+    expect(env.controller.state().phase).toBe("requesting_permission")
+  })
+
+  test("[FR-011] 校对期间取消录音：旧结果作废、状态归 idle", async () => {
+    const { env, api } = await 起校对("原稿")
+    env.controller.cancelRecording()
+    expect(env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "idle" } })
+
+    api.resolve(0, { kind: "ok", text: "校对稿", corrected: true })
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "idle" } })
+  })
+
+  test("[FR-011][FR-016] 校对期间切换文档或卸载：旧结果作废、checking→idle、保留文本", async () => {
+    for (const 动作 of ["cancelForLifecycle", "dispose"] as const) {
+      const { env, api } = await 起校对("原稿")
+      env.controller[动作]()
+      expect(env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "idle" } })
+
+      api.resolve(0, { kind: "ok", text: "校对稿", corrected: true })
+      await 冲刷微任务()
+
+      expect(env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "idle" } })
+    }
+  })
+
+  test("[FR-011] 校对期间文本框被外部改动（快照不符）：旧结果作废、不覆盖当前文本、checking 归 idle", async () => {
+    const { env, api } = await 起校对("原稿")
+    env.store.store.setText(路径, "别处改")
+    expect(env.store.map.get(路径)).toEqual({ text: "别处改", proofread: { status: "checking" } })
+
+    api.resolve(0, { kind: "ok", text: "校对稿", corrected: true })
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)).toEqual({ text: "别处改", proofread: { status: "idle" } })
+  })
+
+  test("[FR-016][FR-011] 校对完成后切换/卸载保留已完成状态，不取消也不重跑", async () => {
+    const { env, api } = await 起校对("原稿")
+    api.resolve(0, { kind: "ok", text: "校对稿", corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: "校对稿", proofread: { status: "corrected" } })
+
+    env.controller.cancelForLifecycle()
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: "校对稿", proofread: { status: "corrected" } })
+    expect(api.requests.length).toBe(1)
+
+    env.controller.dispose()
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: "校对稿", proofread: { status: "corrected" } })
+    expect(api.requests.length).toBe(1)
   })
 })

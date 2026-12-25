@@ -6,9 +6,9 @@ import {
   type VoiceControllerDeps,
 } from "@/voice/controller"
 import type { VoiceModelRef } from "@/voice/model-source"
-import type { ProofreadApi } from "@/voice/proofread-api"
+import type { ProofreadApi, ProofreadOutcome } from "@/voice/proofread-api"
 import { 浏览器语音依赖, type VoiceRuntimeDeps } from "@/voice/support"
-import type { VoiceProofreadStatus, VoiceState } from "@/voice/types"
+import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
 import {
   取语音草稿,
   清空语音草稿,
@@ -18,22 +18,24 @@ import {
 } from "./voice-draft-store"
 
 /**
- * 文档语音草稿控制器核心（030 T008 / 契约 §5 / data-model §5）。
+ * 文档语音草稿控制器核心（030 T008 + T011 / 契约 §5 / data-model §5）。
  *
  * 【保留的定制 · 同步上游时不要丢】—— openhive 文档编辑语音输入。
  *
- * 本文件只负责「采集会话 + 语音文本框草稿」：
+ * 本文件只负责「采集会话 + 语音文本框草稿 + 自动校对编排」：
  * - 话筒乒乓与单路采集权（`coordinator`）：开始前 `blocked()` 检查、`tryAcquire(ownerId)`，
  *   回到 idle/error、取消、生命周期与失败时释放；
  * - final 只追加到 `voice-draft-store` 文本框末尾，绝不直接写正文（正文插入归 T014）；
  * - 输入法组合期间暂存 final，`compositionend` 按到达顺序 flush；
- * - 手动编辑/清空/重新开始录音把校对状态归位 idle。
+ * - 手动编辑/清空/重新开始录音把校对状态归位 idle；
+ * - 自然收尾 `finalizing→idle`（未被抑制、未出错）触发全文校对；代次 + 快照保护旧回包；
+ *   编辑/清空/重录/取消/生命周期/卸载均递增代次并作废在途结果（T011）。
  *
- * 校对编排（自然收尾触发、请求、代次/快照竞态）由 T011 在本文件补齐；`insert()` 由 T014 补齐。
- * 因此 `proofreadApi` / `currentModel` / `applyInsert` 在本任务只作为契约依赖保留、暂未调用。
+ * `insert()` 与 `applyInsert` 仍归 T014；本任务不实现插入。
  *
  * 状态同步走 T002 的 `onStateChange`；T002 约定它可能早于 `release()` / `onError()` 触发，
- * 所以回调里只更新本地 signal 与释放采集权，**不重新进入 controller、不抛错**。
+ * 所以回调里只更新本地 signal、释放采集权与安排校对，**不重新进入 controller、不抛错**。
+ * 自然收尾的校对触发延到微任务，让同一轮同步的 `onError` 先把 `suppressProofread` 置上。
  */
 
 export interface 文档语音草稿存储 {
@@ -103,6 +105,13 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   let 待定稿: string[] = []
   let 输入法组合中 = false
 
+  // 校对编排（T011 / data-model §5）：抑制标记、代次、快照、IME 刷后待校对。
+  let suppressProofread = false
+  let proofreadGen = 0
+  let proofreadSnapshot = ""
+  let needProofread = false
+  let 上一相位: VoicePhase = "idle"
+
   function 清空预览() {
     const 当前 = 预览()
     if (当前.stable === "" && 当前.volatile === "") return
@@ -133,13 +142,111 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     else store.setProofread(path, "idle")
   }
 
+  /**
+   * 自然收尾触发校对：延到微任务，等同一轮同步的 `onError`（T002：失败落点先
+   * `setPhase("idle")` 再 `onError`）置上抑制，避免失败被误当自然收尾。
+   */
+  function 安排校对() {
+    const 期望代 = proofreadGen
+    void Promise.resolve().then(() => {
+      if (proofreadGen !== 期望代) return
+      if (suppressProofread) return
+      if (待定稿.length > 0) {
+        needProofread = true
+        return
+      }
+      void startProofread()
+    })
+  }
+
+  /**
+   * 对当前草稿全文发起一次校对（契约 §5 / FR-009/010/011）。
+   * 空白文本不请求不显状态；无模型置 unavailable；其余 checking + 代次 + 快照。
+   * 所有失败都在内部收口（不抛错、保留原文）。
+   */
+  async function startProofread(): Promise<void> {
+    const 文本 = 当前文本()
+    if (文本.trim() === "") {
+      // 空/仅空白：不请求、不改文本、不显示校对状态；残留的非 idle 状态一并归位。
+      校对归位()
+      return
+    }
+
+    let 模型: VoiceModelRef | undefined
+    try {
+      模型 = deps.currentModel()
+    } catch {
+      模型 = undefined
+    }
+    if (模型 === undefined) {
+      // 未选模型：不请求、保留原文；store 无条目时 setProofread 为 no-op。
+      store.setProofread(path, "unavailable")
+      return
+    }
+
+    const 本次代 = ++proofreadGen
+    proofreadSnapshot = 文本
+    store.setProofread(path, "checking")
+
+    let 结果: ProofreadOutcome
+    try {
+      结果 = await deps.proofreadApi.proofread({
+        text: 文本,
+        providerID: 模型.providerID,
+        modelID: 模型.modelID,
+      })
+    } catch {
+      结果 = { kind: "failed" }
+    }
+
+    // 代次变了（编辑/清空/重录/取消/生命周期/卸载/新一轮校对）⇒ 旧回包丢弃，不碰文本与状态。
+    if (本次代 !== proofreadGen) return
+
+    // 快照被绕过本控制器改动（如同路径另一视图）：同样丢弃；仍在途的 checking 归位。
+    if (当前文本() !== proofreadSnapshot) {
+      取消在途校对()
+      return
+    }
+
+    if (结果.kind === "failed") {
+      store.setProofread(path, "failed")
+      return
+    }
+    const 校文 = 结果.text
+    if (校文.trim() === "") {
+      // 空/仅空白结果按失败处理，保护原文（FR-011）。
+      store.setProofread(path, "failed")
+      return
+    }
+    if (!结果.corrected || 校文 === proofreadSnapshot) {
+      store.setProofread(path, "skipped")
+      return
+    }
+
+    store.setText(path, 校文)
+    store.setProofread(path, "corrected")
+  }
+
   function onStateChange(next: VoiceState) {
+    const 前一相位 = 上一相位
+    上一相位 = next.phase
     const 快照: VoiceState = next.error === undefined ? { phase: next.phase } : { phase: next.phase, error: next.error }
     写状态(快照)
     if (next.phase === "idle" || next.phase === "error") {
       // 只有 requesting_permission / connecting / recording / finalizing 占用采集权。
       coordinator.release(ownerId)
       清空预览()
+    }
+    if (next.phase === "error") {
+      suppressProofread = true
+      needProofread = false
+    }
+    if (前一相位 === "finalizing" && next.phase === "idle" && next.error === undefined && !suppressProofread) {
+      if (待定稿.length > 0) {
+        needProofread = true
+      } else {
+        安排校对()
+      }
     }
   }
 
@@ -148,8 +255,13 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   function onError(key: string) {
+    // 失败路径抑制自然收尾触发的校对（含 onStateChange 已先见到 idle 的竞态），并作废在途结果。
+    suppressProofread = true
+    needProofread = false
+    proofreadGen++
     coordinator.release(ownerId)
     清空预览()
+    取消在途校对()
     deps.toast(key)
   }
 
@@ -178,6 +290,10 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   function 生命周期清理(方式: "cancel" | "dispose") {
+    // 切走/卸载抑制自然收尾触发，并作废在途校对（checking→idle，已完成状态保留）。
+    suppressProofread = true
+    needProofread = false
+    proofreadGen++
     待定稿 = []
     if (方式 === "dispose") 语音控制器.dispose()
     else 语音控制器.cancel()
@@ -197,6 +313,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   })
 
   const 初始 = 语音控制器.state()
+  上一相位 = 初始.phase
   if (初始.phase !== "idle" || 初始.error !== undefined) {
     写状态(初始.error === undefined ? { phase: 初始.phase } : { phase: 初始.phase, error: 初始.error })
   }
@@ -213,21 +330,32 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       // error 上 toggle 只做 dismiss（回 idle）；需要再 toggle 一次才开始新会话。
       语音控制器.toggle()
     }
-    // 先拿采集权再重置校对状态：拿不到（竞态）时什么都没发生，已有校对结果不被误清。
+    // 先拿采集权再重置校对状态与代次：拿不到（竞态）时什么都没发生，已有校对结果不被误清（T008 裁定）。
     if (!coordinator.tryAcquire(ownerId)) return
     校对归位()
+    proofreadGen++
+    proofreadSnapshot = ""
+    suppressProofread = false
+    needProofread = false
     清空预览()
     语音控制器.toggle()
   }
 
   function cancelRecording() {
+    // 预览条取消：抑制自然收尾、作废在途校对；保留已入文本框 final。
+    suppressProofread = true
+    needProofread = false
+    proofreadGen++
     待定稿 = []
     语音控制器.cancel()
     coordinator.release(ownerId)
+    取消在途校对()
     清空预览()
   }
 
   function userEditedText(text: string) {
+    // 人工编辑使旧校对结果作废：递增代次并把任意非 idle 状态归位 idle。
+    proofreadGen++
     校对归位()
     store.setText(path, text)
   }
@@ -238,9 +366,17 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     const 队列 = 待定稿
     待定稿 = []
     for (const text of 队列) 追加文本(text)
+    if (needProofread) {
+      needProofread = false
+      if (!suppressProofread) void startProofread()
+    }
   }
 
   function clear() {
+    // 清空抑制本会话自然收尾触发、作废在途校对；录音中不释放采集权。
+    suppressProofread = true
+    needProofread = false
+    proofreadGen++
     store.clear(path)
     待定稿 = []
   }
