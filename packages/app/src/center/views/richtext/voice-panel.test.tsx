@@ -18,12 +18,14 @@ import {
 } from "./voice-draft-store"
 import {
   语音框默认字号,
+  语音框默认高度,
   语音框最大字号,
   语音框最小字号,
   语音框最小高度,
   重置语音面板偏好仅测试,
   设语音框高度,
   语音框字号,
+  语音框高度,
 } from "./voice-panel-prefs"
 import { DocumentVoice, type DocumentVoiceProps } from "./voice-panel"
 
@@ -245,6 +247,50 @@ async function 等到(条件: () => boolean, 超时毫秒 = 1000) {
 
 async function 准备中文() {
   await loadLocaleDict("zh")
+}
+
+type 假观察条目 = {
+  target: Element
+  contentRect: { height: number }
+  borderBoxSize: ReadonlyArray<{ blockSize: number }>
+}
+type 假观察回调 = (entries: 假观察条目[], observer: unknown) => void
+
+/**
+ * 假 `ResizeObserver`：happy-dom 的真实 ResizeObserver 不触发回调（`#006-19`），
+ * 拖动高度写回只能由测试显式触发观察回调来观测。
+ */
+class 假ResizeObserver {
+  static 实例们: 假ResizeObserver[] = []
+  observed: Element[] = []
+  observeCount = 0
+  disconnectCount = 0
+  private 回调: 假观察回调
+
+  constructor(回调: 假观察回调) {
+    this.回调 = 回调
+    假ResizeObserver.实例们.push(this)
+  }
+
+  observe(target: Element) {
+    this.observeCount++
+    this.observed.push(target)
+  }
+
+  unobserve() {}
+
+  disconnect() {
+    this.disconnectCount++
+  }
+
+  触发(height: number) {
+    const target = this.observed[this.observed.length - 1]
+    if (!target) throw new Error("假 ResizeObserver 尚未 observe 目标")
+    this.回调(
+      [{ target, contentRect: { height }, borderBoxSize: [{ blockSize: height }] }],
+      this,
+    )
+  }
 }
 
 describe("[FR-003] 入口文案与点击行为", () => {
@@ -727,6 +773,85 @@ describe("[FR-008] 高度与字号", () => {
     放大().click()
     await 歇两拍()
     expect(语音框字号()).toBe(语音框最大字号)
+  })
+
+  test("[FR-008] 拖动高度经 ResizeObserver 写回偏好：忽略零/同值，重挂保留，收起/卸载断开观察器", async () => {
+    await 准备中文()
+    const 上限 = Math.max(语音框最小高度, Math.floor(window.innerHeight * 0.5))
+    // 守卫：本机 happy-dom 视口下 180 应落在高度范围内，下面的写回断言才成立。
+    expect(上限).toBeGreaterThanOrEqual(180)
+    const 原RO = globalThis.ResizeObserver
+    假ResizeObserver.实例们 = []
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试替身；happy-dom 的真实 ResizeObserver 不触发回调
+    globalThis.ResizeObserver = 假ResizeObserver as unknown as typeof ResizeObserver
+
+    try {
+      准备草稿("拖动高度")
+      const 第一 = 挂面板()
+      取按钮(第一.宿主, "document-voice-entry").click()
+      await 歇两拍()
+
+      const 框 = 取语音框(第一.宿主)
+      expect(假ResizeObserver.实例们.length).toBe(1)
+      const 观察器1 = 假ResizeObserver.实例们[0]
+      expect(观察器1.observeCount).toBe(1)
+      expect(观察器1.observed[0] === 框).toBe(true)
+      expect(语音框高度()).toBe(语音框默认高度)
+
+      // 初始 observe / 程序化同值回调不抖动。
+      观察器1.触发(语音框默认高度)
+      await 歇两拍()
+      expect(语音框高度()).toBe(语音框默认高度)
+      expect(框.style.height).toBe(`${语音框默认高度}px`)
+
+      // 零高度（隐藏/未布局）忽略。
+      观察器1.触发(0)
+      await 歇两拍()
+      expect(语音框高度()).toBe(语音框默认高度)
+      expect(框.style.height).toBe(`${语音框默认高度}px`)
+
+      // 用户拖动到 180：写回偏好信号并反映到 style。
+      观察器1.触发(180)
+      await 歇两拍()
+      expect(语音框高度()).toBe(180)
+      expect(框.style.height).toBe("180px")
+
+      // 卸载断开观察器。
+      第一.卸载()
+      await 歇两拍()
+      expect(观察器1.disconnectCount).toBeGreaterThanOrEqual(1)
+
+      // 重挂（模拟切文档后再回来）：不触发观察器也保留偏好高度。
+      const 第二 = 挂面板({ 覆盖: { onInsert: () => true } })
+      取按钮(第二.宿主, "document-voice-entry").click()
+      await 歇两拍()
+      const 框2 = 取语音框(第二.宿主)
+      expect(框2.style.height).toBe("180px")
+      expect(语音框高度()).toBe(180)
+      const 观察器2 = 假ResizeObserver.实例们[假ResizeObserver.实例们.length - 1]
+      expect(观察器2 !== 观察器1).toBe(true)
+      expect(观察器2.observed.includes(框2)).toBe(true)
+
+      // 程序化改高度后，观察器再报同一高度不得改回去/抖动。
+      设语音框高度(160)
+      await 歇两拍()
+      expect(框2.style.height).toBe("160px")
+      观察器2.触发(160)
+      await 歇两拍()
+      expect(语音框高度()).toBe(160)
+
+      // 插入成功收起面板 ⇒ 断开观察器（不把已卸载的 textarea 留在观察列表）。
+      取按钮(第二.宿主, "document-voice-insert").click()
+      await 歇两拍()
+      expect(有槽(第二.宿主, "document-voice-panel")).toBe(false)
+      expect(观察器2.disconnectCount).toBeGreaterThanOrEqual(1)
+
+      第二.卸载()
+      await 歇两拍()
+      expect(观察器2.disconnectCount).toBeGreaterThanOrEqual(1)
+    } finally {
+      globalThis.ResizeObserver = 原RO
+    }
   })
 })
 

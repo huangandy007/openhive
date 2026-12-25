@@ -21,6 +21,7 @@ import {
   语音框字号,
   语音框高度,
   步进语音框字号,
+  设语音框高度,
   设语音框字号,
 } from "./voice-panel-prefs"
 
@@ -117,6 +118,48 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     },
   }
 
+  /**
+   * 拖动高度写回偏好（FR-008 / research D8）。
+   *
+   * 原生 `resize-y` 只改 DOM 的即时高度；没有 ResizeObserver 时偏好信号仍是旧值，重挂/切换
+   * 文档就丢。这里观察文本框尺寸，把**用户拖动后的边框盒高度**写回 `语音框高度` 信号
+   * （setter 自己钳到 64–50vh）。判据：
+   * - 零/非法高度忽略（隐藏或未布局，不把偏好写成 0）；
+   * - 实测等于当前偏好（初始 observe / 程序化改高度 / 我们刚写回后再次回调）直接忽略，
+   *   避免信号 → style → 观察器 的反馈回路；
+   * - 读 border-box（`borderBoxSize`，回退 `offsetHeight`），不用 `contentRect` 以免把
+   *   padding/border 扣掉后越写越小（textarea 有 `p-3` 与边框）。
+   */
+  let 高度观察器: ResizeObserver | undefined
+
+  const 断开高度观察器 = () => {
+    高度观察器?.disconnect()
+    高度观察器 = undefined
+  }
+
+  const 读实测高度 = (条目: ResizeObserverEntry, 框: HTMLTextAreaElement): number => {
+    const 边框盒 = 条目.borderBoxSize?.[0]
+    if (边框盒 && Number.isFinite(边框盒.blockSize) && 边框盒.blockSize > 0) return Math.round(边框盒.blockSize)
+    if (框.offsetHeight > 0) return Math.round(框.offsetHeight)
+    const 内容高 = 条目.contentRect?.height
+    return typeof 内容高 === "number" && Number.isFinite(内容高) && 内容高 > 0 ? Math.round(内容高) : 0
+  }
+
+  const 绑定高度观察器 = (框: HTMLTextAreaElement) => {
+    断开高度观察器()
+    if (typeof ResizeObserver === "undefined") return
+    const 观察器 = new ResizeObserver((条目们) => {
+      const 条目 = 条目们.find((项) => 项.target === 框) ?? 条目们[条目们.length - 1]
+      if (!条目) return
+      const 实测 = 读实测高度(条目, 框)
+      if (实测 <= 0) return
+      if (实测 === 语音框高度()) return
+      设语音框高度(实测)
+    })
+    观察器.observe(框)
+    高度观察器 = 观察器
+  }
+
   const 控制器 = createMemo<文档语音控制器>(() => {
     const 注入 = props.controller
     if (注入) return 注入
@@ -151,6 +194,12 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
       { defer: true },
     ),
   )
+
+  // 面板收起 / 组件卸载时断开高度观察器（重新展开会由 ref 重新绑定）。
+  createEffect(() => {
+    if (!展开()) 断开高度观察器()
+  })
+  onCleanup(断开高度观察器)
 
   // T008 elapsedMs 非响应式：录音/定稿期间每 100ms 滴答一次驱动重读，离开阶段或卸载即清理。
   const [计时滴, 设计时滴] = createSignal(0)
@@ -277,6 +326,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
             data-slot="document-voice-text"
             ref={(el) => {
               语音框 = el
+              绑定高度观察器(el)
             }}
             value={草稿文本()}
             placeholder={language.t("voice.document.placeholder")}
