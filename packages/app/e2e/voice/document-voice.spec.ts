@@ -88,7 +88,7 @@ function 拼JSON(route: Route, body: unknown, status = 200) {
  */
 async function 准备页面(
   page: Page,
-  options: { model?: boolean; files?: Record<string, string> } = {},
+  options: { model?: boolean; files?: Record<string, string>; features?: { voice?: boolean } } = {},
 ): Promise<假环境> {
   const 环境: 假环境 = {
     files: new Map(Object.entries(options.files ?? 初始文件).map(([路径, 内容]) => [路径, 内容])),
@@ -145,7 +145,7 @@ async function 准备页面(
       isAdmin: false,
       mustChangePw: false,
       governance: [],
-      features: { voice: true },
+      features: options.features ?? { voice: true },
     }),
   )
 
@@ -374,6 +374,32 @@ test.describe("030 文档语音 · 真 Chromium 假后端", () => {
     await expect(编辑器(page)).toHaveValue("摘录第一行\n摘录第二行")
     await expect(语音入口(page)).toBeVisible()
     await expect(语音入口(page)).toHaveText(`🎤 ${zh["voice.button.label"]}`)
+  })
+
+  test("[FR-002] 服务端 features.voice=false ⇒ 真浏览器能力齐备也不显示入口/面板", async ({ page }) => {
+    await 准备页面(page, { features: { voice: false } })
+    await 打开文件(page, DOC_MD)
+    await 进入编辑(page)
+    await expect(编辑器(page)).toBeVisible()
+    await expect(语音入口(page)).toHaveCount(0)
+    await expect(语音面板(page)).toHaveCount(0)
+  })
+
+  test("[FR-007] 预览条取消：保留已入 final、不触发校对（proofreads 为空）", async ({ page }) => {
+    const 环境 = await 准备页面(page)
+    await 打开文件(page, DOC_MD)
+    await 进入编辑(page)
+
+    const ws = await 开始文档录音(page, 环境)
+    ws.send(JSON.stringify({ type: "final", text: "取消前已定稿" }))
+    await 语音文本为(page, "取消前已定稿")
+
+    await 取消录音(page)
+    await expect.poll(() => 环境.wsClosed.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(1)
+
+    await 语音文本为(page, "取消前已定稿")
+    expect(环境.proofreads).toEqual([])
+    await expect(语音面板(page)).toBeVisible()
   })
 
   test("[FR-005][FR-006][FR-022] 展开面板 → partial 只进预览带、final 只进语音文本框，正文不变", async ({ page }) => {
@@ -804,6 +830,210 @@ test.describe("030 文档语音 · 真 Chromium 假后端", () => {
     await expect(语音预览(page)).toBeVisible()
     await expect.poll(() => 环境.ws.length, { timeout: 15_000 }).toBe(2)
     expect(await page.evaluate(() => window.__docVoiceProbe?.wsAttempts ?? 0)).toBe(2)
+  })
+
+  test("[FR-006] 真实 Chromium 输入法组合 + 组合期间 final：提交文本替换中间态，final 按序追加不丢", async ({
+    page,
+  }) => {
+    const 环境 = await 准备页面(page)
+    await 打开文件(page, DOC_MD)
+    await 进入编辑(page)
+    const ws = await 开始文档录音(page, 环境)
+    await 语音框(page).click()
+
+    await 语音框(page).evaluate((el) => {
+      const 记录: Array<{ t: string; value: string; data?: string; isComposing?: boolean }> = []
+      ;(window as unknown as { __imeEvents: typeof 记录 }).__imeEvents = 记录
+      for (const t of ["compositionstart", "compositionupdate", "compositionend", "input"]) {
+        el.addEventListener(
+          t,
+          (e) => {
+            const 输入 = e as InputEvent
+            记录.push({
+              t,
+              value: (el as HTMLTextAreaElement).value,
+              data: (e as CompositionEvent).data,
+              isComposing: 输入.isComposing,
+            })
+          },
+          true,
+        )
+      }
+    })
+
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 })
+    await 语音文本为(page, "ni")
+
+    // 组合进行中收到 final：只暂存，不得提前写入文本框。
+    ws.send(JSON.stringify({ type: "final", text: "识别结果" }))
+    ws.send(JSON.stringify({ type: "partial", stable_text: "处理完成", volatile_text: "", seq: 2 }))
+    await expect(page.locator("[data-slot='voice-preview-stable']")).toHaveText("处理完成")
+    await 语音文本为(page, "ni")
+
+    await cdp.send("Input.imeSetComposition", { text: "你", selectionStart: 1, selectionEnd: 1 })
+    await 语音文本为(page, "你")
+    await cdp.send("Input.insertText", { text: "你" })
+
+    await 语音文本为(page, "你识别结果")
+
+    const 事件 = await page.evaluate(
+      () =>
+        (window as unknown as { __imeEvents: Array<{ t: string; value: string; isComposing?: boolean }> })
+          .__imeEvents,
+    )
+    const 类型 = 事件.map((e) => e.t)
+    expect(类型[0]).toBe("compositionstart")
+    expect(类型.includes("compositionend")).toBe(true)
+    expect(类型.lastIndexOf("compositionend")).toBeGreaterThan(类型.lastIndexOf("compositionstart"))
+    expect(事件.filter((e) => e.t === "compositionend")[0]?.value).toBe("你")
+    expect(事件.some((e) => e.t === "input" && e.isComposing === true && e.value === "ni")).toBe(true)
+    expect(事件.some((e) => e.t === "input" && e.isComposing === true && e.value === "你")).toBe(true)
+    // 组合期间没有任何事件值提前带上 final。
+    expect(事件.some((e) => e.value.includes("识别结果"))).toBe(false)
+  })
+
+  test("[FR-006] 真实 Chromium 组合结束尾随 input：提交文本替换中间态，组合期间 final 不被覆盖", async ({
+    page,
+  }) => {
+    const 环境 = await 准备页面(page)
+    await 打开文件(page, DOC_MD)
+    await 进入编辑(page)
+    const ws = await 开始文档录音(page, 环境)
+    await 语音框(page).click()
+
+    // 真实 Chromium 的 CDP 组合提交只发到 compositionend；这里补发紧随其后的 input（尾随 input），
+    // 钉住「compositionend 后浏览器再派发一次 input」时的顺序与不丢字。
+    await page.evaluate(() => {
+      const el = document.querySelector("[data-slot='document-voice-text']") as HTMLTextAreaElement
+      const 记录: Array<{ t: string; value: string; data?: string; isComposing?: boolean }> = []
+      ;(window as unknown as { __imeEvents: typeof 记录 }).__imeEvents = 记录
+      for (const t of ["compositionstart", "compositionupdate", "compositionend", "input"]) {
+        el.addEventListener(
+          t,
+          (e) => {
+            const 输入 = e as InputEvent
+            记录.push({
+              t,
+              value: el.value,
+              data: (e as CompositionEvent).data,
+              isComposing: 输入.isComposing,
+            })
+          },
+          true,
+        )
+      }
+      el.value = "ni"
+      el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "" }))
+      el.dispatchEvent(new CompositionEvent("compositionupdate", { bubbles: true, data: "ni" }))
+      el.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          inputType: "insertCompositionText",
+          isComposing: true,
+          data: "ni",
+        }),
+      )
+    })
+    await 语音文本为(page, "ni")
+
+    ws.send(JSON.stringify({ type: "final", text: "识别结果" }))
+    ws.send(JSON.stringify({ type: "partial", stable_text: "处理完成", volatile_text: "", seq: 2 }))
+    await expect(page.locator("[data-slot='voice-preview-stable']")).toHaveText("处理完成")
+    await 语音文本为(page, "ni")
+
+    await page.evaluate(() => {
+      const el = document.querySelector("[data-slot='document-voice-text']") as HTMLTextAreaElement
+      el.value = "你"
+      el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "你" }))
+      el.dispatchEvent(
+        new InputEvent("input", { bubbles: true, inputType: "insertText", isComposing: false, data: "你" }),
+      )
+    })
+
+    await 语音文本为(page, "你识别结果")
+
+    const 事件 = await page.evaluate(
+      () =>
+        (window as unknown as { __imeEvents: Array<{ t: string; value: string; isComposing?: boolean }> })
+          .__imeEvents,
+    )
+    const 类型 = 事件.map((e) => e.t)
+    expect(类型.slice(-2)).toEqual(["compositionend", "input"])
+    expect(事件.at(-1)?.isComposing).toBe(false)
+    expect(事件.at(-1)?.value).toBe("你识别结果")
+  })
+
+  test("[FR-006] 真实 Chromium final 追加：中间光标保持选区、末尾光标跟随新末尾、长文本滚动到底", async ({
+    page,
+  }) => {
+    const 环境 = await 准备页面(page)
+    await 打开文件(page, DOC_MD)
+    await 进入编辑(page)
+    const ws = await 开始文档录音(page, 环境)
+
+    await 语音框(page).click()
+    ws.send(JSON.stringify({ type: "final", text: "甲乙丙丁" }))
+    await 语音文本为(page, "甲乙丙丁")
+
+    const 设选区 = (start: number, end: number) =>
+      语音框(page).evaluate(
+        (el, 范围) => {
+          const t = el as HTMLTextAreaElement
+          t.focus()
+          t.setSelectionRange(范围.start, 范围.end)
+        },
+        { start, end },
+      )
+    const 读选区 = () =>
+      语音框(page).evaluate((el) => {
+        const t = el as HTMLTextAreaElement
+        return { start: t.selectionStart, end: t.selectionEnd }
+      })
+
+    // 光标在中间：追加 final 不移动选区。
+    await 设选区(2, 2)
+    ws.send(JSON.stringify({ type: "final", text: "中间" }))
+    await 语音文本为(page, "甲乙丙丁中间")
+    expect(await 读选区()).toEqual({ start: 2, end: 2 })
+
+    // 光标在旧末尾：追加 final 后跟随到新末尾。
+    const 原长 = "甲乙丙丁中间".length
+    await 设选区(原长, 原长)
+    ws.send(JSON.stringify({ type: "final", text: "尾巴" }))
+    await 语音文本为(page, "甲乙丙丁中间尾巴")
+    const 尾长 = "甲乙丙丁中间尾巴".length
+    expect(await 读选区()).toEqual({ start: 尾长, end: 尾长 })
+
+    // 长文本：真实滚动条滚到底，选区继续跟随新末尾。
+    const 长文 = Array.from({ length: 100 }, (_, i) => `第${i + 1}行`).join("\n")
+    const 新全文 = "甲乙丙丁中间尾巴" + 长文
+    ws.send(JSON.stringify({ type: "final", text: 长文 }))
+    await expect.poll(() => 语音框(page).evaluate((el) => (el as HTMLTextAreaElement).value.length)).toBe(新全文.length)
+    await expect
+      .poll(() =>
+        语音框(page).evaluate((el) => {
+          const t = el as HTMLTextAreaElement
+          return Math.abs(t.scrollTop - (t.scrollHeight - t.clientHeight))
+        }),
+      )
+      .toBeLessThanOrEqual(2)
+
+    const 几何 = await 语音框(page).evaluate((el) => {
+      const t = el as HTMLTextAreaElement
+      return {
+        top: t.scrollTop,
+        scrollHeight: t.scrollHeight,
+        clientHeight: t.clientHeight,
+        start: t.selectionStart,
+        end: t.selectionEnd,
+      }
+    })
+    expect(几何.scrollHeight).toBeGreaterThan(几何.clientHeight)
+    expect(几何.top).toBeGreaterThan(0)
+    expect(Math.abs(几何.top - (几何.scrollHeight - 几何.clientHeight))).toBeLessThanOrEqual(2)
+    expect(几何.start).toBe(新全文.length)
+    expect(几何.end).toBe(新全文.length)
   })
 
   test("[FR-008] 语音文本框默认 120px/14px；A-/A+ 步进 2 到 12/24 上下限并禁用；真拖动调高后跨文档保持", async ({
