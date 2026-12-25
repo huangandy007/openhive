@@ -11,8 +11,10 @@ import { join, resolve } from "node:path"
  *    `[FR-018]` 的用例作为右栏协调的直接覆盖（其它 FR 必须由本 feature 自有 voice-* 测试覆盖）；
  * 3. 只解析 `test(...)` / `it(...)` 的标题字符串，**不解析 `describe(...)`**，并跳过注释与字符串，
  *    因此注释里的 `FR-NNN` 或仅写在 describe 里的编号都不算「用例直接覆盖」；
- * 4. 标题里出现 `FR-NNN`（有无方括号均按编号识别）即计为该 FR 的直接覆盖；
- * 5. FR-001..FR-022 任一缺失即红，失败值列出缺失编号。
+ * 4. 被跳过 / 待办 / 仅运行的测试定义（`.skip` / `.todo` / `.only` / `.skipIf` / `.todoIf`）不计覆盖，
+ *    且额外有一条守卫断言扫描范围内不应出现这些修饰，避免 `.todo("[FR-001]")` 之类的假绿；
+ * 5. 标题里出现 `FR-NNN`（有无方括号均按编号识别）即计为该 FR 的直接覆盖；
+ * 6. FR-001..FR-022 任一缺失即红，失败值列出缺失编号。
  */
 
 const FR总数 = 22
@@ -87,9 +89,25 @@ function 跳过括号(source: string, start: number): number {
   return i
 }
 
-/** 抽取 `test(...)` / `it(...)` 的标题字符串（支持 `.only/.skip/.todo/.each(...)`）。 */
-export function 提取测试标题(source: string): string[] {
-  const 标题: string[] = []
+interface 测试定义 {
+  标题: string
+  修饰: string[]
+}
+
+const 带参修饰 = new Set(["each", "skipIf", "todoIf", "if", "onlyIf"])
+
+function 属于禁用修饰(修饰: string[]): boolean {
+  return 修饰.some(
+    (名) => 名 === "skip" || 名 === "todo" || 名 === "only" || 名.startsWith("skipIf") || 名.startsWith("todoIf"),
+  )
+}
+
+/**
+ * 抽取 `test(...)` / `it(...)` 的标题与修饰链（支持 `.each(...)` / `.skipIf(...)` 等）。
+ * 注释、字符串与 `describe` 不进入结果；是否计入覆盖由 `属于禁用修饰` 决定。
+ */
+function 提取测试定义(source: string): 测试定义[] {
+  const 定义: 测试定义[] = []
   let i = 0
   while (i < source.length) {
     const 注释结束 = 跳过注释(source, i)
@@ -116,12 +134,14 @@ export function 提取测试标题(source: string): string[] {
     if (前一个 === "." || (词 !== "test" && 词 !== "it")) continue
 
     let k = 跳过空白(source, j)
+    const 修饰: string[] = []
     while (source[k] === ".") {
       let m = k + 1
       while (m < source.length && 标识符字符.test(source[m])) m++
-      const 修饰 = source.slice(k + 1, m)
+      const 名称 = source.slice(k + 1, m)
+      修饰.push(名称)
       k = 跳过空白(source, m)
-      if (修饰 === "each" && source[k] === "(") {
+      if (带参修饰.has(名称) && source[k] === "(") {
         k = 跳过空白(source, 跳过括号(source, k))
       }
     }
@@ -130,11 +150,23 @@ export function 提取测试标题(source: string): string[] {
     k = 跳过空白(source, k + 1)
     const 串 = 读字符串字面量(source, k)
     if (串) {
-      标题.push(串.值)
+      定义.push({ 标题: 串.值, 修饰 })
       i = 串.结束
     }
   }
-  return 标题
+  return 定义
+}
+
+/** 抽取直接覆盖用的 `test(...)` / `it(...)` 标题：排除跳过/待办/仅运行定义。 */
+export function 提取测试标题(source: string): string[] {
+  return 提取测试定义(source)
+    .filter((项) => !属于禁用修饰(项.修饰))
+    .map((项) => 项.标题)
+}
+
+/** 抽取被跳过 / 待办 / 仅运行的测试定义，用于独立守卫。 */
+export function 提取被禁用测试定义(source: string): 测试定义[] {
+  return 提取测试定义(source).filter((项) => 属于禁用修饰(项.修饰))
 }
 
 function 提取FR编号(文本: string): string[] {
@@ -184,17 +216,36 @@ if (右栏FR018.length > 0) {
 
 const 缺失 = 期望FR.filter((fr) => !全部覆盖.get(fr)?.length)
 
+const 扫描路径 = [...自有测试文件.map((名) => join(本目录, 名)), 右栏测试文件]
+const 禁用测试 = 扫描路径.flatMap((路径) =>
+  提取被禁用测试定义(readFileSync(路径, "utf8")).map((项) => `${路径} :: ${项.修饰.join(".")}("${项.标题}")`),
+)
+
 describe("TDD-001 覆盖守卫（030 文档语音输入）", () => {
-  test("提取器只统计 test/it 标题：注释与 describe 中的 FR 编号不算直接覆盖", () => {
+  test("提取器只统计 test/it 标题：注释、describe 与 skip/todo/only 定义不算直接覆盖", () => {
     const 样例 = [
       '// test("[FR-001] 行注释里的假用例")',
       '/* test("[FR-002] 块注释里的假用例") */',
       'describe("[FR-003] 仅 describe 有编号", () => {',
       '  test("[FR-004] 真用例", () => {})',
       "  it('FR-005 无方括号', () => {})",
+      '  test.skip("[FR-006] 被跳过", () => {})',
+      '  test.todo("[FR-007] 待办")',
+      '  test.only("[FR-008] 仅运行", () => {})',
+      '  it.skipIf(true)("[FR-009] 条件跳过", () => {})',
       "})",
     ].join("\n")
     expect(提取测试标题(样例)).toEqual(["[FR-004] 真用例", "FR-005 无方括号"])
+    expect(提取被禁用测试定义(样例).map((项) => 项.标题)).toEqual([
+      "[FR-006] 被跳过",
+      "[FR-007] 待办",
+      "[FR-008] 仅运行",
+      "[FR-009] 条件跳过",
+    ])
+  })
+
+  test("扫描范围内没有被跳过/待办/仅运行的测试定义（.skip/.todo/.only）", () => {
+    expect(禁用测试).toEqual([])
   })
 
   test("扫描范围包含本 feature 自有测试文件与右栏 [FR-018] 用例", () => {
