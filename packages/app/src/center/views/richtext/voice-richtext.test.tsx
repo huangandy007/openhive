@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import type { JSX } from "solid-js"
 import { render } from "solid-js/web"
+import { AuthSessionProvider, type AuthSession } from "@/auth/session-context"
 import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
 import { createVoiceCaptureCoordinator } from "@/voice/capture-coordinator"
@@ -15,11 +16,13 @@ import { 重置语音面板偏好仅测试 } from "./voice-panel-prefs"
  *
  * 钉的是**入口的挂载条件与生命周期**：
  * - 只有 `.md` / `.txt` 的编辑态才渲染 `DocumentVoice`（预览态、`.hgraph` 都不渲染）；
- * - `available:()=>false` 时无入口/面板，既有编辑器照常；
+ * - `available:()=>false`、默认身份闸（无身份）与默认能力闸（有身份但浏览器缺语音能力）时
+ *   都无入口/面板，既有编辑器照常；
  * - 既有工具栏/保存/预览链路不受影响；切预览/卸载时取消录音、释放采集权并保留草稿。
  *
  * 统一套 Platform + Language 两层 provider（`DocumentVoice` 依赖 `useLanguage`）；
- * 语音可用性由工厂注入 `available:()=>true`，不依赖登录身份。真实麦克风/网络/LLM 一律替身；
+ * 多数用例由工厂注入 `available:()=>true`；默认身份＋浏览器能力分支另有用例
+ * （`AuthSessionProvider` / 缺能力的 happy-dom）。真实麦克风/网络/LLM 一律替身；
  * 「不存在」一律断布尔或 `=== null`（`LEARNINGS #013-12`）。
  */
 
@@ -45,17 +48,18 @@ afterEach(() => {
 // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- `Platform` 是巨型联合类型，本文件只用到 `platform` 字段。
 const 假平台 = { platform: "web" } as unknown as Platform
 
-/** 渲染进 body，统一套 Platform + Language 两层 provider；`locale` 默认 zh。 */
-function 挂(内容: () => JSX.Element, locale: Locale = "zh") {
+/** 渲染进 body，统一套 Platform + Language 两层 provider（可选再套 AuthSessionProvider）。 */
+function 挂(内容: () => JSX.Element, locale: Locale = "zh", 会话?: AuthSession) {
   const 宿主 = document.createElement("div")
   document.body.appendChild(宿主)
   let 已卸 = false
+  const 主体 = () => (
+    <PlatformProvider value={假平台}>
+      <LanguageProvider locale={locale}>{内容()}</LanguageProvider>
+    </PlatformProvider>
+  )
   const 停 = render(
-    () => (
-      <PlatformProvider value={假平台}>
-        <LanguageProvider locale={locale}>{内容()}</LanguageProvider>
-      </PlatformProvider>
-    ),
+    会话 ? () => <AuthSessionProvider value={会话}>{主体()}</AuthSessionProvider> : 主体,
     宿主,
   )
   const 卸载 = () => {
@@ -241,6 +245,69 @@ describe("[FR-002] 语音不可用时不渲染入口/面板", () => {
     )).宿主
     await 落定()
 
+    const 编辑 = 宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
+    expect(编辑 !== null).toBe(true)
+    编辑?.click()
+    await 落定()
+
+    expect(宿主.querySelector("[data-slot='richtext-editor']") !== null).toBe(true)
+    expect(有(宿主, "document-voice-entry")).toBe(false)
+    expect(有(宿主, "document-voice-panel")).toBe(false)
+  })
+
+  test("[FR-002] 默认可用性判定：身份 features.voice=true 但浏览器缺语音能力时仍不渲染入口/面板", async () => {
+    await loadLocaleDict("zh")
+    // 前提：happy-dom 没有 getUserMedia / AudioContext（AudioWorklet）；缺能力时 isVoiceSupported 必为 false。
+    expect(typeof globalThis.navigator?.mediaDevices?.getUserMedia === "function").toBe(false)
+    expect(globalThis.AudioContext === undefined).toBe(true)
+
+    const 会话: AuthSession = {
+      identity: {
+        id: "u1",
+        policeNo: "000001",
+        name: "测试民警",
+        isAdmin: false,
+        mustChangePw: false,
+        governance: [],
+        features: { voice: true },
+      },
+      signOut: async () => {},
+    }
+    // 不注入 available：走默认「身份 features.voice && isVoiceSupported()」判定。
+    const View = 创建RichtextView()
+    const { 宿主 } = 挂(
+      () => (
+        <View
+          path="/p/纪要.md"
+          load={async () => ({ type: "text", content: "正文" })}
+          save={async (_p, content) => ({ ok: true, base: content })}
+        />
+      ),
+      "zh",
+      会话,
+    )
+    await 落定()
+    const 编辑 = 宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
+    expect(编辑 !== null).toBe(true)
+    编辑?.click()
+    await 落定()
+
+    expect(宿主.querySelector("[data-slot='richtext-editor']") !== null).toBe(true)
+    expect(有(宿主, "document-voice-entry")).toBe(false)
+    expect(有(宿主, "document-voice-panel")).toBe(false)
+  })
+
+  test("[FR-002] 只注入 coordinator 未注入 available 且无身份时，仍走默认身份闸（无入口/面板）", async () => {
+    await loadLocaleDict("zh")
+    const View = 创建RichtextView({ coordinator: createVoiceCaptureCoordinator() })
+    const { 宿主 } = 挂(() => (
+      <View
+        path="/p/纪要.md"
+        load={async () => ({ type: "text", content: "正文" })}
+        save={async (_p, content) => ({ ok: true, base: content })}
+      />
+    ))
+    await 落定()
     const 编辑 = 宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
     expect(编辑 !== null).toBe(true)
     编辑?.click()

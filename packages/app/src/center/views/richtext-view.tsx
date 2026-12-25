@@ -2,6 +2,7 @@ import { marked } from "marked"
 import { createEffect, createMemo, createSignal, onMount, Show, type JSX } from "solid-js"
 import { useAuthSession } from "@/auth/session-context"
 import { decodeBytes, type FileContent, type LoadFileContent } from "@/center/file-content"
+import { 图文扩展名 } from "@/center/file-type-extensions"
 import { extensionOf, type ViewComponent, type ViewProps } from "@/center/view-registry"
 import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import { currentVoiceModel, type VoiceModelRef } from "@/voice/model-source"
@@ -171,9 +172,6 @@ export const renderPlainText: BytesRenderer = async (bytes, container) => {
   container.appendChild(pre)
 }
 
-/** 文档语音只承接这几种扩展名（030 契约 §1）；`.hgraph` 等其它文件视图不进语音。 */
-const 语音文档扩展名 = new Set([".md", ".txt"])
-
 interface 语音接入 {
   readonly available?: () => boolean
   readonly runtime: VoiceRuntimeDeps
@@ -222,7 +220,7 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
     if (!props.save) return false
     if (!可编辑()) return false
     if (!改着()) return false
-    if (!语音文档扩展名.has(extensionOf(props.path) ?? "")) return false
+    if (!图文扩展名.includes(extensionOf(props.path) ?? "")) return false
     return 语音可用()
   }
 
