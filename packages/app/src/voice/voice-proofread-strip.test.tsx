@@ -43,8 +43,12 @@ function 挂到(内容: () => JSX.Element, locale: Locale = "en") {
   return 宿主
 }
 
-function 挂(phase: ProofreadPhase | undefined, locale: Locale = "en") {
-  return 挂到(() => <VoiceProofreadStrip phase={phase} />, locale)
+function 挂(phase: ProofreadPhase | "unavailable" | undefined, locale: Locale = "en", text?: string) {
+  return 挂到(
+    () =>
+      text === undefined ? <VoiceProofreadStrip phase={phase} /> : <VoiceProofreadStrip phase={phase} text={text} />,
+    locale,
+  )
 }
 
 const 槽 = (宿主: HTMLElement, 名: string) => 宿主.querySelector<HTMLElement>(`[data-slot='${名}']`)
@@ -114,5 +118,29 @@ describe("校对状态带", () => {
     await Promise.resolve()
 
     expect(取槽(宿主, "voice-proofread-status").textContent).toBe("Proofread applied. Press Ctrl+Z to undo.")
+  })
+
+  test("传 text 时原样显示，不再走 voice.proofread.* 映射（结构不变）", () => {
+    const 宿主 = 挂("failed", "en", "自定义校对失败文案")
+    const 带 = 取槽(宿主, "voice-proofread-strip")
+
+    expect(缺哪些(带.className, ["h-10", "flex", "w-full", "shrink-0", "border-y", "px-3"])).toEqual([])
+    expect(带.getAttribute("aria-live")).toBe("polite")
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe("自定义校对失败文案")
+  })
+
+  test("unavailable 且传 text：原样显示文档侧固定中文", () => {
+    const 宿主 = 挂("unavailable", "zh", "未校对：未选择模型，已保留原文")
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe("未校对：未选择模型，已保留原文")
+  })
+
+  test("unavailable 未传 text：回退 voice.document.proofreadUnavailable（有词典取译文，缺键回退键名）", async () => {
+    await loadLocaleDict("zh")
+    const 词典 = 中文词典 as Record<string, string>
+    const 期望 = 词典["voice.document.proofreadUnavailable"] ?? "voice.document.proofreadUnavailable"
+    const 宿主 = 挂("unavailable", "zh")
+
+    expect(取槽(宿主, "voice-proofread-strip").getAttribute("aria-live")).toBe("polite")
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe(期望)
   })
 })

@@ -16,12 +16,14 @@ import type { ProofreadPhase } from "./types"
  *
  * ## 纯展示
  *
- * `phase === undefined` 就什么都不画——槽位还给工具条。文案全部走 i18n；
- * 这里不读时钟、不读网络、不写 DOM。
+ * `phase === undefined` 就什么都不画——槽位还给工具条。文案默认走 i18n；
+ * 传入 `text` 时原样显示（030 文档侧固定中文）。这里不读时钟、不读网络、不写 DOM。
  */
 
 export interface VoiceProofreadStripProps {
-  readonly phase: ProofreadPhase | undefined
+  readonly phase: ProofreadPhase | "unavailable" | undefined
+  /** 新增（030 T002）：传入时直接显示该文案；不传时沿用 `voice.proofread.*` 映射。 */
+  readonly text?: string
 }
 
 const 文案键 = {
@@ -29,10 +31,19 @@ const 文案键 = {
   corrected: "voice.proofread.corrected",
   skipped: "voice.proofread.skipped",
   failed: "voice.proofread.failed",
-} as const satisfies Record<ProofreadPhase, string>
+  unavailable: "voice.document.proofreadUnavailable",
+} as const satisfies Record<ProofreadPhase | "unavailable", string>
 
 export function VoiceProofreadStrip(props: VoiceProofreadStripProps): JSX.Element {
   const language = useLanguage()
+
+  const 文案 = (相位: ProofreadPhase | "unavailable") => {
+    if (props.text !== undefined) return props.text
+    const 键 = 文案键[相位]
+    // `voice.document.proofreadUnavailable` 由 T006 落进词典；缺键时回退键名
+    //（与 `UiI18n` 的 `en[key] ?? String(key)` 兜底同形），不显示空状态带。
+    return language.t(键 as Parameters<typeof language.t>[0]) ?? 键
+  }
 
   return (
     <Show when={props.phase}>
@@ -42,7 +53,7 @@ export function VoiceProofreadStrip(props: VoiceProofreadStripProps): JSX.Elemen
           aria-live="polite"
           class="flex h-10 w-full shrink-0 items-center gap-2 border-y border-v2-border-border-muted px-3 text-[12px] text-v2-text-text-muted"
         >
-          <span data-slot="voice-proofread-status">{language.t(文案键[相位()])}</span>
+          <span data-slot="voice-proofread-status">{文案(相位())}</span>
         </div>
       )}
     </Show>

@@ -81,6 +81,11 @@ export interface VoiceControllerDeps {
    * 只加可选字段，既有必填字段名与形状保持不变（T004/T007 已按现形状接线）。
    */
   document?: Document
+  /**
+   * 新增（030 T002）：每次 `setPhase()` 后通知当前状态快照。
+   * 既有调用方不传即零行为变化；错误路径仍只通过 `onError` 提示一次。
+   */
+  onStateChange?: (state: VoiceState) => void
 }
 
 export interface VoiceController {
@@ -214,6 +219,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   function setPhase(next: VoicePhase, error?: string) {
     phase = next
     errorKey = error
+    deps.onStateChange?.(state())
   }
 
   /** 每次返回新对象：调用方改快照不会动到内部状态。 */
