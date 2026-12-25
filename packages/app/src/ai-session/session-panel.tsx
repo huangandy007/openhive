@@ -21,6 +21,7 @@ import { VoiceButton } from "@/voice/voice-button"
 import { VoicePreviewStrip } from "@/voice/voice-preview-strip"
 import { VoiceProofreadStrip } from "@/voice/voice-proofread-strip"
 import { createVoiceController } from "@/voice/controller"
+import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import { createVoiceInsertQueue } from "./voice/insert-queue"
 import { ensureCaretInEditor } from "./voice/caret"
 import { createProofreadApi, type ProofreadApi } from "@/voice/proofread-api"
@@ -299,6 +300,13 @@ export interface SessionPanelProps {
    */
   校对接口?: ProofreadApi
   /**
+   * 030 T015（FR-017 / FR-018）：单路语音采集协调器（与文档编辑语音共享）。
+   *
+   * 省略 ⇒ 页面级单例 `voiceCaptureCoordinator`；本栏 owner 固定 `"prompt"`。
+   * 组件测试注入独立实例，避免用例间共享单例串扰。
+   */
+  语音采集协调器?: VoiceCaptureCoordinator
+  /**
    * 【保留的定制 · 同步上游时不要丢】（027 T010 / C-UI-4）个人记忆接口注入缝。
    *
    * 省略 = 不发清单请求（既有裸挂用例零网络），消息 UI 元数据里的生效提示仍照常渲染；
@@ -397,6 +405,11 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   const [语音预览, set语音预览] = createSignal({ stable: "", volatile: "" })
   const [语音计时, set语音计时] = createSignal(0)
 
+  /** 030 T015：右栏在共享采集协调器里的固定 owner。 */
+  const 语音采集者 = "prompt"
+  const 协调器 = () => props.语音采集协调器 ?? voiceCaptureCoordinator
+  const 语音被占用 = () => 协调器().isBlocked(语音采集者)
+
   /**
    * 025 扩展（2026-12-13）：定稿后的 LLM 校对。
    *
@@ -462,7 +475,11 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     set语音状态(态)
     set语音计时(语音控制器.elapsedMs())
     上一阶段 = 态.phase
-    if (态.phase === "idle" || 态.phase === "error") 停止语音轮询()
+    if (态.phase === "idle" || 态.phase === "error") {
+      // 030 T015：自然收尾 / 失败落点释放单路采集权；非持有者时 release 无操作。
+      协调器().release(语音采集者)
+      停止语音轮询()
+    }
     // 025 扩展：只有**自然收尾**（finalizing → idle）才校对；取消 / 切会话 / 提交 / 卸载
     // 会带着 `跳过校对` 调进来（它们同样立刻落回 idle，但不是「说完了」）。
     if (!跳过校对 && 之前 === "finalizing" && 态.phase === "idle") void 校对.start()
@@ -493,6 +510,13 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
 
   语音切换 = () => {
     const 之前 = 语音控制器.state().phase
+    // 030 T015 / 契约 §7：只有「之前阶段为 idle」才是真正开始新一轮录音 ⇒ 先查占用并抢占采集权。
+    // 被其他入口占用或抢占失败（竞态）一律直接返回：不 toggle、不申请麦克风。
+    // error 仍按 025 语义只 dismiss（不 acquire）；recording/finalizing/握手阶段沿用既有 toggle。
+    if (之前 === "idle") {
+      if (协调器().isBlocked(语音采集者)) return
+      if (!协调器().tryAcquire(语音采集者)) return
+    }
     语音控制器.toggle()
     // 从 idle / error 起一轮新录音 ⇒ 清掉上一轮残句，免得预览带先闪一下旧文本
     // （`finalizing` / `recording` 上的 toggle 是「收尾」，不能清）。
@@ -510,6 +534,8 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   /** 四条取消接缝的**唯一出口**（预览带、提交、切会话、卸载都走它；`#002-06`）。 */
   function 语音取消() {
     语音控制器.cancel()
+    // 030 T015：取消释放采集权（非持有者无操作，不误放别人的锁）。
+    协调器().release(语音采集者)
     // `跳过校对`：取消也会立刻落回 idle，但那不是「说完了」，不许触发校对。
     同步语音状态(true)
     set语音预览({ stable: "", volatile: "" })
@@ -530,9 +556,10 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     ),
   )
 
-  // 卸载 ⇒ 停麦克风 / 关 WS / 停轮询 / 撤校对相位（`LEARNINGS #005-03`：mount 侧建的资源必须收）。
+  // 卸载 ⇒ 停麦克风 / 关 WS / 停轮询 / 撤校对相位 / 释放采集权（`LEARNINGS #005-03`：mount 侧建的资源必须收）。
   onCleanup(() => {
     语音控制器.cancel()
+    协调器().release(语音采集者)
     停止语音轮询()
     解绑组合监听?.()
     校对.cancel()
@@ -1890,7 +1917,13 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
             // 025 T008：状态换成真状态机的本地镜像（录音中 `aria-pressed` / 停止文案才有牙）。
             trailingActions={
               props.语音可用 ? (
-                <VoiceButton state={语音状态()} available onToggle={() => 语音切换()} />
+                <VoiceButton
+                  state={语音状态()}
+                  available
+                  disabled={语音被占用()}
+                  hint={language.t("voice.capture.busy")}
+                  onToggle={() => 语音切换()}
+                />
               ) : undefined
             }
             // 编辑器挂上时交给插入队列（T009 的 final 落点）；组合态监听也挂在这个元素上。

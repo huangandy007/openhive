@@ -912,3 +912,107 @@ describe("[FR-021] 语音插入后既有编辑/预览链路回归", () => {
     expect(视图.宿主.querySelector("[data-component='richtext-view']")?.textContent ?? "").toContain("原文")
   })
 })
+
+describe("[FR-017] 单路采集互斥：文档入口/话筒被右栏占用时禁用并提示", () => {
+  const 取槽 = (宿主: HTMLElement, 槽名: string): HTMLElement => {
+    const 节点 = 宿主.querySelector<HTMLElement>(`[data-slot='${槽名}']`)
+    expect(节点 !== null).toBe(true)
+    if (节点 === null) throw new Error(`缺少 [data-slot='${槽名}']`)
+    return 节点
+  }
+
+  test("[FR-017] 预持 prompt：入口禁用 + 可见「另一处正在语音输入」+ 点击不申请麦克风；释放后恢复", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    expect(协调器.tryAcquire("prompt")).toBe(true)
+    const { runtime, 捕获次数 } = 挂起运行时()
+    const 视图 = 挂可编辑文档({
+      路径: "/p/互斥入口.md",
+      voice: { coordinator: 协调器, runtime },
+    })
+    await 视图.进入编辑()
+
+    const 入口 = 取入口(视图.宿主)
+    expect(入口.disabled).toBe(true)
+    expect(有(视图.宿主, "voice-capture-busy")).toBe(true)
+    const 提示 = 取槽(视图.宿主, "voice-capture-busy")
+    expect(提示.textContent).toBe(中文词典["voice.capture.busy"])
+    expect(提示.textContent).toBe("另一处正在语音输入")
+    expect(入口.getAttribute("title")).toBe("另一处正在语音输入")
+    const 指向 = 入口.getAttribute("aria-describedby")
+    expect(指向 !== null && 指向 === 提示.id).toBe(true)
+
+    // 原生 click 与程序化派发 click 都不得开始录音或申请麦克风。
+    入口.click()
+    入口.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 落定()
+    expect(捕获次数()).toBe(0)
+    expect(协调器.activeOwner()).toBe("prompt")
+    expect(有(视图.宿主, "document-voice-panel")).toBe(false)
+
+    // 持有方释放后恢复可用：可见提示消失、入口可点，点击才真正开始并取得文档 owner。
+    协调器.release("prompt")
+    await 落定()
+    expect(取入口(视图.宿主).disabled).toBe(false)
+    expect(有(视图.宿主, "voice-capture-busy")).toBe(false)
+    expect(视图.宿主.querySelector("[data-slot='voice-capture-busy']") === null).toBe(true)
+    取入口(视图.宿主).click()
+    await 落定()
+    expect(捕获次数()).toBe(1)
+    expect(协调器.activeOwner()?.startsWith("document:")).toBe(true)
+    expect(有(视图.宿主, "document-voice-panel")).toBe(true)
+  })
+
+  test("[FR-017] 面板展开后被 prompt 占用：话筒禁用 + 可见提示 + 点击不申请麦克风；释放后恢复", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const { runtime, 捕获次数 } = 挂起运行时()
+    const 路径 = "/p/互斥话筒.md"
+    设语音草稿文本(路径, "已有草稿")
+    const 视图 = 挂可编辑文档({
+      路径,
+      正文: "正文",
+      voice: { coordinator: 协调器, runtime },
+    })
+    await 视图.进入编辑()
+
+    // 有草稿：点击入口只展开面板，不自动录音。
+    取入口(视图.宿主).click()
+    await 落定()
+    expect(有(视图.宿主, "document-voice-panel")).toBe(true)
+    expect(捕获次数()).toBe(0)
+
+    expect(协调器.tryAcquire("prompt")).toBe(true)
+    await 落定()
+
+    const 话筒 = (): HTMLButtonElement => {
+      const 钮 = 视图.宿主.querySelector<HTMLButtonElement>("[data-slot='document-voice-mic']")
+      expect(钮 !== null).toBe(true)
+      if (钮 === null) throw new Error("缺少 button[data-slot='document-voice-mic']")
+      return 钮
+    }
+    expect(话筒().disabled).toBe(true)
+    expect(有(视图.宿主, "voice-capture-busy")).toBe(true)
+    const 提示 = 取槽(视图.宿主, "voice-capture-busy")
+    expect(提示.textContent).toBe(中文词典["voice.capture.busy"])
+    expect(话筒().getAttribute("title")).toBe("另一处正在语音输入")
+    const 指向 = 话筒().getAttribute("aria-describedby")
+    expect(指向 !== null && 指向 === 提示.id).toBe(true)
+
+    话筒().click()
+    话筒().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 落定()
+    expect(捕获次数()).toBe(0)
+    expect(协调器.activeOwner()).toBe("prompt")
+    expect(视图.宿主.querySelector("[data-slot='voice-preview-strip']") === null).toBe(true)
+
+    协调器.release("prompt")
+    await 落定()
+    expect(话筒().disabled).toBe(false)
+    expect(有(视图.宿主, "voice-capture-busy")).toBe(false)
+    话筒().click()
+    await 落定()
+    expect(捕获次数()).toBe(1)
+    expect(协调器.activeOwner()?.startsWith("document:")).toBe(true)
+  })
+})

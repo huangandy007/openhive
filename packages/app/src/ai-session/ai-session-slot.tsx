@@ -1,5 +1,5 @@
 import { useLocation, useNavigate } from "@solidjs/router"
-import { createMemo, Show, type JSX } from "solid-js"
+import { createMemo, onCleanup, Show, type JSX } from "solid-js"
 import type { ProjectEnablement } from "@/ai-assets/enable-state"
 import { useAuthSession } from "@/auth/session-context"
 import { useCommand } from "@/context/command"
@@ -39,6 +39,7 @@ import { SessionDocks } from "./session-docks"
 import { 技能快捷二簇 } from "./skill-buttons"
 import { SessionPanel } from "./session-panel"
 import { isVoiceSupported } from "@/voice/support"
+import { registerVoiceModelSource } from "@/voice/model-source"
 import { submitRightPanePrompt } from "./submit-prompt"
 
 /**
@@ -395,6 +396,10 @@ function 右栏主体(props: {
     const 项 = local.model.current()
     return 项 ? { providerID: 项.provider.id, modelID: 项.id } : undefined
   }
+  // 030 T015 / 契约 §4：把本栏当前选定的模型登记为共享语音层的模型来源（文档语音校对用）。
+  // 不复制 `local.model.current()` 规则——直接交同一个解析器；卸载时只注销自己登记的那一份。
+  const 注销语音模型来源 = registerVoiceModelSource(现在认的模型)
+  onCleanup(注销语音模型来源)
 
   /**
    * 投影**只算一份**：四层内容同出一次投影，不给「模块 A 的卡 ＋ 模块 B 的命令」留缝。
