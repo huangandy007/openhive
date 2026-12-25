@@ -46,12 +46,11 @@ export default defineConfig({
         viewport: { width: 1440, height: 900 },
         // 本机 `@playwright/test@1.59.1` 期望 `chromium_headless_shell-1217`，本机实装 `-1208`/`-1234`
         // ⇒ 默认 `launch()` 必失败。CI 不设 `E2E_BROWSER` ⇒ 这一项不出现，行为与上游一致。
-        // 030 文档语音：假麦克风参数与权限供 `richtext-voice-real.spec.ts` 使用；对其余真栈 spec 无副作用。
+        // 030 文档语音的假麦克风参数与权限**只在 `richtext-voice-real.spec.ts` 用 `test.use` 自带**
+        // （`test.use` 的 `launchOptions` 是整份替换，见该 spec），其余 ~40 条真栈 spec 保持原配置。
         launchOptions: {
-          args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"],
           ...(process.env.E2E_BROWSER ? { executablePath: process.env.E2E_BROWSER } : {}),
         },
-        permissions: ["microphone"],
       },
     },
   ],
@@ -67,7 +66,9 @@ export default defineConfig({
       // `PG_POOL_MAX=1`：PGlite 是单会话嵌入式库，而 bun-sql 在**连接级**缓存预编译语句——
       // 池子开多条连接就会撞 `42P05 duplicate_prepared_statement`（`packages/auth/src/db.ts`
       // 有记）。资产页一次并发几个请求就能把它打出来。真栈 E2E 的并发需求本来就只有 1。
-      env: { REAL_STACK_DB: "pglite", PG_POOL_MAX: "1", OPENHIVE_VOICE_ENABLED: "1" },
+      // 030 语音开关不放进全局环境：只在 `richtext-voice-real.spec.ts` 里拦 `/openhive/auth/me`
+      // 给 `features.voice=true`，避免把 ~40 条既有真栈 spec 的身份响应一起改掉。
+      env: { REAL_STACK_DB: "pglite", PG_POOL_MAX: "1" },
       url: `http://127.0.0.1:${FRONT_PORT}/`,
       reuseExistingServer: false,
       timeout: 180_000,

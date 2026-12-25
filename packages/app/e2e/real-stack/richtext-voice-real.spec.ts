@@ -10,6 +10,14 @@
  *
  * 夹具抄自同族 `richtext-edit-save-real.spec.ts`（`#004-12`），保留 PGlite `42P05` 伪影的
  * 认领守卫；语音链路只把 STT/校对/模型用页面路由替身，文件读写与保存走真实内核与真实磁盘。
+ *
+ * ## 030 开关与假麦克风只作用于本 spec
+ *
+ * 真栈配置的全局 env 不再开 `OPENHIVE_VOICE_ENABLED`、也不再给所有真栈 spec 加假麦克风参数/
+ * 权限（那会改到 ~40 条既有 spec）。这里用 `test.use` 在本文件内自带假麦克风（`launchOptions`
+ * 在 `test.use` 里是整份替换，必须重写 `E2E_BROWSER` 的 `executablePath`，同
+ * `session-nav-real.spec.ts`），并在 `备项目并进页面` 里拦 `/openhive/auth/me` 只补
+ * `features.voice=true`。
  */
 
 import { expect, test, type BrowserContext, type Page, type Route, type WebSocketRoute } from "@playwright/test"
@@ -17,6 +25,18 @@ import { base64Encode } from "@opencode-ai/core/util/encode"
 import { mkdirSync, readFileSync, writeFileSync } from "fs"
 import { tmpdir } from "os"
 import path from "path"
+
+/**
+ * 假麦克风参数与权限只给本文件（与 `playwright.config.ts` 项目级 `executablePath` 对齐）。
+ * `test.use` 的 `launchOptions` 是整份替换、不是深合并（同 `session-nav-real.spec.ts`）。
+ */
+test.use({
+  launchOptions: {
+    ...(process.env.E2E_BROWSER ? { executablePath: process.env.E2E_BROWSER } : {}),
+    args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"],
+  },
+  permissions: ["microphone"],
+})
 
 declare global {
   interface Window {
@@ -146,6 +166,28 @@ async function 等到认领上(page: Page) {
   ).toBe(true)
 }
 
+/**
+ * 只在本 spec 内打开身份语音开关：走真内核取原始 `/openhive/auth/me` 身份，再补
+ * `features.voice=true`。真内核本身不带 `OPENHIVE_VOICE_ENABLED`，其余真栈 spec 不受影响。
+ */
+async function 打开身份语音开关(page: Page) {
+  await page.route("**/openhive/auth/me", async (route) => {
+    const 响应 = await route.fetch()
+    if (!响应.ok()) return route.fulfill({ response: 响应 })
+    const 体 = (await 响应.json()) as Record<string, unknown>
+    const 原特性 =
+      typeof 体.features === "object" && 体.features !== null
+        ? (体.features as Record<string, unknown>)
+        : {}
+    体.features = { ...原特性, voice: true }
+    return route.fulfill({
+      status: 响应.status(),
+      headers: { ...响应.headers(), "content-type": "application/json" },
+      body: JSON.stringify(体),
+    })
+  })
+}
+
 /** 挂一个假 STT 后端；`input_done` 时按 `环境.stopReply` 回帧。 */
 async function 挂语音替身(page: Page, 环境: 假环境) {
   await page.routeWebSocket(/stt\/ws\/transcribe/, (ws) => {
@@ -174,6 +216,7 @@ async function 备项目并进页面(
   options: { withSession?: boolean } = {},
 ) {
   const 环境: 假环境 = { ws: [], wsClosed: [], proofreads: [], writes: [] }
+  await 打开身份语音开关(page)
   await 挂语音替身(page, 环境)
 
   const 甲 = await 建真项目(项目名)

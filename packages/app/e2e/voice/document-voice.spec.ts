@@ -704,6 +704,36 @@ test.describe("030 文档语音 · 真 Chromium 假后端", () => {
     expect(插入后).toEqual({ start: 上次 + 2, end: 上次 + 2, focused: true })
   })
 
+  test("[FR-013] 光标仅经 selectionchange 移动（无 input/select）：打开入口→录音→停止→插入仍落该光标", async ({ page }) => {
+    const 环境 = await 准备页面(page, { model: false })
+    环境.stopReply = [JSON.stringify({ type: "session.closed", reason: "done" })]
+    await 打开文件(page, DOC_MD)
+    await 进入编辑(page)
+    const 框 = 编辑器(page)
+    const 原值 = await 框.inputValue()
+
+    // 真实键盘只移动光标（Ctrl+Home 后右移一位），不输入任何字：只触发 selectionchange，
+    // 不触发 select/input。若视图只认 select/input，上次选区会停在初始末尾。
+    await 框.click()
+    await page.keyboard.press("Control+Home")
+    await page.keyboard.press("ArrowRight")
+    const 落点 = await 框.evaluate((el) => (el as HTMLTextAreaElement).selectionStart)
+    expect(落点).toBe(1)
+    expect(落点).toBeLessThan(原值.length)
+
+    const ws = await 开始文档录音(page, 环境)
+    ws.send(JSON.stringify({ type: "final", text: "光标插入" }))
+    await 语音文本为(page, "光标插入")
+    await 语音面板(page).getByRole("button", { name: zh["voice.document.stop"] }).click()
+    await expect(语音预览(page)).toHaveCount(0)
+    await expect(校对条(page).locator("[data-slot='voice-proofread-status']")).toHaveText(
+      zh["voice.document.proofreadUnavailable"],
+    )
+
+    await 语音面板(page).locator("[data-slot='document-voice-insert']").click()
+    await expect(框).toHaveValue(原值.slice(0, 落点) + "光标插入" + 原值.slice(落点))
+  })
+
   test("[FR-017][FR-022] 文档录音中：右栏话筒禁用并提示「另一处正在语音输入」，不发起录音/权限请求；取消后恢复", async ({
     page,
   }) => {
