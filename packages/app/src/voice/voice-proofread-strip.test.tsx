@@ -134,10 +134,11 @@ describe("校对状态带", () => {
     expect(取槽(宿主, "voice-proofread-status").textContent).toBe("未校对：未选择模型，已保留原文")
   })
 
-  test("unavailable 未传 text：回退 voice.document.proofreadUnavailable（有词典取译文，缺键回退键名）", async () => {
+  test("unavailable 未传 text：走 voice.document.proofreadUnavailable 词典文案", async () => {
     await loadLocaleDict("zh")
-    const 词典 = 中文词典 as Record<string, string>
-    const 期望 = 词典["voice.document.proofreadUnavailable"] ?? "voice.document.proofreadUnavailable"
+    const 期望 = 中文词典["voice.document.proofreadUnavailable"]
+    expect(typeof 期望).toBe("string")
+    expect(期望.length).toBeGreaterThan(0)
     const 宿主 = 挂("unavailable", "zh")
 
     expect(取槽(宿主, "voice-proofread-strip").getAttribute("aria-live")).toBe("polite")

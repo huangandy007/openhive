@@ -1,5 +1,6 @@
 import { type JSX, Show } from "solid-js"
 import { useLanguage } from "@/context/language"
+import type { dict as en } from "@/i18n/en"
 import type { ProofreadPhase } from "./types"
 
 /**
@@ -32,17 +33,14 @@ const 文案键 = {
   skipped: "voice.proofread.skipped",
   failed: "voice.proofread.failed",
   unavailable: "voice.document.proofreadUnavailable",
-} as const satisfies Record<ProofreadPhase | "unavailable", string>
+} as const satisfies Record<ProofreadPhase | "unavailable", keyof typeof en>
 
 export function VoiceProofreadStrip(props: VoiceProofreadStripProps): JSX.Element {
   const language = useLanguage()
 
   const 文案 = (相位: ProofreadPhase | "unavailable") => {
     if (props.text !== undefined) return props.text
-    const 键 = 文案键[相位]
-    // `voice.document.proofreadUnavailable` 由 T006 落进词典；缺键时回退键名
-    //（与 `UiI18n` 的 `en[key] ?? String(key)` 兜底同形），不显示空状态带。
-    return language.t(键 as Parameters<typeof language.t>[0]) ?? 键
+    return language.t(文案键[相位])
   }
 
   return (

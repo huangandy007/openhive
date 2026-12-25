@@ -1,5 +1,6 @@
 /**
  * 025 T002 · 语音 i18n key 一次建齐。
+ * 030 T006 · 追加文档语音固定文案 13 个 key（17 → 30）。
  *
  * `en.ts` 是类型源（`zh.ts` 的 `Keys = keyof typeof en`），所以两侧键集合必须一致；
  * 中文文案是**唯一对外口径**，en 侧只放英文占位。T005–T007 会按这里冻结的名字引用，
@@ -15,6 +16,9 @@ import { dict as zh } from "./zh"
  *
  * 2026-12-13 追加 4 个 `voice.proofread.*`（025 扩展：定稿后 LLM 校对的状态带）。
  * 原 13 个不动；「不多建」的下限随之从 13 提到 17。
+ *
+ * 2026-12-25 追加 13 个 `voice.document.*` / `voice.capture.busy`（030 文档语音输入固定文案）。
+ * 前 17 个不动；下限由 17 提到 30。
  */
 const VOICE_ZH: Record<string, string> = {
   "voice.button.label": "语音输入",
@@ -34,6 +38,19 @@ const VOICE_ZH: Record<string, string> = {
   "voice.proofread.corrected": "已校对，可按 Ctrl+Z 撤销",
   "voice.proofread.skipped": "已跳过校对，保留原文",
   "voice.proofread.failed": "校对未完成，已保留原文",
+  "voice.document.pending": "语音草稿待插入 · {{n}} 字",
+  "voice.document.start": "开始录音",
+  "voice.document.stop": "停止录音",
+  "voice.document.clear": "清空",
+  "voice.document.insert": "插入",
+  "voice.document.placeholder": "语音识别文字会显示在这里",
+  "voice.document.proofreadChecking": "正在校对…",
+  "voice.document.proofreadCorrected": "已校对",
+  "voice.document.proofreadSkipped": "校对已跳过",
+  "voice.document.proofreadUnavailable": "未校对：未选择模型，已保留原文",
+  "voice.capture.busy": "另一处正在语音输入",
+  "voice.document.fontSmaller": "缩小字号",
+  "voice.document.fontLarger": "放大字号",
 }
 
 const enDict: Record<string, string> = en
@@ -44,8 +61,8 @@ describe("025 语音 i18n key", () => {
     expect(Object.keys(enDict).sort()).toEqual(Object.keys(zhDict).sort())
   })
 
-  test("17 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
-    expect(Object.keys(VOICE_ZH)).toHaveLength(17)
+  test("30 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
+    expect(Object.keys(VOICE_ZH)).toHaveLength(30)
 
     for (const [key, 文案] of Object.entries(VOICE_ZH)) {
       expect(typeof enDict[key]).toBe("string")
@@ -54,7 +71,7 @@ describe("025 语音 i18n key", () => {
     }
   })
 
-  test("voice.* 只有这 17 个 key（不多建）", () => {
+  test("voice.* 只有这 30 个 key（不多建）", () => {
     const 已有 = (dict: Record<string, string>) =>
       Object.keys(dict)
         .filter((key) => key.startsWith("voice."))
@@ -68,5 +85,10 @@ describe("025 语音 i18n key", () => {
     for (const key of Object.keys(VOICE_ZH)) {
       expect(enDict[key]).not.toBe(zhDict[key])
     }
+  })
+
+  test("voice.document.pending 保留 {{n}} 占位（en / zh 同形）", () => {
+    expect(zhDict["voice.document.pending"]).toContain("{{n}}")
+    expect(enDict["voice.document.pending"]).toContain("{{n}}")
   })
 })
