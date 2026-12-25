@@ -18,6 +18,7 @@ import { mockOpenCodeServer } from "../utils/mock-server"
 declare global {
   interface Window {
     __docVoiceProbe?: { gumCalls: number; wsAttempts: number }
+    __ctx?: { seen: boolean; prevented: boolean }
   }
 }
 
@@ -1116,4 +1117,78 @@ test.describe("030 文档语音 · 真 Chromium 假后端", () => {
     expect(Math.abs(再回来.height - 拖后.height)).toBeLessThanOrEqual(2)
     expect(再回来.fontSize).toBe(16)
   })
+  test("[FR-006] 语音文本框可编辑：选中/复制/删除/中间插入，右键放行浏览器原生菜单", async ({
+    page,
+    context,
+  }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"])
+    const 环境 = await 准备页面(page)
+    await 打开文件(page, DOC_MD)
+    await 进入编辑(page)
+    const ws = await 开始文档录音(page, 环境)
+    ws.send(JSON.stringify({ type: "final", text: "第一行文字\n第二行文字" }))
+    await 语音文本为(page, "第一行文字\n第二行文字")
+
+    const 框 = 语音框(page)
+    // 工作区根有 select-none，语音框必须仍是可选中的可编辑控件。
+    expect(
+      await 框.evaluate((el) => {
+        if (!(el instanceof HTMLTextAreaElement)) return undefined
+        return { userSelect: getComputedStyle(el).userSelect, readOnly: el.readOnly, disabled: el.disabled }
+      }),
+    ).toEqual({ userSelect: "text", readOnly: false, disabled: false })
+    await 框.click()
+    await page.keyboard.press("Control+Home")
+    await page.keyboard.press("Shift+End")
+    expect(
+      await 框.evaluate((el) => {
+        if (!(el instanceof HTMLTextAreaElement)) return undefined
+        return { start: el.selectionStart, end: el.selectionEnd }
+      }),
+    ).toEqual({ start: 0, end: 5 })
+
+    // 右键选中文字：浏览器原生菜单必须放行；中栏自定义右键菜单不得接管。
+    await page.evaluate(() => {
+      window.__ctx = { seen: false, prevented: false }
+      document.addEventListener(
+        "contextmenu",
+        (事件) => {
+          // 放到宏任务里读：冒泡到 Trigger 的 preventDefault 发生在当前派发过程内。
+          setTimeout(() => {
+            if (window.__ctx) {
+              window.__ctx.seen = true
+              window.__ctx.prevented = 事件.defaultPrevented
+            }
+          }, 0)
+        },
+        { capture: true, once: true },
+      )
+    })
+    const 盒 = await 框.boundingBox()
+    expect(盒).not.toBeNull()
+    await page.mouse.click(盒!.x + 40, 盒!.y + 20, { button: "right" })
+    await expect
+      .poll(() =>
+        page.evaluate(() => (window.__ctx?.seen === true ? window.__ctx.prevented : undefined)),
+      )
+      .toBe(false)
+    await expect(page.locator("[data-component='context-menu-content']")).toHaveCount(0)
+
+    // 原生快捷键：复制选中段、删除选中段。
+    await page.keyboard.press("Control+c")
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("第一行文字")
+    await page.keyboard.press("Backspace")
+    await 语音文本为(page, "\n第二行文字")
+
+    // 中间位置输入不跳光标（可正常编辑）。
+    await 框.fill("甲乙丙丁")
+    await 框.click()
+    await page.keyboard.press("Home")
+    await page.keyboard.press("ArrowRight")
+    await page.keyboard.type("X")
+    await 语音文本为(page, "甲X乙丙丁")
+
+    await 取消录音(page)
+  })
+
 })

@@ -108,6 +108,44 @@ describe("中栏右键菜单", () => {
     expect(菜单() === null).toBe(true)
   })
 
+  test("有选中但右键落在可编辑控件（textarea / input / contenteditable）⇒ 不接管，放行原生菜单", async () => {
+    const 宿主 = document.createElement("div")
+    document.body.appendChild(宿主)
+    挂过的.push(
+      render(
+        () => (
+          <内容菜单 取选区={() => "选中的文字"}>
+            <div data-slot="内容区">
+              <textarea data-slot="多行输入" value="选中的文字" />
+              <input data-slot="单行输入" value="选中的文字" />
+              <div data-slot="富文本" contentEditable>
+                <span data-slot="富文本子节点">选中的文字</span>
+              </div>
+            </div>
+          </内容菜单>
+        ),
+        宿主,
+      ),
+    )
+
+    const 目标们 = [
+      宿主.querySelector<HTMLElement>("[data-slot='多行输入']"),
+      宿主.querySelector<HTMLElement>("[data-slot='单行输入']"),
+      宿主.querySelector<HTMLElement>("[data-slot='富文本子节点']"),
+    ]
+    for (const 目标 of 目标们) {
+      expect(目标 === null).toBe(false)
+      if (目标 === null) continue
+      const 事件 = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 10, clientY: 10 })
+      const 未被取消 = 目标.dispatchEvent(事件)
+      await 落定()
+      // 原生菜单接管：中栏自定义菜单不得出现，也不能 preventDefault 吞掉编辑菜单。
+      expect(菜单() === null).toBe(true)
+      expect(未被取消).toBe(true)
+      expect(事件.defaultPrevented).toBe(false)
+    }
+  })
+
   test("有选中 ⇒ 菜单出来，且有两项", async () => {
     const 宿主 = 挂(() => "张三\t1200")
     右键(宿主)

@@ -26,6 +26,12 @@ import { 多行选区文本, 行载荷, type 选区读数 } from "./structured-s
  * 这就是「右键菜单里有『复制』」之所以是**底线**的原因：我们接管的那一刻，浏览器那份（复制 /
  * 全选 / 打印）就没了（`LEARNINGS #006-32`：降级实现不能变成「功能更少的控件」）。
  *
+ * ## 可编辑控件不接管
+ *
+ * `textarea` / `input` / `select` / `contenteditable` 内右键一律放行浏览器原生菜单：编辑框需要
+ * 剪切 / 复制 / 粘贴 / 删除 / 全选，中栏菜单只剩「复制 / 发送到会话」，会把语音文本框与正文
+ * 编辑框的右键编辑能力吞掉（2026-12-25 用户实报）。
+ *
  * ## 两层 `display: contents`
  *
  * Trigger 那一层与里面那一层都**不产生盒** ⇒ 中栏两栏的 flex 布局逐像素不变。这是必须的：
@@ -34,6 +40,19 @@ import { 多行选区文本, 行载荷, type 选区读数 } from "./structured-s
  */
 const 默认取选区 = () => window.getSelection()?.toString() ?? ""
 const 默认取选区对象 = () => window.getSelection()
+
+/**
+ * 可编辑控件（textarea / input / select / contenteditable）内永远放行浏览器原生右键菜单。
+ *
+ * 原生菜单才带剪切 / 复制 / 粘贴 / 删除 / 全选等编辑动作；中栏菜单接管后只剩「复制 / 发送到会话」，
+ * 语音文本框与正文编辑框里就没法用右键删除或粘贴了（2026-12-25 用户实报）。
+ */
+function 在可编辑控件内(目标: EventTarget | null): boolean {
+  if (!(目标 instanceof Element)) return false
+  const 控件 = 目标.closest("textarea, input, select, [contenteditable]")
+  if (控件 === null) return false
+  return 控件.getAttribute("contenteditable") !== "false"
+}
 
 export interface 内容菜单Props {
   /** 读当前系统选区。**测试注入替身**（happy-dom 的 Selection 与真浏览器不同），生产用默认那个。 */
@@ -70,6 +89,12 @@ export function 内容菜单(props: ParentProps<内容菜单Props>) {
         <div
           class="contents"
           onContextMenu={(事件) => {
+            if (在可编辑控件内(事件.target)) {
+              // 只拦冒泡、不 preventDefault：让事件到不了 ContextMenu.Trigger（否则原生菜单被吞），
+              // 浏览器自己的编辑右键菜单照常出现。
+              事件.stopPropagation()
+              return
+            }
             const 文本 = 取选区().trim()
             if (!文本) {
               // 没选区时仍有一条路：右键落在带 `data-copy` 的行上 ⇒ 带走这一行
