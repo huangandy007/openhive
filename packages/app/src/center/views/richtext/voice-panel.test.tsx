@@ -1,16 +1,19 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { toaster } from "@opencode-ai/ui/toast"
 import { createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
 import { dict as 英文词典 } from "@/i18n/en"
 import { dict as 中文词典 } from "@/i18n/zh"
+import { ToastRegion } from "@/utils/toast"
 import { createVoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
 import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
 import type { 文档语音控制器 } from "./voice-draft-controller"
 import {
+  取语音草稿,
   清空全部语音草稿,
   清空语音草稿,
   设语音草稿校对,
@@ -31,14 +34,14 @@ import {
 import { DocumentVoice, type DocumentVoiceProps } from "./voice-panel"
 
 /**
- * 文档语音面板 UI（030 T009 / 契约 §6 / FR-003、FR-004、FR-008、FR-022）。
+ * 文档语音面板 UI（030 T009 / T012 / T014 / 契约 §6 / FR-003、FR-004、FR-008、FR-015、FR-019、FR-022）。
  *
- * 用假 `文档语音控制器` + 真实草稿 store 驱动组件；不碰真实麦克风 / 网络 / 校对 / Toast。
+ * 用假 `文档语音控制器` + 真实草稿 store 驱动组件；不碰真实麦克风 / 网络 / 校对。
  * 组件依赖 `useLanguage()`，无 provider 会当场抛，所以统一套 Platform + Language 两层；
  * 「不存在」一律断布尔或 `querySelector === null`（`LEARNINGS #013-12`）。
  *
- * 配对说明：控制器创建接线用可注入的底层 `createVoiceController` 替身验证（T009 还不做
- * `insert()`，组件不假设控制器类型上有 `insert`，只在运行期探测可选方法或经 `onInsert` 回调）。
+ * 插入统一走控制器 `insert()`（T014 起为接口必备方法，T009 的 `onInsert` 回落已移除）；
+ * 失败提示另有一条走**真实控制器 + 真 ToastRegion**，钉 `language.t` 翻译与 `showToast` 落点。
  */
 
 const 路径 = "docs/note.md"
@@ -54,6 +57,7 @@ beforeEach(() => {
 afterEach(() => {
   while (挂过的.length) 挂过的.pop()!()
   document.body.innerHTML = ""
+  toaster.clear()
   清空全部语音草稿()
   重置语音面板偏好仅测试()
 })
@@ -62,15 +66,20 @@ afterEach(() => {
 // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- `Platform` 是巨型联合类型，本文件只用到 `platform` 字段。
 const 假平台 = { platform: "web" } as unknown as Platform
 
-/** 渲染进 body，统一套 Platform + Language 两层 provider；`locale` 默认 zh。 */
-function 挂到(内容: () => JSX.Element, locale: Locale = "zh") {
+/** 渲染进 body，统一套 Platform + Language 两层 provider（可选挂真 toast 区域）；`locale` 默认 zh。 */
+function 挂到(内容: () => JSX.Element, locale: Locale = "zh", 带提示 = false) {
   const 宿主 = document.createElement("div")
   document.body.appendChild(宿主)
   let 已卸 = false
   const 停 = render(
     () => (
       <PlatformProvider value={假平台}>
-        <LanguageProvider locale={locale}>{内容()}</LanguageProvider>
+        <LanguageProvider locale={locale}>
+          <>
+            {带提示 ? <ToastRegion v2={false} /> : null}
+            {内容()}
+          </>
+        </LanguageProvider>
       </PlatformProvider>
     ),
     宿主,
@@ -97,7 +106,7 @@ interface 假控制器调用 {
 }
 
 interface 假控制器 {
-  controller: 文档语音控制器 & { insert?: () => boolean }
+  controller: 文档语音控制器
   calls: 假控制器调用
   setPhase(phase: VoicePhase): void
   setElapsed(ms: number): void
@@ -105,7 +114,7 @@ interface 假控制器 {
   setBlocked(blocked: boolean): void
 }
 
-function 建假控制器(选项: { 带插入?: boolean; 插入结果?: boolean } = {}): 假控制器 {
+function 建假控制器(选项: { 插入结果?: boolean } = {}): 假控制器 {
   const [状态, 写状态] = createSignal<VoiceState>({ phase: "idle" })
   const [耗时, 写耗时] = createSignal(0)
   const [预览, 写预览] = createSignal({ stable: "", volatile: "" })
@@ -122,7 +131,7 @@ function 建假控制器(选项: { 带插入?: boolean; 插入结果?: boolean }
   }
   const 插入结果 = 选项.插入结果 ?? true
 
-  const controller: 文档语音控制器 & { insert?: () => boolean } = {
+  const controller: 文档语音控制器 = {
     state: () => 状态(),
     elapsedMs: () => 耗时(),
     preview: () => 预览(),
@@ -149,6 +158,11 @@ function 建假控制器(选项: { 带插入?: boolean; 插入结果?: boolean }
       calls.clear++
       清空语音草稿(路径)
     },
+    insert() {
+      calls.insert++
+      if (插入结果) 清空语音草稿(路径)
+      return 插入结果
+    },
     cancelForLifecycle() {
       calls.cancelForLifecycle++
       写状态({ phase: "idle" })
@@ -157,13 +171,6 @@ function 建假控制器(选项: { 带插入?: boolean; 插入结果?: boolean }
       calls.dispose++
       写状态({ phase: "idle" })
     },
-  }
-  if (选项.带插入) {
-    controller.insert = () => {
-      calls.insert++
-      if (插入结果) 清空语音草稿(路径)
-      return 插入结果
-    }
   }
 
   return {
@@ -185,6 +192,7 @@ interface 挂面板选项 {
   覆盖?: Partial<DocumentVoiceProps>
   假?: 假控制器
   locale?: Locale
+  带提示?: boolean
 }
 
 function 挂面板(选项: 挂面板选项 = {}) {
@@ -194,7 +202,7 @@ function 挂面板(选项: 挂面板选项 = {}) {
     controller: 假.controller,
     ...选项.覆盖,
   }
-  const { 宿主, 卸载 } = 挂到(() => <DocumentVoice {...props} />, 选项.locale ?? "zh")
+  const { 宿主, 卸载 } = 挂到(() => <DocumentVoice {...props} />, 选项.locale ?? "zh", 选项.带提示 === true)
   return { 宿主, 假, 卸载 }
 }
 
@@ -690,45 +698,10 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     expect(取按钮(宿主, "document-voice-clear").disabled).toBe(false)
   })
 
-  test("[FR-004] 无 insert 方法时经 onInsert 回调：成功收起面板，失败保留草稿与面板", async () => {
-    await 准备中文()
-    准备草稿("要插入")
-    const 调用: string[] = []
-    let 结果 = true
-    const { 宿主 } = 挂面板({
-      覆盖: {
-        onInsert: (text) => {
-          调用.push(text)
-          if (结果) 清空语音草稿(路径)
-          return 结果
-        },
-      },
-    })
-    取按钮(宿主, "document-voice-entry").click()
-    await 歇两拍()
-
-    取按钮(宿主, "document-voice-insert").click()
-    await 歇两拍()
-    expect(调用).toEqual(["要插入"])
-    expect(有槽(宿主, "document-voice-panel")).toBe(false)
-    expect(有槽(宿主, "document-voice-entry")).toBe(true)
-
-    // 失败路径：重新准备草稿并展开，onInsert 返回 false ⇒ 保持面板与草稿。
-    结果 = false
-    准备草稿("插不进去")
-    取按钮(宿主, "document-voice-entry").click()
-    await 歇两拍()
-    取按钮(宿主, "document-voice-insert").click()
-    await 歇两拍()
-    expect(调用).toEqual(["要插入", "插不进去"])
-    expect(有槽(宿主, "document-voice-panel")).toBe(true)
-    expect(取语音框(宿主).value).toBe("插不进去")
-  })
-
-  test("[FR-004] 控制器提供 insert() 时优先走它，成功收起面板", async () => {
+  test("[FR-015] 插入统一走 controller.insert()：成功清草稿并收起面板，入口回无草稿文案", async () => {
     await 准备中文()
     准备草稿("走控制器")
-    const 假 = 建假控制器({ 带插入: true, 插入结果: true })
+    const 假 = 建假控制器({ 插入结果: true })
     const { 宿主 } = 挂面板({ 假 })
     取按钮(宿主, "document-voice-entry").click()
     await 歇两拍()
@@ -737,8 +710,61 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     await 歇两拍()
 
     expect(假.calls.insert).toBe(1)
+    expect(取语音草稿(路径)).toBe(undefined)
     expect(有槽(宿主, "document-voice-panel")).toBe(false)
     expect(有槽(宿主, "document-voice-entry")).toBe(true)
+    expect(取按钮(宿主, "document-voice-entry").textContent).toBe(`🎤 ${中文词典["voice.button.label"]}`)
+  })
+
+  test("[FR-015] controller.insert() 返回 false：保留草稿与面板", async () => {
+    await 准备中文()
+    准备草稿("插不进去")
+    const 假 = 建假控制器({ 插入结果: false })
+    const { 宿主 } = 挂面板({ 假 })
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    取按钮(宿主, "document-voice-insert").click()
+    await 歇两拍()
+
+    expect(假.calls.insert).toBe(1)
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(取语音框(宿主).value).toBe("插不进去")
+    expect(取语音草稿(路径)?.text).toBe("插不进去")
+  })
+
+  test("[FR-015][FR-019] 真实控制器插入失败：经 language.t + showToast 显示提示，保留草稿与面板", async () => {
+    await 准备中文()
+    准备草稿("真实失败")
+    const 底层: VoiceController = {
+      toggle: () => {},
+      cancel: () => {},
+      dispose: () => {},
+      state: () => ({ phase: "idle" }),
+      elapsedMs: () => 0,
+      droppedFrames: () => 0,
+    }
+    const { 宿主 } = 挂面板({
+      带提示: true,
+      覆盖: {
+        controller: undefined,
+        createVoiceController: () => 底层,
+        coordinator: createVoiceCaptureCoordinator(),
+        proofreadApi: { async proofread() { return { kind: "failed" } } },
+        currentModel: () => undefined,
+        applyInsert: () => false,
+      },
+    })
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    取按钮(宿主, "document-voice-insert").click()
+    await 等到(() => (document.body.textContent ?? "").includes(中文词典["voice.error.insertFailed"]))
+
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(取语音框(宿主).value).toBe("真实失败")
+    expect(取语音草稿(路径)?.text).toBe("真实失败")
+    expect(取按钮(宿主, "document-voice-insert").disabled).toBe(false)
   })
 
   test("[FR-004] recording/finalizing 期间按 100ms 驱动 elapsedMs，离开阶段与卸载时清理间隔计时器", async () => {
@@ -914,7 +940,7 @@ describe("[FR-008] 高度与字号", () => {
       expect(观察器1.disconnectCount).toBeGreaterThanOrEqual(1)
 
       // 重挂（模拟切文档后再回来）：不触发观察器也保留偏好高度。
-      const 第二 = 挂面板({ 覆盖: { onInsert: () => true } })
+      const 第二 = 挂面板()
       取按钮(第二.宿主, "document-voice-entry").click()
       await 歇两拍()
       const 框2 = 取语音框(第二.宿主)

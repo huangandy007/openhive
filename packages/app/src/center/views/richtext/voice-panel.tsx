@@ -40,11 +40,10 @@ import {
  *   `flex-nowrap` + 横向滚动）。校对状态条文案取 T006 i18n key（单一来源，T012）。
  * - 被占用（协调器）时入口/话筒禁用并显示 `voice-capture-busy`，`title`/`aria-describedby` 指向它。
  *
- * ## 与 T008 的边界
+ * ## 插入（T014）
  *
- * T008 控制器核心还没有 `insert()`（T014 补）：这里**不在类型上假设它存在**，运行期探测
- * 控制器上的可选 `insert()`，否则退回 `onInsert` 回调；成功才收起面板，失败保留草稿。
- * T014 把 `insert()` 接到控制器上后，这里无需改结构即可走控制器路径。
+ * 插入统一走控制器 `insert()`（清草稿/失败 toast 都由控制器负责，`applyInsert` 转发给视图的
+ * 正文写入）；本组件只在返回 `true` 时收起面板，失败保留面板与草稿。
  *
  * ## 计时
  *
@@ -70,13 +69,6 @@ export interface DocumentVoiceProps {
   coordinator?: VoiceCaptureCoordinator
   /** 转发给控制器 `applyInsert`（T010/T014 接正文插入）。 */
   applyInsert?: (text: string) => boolean
-  /** T009 阶段的可选插入回落（控制器还没有 `insert()` 时用）。 */
-  onInsert?: (text: string) => boolean
-}
-
-/** 运行期探测的可选插入方法（T014 在控制器上补齐）。 */
-interface 可插入文档语音控制器 extends 文档语音控制器 {
-  insert?: () => boolean
 }
 
 /** 校对状态 → i18n key（T006 单一来源；`idle` 不渲染状态条）。 */
@@ -178,8 +170,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
       proofreadApi: props.proofreadApi ?? createProofreadApi(),
       currentModel: props.currentModel ?? currentVoiceModel,
       toast: (key) => showToast(language.t(key as Parameters<typeof language.t>[0])),
-      applyInsert: (text) =>
-        props.applyInsert ? props.applyInsert(text) : props.onInsert ? props.onInsert(text) : false,
+      applyInsert: (text) => (props.applyInsert ? props.applyInsert(text) : false),
       store: props.store,
       draftView: 草稿视图,
     })
@@ -271,11 +262,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   }
   const 点插入 = () => {
     if (插入禁用()) return
-    const 当前: 可插入文档语音控制器 = 控制器()
-    let 成功 = false
-    if (typeof 当前.insert === "function") 成功 = 当前.insert()
-    else if (props.onInsert) 成功 = props.onInsert(草稿文本())
-    if (成功) 设展开(false)
+    if (控制器().insert()) 设展开(false)
   }
 
   const 校对显示 = () => {

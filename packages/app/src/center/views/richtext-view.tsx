@@ -33,6 +33,7 @@ import {
 import { 编辑工具栏, 工具栏钮 } from "./richtext-toolbar"
 import { 引用文件选择, 图片扩展 } from "./richtext/file-picker"
 import { DocumentVoice } from "./richtext/voice-panel"
+import { 解析语音插入选区, 写入语音文本, type 选区 } from "./richtext/voice-insert-target"
 import { 相对引用, 引用路径 } from "./richtext/richtext-path"
 import { sanitizeHtml } from "./sanitize-html"
 
@@ -204,6 +205,8 @@ interface 语音接入 {
  * 仅在 `props.save` 存在、可编辑、编辑态、`.md`/`.txt` 且语音可用时，在工具栏下方/正文上方
  * 挂 `DocumentVoice`；预览态、其它扩展名与不可用时 DOM 与既有视图一致。入口卸载即走
  * `DocumentVoice` 的 `cancelForLifecycle`（取消录音/在途校对、释放采集权、保留草稿）。
+ * 语音插入（T014）复用既有 `改草稿` 链路：选区优先当前聚焦选区，其次视图本地 `上次选区`，
+ * 否则末尾；写入成功后自动保存/冲突检测与既有编辑完全同路。
  */
 function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
   const 会话 = useAuthSession()
@@ -213,6 +216,22 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
   const [可编辑, set可编辑] = createSignal(取草稿(props.path) !== undefined)
   const [选文件, set选文件] = createSignal<"image" | "attachment" | undefined>()
   let 框: HTMLTextAreaElement | undefined
+
+  /** 视图本地的「上次选区」记忆（与 `draft-store` 的选区分开；用于语音插入时焦点不在正文上）。 */
+  let 上次选区: 选区 | undefined
+
+  /** 只记合法、落在 `[0, 长度]` 内的选区；越界 / 反向 / 非有限一律忽略（`#013-12` 同族：先立前提）。 */
+  const 记上次选区 = (start: number, end: number, 长度: number) => {
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return
+    const 起 = Math.trunc(start)
+    const 止 = Math.trunc(end)
+    if (起 < 0 || 止 < 起 || 止 > 长度) return
+    上次选区 = { start: 起, end: 止 }
+  }
+
+  const 记框选区 = (框引用: HTMLTextAreaElement) => {
+    记上次选区(框引用.selectionStart, 框引用.selectionEnd, 框引用.value.length)
+  }
 
   const 项 = () => (props.save ? 取草稿(props.path) : undefined)
   const 改着 = () => 项()?.mode === "edit"
@@ -286,11 +305,36 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
   /** 把纯函数的结论写回 store，并把焦点与选区交还编辑框。 */
   const 落结论 = (结论: 编辑快照) => {
     const 框引用 = 框
+    记上次选区(结论.start, 结论.end, 结论.value.length)
     改草稿(props.path, 结论.value, { start: 结论.start, end: 结论.end })
     queueMicrotask(() => {
       框引用?.focus()
       框引用?.setSelectionRange(结论.start, 结论.end)
     })
+  }
+
+  /**
+   * 语音面板「插入」的正文写入（030 T014 / 契约 §4）。
+   * 解析选区（当前聚焦选区 → 上次选区 → 末尾）→ `写入语音文本`（聚焦/选区/execCommand 优先）
+   * → 读回新值与实际选区 → 既有 `改草稿`（自动保存/冲突/脏状态）→ 更新上次选区。
+   * 任一步失败返回 false（不碰 store）；抛错交给控制器 `insert()` 兜底 toast。
+   */
+  const 插入语音文本 = (text: string): boolean => {
+    const 框引用 = 框
+    const 当前 = 项()
+    if (!框引用 || !当前 || 当前.mode !== "edit") return false
+    const 有焦点 = typeof document !== "undefined" && document.activeElement === 框引用
+    const 范围 = 解析语音插入选区({
+      有焦点,
+      当前选区: 有焦点 ? { start: 框引用.selectionStart, end: 框引用.selectionEnd } : undefined,
+      上次选区,
+      长度: 框引用.value.length,
+    })
+    if (!写入语音文本(框引用, text, 范围)) return false
+    const 新选区 = { start: 框引用.selectionStart, end: 框引用.selectionEnd }
+    记上次选区(新选区.start, 新选区.end, 框引用.value.length)
+    改草稿(props.path, 框引用.value, 新选区)
+    return true
   }
 
   const 快照 = (): 编辑快照 | undefined => {
@@ -466,6 +510,7 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
               proofreadApi={语音.proofreadApi}
               currentModel={语音.currentModel}
               coordinator={语音.coordinator}
+              applyInsert={插入语音文本}
             />
           </Show>
           <textarea
@@ -484,11 +529,13 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
             value={项()?.content ?? ""}
             onInput={(事件) => {
               const el = 事件.currentTarget
+              记框选区(el)
               改草稿(props.path, el.value, { start: el.selectionStart, end: el.selectionEnd })
             }}
             onSelect={(事件) => {
               const el = 事件.currentTarget
               if (!项()) return
+              记框选区(el)
               // 正文与选区都取 DOM：同一个坐标口径（LF），与 `快照` 一致。
               改草稿(props.path, el.value, { start: el.selectionStart, end: el.selectionEnd })
             }}
