@@ -1,22 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
-// @ts-expect-error - solid-js 不随 dist/solid.js 提供独立 d.ts；运行时导出与 solid-js 主入口一致
-import * as solidClient from "solid-js/dist/solid.js"
 import { createComputed, createRoot } from "solid-js"
-
-/**
- * 文档语音面板界面偏好（030 T007 / 契约 §3 / FR-008）。
- *
- * ## 为什么把 solid-js 重映射到客户端构建、并用动态导入
- *
- * 与 T003 / T005 同一原因：`--conditions=solid` 下 Bun 可能把 `solid-js` 解析成
- * `dist/server.js`，那里的 `createSignal` 不追踪依赖（`LEARNINGS #009-02`）。
- * 本模块在**模块求值期**就建了高度 / 字号两个 signal，静态导入会先于 `mock.module`
- * 求值、拿到 server 构建 ⇒ 这里在 `mock.module` 之后动态导入，确保被测模块本身
- * 用客户端构建。行为用例不依赖响应式，响应式单独用客户端构建验证。
- */
-mock.module("solid-js", () => solidClient)
-
-const {
+import {
   语音框默认高度,
   语音框最小高度,
   语音框最大高度比例,
@@ -31,7 +15,18 @@ const {
   语音框字号,
   设语音框字号,
   重置语音面板偏好仅测试,
-} = await import("./voice-panel-prefs")
+} from "./voice-panel-prefs"
+
+/**
+ * 文档语音面板界面偏好（030 T007 / 契约 §3 / FR-008）。
+ *
+ * ## 为什么是 `.test.tsx`
+ *
+ * 本模块在**模块求值期**就建了高度 / 字号两个 signal，响应式用例需要 Solid 客户端构建
+ * （`LEARNINGS #009-02`）。浏览器条件组件测试（`bun run test:components`）默认解析客户端
+ * 构建；写成 `.tsx` 后由该脚本运行，不再用进程级 `mock.module` 重映射
+ * （会泄漏到后续单测，造成文件顺序依赖）。
+ */
 
 const 视口上限 = (视口高: number) => Math.max(语音框最小高度, Math.floor(视口高 * 语音框最大高度比例))
 

@@ -44,7 +44,7 @@ declare global {
   }
 }
 
-/** FR-022 固定中文文案（真栈 tsconfig 不引 `src/i18n`，这里按契约字面量断言）。 */
+/** FR-022 固定中文文案（本 spec 不直接引 `src/i18n`，这里按契约字面量断言）。 */
 const 文案 = {
   语音输入: "语音输入",
   停止录音: "停止录音",
@@ -70,12 +70,6 @@ const DOC_MD = "卷宗/纪要.md"
 const DOC_TXT = "卷宗/摘录.txt"
 const DOC_OTHER = "卷宗/另一篇.md"
 
-interface 写请求 {
-  path: string
-  content: string
-  base: string
-}
-
 interface 校对请求 {
   text: string
   providerID: string
@@ -86,7 +80,6 @@ interface 假环境 {
   ws: WebSocketRoute[]
   wsClosed: number[]
   proofreads: 校对请求[]
-  writes: 写请求[]
   stopReply?: string[]
 }
 
@@ -213,9 +206,8 @@ async function 备项目并进页面(
   context: BrowserContext,
   项目名: string,
   文件表: Record<string, string>,
-  options: { withSession?: boolean } = {},
 ) {
-  const 环境: 假环境 = { ws: [], wsClosed: [], proofreads: [], writes: [] }
+  const 环境: 假环境 = { ws: [], wsClosed: [], proofreads: [] }
   await 打开身份语音开关(page)
   await 挂语音替身(page, 环境)
 
@@ -227,7 +219,7 @@ async function 备项目并进页面(
     writeFileSync(path.join(甲.directory, 名), 内容, "utf8")
   }
 
-  const 会话 = options.withSession === false ? undefined : await 建真会话(`语音验收·${项目名}`)
+  const 会话 = await 建真会话(`语音验收·${项目名}`)
   await context.addCookies([
     { name: "openhive_session", value: readStack().token, url: FRONT() },
     { name: "openhive_project", value: 甲.id, url: FRONT() },
@@ -274,11 +266,7 @@ async function 备项目并进页面(
     { directory: 甲.directory, server: FRONT(), sessionID: 会话 },
   )
 
-  if (会话) {
-    await page.goto(`/server/${base64Encode(FRONT())}/session/${会话}`)
-  } else {
-    await page.goto("/")
-  }
+  await page.goto(`/server/${base64Encode(FRONT())}/session/${会话}`)
   await 等到认领上(page)
   await page.locator("[data-slot='sidebar-tab'][data-tab='files']").click()
   await expect(行(page, "卷宗")).toBeVisible({ timeout: 30_000 })

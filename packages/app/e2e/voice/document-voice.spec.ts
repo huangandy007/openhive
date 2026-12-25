@@ -59,8 +59,6 @@ interface 假环境 {
   wsClosed: number[]
   /** 收到 `input_done` 时按顺序发回的下行帧；由测试在开始前/停止前设置。 */
   stopReply?: string[]
-  /** proofread 路由的替身响应；省略 = `{ text: "已校对：" + text, corrected: true }`。 */
-  proofreadReply?: (body: 校对请求) => { status?: number; body: unknown }
 }
 
 const 面板 = (page: Page) => page.locator('[data-component="session-panel"]')
@@ -88,10 +86,10 @@ function 拼JSON(route: Route, body: unknown, status = 200) {
  */
 async function 准备页面(
   page: Page,
-  options: { model?: boolean; files?: Record<string, string>; features?: { voice?: boolean } } = {},
+  options: { model?: boolean; features?: { voice?: boolean } } = {},
 ): Promise<假环境> {
   const 环境: 假环境 = {
-    files: new Map(Object.entries(options.files ?? 初始文件).map(([路径, 内容]) => [路径, 内容])),
+    files: new Map(Object.entries(初始文件).map(([路径, 内容]) => [路径, 内容])),
     writes: [],
     attempts: [],
     proofreads: [],
@@ -184,7 +182,9 @@ async function 准备页面(
     return 拼JSON(route, { size: (环境.files.get(path) ?? "").length })
   })
 
-  // 写口：与真内核同口径——盘上原文 trim() 与 base 不等 ⇒ 400 STALE；成功则更新盘并回 `{path, base}`。
+  // 写口：只对齐真内核的 CAS 比较（盘上原文 trim() 与 base 不等 ⇒ 400 STALE）与
+  // `content.trim()` 正文；**不保留**真内核的首尾空白信封/BOM/CRLF 还原（本 spec 用例的
+  // 文件内容均无首尾空白信封），所以回包 base 取 trim 后的内容。
   await page.route("**/openhive/file/write", async (route) => {
     if (route.request().method() !== "POST") return route.fallback()
     const body = route.request().postDataJSON() as 写请求
@@ -208,10 +208,6 @@ async function 准备页面(
     if (route.request().method() !== "POST") return route.fallback()
     const body = route.request().postDataJSON() as 校对请求
     环境.proofreads.push(body)
-    if (环境.proofreadReply) {
-      const reply = 环境.proofreadReply(body)
-      return 拼JSON(route, reply.body, reply.status ?? 200)
-    }
     return 拼JSON(route, { text: `已校对：${body.text}`, corrected: true })
   })
 

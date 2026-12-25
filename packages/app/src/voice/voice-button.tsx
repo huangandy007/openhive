@@ -37,8 +37,10 @@ export function VoiceButton(props: VoiceButtonProps): JSX.Element {
   const 录音中 = () => props.state.phase === "recording"
   const 禁用 = () => props.disabled === true
   const 基础标签 = () => language.t(录音中() ? "voice.button.stop" : "voice.button.label")
+  // 中英文提示用对应分隔符，避免英文 aria-label 里出现全角逗号。
+  const 分隔 = () => ((language.locale() ?? "en").toLowerCase().startsWith("zh") ? "，" : ", ")
   // hint 只在禁用态生效：启用态保持 025 原输出（aria-label 为基础标签、无 title）。
-  const 标签 = () => (禁用() && props.hint !== undefined ? `${基础标签()}，${props.hint}` : 基础标签())
+  const 标签 = () => (禁用() && props.hint !== undefined ? `${基础标签()}${分隔()}${props.hint}` : 基础标签())
 
   return (
     <Show when={props.available}>

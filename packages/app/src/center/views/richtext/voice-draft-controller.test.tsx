@@ -1,13 +1,12 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
-// @ts-expect-error - solid-js 不随 dist/solid.js 提供独立 d.ts；运行时导出与 solid-js 主入口一致
-import * as solidClient from "solid-js/dist/solid.js"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import type { VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
 import type { VoiceModelRef } from "@/voice/model-source"
 import type { ProofreadApi, ProofreadOutcome, ProofreadRequest } from "@/voice/proofread-api"
 import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
 import type { VoiceDraft } from "./voice-draft-store"
-import type { 文档语音控制器依赖, 文档语音草稿存储 } from "./voice-draft-controller"
+import { 清空全部语音草稿, 取语音草稿, 设语音草稿校对, 设语音草稿文本 } from "./voice-draft-store"
+import { 创建文档语音控制器, type 文档语音控制器依赖, type 文档语音草稿存储 } from "./voice-draft-controller"
 
 /**
  * 文档语音控制器核心（030 T008 / T011 / T014 / 契约 §5 / FR-005~007/009~012/015/016/019/020）。
@@ -16,16 +15,10 @@ import type { 文档语音控制器依赖, 文档语音草稿存储 } from "./vo
  * 可控假 `ProofreadApi` 与 `applyInsert` 探针。不碰真实麦克风 / 定时器 / 音频；
  * 插入链路只断控制器编排（正文写入归 `voice-richtext.test.tsx`）。
  *
- * 行为断言不依赖 Solid 响应式：本文件只验控制器行为；响应式读取归浏览器条件组件测试
- * （参照 T003/T005 的说明）。但控制器与真实 store 都在**模块求值期**建 signal，与 T005
- * `voice-draft-store.test.ts` 同进程运行时，静态导入会先于它的 `mock.module("solid-js")`
- * 拿到 server 构建并被模块缓存复用（T005 响应式用例会假红，`LEARNINGS #009-02`）。
- * 所以这里同样先重映射到客户端构建、再动态导入被测模块。
+ * 控制器与真实 store 都在**模块求值期**建 signal；写成 `.tsx` 后由浏览器条件组件测试
+ * （`bun run test:components`）运行，默认拿到 Solid 客户端构建（`LEARNINGS #009-02`），
+ * 不再用进程级 `mock.module` 重映射泄漏到后续单测。
  */
-mock.module("solid-js", () => solidClient)
-
-const { 清空全部语音草稿, 取语音草稿, 设语音草稿校对, 设语音草稿文本 } = await import("./voice-draft-store")
-const { 创建文档语音控制器 } = await import("./voice-draft-controller")
 
 const 路径 = "docs/note.md"
 const 所有者 = "document:docs/note.md#1"

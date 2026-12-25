@@ -11,7 +11,7 @@ import { createContext, useContext } from "solid-js"
  * 调用方按「可见、无分屏」处理，行为与引入本 context 之前一致。
  */
 export interface PaneVisibility {
-  /** 本内容区所在栏（0 左/上、1 右/下）。 */
+  /** 本内容区所在栏（0 左/上、1 右/下）。保留供调用方区分左右栏；当前语音生命周期只消费 split/visible。 */
   pane(): 0 | 1
   /** 中栏当前是否分屏。 */
   split(): boolean

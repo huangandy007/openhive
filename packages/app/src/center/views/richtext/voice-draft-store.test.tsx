@@ -1,29 +1,7 @@
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test"
-// @ts-expect-error - solid-js 不随 dist/solid.js 提供独立 d.ts；运行时导出与 solid-js 主入口一致
-import * as solidClient from "solid-js/dist/solid.js"
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { createComputed, createRoot } from "solid-js"
 import type { VoiceProofreadStatus } from "@/voice/types"
-
-/**
- * 文档语音草稿 store（030 T005 / 契约 §2）。
- *
- * 只测可观察契约：按路径隔离的文本 / 校对状态、清空、空文本删除、码点计数、
- * 不写持久存储。行为断言不依赖 Solid 响应式；响应式读取单独用客户端构建验证。
- *
- * ## 为什么把 solid-js 重映射到客户端构建、并用动态导入
- *
- * 与 T003 `capture-coordinator.test.ts` 同一原因：`--conditions=solid` 下 Bun 可能把
- * `solid-js` 解析成 `dist/server.js`，那里的 `createSignal` 不追踪依赖（`LEARNINGS #009-02`）。
- * 生产前端走浏览器条件；这里显式映射到 `dist/solid.js`，让「读取建立响应式依赖」真实可测，
- * 而不是测一个 no-op。实现仍只 `import { createSignal } from "solid-js"`。
- *
- * 与 T003 的差别：T003 的 coordinator 在函数调用时才 `createSignal`，mock 换出口后能拿到
- * 客户端构建；本 store 在**模块求值期**就建了 signal，静态导入会先于 mock 求值、拿到 server
- * 构建 ⇒ 这里在 `mock.module` 之后动态导入，确保被测模块本身用客户端构建。
- */
-mock.module("solid-js", () => solidClient)
-
-const {
+import {
   取语音草稿,
   设语音草稿文本,
   设语音草稿校对,
@@ -32,7 +10,54 @@ const {
   语音草稿字数,
   取校对代次,
   推进校对代次,
-} = await import("./voice-draft-store")
+} from "./voice-draft-store"
+
+/**
+ * 文档语音草稿 store（030 T005 / 契约 §2）。
+ *
+ * 只测可观察契约：按路径隔离的文本 / 校对状态、清空、空文本删除、码点计数、
+ * 不写持久存储。行为断言不依赖 Solid 响应式；响应式读取单独用客户端构建验证。
+ *
+ * ## 为什么是 `.test.tsx`
+ *
+ * 本 store 在**模块求值期**就建了 signal，响应式用例需要 Solid 客户端构建
+ * （`LEARNINGS #009-02`）。浏览器条件组件测试（`bun run test:components`）默认解析客户端
+ * 构建；写成 `.tsx` 后由该脚本运行，不再用进程级 `mock.module` 重映射
+ * （会泄漏到后续单测，造成文件顺序依赖）。
+ */
+
+/**
+ * 给某个 Storage 实例挂写入探针（setItem / removeItem / clear）。
+ *
+ * 为什么不用 `spyOn(Storage.prototype, ...)`：happy-dom 的 Storage 是 Proxy，
+ * 方法首次被访问后会由 ClassMethodBinder 绑定成实例自己的方法；一旦本进程里
+ * 别的用例先碰过 localStorage（如 `reading-size.test.ts`），原型 spy 就再也拦不到调用了。
+ * `Object.defineProperty` 走 Proxy 的 defineProperty trap，实例级覆盖两种情况都能拦住；
+ * 还原时写回原先绑定的方法（Proxy 无法 delete 被绑定的方法）。
+ */
+function 挂存储探针(存储: Storage) {
+  const 原写 = 存储.setItem.bind(存储)
+  const 原删 = 存储.removeItem.bind(存储)
+  const 原清 = 存储.clear.bind(存储)
+  const 写 = mock((name: string, value: string) => 原写(name, value))
+  const 删 = mock((name: string) => 原删(name))
+  const 清 = mock(() => 原清())
+  const 定义 = (键: "setItem" | "removeItem" | "clear", 值: unknown) =>
+    Object.defineProperty(存储, 键, { value: 值, configurable: true, writable: true })
+  定义("setItem", 写)
+  定义("removeItem", 删)
+  定义("clear", 清)
+  return {
+    写,
+    删,
+    清,
+    还原() {
+      定义("setItem", 原写)
+      定义("removeItem", 原删)
+      定义("clear", 原清)
+    },
+  }
+}
 
 beforeEach(() => {
   清空全部语音草稿()
@@ -134,12 +159,8 @@ describe("[FR-020] 草稿只在内存中，不写持久存储", () => {
     localStorage.clear()
     sessionStorage.clear()
 
-    // happy-dom 的 localStorage 方法与 spyOn 不兼容（实测无法拦截），
-    // 但两者共用 Storage.prototype，挂在原型上可以真实拦截。
-    const 原型 = Object.getPrototypeOf(localStorage)
-    const 写 = spyOn(原型, "setItem")
-    const 删 = spyOn(原型, "removeItem")
-    const 清 = spyOn(原型, "clear")
+    const 本地 = 挂存储探针(localStorage)
+    const 会话 = 挂存储探针(sessionStorage)
 
     try {
       设语音草稿文本("a.md", "你好")
@@ -149,19 +170,23 @@ describe("[FR-020] 草稿只在内存中，不写持久存储", () => {
       清空语音草稿("a.md")
       清空全部语音草稿()
 
-      expect(写.mock.calls).toEqual([])
-      expect(删.mock.calls).toEqual([])
-      expect(清.mock.calls).toEqual([])
+      expect(本地.写.mock.calls).toEqual([])
+      expect(本地.删.mock.calls).toEqual([])
+      expect(本地.清.mock.calls).toEqual([])
+      expect(会话.写.mock.calls).toEqual([])
+      expect(会话.删.mock.calls).toEqual([])
+      expect(会话.清.mock.calls).toEqual([])
       expect(localStorage.length).toBe(0)
       expect(sessionStorage.length).toBe(0)
 
-      // 探针：确认 spy 确实挂在真实 Storage 上，避免「怎么调都是 0 次」的假绿。
+      // 探针：确认包装确实接在真实 Storage 上，避免「怎么调都是 0 次」的假绿（#005-18）。
       localStorage.setItem("probe", "1")
-      expect(写.mock.calls.length).toBe(1)
+      sessionStorage.setItem("probe", "1")
+      expect(本地.写.mock.calls.length).toBe(1)
+      expect(会话.写.mock.calls.length).toBe(1)
     } finally {
-      写.mockRestore()
-      删.mockRestore()
-      清.mockRestore()
+      本地.还原()
+      会话.还原()
       localStorage.clear()
       sessionStorage.clear()
     }

@@ -1,6 +1,4 @@
-import { describe, expect, mock, test } from "bun:test"
-// @ts-expect-error - solid-js 不随 dist/solid.js 提供独立 d.ts；运行时导出与 solid-js 主入口一致
-import * as solidClient from "solid-js/dist/solid.js"
+import { describe, expect, test } from "bun:test"
 import { createComputed, createRoot } from "solid-js"
 import {
   createVoiceCaptureCoordinator,
@@ -19,15 +17,13 @@ import {
  *
  * 不测音频、不测 DOM、不测 getUserMedia（契约明确排除）。
  *
- * ## 为什么把 solid-js 重映射到客户端构建
+ * ## 为什么是 `.test.tsx`
  *
- * 本文件按单元测试约定跑在 `--conditions=solid` 下；Bun 会按 `node` 条件把 `solid-js`
- * 解析成 `dist/server.js`，那里的 `createSignal` 是普通闭包、不追踪依赖（`LEARNINGS #009-02`）。
- * 生产前端走浏览器条件（`dist/solid.js`），依赖追踪真实存在；这里显式映射到同一客户端
- * 构建，让 `createComputed` 真实观察到 `activeOwner` 的依赖更新，而不是测一个 no-op。
+ * 本文件需要 Solid 客户端构建才能真实观察 `activeOwner` 的响应式依赖（`LEARNINGS #009-02`）。
+ * 浏览器条件组件测试（`bun run test:components`）默认解析客户端构建；写成 `.tsx` 后由该
+ * 脚本运行，不再用进程级 `mock.module` 重映射（会泄漏到后续单测）。
  * 实现本身仍只 `import { createSignal } from "solid-js"`，不为测试改产品出口。
  */
-mock.module("solid-js", () => solidClient)
 
 function 新建(): VoiceCaptureCoordinator {
   return createVoiceCaptureCoordinator()

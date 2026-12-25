@@ -276,7 +276,7 @@ describe("030 T015：disabled / hint（右栏单路采集互斥提示）", () =>
     expect(钮.disabled).toBe(true)
     expect(钮.getAttribute("disabled") !== null).toBe(true)
     expect(钮.getAttribute("title")).toBe(忙)
-    expect(钮.getAttribute("aria-label")).toBe(`Voice input，${忙}`)
+    expect(钮.getAttribute("aria-label")).toBe(`Voice input, ${忙}`)
     expect(钮.getAttribute("aria-label")!.includes(忙)).toBe(true)
 
     钮.click()
