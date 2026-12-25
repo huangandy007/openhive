@@ -4054,7 +4054,7 @@ describe("025 扩展：定稿后校对接线", () => {
 
 // ── 030 T015：单路采集协调与互斥提示（FR-017 / FR-018）────────────────────────
 //
-// 右栏与文档共享同一个 `VoiceCaptureCoordinator`，owner 固定 `"prompt"`。
+// 右栏与文档共享同一个 `VoiceCaptureCoordinator`，owner 每实例唯一（`prompt#<n>`）。
 // 这一组钉**接线**：被文档占用时按钮禁用并提示、点击与 `voice.toggle` 都不申请麦克风；
 // 释放后恢复；右栏正常开始取得 prompt；自然收尾/取消/出错/切会话/卸载都释放。
 
@@ -4123,7 +4123,7 @@ describe("[FR-018] 右栏语音单路采集协调（与文档互斥）", () => {
     恢复钮.click()
     await 排空()
     expect(设施.捕获次数()).toBe(1)
-    expect(协调器.activeOwner()).toBe("prompt")
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
   })
 
   test("[FR-018] 文档占用/释放动态驱动右栏禁用态与提示（响应式）", async () => {
@@ -4171,13 +4171,13 @@ describe("[FR-018] 右栏语音单路采集协调（与文档互斥）", () => {
     取右栏麦克风(宿主).click()
     await 排空()
     expect(设施.捕获次数()).toBe(1)
-    expect(协调器.activeOwner()).toBe("prompt")
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
     设施.ws().开启()
     await 排空()
     // 回放一条 partial 让组件同步到 recording（同 `开始录音` 的等待路径），按钮文案变成「结束语音输入」。
     设施.ws().下行({ type: "partial", seq: 1, stable_text: "你好", volatile_text: "" })
     await 排空()
-    expect(协调器.activeOwner()).toBe("prompt")
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
 
     // 再点一次（结束）→ finalizing → 服务端 session.closed → idle。
     const 录音钮 = 宿主.querySelector<HTMLButtonElement>('button[aria-label="结束语音输入"]')
@@ -4204,7 +4204,7 @@ describe("[FR-018] 右栏语音单路采集协调（与文档互斥）", () => {
       onVoiceToggleReady: (toggle) => 切换.push(toggle),
     })
     await 开始录音(设施, 切换)
-    expect(协调器.activeOwner()).toBe("prompt")
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
 
     const 取消钮 = 宿主.querySelector<HTMLElement>('[data-slot="voice-preview-strip"] button')
     expect(取消钮 !== null).toBe(true)
@@ -4227,7 +4227,7 @@ describe("[FR-018] 右栏语音单路采集协调（与文档互斥）", () => {
       onVoiceToggleReady: (toggle) => 切换.push(toggle),
     })
     await 开始录音(设施, 切换)
-    expect(协调器.activeOwner()).toBe("prompt")
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
     expect(设施.捕获次数()).toBe(1)
 
     设施.ws().报错()
@@ -4248,7 +4248,7 @@ describe("[FR-018] 右栏语音单路采集协调（与文档互斥）", () => {
     切换.at(-1)!()
     await 排空()
     expect(设施.捕获次数()).toBe(2)
-    expect(协调器.activeOwner()).toBe("prompt")
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
   })
 
   test("[FR-018] 切换会话释放 prompt", async () => {
@@ -4270,12 +4270,84 @@ describe("[FR-018] 右栏语音单路采集协调（与文档互斥）", () => {
       ),
     )
     await 开始录音(设施, 切换)
-    expect(协调器.activeOwner()).toBe("prompt")
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
 
     set会话id("ses_2")
     await 排空()
     expect(协调器.activeOwner()).toBe(undefined)
     await 等到(() => 宿主.querySelector('[data-slot="session-tools"]') !== null)
+  })
+
+  test("[FR-018] 同页两个右栏实例共享协调器：各持唯一 owner，互斥且卸载只释放自己的锁", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 设施A = 造语音设施()
+    const 设施B = 造语音设施()
+    const 甲 = 挂可卸(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 设施A.deps,
+          语音采集协调器: 协调器,
+        },
+        () => "ses_1",
+      ),
+    )
+    const 乙 = 挂可卸(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 设施B.deps,
+          语音采集协调器: 协调器,
+        },
+        () => "ses_1",
+      ),
+    )
+
+    // 甲开始录音：取得自己的唯一 owner。
+    取右栏麦克风(甲.宿主).click()
+    await 排空()
+    expect(设施A.捕获次数()).toBe(1)
+    const owner甲 = 协调器.activeOwner()
+    expect(owner甲).toMatch(/^prompt#\d+$/)
+
+    // 乙被甲占用：麦克风禁用，程序化点击也不得申请麦克风。
+    const 乙麦克风 = 取右栏麦克风(乙.宿主)
+    expect(乙麦克风.disabled).toBe(true)
+    expect(乙麦克风.getAttribute("title")).toBe(中文词典["voice.capture.busy"])
+    乙麦克风.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 排空()
+    expect(设施B.捕获次数()).toBe(0)
+    expect(协调器.activeOwner()).toBe(owner甲)
+
+    // 乙卸载：只能释放自己的 owner，不能误放甲持有的锁。
+    乙.卸载()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(owner甲)
+
+    // 甲卸载释放自己的锁；随后乙（重挂）可拿到与甲不同的唯一 owner。
+    甲.卸载()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(undefined)
+    const 丙 = 挂可卸(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 设施B.deps,
+          语音采集协调器: 协调器,
+        },
+        () => "ses_1",
+      ),
+    )
+    取右栏麦克风(丙.宿主).click()
+    await 排空()
+    expect(设施B.捕获次数()).toBe(1)
+    const owner丙 = 协调器.activeOwner()
+    expect(owner丙).toMatch(/^prompt#\d+$/)
+    expect(owner丙 === owner甲).toBe(false)
   })
 
   test("[FR-018] 卸载释放自己持有的 prompt", async () => {
@@ -4296,7 +4368,7 @@ describe("[FR-018] 右栏语音单路采集协调（与文档互斥）", () => {
       ),
     )
     await 开始录音(设施, 切换)
-    expect(协调器.activeOwner()).toBe("prompt")
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
 
     卸载()
     await 排空()

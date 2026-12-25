@@ -34,6 +34,7 @@ import { contentTabKey } from "@/center/tab-store"
 import { viewRegistry } from "@/center/views"
 import { 清空草稿 } from "@/center/views/richtext/draft-store"
 import { 清空全部语音草稿 } from "@/center/views/richtext/voice-draft-store"
+import { 清空语音模型来源 } from "@/voice/model-source"
 import { archiveName, type ArchiveKind } from "@/project/archive-name"
 import { 入库并提交, 提交审核 } from "@/project/capability-action-api"
 import { CapabilityPanel } from "@/project/capability-panel"
@@ -392,7 +393,10 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
    * 语音草稿是模块级内存态、按路径保存；`WorkspaceBody` 卸载后下一个会话/项目可能挂新实例，
    * 留着会像「上一个案子的字」。换项目另有下面同一拍清空；这里兜住卸载/登出这一出口。
    */
-  onCleanup(() => 清空全部语音草稿())
+  onCleanup(() => {
+    清空全部语音草稿()
+    清空语音模型来源()
+  })
   /**
    * 首页槽要展示的案件 **id**（019 T005 / fix round 1）：只在「正看着首页」且清单证明是案件项目时才有值。
    *
@@ -1080,6 +1084,7 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
       // 保留，必须与正文草稿同一拍清空，否则旧项目的语音草稿会串到新项目的同名文件上。
       清空草稿()
       清空全部语音草稿()
+      清空语音模型来源()
       center.clear()
     }
   })

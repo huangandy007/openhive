@@ -21,6 +21,7 @@ import {
   设语音草稿校对,
   设语音草稿文本,
 } from "@/center/views/richtext/voice-draft-store"
+import { currentVoiceModel, registerVoiceModelSource, 清空语音模型来源 } from "@/voice/model-source"
 import { currentProject, setCurrentProject } from "@/project/current-project"
 import type { CaseIngestApi } from "@/project/case-ingest-api"
 import type { CaseMaterials } from "@/project/case-materials-state"
@@ -141,6 +142,8 @@ afterEach(() => {
   toaster.clear()
   // 语音草稿也是模块级内存态 ⇒ 每条用例后清空，防止串到「换项目/卸载」用例的断言里。
   清空全部语音草稿()
+  // 语音模型来源同属模块级内存态，复用页面级缓存 ⇒ 每条用例后复位。
+  清空语音模型来源()
 })
 
 /**
@@ -462,6 +465,43 @@ describe("中栏 tab 与左栏模块切换的联动（FR-006）", () => {
     await 冲一遍()
 
     expect(取语音草稿("卷宗/纪要.md")).toBeUndefined()
+  })
+
+  test("换项目清空语音模型来源：旧项目选中的模型不带到新项目校对", async () => {
+    setCurrentProject(undefined)
+    const 注销 = registerVoiceModelSource(() => ({ providerID: "openai", modelID: "gpt-4o" }))
+    mount(() => (
+      <WorkspaceEntry>
+        <OpenTabs tabs={[专案]} />
+      </WorkspaceEntry>
+    ))
+    await 冲一遍()
+    expect(currentVoiceModel()).toEqual({ providerID: "openai", modelID: "gpt-4o" })
+
+    setCurrentProject({ id: "p2", name: "另一个案子" })
+    await 冲一遍()
+
+    expect(currentVoiceModel()).toBe(undefined)
+    注销()
+  })
+
+  test("工作区卸载也清空语音模型来源：登出后不沿用上一用户的模型回退", async () => {
+    setCurrentProject(undefined)
+    const 已挂数 = 挂过的.length
+    const 注销 = registerVoiceModelSource(() => ({ providerID: "openai", modelID: "gpt-4o" }))
+    mount(() => (
+      <WorkspaceEntry>
+        <OpenTabs tabs={[专案]} />
+      </WorkspaceEntry>
+    ))
+    await 冲一遍()
+    expect(currentVoiceModel()).toEqual({ providerID: "openai", modelID: "gpt-4o" })
+
+    挂过的.splice(已挂数).forEach((卸载) => 卸载())
+    await 冲一遍()
+
+    expect(currentVoiceModel()).toBe(undefined)
+    注销()
   })
 })
 

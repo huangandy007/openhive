@@ -302,7 +302,8 @@ export interface SessionPanelProps {
   /**
    * 030 T015（FR-017 / FR-018）：单路语音采集协调器（与文档编辑语音共享）。
    *
-   * 省略 ⇒ 页面级单例 `voiceCaptureCoordinator`；本栏 owner 固定 `"prompt"`。
+   * 省略 ⇒ 页面级单例 `voiceCaptureCoordinator`；每个右栏实例持有唯一 owner（`prompt#<n>`），
+   * 避免 dev 双挂载/多实例互相误释放（FR-017 复审修复）。
    * 组件测试注入独立实例，避免用例间共享单例串扰。
    */
   语音采集协调器?: VoiceCaptureCoordinator
@@ -325,6 +326,10 @@ export interface SessionPanelProps {
 export interface 技能快捷项 {
   readonly name: string
 }
+
+/** 每实例唯一的右栏采集 owner 序号（FR-017：同页多实例不能共用固定 owner）。 */
+let 右栏语音实例序号 = 0
+const 取右栏语音owner = () => `prompt#${++右栏语音实例序号}`
 
 /**
  * 右栏「最小可用会话」（T008 / FR-010 / DESIGN §4.7.5）。
@@ -405,8 +410,8 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   const [语音预览, set语音预览] = createSignal({ stable: "", volatile: "" })
   const [语音计时, set语音计时] = createSignal(0)
 
-  /** 030 T015：右栏在共享采集协调器里的固定 owner。 */
-  const 语音采集者 = "prompt"
+  /** 030 T015 / 复审修复：右栏每个实例唯一的采集 owner（dev 双挂载时不得共用 `"prompt"`）。 */
+  const 语音采集者 = 取右栏语音owner()
   const 协调器 = () => props.语音采集协调器 ?? voiceCaptureCoordinator
   const 语音被占用 = () => 协调器().isBlocked(语音采集者)
 
