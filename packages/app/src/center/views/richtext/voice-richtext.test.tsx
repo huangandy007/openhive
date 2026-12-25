@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { toaster } from "@opencode-ai/ui/toast"
-import type { JSX } from "solid-js"
+import { createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { AuthSessionProvider, type AuthSession } from "@/auth/session-context"
 import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/language"
@@ -11,8 +11,9 @@ import { createVoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceRuntimeDeps } from "@/voice/support"
 import { 取草稿, 清空草稿, 记盘上版本, 设自动保存参数 } from "../richtext/draft-store"
 import { 创建RichtextView, RichtextView, type RichtextVoiceOptions } from "../richtext-view"
-import { 取语音草稿, 清空全部语音草稿, 设语音草稿文本 } from "./voice-draft-store"
+import { 取语音草稿, 清空全部语音草稿, 设语音草稿校对, 设语音草稿文本 } from "./voice-draft-store"
 import { 重置语音面板偏好仅测试 } from "./voice-panel-prefs"
+import { DocumentVoice } from "./voice-panel"
 
 /**
  * 文档编辑语音 · RichtextView 接入（030 T010 / T014 / 契约 §1、§4 / FR-001、FR-002、FR-012~015、FR-019、FR-021）。
@@ -1014,5 +1015,362 @@ describe("[FR-017] 单路采集互斥：文档入口/话筒被右栏占用时禁
     await 落定()
     expect(捕获次数()).toBe(1)
     expect(协调器.activeOwner()?.startsWith("document:")).toBe(true)
+  })
+})
+
+/** 等视图进入编辑态：已在编辑态（未切预览）直接通过，否则点工具条「编辑」。 */
+async function 确保编辑态(视图: { 宿主: HTMLElement }) {
+  await 落定()
+  const 编辑 = 视图.宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
+  if (编辑 !== null) {
+    编辑.click()
+    await 落定()
+  }
+  expect(视图.宿主.querySelector("[data-slot='richtext-editor']") !== null).toBe(true)
+}
+
+describe("[FR-016][FR-003] 跨文档草稿隔离与切换保留", () => {
+  test("[FR-016][FR-003] 切到 B 再切回 A：A 草稿保留、B 不串；切回入口待插入只在点击后展开不自动录音", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 100000 })
+    const 协调器 = createVoiceCaptureCoordinator()
+    const { runtime, 捕获次数 } = 挂起运行时()
+    const 路径甲 = "/p/甲.md"
+    const 路径乙 = "/p/乙.md"
+
+    // 文档 A：录音中，已有草稿与已完成校对状态；切走（卸载）应取消录音、释放 owner、保留草稿。
+    const 视图甲 = 挂可编辑文档({ 路径: 路径甲, 正文: "甲原文", voice: { coordinator: 协调器, runtime } })
+    await 视图甲.进入编辑()
+    取入口(视图甲.宿主).click()
+    await 落定()
+    expect(捕获次数()).toBe(1)
+    expect(协调器.activeOwner()?.startsWith(`document:${路径甲}#`)).toBe(true)
+    expect(有(视图甲.宿主, "document-voice-panel")).toBe(true)
+
+    设语音草稿文本(路径甲, "甲的语音草稿")
+    设语音草稿校对(路径甲, "corrected")
+    await 落定()
+
+    视图甲.卸载()
+    await 落定()
+    expect(协调器.activeOwner()).toBe(undefined)
+    expect(捕获次数()).toBe(1)
+    expect(视图甲.交出去的).toEqual([])
+    expect(取语音草稿(路径甲)).toEqual({ text: "甲的语音草稿", proofread: { status: "corrected" } })
+
+    // 文档 B：入口无草稿，看不到 A 的草稿；A 的草稿也不出现在 B 的文本框。
+    const 视图乙 = 挂可编辑文档({ 路径: 路径乙, 正文: "乙原文", voice: { coordinator: 协调器, runtime } })
+    await 视图乙.进入编辑()
+    expect(取语音草稿(路径乙)).toBe(undefined)
+    expect(取入口(视图乙.宿主).textContent).toBe(`🎤 ${中文词典["voice.button.label"]}`)
+    expect(有(视图乙.宿主, "document-voice-panel")).toBe(false)
+
+    // B 可以正常开始录音（A 的采集权已释放），再卸载切回 A。
+    取入口(视图乙.宿主).click()
+    await 落定()
+    expect(捕获次数()).toBe(2)
+    expect(协调器.activeOwner()?.startsWith(`document:${路径乙}#`)).toBe(true)
+    视图乙.卸载()
+    await 落定()
+    expect(协调器.activeOwner()).toBe(undefined)
+    expect(取语音草稿(路径乙)).toBe(undefined)
+
+    // 切回 A：重挂后入口显示待插入；点击只展开、不自动录音；文本与已完成校对状态都在。
+    const 重挂甲 = 挂可编辑文档({ 路径: 路径甲, 正文: "甲原文", voice: { coordinator: 协调器, runtime } })
+    await 确保编辑态(重挂甲)
+    expect(取入口(重挂甲.宿主).textContent).toBe("语音草稿待插入 · 6 字")
+    expect(有(重挂甲.宿主, "document-voice-panel")).toBe(false)
+
+    取入口(重挂甲.宿主).click()
+    await 落定()
+    expect(有(重挂甲.宿主, "document-voice-panel")).toBe(true)
+    expect(捕获次数()).toBe(2)
+    expect(协调器.activeOwner()).toBe(undefined)
+    const 语音框 = 重挂甲.宿主.querySelector<HTMLTextAreaElement>("[data-slot='document-voice-text']")
+    expect(语音框 !== null).toBe(true)
+    expect(语音框?.value).toBe("甲的语音草稿")
+    expect(有(重挂甲.宿主, "voice-proofread-strip")).toBe(true)
+  })
+
+  test("[FR-016] 录音中切预览：取消录音、释放采集权、收起面板，在途校对 checking 归 idle 且草稿保留", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 100000 })
+    const 协调器 = createVoiceCaptureCoordinator()
+    const { runtime, 捕获次数 } = 挂起运行时()
+    const 路径 = "/p/切预览在途.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "原文", voice: { coordinator: 协调器, runtime } })
+    await 视图.进入编辑()
+
+    取入口(视图.宿主).click()
+    await 落定()
+    expect(捕获次数()).toBe(1)
+    expect(typeof 协调器.activeOwner()).toBe("string")
+    设语音草稿文本(路径, "原文识别")
+    设语音草稿校对(路径, "checking")
+    await 落定()
+    expect(有(视图.宿主, "document-voice-panel")).toBe(true)
+
+    const 预览 = 视图.宿主.querySelector<HTMLButtonElement>("[data-action='preview']")
+    expect(预览 !== null).toBe(true)
+    预览!.click()
+    await 落定()
+    await 落定()
+
+    expect(协调器.activeOwner()).toBe(undefined)
+    expect(捕获次数()).toBe(1)
+    expect(有(视图.宿主, "document-voice-entry")).toBe(false)
+    expect(有(视图.宿主, "document-voice-panel")).toBe(false)
+    expect(取语音草稿(路径)).toEqual({ text: "原文识别", proofread: { status: "idle" } })
+  })
+
+  test("[FR-016] 已完成校对状态（corrected/skipped/failed/unavailable）切预览与卸载后随草稿保留", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 100000 })
+    const 情形 = [
+      ["corrected", "已校对"],
+      ["skipped", "校对已跳过"],
+      ["failed", "校对未完成，已保留原文"],
+      ["unavailable", "未校对：未选择模型，已保留原文"],
+    ] as const
+
+    for (const [状态, 文案] of 情形) {
+      const 路径 = `/p/已完成-${状态}.md`
+      const 视图 = 挂可编辑文档({ 路径, 正文: "原文" })
+      await 视图.进入编辑()
+      设语音草稿文本(路径, "已校对稿")
+      设语音草稿校对(路径, 状态)
+      await 落定()
+
+      取入口(视图.宿主).click()
+      await 落定()
+      expect(有(视图.宿主, "voice-proofread-strip")).toBe(true)
+      expect(视图.宿主.querySelector("[data-slot='voice-proofread-strip']")?.textContent ?? "").toContain(文案)
+
+      const 预览 = 视图.宿主.querySelector<HTMLButtonElement>("[data-action='preview']")
+      expect(预览 !== null).toBe(true)
+      预览!.click()
+      await 落定()
+      await 落定()
+      expect(有(视图.宿主, "document-voice-entry")).toBe(false)
+      expect(取语音草稿(路径)).toEqual({ text: "已校对稿", proofread: { status: 状态 } })
+
+      const 编辑 = 视图.宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
+      expect(编辑 !== null).toBe(true)
+      编辑!.click()
+      await 落定()
+      expect(取入口(视图.宿主).textContent).toBe("语音草稿待插入 · 4 字")
+      视图.卸载()
+      await 落定()
+      expect(取语音草稿(路径)).toEqual({ text: "已校对稿", proofread: { status: 状态 } })
+    }
+  })
+
+  test("[FR-016] 录音中卸载：取消录音、释放 owner、checking→idle、草稿保留", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 100000 })
+    const 协调器 = createVoiceCaptureCoordinator()
+    const { runtime, 捕获次数 } = 挂起运行时()
+    const 路径 = "/p/卸载在途.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "原文", voice: { coordinator: 协调器, runtime } })
+    await 视图.进入编辑()
+
+    取入口(视图.宿主).click()
+    await 落定()
+    expect(捕获次数()).toBe(1)
+    expect(typeof 协调器.activeOwner()).toBe("string")
+    设语音草稿文本(路径, "卸载保留")
+    设语音草稿校对(路径, "checking")
+    await 落定()
+
+    视图.卸载()
+    await 落定()
+
+    expect(协调器.activeOwner()).toBe(undefined)
+    expect(捕获次数()).toBe(1)
+    expect(取语音草稿(路径)).toEqual({ text: "卸载保留", proofread: { status: "idle" } })
+  })
+})
+
+describe("[FR-020] 语音草稿只驻留内存", () => {
+  test("[FR-020] 跨文档切换/卸载不写 localStorage/sessionStorage、不触发正文保存；内存清空后重挂无残留", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 100000 })
+    localStorage.clear()
+    sessionStorage.clear()
+    const 原型 = Object.getPrototypeOf(localStorage)
+    const 写 = spyOn(原型, "setItem")
+    const 删 = spyOn(原型, "removeItem")
+    const 清 = spyOn(原型, "clear")
+    const 路径 = "/p/只存内存.md"
+    try {
+      const 视图 = 挂可编辑文档({ 路径, 正文: "原文" })
+      await 视图.进入编辑()
+      设语音草稿文本(路径, "只该在内存")
+      await 落定()
+      expect(取语音草稿(路径)?.text).toBe("只该在内存")
+
+      视图.卸载()
+      await 落定()
+      expect(取语音草稿(路径)?.text).toBe("只该在内存")
+      expect(视图.交出去的).toEqual([])
+
+      // 「页面刷新」后模块内存归零：重挂同一路径，入口回到无草稿态。
+      清空全部语音草稿()
+      const 重挂 = 挂可编辑文档({ 路径, 正文: "原文" })
+      await 确保编辑态(重挂)
+      expect(取入口(重挂.宿主).textContent).toBe(`🎤 ${中文词典["voice.button.label"]}`)
+      expect(有(重挂.宿主, "document-voice-panel")).toBe(false)
+
+      expect(写.mock.calls).toEqual([])
+      expect(删.mock.calls).toEqual([])
+      expect(清.mock.calls).toEqual([])
+      expect(localStorage.length).toBe(0)
+      expect(sessionStorage.length).toBe(0)
+    } finally {
+      写.mockRestore()
+      删.mockRestore()
+      清.mockRestore()
+      localStorage.clear()
+      sessionStorage.clear()
+    }
+  })
+})
+
+describe("[FR-016][FR-017] 同一文档分屏：草稿共享但采集 owner 互斥", () => {
+  test("[FR-016][FR-017] 分屏两视图共享草稿但各自 owner 唯一；一方录音时另一方被阻止，释放后可接手", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 100000 })
+    const 协调器 = createVoiceCaptureCoordinator()
+    const { runtime, 捕获次数 } = 挂起运行时()
+    const 路径 = "/p/分屏.md"
+
+    const 视图甲 = 挂可编辑文档({ 路径, 正文: "分屏原文", voice: { coordinator: 协调器, runtime } })
+    await 视图甲.进入编辑()
+    // 第二栏挂同一路径（分屏）：草稿 store 共享，DocumentVoice 实例与 ownerId 各自独立。
+    const 视图乙 = 挂可编辑文档({ 路径, 正文: "分屏原文", voice: { coordinator: 协调器, runtime } })
+    await 确保编辑态(视图乙)
+
+    // 甲开始录音并取得采集权；乙入口被阻止并显示提示。
+    取入口(视图甲.宿主).click()
+    await 落定()
+    expect(捕获次数()).toBe(1)
+    const owner甲 = 协调器.activeOwner()
+    expect(owner甲?.startsWith(`document:${路径}#`)).toBe(true)
+    const 乙入口 = 取入口(视图乙.宿主)
+    expect(乙入口.disabled).toBe(true)
+    expect(有(视图乙.宿主, "voice-capture-busy")).toBe(true)
+    expect(乙入口.textContent).toBe(`🎤 ${中文词典["voice.button.label"]}`)
+
+    // 草稿按路径共享：甲写入后乙入口立刻看到待插入（即使被占用禁用，文案仍如实反映共享草稿）。
+    设语音草稿文本(路径, "共享文本")
+    await 落定()
+    expect(取入口(视图乙.宿主).textContent).toBe("语音草稿待插入 · 4 字")
+    expect(协调器.activeOwner()).toBe(owner甲)
+
+    // 关闭甲（卸载）：取消录音、释放 owner，草稿仍在共享 store；乙恢复可用。
+    视图甲.卸载()
+    await 落定()
+    expect(协调器.activeOwner()).toBe(undefined)
+    expect(取语音草稿(路径)?.text).toBe("共享文本")
+    const 复原入口 = 取入口(视图乙.宿主)
+    expect(复原入口.disabled).toBe(false)
+    expect(有(视图乙.宿主, "voice-capture-busy")).toBe(false)
+
+    // 乙点入口：有共享草稿，只展开不自动录音；文本框直接看到甲的草稿。
+    复原入口.click()
+    await 落定()
+    expect(有(视图乙.宿主, "document-voice-panel")).toBe(true)
+    expect(捕获次数()).toBe(1)
+    expect(协调器.activeOwner()).toBe(undefined)
+    const 语音框 = 视图乙.宿主.querySelector<HTMLTextAreaElement>("[data-slot='document-voice-text']")
+    expect(语音框 !== null).toBe(true)
+    expect(语音框?.value).toBe("共享文本")
+
+    // 清空共享草稿后由乙开始录音：取得与甲不同的 ownerId，证明两视图各用独立 owner。
+    const 清空钮 = 视图乙.宿主.querySelector<HTMLButtonElement>("[data-slot='document-voice-clear']")
+    expect(清空钮 !== null).toBe(true)
+    清空钮!.click()
+    await 落定()
+    expect(取语音草稿(路径)).toBe(undefined)
+    const 话筒 = 视图乙.宿主.querySelector<HTMLButtonElement>("[data-slot='document-voice-mic']")
+    expect(话筒 !== null).toBe(true)
+    话筒!.click()
+    await 落定()
+    expect(捕获次数()).toBe(2)
+    const owner乙 = 协调器.activeOwner()
+    expect(owner乙?.startsWith(`document:${路径}#`)).toBe(true)
+    expect(owner乙 === owner甲).toBe(false)
+  })
+})
+
+describe("[FR-016] 同一组件 props.path 变化：旧控制器清理与路径隔离", () => {
+  test("[FR-016] path 变化时旧控制器取消（待授权流被停掉）并释放 owner、面板收起、旧草稿保留，新路径用新控制器", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 待决: Array<(流: MediaStream) => void> = []
+    let 请求序 = 0
+    let 停轨次数 = 0
+    const runtime: VoiceRuntimeDeps = {
+      getUserMedia: () => {
+        请求序++
+        return new Promise<MediaStream>((resolve) => {
+          待决.push(resolve)
+        })
+      },
+      createWebSocket: () => {
+        throw new Error("不该建连")
+      },
+      createAudioContext: () => {
+        throw new Error("不该采样")
+      },
+    }
+    const [路径, 设路径] = createSignal("/p/甲.md")
+    const { 宿主 } = 挂(() => (
+      <DocumentVoice
+        path={路径()}
+        coordinator={协调器}
+        runtime={runtime}
+        proofreadApi={{ async proofread() { return { kind: "failed" } } }}
+        currentModel={() => undefined}
+      />
+    ))
+
+    // 旧路径开始录音（getUserMedia 挂起），并落一份草稿。
+    取入口(宿主).click()
+    await 落定()
+    expect(请求序).toBe(1)
+    const owner甲 = 协调器.activeOwner()
+    expect(owner甲?.startsWith("document:/p/甲.md#")).toBe(true)
+    expect(有(宿主, "document-voice-panel")).toBe(true)
+    设语音草稿文本("/p/甲.md", "甲草稿")
+    设语音草稿校对("/p/甲.md", "corrected")
+
+    // 同组件换 path：旧控制器 cancelForLifecycle → 释放 owner、取消挂起授权、面板收起。
+    设路径("/p/乙.md")
+    await 落定()
+    expect(协调器.activeOwner()).toBe(undefined)
+    expect(有(宿主, "document-voice-panel")).toBe(false)
+    expect(有(宿主, "document-voice-entry")).toBe(true)
+    expect(取入口(宿主).textContent).toBe(`🎤 ${中文词典["voice.button.label"]}`)
+
+    // 已被取消的旧会话迟到授权：流必须立刻停掉，不得继续建连/占用麦克风。
+    expect(待决.length).toBe(1)
+    const 轨 = { stop: () => 停轨次数++ }
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件：只实现 controller 用到的 getTracks。
+    待决[0]({ getTracks: () => [轨] } as unknown as MediaStream)
+    await 落定()
+    expect(停轨次数).toBe(1)
+
+    // 旧路径草稿保留且已完成状态不变；新路径读不到旧草稿。
+    expect(取语音草稿("/p/甲.md")).toEqual({ text: "甲草稿", proofread: { status: "corrected" } })
+    expect(取语音草稿("/p/乙.md")).toBe(undefined)
+
+    // 新路径点击入口：新控制器创建并取得新 owner（不是旧 owner）。
+    取入口(宿主).click()
+    await 落定()
+    expect(请求序).toBe(2)
+    const owner乙 = 协调器.activeOwner()
+    expect(owner乙?.startsWith("document:/p/乙.md#")).toBe(true)
+    expect(owner乙 === owner甲).toBe(false)
   })
 })

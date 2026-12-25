@@ -210,6 +210,8 @@ interface 建环境选项 {
   proofreadApi?: ProofreadApi
   currentModel?: () => VoiceModelRef | undefined
   applyInsert?: (text: string) => boolean
+  /** 测试替身底层控制器（默认用 `建假语音控制器`）；用于钉「底层不回调 onStateChange」等边界。 */
+  底层控制器?: (deps: VoiceControllerDeps) => VoiceController
 }
 
 function 建环境(选项: 建环境选项 = {}) {
@@ -222,6 +224,7 @@ function 建环境(选项: 建环境选项 = {}) {
   let voice: 假语音控制器 | undefined
 
   const createVoiceController = (deps: VoiceControllerDeps): VoiceController => {
+    if (选项.底层控制器) return 选项.底层控制器(deps)
     voice = 建假语音控制器(deps)
     return voice
   }
@@ -250,8 +253,8 @@ function 建环境(选项: 建环境选项 = {}) {
   if (选项.注入草稿存储 !== false) deps.store = store.store
 
   const controller = 创建文档语音控制器(deps)
-  if (!voice) throw new Error("假 controller 未被创建")
-  return { controller, voice, store, coordinator, draftView, toast, inserted, proofreadCalls }
+  if (!选项.底层控制器 && !voice) throw new Error("假 controller 未被创建")
+  return { controller, voice: voice!, store, coordinator, draftView, toast, inserted, proofreadCalls }
 }
 
 const 测试模型: VoiceModelRef = { providerID: "provider-a", modelID: "model-a" }
@@ -849,6 +852,43 @@ describe("生命周期与销毁 [FR-016]", () => {
     env.controller.dispose()
 
     expect(env.store.map.get(路径)).toEqual({ text: "在途", proofread: { status: "idle" } })
+  })
+
+  test("[FR-016] 生命周期显式释放 owner：底层控制器 cancel/dispose 不回调状态时也不泄漏采集权", () => {
+    for (const 动作 of ["cancelForLifecycle", "dispose"] as const) {
+      const 底层: VoiceController = {
+        toggle() {},
+        cancel() {},
+        dispose() {},
+        state: () => ({ phase: "idle" }),
+        elapsedMs: () => 0,
+        droppedFrames: () => 0,
+      }
+      const env = 建环境({ 底层控制器: () => 底层 })
+      env.controller.toggleRecording()
+      expect(env.coordinator.owner()).toBe(所有者)
+
+      env.controller[动作]()
+
+      expect(env.coordinator.owner()).toBe(undefined)
+    }
+  })
+
+  test("[FR-016] 生命周期重置输入法组合态：丢弃待定稿后，未收到 compositionend 的后续 final 直接入草稿", () => {
+    for (const 动作 of ["cancelForLifecycle", "dispose"] as const) {
+      const env = 建环境()
+      env.controller.toggleRecording()
+      env.voice.enterPhase("recording")
+      env.controller.setComposing(true)
+      env.voice.final("暂存")
+      expect(env.store.map.get(路径)).toBe(undefined)
+
+      env.controller[动作]()
+      // 不调用 setComposing(false)：生命周期已取消组合会话并丢弃组合队列。
+      env.voice.final("切换后")
+
+      expect(env.store.map.get(路径)).toEqual({ text: "切换后", proofread: { status: "idle" } })
+    }
   })
 })
 

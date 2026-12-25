@@ -33,6 +33,7 @@ import { CenterTabsProvider, useCenterTabs } from "@/center/tab-context"
 import { contentTabKey } from "@/center/tab-store"
 import { viewRegistry } from "@/center/views"
 import { 清空草稿 } from "@/center/views/richtext/draft-store"
+import { 清空全部语音草稿 } from "@/center/views/richtext/voice-draft-store"
 import { archiveName, type ArchiveKind } from "@/project/archive-name"
 import { 入库并提交, 提交审核 } from "@/project/capability-action-api"
 import { CapabilityPanel } from "@/project/capability-panel"
@@ -385,6 +386,13 @@ export function WorkspaceEntry(props: ParentProps<WorkspaceEntryProps>) {
 function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
   const center = useCenterTabs()
   const 问大文件 = useBigFileAsk()
+  /**
+   * 工作区卸载（登出 / 离开工作台）时清空全部文档语音草稿。
+   *
+   * 语音草稿是模块级内存态、按路径保存；`WorkspaceBody` 卸载后下一个会话/项目可能挂新实例，
+   * 留着会像「上一个案子的字」。换项目另有下面同一拍清空；这里兜住卸载/登出这一出口。
+   */
+  onCleanup(() => 清空全部语音草稿())
   /**
    * 首页槽要展示的案件 **id**（019 T005 / fix round 1）：只在「正看着首页」且清单证明是案件项目时才有值。
    *
@@ -1068,8 +1076,10 @@ function WorkspaceBody(props: ParentProps<WorkspaceEntryProps>) {
     if (id !== 上次清栏) {
       上次清栏 = id
       // 草稿按**路径**存，而路径只在项目内唯一：换了项目还留着旧草稿，下一次打开同名文件
-      // 会看到上一个案子的字（用户实报「串项目」的同族）。与 `center.clear()` 同一拍。
+      // 会看到上一个案子的字（用户实报「串项目」的同族）。文档语音草稿同样按路径在内存中
+      // 保留，必须与正文草稿同一拍清空，否则旧项目的语音草稿会串到新项目的同名文件上。
       清空草稿()
+      清空全部语音草稿()
       center.clear()
     }
   })

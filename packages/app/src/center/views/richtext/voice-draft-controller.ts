@@ -308,6 +308,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     needProofread = false
     proofreadGen++
     待定稿 = []
+    // 生命周期即取消本次组合会话（面板收起/控制器换文档）；复用注入控制器时若仍留着组合态，
+    // 后续 final 会被挂进已被清空的待定稿队列，直到一次永不到来的 compositionend。
+    输入法组合中 = false
     if (方式 === "dispose") 语音控制器.dispose()
     else 语音控制器.cancel()
     coordinator.release(ownerId)
