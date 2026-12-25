@@ -35,7 +35,8 @@ import {
  * - 收起态：`document-voice-entry` 入口（无草稿「🎤 语音输入」；有草稿「语音草稿待插入 · N 字」）。
  *   无草稿点击 = 展开 + 开始录音；有草稿点击 = 只展开（不自动录音）。
  * - 展开态：`document-voice-panel`，自上而下 状态槽（预览条 / 校对条互斥）、语音文本框、
- *   操作栏（话筒、A-/A+、清空、插入；全部原生 button + `onMouseDown preventDefault`）。
+ *   操作栏（话筒、A-/A+、清空、插入；全部原生 button + `onMouseDown preventDefault`，单行
+ *   `flex-nowrap` + 横向滚动）。校对状态条文案取 T006 i18n key（单一来源，T012）。
  * - 被占用（协调器）时入口/话筒禁用并显示 `voice-capture-busy`，`title`/`aria-describedby` 指向它。
  *
  * ## 与 T008 的边界
@@ -77,17 +78,20 @@ interface 可插入文档语音控制器 extends 文档语音控制器 {
   insert?: () => boolean
 }
 
-/** 校对状态 → FR-022 固定中文（T012 复核；`idle` 不渲染状态条）。 */
-const 校对固定文案: Record<Exclude<VoiceProofreadStatus, "idle">, string> = {
-  checking: "正在校对…",
-  corrected: "已校对",
-  skipped: "校对已跳过",
-  failed: "校对未完成，已保留原文",
-  unavailable: "未校对：未选择模型，已保留原文",
-}
+/** 校对状态 → i18n key（T006 单一来源；`idle` 不渲染状态条）。 */
+const 校对文案键 = {
+  checking: "voice.document.proofreadChecking",
+  corrected: "voice.document.proofreadCorrected",
+  skipped: "voice.document.proofreadSkipped",
+  failed: "voice.proofread.failed",
+  unavailable: "voice.document.proofreadUnavailable",
+} as const satisfies Record<Exclude<VoiceProofreadStatus, "idle">, string>
 
 const 钮类 =
   "flex h-7 cursor-pointer items-center rounded px-2 text-[13px] text-v2-text-text-muted transition-colors hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-base disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-v2-text-text-muted"
+
+/** 操作栏按钮：单行不折行（FR-004 同一行）。 */
+const 动作钮类 = `${钮类} shrink-0 whitespace-nowrap`
 
 /** 每实例唯一的采集 owner 序号（data-model §4；同路径分屏也不可同时持有）。 */
 let 实例序号 = 0
@@ -276,7 +280,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   const 校对显示 = () => {
     const 状态 = 草稿()?.proofread.status ?? "idle"
     if (状态 === "idle") return undefined
-    return { phase: 状态, text: 校对固定文案[状态] }
+    return { phase: 状态, text: language.t(校对文案键[状态]) }
   }
 
   return (
@@ -337,7 +341,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
             onCompositionEnd={() => 控制器().setComposing(false)}
           />
 
-          <div data-slot="document-voice-actions" class="flex flex-wrap items-center gap-2">
+          <div data-slot="document-voice-actions" class="flex flex-nowrap items-center gap-2 overflow-x-auto">
             <button
               type="button"
               data-slot="document-voice-mic"
@@ -348,7 +352,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
               disabled={话筒禁用()}
               onMouseDown={(事件) => 事件.preventDefault()}
               onClick={点话筒}
-              class={钮类}
+              class={动作钮类}
             >
               {话筒文案()}
             </button>
@@ -359,7 +363,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
               disabled={语音框字号() <= 语音框最小字号}
               onMouseDown={(事件) => 事件.preventDefault()}
               onClick={缩小字号}
-              class={钮类}
+              class={动作钮类}
             >
               A-
             </button>
@@ -370,7 +374,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
               disabled={语音框字号() >= 语音框最大字号}
               onMouseDown={(事件) => 事件.preventDefault()}
               onClick={放大字号}
-              class={钮类}
+              class={动作钮类}
             >
               A+
             </button>
@@ -379,7 +383,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
               data-slot="document-voice-clear"
               onMouseDown={(事件) => 事件.preventDefault()}
               onClick={点清空}
-              class={钮类}
+              class={动作钮类}
             >
               {language.t("voice.document.clear")}
             </button>
@@ -389,7 +393,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
               disabled={插入禁用()}
               onMouseDown={(事件) => 事件.preventDefault()}
               onClick={点插入}
-              class={钮类}
+              class={动作钮类}
             >
               {language.t("voice.document.insert")}
             </button>

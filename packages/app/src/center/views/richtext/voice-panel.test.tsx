@@ -3,6 +3,7 @@ import { createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
+import { dict as 英文词典 } from "@/i18n/en"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { createVoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
@@ -328,7 +329,6 @@ describe("[FR-003] 入口文案与点击行为", () => {
 
     expect(假.calls.toggleRecording).toBe(0)
     expect(有槽(宿主, "document-voice-panel")).toBe(true)
-    expect(取槽(宿主, "document-voice-text").textContent).toBe("")
     // 文本框是 textarea，value 才是草稿文本。
     expect(取语音框(宿主).value).toBe("你好😀")
   })
@@ -467,6 +467,70 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
   })
 
+  test("[FR-004] 校对 checking 与 recording/finalizing 互斥，校对条 aria-live 且 h-10", async () => {
+    await 准备中文()
+    准备草稿("校对中", "checking")
+    const { 宿主, 假 } = 挂面板()
+    假.setPreview("旧稳定", "旧波动")
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    // idle + checking ⇒ 只显示校对条，且带播报与 40px 槽位类。
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(true)
+    expect(有槽(宿主, "voice-preview-strip")).toBe(false)
+    const 校对条 = 取槽(宿主, "voice-proofread-strip")
+    expect(校对条.getAttribute("aria-live")).toBe("polite")
+    expect(校对条.className.split(/\s+/).includes("h-10")).toBe(true)
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe(
+      中文词典["voice.document.proofreadChecking"],
+    )
+
+    // finalizing ⇒ 预览条占槽，校对条让位。
+    假.setPhase("finalizing")
+    await 歇两拍()
+    expect(有槽(宿主, "voice-preview-strip")).toBe(true)
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
+
+    // recording ⇒ 仍只显示预览条。
+    假.setPhase("recording")
+    await 歇两拍()
+    expect(有槽(宿主, "voice-preview-strip")).toBe(true)
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
+
+    // 回到 idle ⇒ 校对条归位（等待 Solid 渲染拍，见 T011 自然收尾晚一拍）。
+    假.setPhase("idle")
+    await 歇两拍()
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(true)
+    expect(有槽(宿主, "voice-preview-strip")).toBe(false)
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe("正在校对…")
+  })
+
+  test("[FR-004] 操作栏同一行：flex-nowrap + overflow-x-auto，按钮不折行", async () => {
+    await 准备中文()
+    准备草稿("操作栏")
+    const { 宿主 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 操作栏 = 取槽(宿主, "document-voice-actions")
+    const 类 = 操作栏.className.split(/\s+/)
+    expect(类.includes("flex")).toBe(true)
+    expect(类.includes("flex-nowrap")).toBe(true)
+    expect(类.includes("overflow-x-auto")).toBe(true)
+    expect(类.includes("flex-wrap")).toBe(false)
+
+    for (const 名 of ["document-voice-mic", "document-voice-clear", "document-voice-insert"]) {
+      const 钮类们 = 取按钮(宿主, 名).className.split(/\s+/)
+      expect(钮类们.includes("shrink-0")).toBe(true)
+      expect(钮类们.includes("whitespace-nowrap")).toBe(true)
+    }
+    for (const 动作 of ["voice-font-smaller", "voice-font-larger"]) {
+      const 钮类们 = 取动作(宿主, 动作).className.split(/\s+/)
+      expect(钮类们.includes("shrink-0")).toBe(true)
+      expect(钮类们.includes("whitespace-nowrap")).toBe(true)
+    }
+  })
+
   test("[FR-004] 话筒按钮：阶段文案、aria-pressed 仅 recording 为 true、finalizing 禁用", async () => {
     await 准备中文()
     准备草稿("草稿")
@@ -500,6 +564,11 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     expect(话筒().textContent).toBe("正在完成…")
     expect(话筒().getAttribute("aria-pressed")).toBe("false")
     expect(话筒().disabled).toBe(true)
+    // 程序化事件绕过 disabled 也不得触发 toggle（handler guard 生效）。
+    const 切前 = 假.calls.toggleRecording
+    话筒().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 歇两拍()
+    expect(假.calls.toggleRecording).toBe(切前)
   })
 
   test("[FR-004] 面板内被占用：话筒禁用 + 可见提示 + title / aria-describedby 指向提示", async () => {
@@ -520,7 +589,7 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     expect(指向 !== null).toBe(true)
     expect(指向 === 提示.id).toBe(true)
 
-    话筒.click()
+    话筒.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
     await 歇两拍()
     expect(假.calls.toggleRecording).toBe(0)
   })
@@ -590,12 +659,24 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
       假.setPhase(相位)
       await 歇两拍()
       expect(插入().disabled).toBe(true)
+      // 文本 / 清空在录音、定稿期间仍可用。
+      expect(取语音框(宿主).disabled).toBe(false)
+      expect(取按钮(宿主, "document-voice-clear").disabled).toBe(false)
     }
 
     假.setPhase("idle")
     设语音草稿校对(路径, "checking")
     await 歇两拍()
     expect(插入().disabled).toBe(false)
+
+    // 其余校对状态（corrected/skipped/failed/unavailable）也允许插入。
+    for (const 状态 of ["corrected", "skipped", "failed", "unavailable"] as const) {
+      设语音草稿校对(路径, 状态)
+      await 歇两拍()
+      expect(插入().disabled).toBe(false)
+    }
+    expect(取语音框(宿主).disabled).toBe(false)
+    expect(取按钮(宿主, "document-voice-clear").disabled).toBe(false)
   })
 
   test("[FR-004] 无 insert 方法时经 onInsert 回调：成功收起面板，失败保留草稿与面板", async () => {
@@ -855,6 +936,56 @@ describe("[FR-008] 高度与字号", () => {
   })
 })
 
+describe("[FR-011] 校对状态文案来源与自然收尾归位", () => {
+  test("[FR-011] 校对状态文案取自 i18n 词典：en 用英文占位，不硬编码中文", async () => {
+    准备草稿("international", "checking")
+    const { 宿主, 卸载 } = 挂面板({ locale: "en" })
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 期望: Array<[Exclude<VoiceProofreadStatus, "idle">, keyof typeof 英文词典]> = [
+      ["checking", "voice.document.proofreadChecking"],
+      ["corrected", "voice.document.proofreadCorrected"],
+      ["skipped", "voice.document.proofreadSkipped"],
+      ["failed", "voice.proofread.failed"],
+      ["unavailable", "voice.document.proofreadUnavailable"],
+    ]
+    for (const [状态, 键] of 期望) {
+      设语音草稿校对(路径, 状态)
+      await 歇两拍()
+      const 文案 = 取槽(宿主, "voice-proofread-status").textContent
+      expect(文案).toBe(英文词典[键])
+      expect(文案?.includes("校对")).toBe(false)
+    }
+    卸载()
+  })
+
+  test("[FR-011] 自然收尾后 checking 晚一拍出现也能渲染，录音/定稿时让位预览条", async () => {
+    await 准备中文()
+    准备草稿("自然收尾", "idle")
+    const { 宿主, 假 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    假.setPhase("recording")
+    await 歇两拍()
+    假.setPhase("finalizing")
+    await 歇两拍()
+    expect(有槽(宿主, "voice-preview-strip")).toBe(true)
+
+    // 自然收尾：finalizing → idle；核对 checking 可能作为下一拍微任务才落库。
+    假.setPhase("idle")
+    await Promise.resolve()
+    设语音草稿校对(路径, "checking")
+    await 歇两拍()
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(true)
+    expect(有槽(宿主, "voice-preview-strip")).toBe(false)
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe(
+      中文词典["voice.document.proofreadChecking"],
+    )
+  })
+})
+
 describe("[FR-022] 固定中文文案", () => {
   test("[FR-022] 入口/话筒/清空/插入/占用/占位文案逐字一致", async () => {
     await 准备中文()
@@ -889,22 +1020,24 @@ describe("[FR-022] 固定中文文案", () => {
     expect(取按钮(宿主, "document-voice-mic").textContent).toBe("正在完成…")
   })
 
-  test("[FR-022] 校对状态固定文案逐字一致，idle 不渲染状态条", async () => {
+  test("[FR-022] 校对状态固定中文逐字取自中文词典，idle 不渲染状态条", async () => {
     await 准备中文()
-    const 期望: Array<[Exclude<VoiceProofreadStatus, "idle">, string]> = [
-      ["checking", "正在校对…"],
-      ["corrected", "已校对"],
-      ["skipped", "校对已跳过"],
-      ["failed", "校对未完成，已保留原文"],
-      ["unavailable", "未校对：未选择模型，已保留原文"],
+    const 期望: Array<[Exclude<VoiceProofreadStatus, "idle">, keyof typeof 中文词典, string]> = [
+      ["checking", "voice.document.proofreadChecking", "正在校对…"],
+      ["corrected", "voice.document.proofreadCorrected", "已校对"],
+      ["skipped", "voice.document.proofreadSkipped", "校对已跳过"],
+      ["failed", "voice.proofread.failed", "校对未完成，已保留原文"],
+      ["unavailable", "voice.document.proofreadUnavailable", "未校对：未选择模型，已保留原文"],
     ]
-    for (const [状态, 文案] of 期望) {
+    for (const [状态, 键, 固定] of 期望) {
+      expect(中文词典[键]).toBe(固定)
       清空全部语音草稿()
       准备草稿("校对文案", 状态)
       const { 宿主, 卸载 } = 挂面板()
       取按钮(宿主, "document-voice-entry").click()
       await 歇两拍()
-      expect(取槽(宿主, "voice-proofread-status").textContent).toBe(文案)
+      expect(取槽(宿主, "voice-proofread-status").textContent).toBe(中文词典[键])
+      expect(取槽(宿主, "voice-proofread-status").textContent).toBe(固定)
       卸载()
     }
 
