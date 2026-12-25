@@ -1,7 +1,12 @@
 import { marked } from "marked"
-import { createEffect, createMemo, createSignal, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, onMount, Show, type JSX } from "solid-js"
+import { useAuthSession } from "@/auth/session-context"
 import { decodeBytes, type FileContent, type LoadFileContent } from "@/center/file-content"
-import { extensionOf, type ViewComponent } from "@/center/view-registry"
+import { extensionOf, type ViewComponent, type ViewProps } from "@/center/view-registry"
+import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
+import { currentVoiceModel, type VoiceModelRef } from "@/voice/model-source"
+import { createProofreadApi, type ProofreadApi } from "@/voice/proofread-api"
+import { 浏览器语音依赖, isVoiceSupported, type VoiceRuntimeDeps } from "@/voice/support"
 import { BinaryView, type BytesRenderer } from "./binary-view"
 import { 阅读字号, 设阅读字号, 步进, 最大字号, 最小字号 } from "./reading-size"
 import {
@@ -26,6 +31,7 @@ import {
 } from "./richtext/markdown-actions"
 import { 编辑工具栏, 工具栏钮 } from "./richtext-toolbar"
 import { 引用文件选择, 图片扩展 } from "./richtext/file-picker"
+import { DocumentVoice } from "./richtext/voice-panel"
 import { 相对引用, 引用路径 } from "./richtext/richtext-path"
 import { sanitizeHtml } from "./sanitize-html"
 
@@ -165,6 +171,17 @@ export const renderPlainText: BytesRenderer = async (bytes, container) => {
   container.appendChild(pre)
 }
 
+/** 文档语音只承接这几种扩展名（030 契约 §1）；`.hgraph` 等其它文件视图不进语音。 */
+const 语音文档扩展名 = new Set([".md", ".txt"])
+
+interface 语音接入 {
+  readonly available?: () => boolean
+  readonly runtime: VoiceRuntimeDeps
+  readonly proofreadApi: ProofreadApi
+  readonly currentModel: () => VoiceModelRef | undefined
+  readonly coordinator: VoiceCaptureCoordinator
+}
+
 /**
  * 图文视图（`.md` / `.txt`）。
  *
@@ -183,8 +200,17 @@ export const renderPlainText: BytesRenderer = async (bytes, container) => {
  * ## 二进制文件仍然不给改
  *
  * `load` 判成 binary 的文件不建草稿：拿 base64 当正文存回去是在毁数据，不是「存不上」。
+ *
+ * ## 文档语音（030）
+ *
+ * 仅在 `props.save` 存在、可编辑、编辑态、`.md`/`.txt` 且语音可用时，在工具栏下方/正文上方
+ * 挂 `DocumentVoice`；预览态、其它扩展名与不可用时 DOM 与既有视图一致。入口卸载即走
+ * `DocumentVoice` 的 `cancelForLifecycle`（取消录音/在途校对、释放采集权、保留草稿）。
  */
-export const RichtextView: ViewComponent = (props) => {
+function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
+  const 会话 = useAuthSession()
+  const 语音可用 = 语音.available ?? (() => 会话?.identity?.features?.voice === true && isVoiceSupported())
+
   /** 这份文件是不是可编辑的文本（binary / 还没读到 ⇒ false）。 */
   const [可编辑, set可编辑] = createSignal(取草稿(props.path) !== undefined)
   const [选文件, set选文件] = createSignal<"image" | "attachment" | undefined>()
@@ -192,6 +218,13 @@ export const RichtextView: ViewComponent = (props) => {
 
   const 项 = () => (props.save ? 取草稿(props.path) : undefined)
   const 改着 = () => 项()?.mode === "edit"
+  const 显示语音入口 = () => {
+    if (!props.save) return false
+    if (!可编辑()) return false
+    if (!改着()) return false
+    if (!语音文档扩展名.has(extensionOf(props.path) ?? "")) return false
+    return 语音可用()
+  }
 
   createEffect(() => {
     登记出口(props.path, { save: props.save, load: props.load })
@@ -427,6 +460,16 @@ export const RichtextView: ViewComponent = (props) => {
         }
       >
         <div class="flex w-full min-h-0 flex-1 flex-col p-4">
+          {/* 语音入口：编辑态工具栏下方、正文上方；离开编辑态（切预览/卸载）即卸载并触发清理。 */}
+          <Show when={显示语音入口()}>
+            <DocumentVoice
+              path={props.path}
+              runtime={语音.runtime}
+              proofreadApi={语音.proofreadApi}
+              currentModel={语音.currentModel}
+              coordinator={语音.coordinator}
+            />
+          </Show>
           <textarea
             data-slot="richtext-editor"
             aria-label="文档正文"
@@ -477,3 +520,36 @@ export const RichtextView: ViewComponent = (props) => {
     </>
   )
 }
+
+/**
+ * 文档语音接入的依赖注入（030 契约 §1）。
+ *
+ * 【保留的定制 · 同步上游时不要丢】—— openhive 文档编辑语音输入。
+ */
+export interface RichtextVoiceOptions {
+  /** 覆盖默认「身份 features.voice === true && isVoiceSupported()」判定；测试注入。 */
+  available?: () => boolean
+  runtime?: VoiceRuntimeDeps
+  proofreadApi?: ProofreadApi
+  currentModel?: () => VoiceModelRef | undefined
+  coordinator?: VoiceCaptureCoordinator
+}
+
+/**
+ * 创建图文视图组件：注入语音依赖，或直接用默认 `RichtextView`。
+ *
+ * 默认值按契约 §1 落到既有单一出处：身份＋浏览器能力、`浏览器语音依赖()`、
+ * `createProofreadApi()`、`currentVoiceModel`、`voiceCaptureCoordinator`。
+ */
+export function 创建RichtextView(voice?: RichtextVoiceOptions): ViewComponent {
+  const 接入: 语音接入 = {
+    available: voice?.available,
+    runtime: voice?.runtime ?? 浏览器语音依赖(),
+    proofreadApi: voice?.proofreadApi ?? createProofreadApi(),
+    currentModel: voice?.currentModel ?? currentVoiceModel,
+    coordinator: voice?.coordinator ?? voiceCaptureCoordinator,
+  }
+  return (props) => 图文视图(props, 接入)
+}
+
+export const RichtextView: ViewComponent = 创建RichtextView()
