@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import { LanguageProvider, loadLocaleDict } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
@@ -7,6 +8,7 @@ import type { VoiceModelRef } from "@/voice/model-source"
 import type { ProofreadApi, ProofreadOutcome, ProofreadRequest } from "@/voice/proofread-api"
 import type { VoiceRuntimeDeps } from "@/voice/support"
 import { CenterSplit } from "../../center-split"
+import { PaneVisibilityContext } from "../../pane-visibility"
 import { CenterTabsProvider, useCenterTabs } from "../../tab-context"
 import { createViewRegistry } from "../../view-registry"
 import { 创建RichtextView } from "../richtext-view"
@@ -290,6 +292,73 @@ describe("[FR-016] 分屏变化与栏隐藏取消文档语音", () => {
     const 入口 = 栏(宿主, 1)?.querySelector<HTMLButtonElement>("[data-slot='document-voice-entry']")
     expect(入口 !== null).toBe(true)
     expect(入口!.textContent).toBe("语音草稿待插入 · 4 字")
+  })
+
+  test("栏被隐藏（paneVisible=false）但未分屏：同样取消录音/关 WS/释放 owner/收起面板/保留草稿", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 运行时 = 建运行时()
+    const [可见, 设可见] = createSignal(true)
+    const View = 创建RichtextView({
+      available: () => true,
+      coordinator: 协调器,
+      runtime: 运行时.runtime,
+      proofreadApi: { async proofread() { return { kind: "failed" } } },
+      currentModel: () => undefined,
+    })
+    const 宿主 = document.createElement("div")
+    document.body.appendChild(宿主)
+    let 已卸 = false
+    const 停 = render(
+      () => (
+        <PlatformProvider value={假平台}>
+          <LanguageProvider locale="zh">
+            <PaneVisibilityContext.Provider
+              value={{ pane: () => 1, split: () => false, visible: 可见 }}
+            >
+              <View
+                path={路径1}
+                load={async () => ({ type: "text", content: 文本表[路径1] ?? "" })}
+                save={async (_path, content) => ({ ok: true, base: content })}
+              />
+            </PaneVisibilityContext.Provider>
+          </LanguageProvider>
+        </PlatformProvider>
+      ),
+      宿主,
+    )
+    const 卸载 = () => {
+      if (已卸) return
+      已卸 = true
+      停()
+      宿主.remove()
+    }
+    挂过的.push(卸载)
+    await 等到(() => 宿主.querySelector("[data-action='edit']") !== null)
+    const 编辑 = 宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
+    expect(编辑 !== null).toBe(true)
+    编辑!.click()
+    await 等到(() => 宿主.querySelector("[data-slot='document-voice-entry']") !== null)
+
+    // split() 全程为 false；仅 visible() true→false。
+    const 入口 = 宿主.querySelector<HTMLButtonElement>("[data-slot='document-voice-entry']")
+    expect(入口 !== null).toBe(true)
+    入口!.click()
+    await 等到(() => 运行时.sockets.length >= 1 && 运行时.sockets[运行时.sockets.length - 1].readyState === 1)
+    await 等到(() => 宿主.querySelector("[data-slot='voice-preview-strip']") !== null)
+    const ws = 运行时.sockets[运行时.sockets.length - 1]
+    ws.下行({ type: "final", text: "隐藏前草稿" })
+    await 等到(() => 取语音草稿(路径1)?.text === "隐藏前草稿")
+    expect(协调器.activeOwner()?.startsWith(`document:${路径1}#`)).toBe(true)
+
+    设可见(false)
+    await 等到(() => 协调器.activeOwner() === undefined)
+    await 等到(() => 宿主.querySelector("[data-slot='document-voice-panel']") === null)
+
+    expect(ws.closeCalls).toBeGreaterThanOrEqual(1)
+    expect(ws.readyState).toBe(3)
+    expect(宿主.querySelectorAll("[data-slot='voice-preview-strip']").length).toBe(0)
+    expect(取语音草稿(路径1)).toEqual({ text: "隐藏前草稿", proofread: { status: "idle" } })
   })
 
   test("分屏时在途校对（checking）：取消回 idle，旧回包不落库，草稿保留", async () => {

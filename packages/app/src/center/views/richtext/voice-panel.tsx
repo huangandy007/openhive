@@ -18,7 +18,9 @@ import {
 import { 取语音草稿, 语音草稿字数 } from "./voice-draft-store"
 import {
   语音框最大字号,
+  语音框最大高度比例,
   语音框最小字号,
+  语音框最小高度,
   语音框字号,
   语音框高度,
   步进语音框字号,
@@ -155,7 +157,16 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
       if (!条目) return
       const 实测 = 读实测高度(条目, 框)
       if (实测 <= 0) return
-      if (实测 === 语音框高度()) return
+      const 偏好 = 语音框高度()
+      if (实测 === 偏好) return
+      // 视口缩小导致 CSS `max-h-[50vh]` 把实际高度钳到 50vh 时，不能把这个「被钳后的高度」
+      // 当成用户拖动写回偏好（否则窗口恢复后偏好永久变小）。判据：实测顶在视口上限，且
+      // 已存偏好比它大 ⇒ 视口引起，保留偏好。用户真拖到上限时偏好 <= 实测，仍正常写回。
+      const 视口上限 = Math.max(
+        语音框最小高度,
+        Math.floor((typeof window === "undefined" ? 0 : window.innerHeight) * 语音框最大高度比例),
+      )
+      if (实测 >= 视口上限 - 1 && 偏好 > 实测) return
       设语音框高度(实测)
     })
     观察器.observe(框)
@@ -288,7 +299,8 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     )
   }
 
-  const 插入禁用 = () => 草稿文本() === "" || 采集忙碌()
+  // 组合中 / 待定稿未冲刷时不允许插入（控制器 `canInsert()` 的同一判据；不丢已识别 final）。
+  const 插入禁用 = () => 草稿文本() === "" || 采集忙碌() || !控制器().canInsert()
   const 点插入 = () => {
     if (插入禁用()) return
     if (控制器().insert()) 设展开(false)
@@ -355,7 +367,14 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
             class="w-full resize-y min-h-16 max-h-[50vh] rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-3 font-sans text-v2-text-text-base outline-none"
             onInput={(事件) => 控制器().userEditedText(事件.currentTarget.value)}
             onCompositionStart={() => 控制器().setComposing(true)}
-            onCompositionEnd={() => 控制器().setComposing(false)}
+            onCompositionEnd={(事件) => {
+              // Chromium 在 compositionend 时 DOM 已是提交后的文本（组合中间态留在了 store 里
+              // 的上一笔 input）：先把提交文本同步进 store，再 flush 组合期间暂存的 final；
+              // 否则最终稿会基于旧组合中间态拼接（「ni」+ final 而不是「你」+ final）。
+              const 提交文本 = 事件.currentTarget.value
+              if (提交文本 !== 草稿文本()) 控制器().userEditedText(提交文本)
+              控制器().setComposing(false)
+            }}
           />
 
           <div data-slot="document-voice-actions" class="flex flex-nowrap items-center gap-2 overflow-x-auto">

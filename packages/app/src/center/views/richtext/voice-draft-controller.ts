@@ -10,7 +10,9 @@ import type { ProofreadApi, ProofreadOutcome } from "@/voice/proofread-api"
 import { 浏览器语音依赖, type VoiceRuntimeDeps } from "@/voice/support"
 import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
 import {
+  取校对代次,
   取语音草稿,
+  推进校对代次,
   清空语音草稿,
   设语音草稿校对,
   设语音草稿文本,
@@ -45,6 +47,9 @@ export interface 文档语音草稿存储 {
   setText(path: string, text: string): void
   setProofread(path: string, status: VoiceProofreadStatus): void
   clear(path: string): void
+  /** 按路径校对代次：共享 store 级，跨控制器实例（同路径分屏）共同失效旧回包。 */
+  proofreadToken(path: string): number
+  bumpProofreadToken(path: string): number
 }
 
 const 默认草稿存储: 文档语音草稿存储 = {
@@ -52,6 +57,8 @@ const 默认草稿存储: 文档语音草稿存储 = {
   setText: 设语音草稿文本,
   setProofread: 设语音草稿校对,
   clear: 清空语音草稿,
+  proofreadToken: 取校对代次,
+  bumpProofreadToken: 推进校对代次,
 }
 
 export interface 文档语音控制器依赖 {
@@ -89,11 +96,19 @@ export interface 文档语音控制器 {
   userEditedText(text: string): void
   /** 输入法组合态：true 暂存 final，false 按序 flush。 */
   setComposing(composing: boolean): void
+  /** 当前是否处于输入法组合中（响应式）。 */
+  composing(): boolean
+  /**
+   * 此刻能否插入：采集非忙碌、草稿非空、且不处于输入法组合/待定稿队列中。
+   * 组合中/有待定稿时禁止插入，避免丢弃已识别 final（FR-015 复审修复）。
+   */
+  canInsert(): boolean
   /** 清空当前文档草稿与校对状态；录音中继续且不释放采集权；不动正文。 */
   clear(): void
   /**
    * 插入当前草稿全文：成功清草稿并返回 true；失败保留并 toast；
-   * 采集忙碌阶段（requesting_permission/connecting/recording/finalizing）或空文本返回 false。
+   * 采集忙碌阶段（requesting_permission/connecting/recording/finalizing）、空文本，
+   * 或输入法组合中/待定稿未冲刷时返回 false（不丢已识别文字、不 toast）。
    */
   insert(): boolean
   /** 切换文档/切预览/卸载：取消录音与组合队列、取消在途校对、保留已入草稿、释放采集权。 */
@@ -109,12 +124,24 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   const [状态, 写状态] = createSignal<VoiceState>({ phase: "idle" })
   const [预览, 写预览] = createSignal({ stable: "", volatile: "" })
 
+  // IME 组合与待定稿队列：两者都会让「插入」暂不可用（FR-015 / 复审修复），因此做成信号
+  // 让面板能及时禁用按钮；非组合态下行为与之前一致。
   let 待定稿: string[] = []
-  let 输入法组合中 = false
+  const [待定稿数, 写待定稿数] = createSignal(0)
+  const [输入法组合中, 写输入法组合中] = createSignal(false)
+  const 设待定稿 = (列表: string[]) => {
+    待定稿 = 列表
+    写待定稿数(列表.length)
+  }
+  const 追加待定稿 = (text: string) => {
+    待定稿 = [...待定稿, text]
+    写待定稿数(待定稿.length)
+  }
 
-  // 校对编排（T011 / data-model §5）：抑制标记、代次、快照、IME 刷后待校对。
+  // 校对编排（T011 / data-model §5）：抑制标记、快照、IME 刷后待校对。
+  // 代次不在这里：它必须按路径存在共享 store（`voice-draft-store`），否则同路径分屏的
+  // 另一个控制器实例改了草稿却作废不了本实例的在途回包。
   let suppressProofread = false
-  let proofreadGen = 0
   let proofreadSnapshot = ""
   let needProofread = false
   let 上一相位: VoicePhase = "idle"
@@ -154,7 +181,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
    * 已完成状态（corrected/skipped/failed/unavailable）保留（data-model §2.3）。
    */
   function 作废在途校对() {
-    proofreadGen++
+    store.bumpProofreadToken(path)
     proofreadSnapshot = ""
     取消在途校对()
   }
@@ -164,11 +191,11 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
    * `setPhase("idle")` 再 `onError`）置上抑制，避免失败被误当自然收尾。
    */
   function 安排校对() {
-    const 期望代 = proofreadGen
+    const 期望代 = store.proofreadToken(path)
     void Promise.resolve().then(() => {
-      if (proofreadGen !== 期望代) return
+      if (store.proofreadToken(path) !== 期望代) return
       if (suppressProofread) return
-      if (待定稿.length > 0) {
+      if (待定稿数() > 0) {
         needProofread = true
         return
       }
@@ -201,7 +228,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       return
     }
 
-    const 本次代 = ++proofreadGen
+    const 本次代 = store.bumpProofreadToken(path)
     proofreadSnapshot = 文本
     store.setProofread(path, "checking")
 
@@ -216,8 +243,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       结果 = { kind: "failed" }
     }
 
-    // 代次变了（编辑/清空/重录/取消/生命周期/卸载/新一轮校对）⇒ 旧回包丢弃，不碰文本与状态。
-    if (本次代 !== proofreadGen) return
+    // 代次变了（同实例或同路径另一实例的编辑/清空/重录/取消/生命周期/卸载/新一轮校对）
+    // ⇒ 旧回包丢弃，不碰文本与状态。
+    if (store.proofreadToken(path) !== 本次代) return
 
     // 快照被绕过本控制器改动（如同路径另一视图）：同样丢弃；仍在途的 checking 归位。
     if (当前文本() !== proofreadSnapshot) {
@@ -259,7 +287,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       needProofread = false
     }
     if (前一相位 === "finalizing" && next.phase === "idle" && next.error === undefined && !suppressProofread) {
-      if (待定稿.length > 0) {
+      if (待定稿数() > 0) {
         needProofread = true
       } else {
         安排校对()
@@ -275,7 +303,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     // 失败路径抑制自然收尾触发的校对（含 onStateChange 已先见到 idle 的竞态），并作废在途结果。
     suppressProofread = true
     needProofread = false
-    proofreadGen++
+    store.bumpProofreadToken(path)
     coordinator.release(ownerId)
     清空预览()
     取消在途校对()
@@ -299,8 +327,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   function onFinal(text: string) {
-    if (输入法组合中) {
-      待定稿.push(text)
+    if (输入法组合中()) {
+      追加待定稿(text)
       return
     }
     追加文本(text)
@@ -310,11 +338,11 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     // 切走/卸载抑制自然收尾触发，并作废在途校对（checking→idle，已完成状态保留）。
     suppressProofread = true
     needProofread = false
-    proofreadGen++
-    待定稿 = []
+    store.bumpProofreadToken(path)
+    设待定稿([])
     // 生命周期即取消本次组合会话（面板收起/控制器换文档）；复用注入控制器时若仍留着组合态，
     // 后续 final 会被挂进已被清空的待定稿队列，直到一次永不到来的 compositionend。
-    输入法组合中 = false
+    写输入法组合中(false)
     if (方式 === "dispose") 语音控制器.dispose()
     else 语音控制器.cancel()
     coordinator.release(ownerId)
@@ -353,7 +381,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     // 先拿采集权再重置校对状态与代次：拿不到（竞态）时什么都没发生，已有校对结果不被误清（T008 裁定）。
     if (!coordinator.tryAcquire(ownerId)) return
     校对归位()
-    proofreadGen++
+    store.bumpProofreadToken(path)
     proofreadSnapshot = ""
     suppressProofread = false
     needProofread = false
@@ -365,8 +393,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     // 预览条取消：抑制自然收尾、作废在途校对；保留已入文本框 final。
     suppressProofread = true
     needProofread = false
-    proofreadGen++
-    待定稿 = []
+    store.bumpProofreadToken(path)
+    设待定稿([])
     语音控制器.cancel()
     coordinator.release(ownerId)
     取消在途校对()
@@ -375,16 +403,16 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
 
   function userEditedText(text: string) {
     // 人工编辑使旧校对结果作废：递增代次并把任意非 idle 状态归位 idle。
-    proofreadGen++
+    store.bumpProofreadToken(path)
     校对归位()
     store.setText(path, text)
   }
 
   function setComposing(composing: boolean) {
-    输入法组合中 = composing
+    写输入法组合中(composing)
     if (composing) return
     const 队列 = 待定稿
-    待定稿 = []
+    设待定稿([])
     for (const text of 队列) 追加文本(text)
     if (needProofread) {
       needProofread = false
@@ -396,31 +424,44 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     // 清空只作废在途/已排队的校对（代次递增 + 取消待校对）；不抑制后续自然收尾，
     // 录音中清空后继续追加的 final 仍按 FR-009 在自然收尾时校对。录音中不释放采集权。
     needProofread = false
-    proofreadGen++
+    store.bumpProofreadToken(path)
     store.clear(path)
-    待定稿 = []
+    设待定稿([])
   }
 
-  function insert(): boolean {
+  function 采集忙碌阶段(): boolean {
     const phase = 状态().phase
-    if (
+    return (
       phase === "requesting_permission" ||
       phase === "connecting" ||
       phase === "recording" ||
       phase === "finalizing"
     )
-      return false
+  }
+
+  function composing(): boolean {
+    return 输入法组合中()
+  }
+
+  function canInsert(): boolean {
+    if (采集忙碌阶段()) return false
+    if (当前文本() === "") return false
+    if (输入法组合中()) return false
+    if (待定稿数() > 0) return false
+    return true
+  }
+
+  function insert(): boolean {
+    // 组合中 / 有待定稿时直接拒绝：那些是尚未进入当前草稿快照的已识别 final，
+    // 以前在这里清空队列会静默丢字。现在改为禁用插入（面板按钮同步禁用），
+    // 等 compositionend 按序 flush 后再插入即可，行为与「非组合态」一致。
+    if (!canInsert()) return false
     const 文本 = 当前文本()
     if (文本 === "") return false
 
     // 作废在途 / 已排队的校对（代次++ + checking→idle；已完成状态保留）：
     // 无论插入成功或失败，旧回包都不得再改草稿；失败时也不会在插入后突然开始校对。
     作废在途校对()
-    // 待定稿 / 待校对是「尚未进入当前草稿快照」的中间态：本次插入只针对当前 store 文本。
-    // 不清会让旧 IME 待定稿在 compositionend 时灌回草稿（成功清空后「草稿复活」并触发校对）；
-    // 失败时也一并丢弃，避免失败后草稿被旧待定稿改写、状态跳到 checking。
-    待定稿 = []
-    needProofread = false
 
     let 成功 = false
     try {
@@ -429,9 +470,6 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       成功 = false
     }
     if (成功) {
-      // 成功清空后面板收起、compositionend 可能不再到达：重置组合态，避免后续 final 卡在待定稿队列。
-      // 失败时面板与语音框仍在，保留组合态，后续新 final 仍按组合队列正常等待 compositionend。
-      输入法组合中 = false
       store.clear(path)
       return true
     }
@@ -456,6 +494,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     cancelRecording,
     userEditedText,
     setComposing,
+    composing,
+    canInsert,
     clear,
     insert,
     cancelForLifecycle,

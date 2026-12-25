@@ -223,6 +223,48 @@ describe("[FR-013] 写入语音文本", () => {
     }
   })
 
+  test("[FR-013] execCommand 返回 true 但值未变 ⇒ 回退 setRangeText，不假装成功", () => {
+    const 框 = 建框("abcdef")
+    let exec调用 = 0
+    设ExecCommand(() => {
+      exec调用 += 1
+      return true // 谎报成功，但不改值
+    })
+    const 回退 = spyOn(框, "setRangeText")
+
+    try {
+      const 结果 = 写入语音文本(框, "XY", { start: 2, end: 4 })
+
+      expect(结果).toBe(true)
+      expect(exec调用).toBe(1)
+      expect(回退.mock.calls).toEqual([["XY", 2, 4, "end"]])
+      expect(框.value).toBe("abXYef")
+      expect(框.selectionStart).toBe(4)
+      expect(框.selectionEnd).toBe(4)
+    } finally {
+      回退.mockRestore()
+    }
+  })
+
+  test("[FR-013] execCommand 谎报成功且 setRangeText 也未改值 ⇒ 返回 false（调用方保留草稿）", () => {
+    const 框 = 建框("abcdef")
+    设ExecCommand(() => true)
+    const 回退 = spyOn(框, "setRangeText").mockImplementation(() => {})
+
+    try {
+      const 结果 = 写入语音文本(框, "XY", { start: 2, end: 4 })
+
+      expect(结果).toBe(false)
+      expect(框.value).toBe("abcdef")
+      expect(回退.mock.calls).toEqual([["XY", 2, 4, "end"]])
+      // 失败时不把选区擅自推到插入末尾。
+      expect(框.selectionStart).toBe(2)
+      expect(框.selectionEnd).toBe(4)
+    } finally {
+      回退.mockRestore()
+    }
+  })
+
   test("[FR-013] execCommand 抛错 ⇒ 不向调用方抛错，回退 setRangeText 成功", () => {
     const 框 = 建框("abcdef")
     设ExecCommand(() => {

@@ -30,6 +30,8 @@ const {
   清空语音草稿,
   清空全部语音草稿,
   语音草稿字数,
+  取校对代次,
+  推进校对代次,
 } = await import("./voice-draft-store")
 
 beforeEach(() => {
@@ -188,6 +190,30 @@ describe("响应式读取（Solid signal）", () => {
     expect(读到).toEqual([undefined, "甲", "乙", undefined])
 
     dispose()
+  })
+})
+
+describe("[FR-011][FR-016] 按路径校对代次（跨控制器实例共享）", () => {
+  test("[FR-011][FR-016] 未推进路径代次为 0；推进后单调递增且按路径隔离", () => {
+    expect(取校对代次("a.md")).toBe(0)
+    const a1 = 推进校对代次("a.md")
+    expect(a1).toBeGreaterThan(0)
+    expect(取校对代次("a.md")).toBe(a1)
+    expect(取校对代次("b.md")).toBe(0)
+
+    const b1 = 推进校对代次("b.md")
+    expect(b1).not.toBe(a1)
+    const a2 = 推进校对代次("a.md")
+    expect(a2).toBeGreaterThan(a1)
+    expect(取校对代次("b.md")).toBe(b1)
+  })
+
+  test("[FR-011][FR-016] 清空全部语音草稿清掉按路径代次，且旧代次不会与新代次碰撞", () => {
+    const 旧 = 推进校对代次("a.md")
+    清空全部语音草稿()
+    expect(取校对代次("a.md")).toBe(0)
+    const 新 = 推进校对代次("a.md")
+    expect(新).not.toBe(旧)
   })
 })
 

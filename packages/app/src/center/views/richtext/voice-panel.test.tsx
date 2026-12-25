@@ -99,6 +99,7 @@ interface 假控制器调用 {
   cancelRecording: number
   userEditedText: string[]
   setComposing: boolean[]
+  composing: boolean
   clear: number
   cancelForLifecycle: number
   dispose: number
@@ -112,6 +113,7 @@ interface 假控制器 {
   setElapsed(ms: number): void
   setPreview(stable: string, volatile: string): void
   setBlocked(blocked: boolean): void
+  setPendingFinal(pending: boolean): void
 }
 
 function 建假控制器(选项: { 插入结果?: boolean } = {}): 假控制器 {
@@ -119,17 +121,26 @@ function 建假控制器(选项: { 插入结果?: boolean } = {}): 假控制器 
   const [耗时, 写耗时] = createSignal(0)
   const [预览, 写预览] = createSignal({ stable: "", volatile: "" })
   const [占用, 写占用] = createSignal(false)
+  const [组合中, 写组合中] = createSignal(false)
+  const [待定稿, 写待定稿] = createSignal(false)
   const calls: 假控制器调用 = {
     toggleRecording: 0,
     cancelRecording: 0,
     userEditedText: [],
     setComposing: [],
+    composing: false,
     clear: 0,
     cancelForLifecycle: 0,
     dispose: 0,
     insert: 0,
   }
   const 插入结果 = 选项.插入结果 ?? true
+
+  const 忙碌 = (phase: VoicePhase) =>
+    phase === "requesting_permission" ||
+    phase === "connecting" ||
+    phase === "recording" ||
+    phase === "finalizing"
 
   const controller: 文档语音控制器 = {
     state: () => 状态(),
@@ -153,6 +164,16 @@ function 建假控制器(选项: { 插入结果?: boolean } = {}): 假控制器 
     },
     setComposing(composing) {
       calls.setComposing.push(composing)
+      calls.composing = composing
+      写组合中(composing)
+    },
+    composing: () => 组合中(),
+    canInsert: () => {
+      if (忙碌(状态().phase)) return false
+      if ((取语音草稿(路径)?.text ?? "") === "") return false
+      if (组合中()) return false
+      if (待定稿()) return false
+      return true
     },
     clear() {
       calls.clear++
@@ -180,6 +201,7 @@ function 建假控制器(选项: { 插入结果?: boolean } = {}): 假控制器 
     setElapsed: 写耗时,
     setPreview: (stable, volatile) => 写预览({ stable, volatile }),
     setBlocked: 写占用,
+    setPendingFinal: 写待定稿,
   }
 }
 
@@ -634,6 +656,35 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     expect(框.value).toBe("人工改过")
   })
 
+  test("[FR-006] compositionend 先把提交文本同步进草稿再结束组合（不基于旧中间态 flush）", async () => {
+    await 准备中文()
+    准备草稿("ni")
+    const { 宿主, 假 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 顺序: string[] = []
+    const 原编辑 = 假.controller.userEditedText
+    const 原组合 = 假.controller.setComposing
+    假.controller.userEditedText = (text) => {
+      顺序.push(`edit:${text}`)
+      原编辑(text)
+    }
+    假.controller.setComposing = (composing) => {
+      顺序.push(`compose:${composing}`)
+      原组合(composing)
+    }
+
+    const 框 = 取语音框(宿主)
+    框.dispatchEvent(new Event("compositionstart", { bubbles: true }))
+    框.value = "你"
+    框.dispatchEvent(new Event("compositionend", { bubbles: true }))
+    await 歇两拍()
+
+    expect(顺序).toEqual(["compose:true", "edit:你", "compose:false"])
+    expect(取语音草稿(路径)?.text).toBe("你")
+  })
+
   test("[FR-004] 清空按钮调用 controller.clear 且面板保持展开", async () => {
     await 准备中文()
     准备草稿("要清掉的")
@@ -704,6 +755,47 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     }
     expect(取语音框(宿主).disabled).toBe(false)
     expect(取按钮(宿主, "document-voice-clear").disabled).toBe(false)
+  })
+
+  test("[FR-015] 输入法组合中或待定稿未冲刷：插入按钮禁用，程序化点击也不调用 insert、不丢草稿", async () => {
+    await 准备中文()
+    准备草稿("已识别")
+    const { 宿主, 假 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 插入 = () => 取按钮(宿主, "document-voice-insert")
+    const 框 = 取语音框(宿主)
+    expect(插入().disabled).toBe(false)
+
+    // compositionstart ⇒ composing=true ⇒ 禁用；即使绕过 disabled 也不得 insert。
+    框.dispatchEvent(new Event("compositionstart", { bubbles: true }))
+    await 歇两拍()
+    expect(假.controller.composing()).toBe(true)
+    expect(插入().disabled).toBe(true)
+    插入().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 歇两拍()
+    expect(假.calls.insert).toBe(0)
+    expect(取语音草稿(路径)?.text).toBe("已识别")
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+
+    // compositionend 但仍有待定稿 ⇒ 仍禁用。
+    假.setPendingFinal(true)
+    框.dispatchEvent(new Event("compositionend", { bubbles: true }))
+    await 歇两拍()
+    expect(假.controller.composing()).toBe(false)
+    expect(插入().disabled).toBe(true)
+    插入().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 歇两拍()
+    expect(假.calls.insert).toBe(0)
+
+    // 待定稿冲刷完 ⇒ 恢复可用，点击才走 controller.insert()。
+    假.setPendingFinal(false)
+    await 歇两拍()
+    expect(插入().disabled).toBe(false)
+    插入().click()
+    await 歇两拍()
+    expect(假.calls.insert).toBe(1)
   })
 
   test("[FR-015] 插入统一走 controller.insert()：成功清草稿并收起面板，入口回无草稿文案", async () => {
@@ -899,6 +991,53 @@ describe("[FR-008] 高度与字号", () => {
     放大().click()
     await 歇两拍()
     expect(语音框字号()).toBe(语音框最大字号)
+  })
+
+  test("[FR-008] 视口缩小 50vh 钳低实测高度不覆盖偏好；真实用户高度变化仍写回", async () => {
+    await 准备中文()
+    const 原视口高 = window.innerHeight
+    const 原RO = globalThis.ResizeObserver
+    假ResizeObserver.实例们 = []
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试替身；happy-dom 的真实 ResizeObserver 不触发回调
+    globalThis.ResizeObserver = 假ResizeObserver as unknown as typeof ResizeObserver
+    try {
+      // 先在 800px 视口下把偏好设到 300（上限 400）。
+      window.innerHeight = 800
+      设语音框高度(300)
+      expect(语音框高度()).toBe(300)
+
+      准备草稿("视口钳制")
+      const { 宿主, 卸载 } = 挂面板()
+      取按钮(宿主, "document-voice-entry").click()
+      await 歇两拍()
+      const 观察器 = 假ResizeObserver.实例们[0]
+
+      // 视口缩到 400px ⇒ 50vh 上限 200；CSS max-h 把实际高度钳到 200。
+      window.innerHeight = 400
+      观察器.触发(200)
+      await 歇两拍()
+      // 视口引起的钳制不得写回偏好：偏好仍是 300，重挂后仍用 300。
+      expect(语音框高度()).toBe(300)
+      expect(取语音框(宿主).style.height).toBe("300px")
+
+      // 用户真实拖动到 180（低于当前视口上限，不是被钳出来的）⇒ 正常写回。
+      观察器.触发(180)
+      await 歇两拍()
+      expect(语音框高度()).toBe(180)
+      expect(取语音框(宿主).style.height).toBe("180px")
+
+      // 视口恢复：偏好 180 保持，不再被视口事件覆盖。
+      window.innerHeight = 800
+      观察器.触发(180)
+      await 歇两拍()
+      expect(语音框高度()).toBe(180)
+
+      卸载()
+      await 歇两拍()
+    } finally {
+      window.innerHeight = 原视口高
+      globalThis.ResizeObserver = 原RO
+    }
   })
 
   test("[FR-008] 拖动高度经 ResizeObserver 写回偏好：忽略零/同值，重挂保留，收起/卸载断开观察器", async () => {

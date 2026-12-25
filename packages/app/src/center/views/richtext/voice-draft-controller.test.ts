@@ -107,6 +107,8 @@ interface 假草稿存储 {
 /** 按 T005 契约语义建的假 store：空文本 + idle 删除；校对 setter 对缺失路径无操作。 */
 function 建假草稿存储(): 假草稿存储 {
   const map = new Map<string, VoiceDraft>()
+  const tokens = new Map<string, number>()
+  let tokenSeq = 0
   const store: 文档语音草稿存储 = {
     get: (path) => map.get(path),
     setText(path, text) {
@@ -125,6 +127,14 @@ function 建假草稿存储(): 假草稿存储 {
     },
     clear(path) {
       map.delete(path)
+    },
+    proofreadToken(path) {
+      return tokens.get(path) ?? 0
+    },
+    bumpProofreadToken(path) {
+      const 新 = ++tokenSeq
+      tokens.set(path, 新)
+      return 新
     },
   }
   return { map, store }
@@ -1331,6 +1341,97 @@ describe("校对结果与竞态 [FR-011]", () => {
   })
 })
 
+describe("同路径分屏：共享 store 的校对代次 [FR-011][FR-016]", () => {
+  test("[FR-011][FR-016] A 在途校对期间 B 开始录音/编辑/清空：A 的旧回包不得覆盖或改状态", async () => {
+    const 情形们 = [
+      {
+        名称: "B 开始录音",
+        动作: (B: ReturnType<typeof 创建文档语音控制器>) => {
+          B.toggleRecording()
+        },
+        断言: (B: ReturnType<typeof 创建文档语音控制器>, 协调器: ReturnType<typeof 建假协调器>) => {
+          expect(B.state().phase).toBe("requesting_permission")
+          expect(协调器.owner()).toMatch(/^document:docs\/note\.md#/)
+        },
+        文本: "原稿",
+        状态: "idle" as const,
+      },
+      {
+        名称: "B 编辑",
+        动作: (B: ReturnType<typeof 创建文档语音控制器>) => {
+          B.userEditedText("B 改写")
+        },
+        断言: (B: ReturnType<typeof 创建文档语音控制器>, 协调器: ReturnType<typeof 建假协调器>) => {
+          expect(B.state().phase).toBe("idle")
+          expect(协调器.owner()).toBe(undefined)
+        },
+        文本: "B 改写",
+        状态: "idle" as const,
+      },
+      {
+        名称: "B 清空",
+        动作: (B: ReturnType<typeof 创建文档语音控制器>) => {
+          B.clear()
+        },
+        断言: (B: ReturnType<typeof 创建文档语音控制器>, 协调器: ReturnType<typeof 建假协调器>) => {
+          expect(B.state().phase).toBe("idle")
+          expect(协调器.owner()).toBe(undefined)
+        },
+        文本: undefined,
+        状态: undefined,
+      },
+    ] as const
+
+    for (const 情形 of 情形们) {
+      // 真实共享 store（不注入替身）+ 同一协调器，模拟同路径分屏的两个控制器实例。
+      清空全部语音草稿()
+      设语音草稿文本(路径, "原稿")
+      const api = 建假校对接口()
+      const 协调器 = 建假协调器()
+      const 选区 = 建假选区视图()
+      const 造 = (ownerId: string) => {
+        let 语音: 假语音控制器 | undefined
+        const controller = 创建文档语音控制器({
+          path: 路径,
+          ownerId,
+          coordinator: 协调器.coordinator,
+          createVoiceController(deps) {
+            语音 = 建假语音控制器(deps)
+            return 语音
+          },
+          proofreadApi: api.api,
+          currentModel: () => 测试模型,
+          toast: () => {},
+          applyInsert: () => true,
+          draftView: 选区.view,
+        })
+        if (!语音) throw new Error("假 controller 未被创建")
+        return { controller, voice: 语音 }
+      }
+      const A = 造(`document:${路径}#A`)
+      const B = 造(`document:${路径}#B`)
+
+      // A 自然收尾触发校对（请求挂起），B 与 A 共享 store，但 B 实例有自己的 proofreadGen。
+      A.controller.toggleRecording()
+      A.voice.enterPhase("recording")
+      A.voice.enterPhase("finalizing")
+      A.voice.enterPhase("idle")
+      await 冲刷微任务()
+      expect(api.requests.length, 情形.名称).toBe(1)
+      expect(取语音草稿(路径)?.proofread.status, 情形.名称).toBe("checking")
+
+      情形.动作(B.controller)
+      情形.断言(B.controller, 协调器)
+
+      api.resolve(0, { kind: "ok", text: "A 的旧校对稿", corrected: true })
+      await 冲刷微任务()
+
+      expect(取语音草稿(路径)?.text, 情形.名称).toBe(情形.文本)
+      expect(取语音草稿(路径)?.proofread.status, 情形.名称).toBe(情形.状态)
+    }
+  })
+})
+
 describe("插入正文 [FR-015][FR-019]", () => {
   test("[FR-015] 插入成功：调用 applyInsert(当前全文)、清空草稿并返回 true", () => {
     const env = 建环境()
@@ -1481,7 +1582,28 @@ describe("插入正文 [FR-015][FR-019]", () => {
     expect(env.toast).toEqual(["voice.error.insertFailed"])
   })
 
-  test("[FR-015] IME 组合中自然收尾后插入成功：丢弃待定稿、重置组合态，compositionend 不复活草稿/不发起校对", async () => {
+  test("[FR-015] 输入法组合中（即使无待定稿）禁止插入：canInsert 为 false、insert 拒绝且不丢草稿", () => {
+    const env = 建环境()
+    env.store.map.set(路径, { text: "已识别", proofread: { status: "idle" } })
+    expect(env.controller.composing()).toBe(false)
+    expect(env.controller.canInsert()).toBe(true)
+
+    env.controller.setComposing(true)
+    expect(env.controller.composing()).toBe(true)
+    expect(env.controller.canInsert()).toBe(false)
+    expect(env.controller.insert()).toBe(false)
+    expect(env.inserted).toEqual([])
+    expect(env.toast).toEqual([])
+    expect(env.store.map.get(路径)).toEqual({ text: "已识别", proofread: { status: "idle" } })
+
+    env.controller.setComposing(false)
+    expect(env.controller.composing()).toBe(false)
+    expect(env.controller.canInsert()).toBe(true)
+    expect(env.controller.insert()).toBe(true)
+    expect(env.inserted).toEqual(["已识别"])
+  })
+
+  test("[FR-015] IME 组合中自然收尾：拒绝插入、不丢待定稿；compositionend 冲刷后校对全文，随后插入使用完整文本", async () => {
     const api = 建假校对接口()
     const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
     env.store.map.set(路径, { text: "已识别", proofread: { status: "idle" } })
@@ -1492,23 +1614,34 @@ describe("插入正文 [FR-015][FR-019]", () => {
     env.voice.enterPhase("finalizing")
     env.voice.enterPhase("idle")
 
-    expect(env.controller.insert()).toBe(true)
-    expect(env.inserted).toEqual(["已识别"])
-    expect(env.store.map.get(路径)).toBe(undefined)
+    // 组合中 + 待定稿：插入禁用，不得清空待定稿/触发 applyInsert/toast。
+    expect(env.controller.composing()).toBe(true)
+    expect(env.controller.canInsert()).toBe(false)
+    expect(env.controller.insert()).toBe(false)
+    expect(env.inserted).toEqual([])
+    expect(env.toast).toEqual([])
+    expect(env.store.map.get(路径)).toEqual({ text: "已识别", proofread: { status: "idle" } })
 
-    // 成功后组合态必须重置：后续 final 直接入草稿，不再被挂进待定稿队列。
-    env.voice.final("后续")
-    expect(env.store.map.get(路径)).toEqual({ text: "后续", proofread: { status: "idle" } })
-
+    // compositionend 冲刷待定稿并按全文发起校对。
     env.controller.setComposing(false)
     await 冲刷微任务()
+    expect(env.store.map.get(路径)?.text).toBe("已识别待定稿")
+    expect(api.requests.map((r) => r.text)).toEqual(["已识别待定稿"])
+    expect(env.store.map.get(路径)?.proofread.status).toBe("checking")
+    expect(env.controller.canInsert()).toBe(true)
 
-    expect(env.store.map.get(路径)).toEqual({ text: "后续", proofread: { status: "idle" } })
-    expect(api.requests).toEqual([])
+    // 冲刷后插入：使用完整文本（已识别+待定稿），并作废在途校对。
+    expect(env.controller.insert()).toBe(true)
+    expect(env.inserted).toEqual(["已识别待定稿"])
+    expect(env.store.map.get(路径)).toBe(undefined)
     expect(env.toast).toEqual([])
+
+    api.resolve(0, { kind: "ok", text: "旧校对稿", corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toBe(undefined)
   })
 
-  test("[FR-015][FR-019] IME 组合中自然收尾后插入失败：丢弃待定稿与待校对，compositionend 不复活草稿/不发起校对", async () => {
+  test("[FR-015][FR-019] IME 组合中自然收尾后冲刷再插入失败：不丢待定稿，applyInsert 拿到完整文本并提示失败", async () => {
     const api = 建假校对接口()
     const env = 建环境({
       proofreadApi: api.api,
@@ -1523,18 +1656,28 @@ describe("插入正文 [FR-015][FR-019]", () => {
     env.voice.enterPhase("finalizing")
     env.voice.enterPhase("idle")
 
+    // 组合中插入被拒：不调用 applyInsert、不 toast、不丢待定稿。
     expect(env.controller.insert()).toBe(false)
+    expect(env.inserted).toEqual([])
+    expect(env.toast).toEqual([])
     expect(env.store.map.get(路径)).toEqual({ text: "已识别", proofread: { status: "idle" } })
+
+    env.controller.setComposing(false)
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)?.text).toBe("已识别待定稿")
+    expect(api.requests.map((r) => r.text)).toEqual(["已识别待定稿"])
+
+    expect(env.controller.insert()).toBe(false)
+    expect(env.inserted).toEqual(["已识别待定稿"])
+    expect(env.store.map.get(路径)).toEqual({ text: "已识别待定稿", proofread: { status: "idle" } })
     expect(env.toast).toEqual(["voice.error.insertFailed"])
 
-    env.controller.setComposing(false)
+    api.resolve(0, { kind: "ok", text: "旧校对稿", corrected: true })
     await 冲刷微任务()
-
-    expect(env.store.map.get(路径)).toEqual({ text: "已识别", proofread: { status: "idle" } })
-    expect(api.requests).toEqual([])
+    expect(env.store.map.get(路径)).toEqual({ text: "已识别待定稿", proofread: { status: "idle" } })
   })
 
-  test("[FR-015] IME 组合中录音失败后插入成功：丢弃待定稿、重置组合态，不复活草稿", async () => {
+  test("[FR-015] IME 组合中录音失败：拒绝插入、不丢待定稿；compositionend 冲刷后不校对，随后可插入完整文本", async () => {
     const api = 建假校对接口()
     const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
     env.store.map.set(路径, { text: "已识别", proofread: { status: "idle" } })
@@ -1544,22 +1687,24 @@ describe("插入正文 [FR-015][FR-019]", () => {
     env.voice.final("待定稿")
     env.voice.fail("voice.error.network")
 
-    expect(env.controller.insert()).toBe(true)
-    expect(env.inserted).toEqual(["已识别"])
-    expect(env.store.map.get(路径)).toBe(undefined)
-
-    env.voice.final("后续")
-    expect(env.store.map.get(路径)).toEqual({ text: "后续", proofread: { status: "idle" } })
+    expect(env.controller.canInsert()).toBe(false)
+    expect(env.controller.insert()).toBe(false)
+    expect(env.inserted).toEqual([])
+    expect(env.store.map.get(路径)).toEqual({ text: "已识别", proofread: { status: "idle" } })
+    expect(env.toast).toEqual(["voice.error.network"])
 
     env.controller.setComposing(false)
     await 冲刷微任务()
-
-    expect(env.store.map.get(路径)).toEqual({ text: "后续", proofread: { status: "idle" } })
+    expect(env.store.map.get(路径)).toEqual({ text: "已识别待定稿", proofread: { status: "idle" } })
     expect(api.requests).toEqual([])
-    expect(env.toast).toEqual(["voice.error.network"])
+    expect(env.controller.canInsert()).toBe(true)
+
+    expect(env.controller.insert()).toBe(true)
+    expect(env.inserted).toEqual(["已识别待定稿"])
+    expect(env.store.map.get(路径)).toBe(undefined)
   })
 
-  test("[FR-015][FR-019] IME 组合中录音失败后插入失败：丢弃待定稿，compositionend 不复活草稿", async () => {
+  test("[FR-015][FR-019] IME 组合中录音失败后冲刷再插入失败：保全待定稿、applyInsert 拿到完整文本并 toast", async () => {
     const api = 建假校对接口()
     const env = 建环境({
       proofreadApi: api.api,
@@ -1574,13 +1719,18 @@ describe("插入正文 [FR-015][FR-019]", () => {
     env.voice.fail("voice.error.network")
 
     expect(env.controller.insert()).toBe(false)
+    expect(env.inserted).toEqual([])
     expect(env.store.map.get(路径)).toEqual({ text: "已识别", proofread: { status: "idle" } })
-    expect(env.toast).toEqual(["voice.error.network", "voice.error.insertFailed"])
+    expect(env.toast).toEqual(["voice.error.network"])
 
     env.controller.setComposing(false)
     await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: "已识别待定稿", proofread: { status: "idle" } })
 
-    expect(env.store.map.get(路径)).toEqual({ text: "已识别", proofread: { status: "idle" } })
+    expect(env.controller.insert()).toBe(false)
+    expect(env.inserted).toEqual(["已识别待定稿"])
+    expect(env.store.map.get(路径)).toEqual({ text: "已识别待定稿", proofread: { status: "idle" } })
+    expect(env.toast).toEqual(["voice.error.network", "voice.error.insertFailed"])
     expect(api.requests).toEqual([])
   })
 })

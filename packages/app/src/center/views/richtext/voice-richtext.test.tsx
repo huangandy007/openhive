@@ -8,8 +8,8 @@ import { PlatformProvider, type Platform } from "@/context/platform"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { ToastRegion } from "@/utils/toast"
 import { createVoiceCaptureCoordinator } from "@/voice/capture-coordinator"
-import type { VoiceRuntimeDeps } from "@/voice/support"
-import { 取草稿, 清空草稿, 记盘上版本, 设自动保存参数 } from "../richtext/draft-store"
+import { isVoiceSupported, type VoiceRuntimeDeps } from "@/voice/support"
+import { 取草稿, 清空草稿, 改草稿, 记盘上版本, 设自动保存参数 } from "../richtext/draft-store"
 import { 创建RichtextView, RichtextView, type RichtextVoiceOptions } from "../richtext-view"
 import { 取语音草稿, 清空全部语音草稿, 设语音草稿校对, 设语音草稿文本 } from "./voice-draft-store"
 import { 重置语音面板偏好仅测试 } from "./voice-panel-prefs"
@@ -253,6 +253,44 @@ function 挂起运行时(): { runtime: VoiceRuntimeDeps; 捕获次数: () => num
   }
 }
 
+function 还原属性(目标: object, 键: string, 原: PropertyDescriptor | undefined) {
+  if (原 === undefined) Reflect.deleteProperty(目标, 键)
+  else Object.defineProperty(目标, 键, 原)
+}
+
+/**
+ * 临时把 happy-dom 补成「浏览器语音三能力齐全」的环境（FR-002 身份闸覆盖）。
+ *
+ * 原来默认闸测试跑在缺 getUserMedia/AudioContext 的 happy-dom 里 ⇒ 即使删掉
+ * `features.voice === true` 那段身份判断，测试仍然绿（能力闸替身份闸背了黑锅）。
+ * 这里补齐三能力并断言 `isVoiceSupported()` 为真，再把身份开关切成关闭/缺失看入口是否消失。
+ * 返回还原函数（`finally` 必调）。
+ */
+function 装浏览器语音能力(): () => void {
+  const 原媒体 = Object.getOwnPropertyDescriptor(navigator, "mediaDevices")
+  const 原WS = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")
+  const 原AC = Object.getOwnPropertyDescriptor(globalThis, "AudioContext")
+  const 假媒体 = {
+    getUserMedia: async () => {
+      throw new Error("默认闸用例不该申请麦克风")
+    },
+  }
+  class 假WebSocket {}
+  class 假AudioContext {
+    get audioWorklet() {
+      return { addModule: async () => {} }
+    }
+  }
+  Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: 假媒体 })
+  Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: 假WebSocket })
+  Object.defineProperty(globalThis, "AudioContext", { configurable: true, value: 假AudioContext })
+  return () => {
+    还原属性(navigator, "mediaDevices", 原媒体)
+    还原属性(globalThis, "WebSocket", 原WS)
+    还原属性(globalThis, "AudioContext", 原AC)
+  }
+}
+
 describe("[FR-001] 语音入口仅在 .md/.txt 编辑态渲染", () => {
   test("[FR-001] .md 与 .txt 进入编辑态后显示入口，位于工具栏下方、正文上方", async () => {
     await loadLocaleDict("zh")
@@ -379,6 +417,100 @@ describe("[FR-002] 语音不可用时不渲染入口/面板", () => {
     expect(宿主.querySelector("[data-slot='richtext-editor']") !== null).toBe(true)
     expect(有(宿主, "document-voice-entry")).toBe(false)
     expect(有(宿主, "document-voice-panel")).toBe(false)
+  })
+
+  test("[FR-002] 身份闸：浏览器语音能力齐备且 features.voice=true ⇒ 编辑态显示入口", async () => {
+    await loadLocaleDict("zh")
+    const 还原 = 装浏览器语音能力()
+    try {
+      // 前置：证明环境确实是「浏览器能力齐全」，入口是否出现只取决于身份开关。
+      expect(isVoiceSupported()).toBe(true)
+      const 会话: AuthSession = {
+        identity: {
+          id: "u1",
+          policeNo: "000001",
+          name: "测试民警",
+          isAdmin: false,
+          mustChangePw: false,
+          governance: [],
+          features: { voice: true },
+        },
+        signOut: async () => {},
+      }
+      const View = 创建RichtextView()
+      const { 宿主 } = 挂(
+        () => (
+          <View
+            path="/p/纪要.md"
+            load={async () => ({ type: "text", content: "正文" })}
+            save={async (_p, content) => ({ ok: true, base: content })}
+          />
+        ),
+        "zh",
+        会话,
+      )
+      await 落定()
+      const 编辑 = 宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
+      expect(编辑 !== null).toBe(true)
+      编辑?.click()
+      await 落定()
+
+      expect(宿主.querySelector("[data-slot='richtext-editor']") !== null).toBe(true)
+      expect(有(宿主, "document-voice-entry")).toBe(true)
+      expect(有(宿主, "document-voice-panel")).toBe(false)
+    } finally {
+      还原()
+    }
+  })
+
+  test("[FR-002] 身份闸：浏览器语音能力齐备但 features.voice=false / 缺失 ⇒ 不渲染入口/面板", async () => {
+    await loadLocaleDict("zh")
+    const 还原 = 装浏览器语音能力()
+    try {
+      expect(isVoiceSupported()).toBe(true)
+      const 开关们: Array<{ 名称: string; features?: { voice?: boolean } }> = [
+        { 名称: "voice=false", features: { voice: false } },
+        { 名称: "features 为空对象", features: {} },
+        { 名称: "features 缺失", features: undefined },
+      ]
+      for (const { 名称, features } of 开关们) {
+        const 会话: AuthSession = {
+          identity: {
+            id: "u1",
+            policeNo: "000001",
+            name: "测试民警",
+            isAdmin: false,
+            mustChangePw: false,
+            governance: [],
+            ...(features === undefined ? {} : { features }),
+          },
+          signOut: async () => {},
+        }
+        const View = 创建RichtextView()
+        const { 宿主 } = 挂(
+          () => (
+            <View
+              path={`/p/${名称}.md`}
+              load={async () => ({ type: "text", content: "正文" })}
+              save={async (_p, content) => ({ ok: true, base: content })}
+            />
+          ),
+          "zh",
+          会话,
+        )
+        await 落定()
+        const 编辑 = 宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
+        expect(编辑 !== null, 名称).toBe(true)
+        编辑?.click()
+        await 落定()
+
+        expect(宿主.querySelector("[data-slot='richtext-editor']") !== null, 名称).toBe(true)
+        expect(有(宿主, "document-voice-entry"), 名称).toBe(false)
+        expect(有(宿主, "document-voice-panel"), 名称).toBe(false)
+      }
+    } finally {
+      还原()
+    }
   })
 
   test("[FR-002] 只注入 coordinator 未注入 available 且无身份时，仍走默认身份闸（无入口/面板）", async () => {
@@ -666,14 +798,15 @@ describe("[FR-013] 插入位置与选区记忆", () => {
     expect(编辑框.selectionEnd).toBe(3)
   })
 
-  test("[FR-013] 未手动定位光标（焦点移走）：插入到正文末尾", async () => {
+  test("[FR-013] 初始选区在末尾且未手动移动光标（失焦后）：插入到正文末尾", async () => {
     await loadLocaleDict("zh")
     const 路径 = "/p/末尾.md"
     const 视图 = 挂可编辑文档({ 路径, 正文: "甲乙丙" })
     await 视图.进入编辑()
 
     const 编辑框 = 取编辑框(视图.宿主)
-    // 进入编辑后焦点在正文（初始选区在末尾）；不手动定位，直接把焦点移走。
+    // 注意：从预览进入编辑时 draft-store 已把初始选区放在正文末尾；本用例不是「从未定位」，
+    // 只是不手动移动光标。真正的「从未定位（无初始选区/无记忆）」见下一条。
     编辑框.blur()
     expect(document.activeElement === 编辑框).toBe(false)
 
@@ -687,6 +820,47 @@ describe("[FR-013] 插入位置与选区记忆", () => {
     expect(编辑框.value).toBe("甲乙丙语音")
     expect(编辑框.selectionStart).toBe(5)
     expect(编辑框.selectionEnd).toBe(5)
+  })
+
+  test("[FR-013] 从未定位过光标（无初始末尾选区、无 select/input/blur 记忆）：插入到正文末尾", async () => {
+    await loadLocaleDict("zh")
+    const 路径 = "/p/从未定位.md"
+    const 原聚焦 = HTMLTextAreaElement.prototype.focus
+    // 焦点不落到正文、且在捕获阶段拦掉 select/input/blur：视图本地 `上次选区` 永远不写入。
+    HTMLTextAreaElement.prototype.focus = function () {}
+    const 拦事件 = (事件: Event) => {
+      if (事件.type === "select" || 事件.type === "input" || 事件.type === "blur") 事件.stopImmediatePropagation()
+    }
+    for (const 类型 of ["select", "input", "blur"] as const) document.addEventListener(类型, 拦事件, true)
+    try {
+      const 视图 = 挂可编辑文档({ 路径, 正文: "甲乙丙" })
+      // 等预览态读盘建出草稿，再把草稿选区改成开头：证明「不落到 begin 而是 end」不靠末尾初始选区。
+      await 落定()
+      改草稿(路径, "甲乙丙", { start: 0, end: 0 })
+      const 编辑 = 视图.宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
+      expect(编辑 !== null).toBe(true)
+      编辑!.click()
+      await 落定()
+
+      const 编辑框 = 取编辑框(视图.宿主)
+      expect(document.activeElement === 编辑框).toBe(false)
+      expect(编辑框.selectionStart).toBe(0)
+      expect(编辑框.selectionEnd).toBe(0)
+
+      设语音草稿文本(路径, "语音")
+      await 落定()
+      await 展开语音面板(视图.宿主)
+
+      取插入按钮(视图.宿主).click()
+      await 落定()
+
+      expect(编辑框.value).toBe("甲乙丙语音")
+      expect(编辑框.selectionStart).toBe(5)
+      expect(编辑框.selectionEnd).toBe(5)
+    } finally {
+      HTMLTextAreaElement.prototype.focus = 原聚焦
+      for (const 类型 of ["select", "input", "blur"] as const) document.removeEventListener(类型, 拦事件, true)
+    }
   })
 
   test("[FR-013] 工具栏落结论后的选区被记为上次选区：焦点移到插入按钮仍在结论选区插入", async () => {
@@ -793,6 +967,32 @@ describe("[FR-014] 改草稿 / 自动保存 / 冲突 / 选区", () => {
     await 等到(() => 取草稿(路径)?.status === "clean")
     expect(取草稿(路径)?.content).toBe("开头中间")
     expect(取语音草稿(路径)).toBe(undefined)
+  })
+
+  test("[FR-014] .txt 文档语音插入后走自动保存：写口收到 .txt 新正文与原底本", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 10 })
+    const 路径 = "/p/摘录.txt"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "摘录第一行\n摘录第二行" })
+    await 视图.进入编辑()
+
+    const 编辑框 = 取编辑框(视图.宿主)
+    选中正文(编辑框, 8, 8)
+    设语音草稿文本(路径, "语音补充")
+    await 落定()
+    await 展开语音面板(视图.宿主)
+
+    expect(取插入按钮(视图.宿主).disabled).toBe(false)
+    取插入按钮(视图.宿主).click()
+    await 落定()
+
+    expect(编辑框.value).toBe("摘录第一行\n摘录语音补充第二行")
+    expect(取语音草稿(路径)).toBe(undefined)
+    await 等到(() => 视图.交出去的.length === 1)
+    expect(视图.交出去的).toEqual([
+      { path: 路径, content: "摘录第一行\n摘录语音补充第二行", base: "摘录第一行\n摘录第二行" },
+    ])
+    await 等到(() => 取草稿(路径)?.status === "clean")
   })
 
   test("[FR-014] 程序化写入不派发 select/input 时仍经改草稿落库并排自动保存", async () => {

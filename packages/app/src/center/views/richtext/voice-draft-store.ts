@@ -18,6 +18,32 @@ export interface VoiceDraft {
 
 const [表, set表] = createSignal<ReadonlyMap<string, VoiceDraft>>(new Map())
 
+/**
+ * 按路径的校对代次（030 复审修复 · FR-011/FR-016）。
+ *
+ * 同一路径可能同时挂多个文档语音面板（分屏，见 `DocumentVoice` 的实例 owner 编号）；
+ * 校对代次必须是**共享 store 的按路径状态**，不能只活在某个控制器实例里——否则 A 的在途
+ * 校对回包会覆盖 B 把草稿改回同一文本后的新内容（B 的修改没有让 A 的实例代次变化）。
+ * 任何控制器对同一路径的编辑/清空/重录/取消/生命周期/插入都推进这个代次。
+ *
+ * 计数单调递增、永不回退；`清空全部语音草稿` 只清按路径映射，不回拨计数器，避免旧令牌
+ * 与新令牌碰撞。
+ */
+const 校对代次表 = new Map<string, number>()
+let 校对代次计数 = 0
+
+/** 读取某路径当前校对代次（未推进过为 0）。 */
+export function 取校对代次(path: string): number {
+  return 校对代次表.get(path) ?? 0
+}
+
+/** 推进某路径校对代次并返回新值；旧代次捕获的校对回包按此作废。 */
+export function 推进校对代次(path: string): number {
+  const 新 = ++校对代次计数
+  校对代次表.set(path, 新)
+  return 新
+}
+
 /** 读取某路径草稿；不存在返回 undefined。读取建立 Solid 响应式依赖。 */
 export function 取语音草稿(path: string): VoiceDraft | undefined {
   return 表().get(path)
@@ -61,6 +87,7 @@ export function 清空语音草稿(path: string): void {
 
 /** 清空全部路径（换项目/工作区卸载/测试隔离）。 */
 export function 清空全部语音草稿(): void {
+  校对代次表.clear()
   set表((旧表) => (旧表.size === 0 ? 旧表 : new Map()))
 }
 

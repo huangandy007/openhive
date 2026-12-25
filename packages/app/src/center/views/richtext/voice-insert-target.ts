@@ -44,14 +44,17 @@ export function 解析语音插入选区(输入: {
 /**
  * 在 textarea 的指定选区写入 text。
  * 优先 `document.execCommand("insertText", false, text)`（保留浏览器原生撤销栈）；
- * 不可用 / 返回 false / 抛错时回退 `setRangeText(text, start, end, "end")`。
+ * 不可用 / 返回 false / 抛错 / **返回 true 但值没变**时回退 `setRangeText(text, start, end, "end")`。
+ * 回退后同样校验值确实变成期望结果，否则返回 false（不谎报成功、不丢草稿）。
  * 成功后选区固定收在 `{ start: 有效start + text.length }`（happy-dom 的 `"end"` 落点与规范不符，
  * 且 execCommand 结果依赖环境，所以显式收口）。
  */
 export function 写入语音文本(框: HTMLTextAreaElement, text: string, 范围: 选区): boolean {
   if (text === "") return false
 
-  const { start, end } = 收拢选区(范围, 框.value.length)
+  const 原值 = 框.value
+  const { start, end } = 收拢选区(范围, 原值.length)
+  const 期望值 = 原值.slice(0, start) + text + 原值.slice(end)
   const 插入后 = start + text.length
 
   // execCommand 作用于当前焦点与选区，先对齐到目标范围。
@@ -61,17 +64,23 @@ export function 写入语音文本(框: HTMLTextAreaElement, text: string, 范�
   let 已写入 = false
   if (typeof document !== "undefined" && typeof document.execCommand === "function") {
     try {
-      已写入 = document.execCommand("insertText", false, text)
+      已写入 = document.execCommand("insertText", false, text) && 框.value === 期望值
     } catch {
       已写入 = false
     }
   }
 
   if (!已写入) {
-    框.setRangeText(text, start, end, "end")
+    try {
+      框.setRangeText(text, start, end, "end")
+    } catch {
+      return false
+    }
+    if (框.value !== 期望值) return false
     已写入 = true
   }
 
+  if (!已写入) return false
   框.setSelectionRange(插入后, 插入后)
-  return 已写入
+  return true
 }
