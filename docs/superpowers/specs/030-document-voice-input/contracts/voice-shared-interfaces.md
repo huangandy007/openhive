@@ -24,7 +24,7 @@ packages/app/src/voice/
 ├── voice-proofread-strip.tsx [移+适配] 可选 text / phase 支持 unavailable
 ├── voice-proofread-strip.test.tsx [移+增]
 ├── capture-coordinator.ts   [新]
-├── capture-coordinator.test.ts [新]
+├── capture-coordinator.test.tsx [新]
 ├── model-source.ts          [新]
 └── model-source.test.ts     [新]
 
@@ -87,28 +87,35 @@ export interface VoiceModelRef {
 }
 export type VoiceModelSource = () => VoiceModelRef | undefined
 
-/** 登记当前模型解析器；返回注销函数（仅注销自己登记的那一份）。 */
+/** 登记当前模型解析器；登记即预热（求值一次更新回退）；返回注销函数（仅注销自己登记的那一份）。 */
 export function registerVoiceModelSource(source: VoiceModelSource): () => void
+/** 重新预热当前登记来源的回退缓存（无活动登记时无操作）。 */
+export function prewarmVoiceModelSource(): void
+/** 生产安全重置：清空活动登记与回退缓存（换用户/换项目/工作区卸载）。 */
+export function 清空语音模型来源(): void
+/** 仅测试：清空登记与回退缓存（别名）。 */
+export function 重置语音模型来源仅测试(): void
 /**
  * 当前模型：有活动登记时实时求值并返回（解析器返回 undefined / 抛错 ⇒ undefined）；
- * 无活动登记时回退到最近一次成功解析的模型引用；从未成功解析 ⇒ undefined。
+ * 无活动登记时回退到最近一次成功解析的模型引用（含登记预热产生的值）；从未成功解析 ⇒ undefined。
  */
 export function currentVoiceModel(): VoiceModelRef | undefined
-/** 仅测试：清空登记与回退缓存（生产代码不得调用）。 */
-export function 重置语音模型来源仅测试(): void
 ```
 
-- `ai-session-slot.tsx` 的 `右栏主体`（`LocalProvider` 内）调用 `registerVoiceModelSource(现在认的模型)`；`onCleanup(unregister)`。
+- `ai-session-slot.tsx` 的 `右栏主体`（`LocalProvider` 内）用 `createEffect` 跟踪 `现在认的模型`：模型变化时注销旧登记并重新 `registerVoiceModelSource`（登记即预热）；组件 `onCleanup` 注销自己的登记。
 - 活动登记期间**不缓存单个返回值**：每次 `currentVoiceModel()` 实时调用 source，不复制 `local.model.current()` 规则。
 - 同时保留**最近一次成功解析**的模型引用作为注销后的回退：右栏折叠/卸载会注销登记，但文档语音自动校对
   仍需沿用用户刚选过的模型（FR-010）。
+  - 登记即预热；模型切换由 effect 重新登记/`prewarmVoiceModelSource()` 更新回退。
   - 只有成功解析出对象才更新回退；source 返回 undefined / 抛错按「当前无法解析」返回 undefined，
     **不回落旧缓存**，也**不擦除**已有合法回退。
   - 注销后不再调用已注销的 source（`currentVoiceModel()` 仅返回回退）；重复注销幂等。
   - 新登记的活动来源优先；其成功解析覆盖旧回退。新登记本身不清空旧回退（右栏短暂重挂尚未读取模型时，
-    折叠后的回退不应丢失）；若新来源从未解析成功而注销，回退仍是最近一次合法解析值。
+    折叠后的回退不应丢失）；若新来源从未解析成功而注销，回退仍是最近一次合法解析值（含登记预热值；
+    旧「从未读取即注销为 undefined」行为已改变）。
   - 从未成功解析过任何模型（如从未进入会话路由）：`currentVoiceModel()` 为 undefined，
     自动校对按 `unavailable` 处理（可接受口径）。
+- `workspace-entry.tsx` 的工作区卸载 `onCleanup` 与换项目 effect 在清空语音草稿同一拍调用 `清空语音模型来源()`，避免旧项目/旧用户模型串用。
 
 ## 5. `VoiceButton` 适配（右栏）
 
@@ -125,7 +132,7 @@ export interface VoiceButtonProps {
 ```
 
 - 默认（不传 `disabled/hint`）输出与 025 完全一致（`IconButtonV2`、`data-component="icon-button-v2"`、原 `aria-label`、`aria-pressed`）。
-- `disabled=true`：原生 `disabled` 属性；点击不触发 `onToggle`；`title={hint}`；传 `hint` 时 `aria-label` 为 `${基础标签}，${hint}`（包含提示文案，测试按包含断言）。
+- `disabled=true`：原生 `disabled` 属性；点击不触发 `onToggle`；`title={hint}`；传 `hint` 时 `aria-label` 为 `${基础标签}${分隔}${hint}`，中文 locale 用全角 `，`、其他 locale 用 `, `（包含提示文案，测试按包含/精确断言）。
 - 键盘激活仍由原生 `<button>` 负责，不新增 `keydown` 处理器。
 
 ## 6. `VoiceProofreadStrip` 适配
@@ -145,18 +152,18 @@ export interface VoiceProofreadStripProps {
 ## 7. 右栏 `SessionPanel` 接线契约
 
 - 新增可选 prop：`语音采集协调器?: VoiceCaptureCoordinator`（默认 `voiceCaptureCoordinator`）。
-- owner 固定 `"prompt"`。
+- owner 改为**每实例唯一** `prompt#<n>`（模块级计数单调递增）；`isBlocked` / `tryAcquire` / `release` 全部使用该唯一 owner。同页两个 `SessionPanel` 实例共享协调器时互斥；一方卸载只释放自己的锁，不得释放另一方的锁（dev 双挂载/多实例安全）。
 - 启动（仅当 `语音切换` 之前阶段为 `idle`，即真正开始新一轮录音）：
-  1. 若 `coordinator.isBlocked("prompt")` ⇒ 直接返回（不 toggle、不 getUserMedia）。
-  2. `if (!coordinator.tryAcquire("prompt")) return`。
+  1. 若 `coordinator.isBlocked(owner)` ⇒ 直接返回（不 toggle、不 getUserMedia）。
+  2. `if (!coordinator.tryAcquire(owner)) return`。
   3. 调用 `语音控制器.toggle()`。
 - 之前阶段为 `error` 时仍按 025 既有语义：`toggle()` 仅 dismiss 回 `idle`，**不申请**采集权、不发起权限请求；下一次从 `idle` 点击才走上面的启动分支。
 - 之前阶段为 `recording` / `finalizing` / `requesting_permission` / `connecting` 时保持 025 既有 toggle 语义，不重新 acquire。
 - 释放：
   - `语音取消()`、`onCleanup`、会话切换清理；
   - `同步语音状态` 观察到阶段为 `idle` 或 `error` 时（自然收尾 / 失败落点）；
-  - 所有释放均调用 `coordinator.release("prompt")`（非持有者时无操作）。
-- 被占用时：`VoiceButton` 传 `disabled={coordinator.isBlocked("prompt")}`、`hint={language.t("voice.capture.busy")}`；「开始」分支被 guard 拦截，确保不申请权限。
+  - 所有释放均调用 `coordinator.release(owner)`（仅当前 owner 匹配才释放；非持有者时无操作）。
+- 被占用时：`VoiceButton` 传 `disabled={coordinator.isBlocked(owner)}`、`hint={language.t("voice.capture.busy")}`；「开始」分支被 guard 拦截，确保不申请权限。
 - `voice.toggle` 命令不变，仍只转调 `语音切换()`。
 
 ## 8. i18n 契约

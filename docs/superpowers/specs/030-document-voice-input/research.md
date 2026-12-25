@@ -37,20 +37,20 @@
 ### D2. 单路采集协调器：共享、纯状态、可注入
 
 - **Decision**：新增 `packages/app/src/voice/capture-coordinator.ts`，接口 `activeOwner() / isBlocked(owner) / tryAcquire(owner) / release(owner)`；内部用一个 Solid signal 保证 UI 响应式；导出模块级单例 `voiceCaptureCoordinator` 与工厂 `createVoiceCaptureCoordinator()`（测试注入独立实例）。
-- **Owner 语义**：右栏 `"prompt"`；文档每个挂载实例唯一 `document:<path>#<实例序号>`（同一文档分屏两视图也不互相放行）。持有期从「发起录音（含 requesting_permission/connecting）」到「自然收尾、取消、出错、卸载」；**校对不持有**。
+- **Owner 语义**：右栏每实例唯一 `prompt#<n>`（模块级计数，同页多实例互斥且卸载只释放自己的锁）；文档每个挂载实例唯一 `document:<path>#<实例序号>`（同一文档分屏两视图也不互相放行）。持有期从「发起录音（含 requesting_permission/connecting）」到「自然收尾、取消、出错、卸载」；**校对不持有**。
 - **Rationale**：设计 §4.7 与澄清 Q1/Q4 要求右栏与文档互斥且纳入 MVP；纯状态协调器不碰音频资源，便于单测；用 signal 让被阻止方的按钮/入口自动禁用与恢复。
 - **Alternatives considered**：在 `VoiceController` 内部直接加全局锁 —— 会污染 025 通用控制器且无法区分入口；用 DOM 事件总线 —— 无类型且难测。
 
 ### D3. 右栏兼容：只加协调，不改既有语音行为
 
-- **Decision**：`SessionPanel` 增加可选 `语音采集协调器` prop（默认共享单例）；仅在「之前阶段为 `idle`」真正开始新一轮录音前 `tryAcquire("prompt")`，失败直接返回（不调 `toggle()`、不申请权限）；之前为 `error` 时仍按 025 既有语义只 dismiss、不申请采集权；自然收尾/取消/错误/卸载时 `release("prompt")`。`VoiceButton` 增加可选 `disabled/hint`；被文档占用时 `disabled`、`title` 与 `aria-label` 含「另一处正在语音输入」。命令 `voice.toggle` 仍走 `语音切换()`，由内部 guard 拦截。
+- **Decision**：`SessionPanel` 增加可选 `语音采集协调器` prop（默认共享单例）；owner 为每实例唯一 `prompt#<n>`；仅在「之前阶段为 `idle`」真正开始新一轮录音前 `tryAcquire(owner)`，失败直接返回（不调 `toggle()`、不申请权限）；之前为 `error` 时仍按 025 既有语义只 dismiss、不申请采集权；自然收尾/取消/错误/卸载时 `release(owner)`。`VoiceButton` 增加可选 `disabled/hint`；被文档占用时 `disabled`、`title` 与 `aria-label` 含「另一处正在语音输入」。命令 `voice.toggle` 仍走 `语音切换()`，由内部 guard 拦截。
 - **Rationale**：FR-017/FR-018 要求右栏体验不变，只在互斥时置灰并提示；失败/取消/卸载统一释放，避免幽灵锁。
 - **风险**：右栏收尾目前靠 100ms 轮询感知 `finalizing → idle`；自然收尾释放最多延迟 100ms。可接受，且既有右栏测试不要求改轮询。若测试需确定性，用假定时器/等待；不在本次改右栏状态机架构。
 
 ### D4. 文档校对模型来源：注册右栏同一个 `local.model.current()` getter
 
-- **Decision**：新增 `packages/app/src/voice/model-source.ts`：`registerVoiceModelSource(source): () => void` 与 `currentVoiceModel()`。`ai-session-slot.tsx` 的 `右栏主体`（在 `LocalProvider` 内）注册 `现在认的模型`，`onCleanup` 注销（只注销自己那次）。文档侧默认读 `currentVoiceModel()`；测试通过 `创建RichtextView({ currentModel })` 注入。
-- **Rationale**：`RichtextView` 位于根布局的中栏（`WorkspaceEntry`），不在 `LocalProvider` 子树内，直接 `useLocal()` 会抛错；右栏自挂的 `LocalProvider` 才是既有模型判断的出处。注册 getter 复用同一条 `local.model.current()` 判断（`#002-06` 同一前提单一出处），不重算模型、不读持久化键。
+- **Decision**：新增 `packages/app/src/voice/model-source.ts`：`registerVoiceModelSource(source): () => void`（**登记即预热**，求值一次更新回退）、`prewarmVoiceModelSource()`、生产安全重置 `清空语音模型来源()`、测试别名 `重置语音模型来源仅测试()`、`currentVoiceModel()`。`ai-session-slot.tsx` 的 `右栏主体`（在 `LocalProvider` 内）用 `createEffect` 跟踪 `现在认的模型`，模型变化时注销旧登记并重新登记；`onCleanup` 注销自己那次。`workspace-entry.tsx` 工作区卸载与换项目时在清空语音草稿同一拍调用 `清空语音模型来源()`。文档侧默认读 `currentVoiceModel()`；测试通过 `创建RichtextView({ currentModel })` 注入。
+- **Rationale**：`RichtextView` 位于根布局的中栏（`WorkspaceEntry`），不在 `LocalProvider` 子树内，直接 `useLocal()` 会抛错；右栏自挂的 `LocalProvider` 才是既有模型判断的出处。注册 getter 复用同一条 `local.model.current()` 判断（`#002-06` 同一前提单一出处），不重算模型、不读持久化键。登记即预热让「右栏选完模型就折叠、从未打开过文档校对」仍能沿用最近模型；换项目/卸载清空避免旧项目/旧用户模型串用。
 - **Alternatives considered**：
   - 在中栏再挂一层 `LocalProvider`：需要 SDK/Sync/Providers 一整套 provider，会改变裸挂测试前提并可能产生第三份 signal 分叉，拒绝。
   - 自己解析 `model-selection` localStorage：复制了上游模型选择规则，易漂移，拒绝。
@@ -70,7 +70,8 @@
   - 输入 = 文本框当前全部文字；仅发送到 `/openhive/voice/proofread`。
   - 空/仅空白草稿：不调用、不显示状态；空/仅空白结果：按失败处理，保留原文并显示「校对未完成，已保留原文」。
   - 模型解析不到：不调用，显示「未校对：未选择模型，已保留原文」。
-  - 代次 + 快照保护：用户编辑、清空、重新录音、切换文档、卸载都会使在途结果作废；**状态重置为未校对（`idle`）**。
+  - 代次 + 快照保护：用户编辑、清空、重新录音、切换文档、卸载都会使在途结果作废；**状态重置为未校对（`idle`）**。代次按**路径**存于 store 并由同路径所有控制器实例共享（同路径分屏 A 在途 → B 录音/编辑/清空 → A 旧回包作废）。
+  - 插入与输入法：组合中或存在待定稿 final 时禁用/拒绝插入（`composing()` / `canInsert()`），不丢弃已识别 final；`compositionend` 前先把提交后的 textarea 文本同步进草稿再 flush 待定稿。
   - 特别说明：设计文档 §4.5 曾写「用户已编辑但未取消时状态记『校对已跳过』」，与澄清 Q5 / spec FR-011 的「重置为未校对」冲突；**以澄清后的 spec 为准**（编辑导致旧校对作废并回未校对，不显示过期跳过/失败）。
   - 结果处理顺序：请求失败 → `failed`；`kind==="ok"` 且 `text.trim()===""` → `failed`；`!corrected` 或 `text === snapshot` → `skipped`；否则替换全文为 `result.text` 并置 `corrected`。
   - 后端既有 `MAX_INPUT_CHARS = 1500` 保护保持不变：超长时服务端按 `corrected: false` 返回，文档侧自然落到「校对已跳过」并保留原文；本 feature 不改协议/上限。
@@ -80,7 +81,7 @@
 
 - **Decision**：新增 `voice-insert-target.ts`，纯函数：
   - `解析语音插入选区({ 有焦点, 当前选区, 上次选区, 长度 })`：当前焦点在正文则用当前选区；否则有上次选区用上次；都没有返回末尾折叠选区。
-  - `写入语音文本(框, text, range)`：聚焦并选中 range；优先 `document.execCommand("insertText", false, text)`；失败/不可用则 `setRangeText(text, start, end, "end")`；返回是否写入成功。
+  - `写入语音文本(框, text, range)`：聚焦并选中 range；优先 `document.execCommand("insertText", false, text)`，**仅当返回 true 且 `框.value === 期望值` 才算成功**（防撒谎的浏览器/环境）；失败/不可用/值没变则 `setRangeText(text, start, end, "end")` 并再次校验，仍不匹配返回 `false`；返回是否写入成功。
   - `RichtextView` 在插入成功后读 `框.value` + 新选区，调用既有 `改草稿(path, value, selection)`（自动保存/脏状态/冲突检测全部沿用），并更新「上次选区」。
 - **选区记忆**：`onSelect` / `onInput` / 工具栏落结论 / 插图后更新上次选区；操作栏按钮 `onMouseDown` 一律 `preventDefault` 防止抢焦点。`draft-store` 的 `selection` 仍是文档落盘选区；视图本地「上次选区」用于「焦点在按钮时回退」与「从未定位过」区分，插入后两者同步，不复制 `draft-store` 的正文/保存状态机。
 - **失败**：正文框不存在、非编辑态或 `改草稿` 不可用 ⇒ 返回 `false`；面板保留草稿/面板并 toast 既有 `voice.error.insertFailed`。
@@ -89,9 +90,9 @@
 
 ### D8. 按文档路径内存草稿 store 与界面偏好
 
-- **Decision**：`voice-draft-store.ts` 模块级 `Map<path, { text, proofread: { status } }>` 用 Solid signal 暴露；提供读取/设文本/设校对状态/清空单路径/清空全部/字数（Unicode 码点）。不写 `localStorage`、不写项目文件。项目切换复用 `workspace-entry.tsx` 的 `清空草稿()` 触发点同时调用 `清空全部语音草稿()`；工作区卸载时清理，避免登出换人残留。
+- **Decision**：`voice-draft-store.ts` 模块级 `Map<path, { text, proofread: { status } }>` 用 Solid signal 暴露；提供读取/设文本/设校对状态/清空单路径/清空全部/字数（Unicode 码点）及按路径共享校对代次 `取校对代次/推进校对代次`。不写 `localStorage`、不写项目文件。项目切换复用 `workspace-entry.tsx` 的 `清空草稿()` 触发点同时调用 `清空全部语音草稿()`（并清模型来源）；工作区卸载时同样清理，避免登出换人残留。`清空全部语音草稿()` 清路径代次映射但全局代次计数不回拨，旧令牌不会撞新令牌。
 - **草稿存在判定**：`text !== ""` 视为存在待插入草稿（入口显示「语音草稿待插入 · N 字」）；空白文本也算文本（N 计入空白，遵循 spec 假设）；空字符串视为无草稿。
-- **界面偏好**：`voice-panel-prefs.ts` 模块级信号保存高度（默认 120，范围 64–50vh）与字号（默认 14，范围 12–24，步进 2）；**不写 localStorage**；测试可重置；原生 `resize-y` + `ResizeObserver`（可用时）把拖动后的高度写回信号。**不复用** `reading-size.ts`：它持久化到 localStorage 且固定 5 档（14–22），与「12–24 步进 2 / 不跨刷新持久化」语义不同。
+- **界面偏好**：`voice-panel-prefs.ts` 模块级信号保存高度（默认 120，范围 64–50vh）与字号（默认 14，范围 12–24，步进 2）；**不写 localStorage**；测试可重置；原生 `resize-y` + `ResizeObserver`（可用时）把拖动后的高度写回信号；实测高度顶在视口 50vh 上限且已存偏好更大时视为视口钳制、不写回（避免窗口恢复后偏好永久变小）。**不复用** `reading-size.ts`：它持久化到 localStorage 且固定 5 档（14–22），与「12–24 步进 2 / 不跨刷新持久化」语义不同。
 - **Rationale**：中栏视图换文件/分屏会重挂，草稿必须活得比组件久（与 `draft-store` 同因）；内存态满足隐私要求（刷新即失）。
 
 ### D9. 文档语音 UI 挂载在编辑态专用子组件
@@ -119,23 +120,25 @@
 
 ### D12. 测试策略
 
-- **单元**（solid 条件、happy-dom）：
-  - `richtext/voice-draft-store.test.ts`：路径隔离、清空、校对状态、码点计数、无 localStorage 写入、清空全部。
-  - `richtext/voice-panel-prefs.test.ts`：高度/字号默认值、上下限、步进、重置、不持久化。
-  - `voice/capture-coordinator.test.ts`：唯一 owner、二次获取被拒、错误 owner 释放无效、释放后恢复、响应式状态。
-  - `voice/model-source.test.ts`：登记/注销、重复登记、注销不误清后来者。
-  - `richtext/voice-draft-controller.test.ts`：用假 `VoiceController`/假 `ProofreadApi`/假协调器/假插入目标覆盖开/关、追加、取消、清空、校对全分支与竞态、输入法队列、选区回调、错误释放、插入成功/失败。
-  - `richtext/voice-insert-target.test.ts`：选区解析矩阵、execCommand 成功/拒绝回退、空文本、选区更新。
+- **单元**（solid 条件、happy-dom，不含 `.test.tsx`）：
+  - `richtext/voice-draft-store.test.tsx`：路径隔离、清空、校对状态、码点计数、无 localStorage/sessionStorage 写入（实例级 `Object.defineProperty` 探针，顺序无关）、清空全部、按路径代次。
+  - `richtext/voice-panel-prefs.test.tsx`：高度/字号默认值、上下限、步进、重置、不持久化（同样实例级探针）。
+  - `voice/capture-coordinator.test.tsx`：唯一 owner、二次获取被拒、错误 owner 释放无效、释放后恢复、响应式状态。
+  - `voice/model-source.test.ts`：登记即预热、注销/重复登记、注销不误清后来者、prewarm、生产安全重置。
+  - `richtext/voice-draft-controller.test.tsx`：用假 `VoiceController`/假 `ProofreadApi`/假协调器/假插入目标覆盖开/关、追加、取消、清空、校对全分支与竞态（含同路径双控制器共享代次）、输入法队列与插入守卫、选区回调、错误释放、插入成功/失败。
+  - `richtext/voice-insert-target.test.ts`：选区解析矩阵、execCommand 成功/谎报成功回退、空文本、选区更新。
   - `voice/controller.test.ts` 追加 `onStateChange` 用例（不改旧用例结论）。
+  - 以上 `.test.tsx` 均跑 `--conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts`（`bun run test:components`），不再用进程级 `mock.module("solid-js")`（`#009-02`，会泄漏到后续测试）。
 - **组件**：
-  - `richtext/voice-panel.test.tsx`：入口/待插入文案、面板结构/固定文案/按钮禁用态、预览条与校对条互斥、高度字号按钮边界、互斥禁用+提示、按钮 mousedown 阻止默认、键盘可达原生按钮。
-  - `richtext/voice-richtext.test.tsx`：用 `创建RichtextView` + 真实 `draft-store` + 保存替身：仅 `.md/.txt` 编辑态显示；预览态不显示；final 不改正文；插入光标/选区/上次光标/末尾；自动保存、冲突保留、插入成功清空收起、失败保留、撤销路径结构；切换文档保留草稿；切预览/卸载取消录音与校对；协调器互斥。
-  - `ai-session/session-panel.test.tsx` 追加 `[FR-018]` 用例：右栏被文档占用时禁用并提示、不申请麦克风、释放后恢复；既有右栏语音用例全部保持绿。
+  - `richtext/voice-panel.test.tsx`：入口/待插入文案、面板结构/固定文案/按钮禁用态（含 `!canInsert()`）、预览条与校对条互斥、高度字号按钮边界、ResizeObserver 视口钳制守卫、互斥禁用+提示、按钮 mousedown 阻止默认、键盘可达原生按钮。
+  - `richtext/voice-richtext.test.tsx`：用 `创建RichtextView` + 真实 `draft-store` + 保存替身：仅 `.md/.txt` 编辑态显示；预览态不显示；身份闸 `features.voice`；final 不改正文；插入光标/选区/上次光标/末尾；自动保存、冲突保留、插入成功清空收起、失败保留、撤销路径结构；切换文档保留草稿；切预览/卸载取消录音与校对；协调器互斥；`.txt` 插入自动保存。
+  - `richtext/voice-split-lifecycle.test.tsx`：真实 `RichtextView` + `PaneVisibilityContext` 驱动分屏变化/栏隐藏取消录音、关 WS、释放 owner、收起面板、保留草稿。
+  - `ai-session/session-panel.test.tsx` 追加 `[FR-018]` 用例：右栏被文档占用时禁用并提示、不申请麦克风、释放后恢复；同页双实例唯一 `prompt#<n>` owner 互斥；既有右栏语音用例全部保持绿。
   - `richtext/voice-fr-coverage.test.ts`：扫描本 feature 自有测试名（`richtext/voice-*.test.*` 与 `ai-session/session-panel.test.tsx` 中 `[FR-018]`），断言 `FR-001..FR-022` 均有直接覆盖（缺任一即红，TDD-001）。
 - **真浏览器端到端**：
-  - `packages/app/e2e/voice/document-voice.spec.ts`：复用 `chromium-voice` 假麦克风 + `routeWebSocket` 假 STT + mock provider + 文件接口；验证录入→自动校对→编辑→插入→自动保存→撤销→切换保留→右栏互斥。
-  - `packages/app/e2e/real-stack/richtext-voice-real.spec.ts`：真栈（PGlite）真前端/真 `execCommand`/真 autosave；需在 real-stack config 提供 `OPENHIVE_VOICE_ENABLED=1` 与假麦克风启动参数；proofread/provider 用路由替身保证确定性；本机未跑时如实记缺口。
-- **变异验证**：按 spec TDD-004 清单逐条拆实现，记录「拆哪处 → 红哪几条」；不伪造。
+  - `packages/app/e2e/voice/document-voice.spec.ts`（21 条）：复用 `chromium-voice` 假麦克风 + `routeWebSocket` 假 STT + mock provider + 文件接口；验证入口/身份闸、录入/组合（CDP 真 IME + 尾随 input）、自动校对、编辑、插入光标/选区/上次光标/末尾、自动保存、撤销、切换保留、右栏互斥、拖动高度/字号几何。
+  - `packages/app/e2e/real-stack/richtext-voice-real.spec.ts`：真栈（PGlite）真前端/真 `execCommand`/真 autosave；**不改全局真栈配置**（不放 `OPENHIVE_VOICE_ENABLED`、不给所有 spec 加假麦克风）：spec 内 `test.use` 自带假麦克风参数/权限，并在 `page.route("**/openhive/auth/me")` 中补 `features.voice=true`；proofread/STT 用路由替身保证确定性；本机未跑时如实记缺口。`e2e/tsconfig.json` 已纳入 `./voice/**/*.ts` 及 i18n 依赖。
+- **变异验证**：按 spec TDD-004 清单逐条拆实现，记录「拆哪处 → 红哪几条」；不伪造；复审 A/B 的实测记录见 `tdd-evidence.md`。
 
 ## 2. 风险与缓解
 

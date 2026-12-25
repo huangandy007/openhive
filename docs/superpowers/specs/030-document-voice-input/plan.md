@@ -1,6 +1,6 @@
 # Implementation Plan: .md / .txt 文档编辑语音输入
 
-**Branch**: `030-document-voice-input`（setup-plan 标识＝特征目录名；当前 git 分支 `multi-tenant`，未创建专属分支） | **Date**: 2026-12-25 | **Spec**: [spec.md](./spec.md)
+**Branch**: `feat/030-document-voice-input`（隔离 worktree `.claude/worktrees/030-document-voice-input`，基线 `14bfdfabfc`；主检出 `multi-tenant` 未改） | **Date**: 2026-12-25 | **Spec**: [spec.md](./spec.md)
 
 **Input**: `docs/superpowers/specs/030-document-voice-input/spec.md`（已澄清）
 （设计来源：`docs/superpowers/specs/2026-12-25-文档编辑语音输入-design.md`；澄清后的 spec 为唯一需求口径）
@@ -27,7 +27,7 @@
 
 **Storage**: **无持久化**。语音草稿与校对状态仅存前端内存（模块级 Solid signal Map，按 `props.path` 键控）；界面高度/字号仅模块级会话内信号；不写项目文件、不写 localStorage/IndexedDB。只有点击「插入」后经既有 `改草稿` 进入文档保存链路。
 
-**Testing**: `bun test`（`packages/app` 内，带 `timeout`）：单元 happy-dom（`--conditions=solid`）+ 组件（`--conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts`）；Playwright 真 Chromium（`chromium-voice` 假麦克风 + `routeWebSocket` 假 STT + mock 校对/文件接口）与真栈 e2e；FR-001..FR-022 覆盖检查测试；变异验证按 TDD-004。根目录 `bun test` 禁止。
+**Testing**: `bun test`（`packages/app` 内，带 `timeout`）：纯逻辑单元 happy-dom（`--conditions=solid`，不含 `.test.tsx`）+ 组件与需要 Solid 客户端构建的测试（`.test.tsx`，`--conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts`）；Playwright 真 Chromium（`chromium-voice` 假麦克风 + `routeWebSocket` 假 STT + mock 校对/文件接口）与真栈 e2e；FR-001..FR-022 覆盖检查测试；变异验证按 TDD-004，证据见 `tdd-evidence.md`。根目录 `bun test` 禁止。
 
 **Target Platform**: PC 桌面 Chrome/Edge 100+；公安内网浅色中文界面；无移动端、无暗色新增。
 
@@ -83,6 +83,7 @@ docs/superpowers/specs/030-document-voice-input/
 │   ├── voice-shared-interfaces.md   # 共享语音层 + 协调器 + 模型源 + 右栏适配
 │   └── document-voice-ui.md         # RichtextView 接入 + 文档 store/控制器/UI 契约
 ├── quickstart.md        # 验证命令、e2e 场景、人工验收清单、TDD 口径
+├── tdd-evidence.md      # 复审 B 直接重跑的 TDD 变异证据 + Fix A 记录索引 + SC-009 口径
 └── checklists/
     └── requirements.md  # spec 质量清单（已 16/16）
 ```
@@ -112,7 +113,7 @@ packages/app/src/ai-session/ai-session-slot.tsx [改 import]
 # ── 提交 2：共享语音能力适配 + 单路采集协调 + 模型源 ─────────────────
 packages/app/src/voice/
 ├── controller.ts                            [改] Deps 增可选 onStateChange；setPhase 通知
-├── capture-coordinator.ts / .test.ts        [新] 唯一 owner / blocked / 响应式
+├── capture-coordinator.ts / .test.tsx       [新] 唯一 owner / blocked / 响应式
 ├── model-source.ts / .test.ts               [新] 注册右栏同一模型 getter
 ├── voice-button.tsx / .test.tsx             [改] 可选 disabled/hint
 ├── voice-proofread-strip.tsx / .test.tsx    [改] 可选 text / unavailable
@@ -124,10 +125,10 @@ packages/app/src/ai-session/
 
 # ── 提交 3：文档语音草稿与控制器（纯逻辑/存储，先测后写）────────────
 packages/app/src/center/views/richtext/
-├── voice-draft-store.ts / voice-draft-store.test.ts             [新] 按路径内存草稿 + 校对状态 + 码点计数
-├── voice-panel-prefs.ts / voice-panel-prefs.test.ts             [新] 高度/字号范围/步进/会话内记忆（不持久化）
-├── voice-insert-target.ts / voice-insert-target.test.ts         [新] 选区解析 + textarea 插入配方
-└── voice-draft-controller.ts / voice-draft-controller.test.ts   [新] 采集/追加/输入法队列/校对代次/清空/插入/生命周期
+├── voice-draft-store.ts / voice-draft-store.test.tsx             [新] 按路径内存草稿 + 校对状态/路径代次 + 码点计数
+├── voice-panel-prefs.ts / voice-panel-prefs.test.tsx             [新] 高度/字号范围/步进/会话内记忆（不持久化）
+├── voice-insert-target.ts / voice-insert-target.test.ts         [新] 选区解析 + textarea 插入配方（值校验回退）
+└── voice-draft-controller.ts / voice-draft-controller.test.tsx   [新] 采集/追加/输入法队列/共享校对代次/插入守卫/清空/插入/生命周期
 
 # ── 提交 4：文档面板 UI + RichtextView 接入 + 文案 ──────────────────
 packages/app/src/center/views/richtext/
@@ -143,8 +144,9 @@ packages/app/src/workspace/workspace-entry.test.tsx [改] 换项目清空回归
 
 # ── 提交 5：真浏览器验收资产（按环境可跑）──────────────────────────
 packages/app/e2e/voice/document-voice.spec.ts          [新] 真 Chromium + 假麦克风/WS + 校对替身
-packages/app/e2e/real-stack/richtext-voice-real.spec.ts [新] 真栈真保存/撤销/切换/互斥
-packages/app/e2e/real-stack/playwright.config.ts       [改] 真栈 voice env + 假麦克风启动参数
+packages/app/e2e/real-stack/richtext-voice-real.spec.ts [新] 真栈真保存/撤销/切换/互斥（test.use 假麦克风 + 拦 /openhive/auth/me 补 features.voice）
+packages/app/e2e/real-stack/playwright.config.ts       [改] 仅说明注释；不放全局 OPENHIVE_VOICE_ENABLED / 假麦克风参数
+packages/app/e2e/tsconfig.json                          [改] 纳入 ./voice/**/*.ts 及其 i18n 依赖，voice spec 纳入 typecheck:e2e
 ```
 
 **后端**：`packages/opencode/**`、`packages/ui/**`、STT/nginx/DB **零改动**。
@@ -178,7 +180,7 @@ packages/app/e2e/real-stack/playwright.config.ts       [改] 真栈 voice env + 
 | S0 | 搬迁共享语音层（纯重构提交） | 移动后的 025 语音测试 + 右栏测试全绿；`bun run typecheck` 绿；`git diff` 无逻辑变化 |
 | S1 | 共享适配：`onStateChange`、`capture-coordinator`、`model-source`、`VoiceButton` disabled/hint、`VoiceProofreadStrip` text/unavailable | 各单测/组件测试红→绿；既有 025 测试保持全绿 |
 | S2 | 右栏协调接线 + 互斥提示/释放 | `session-panel.test.tsx` 新增 FR-018 用例红→绿；既有右栏语音/校对/取消/切会话用例全绿；导出/导入命令不受影响 |
-| S3 | 文档 store / prefs / insert-target / controller（含输入法队列、校对代次/竞态、清空、插入、生命周期） | `richtext/voice-*.test.ts` 先红后绿；覆盖 FR-003/005/006/007/008/009/010/011/012/013/014/015/016/017/019/020 |
+| S3 | 文档 store / prefs / insert-target / controller（含输入法队列、共享校对代次/竞态、清空、插入守卫、生命周期） | `richtext/voice-*.test.ts(x)` 先红后绿（store/prefs/controller 为 `.test.tsx`，browser 条件）；覆盖 FR-003/005/006/007/008/009/010/011/012/013/014/015/016/017/019/020 |
 | S4 | `DocumentVoice` UI + `RichtextView` 接入 + i18n + 项目切换清空 | `voice-panel.test.tsx`、`voice-richtext.test.tsx`、`voice.test.ts`、workspace-entry 回归红→绿；`richtext-view.test.tsx`/`draft-store.test.ts` 全绿 |
 | S5 | FR 覆盖守卫 + 全量门禁 + 变异验证 | `voice-fr-coverage.test.ts` 通过（22/22）；`bun run lint`、`packages/app` typecheck、受影响测试全绿；按 spec TDD-004 逐项拆实现记录红用例 |
 | S6 | 真浏览器 e2e + 真栈验收 | `chromium-voice` 的 `document-voice.spec.ts` 全绿（含真实撤销/几何/互斥）；真栈 `richtext-voice-real.spec.ts` 按环境执行并如实记录；未跑项进缺口表 |
@@ -193,22 +195,22 @@ packages/app/e2e/real-stack/playwright.config.ts       [改] 真栈 voice env + 
 | FR-002 | `RichtextView` 默认 `available`（身份 + `isVoiceSupported`） | `voice-richtext.test.tsx`（不可用不渲染）；既有 `support.test.ts` 能力矩阵 |
 | FR-003 | `voice-panel.tsx` 入口条（无草稿点击开始 / 有草稿只展开 / N 字） | `voice-panel.test.tsx`、`voice-richtext.test.tsx` |
 | FR-004 | `voice-panel.tsx` 结构、原生按钮、预览/校对条互斥、mousedown | `voice-panel.test.tsx` |
-| FR-005 | `voice-draft-controller.ts` 乒乓开关 + `onFinal` 追加（不写正文） | `voice-draft-controller.test.ts`、`voice-richtext.test.tsx` |
-| FR-006 | 控制器追加/输入法队列/选区跟随/编辑重置状态 | `voice-draft-controller.test.ts`、`voice-panel.test.tsx` |
-| FR-007 | `cancelRecording()`（保留 final、不校对、面板展开） | `voice-draft-controller.test.ts`、`voice-panel.test.tsx` |
-| FR-008 | `voice-panel-prefs.ts` 高度/字号范围步进；面板 style/按钮禁用 | `voice-panel-prefs.test.ts`、`voice-panel.test.tsx`、`voice-richtext.test.tsx` |
-| FR-009 | 控制器自然收尾触发、全文输入、空/空白不调用、重录再校对 | `voice-draft-controller.test.ts` |
-| FR-010 | `model-source.ts` + 既有 `createProofreadApi`；无模型 `unavailable` | `voice/model-source.test.ts`、`voice-draft-controller.test.ts`；`proofread-api.test.ts` 既有 |
-| FR-011 | 控制器结果处理/代次快照/取消归 `idle`/编辑清已校对 | `voice-draft-controller.test.ts`、`voice-panel.test.tsx` |
-| FR-012 | `clear()` 清草稿/状态/取消校对，不动正文；录音中继续 | `voice-draft-controller.test.ts`、`voice-richtext.test.tsx` |
+| FR-005 | `voice-draft-controller.ts` 乒乓开关 + `onFinal` 追加（不写正文） | `voice-draft-controller.test.tsx`、`voice-richtext.test.tsx` |
+| FR-006 | 控制器追加/输入法队列/选区跟随/编辑重置状态 | `voice-draft-controller.test.tsx`、`voice-panel.test.tsx` |
+| FR-007 | `cancelRecording()`（保留 final、不校对、面板展开） | `voice-draft-controller.test.tsx`、`voice-panel.test.tsx` |
+| FR-008 | `voice-panel-prefs.ts` 高度/字号范围步进；面板 style/按钮禁用 | `voice-panel-prefs.test.tsx`、`voice-panel.test.tsx`、`voice-richtext.test.tsx` |
+| FR-009 | 控制器自然收尾触发、全文输入、空/空白不调用、重录再校对 | `voice-draft-controller.test.tsx` |
+| FR-010 | `model-source.ts` + 既有 `createProofreadApi`；无模型 `unavailable` | `voice/model-source.test.ts`、`voice-draft-controller.test.tsx`；`proofread-api.test.ts` 既有 |
+| FR-011 | 控制器结果处理/代次快照/取消归 `idle`/编辑清已校对 | `voice-draft-controller.test.tsx`、`voice-panel.test.tsx` |
+| FR-012 | `clear()` 清草稿/状态/取消校对，不动正文；录音中继续 | `voice-draft-controller.test.tsx`、`voice-richtext.test.tsx` |
 | FR-013 | `voice-insert-target.ts` 选区解析 + `RichtextView` 上次选区/末尾回退 | `voice-insert-target.test.ts`、`voice-richtext.test.tsx` |
 | FR-014 | `RichtextView` 插图后调 `改草稿`（自动保存/冲突/撤销）+ 选区 | `voice-richtext.test.tsx`（保存替身/冲突/选区）；e2e 真撤销 |
-| FR-015 | `insert()` 成功清草稿并收起/失败保留提示；按钮禁用态 | `voice-draft-controller.test.ts`、`voice-panel.test.tsx`、`voice-richtext.test.tsx` |
-| FR-016 | `voice-draft-store.ts` 按路径隔离；生命周期 `cancelForLifecycle()` | `voice-draft-store.test.ts`、`voice-draft-controller.test.ts`、`voice-richtext.test.tsx` |
-| FR-017 | `capture-coordinator.ts`；右栏与文档接入、禁用提示、释放 | `voice/capture-coordinator.test.ts`、`session-panel.test.tsx`（`[FR-018]` 同套互斥断言）、`voice-richtext.test.tsx` |
+| FR-015 | `insert()` 成功清草稿并收起/失败保留提示；按钮禁用态 | `voice-draft-controller.test.tsx`、`voice-panel.test.tsx`、`voice-richtext.test.tsx` |
+| FR-016 | `voice-draft-store.ts` 按路径隔离；生命周期 `cancelForLifecycle()` | `voice-draft-store.test.tsx`、`voice-draft-controller.test.tsx`、`voice-richtext.test.tsx` |
+| FR-017 | `capture-coordinator.ts`；右栏与文档接入、禁用提示、释放 | `voice/capture-coordinator.test.tsx`、`session-panel.test.tsx`（`[FR-018]` 同套互斥断言）、`voice-richtext.test.tsx` |
 | FR-018 | `SessionPanel` 只加协调 guard/释放与 `VoiceButton` 可选 disabled/hint | `session-panel.test.tsx` 既有语音用例 + 新增 `[FR-018]` |
-| FR-019 | `onError` 复用 key/toast、释放协调器、保留草稿/面板；插入失败 toast | `voice-draft-controller.test.ts`、`voice-panel.test.tsx`、`session-panel.test.tsx` 既有错误路径 |
-| FR-020 | 仅内存 store + 校对仅发文本框全文 + 后端零改动 | `voice-draft-store.test.ts`（无 localStorage）、`voice-draft-controller.test.ts`（请求文本）、gate 无后端 diff |
+| FR-019 | `onError` 复用 key/toast、释放协调器、保留草稿/面板；插入失败 toast | `voice-draft-controller.test.tsx`、`voice-panel.test.tsx`、`session-panel.test.tsx` 既有错误路径 |
+| FR-020 | 仅内存 store + 校对仅发文本框全文 + 后端零改动 | `voice-draft-store.test.tsx`（无 localStorage）、`voice-draft-controller.test.tsx`（请求文本）、gate 无后端 diff |
 | FR-021 | 现有 `RichtextView` 编辑/保存/预览/撤销不改语义；仅条件挂载 | 既有 `richtext-view.test.tsx`、`draft-store.test.ts` 全绿 + `voice-richtext.test.tsx` 切预览用例 |
 | FR-022 | 新增 i18n key + 面板固定文案 + `VoiceProofreadStrip` 文案覆盖 | `voice-panel.test.tsx`、`i18n/voice.test.ts`、`voice-proofread-strip.test.tsx` |
 

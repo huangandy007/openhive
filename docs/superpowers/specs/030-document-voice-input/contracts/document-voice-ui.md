@@ -44,14 +44,19 @@ export function 设语音草稿文本(path: string, text: string): void
 export function 设语音草稿校对(path: string, status: VoiceProofreadStatus): void
 /** 删除当前路径草稿（文本与校对状态一起清）。 */
 export function 清空语音草稿(path: string): void
-/** 清空全部路径（换项目/工作区卸载/测试隔离）。 */
+/** 清空全部路径（换项目/工作区卸载/测试隔离）；同时清路径代次映射（全局计数不回拨）。 */
 export function 清空全部语音草稿(): void
 /** Unicode 码点计数（含空白/换行；emoji 计 1）。 */
 export function 语音草稿字数(text: string): number
+/** 按路径校对代次：未推进为 0；跨控制器实例共享。 */
+export function 取校对代次(path: string): number
+/** 推进并返回该路径新代次（全局计数单调递增，旧令牌不会与新令牌碰撞）。 */
+export function 推进校对代次(path: string): number
 ```
 
 - `设语音草稿文本(path, "")` 且状态为 `idle` 时可删除条目（无待插入草稿）；控制器清空用 `清空语音草稿`。
 - `设语音草稿校对` 对不存在条目无操作或创建空文本条目？约定：**不创建**（返回无操作），由控制器先设文本/或按状态管理；避免出现无文本的残留状态。
+- 校对代次按路径存于 store，供同路径分屏的两个控制器实例共享（复审修复：同路径 A 在途校对 → B 录音/编辑/清空 → A 旧回包必须作废）。
 - 不读写 `localStorage`/`IndexedDB`。
 
 ## 3. 界面偏好（`voice-panel-prefs.ts`）
@@ -77,6 +82,7 @@ export function 重置语音面板偏好仅测试(): void
 
 - 高度范围 `[64, max(64, floor(视口高 * 0.5))]`；字号范围 `[12, 24]` 步进 2，越界钳制。
 - 模块级信号，不持久化；组件卸载/切换文档不重置。
+- 面板用原生 `resize-y` + `ResizeObserver` 把真实高度写回偏好；但实测高度顶在视口 50vh 上限且已存偏好更大时视为**视口钳制**，不写回（避免窗口恢复后偏好永久变小）；用户真实拖动到上限或以下仍写回。
 
 ## 4. 正文插入目标（`voice-insert-target.ts`）
 
@@ -92,8 +98,9 @@ export function 解析语音插入选区(输入: {
 
 /**
  * 在 textarea 的指定选区写入 text。
- * 优先 document.execCommand("insertText", false, text)，不可用/返回 false 时
- * 回退 textarea.setRangeText(text, start, end, "end")。
+ * 优先 document.execCommand("insertText", false, text)；仅当返回 true **且框值确实变为期望文本**才算成功；
+ * 否则（不可用/返回 false/抛错/谎报成功）回退 setRangeText(text, start, end, "end") 并再次校验值。
+ * 回退后值仍不等于期望值 ⇒ 返回 false（不谎报成功、不擅动选区、调用方保留草稿）。
  * 成功后选区应为 { start: range.start + text.length, end: range.start + text.length }。
  */
 export function 写入语音文本(框: HTMLTextAreaElement, text: string, 范围: 选区): boolean
@@ -101,7 +108,7 @@ export function 写入语音文本(框: HTMLTextAreaElement, text: string, 范�
 
 - `解析语音插入选区` 优先级：有焦点且当前选区 ⇒ 当前；否则上次选区；否则 `{ len, len }`。
 - 空 `text`：`写入语音文本` 返回 `false`。
-- `写入语音文本` 不直接改 store；`RichtextView` 在成功后调用 `改草稿(path, 框.value, {start, end})`，确保自动保存/冲突检测生效。
+- `写入语音文本` 校验写入结果（`框.value === 期望值`），不直接改 store；`RichtextView` 在成功后调用 `改草稿(path, 框.value, {start, end})`，确保自动保存/冲突检测生效。
 
 `RichtextView` 侧接线：
 - 维护视图本地 `上次选区: 选区 | undefined`；在 `onSelect`、`onInput`、`onBlur`（失焦时记录当前光标并同步 `draft-store` 的 `selection`）、工具栏 `落结论`、插图成功后更新。正文失焦是点击语音入口的必经点，用于记住只经 `selectionchange` 移动的光标（真实 Chromium 点光标/方向键/`Ctrl+Home/End` 不派发 `select`）。
@@ -127,6 +134,8 @@ export interface 文档语音控制器依赖 {
     setSelection(range: 选区): void
     scrollToEnd(): void
   }
+  /** 可选草稿存储替身；默认读写 `voice-draft-store`。需实现 proofreadToken/bumpProofreadToken。 */
+  store?: 文档语音草稿存储
 }
 
 export interface 文档语音控制器 {
@@ -138,13 +147,20 @@ export interface 文档语音控制器 {
   toggleRecording(): void
   /** 预览条取消：取消当前录音/定稿，丢弃组合队列，不触发校对；保留已入文本的 final；面板保持展开由视图决定。 */
   cancelRecording(): void
-  /** 文本框人工编辑：写 store；取消在途校对并重置 idle；旧校正状态失效。 */
+  /** 文本框人工编辑：写 store；推进该路径校对代次并重置 idle；旧校正状态失效。 */
   userEditedText(text: string): void
-  /** 输入法组合态：true 暂存 final，false 按序 flush 并按需补触发校对。 */
+  /** 输入法组合态：true 暂存 final，false 按序 flush 并按需补触发校对（响应式信号）。 */
   setComposing(composing: boolean): void
+  /** 当前是否处于输入法组合中（响应式）。 */
+  composing(): boolean
+  /** 此刻能否插入：采集非忙碌、草稿非空、且不在组合中/无待定稿队列（响应式）。 */
+  canInsert(): boolean
   /** 清空当前文档草稿与校对状态，取消在途校对；录音中继续，后续 final 从空文本追加；不动正文。 */
   clear(): void
-  /** 插入当前草稿全文；采集忙碌阶段（requesting_permission/connecting/recording/finalizing）或空文本返回 false；成功清草稿返回 true；失败保留并 toast。 */
+  /**
+   * 插入当前草稿全文：采集忙碌阶段、空文本、或输入法组合中/待定稿未冲刷时返回 false（不 toast、不丢待定稿）；
+   * 成功清草稿返回 true；失败保留并 toast。
+   */
   insert(): boolean
   /** 切换文档/切预览/分屏变化/所在栏隐藏/卸载：取消录音与组合队列、取消在途校对并重置 checking→idle、保留文本/已完成状态、释放采集权。 */
   cancelForLifecycle(): void
@@ -152,20 +168,22 @@ export interface 文档语音控制器 {
 }
 ```
 
+- 校对代次不再由控制器实例私有保存，而是经注入 store 的 `proofreadToken(path)` / `bumpProofreadToken(path)` 按路径共享；同路径两个控制器实例因此能互相作废旧回包。
+
 ### 行为契约（按 FR 映射）
 
 | 场景 | 必须行为 | FR |
 |---|---|---|
-| `toggleRecording` 开始 | 若 `blocked()` 直接返回（不 acquire/toggle）；否则按阶段重置校对 `idle` + 递增代次并 `tryAcquire(ownerId)`；失败返回；成功调用 controller.toggle；`error` 阶段允许重试（dismiss 后启动） | FR-005/006/017/019 |
+| `toggleRecording` 开始 | 若 `blocked()` 直接返回（不 acquire/toggle）；**先** `tryAcquire(ownerId)`，失败直接返回（不触碰既有校对状态）；成功后再按阶段重置校对 `idle` + 推进路径代次；随后调用 controller.toggle；`error` 阶段允许重试（dismiss 后启动） | FR-005/006/017/019 |
 | `onFinal` | 组合中入 `pendingFinals`；否则追加到 store `text` 末尾（不覆盖）；追加前读 `draftView.getSelection()`，仅在折叠于旧末尾时跟随新末尾，否则保持原选区；`scrollToEnd`；不触碰正文 | FR-005/006 |
-| `compositionend` | 依次 flush `pendingFinals`；若自然收尾已等待则触发校对一次 | FR-006/009 |
+| `compositionend` | 面板先把 textarea 当前值（Chromium 提交后的文本）同步进草稿（若与草稿不同），再 `setComposing(false)`：依次 flush `pendingFinals`；若自然收尾已等待则触发校对一次 | FR-006/009 |
 | 自然收尾 | `onStateChange` 观察到 `finalizing→idle` 且未抑制、未出错：释放 coordinator；若组合队列空则 `startProofread()`，否则置 `needProofread`；取消/清空/切走/卸载抑制 | FR-009/016/017 |
-| `startProofread` | 文本 `trim()===""` ⇒ 不调用不显状态；模型 undefined ⇒ `unavailable` 不调用；否则 `checking` + 请求全文；响应：失败/空白→`failed`；`!corrected` 或等文本→`skipped`；改文→替换+`corrected`；过期代次/快照不符一律丢弃 | FR-009/010/011 |
-| `userEditedText` | 设 store 文本；取消在途校对（代次++）并置 `idle`；若原为 `corrected/skipped/failed/unavailable` 也回 `idle` | FR-006/011 |
-| `clear` | 取消在途校对并置 `idle`；清空当前路径草稿；清空 `pendingFinals`；不动正文；若在录音不释放采集权；后续 final 从空文本追加 | FR-012 |
-| `cancelRecording` | 抑制校对；controller.cancel；释放 coordinator；清空 `pendingFinals`；预览清空；保留已入文本框文本；不触发校对 | FR-007 |
-| `insert` | 采集忙碌阶段（`requesting_permission`/`connecting`/`recording`/`finalizing`）返回 false（按钮也应禁用）；文本 `""` 返回 false；若 `checking` 取消并置 `idle`；调用 `applyInsert(text)`；成功 → `清空语音草稿(path)` 返回 true（调用方收起面板）；失败 → 保留草稿/状态并 `toast("voice.error.insertFailed")` 返回 false | FR-015/019 |
-| `cancelForLifecycle` / dispose | 抑制校对；controller.cancel/dispose；释放 owner；清 `pendingFinals`；在途校对代次++ 且 `checking→idle`；`corrected/skipped/failed/unavailable` 保留；文本保留；触发点含切换文档/切预览/分屏变化/所在栏隐藏/卸载 | FR-016 |
+| `startProofread` | 文本 `trim()===""` ⇒ 不调用不显状态；模型 undefined ⇒ `unavailable` 不调用；否则捕获路径代次并 `checking` + 请求全文；响应：失败/空白→`failed`；`!corrected` 或等文本→`skipped`；改文→替换+`corrected`；**路径代次已变**或快照不符一律丢弃（跨控制器实例共享代次） | FR-009/010/011 |
+| `userEditedText` | 设 store 文本；推进该路径代次并置 `idle`；若原为 `corrected/skipped/failed/unavailable` 也回 `idle` | FR-006/011 |
+| `clear` | 推进路径代次并取消在途校对（`checking→idle`）；清空当前路径草稿；清空 `pendingFinals`；不动正文；若在录音不释放采集权；后续 final 从空文本追加 | FR-012 |
+| `cancelRecording` | 抑制校对；controller.cancel；释放 coordinator；推进路径代次；清空 `pendingFinals`；预览清空；保留已入文本框文本；不触发校对 | FR-007 |
+| `insert` | 采集忙碌阶段（`requesting_permission`/`connecting`/`recording`/`finalizing`）、文本 `""`、**输入法组合中或待定稿未冲刷**均返回 false（按钮同步禁用）+ 不 toast、不清草稿、不丢弃待定稿；若 `checking` 取消在途校对并置 `idle`；调用 `applyInsert(text)`；成功 → `清空语音草稿(path)` 返回 true（调用方收起面板）；失败 → 保留草稿/状态并 `toast("voice.error.insertFailed")` 返回 false | FR-015/019 |
+| `cancelForLifecycle` / dispose | 抑制校对；controller.cancel/dispose；释放 owner；清 `pendingFinals` 并复位组合态；推进路径代次且 `checking→idle`；`corrected/skipped/failed/unavailable` 保留；文本保留；触发点含切换文档/切预览/分屏变化/所在栏隐藏/卸载 | FR-016 |
 | 失败 | `onError(key)` → `toast(key)`（既有 `voice.error.*`）；释放 coordinator；保留草稿/面板；允许重试 | FR-019 |
 
 ## 6. `DocumentVoice` UI 契约（`voice-panel.tsx`）
@@ -194,13 +212,14 @@ export interface 文档语音控制器 {
   - `style={{ height: `${语音框高度()}px`, "font-size": `${语音框字号()}px` }}`；
   - class 含 `resize-y min-h-16 max-h-[50vh]`；
   - `onInput` → `controller.userEditedText(el.value)`；
-  - `onCompositionStart/End` → `controller.setComposing(true/false)`；
-  - `ref` 绑定到 controller 的 `draftView`（读取/恢复选区、滚到底）；`onSelect` 可记录但不改文本。
+  - `onCompositionStart` → `controller.setComposing(true)`；`onCompositionEnd` 先把 `event.currentTarget.value`（Chromium 提交后的文本）同步进草稿（若与当前草稿不同），再 `controller.setComposing(false)`，避免基于旧组合中间态拼接；
+  - `ref` 绑定到 controller 的 `draftView`（读取/恢复选区、滚到底）；`onSelect` 可记录但不改文本；
+  - 高度 ResizeObserver 写回偏好时遵守 §3 的视口钳制守卫（被测实顶在 50vh 上限且已有更大偏好 ⇒ 不写回）。
 - 操作栏 `data-slot="document-voice-actions"`，同一行：
   - 话筒开关：`data-slot="document-voice-mic"`，原生 button；文案：`finalizing` →「正在完成…」、`recording` →「停止录音」、其余 →「开始录音」；`aria-pressed` 仅 recording true；`finalizing`/被占用禁用；被占用时显示可见 `<span data-slot="voice-capture-busy">{t("voice.capture.busy")}</span>`（与入口同一条提示，可放在操作栏/面板内），并给话筒 `title`/`aria-describedby` 含「另一处正在语音输入」；点击 `controller.toggleRecording()`；`onMouseDown preventDefault`。
   - 字号：`data-action="voice-font-smaller"`（文案 `A-`，`aria-label`「缩小字号」）与 `data-action="voice-font-larger"`（文案 `A+`，`aria-label`「放大字号」）；到边界 `disabled`；点击调 prefs 步进。
   - 清空：`data-slot="document-voice-clear"`，文案「清空」；点击 `controller.clear()`；`onMouseDown preventDefault`。
-  - 插入：`data-slot="document-voice-insert"`，文案「插入」；`disabled` 条件：文本为 `""` 或 `phase` 为 `requesting_permission/connecting/recording/finalizing`（采集忙碌，插入会清草稿/收起面板而麦克风随后启动造成隐藏录音）；点击 `controller.insert()`；成功 → 视图收起面板（`setOpen(false)`）；`onMouseDown preventDefault`。
+  - 插入：`data-slot="document-voice-insert"`，文案「插入」；`disabled` 条件：文本为 `""`、`phase` 为 `requesting_permission/connecting/recording/finalizing`（采集忙碌，插入会清草稿/收起面板而麦克风随后启动造成隐藏录音），或 `!controller.canInsert()`（输入法组合中/待定稿未冲刷，避免静默丢掉已识别 final）；点击 `controller.insert()`；成功 → 视图收起面板（`setOpen(false)`）；`onMouseDown preventDefault`。
 - 所有按钮为原生 `<button type="button">`，键盘可达；固定中文文案与 FR-022 一致。
 
 ### 6.3 失败与提示

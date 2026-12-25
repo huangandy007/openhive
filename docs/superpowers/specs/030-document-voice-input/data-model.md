@@ -9,10 +9,12 @@
 ```text
 文档路径 path ──1:1──> VoiceDraft（内存 Map）
                           ├─ text: string
-                          └─ proofread.status: VoiceProofreadStatus
+                          ├─ proofread.status: VoiceProofreadStatus
+                          └─ proofreadToken: number（按路径共享代次；store 级 Map）
 
 页面（浏览器标签页）
   ├─ VoiceCaptureOwner（全局唯一，协调器持有）
+  ├─ VoiceModelSource（右栏登记 + 最近成功解析回退；换项目/卸载清空）
   ├─ VoicePanelPrefs（全局一份界面偏好，仅数值）
   └─ 多个 DocumentVoice 实例（每个编辑视图一个）
         ├─ 状态机由 createVoiceController 提供（VoiceState）
@@ -39,7 +41,8 @@ RichtextView
 - 草稿存在判定：`text !== ""`；空串即无待插入草稿（入口恢复「🎤 语音输入」）。
 - 普通人工编辑、追加 final 都不做 `trim`；校对输入判空使用 `text.trim() === ""`。
 - 草稿不持久化：页面刷新即无；不写 `localStorage` / `IndexedDB` / 项目文件。
-- 项目切换 / 工作区卸载：`清空全部语音草稿()`，避免串项目或换人残留。
+- 项目切换 / 工作区卸载：`清空全部语音草稿()`（同时清路径代次映射），避免串项目或换人残留。
+- 按路径校对代次：`取校对代次(path)` / `推进校对代次(path)`。全局计数单调递增；`清空全部语音草稿()` 清路径映射但不回拨全局计数（旧令牌永不与新令牌碰撞）；同路径分屏的两个控制器共享代次，一方作废即双方旧回包失效。
 
 ### 2.2 VoiceProofreadStatus 状态
 
@@ -74,6 +77,7 @@ checking ──(切换/卸载)──> idle（保留文本）
 
 > 说明：设计文档 §4.5 曾写「编辑但未取消时记 skipped」，与澄清 Q5 / spec FR-011 的「重置未校对」冲突，本模型按**澄清后 spec**执行：编辑 → `idle`。
 > 切换/卸载仅取消在途校对（`checking → idle`）；已完成状态（`corrected/skipped/failed/unavailable`）不被破坏则随草稿保留（FR-016）。
+> 竞态判据使用按路径共享代次（§2.1）：任何实例推进该路径代次后，其他实例的在途回包一律丢弃。
 
 ## 3. VoicePanelPrefs（当前浏览器会话，不持久化）
 
@@ -84,12 +88,13 @@ checking ──(切换/卸载)──> idle（保留文本）
 
 - 模块级信号，跨文档/组件重挂保留；**不写 localStorage**；测试提供重置函数。
 - 仅数值，不含任何文档/语音正文。
+- `ResizeObserver` 写回高度偏好时的视口钳制守卫：实测高度顶在视口 50vh 上限（`>= 视口上限 - 1`）且已存偏好更大 ⇒ 判定为视口缩小导致 CSS `max-h-[50vh]` 钳低，不写回偏好；用户真实拖动（含拖到上限）仍写回。
 
 ## 4. VoiceCaptureOwner（单路采集）
 
 - 协调器状态：`activeOwner: string | undefined`。
 - 取值：
-  - 右栏：`"prompt"`
+  - 右栏：`"prompt#<n>"`（模块级实例计数，每实例唯一；同页多实例互斥、卸载只释放自己的锁）
   - 文档：`"document:<path>#<实例序号>"`（实例序号模块级递增，确保同路径分屏也不可同时持有）
 - 迁移：
 
@@ -110,8 +115,8 @@ owner ──release(other)──> 无操作
 
 - 直接复用 `VoiceState`（`VoicePhase = idle | requesting_permission | connecting | recording | finalizing | error`）作为采集阶段；通过 `VoiceController` 的 `onStateChange` 同步。
 - 控制器自有逻辑状态：
-  - `pendingFinals: string[]`：输入法组合期间收到的 final；`compositionend` 按序追加。
-  - `proofreadGen: number`：每次发起/取消校对递增；回包时比对，过期丢弃。
+  - `pendingFinals: string[]` + 响应式 `待定稿数`：输入法组合期间收到的 final；`compositionend` 按序追加；组合态与待定稿数都通过 `composing()` / `canInsert()` 暴露，供插入按钮禁用与 `insert()` 守卫。
+  - 路径校对代次：经 store 的 `proofreadToken(path)` / `bumpProofreadToken(path)` 按路径共享；编辑/清空/重录/取消/生命周期/卸载/插入均推进；回包时比对，过期丢弃（替代旧的实例内 `proofreadGen`）。
   - `proofreadSnapshot: string`：发起校对时文本框全文；回包落地前再次核对。
   - `suppressProofread: boolean`：取消/预览/生命周期/错误路径抑制自然收尾触发。
   - `needProofread: boolean`：自然收尾已发生但还在等待组合队列清空时，待 flush 后触发一次。
@@ -121,11 +126,11 @@ owner ──release(other)──> 无操作
 
 | `phase` | 面板顶部 | 话筒按钮 | 插入按钮 |
 |---|---|---|---|
-| `idle` | 校对状态条（若 status≠idle），否则无 | 开始录音（被占用则禁用+提示） | 文本非空且无校对中限制时可用；`checking` 点击会取消校对再插 |
+| `idle` | 校对状态条（若 status≠idle），否则无 | 开始录音（被占用则禁用+提示） | 文本非空且 `canInsert()` 为真时可用；`checking` 点击会取消校对再插；输入法组合中/待定稿未冲刷禁用 |
 | `requesting_permission` / `connecting` | 无（或保持校对条） | 开始录音（toggle 无操作，防重入） | **禁用**（采集忙碌：插入会清草稿/收起面板，随后麦克风启动造成隐藏录音） |
 | `recording` | 预览条 `VoicePreviewStrip` | 停止录音（`aria-pressed=true`） | 禁用（采集忙碌） |
 | `finalizing` | 预览条（显示「正在完成…」，stable/volatile 置空） | 正在完成…（禁用） | 禁用（采集忙碌） |
-| `error` | 校对状态条（若有） | 开始录音（点击先 dismiss 再启动，受互斥约束） | 按文本/状态 |
+| `error` | 校对状态条（若有） | 开始录音（点击先 dismiss 再启动，受互斥约束） | 按文本/`canInsert()` |
 
 - 预览条与校对状态条**互斥**：`recording/finalizing` 只渲染预览条；其余阶段才渲染校对状态条。
 - 面板展开状态 `panelOpen` 为视图本地信号：切换文档/卸载后丢失（回到收起入口）；插入成功显式收起；清空/取消不收起。
@@ -146,8 +151,8 @@ owner ──release(other)──> 无操作
 > `Ctrl+Home/End` 只触发 `selectionchange`，不触发 `select`；失焦是去点语音入口的必经点）。
 
 - 插入结果：成功 ⇒ 新正文 + 选区移动到插入文本末尾（`start + text.length`）；返回 `true`。
-- 写入路径：`execCommand("insertText")` 成功优先；否则 `setRangeText` 回退；随后 `改草稿(path, value, newSelection)`（触发脏状态、自动保存、冲突检测）；更新「上次选区」。
-- 失败条件：无 textarea / 非编辑态 / 无草稿 / 写入异常；返回 `false`（调用方保留草稿与面板，toast `voice.error.insertFailed`）。
+- 写入路径：`execCommand("insertText")` 成功优先；但仅在返回 true 且 `框.value === 期望值` 时算成功（防谎报成功）；否则 `setRangeText` 回退并再次校验值，仍不匹配返回 `false`（不擅动选区）；随后 `改草稿(path, value, newSelection)`（触发脏状态、自动保存、冲突检测）；更新「上次选区」。
+- 失败条件：无 textarea / 非编辑态 / 无草稿 / 写入异常 / 值未变为期望文本；返回 `false`（调用方保留草稿与面板，toast `voice.error.insertFailed`）。
 - 冲突态：`改草稿` 在 `status === "conflict"` 时仍更新正文，但保持 `conflict` 与提示，不静默覆盖盘上版本。
 - 撤销：`execCommand` 路径保留浏览器原生撤销栈；插入后语音草稿已清空（按 FR-015/Edge Cases，撤销不恢复语音草稿）。
 
@@ -160,9 +165,10 @@ owner ──release(other)──> 无操作
 | 切回预览（保存成功后 `改着()` 变 false） | 取消 | 取消，`checking→idle` | 保留 | 收起 | 释放 |
 | 组件卸载 | 取消 | 取消，`checking→idle` | 保留 | — | 释放 |
 | 页面刷新 | — | — | 全部丢失（内存） | — | — |
-| 换项目 / 工作区卸载 | 取消 | 取消 | 清空全部 | 收起 | 释放 |
+| 换项目 / 工作区卸载 | 取消 | 取消 | 清空全部 + 清空模型来源 | 收起 | 释放 |
 | 插入成功 | —（禁用） | 已取消 | 删除当前路径 | 收起 | — |
 | 插入失败 | — | 已取消（`checking→idle`） | 保留 | 保持展开 | — |
+| 插入被拒（采集忙碌/空文本/IME 组合或待定稿） | — | 不涉及（`checking` 未变） | 保留（含待定稿） | 保持展开 | — |
 | 清空 | 继续录音 | 取消，`checking→idle` | 当前路径删除 | 保持展开 | 保留 |
 | 预览条取消 | 取消当前会话 | 不涉及（录音前已清） | 已入文本框的 final 保留；组合队列丢弃 | 保持展开 | 释放 |
 | 自然收尾 `finalizing→idle` | 结束 | 待组合队列清空后对全文发起校对 | 保留 | 保持展开 | 释放 |
