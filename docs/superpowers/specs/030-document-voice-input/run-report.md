@@ -69,7 +69,7 @@
 | 复审 B 回归（browser，5 文件：session-panel、workspace-entry、richtext-view、draft-store、reading-size） | 559 pass / 0 fail / 1700 expect（21.49s） |
 | 复审 B 存储探针顺序（browser `reading-size.test.ts` ↔ `voice-draft-store.test.tsx` 两向） | 各 25 pass / 0 fail；solid 下 `-t FR-020` 两向各 1 pass（reactivity 用例按设计需 browser，见缺口） |
 | 复审 B 真 Chromium e2e `document-voice.spec.ts` | **21 passed (1.2m)**；`playwright test --list` 21 tests |
-| 真栈 e2e `e2e/real-stack/richtext-voice-real.spec.ts` | **本次未重跑**（复审 A 也未运行；早前修复波在隔离 TEMP/端口记录 5 passed，当前环境未复验） |
+| 真栈 e2e `e2e/real-stack/richtext-voice-real.spec.ts` | **修复后补跑 5 passed (1.7m)**（隔离 TEMP/端口 3027/4727，E2E_BROWSER=chromium-1234；复审 A/B 当时未跑，后由主会话复验通过） |
 | 既有真栈几何 `center-split-divider-real` | 早前修复波 1 passed（本次未重跑） |
 | `packages/app` typecheck | EXIT 0 |
 | `packages/app` `typecheck:e2e` | EXIT 2：**4 条既存错误 / 3 个即存文件**（`sidebar-project-switch-real.spec.ts` ×2、`slash-probe-real.spec.ts` ×1、`stack.ts` ×1）；`document-voice.spec.ts` 与 `voice/**/*.ts` **0 错** |
@@ -90,7 +90,7 @@
 ## 5. 缺口 / 未跑项（如实记录）
 
 1. **真实 STT 服务、真实 LLM 校对、远端 PG 真栈、quickstart §5 人工验收清单**未跑；语音链路用假 STT WS、假 proofread、PGlite 真栈；真实 STT/LLM 仍属部署环境验收。
-2. **真栈 e2e**：`e2e/real-stack/richtext-voice-real.spec.ts` 本次与复审 A 均未运行；早前修复波记录 5 passed。其余约 38 条既有真栈 spec 未全量复跑；`center-pane-space-real` / `richtext-reading-size-real` 曾出现内容尚在读取即量几何的既有时序 flake（无 A/B 基线复跑证据）。
+2. **真栈 e2e**：`e2e/real-stack/richtext-voice-real.spec.ts` 修复后已由主会话补跑 **5 passed**（隔离 TEMP/端口 3027/4727）；其余约 38 条既有真栈 spec 未全量复跑；`center-pane-space-real` / `richtext-reading-size-real` 曾出现内容尚在读取即量几何的既有时序 flake（无 A/B 基线复跑证据）。
 3. **全量 `test:unit`** 存在约 37 条既存失败（`i18n/parity.test.ts` 其他 locale 缺 025 以来 voice key、bundler solid jsxDEV 等），未在本次处理；`typecheck:e2e` 有 4 条既存错误（3 文件），未改弱类型/测试。
 4. **测试/边界小缺口**：`insert` 在「编辑器不可用/预览早退」的直接单测未单列（由预览态不渲染 + 控制器 `applyInsert` 失败/拒绝用例间接覆盖）；高度拖动极值的 happy-dom 组件用例仅覆盖视口钳制与写回，极值几何归真 Chromium e2e；`ai-session-slot` 的 effect 重新登记/预热无法在 `bun test` 挂载验证（由 `model-source` 单测 + 静态接线守卫 + workspace 清空测试覆盖），未补「右栏切模型→折叠→文档校对」真栈 e2e；CDP 真 IME 提交路径不派发尾随 input，尾随 input 用真实 DOM 合成事件覆盖。
 5. **复审 B 验证口径**：`voice-draft-store.test.tsx` 已转 browser 组件集合；若强行用 `--conditions=solid` 跑全文件，响应式读取用例会按设计失败（server 构建不追踪依赖），因此 solid 顺序验证针对 FR-020 探针（`reading-size` ↔ `store` 两向）与 browser 全套；`quickstart`/`plan` 已按此更新。
