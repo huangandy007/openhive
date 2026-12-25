@@ -3427,9 +3427,9 @@ function 造语音设施() {
   const 套接字: 假语音套接字[] = []
   let 捕获次数 = 0
   const deps: VoiceRuntimeDeps = {
-    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件：只实现 controller 真用到的那一件（getTracks）。
     getUserMedia: () => {
       捕获次数++
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件：只实现 controller 真用到的那一件（getTracks）。
       return Promise.resolve({ getTracks: () => [轨道] } as unknown as MediaStream)
     },
     createWebSocket: (url) => {

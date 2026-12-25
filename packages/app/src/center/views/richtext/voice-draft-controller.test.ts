@@ -214,6 +214,21 @@ interface 建环境选项 {
   底层控制器?: (deps: VoiceControllerDeps) => VoiceController
 }
 
+type 建环境结果 = {
+  controller: ReturnType<typeof 创建文档语音控制器>
+  store: ReturnType<typeof 建假草稿存储>
+  coordinator: ReturnType<typeof 建假协调器>
+  draftView: ReturnType<typeof 建假选区视图>
+  toast: string[]
+  inserted: string[]
+  proofreadCalls: ProofreadRequest[]
+}
+
+/** 注入底层控制器时没有 `建假语音控制器` 实例，`voice` 如实为 `undefined`。 */
+function 建环境(选项: 建环境选项 & { 底层控制器: NonNullable<建环境选项["底层控制器"]> }): 建环境结果 & {
+  voice: 假语音控制器 | undefined
+}
+function 建环境(选项?: Omit<建环境选项, "底层控制器">): 建环境结果 & { voice: 假语音控制器 }
 function 建环境(选项: 建环境选项 = {}) {
   const store = 建假草稿存储()
   const coordinator = 建假协调器()
@@ -254,7 +269,7 @@ function 建环境(选项: 建环境选项 = {}) {
 
   const controller = 创建文档语音控制器(deps)
   if (!选项.底层控制器 && !voice) throw new Error("假 controller 未被创建")
-  return { controller, voice: voice!, store, coordinator, draftView, toast, inserted, proofreadCalls }
+  return { controller, voice, store, coordinator, draftView, toast, inserted, proofreadCalls }
 }
 
 const 测试模型: VoiceModelRef = { providerID: "provider-a", modelID: "model-a" }
@@ -302,7 +317,7 @@ async function 冲刷微任务() {
 }
 
 /** 从已有草稿起跑「开始录音 → 追加 final → 自然收尾」并等到校对请求发出。 */
-async function 起校对(文本: string, 选项: Omit<建环境选项, "proofreadApi" | "currentModel"> = {}) {
+async function 起校对(文本: string, 选项: Omit<建环境选项, "proofreadApi" | "currentModel" | "底层控制器"> = {}) {
   const api = 建假校对接口()
   const env = 建环境({ ...选项, proofreadApi: api.api, currentModel: () => 测试模型 })
   env.store.map.set(路径, { text: 文本, proofread: { status: "idle" } })

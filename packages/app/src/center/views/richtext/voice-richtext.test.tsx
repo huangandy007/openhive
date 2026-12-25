@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { toaster } from "@opencode-ai/ui/toast"
 import { createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
@@ -33,6 +33,34 @@ import { DocumentVoice } from "./voice-panel"
  */
 
 const 挂过的: Array<() => void> = []
+
+/**
+ * 实例级 Storage 写探针：happy-dom 的 `spyOn(原型, ...)` 在方法被绑定到实例后拦不住，
+ * 这里用 `defineProperty` 直接覆盖实例方法，`localStorage` / `sessionStorage` 各挂一份。
+ */
+function 挂存储探针(存储: Storage) {
+  const 原写 = 存储.setItem.bind(存储)
+  const 原删 = 存储.removeItem.bind(存储)
+  const 原清 = 存储.clear.bind(存储)
+  const 写 = mock((name: string, value: string) => 原写(name, value))
+  const 删 = mock((name: string) => 原删(name))
+  const 清 = mock(() => 原清())
+  const 定义 = (键: "setItem" | "removeItem" | "clear", 值: unknown) =>
+    Object.defineProperty(存储, 键, { value: 值, configurable: true, writable: true })
+  定义("setItem", 写)
+  定义("removeItem", 删)
+  定义("clear", 清)
+  return {
+    写,
+    删,
+    清,
+    还原() {
+      定义("setItem", 原写)
+      定义("removeItem", 原删)
+      定义("clear", 原清)
+    },
+  }
+}
 
 beforeEach(() => {
   清空草稿()
@@ -1197,10 +1225,8 @@ describe("[FR-020] 语音草稿只驻留内存", () => {
     设自动保存参数({ 延迟: 100000 })
     localStorage.clear()
     sessionStorage.clear()
-    const 原型 = Object.getPrototypeOf(localStorage)
-    const 写 = spyOn(原型, "setItem")
-    const 删 = spyOn(原型, "removeItem")
-    const 清 = spyOn(原型, "clear")
+    const 本地 = 挂存储探针(localStorage)
+    const 会话 = 挂存储探针(sessionStorage)
     const 路径 = "/p/只存内存.md"
     try {
       const 视图 = 挂可编辑文档({ 路径, 正文: "原文" })
@@ -1221,15 +1247,23 @@ describe("[FR-020] 语音草稿只驻留内存", () => {
       expect(取入口(重挂.宿主).textContent).toBe(`🎤 ${中文词典["voice.button.label"]}`)
       expect(有(重挂.宿主, "document-voice-panel")).toBe(false)
 
-      expect(写.mock.calls).toEqual([])
-      expect(删.mock.calls).toEqual([])
-      expect(清.mock.calls).toEqual([])
+      expect(本地.写.mock.calls).toEqual([])
+      expect(本地.删.mock.calls).toEqual([])
+      expect(本地.清.mock.calls).toEqual([])
+      expect(会话.写.mock.calls).toEqual([])
+      expect(会话.删.mock.calls).toEqual([])
+      expect(会话.清.mock.calls).toEqual([])
       expect(localStorage.length).toBe(0)
       expect(sessionStorage.length).toBe(0)
+
+      // 探针：确认包装确实接在真实 Storage 上，避免「怎么调都是 0 次」的假绿（#005-18）。
+      localStorage.setItem("probe", "1")
+      sessionStorage.setItem("probe", "1")
+      expect(本地.写.mock.calls.length).toBe(1)
+      expect(会话.写.mock.calls.length).toBe(1)
     } finally {
-      写.mockRestore()
-      删.mockRestore()
-      清.mockRestore()
+      本地.还原()
+      会话.还原()
       localStorage.clear()
       sessionStorage.clear()
     }
