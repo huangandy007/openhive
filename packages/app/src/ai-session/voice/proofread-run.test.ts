@@ -12,7 +12,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { createProofreadRun, type ProofreadPhase } from "./proofread-run"
-import type { ProofreadOutcome, ProofreadRequest } from "./proofread-api"
+import type { ProofreadOutcome, ProofreadRequest } from "@/voice/proofread-api"
 
 const 原文 = "现代工作的特点是肌肤持续不断的上下文切换。"
 const 校对后 = "现代工作的特点是几乎持续不断的上下文切换。"

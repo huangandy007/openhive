@@ -23,10 +23,11 @@
  * 相位词表只有四个值；`setPhase(undefined)` 表示「清掉状态带」。
  */
 
-import type { ProofreadApi } from "./proofread-api"
+import type { ProofreadApi } from "@/voice/proofread-api"
+import type { ProofreadPhase } from "@/voice/types"
 import { 含唯一片段 } from "./proofread-replace"
 
-export type ProofreadPhase = "checking" | "corrected" | "skipped" | "failed"
+export type { ProofreadPhase }
 
 export interface ProofreadRunDeps {
   readonly editor: () => HTMLElement | undefined

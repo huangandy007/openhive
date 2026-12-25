@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test"
 import { VOICE_MAX_BUFFERED_BYTES, createVoiceController } from "./controller"
+import type { VoiceState } from "./types"
 
 /**
  * 语音状态机与 WS 协议骨架（025 T004）的用例。
@@ -238,6 +239,8 @@ interface 建立选项 {
   document?: Document
   /** 让 `createWebSocket` 同步抛错（模拟注入工厂在握手前就失败）。 */
   wsThrow?: unknown
+  /** 注入 `onStateChange`（T002 共享层适配）；不传时保持既有调用方形态。 */
+  onStateChange?: (state: VoiceState) => void
 }
 
 /** 组装一套全部注入的控制器与可观测假件。 */
@@ -256,6 +259,7 @@ function 建立(选项: 建立选项 = {}) {
     onFinal: [] as string[],
     onPreview: [] as Array<{ stable: string; volatile: string }>,
     onError: [] as string[],
+    stateChanges: [] as VoiceState[],
   }
 
   const controller = createVoiceController({
@@ -286,6 +290,14 @@ function 建立(选项: 建立选项 = {}) {
     onError: (key) => 调用.onError.push(key),
     now: 选项.now,
     ...(选项.document === undefined ? {} : { document: 选项.document }),
+    ...(选项.onStateChange === undefined
+      ? {}
+      : {
+          onStateChange: (state: VoiceState) => {
+            调用.stateChanges.push(state)
+            选项.onStateChange?.(state)
+          },
+        }),
   })
 
   return {
@@ -1295,5 +1307,95 @@ describe("T015 边界：track.ended / visibilitychange / dispose", () => {
     f.轨道.触发结束()
     expect(f.controller.state()).toEqual({ phase: "idle" })
     expect(f.调用.onError).toEqual([])
+  })
+})
+
+describe("T002 onStateChange（共享层适配）", () => {
+  test("各相位依次通知：requesting_permission → connecting → recording → finalizing → idle", async () => {
+    const f = 建立({ onStateChange: () => {} })
+
+    f.controller.toggle()
+    expect(f.调用.stateChanges).toEqual([{ phase: "requesting_permission" }])
+
+    await 排空()
+    expect(f.调用.stateChanges).toEqual([{ phase: "requesting_permission" }, { phase: "connecting" }])
+
+    f.ws().开启()
+    await 排空()
+    expect(f.controller.state().phase).toBe("recording")
+    expect(f.调用.stateChanges.at(-1)).toEqual({ phase: "recording" })
+
+    f.controller.toggle()
+    expect(f.调用.stateChanges.at(-1)).toEqual({ phase: "finalizing" })
+
+    f.ws().下行({ type: "session.closed" })
+    expect(f.调用.stateChanges).toEqual([
+      { phase: "requesting_permission" },
+      { phase: "connecting" },
+      { phase: "recording" },
+      { phase: "finalizing" },
+      { phase: "idle" },
+    ])
+  })
+
+  test("error / idle 落点快照：error 带 key、idle 不带；onError 仍恰一次", async () => {
+    const f = 建立({ onStateChange: () => {} })
+    await 到录音(f)
+
+    f.轨道.触发结束()
+
+    expect(f.调用.stateChanges).toEqual([
+      { phase: "requesting_permission" },
+      { phase: "connecting" },
+      { phase: "recording" },
+      { phase: "error", error: "voice.error.network" },
+    ])
+    expect(f.调用.onError).toEqual(["voice.error.network"])
+
+    const g = 建立({ deny: true, onStateChange: () => {} })
+    g.controller.toggle()
+    await 排空()
+
+    // 权限拒绝走 idle 落点：快照只剩 phase，错误提示仍只通过 onError 发一次。
+    expect(g.调用.stateChanges).toEqual([{ phase: "requesting_permission" }, { phase: "idle" }])
+    expect(g.调用.onError).toEqual(["voice.error.permission"])
+  })
+
+  test("取消后不再触发：迟到的授权返回与 WS open 不产生通知", async () => {
+    const f = 建立({ deferMedia: true, onStateChange: () => {} })
+    f.controller.toggle()
+    expect(f.调用.stateChanges).toEqual([{ phase: "requesting_permission" }])
+
+    f.controller.cancel()
+    expect(f.调用.stateChanges).toEqual([{ phase: "requesting_permission" }, { phase: "idle" }])
+
+    f.解开授权()
+    await 排空()
+    expect(f.调用.stateChanges).toEqual([{ phase: "requesting_permission" }, { phase: "idle" }])
+    expect(f.轨道.停止次数).toBe(1)
+
+    const g = 建立({ onStateChange: () => {} })
+    g.controller.toggle()
+    await 排空()
+    expect(g.controller.state().phase).toBe("connecting")
+    const 取消前通知数 = g.调用.stateChanges.length
+
+    g.controller.cancel()
+    expect(g.调用.stateChanges.length).toBe(取消前通知数 + 1)
+
+    g.ws().开启()
+    await 排空()
+    expect(g.调用.stateChanges.length).toBe(取消前通知数 + 1)
+    expect(g.controller.state().phase).toBe("idle")
+  })
+
+  test("不传 onStateChange：既有调用方零变化，状态迁移照旧", async () => {
+    const f = 建立()
+    await 到录音(f)
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("finalizing")
+    f.ws().下行({ type: "session.closed" })
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.调用.stateChanges).toEqual([])
   })
 })

@@ -1,7 +1,14 @@
 import { marked } from "marked"
-import { createEffect, createMemo, createSignal, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, onMount, Show, type JSX } from "solid-js"
+import { useAuthSession } from "@/auth/session-context"
 import { decodeBytes, type FileContent, type LoadFileContent } from "@/center/file-content"
-import { extensionOf, type ViewComponent } from "@/center/view-registry"
+import { 图文扩展名 } from "@/center/file-type-extensions"
+import { usePaneVisibility } from "@/center/pane-visibility"
+import { extensionOf, type ViewComponent, type ViewProps } from "@/center/view-registry"
+import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
+import { currentVoiceModel, type VoiceModelRef } from "@/voice/model-source"
+import { createProofreadApi, type ProofreadApi } from "@/voice/proofread-api"
+import { 浏览器语音依赖, isVoiceSupported, type VoiceRuntimeDeps } from "@/voice/support"
 import { BinaryView, type BytesRenderer } from "./binary-view"
 import { 阅读字号, 设阅读字号, 步进, 最大字号, 最小字号 } from "./reading-size"
 import {
@@ -26,6 +33,8 @@ import {
 } from "./richtext/markdown-actions"
 import { 编辑工具栏, 工具栏钮 } from "./richtext-toolbar"
 import { 引用文件选择, 图片扩展 } from "./richtext/file-picker"
+import { DocumentVoice } from "./richtext/voice-panel"
+import { 解析语音插入选区, 写入语音文本, type 选区 } from "./richtext/voice-insert-target"
 import { 相对引用, 引用路径 } from "./richtext/richtext-path"
 import { sanitizeHtml } from "./sanitize-html"
 
@@ -165,6 +174,14 @@ export const renderPlainText: BytesRenderer = async (bytes, container) => {
   container.appendChild(pre)
 }
 
+interface 语音接入 {
+  readonly available?: () => boolean
+  readonly runtime: VoiceRuntimeDeps
+  readonly proofreadApi: ProofreadApi
+  readonly currentModel: () => VoiceModelRef | undefined
+  readonly coordinator: VoiceCaptureCoordinator
+}
+
 /**
  * 图文视图（`.md` / `.txt`）。
  *
@@ -183,15 +200,51 @@ export const renderPlainText: BytesRenderer = async (bytes, container) => {
  * ## 二进制文件仍然不给改
  *
  * `load` 判成 binary 的文件不建草稿：拿 base64 当正文存回去是在毁数据，不是「存不上」。
+ *
+ * ## 文档语音（030）
+ *
+ * 仅在 `props.save` 存在、可编辑、编辑态、`.md`/`.txt` 且语音可用时，在工具栏下方/正文上方
+ * 挂 `DocumentVoice`；预览态、其它扩展名与不可用时 DOM 与既有视图一致。入口卸载即走
+ * `DocumentVoice` 的 `cancelForLifecycle`（取消录音/在途校对、释放采集权、保留草稿）。
+ * 语音插入（T014）复用既有 `改草稿` 链路：选区优先当前聚焦选区，其次视图本地 `上次选区`
+ * （`onSelect`/`onInput`/工具栏落结论/插入后及失焦时更新），否则末尾；写入成功后自动保存/
+ * 冲突检测与既有编辑完全同路。
  */
-export const RichtextView: ViewComponent = (props) => {
+function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
+  const 会话 = useAuthSession()
+  const 栏可见性 = usePaneVisibility()
+  const 语音可用 = 语音.available ?? (() => 会话?.identity?.features?.voice === true && isVoiceSupported())
+
   /** 这份文件是不是可编辑的文本（binary / 还没读到 ⇒ false）。 */
   const [可编辑, set可编辑] = createSignal(取草稿(props.path) !== undefined)
   const [选文件, set选文件] = createSignal<"image" | "attachment" | undefined>()
   let 框: HTMLTextAreaElement | undefined
 
+  /** 视图本地的「上次选区」记忆（与 `draft-store` 的选区分开；用于语音插入时焦点不在正文上）。 */
+  let 上次选区: 选区 | undefined
+
+  /** 只记合法、落在 `[0, 长度]` 内的选区；越界 / 反向 / 非有限一律忽略（`#013-12` 同族：先立前提）。 */
+  const 记上次选区 = (start: number, end: number, 长度: number) => {
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return
+    const 起 = Math.trunc(start)
+    const 止 = Math.trunc(end)
+    if (起 < 0 || 止 < 起 || 止 > 长度) return
+    上次选区 = { start: 起, end: 止 }
+  }
+
+  const 记框选区 = (框引用: HTMLTextAreaElement) => {
+    记上次选区(框引用.selectionStart, 框引用.selectionEnd, 框引用.value.length)
+  }
+
   const 项 = () => (props.save ? 取草稿(props.path) : undefined)
   const 改着 = () => 项()?.mode === "edit"
+  const 显示语音入口 = () => {
+    if (!props.save) return false
+    if (!可编辑()) return false
+    if (!改着()) return false
+    if (!图文扩展名.includes(extensionOf(props.path) ?? "")) return false
+    return 语音可用()
+  }
 
   createEffect(() => {
     登记出口(props.path, { save: props.save, load: props.load })
@@ -255,11 +308,36 @@ export const RichtextView: ViewComponent = (props) => {
   /** 把纯函数的结论写回 store，并把焦点与选区交还编辑框。 */
   const 落结论 = (结论: 编辑快照) => {
     const 框引用 = 框
+    记上次选区(结论.start, 结论.end, 结论.value.length)
     改草稿(props.path, 结论.value, { start: 结论.start, end: 结论.end })
     queueMicrotask(() => {
       框引用?.focus()
       框引用?.setSelectionRange(结论.start, 结论.end)
     })
+  }
+
+  /**
+   * 语音面板「插入」的正文写入（030 T014 / 契约 §4）。
+   * 解析选区（当前聚焦选区 → 上次选区 → 末尾）→ `写入语音文本`（聚焦/选区/execCommand 优先）
+   * → 读回新值与实际选区 → 既有 `改草稿`（自动保存/冲突/脏状态）→ 更新上次选区。
+   * 任一步失败返回 false（不碰 store）；抛错交给控制器 `insert()` 兜底 toast。
+   */
+  const 插入语音文本 = (text: string): boolean => {
+    const 框引用 = 框
+    const 当前 = 项()
+    if (!框引用 || !当前 || 当前.mode !== "edit") return false
+    const 有焦点 = typeof document !== "undefined" && document.activeElement === 框引用
+    const 范围 = 解析语音插入选区({
+      有焦点,
+      当前选区: 有焦点 ? { start: 框引用.selectionStart, end: 框引用.selectionEnd } : undefined,
+      上次选区,
+      长度: 框引用.value.length,
+    })
+    if (!写入语音文本(框引用, text, 范围)) return false
+    const 新选区 = { start: 框引用.selectionStart, end: 框引用.selectionEnd }
+    记上次选区(新选区.start, 新选区.end, 框引用.value.length)
+    改草稿(props.path, 框引用.value, 新选区)
+    return true
   }
 
   const 快照 = (): 编辑快照 | undefined => {
@@ -427,6 +505,19 @@ export const RichtextView: ViewComponent = (props) => {
         }
       >
         <div class="flex w-full min-h-0 flex-1 flex-col p-4">
+          {/* 语音入口：编辑态工具栏下方、正文上方；离开编辑态（切预览/卸载）即卸载并触发清理。 */}
+          <Show when={显示语音入口()}>
+            <DocumentVoice
+              path={props.path}
+              runtime={语音.runtime}
+              proofreadApi={语音.proofreadApi}
+              currentModel={语音.currentModel}
+              coordinator={语音.coordinator}
+              split={栏可见性?.split()}
+              paneVisible={栏可见性?.visible()}
+              applyInsert={插入语音文本}
+            />
+          </Show>
           <textarea
             data-slot="richtext-editor"
             aria-label="文档正文"
@@ -443,12 +534,23 @@ export const RichtextView: ViewComponent = (props) => {
             value={项()?.content ?? ""}
             onInput={(事件) => {
               const el = 事件.currentTarget
+              记框选区(el)
               改草稿(props.path, el.value, { start: el.selectionStart, end: el.selectionEnd })
             }}
             onSelect={(事件) => {
               const el = 事件.currentTarget
               if (!项()) return
+              记框选区(el)
               // 正文与选区都取 DOM：同一个坐标口径（LF），与 `快照` 一致。
+              改草稿(props.path, el.value, { start: el.selectionStart, end: el.selectionEnd })
+            }}
+            onBlur={(事件) => {
+              // 真实 Chromium 点击光标 / 方向键 / Ctrl+Home/End 只触发 `selectionchange`，不触发
+              // `select`；失焦（去点语音入口/面板）时把当前光标记作上次选区并同步 store，
+              // 否则语音插入会沿用旧的末尾选区。
+              const el = 事件.currentTarget
+              if (!项()) return
+              记框选区(el)
               改草稿(props.path, el.value, { start: el.selectionStart, end: el.selectionEnd })
             }}
             onKeyDown={按键}
@@ -477,3 +579,36 @@ export const RichtextView: ViewComponent = (props) => {
     </>
   )
 }
+
+/**
+ * 文档语音接入的依赖注入（030 契约 §1）。
+ *
+ * 【保留的定制 · 同步上游时不要丢】—— openhive 文档编辑语音输入。
+ */
+export interface RichtextVoiceOptions {
+  /** 覆盖默认「身份 features.voice === true && isVoiceSupported()」判定；测试注入。 */
+  available?: () => boolean
+  runtime?: VoiceRuntimeDeps
+  proofreadApi?: ProofreadApi
+  currentModel?: () => VoiceModelRef | undefined
+  coordinator?: VoiceCaptureCoordinator
+}
+
+/**
+ * 创建图文视图组件：注入语音依赖，或直接用默认 `RichtextView`。
+ *
+ * 默认值按契约 §1 落到既有单一出处：身份＋浏览器能力、`浏览器语音依赖()`、
+ * `createProofreadApi()`、`currentVoiceModel`、`voiceCaptureCoordinator`。
+ */
+export function 创建RichtextView(voice?: RichtextVoiceOptions): ViewComponent {
+  const 接入: 语音接入 = {
+    available: voice?.available,
+    runtime: voice?.runtime ?? 浏览器语音依赖(),
+    proofreadApi: voice?.proofreadApi ?? createProofreadApi(),
+    currentModel: voice?.currentModel ?? currentVoiceModel,
+    coordinator: voice?.coordinator ?? voiceCaptureCoordinator,
+  }
+  return (props) => 图文视图(props, 接入)
+}
+
+export const RichtextView: ViewComponent = 创建RichtextView()

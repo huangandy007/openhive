@@ -26,11 +26,21 @@ export interface VoiceButtonProps {
   state: VoiceState
   available: boolean
   onToggle: () => void
+  /** 新增（030 T015）：被其他入口占用等禁用态；默认 false，保持旧 DOM。 */
+  disabled?: boolean
+  /** 新增（030 T015）：可访问/悬停提示，如「另一处正在语音输入」；默认 undefined。 */
+  hint?: string
 }
 
 export function VoiceButton(props: VoiceButtonProps): JSX.Element {
   const language = useLanguage()
   const 录音中 = () => props.state.phase === "recording"
+  const 禁用 = () => props.disabled === true
+  const 基础标签 = () => language.t(录音中() ? "voice.button.stop" : "voice.button.label")
+  // 中英文提示用对应分隔符，避免英文 aria-label 里出现全角逗号。
+  const 分隔 = () => ((language.locale() ?? "en").toLowerCase().startsWith("zh") ? "，" : ", ")
+  // hint 只在禁用态生效：启用态保持 025 原输出（aria-label 为基础标签、无 title）。
+  const 标签 = () => (禁用() && props.hint !== undefined ? `${基础标签()}${分隔()}${props.hint}` : 基础标签())
 
   return (
     <Show when={props.available}>
@@ -38,10 +48,15 @@ export function VoiceButton(props: VoiceButtonProps): JSX.Element {
         type="button"
         size="normal"
         variant="ghost-muted"
+        disabled={禁用()}
+        title={禁用() ? props.hint : undefined}
         aria-pressed={录音中()}
-        aria-label={language.t(录音中() ? "voice.button.stop" : "voice.button.label")}
+        aria-label={标签()}
         icon={<Icon name="microphone" />}
-        onClick={() => props.onToggle()}
+        onClick={() => {
+          if (禁用()) return
+          props.onToggle()
+        }}
       />
     </Show>
   )

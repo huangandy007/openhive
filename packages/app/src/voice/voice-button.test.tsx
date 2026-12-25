@@ -3,6 +3,7 @@ import { createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
+import { dict as 英文词典 } from "@/i18n/en"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { VoiceButton, type VoiceButtonProps } from "./voice-button"
 import type { VoicePhase } from "./types"
@@ -82,6 +83,8 @@ function 挂响应式(读取: () => VoiceButtonProps, locale: Locale = "en") {
       <VoiceButton
         state={读取().state}
         available={读取().available}
+        disabled={读取().disabled}
+        hint={读取().hint}
         onToggle={() => 读取().onToggle()}
       />
     ),
@@ -250,5 +253,89 @@ describe("点击与键盘：回调恰好一次", () => {
     expect(钮.tabIndex >= 0).toBe(true)
     钮.focus()
     expect(document.activeElement === 钮).toBe(true)
+  })
+})
+
+describe("030 T015：disabled / hint（右栏单路采集互斥提示）", () => {
+  const 忙 = 英文词典["voice.capture.busy"]
+
+  test("[FR-018] 默认不传 disabled/hint：无 disabled、无 title、aria-label 仍是基础标签", () => {
+    const { 宿主 } = 挂()
+    const 钮 = 取按钮(宿主)
+
+    expect(钮.disabled).toBe(false)
+    expect(钮.getAttribute("disabled") === null).toBe(true)
+    expect(钮.getAttribute("title") === null).toBe(true)
+    expect(钮.getAttribute("aria-label")).toBe("Voice input")
+  })
+
+  test("[FR-017] disabled=true + hint：原生 disabled、title=hint、aria-label 含基础标签与提示；点击不触发", () => {
+    const { 宿主, 切换次数 } = 挂({ disabled: true, hint: 忙 })
+    const 钮 = 取按钮(宿主)
+
+    expect(钮.disabled).toBe(true)
+    expect(钮.getAttribute("disabled") !== null).toBe(true)
+    expect(钮.getAttribute("title")).toBe(忙)
+    expect(钮.getAttribute("aria-label")).toBe(`Voice input, ${忙}`)
+    expect(钮.getAttribute("aria-label")!.includes(忙)).toBe(true)
+
+    钮.click()
+    钮.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    expect(切换次数()).toBe(0)
+  })
+
+  test("[FR-017] disabled=true 且未传 hint：禁用但 title 为空、aria-label 仍是基础标签", () => {
+    const { 宿主 } = 挂({ disabled: true })
+
+    const 钮 = 取按钮(宿主)
+    expect(钮.disabled).toBe(true)
+    expect(钮.getAttribute("title") === null).toBe(true)
+    expect(钮.getAttribute("aria-label")).toBe("Voice input")
+  })
+
+  test("[FR-017] zh：hint 用 voice.capture.busy，aria-label / title 逐字含「另一处正在语音输入」", async () => {
+    await loadLocaleDict("zh")
+    const { 宿主 } = 挂({ disabled: true, hint: 中文词典["voice.capture.busy"] }, "zh")
+    const 钮 = 取按钮(宿主)
+
+    expect(钮.getAttribute("title")).toBe("另一处正在语音输入")
+    expect(钮.getAttribute("title")).toBe(中文词典["voice.capture.busy"])
+    expect(钮.getAttribute("aria-label")).toBe(
+      `${中文词典["voice.button.label"]}，${中文词典["voice.capture.busy"]}`,
+    )
+  })
+
+  test("[FR-018] 传 hint 但未 disabled：保持原输出（基础 aria-label、无 title、可点击）", () => {
+    const { 宿主, 切换次数 } = 挂({ hint: 忙 })
+    const 钮 = 取按钮(宿主)
+
+    expect(钮.disabled).toBe(false)
+    expect(钮.getAttribute("title") === null).toBe(true)
+    expect(钮.getAttribute("aria-label")).toBe("Voice input")
+    钮.click()
+    expect(切换次数()).toBe(1)
+  })
+
+  test("[FR-017] disabled 由 true 变 false：恢复可点击（响应式）", async () => {
+    const [禁用, 设禁用] = createSignal(true)
+    let 次数 = 0
+    const 宿主 = 挂响应式(() => ({
+      state: { phase: "idle" },
+      available: true,
+      disabled: 禁用(),
+      hint: 忙,
+      onToggle: () => 次数++,
+    }))
+
+    expect(取按钮(宿主).disabled).toBe(true)
+    取按钮(宿主).click()
+    expect(次数).toBe(0)
+
+    设禁用(false)
+    await 歇两拍()
+    expect(取按钮(宿主).disabled).toBe(false)
+    expect(取按钮(宿主).getAttribute("aria-label")).toBe("Voice input")
+    取按钮(宿主).click()
+    expect(次数).toBe(1)
   })
 })

@@ -16,6 +16,10 @@
     "./regression/new-session-panel-corner.spec.ts",
     "./regression/session-timeline-context-resize.spec.ts",
     "./utils/**/*.ts",
-    "./real-stack/**/*.ts"
+    "./real-stack/**/*.ts",
+    "./voice/**/*.ts",
+    "../src/i18n/desktop-native.ts",
+    "../src/i18n/en.ts",
+    "../src/i18n/zh.ts"
   ]
 }

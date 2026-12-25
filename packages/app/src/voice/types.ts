@@ -18,3 +18,12 @@ export interface VoiceState {
 export interface VoiceFeatures {
   voice?: boolean
 }
+
+/** 语音定稿校对的相位词表（025 扩展，2026-12-13）。`undefined` 表示清掉状态带。 */
+export type ProofreadPhase = "checking" | "corrected" | "skipped" | "failed"
+
+/**
+ * 文档侧校对状态全集（030 扩展）：`idle` 无状态带，`unavailable` 表示未选模型、
+ * 已保留原文；四相位与 025 的 `ProofreadPhase` 一致。
+ */
+export type VoiceProofreadStatus = "idle" | "checking" | "corrected" | "skipped" | "failed" | "unavailable"

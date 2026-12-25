@@ -8,8 +8,9 @@ import { createSignal, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { render } from "solid-js/web"
 import { ToastRegion } from "@/utils/toast"
-import { LanguageProvider } from "@/context/language"
+import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
+import { dict as 中文词典 } from "@/i18n/zh"
 import { 内容菜单 } from "@/center/content-menu"
 import { 案件动作列表, type 案件动作定义 } from "@/project/case-actions"
 import { SessionPanel, type SessionPanelData } from "./session-panel"
@@ -18,8 +19,9 @@ import { GENERIC_MODULE, type CapabilityManifest, type SkillCapability } from ".
 import { projectCapabilities } from "./projection"
 import { 取最近回复, 发送失败提示, 发送到会话, 登记待预填, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
 import { 技能句子 } from "./skill-drop"
-import type { VoiceRuntimeDeps } from "./voice/support"
-import type { ProofreadApi, ProofreadOutcome } from "./voice/proofread-api"
+import type { VoiceRuntimeDeps } from "@/voice/support"
+import type { ProofreadApi, ProofreadOutcome } from "@/voice/proofread-api"
+import { createVoiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type {
   ConflictChoice,
   MemoryApi,
@@ -3224,6 +3226,17 @@ const 语音假平台 = { platform: "web" } as unknown as Platform
  */
 const 语音原语环境 = 原语环境
 
+/** FR-018 固定中文文案用：`LanguageProvider` 默认 en，用前先 `await loadLocaleDict("zh")`。 */
+const 语音中文环境 = (内容: () => JSX.Element) => (
+  <PlatformProvider value={语音假平台}>
+    <LanguageProvider locale="zh">
+      <DialogProvider>
+        <FileComponentProvider component={假文件}>{内容()}</FileComponentProvider>
+      </DialogProvider>
+    </LanguageProvider>
+  </PlatformProvider>
+)
+
 /** 025 T008：右栏语音用例的注入面（三条真实工厂 ＋ 两个可观测接缝）。 */
 interface 语音右栏参 {
   语音可用?: boolean
@@ -3234,14 +3247,19 @@ interface 语音右栏参 {
   当前模型?: () => { providerID: string; modelID: string } | undefined
   /** 025 扩展：校对请求的注入点（省略 = 真 `fetch`；本组一律注入假件）。 */
   校对接口?: ProofreadApi
+  /** 030 T015：互斥协调器（省略时**每次挂载**新建独立实例，避免页面级单例跨用例串扰）。 */
+  语音采集协调器?: VoiceCaptureCoordinator
+  /** 030 T015：断言固定中文提示时用 `"zh"`（默认 en 保持既有断言逐字不变）。 */
+  语言?: Locale
 }
 
 /**
  * 一棵右栏本体（不含挂载）。`会话id` 做成访问器：T008 的「切换会话取消」要靠它改 `sessionID`。
  * 一份、不抄第二份——T007 与 T008 两组都用它（`LEARNINGS #002-06`）。
  */
-const 语音右栏 = (props: 语音右栏参, 会话id: () => string) =>
-  语音原语环境(() => (
+const 语音右栏 = (props: 语音右栏参, 会话id: () => string) => {
+  const 协调器 = props.语音采集协调器 ?? createVoiceCaptureCoordinator()
+  const 内容 = () => (
     <SessionPanel
       data={夹具数据()}
       directory="/tmp/openhive-test"
@@ -3256,8 +3274,11 @@ const 语音右栏 = (props: 语音右栏参, 会话id: () => string) =>
       onSubmitPrompt={props.onSubmitPrompt}
       当前模型={props.当前模型}
       校对接口={props.校对接口}
+      语音采集协调器={协调器}
     />
-  ))
+  )
+  return props.语言 === "zh" ? 语音中文环境(内容) : 语音原语环境(内容)
+}
 
 function 摆语音右栏(props: 语音右栏参) {
   return 挂(() => 语音右栏(props, () => "ses_1"))
@@ -3404,9 +3425,13 @@ class 假音频上下文 {
 function 造语音设施() {
   const 轨道 = new 假语音轨道()
   const 套接字: 假语音套接字[] = []
+  let 捕获次数 = 0
   const deps: VoiceRuntimeDeps = {
-    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件：只实现 controller 真用到的那一件（getTracks）。
-    getUserMedia: () => Promise.resolve({ getTracks: () => [轨道] } as unknown as MediaStream),
+    getUserMedia: () => {
+      捕获次数++
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件：只实现 controller 真用到的那一件（getTracks）。
+      return Promise.resolve({ getTracks: () => [轨道] } as unknown as MediaStream)
+    },
     createWebSocket: (url) => {
       const socket = new 假语音套接字(url)
       套接字.push(socket)
@@ -3419,6 +3444,7 @@ function 造语音设施() {
   return {
     deps,
     轨道,
+    捕获次数: () => 捕获次数,
     ws: () => {
       const socket = 套接字.at(-1)
       if (!socket) throw new Error("还没建 WebSocket（切换入口没接到 controller？）")
@@ -4023,6 +4049,356 @@ describe("025 扩展：定稿后校对接线", () => {
     校对.落定({ kind: "failed" })
     await 等到(() => 校对状态文本(宿主) === "Proofread did not finish; your original text is kept.")
     expect(输入框里的话(宿主)).toBe("这个帐户进账")
+  })
+})
+
+// ── 030 T015：单路采集协调与互斥提示（FR-017 / FR-018）────────────────────────
+//
+// 右栏与文档共享同一个 `VoiceCaptureCoordinator`，owner 每实例唯一（`prompt#<n>`）。
+// 这一组钉**接线**：被文档占用时按钮禁用并提示、点击与 `voice.toggle` 都不申请麦克风；
+// 释放后恢复；右栏正常开始取得 prompt；自然收尾/取消/出错/切会话/卸载都释放。
+
+function 取右栏麦克风(宿主: HTMLElement): HTMLButtonElement {
+  const 钮们 = [...宿主.querySelectorAll<HTMLButtonElement>("button[data-component='icon-button-v2']")]
+  const 钮 = 钮们.find((候选) => (候选.getAttribute("aria-label") ?? "").includes(中文词典["voice.button.label"]))
+  expect(钮 !== undefined).toBe(true)
+  if (!钮) throw new Error("缺少右栏麦克风按钮")
+  return 钮
+}
+
+describe("[FR-018] 右栏语音单路采集协调（与文档互斥）", () => {
+  // 与 T008 / 校对组同一装置：controller 握手后 `new AudioWorkletNode(...)`，happy-dom 无此全局。
+  beforeEach(() => {
+    原工作节点 = Reflect.get(globalThis, "AudioWorkletNode")
+    Reflect.set(globalThis, "AudioWorkletNode", 假工作节点)
+  })
+
+  afterEach(() => {
+    if (原工作节点 === undefined) Reflect.deleteProperty(globalThis, "AudioWorkletNode")
+    else Reflect.set(globalThis, "AudioWorkletNode", 原工作节点)
+  })
+
+  test("[FR-018] 协调器预持文档 owner：右栏麦克风禁用 + 提示，点击与 voice.toggle 均不申请麦克风；释放后恢复并取得 prompt", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 文档owner = "document:/p/纪要.md#1"
+    expect(协调器.tryAcquire(文档owner)).toBe(true)
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 摆语音右栏({
+      语言: "zh",
+      语音可用: true,
+      语音依赖: 设施.deps,
+      语音采集协调器: 协调器,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+    })
+
+    const 钮 = 取右栏麦克风(宿主)
+    expect(钮.disabled).toBe(true)
+    expect(钮.getAttribute("title")).toBe(中文词典["voice.capture.busy"])
+    const 标签 = 钮.getAttribute("aria-label") ?? ""
+    expect(标签.includes(中文词典["voice.button.label"])).toBe(true)
+    expect(标签.includes("另一处正在语音输入")).toBe(true)
+    expect(标签.includes(中文词典["voice.capture.busy"])).toBe(true)
+
+    钮.click()
+    钮.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    // `voice.toggle` 命令入口同样必须被 guard 拦住（不能只靠按钮 disabled）。
+    const 切换入口 = 切换.at(-1)
+    expect(切换入口 !== undefined).toBe(true)
+    切换入口!()
+    await 排空()
+    expect(设施.捕获次数()).toBe(0)
+    expect(协调器.activeOwner()).toBe(文档owner)
+    expect(宿主.querySelector('[data-slot="voice-preview-strip"]') === null).toBe(true)
+    expect(宿主.querySelector('[data-slot="session-tools"]') !== null).toBe(true)
+
+    // 释放后恢复可用：标签回基础文案、无 title、可点击；点击启动并取得 prompt。
+    协调器.release(文档owner)
+    await 排空()
+    const 恢复钮 = 取右栏麦克风(宿主)
+    expect(恢复钮.disabled).toBe(false)
+    expect(恢复钮.getAttribute("title") === null).toBe(true)
+    expect(恢复钮.getAttribute("aria-label")).toBe(中文词典["voice.button.label"])
+    恢复钮.click()
+    await 排空()
+    expect(设施.捕获次数()).toBe(1)
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
+  })
+
+  test("[FR-018] 文档占用/释放动态驱动右栏禁用态与提示（响应式）", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 设施 = 造语音设施()
+    const 宿主 = 摆语音右栏({
+      语言: "zh",
+      语音可用: true,
+      语音依赖: 设施.deps,
+      语音采集协调器: 协调器,
+    })
+
+    // 空闲基线：不是「一开始就禁用」。
+    expect(取右栏麦克风(宿主).disabled).toBe(false)
+    expect(取右栏麦克风(宿主).getAttribute("aria-label")).toBe(中文词典["voice.button.label"])
+
+    const 文档owner = "document:/p/a.md#2"
+    expect(协调器.tryAcquire(文档owner)).toBe(true)
+    await 排空()
+    const 被占钮 = 取右栏麦克风(宿主)
+    expect(被占钮.disabled).toBe(true)
+    expect(被占钮.getAttribute("title")).toBe(中文词典["voice.capture.busy"])
+    expect((被占钮.getAttribute("aria-label") ?? "").includes("另一处正在语音输入")).toBe(true)
+
+    协调器.release(文档owner)
+    await 排空()
+    expect(取右栏麦克风(宿主).disabled).toBe(false)
+  })
+
+  test("[FR-018] 右栏正常开始取得 prompt；自然收尾（finalizing→idle）释放", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 摆语音右栏({
+      语言: "zh",
+      语音可用: true,
+      语音依赖: 设施.deps,
+      语音采集协调器: 协调器,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+    })
+
+    // 直接点麦克风按钮（用户入口）开始：取得 prompt + 申请麦克风。
+    取右栏麦克风(宿主).click()
+    await 排空()
+    expect(设施.捕获次数()).toBe(1)
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
+    设施.ws().开启()
+    await 排空()
+    // 回放一条 partial 让组件同步到 recording（同 `开始录音` 的等待路径），按钮文案变成「结束语音输入」。
+    设施.ws().下行({ type: "partial", seq: 1, stable_text: "你好", volatile_text: "" })
+    await 排空()
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
+
+    // 再点一次（结束）→ finalizing → 服务端 session.closed → idle。
+    const 录音钮 = 宿主.querySelector<HTMLButtonElement>('button[aria-label="结束语音输入"]')
+    expect(录音钮 !== null).toBe(true)
+    录音钮!.click()
+    expect(宿主.querySelector('[data-slot="voice-preview-strip"]') !== null).toBe(true)
+    设施.ws().下行({ type: "session.closed" })
+
+    await 等到(() => 协调器.activeOwner() === undefined)
+    expect(协调器.activeOwner()).toBe(undefined)
+    await 等到(() => 宿主.querySelector('[data-slot="session-tools"]') !== null)
+  })
+
+  test("[FR-018] 预览带取消释放 prompt", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 摆语音右栏({
+      语言: "zh",
+      语音可用: true,
+      语音依赖: 设施.deps,
+      语音采集协调器: 协调器,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+    })
+    await 开始录音(设施, 切换)
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
+
+    const 取消钮 = 宿主.querySelector<HTMLElement>('[data-slot="voice-preview-strip"] button')
+    expect(取消钮 !== null).toBe(true)
+    取消钮!.click()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(undefined)
+    expect(宿主.querySelector('[data-slot="session-tools"]') !== null).toBe(true)
+  })
+
+  test("[FR-018] 出错释放 prompt；error 上再次切换只 dismiss 不申请采集权，下一次从 idle 点击才重新获取", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 宿主 = 摆语音右栏({
+      语言: "zh",
+      语音可用: true,
+      语音依赖: 设施.deps,
+      语音采集协调器: 协调器,
+      onVoiceToggleReady: (toggle) => 切换.push(toggle),
+    })
+    await 开始录音(设施, 切换)
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
+    expect(设施.捕获次数()).toBe(1)
+
+    设施.ws().报错()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(undefined)
+    expect(宿主.querySelector('[data-slot="voice-preview-strip"]') === null).toBe(true)
+    expect(设施.捕获次数()).toBe(1)
+
+    // 之前阶段为 error：toggle 仅 dismiss 回 idle，不 acquire、不 getUserMedia。
+    切换.at(-1)!()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(undefined)
+    expect(设施.捕获次数()).toBe(1)
+    expect(宿主.querySelector('[data-slot="voice-preview-strip"]') === null).toBe(true)
+    expect(宿主.querySelector('[data-slot="session-tools"]') !== null).toBe(true)
+
+    // 下一次从 idle 点击才重新 acquire + toggle。
+    切换.at(-1)!()
+    await 排空()
+    expect(设施.捕获次数()).toBe(2)
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
+  })
+
+  test("[FR-018] 切换会话释放 prompt", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const [会话id, set会话id] = createSignal("ses_1")
+    const 宿主 = 挂(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 设施.deps,
+          语音采集协调器: 协调器,
+          onVoiceToggleReady: (toggle) => 切换.push(toggle),
+        },
+        会话id,
+      ),
+    )
+    await 开始录音(设施, 切换)
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
+
+    set会话id("ses_2")
+    await 排空()
+    expect(协调器.activeOwner()).toBe(undefined)
+    await 等到(() => 宿主.querySelector('[data-slot="session-tools"]') !== null)
+  })
+
+  test("[FR-018] 同页两个右栏实例共享协调器：各持唯一 owner，互斥且卸载只释放自己的锁", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 设施A = 造语音设施()
+    const 设施B = 造语音设施()
+    const 甲 = 挂可卸(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 设施A.deps,
+          语音采集协调器: 协调器,
+        },
+        () => "ses_1",
+      ),
+    )
+    const 乙 = 挂可卸(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 设施B.deps,
+          语音采集协调器: 协调器,
+        },
+        () => "ses_1",
+      ),
+    )
+
+    // 甲开始录音：取得自己的唯一 owner。
+    取右栏麦克风(甲.宿主).click()
+    await 排空()
+    expect(设施A.捕获次数()).toBe(1)
+    const owner甲 = 协调器.activeOwner()
+    expect(owner甲).toMatch(/^prompt#\d+$/)
+
+    // 乙被甲占用：麦克风禁用，程序化点击也不得申请麦克风。
+    const 乙麦克风 = 取右栏麦克风(乙.宿主)
+    expect(乙麦克风.disabled).toBe(true)
+    expect(乙麦克风.getAttribute("title")).toBe(中文词典["voice.capture.busy"])
+    乙麦克风.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+    await 排空()
+    expect(设施B.捕获次数()).toBe(0)
+    expect(协调器.activeOwner()).toBe(owner甲)
+
+    // 乙卸载：只能释放自己的 owner，不能误放甲持有的锁。
+    乙.卸载()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(owner甲)
+
+    // 甲卸载释放自己的锁；随后乙（重挂）可拿到与甲不同的唯一 owner。
+    甲.卸载()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(undefined)
+    const 丙 = 挂可卸(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 设施B.deps,
+          语音采集协调器: 协调器,
+        },
+        () => "ses_1",
+      ),
+    )
+    取右栏麦克风(丙.宿主).click()
+    await 排空()
+    expect(设施B.捕获次数()).toBe(1)
+    const owner丙 = 协调器.activeOwner()
+    expect(owner丙).toMatch(/^prompt#\d+$/)
+    expect(owner丙 === owner甲).toBe(false)
+  })
+
+  test("[FR-018] 卸载释放自己持有的 prompt", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const { 卸载 } = 挂可卸(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 设施.deps,
+          语音采集协调器: 协调器,
+          onVoiceToggleReady: (toggle) => 切换.push(toggle),
+        },
+        () => "ses_1",
+      ),
+    )
+    await 开始录音(设施, 切换)
+    expect(协调器.activeOwner()).toMatch(/^prompt#\d+$/)
+
+    卸载()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(undefined)
+  })
+
+  test("[FR-018] 右栏被文档占用时卸载：不得释放文档的锁", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 文档owner = "document:/p/b.md#1"
+    expect(协调器.tryAcquire(文档owner)).toBe(true)
+    const 设施 = 造语音设施()
+    const { 卸载 } = 挂可卸(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 设施.deps,
+          语音采集协调器: 协调器,
+        },
+        () => "ses_1",
+      ),
+    )
+
+    卸载()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(文档owner)
+    // 文档自己释放才恢复空闲。
+    协调器.release(文档owner)
+    expect(协调器.activeOwner()).toBe(undefined)
   })
 })
 
