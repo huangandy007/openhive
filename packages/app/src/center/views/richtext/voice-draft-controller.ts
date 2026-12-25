@@ -403,6 +403,11 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     // 作废在途 / 已排队的校对（代次++ + checking→idle；已完成状态保留）：
     // 无论插入成功或失败，旧回包都不得再改草稿；失败时也不会在插入后突然开始校对。
     作废在途校对()
+    // 待定稿 / 待校对是「尚未进入当前草稿快照」的中间态：本次插入只针对当前 store 文本。
+    // 不清会让旧 IME 待定稿在 compositionend 时灌回草稿（成功清空后「草稿复活」并触发校对）；
+    // 失败时也一并丢弃，避免失败后草稿被旧待定稿改写、状态跳到 checking。
+    待定稿 = []
+    needProofread = false
 
     let 成功 = false
     try {
@@ -411,6 +416,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       成功 = false
     }
     if (成功) {
+      // 成功清空后面板收起、compositionend 可能不再到达：重置组合态，避免后续 final 卡在待定稿队列。
+      // 失败时面板与语音框仍在，保留组合态，后续新 final 仍按组合队列正常等待 compositionend。
+      输入法组合中 = false
       store.clear(path)
       return true
     }

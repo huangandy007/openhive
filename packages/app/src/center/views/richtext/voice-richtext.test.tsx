@@ -147,6 +147,18 @@ function 选中正文(框: HTMLTextAreaElement, start: number, end: number) {
 }
 
 /**
+ * 压制 happy-dom 在程序化 `setSelectionRange` / `setRangeText` 时同步派发的选区事件，
+ * 用来隔离「必须由视图显式记录 / 落库」的那一笔（否则自带的 select 会把缺失掩盖掉）。
+ */
+function 压制事件(框: HTMLTextAreaElement, 类型们: readonly string[]) {
+  const 原派发 = 框.dispatchEvent.bind(框)
+  return spyOn(框, "dispatchEvent").mockImplementation((事件) => {
+    if (类型们.includes(事件.type)) return true
+    return 原派发(事件)
+  })
+}
+
+/**
  * 挂一份可编辑的图文视图：`load` 读当前「盘上」正文，`save` 成功时更新盘上正文（切预览后
  * `BinaryView` 重读得到刚存下的内容，与真实服务端一致）。
  */
@@ -543,9 +555,14 @@ describe("[FR-013] 插入位置与选区记忆", () => {
     await 视图.进入编辑()
 
     const 编辑框 = 取编辑框(视图.宿主)
-    编辑框.focus()
-    编辑框.setSelectionRange(1, 1)
-    编辑框.dispatchEvent(new Event("input", { bubbles: true }))
+    const 派发 = 压制事件(编辑框, ["select"])
+    try {
+      编辑框.focus()
+      编辑框.setSelectionRange(1, 1)
+      编辑框.dispatchEvent(new Event("input", { bubbles: true }))
+    } finally {
+      派发.mockRestore()
+    }
     设语音草稿文本(路径, "语音")
     await 落定()
     await 展开语音面板(视图.宿主)
@@ -557,6 +574,30 @@ describe("[FR-013] 插入位置与选区记忆", () => {
     await 落定()
 
     expect(编辑框.value).toBe("甲语音乙丙")
+    expect(编辑框.selectionStart).toBe(3)
+    expect(编辑框.selectionEnd).toBe(3)
+  })
+
+  test("[FR-013] 选中一段（select）后焦点移到插入按钮：插入替换该记忆选区", async () => {
+    await loadLocaleDict("zh")
+    const 路径 = "/p/选区记忆.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "甲乙丙" })
+    await 视图.进入编辑()
+
+    const 编辑框 = 取编辑框(视图.宿主)
+    选中正文(编辑框, 1, 2)
+    设语音草稿文本(路径, "语音")
+    await 落定()
+    await 展开语音面板(视图.宿主)
+
+    // 焦点移到插入按钮后既无当前选区焦点，也不再有 input/select；只能靠 onSelect 记下的 {1,2}。
+    const 插入钮 = 取插入按钮(视图.宿主)
+    插入钮.focus()
+    expect(document.activeElement === 编辑框).toBe(false)
+    插入钮.click()
+    await 落定()
+
+    expect(编辑框.value).toBe("甲语音丙")
     expect(编辑框.selectionStart).toBe(3)
     expect(编辑框.selectionEnd).toBe(3)
   })
@@ -594,8 +635,14 @@ describe("[FR-013] 插入位置与选区记忆", () => {
     选中正文(编辑框, 0, 2)
     const 粗体 = 视图.宿主.querySelector<HTMLButtonElement>("[data-action='bold']")
     expect(粗体 !== null).toBe(true)
-    粗体!.click()
-    await 落定()
+    // 压制落结论的 setSelectionRange 自带 select：只能靠落结论里显式的记上次选区。
+    const 派发 = 压制事件(编辑框, ["select", "input"])
+    try {
+      粗体!.click()
+      await 落定()
+    } finally {
+      派发.mockRestore()
+    }
     expect(编辑框.value).toBe("**甲乙**")
     expect(编辑框.selectionStart).toBe(2)
     expect(编辑框.selectionEnd).toBe(4)
@@ -627,8 +674,14 @@ describe("[FR-013] 插入位置与选区记忆", () => {
     设语音草稿文本(路径, "语音")
     await 落定()
     await 展开语音面板(视图.宿主)
-    取插入按钮(视图.宿主).click()
-    await 落定()
+    // 压制写入时 setRangeText/setSelectionRange 自带 select：只能靠插入成功后显式刷新上次选区。
+    const 派发 = 压制事件(编辑框, ["select", "input"])
+    try {
+      取插入按钮(视图.宿主).click()
+      await 落定()
+    } finally {
+      派发.mockRestore()
+    }
     expect(编辑框.value).toBe("甲语音乙丙")
     expect(编辑框.selectionStart).toBe(3)
 
