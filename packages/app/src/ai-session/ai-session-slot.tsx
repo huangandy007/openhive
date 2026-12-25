@@ -398,6 +398,7 @@ function 右栏主体(props: {
   }
   // 030 T015 / 契约 §4：把本栏当前选定的模型登记为共享语音层的模型来源（文档语音校对用）。
   // 不复制 `local.model.current()` 规则——直接交同一个解析器；卸载时只注销自己登记的那一份。
+  // `model-source` 会保留最近一次成功解析值作为注销后的回退（右栏折叠/卸载后文档校对仍可用）。
   const 注销语音模型来源 = registerVoiceModelSource(现在认的模型)
   onCleanup(注销语音模型来源)
 

@@ -1368,7 +1368,7 @@ describe("插入正文 [FR-015][FR-019]", () => {
     expect(env.toast).toEqual(["voice.error.insertFailed"])
   })
 
-  test("[FR-015] 空文本或录音/定稿中：返回 false，不调用 applyInsert、不 toast、不动草稿", () => {
+  test("[FR-015] 空文本或采集忙碌阶段（授权/连接/录音/定稿）：返回 false，不调用 applyInsert、不 toast、不动草稿", () => {
     for (const 草稿 of [undefined, { text: "", proofread: { status: "idle" as const } }] as const) {
       const env = 建环境()
       if (草稿) env.store.map.set(路径, 草稿)
@@ -1382,11 +1382,14 @@ describe("插入正文 [FR-015][FR-019]", () => {
     const env = 建环境()
     env.store.map.set(路径, { text: "识别结果", proofread: { status: "idle" } })
     env.controller.toggleRecording()
-    env.voice.enterPhase("recording")
+    expect(env.coordinator.owner()).toBe(所有者)
 
-    expect(env.controller.insert()).toBe(false)
-    env.voice.enterPhase("finalizing")
-    expect(env.controller.insert()).toBe(false)
+    for (const 相位 of ["requesting_permission", "connecting", "recording", "finalizing"] as const) {
+      env.voice.enterPhase(相位)
+      expect(env.controller.state().phase).toBe(相位)
+      expect(env.controller.insert()).toBe(false)
+      expect(env.coordinator.owner(), `insert() 不得释放采集权（${相位}）`).toBe(所有者)
+    }
 
     expect(env.inserted).toEqual([])
     expect(env.toast).toEqual([])

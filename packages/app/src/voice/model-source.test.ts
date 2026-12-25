@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import {
   currentVoiceModel,
   registerVoiceModelSource,
+  重置语音模型来源仅测试,
   type VoiceModelRef,
   type VoiceModelSource,
 } from "./model-source"
@@ -35,6 +36,7 @@ function model(providerID: string, modelID: string): VoiceModelRef {
 
 afterEach(() => {
   for (const unregister of unregisters.splice(0)) unregister()
+  重置语音模型来源仅测试()
 })
 
 describe("登记与读取", () => {
@@ -62,7 +64,7 @@ describe("注销", () => {
     expect(currentVoiceModel()).toBe(undefined)
   })
 
-  test("注销后不再调用已注销的 source", () => {
+  test("注销后不再调用已注销的 source：保留最近解析回退（FR-010）", () => {
     let calls = 0
     const unregister = register(() => {
       calls++
@@ -72,7 +74,7 @@ describe("注销", () => {
     expect(calls).toBe(1)
 
     unregister()
-    expect(currentVoiceModel()).toBe(undefined)
+    expect(currentVoiceModel()).toEqual(model("openai", "gpt-4o"))
     expect(calls).toBe(1)
   })
 
@@ -139,6 +141,86 @@ describe("重复登记以后登记者为准", () => {
 
     expect(currentVoiceModel()).toEqual({ providerID: "p", modelID: "c" })
     expect(order).toEqual(["c"])
+  })
+})
+
+describe("最近成功解析值回退 [FR-010]", () => {
+  test("解析成功后注销：回退保留最近模型，且不再调用已注销 getter", () => {
+    let calls = 0
+    const unregister = register(() => {
+      calls++
+      return model("openai", "gpt-4o")
+    })
+
+    expect(currentVoiceModel()).toEqual(model("openai", "gpt-4o"))
+    unregister()
+    expect(currentVoiceModel()).toEqual(model("openai", "gpt-4o"))
+    expect(currentVoiceModel()).toEqual(model("openai", "gpt-4o"))
+    expect(calls).toBe(1)
+  })
+
+  test("从未解析成功：注销后仍为 undefined", () => {
+    const unregister = register(() => undefined)
+    expect(currentVoiceModel()).toBe(undefined)
+    unregister()
+    expect(currentVoiceModel()).toBe(undefined)
+  })
+
+  test("从未读取即注销：不产生缓存，仍为 undefined", () => {
+    const unregister = register(() => model("openai", "gpt-4o"))
+    unregister()
+    expect(currentVoiceModel()).toBe(undefined)
+  })
+
+  test("新登记覆盖旧回退：活动来源实时优先，解析成功后更新回退", () => {
+    const 旧 = register(() => model("openai", "gpt-4o"))
+    expect(currentVoiceModel()).toEqual({ providerID: "openai", modelID: "gpt-4o" })
+    旧()
+    expect(currentVoiceModel()).toEqual({ providerID: "openai", modelID: "gpt-4o" })
+
+    const 新 = register(() => model("anthropic", "claude"))
+    expect(currentVoiceModel()).toEqual({ providerID: "anthropic", modelID: "claude" })
+    新()
+    expect(currentVoiceModel()).toEqual({ providerID: "anthropic", modelID: "claude" })
+  })
+
+  test("活动来源返回 undefined：按未解析透传，不回落旧缓存也不擦除旧缓存", () => {
+    const 旧 = register(() => model("openai", "gpt-4o"))
+    expect(currentVoiceModel()).toEqual({ providerID: "openai", modelID: "gpt-4o" })
+    旧()
+
+    const 新 = register(() => undefined)
+    expect(currentVoiceModel()).toBe(undefined)
+    新()
+    expect(currentVoiceModel()).toEqual({ providerID: "openai", modelID: "gpt-4o" })
+  })
+
+  test("活动来源抛错：按未解析返回 undefined，不擦除旧缓存", () => {
+    const 旧 = register(() => model("openai", "gpt-4o"))
+    expect(currentVoiceModel()).toEqual({ providerID: "openai", modelID: "gpt-4o" })
+    旧()
+
+    const 坏 = register(() => {
+      throw new Error("model getter boom")
+    })
+    expect(() => currentVoiceModel()).not.toThrow()
+    expect(currentVoiceModel()).toBe(undefined)
+    坏()
+    expect(currentVoiceModel()).toEqual({ providerID: "openai", modelID: "gpt-4o" })
+  })
+
+  test("同一来源重新解析成新值后覆盖旧缓存；随后返回 undefined 不擦除最近的合法值", () => {
+    let ref: VoiceModelRef | undefined = model("openai", "gpt-4o")
+    const unregister = register(() => ref)
+
+    expect(currentVoiceModel()).toEqual(model("openai", "gpt-4o"))
+    ref = model("openai", "gpt-4o-mini")
+    expect(currentVoiceModel()).toEqual(model("openai", "gpt-4o-mini"))
+    ref = undefined
+    expect(currentVoiceModel()).toBe(undefined)
+
+    unregister()
+    expect(currentVoiceModel()).toEqual(model("openai", "gpt-4o-mini"))
   })
 })
 

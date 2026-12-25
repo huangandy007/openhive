@@ -5,6 +5,7 @@ import { CaseView } from "./case-view"
 import { 是案件路径, 解析案件路径 } from "./case-route"
 import { DegradedView, type DegradedReason } from "./degraded-view"
 import type { LoadFileContent, SaveFileContent } from "./file-content"
+import { PaneVisibilityContext } from "./pane-visibility"
 import { 当前重载代 } from "./session-edits"
 import { useCenterTabs } from "./tab-context"
 import { contentTabKey } from "./tab-store"
@@ -139,6 +140,19 @@ export function CenterContent(props: ParentProps<CenterContentProps>) {
 
   const 栏 = () => center.pane(props.pane ?? 0)
 
+  /**
+   * 本内容区所在栏的可见性（030 FR-016）：右栏收起时节点仍在但 `display:none`，
+   * 分屏变化也不会卸载视图 —— 由这里把「哪一栏 / 是否分屏 / 可不可见」交给视图，
+   * 让文档语音在分屏变化或栏隐藏时取消录音/在途校对（不是等卸载）。
+   */
+  const 栏位 = () => props.pane ?? 0
+  const 栏可见 = () => 栏位() === 0 || center.split()
+  const 栏可见性 = {
+    pane: 栏位,
+    split: () => center.split(),
+    visible: 栏可见,
+  }
+
   createEffect(() => {
     const 本栏 = 栏()
     const key = 本栏.active
@@ -231,8 +245,9 @@ export function CenterContent(props: ParentProps<CenterContentProps>) {
   const 露页 = () => props.pageVisible ?? true
 
   return (
-    <>
-      {/*
+    <PaneVisibilityContext.Provider value={栏可见性}>
+      <>
+        {/*
         页面**常驻**，不看它时只把它藏起来（`display:none`），而不是从树上摘掉。
         生产里 `children` 是上游路由页面，卸载重挂会丢掉整页状态（滚动位置、已取的数据、表单填写）。
         可见时用 `contents` 而非 `block`：不引入多余盒，页面仍是中栏原本的 flex 子项。
@@ -291,6 +306,7 @@ export function CenterContent(props: ParentProps<CenterContentProps>) {
           )
         }
       </Show>
-    </>
+      </>
+    </PaneVisibilityContext.Provider>
   )
 }

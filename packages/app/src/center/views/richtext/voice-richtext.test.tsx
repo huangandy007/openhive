@@ -631,6 +631,41 @@ describe("[FR-013] 插入位置与选区记忆", () => {
     expect(编辑框.selectionEnd).toBe(3)
   })
 
+  test("[FR-013] 光标只移动不派发 select/input：失焦时记录上次选区并同步草稿选区，插入落在该光标", async () => {
+    await loadLocaleDict("zh")
+    const 路径 = "/p/失焦选区.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "甲乙丙" })
+    await 视图.进入编辑()
+
+    const 编辑框 = 取编辑框(视图.宿主)
+    // 进入编辑后选区在末尾；只移动光标（真实 Chromium 的 selectionchange 路径），压制 select/input。
+    const 派发 = 压制事件(编辑框, ["select", "input"])
+    try {
+      编辑框.focus()
+      编辑框.setSelectionRange(1, 1)
+    } finally {
+      派发.mockRestore()
+    }
+    // 失焦（例如点击语音入口）必须记住当前光标，而不是停留在初始末尾。
+    编辑框.blur()
+    await 落定()
+    expect(document.activeElement === 编辑框).toBe(false)
+    expect(取草稿(路径)?.selection).toEqual({ start: 1, end: 1 })
+
+    设语音草稿文本(路径, "语音")
+    await 落定()
+    await 展开语音面板(视图.宿主)
+
+    const 插入钮 = 取插入按钮(视图.宿主)
+    插入钮.focus()
+    插入钮.click()
+    await 落定()
+
+    expect(编辑框.value).toBe("甲语音乙丙")
+    expect(编辑框.selectionStart).toBe(3)
+    expect(编辑框.selectionEnd).toBe(3)
+  })
+
   test("[FR-013] 未手动定位光标（焦点移走）：插入到正文末尾", async () => {
     await loadLocaleDict("zh")
     const 路径 = "/p/末尾.md"

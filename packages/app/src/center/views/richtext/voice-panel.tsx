@@ -43,7 +43,8 @@ import {
  * ## 插入（T014）
  *
  * 插入统一走控制器 `insert()`（清草稿/失败 toast 都由控制器负责，`applyInsert` 转发给视图的
- * 正文写入）；本组件只在返回 `true` 时收起面板，失败保留面板与草稿。
+ * 正文写入）；采集忙碌阶段（申请权限/连接/录音/定稿）按钮禁用；本组件只在返回 `true` 时收起
+ * 面板，失败保留面板与草稿。
  *
  * ## 计时
  *
@@ -69,6 +70,10 @@ export interface DocumentVoiceProps {
   coordinator?: VoiceCaptureCoordinator
   /** 转发给控制器 `applyInsert`（T010/T014 接正文插入）。 */
   applyInsert?: (text: string) => boolean
+  /** 中栏当前是否分屏；省略 = 裸挂（无分屏概念）。分屏变化会取消录音/在途校对并收起面板。 */
+  split?: boolean
+  /** 所在栏此刻是否可见（右栏收起为 false）；省略 = 可见。变为隐藏时取消录音/在途校对。 */
+  paneVisible?: boolean
 }
 
 /** 校对状态 → i18n key（T006 单一来源；`idle` 不渲染状态条）。 */
@@ -182,6 +187,23 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     onCleanup(() => 当前.cancelForLifecycle())
   })
 
+  // FR-016：分屏变化或所在栏被隐藏（右栏收起 display:none，节点不摘）时，同样必须取消当前
+  // 录音/在途校对、收起面板并释放采集权，草稿保留。裸挂（未传 split/paneVisible）不触发。
+  const 栏状态键 = () => `${props.split === undefined ? "无" : props.split ? "分" : "合"}|${props.paneVisible === false ? "隐" : "显"}`
+  createEffect(
+    on(
+      栏状态键,
+      (当前, 之前) => {
+        const 分屏变了 = 当前.split("|")[0] !== 之前?.split("|")[0]
+        const 被隐藏 = 当前.endsWith("|隐")
+        if (!分屏变了 && !被隐藏) return
+        控制器().cancelForLifecycle()
+        设展开(false)
+      },
+      { defer: true },
+    ),
+  )
+
   // 切换文档：面板收起（本地展开状态不跨文档保留）。
   createEffect(
     on(
@@ -256,10 +278,17 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
 
   const 点清空 = () => 控制器().clear()
 
-  const 插入禁用 = () => {
+  const 采集忙碌 = () => {
     const phase = 阶段()
-    return 草稿文本() === "" || phase === "recording" || phase === "finalizing"
+    return (
+      phase === "requesting_permission" ||
+      phase === "connecting" ||
+      phase === "recording" ||
+      phase === "finalizing"
+    )
   }
+
+  const 插入禁用 = () => 草稿文本() === "" || 采集忙碌()
   const 点插入 = () => {
     if (插入禁用()) return
     if (控制器().insert()) 设展开(false)

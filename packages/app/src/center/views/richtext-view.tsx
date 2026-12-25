@@ -3,6 +3,7 @@ import { createEffect, createMemo, createSignal, onMount, Show, type JSX } from 
 import { useAuthSession } from "@/auth/session-context"
 import { decodeBytes, type FileContent, type LoadFileContent } from "@/center/file-content"
 import { 图文扩展名 } from "@/center/file-type-extensions"
+import { usePaneVisibility } from "@/center/pane-visibility"
 import { extensionOf, type ViewComponent, type ViewProps } from "@/center/view-registry"
 import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import { currentVoiceModel, type VoiceModelRef } from "@/voice/model-source"
@@ -205,11 +206,13 @@ interface 语音接入 {
  * 仅在 `props.save` 存在、可编辑、编辑态、`.md`/`.txt` 且语音可用时，在工具栏下方/正文上方
  * 挂 `DocumentVoice`；预览态、其它扩展名与不可用时 DOM 与既有视图一致。入口卸载即走
  * `DocumentVoice` 的 `cancelForLifecycle`（取消录音/在途校对、释放采集权、保留草稿）。
- * 语音插入（T014）复用既有 `改草稿` 链路：选区优先当前聚焦选区，其次视图本地 `上次选区`，
- * 否则末尾；写入成功后自动保存/冲突检测与既有编辑完全同路。
+ * 语音插入（T014）复用既有 `改草稿` 链路：选区优先当前聚焦选区，其次视图本地 `上次选区`
+ * （`onSelect`/`onInput`/工具栏落结论/插入后及失焦时更新），否则末尾；写入成功后自动保存/
+ * 冲突检测与既有编辑完全同路。
  */
 function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
   const 会话 = useAuthSession()
+  const 栏可见性 = usePaneVisibility()
   const 语音可用 = 语音.available ?? (() => 会话?.identity?.features?.voice === true && isVoiceSupported())
 
   /** 这份文件是不是可编辑的文本（binary / 还没读到 ⇒ false）。 */
@@ -510,6 +513,8 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
               proofreadApi={语音.proofreadApi}
               currentModel={语音.currentModel}
               coordinator={语音.coordinator}
+              split={栏可见性?.split()}
+              paneVisible={栏可见性?.visible()}
               applyInsert={插入语音文本}
             />
           </Show>
@@ -537,6 +542,15 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
               if (!项()) return
               记框选区(el)
               // 正文与选区都取 DOM：同一个坐标口径（LF），与 `快照` 一致。
+              改草稿(props.path, el.value, { start: el.selectionStart, end: el.selectionEnd })
+            }}
+            onBlur={(事件) => {
+              // 真实 Chromium 点击光标 / 方向键 / Ctrl+Home/End 只触发 `selectionchange`，不触发
+              // `select`；失焦（去点语音入口/面板）时把当前光标记作上次选区并同步 store，
+              // 否则语音插入会沿用旧的末尾选区。
+              const el = 事件.currentTarget
+              if (!项()) return
+              记框选区(el)
               改草稿(props.path, el.value, { start: el.selectionStart, end: el.selectionEnd })
             }}
             onKeyDown={按键}

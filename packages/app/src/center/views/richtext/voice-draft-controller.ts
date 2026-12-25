@@ -30,9 +30,10 @@ import {
  * - 手动编辑/清空/重新开始录音把校对状态归位 idle；
  * - 自然收尾 `finalizing→idle`（未被抑制、未出错）触发全文校对；代次 + 快照保护旧回包；
  *   编辑/清空/重录/取消/生命周期/卸载均递增代次并作废在途结果（T011）。
- * - `insert()`（T014）：录音/定稿中或空文本拒绝；`checking` 时先取消在途校对（作废代次、
- *   `checking→idle`，已完成状态保留）；`applyInsert` 成功才清草稿，失败/抛错保留并 toast。
- *   正文写入配方归视图（`applyInsert`），本控制器不直接碰正文。
+ * - `insert()`（T014）：采集忙碌阶段（申请权限/连接/录音/定稿）或空文本拒绝；`checking` 时先
+ *   取消在途校对（作废代次、`checking→idle`，已完成状态保留）；`applyInsert` 成功才清草稿，
+ *   失败/抛错保留并 toast。正文写入配方归视图（`applyInsert`），本控制器不直接碰正文。
+ *   申请权限/连接也算忙碌：此阶段插入会清草稿/收起面板，而麦克风随即启动造成隐藏录音。
  *
  * 状态同步走 T002 的 `onStateChange`；T002 约定它可能早于 `release()` / `onError()` 触发，
  * 所以回调里只更新本地 signal、释放采集权与安排校对，**不重新进入 controller、不抛错**。
@@ -90,7 +91,10 @@ export interface 文档语音控制器 {
   setComposing(composing: boolean): void
   /** 清空当前文档草稿与校对状态；录音中继续且不释放采集权；不动正文。 */
   clear(): void
-  /** 插入当前草稿全文：成功清草稿并返回 true；失败保留并 toast；录音/定稿中或空文本返回 false。 */
+  /**
+   * 插入当前草稿全文：成功清草稿并返回 true；失败保留并 toast；
+   * 采集忙碌阶段（requesting_permission/connecting/recording/finalizing）或空文本返回 false。
+   */
   insert(): boolean
   /** 切换文档/切预览/卸载：取消录音与组合队列、取消在途校对、保留已入草稿、释放采集权。 */
   cancelForLifecycle(): void
@@ -399,7 +403,13 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
 
   function insert(): boolean {
     const phase = 状态().phase
-    if (phase === "recording" || phase === "finalizing") return false
+    if (
+      phase === "requesting_permission" ||
+      phase === "connecting" ||
+      phase === "recording" ||
+      phase === "finalizing"
+    )
+      return false
     const 文本 = 当前文本()
     if (文本 === "") return false
 

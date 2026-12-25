@@ -651,7 +651,7 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     expect(取按钮(宿主, "document-voice-insert").disabled).toBe(true)
   })
 
-  test("[FR-004] 插入按钮禁用规则：空文本与 recording/finalizing 禁用；有文本且 checking/corrected/skipped/failed/unavailable 可用", async () => {
+  test("[FR-004] 插入按钮禁用规则：空文本与采集忙碌阶段（授权/连接/录音/定稿）禁用；有文本且 checking/corrected/skipped/failed/unavailable 可用", async () => {
     await 准备中文()
     const { 宿主, 假 } = 挂面板()
     取按钮(宿主, "document-voice-entry").click()
@@ -674,11 +674,19 @@ describe("[FR-004] 面板结构、原生按钮与状态互斥", () => {
     await 歇两拍()
     expect(插入().disabled).toBe(false)
 
-    for (const 相位 of ["recording", "finalizing"] as const) {
+    const 忙碌阶段 = ["requesting_permission", "connecting", "recording", "finalizing"] as const
+    for (const 相位 of 忙碌阶段) {
       假.setPhase(相位)
       await 歇两拍()
-      expect(插入().disabled).toBe(true)
-      // 文本 / 清空在录音、定稿期间仍可用。
+      expect(插入().disabled, `插入应在 ${相位} 禁用`).toBe(true)
+      // 即便程序化事件绕过 disabled，也不得调用 insert 或收起面板/清草稿。
+      const 插入前 = 假.calls.insert
+      插入().dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+      await 歇两拍()
+      expect(假.calls.insert).toBe(插入前)
+      expect(有槽(宿主, "document-voice-panel")).toBe(true)
+      expect(取语音草稿(路径)?.text).toBe("有内容")
+      // 文本 / 清空在采集忙碌阶段仍可用。
       expect(取语音框(宿主).disabled).toBe(false)
       expect(取按钮(宿主, "document-voice-clear").disabled).toBe(false)
     }
