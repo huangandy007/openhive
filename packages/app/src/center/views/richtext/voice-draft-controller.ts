@@ -373,8 +373,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   function clear() {
-    // 清空抑制本会话自然收尾触发、作废在途校对；录音中不释放采集权。
-    suppressProofread = true
+    // 清空只作废在途/已排队的校对（代次递增 + 取消待校对）；不抑制后续自然收尾，
+    // 录音中清空后继续追加的 final 仍按 FR-009 在自然收尾时校对。录音中不释放采集权。
     needProofread = false
     proofreadGen++
     store.clear(path)

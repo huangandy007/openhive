@@ -1014,6 +1014,45 @@ describe("自动校对触发 [FR-009]", () => {
     expect(env.inserted).toEqual([])
   })
 
+  test("[FR-009][FR-012] 录音中清空后继续识别：后续 final 从空文本追加，自然收尾照常校对全文", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+    env.store.map.set(路径, { text: "旧草稿", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.voice.final("被清空")
+    env.controller.clear()
+    env.voice.final("新内容")
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)?.text).toBe("新内容")
+    expect(api.requests).toEqual([
+      { text: "新内容", providerID: 测试模型.providerID, modelID: 测试模型.modelID },
+    ])
+    expect(env.store.map.get(路径)?.proofread.status).toBe("checking")
+
+    api.resolve(0, { kind: "ok", text: "新内容（校）", corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: "新内容（校）", proofread: { status: "corrected" } })
+  })
+
+  test("[FR-009][FR-011] 自然收尾已排队微任务时清空：旧触发作废、不发起校对", async () => {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+    env.store.map.set(路径, { text: "待校对", proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    env.controller.clear()
+    await 冲刷微任务()
+
+    expect(api.requests).toEqual([])
+    expect(env.store.map.get(路径)).toBe(undefined)
+  })
+
   test("[FR-009][FR-019] 定稿中失败（error / idle 落点，onStateChange 早于 onError）：不触发校对，保留草稿并提示", async () => {
     for (const 落点 of ["error", "idle"] as const) {
       const api = 建假校对接口()
@@ -1145,6 +1184,18 @@ describe("校对结果与竞态 [FR-011]", () => {
     await 冲刷微任务()
 
     expect(env.store.map.get(路径)).toEqual({ text: "用户改", proofread: { status: "idle" } })
+  })
+
+  test("[FR-011] 校对期间编辑后又改回原文：旧结果仍作废、不覆盖文本、状态归 idle", async () => {
+    const { env, api } = await 起校对("原稿")
+    env.controller.userEditedText("临时改动")
+    env.controller.userEditedText("原稿")
+    expect(env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "idle" } })
+
+    api.resolve(0, { kind: "ok", text: "校对稿", corrected: true })
+    await 冲刷微任务()
+
+    expect(env.store.map.get(路径)).toEqual({ text: "原稿", proofread: { status: "idle" } })
   })
 
   test("[FR-011] 校对期间清空：旧结果作废、不重建草稿、不留过期状态", async () => {
