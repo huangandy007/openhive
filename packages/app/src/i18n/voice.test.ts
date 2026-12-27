@@ -18,7 +18,8 @@ import { dict as zh } from "./zh"
  * 原 13 个不动；「不多建」的下限随之从 13 提到 17。
  *
  * 2026-12-25 追加 13 个 `voice.document.*` / `voice.capture.busy`（030 文档语音输入固定文案）。
- * 前 17 个不动；下限由 17 提到 30。
+ * 2026-12-26 追加 1 个 `voice.document.proofreadProgress`（长文本分段校对进度，30 → 31）。
+ * 前 17 个不动；下限由 17 提到 31。
  */
 const VOICE_ZH: Record<string, string> = {
   "voice.button.label": "语音输入",
@@ -45,6 +46,7 @@ const VOICE_ZH: Record<string, string> = {
   "voice.document.insert": "插入",
   "voice.document.placeholder": "语音识别文字会显示在这里",
   "voice.document.proofreadChecking": "正在校对…",
+  "voice.document.proofreadProgress": "正在校对…（{{done}}/{{total}} 段）",
   "voice.document.proofreadCorrected": "已校对",
   "voice.document.proofreadSkipped": "校对已跳过",
   "voice.document.proofreadUnavailable": "未校对：未选择模型，已保留原文",
@@ -61,8 +63,8 @@ describe("025 语音 i18n key", () => {
     expect(Object.keys(enDict).sort()).toEqual(Object.keys(zhDict).sort())
   })
 
-  test("30 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
-    expect(Object.keys(VOICE_ZH)).toHaveLength(30)
+  test("31 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
+    expect(Object.keys(VOICE_ZH)).toHaveLength(31)
 
     for (const [key, 文案] of Object.entries(VOICE_ZH)) {
       expect(typeof enDict[key]).toBe("string")
@@ -71,7 +73,7 @@ describe("025 语音 i18n key", () => {
     }
   })
 
-  test("voice.* 只有这 30 个 key（不多建）", () => {
+  test("voice.* 只有这 31 个 key（不多建）", () => {
     const 已有 = (dict: Record<string, string>) =>
       Object.keys(dict)
         .filter((key) => key.startsWith("voice."))
@@ -90,5 +92,12 @@ describe("025 语音 i18n key", () => {
   test("voice.document.pending 保留 {{n}} 占位（en / zh 同形）", () => {
     expect(zhDict["voice.document.pending"]).toContain("{{n}}")
     expect(enDict["voice.document.pending"]).toContain("{{n}}")
+  })
+
+  test("voice.document.proofreadProgress 保留 {{done}} / {{total}} 占位（en / zh 同形）", () => {
+    for (const key of ["{{done}}", "{{total}}"]) {
+      expect(zhDict["voice.document.proofreadProgress"]).toContain(key)
+      expect(enDict["voice.document.proofreadProgress"]).toContain(key)
+    }
   })
 })

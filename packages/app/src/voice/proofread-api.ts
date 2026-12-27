@@ -27,6 +27,11 @@ export type ProofreadFetch = (input: string, init?: RequestInit) => Promise<Resp
 
 export interface ProofreadRequest {
   readonly text: string
+  /** 分段校对时的前/后文：只供模型理解，不参与编辑落点（后端只对 text 应用 edits）。 */
+  readonly contextBefore?: string
+  readonly contextAfter?: string
+  /** 可选专名词表（人名/地名/单位名等）；后端只用于提示词保护，不参与编辑落点。 */
+  readonly glossary?: readonly string[]
   readonly providerID: string
   readonly modelID: string
 }
@@ -61,12 +66,18 @@ export function createProofreadApi(
 
       let response: Response
       try {
+        const 请求体: Record<string, unknown> = { text: input.text }
+        if (input.contextBefore !== undefined) 请求体["contextBefore"] = input.contextBefore
+        if (input.contextAfter !== undefined) 请求体["contextAfter"] = input.contextAfter
+        if (input.glossary !== undefined && input.glossary.length > 0) 请求体["glossary"] = [...input.glossary]
+        请求体["providerID"] = input.providerID
+        请求体["modelID"] = input.modelID
         response = await Promise.race([
           send(PATH.proofread, {
             method: "POST",
             credentials: "same-origin",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text: input.text, providerID: input.providerID, modelID: input.modelID }),
+            body: JSON.stringify(请求体),
             signal: 控制器.signal,
           }),
           超时,

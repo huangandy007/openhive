@@ -7,6 +7,7 @@ import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types
 import type { VoiceDraft } from "./voice-draft-store"
 import { 清空全部语音草稿, 取语音草稿, 设语音草稿校对, 设语音草稿文本 } from "./voice-draft-store"
 import { 创建文档语音控制器, type 文档语音控制器依赖, type 文档语音草稿存储 } from "./voice-draft-controller"
+import { 拆分校对分段 } from "./voice-proofread-chunks"
 
 /**
  * 文档语音控制器核心（030 T008 / T011 / T014 / 契约 §5 / FR-005~007/009~012/015/016/019/020）。
@@ -106,17 +107,20 @@ function 建假草稿存储(): 假草稿存储 {
     get: (path) => map.get(path),
     setText(path, text) {
       const 旧 = map.get(path)
-      const 状态 = 旧?.proofread.status ?? "idle"
-      if (text === "" && 状态 === "idle") {
+      const 状态 = 旧?.proofread ?? { status: "idle" }
+      if (text === "" && 状态.status === "idle") {
         map.delete(path)
         return
       }
-      map.set(path, { text, proofread: { status: 状态 } })
+      map.set(path, { text, proofread: 状态 })
     },
-    setProofread(path, status) {
+    setProofread(path, status, progress) {
       const 旧 = map.get(path)
       if (!旧) return
-      map.set(path, { ...旧, proofread: { status } })
+      map.set(path, {
+        ...旧,
+        proofread: progress === undefined ? { status } : { status, progress: { done: progress.done, total: progress.total } },
+      })
     },
     clear(path) {
       map.delete(path)
@@ -1727,3 +1731,166 @@ describe("插入正文 [FR-015][FR-019]", () => {
     expect(api.requests).toEqual([])
   })
 })
+
+describe("长文本分段校对 [FR-009][FR-011]", () => {
+  /** 每句固定 202 字：8 句切 4 段（每段 2 句 / 404 字），4 句切 2 段。 */
+  function 造长文(句数: number): string {
+    const 句首 = "甲乙丙丁戊己庚辛"
+    return Array.from({ length: 句数 }, (_, i) => `${句首[i % 句首.length]}${"甲".repeat(200)}。`).join("")
+  }
+
+  async function 起分段校对(文本: string) {
+    const api = 建假校对接口()
+    const env = 建环境({ proofreadApi: api.api, currentModel: () => 测试模型 })
+    env.store.map.set(路径, { text: 文本, proofread: { status: "idle" } })
+    env.controller.toggleRecording()
+    env.voice.enterPhase("recording")
+    env.voice.enterPhase("finalizing")
+    env.voice.enterPhase("idle")
+    await 冲刷微任务()
+    return { env, api }
+  }
+
+  const 改 = (text: string, 标记: string) => text.replace("甲", 标记)
+
+  test("长文本分段并行：并发不超过 3，每段带上下文，进度逐段推进", async () => {
+    const 长文 = 造长文(8)
+    const 段们 = 拆分校对分段(长文)
+    expect(段们.length).toBe(4)
+    const { env, api } = await 起分段校对(长文)
+
+    expect(api.requests.length).toBe(3)
+    expect(env.store.map.get(路径)?.proofread).toEqual({
+      status: "checking",
+      progress: { done: 0, total: 4 },
+    })
+    expect(api.requests.map((r) => r.text)).toEqual(段们.slice(0, 3).map((c) => c.source))
+    expect(api.requests[0]?.contextBefore).toBeUndefined()
+    expect(api.requests[0]?.contextAfter).toBe(段们[0]?.contextAfter)
+    expect(api.requests[1]?.contextBefore).toBe(段们[1]?.contextBefore)
+    expect(api.requests[1]?.contextAfter).toBe(段们[1]?.contextAfter)
+    expect(api.requests.every((r) => r.providerID === 测试模型.providerID && r.modelID === 测试模型.modelID)).toBe(true)
+    expect(api.requests.every((r) => r.text.length <= 500)).toBe(true)
+
+    // 第一段返回后进度更新，空出的并发位立刻补发第 4 段。
+    api.resolve(0, { kind: "ok", text: 段们[0]!.source, corrected: false })
+    await 冲刷微任务()
+    expect(api.requests.length).toBe(4)
+    expect(api.requests[3]?.text).toBe(段们[3]?.source)
+    expect(env.store.map.get(路径)?.proofread).toEqual({
+      status: "checking",
+      progress: { done: 1, total: 4 },
+    })
+
+    for (const i of [1, 2, 3]) api.resolve(i, { kind: "ok", text: 段们[i]!.source, corrected: false })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: 长文, proofread: { status: "skipped" } })
+  })
+
+  test("逐段应用：后段先返回也能按原位置落回，最终全文 corrected", async () => {
+    const 长文 = 造长文(4)
+    const 段们 = 拆分校对分段(长文)
+    expect(段们.length).toBe(2)
+    const { env, api } = await 起分段校对(长文)
+    expect(api.requests.length).toBe(2)
+
+    const 改0 = 改(段们[0]!.source, "乙")
+    const 改1 = 改(段们[1]!.source, "丙")
+    api.resolve(1, { kind: "ok", text: 改1, corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({
+      text: 长文.slice(0, 段们[1]!.start) + 改1,
+      proofread: { status: "checking", progress: { done: 1, total: 2 } },
+    })
+
+    api.resolve(0, { kind: "ok", text: 改0, corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({
+      text: 改0 + 改1,
+      proofread: { status: "corrected" },
+    })
+  })
+
+  test("单段失败只保留该段原文，其余段照常应用；全部失败才报 failed", async () => {
+    const 长文 = 造长文(4)
+    const 段们 = 拆分校对分段(长文)
+
+    const 混合 = await 起分段校对(长文)
+    混合.api.resolve(0, { kind: "failed" })
+    混合.api.resolve(1, { kind: "ok", text: 改(段们[1]!.source, "乙"), corrected: true })
+    await 冲刷微任务()
+    expect(混合.env.store.map.get(路径)).toEqual({
+      text: 段们[0]!.source + 改(段们[1]!.source, "乙"),
+      proofread: { status: "corrected" },
+    })
+
+    const 全败 = await 起分段校对(长文)
+    全败.api.resolve(0, { kind: "failed" })
+    全败.api.resolve(1, { kind: "failed" })
+    await 冲刷微任务()
+    expect(全败.env.store.map.get(路径)).toEqual({ text: 长文, proofread: { status: "failed" } })
+  })
+
+  test("校对期间编辑某段：正在校对状态不丢，未改段照常落，已改段旧回包丢弃", async () => {
+    const 长文 = 造长文(4)
+    const 段们 = 拆分校对分段(长文)
+    const { env, api } = await 起分段校对(长文)
+    const 编辑后 = 长文.replace(段们[1]!.source, "用户改过的第二段")
+    env.controller.userEditedText(编辑后)
+    expect(env.store.map.get(路径)?.proofread).toEqual({
+      status: "checking",
+      progress: { done: 0, total: 2 },
+    })
+
+    api.resolve(0, { kind: "ok", text: 改(段们[0]!.source, "乙"), corrected: true })
+    api.resolve(1, { kind: "ok", text: 改(段们[1]!.source, "丙"), corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({
+      text: 改(段们[0]!.source, "乙") + "用户改过的第二段",
+      proofread: { status: "corrected" },
+    })
+  })
+
+  test("用户改掉所有分段：旧回包全部丢弃，状态回 idle，不复活旧文本", async () => {
+    const 长文 = 造长文(4)
+    const { env, api } = await 起分段校对(长文)
+    env.controller.userEditedText("用户完全改过")
+    api.resolve(0, { kind: "ok", text: "旧段一", corrected: true })
+    api.resolve(1, { kind: "ok", text: "旧段二", corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toEqual({ text: "用户完全改过", proofread: { status: "idle" } })
+  })
+
+  test("清空 / 重新开始 / 插入等全局动作仍作废全部在途分段结果", async () => {
+    const 长文 = 造长文(4)
+    const { env, api } = await 起分段校对(长文)
+    env.controller.clear()
+    expect(env.store.map.get(路径)).toBe(undefined)
+    api.resolve(0, { kind: "ok", text: 长文, corrected: true })
+    api.resolve(1, { kind: "ok", text: 长文, corrected: true })
+    await 冲刷微任务()
+    expect(env.store.map.get(路径)).toBe(undefined)
+  })
+
+  test("阈值：≤600 字走全文单次；>600 字分段并带上下文", async () => {
+    const 短 = "甲".repeat(600)
+    const 短校对 = await 起分段校对(短)
+    expect(短校对.api.requests.length).toBe(1)
+    expect(短校对.api.requests[0]).toEqual({
+      text: 短,
+      providerID: 测试模型.providerID,
+      modelID: 测试模型.modelID,
+    })
+    短校对.api.resolve(0, { kind: "ok", text: 短, corrected: false })
+    await 冲刷微任务()
+    expect(短校对.env.store.map.get(路径)?.proofread).toEqual({ status: "skipped" })
+
+    const 长 = "甲".repeat(601)
+    const 长校对 = await 起分段校对(长)
+    expect(长校对.api.requests.length).toBe(2)
+    expect(长校对.api.requests[0]?.text.length).toBe(500)
+    expect(长校对.api.requests[1]?.text.length).toBe(101)
+    expect(长校对.api.requests[1]?.contextBefore).toBe(长校对.api.requests[0]!.text.slice(-120))
+  })
+})
+

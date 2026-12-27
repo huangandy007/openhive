@@ -1188,6 +1188,7 @@ export const dict = {
   "voice.document.insert": "Insert",
   "voice.document.placeholder": "Recognized speech will appear here",
   "voice.document.proofreadChecking": "Proofreading…",
+  "voice.document.proofreadProgress": "Proofreading… ({{done}}/{{total}} segments)",
   "voice.document.proofreadCorrected": "Proofread",
   "voice.document.proofreadSkipped": "Proofread skipped",
   "voice.document.proofreadUnavailable": "Not proofread: no model selected; original text kept",

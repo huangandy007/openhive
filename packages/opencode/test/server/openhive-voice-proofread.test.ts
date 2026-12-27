@@ -5,6 +5,7 @@ import {
   applyEdits,
   parseEdits,
   proofread,
+  整理专名词表,
   type Edit,
 } from "../../src/server/openhive/voice-proofread"
 
@@ -51,7 +52,8 @@ describe("parseEdits：只认编辑清单", () => {
     expect(parseEdits('{"edits":[{"old":"","new":"几乎"}]}')).toBeUndefined()
   })
 
-  test(`超过 ${MAX_EDITS} 条 ⇒ undefined（拒绝整篇重写）`, () => {
+  test(`超过 ${MAX_EDITS} 条 ⇒ undefined（拒绝整篇重写）；上限足够容纳 500 字分段的全面断句与纠错`, () => {
+    expect(MAX_EDITS).toBeGreaterThanOrEqual(60)
     const 编辑: Edit[] = Array.from({ length: MAX_EDITS + 1 }, (_, i) => ({ old: `词${i}`, new: `替${i}` }))
     expect(parseEdits(JSON.stringify({ edits: 编辑 }))).toBeUndefined()
   })
@@ -77,6 +79,24 @@ describe("applyEdits：编辑必须唯一、互不重叠、幅度受限", () => 
       applyEdits("abcde", [
         { old: "abcd", new: "XY" },
         { old: "bcde", new: "ZW" },
+      ]),
+    ).toBeUndefined()
+  })
+
+  test("提示词示例里的整组断句编辑可以直接通过护栏落地", () => {
+    const 原文 = "我要说的是。这个案子。我们还要再查。而且。证据也不完整。"
+    const 结果 = applyEdits(原文, [
+      { old: "我要说的是。这个案子。我们还要再查。", new: "我要说的是：这个案子我们还要再查。" },
+      { old: "而且。证据也不完整。", new: "而且证据也不完整。" },
+    ])
+    expect(结果).toBe("我要说的是：这个案子我们还要再查。而且证据也不完整。")
+  })
+
+  test("嵌套的两条编辑 ⇒ 整批拒绝（不只拒绝部分重叠，嵌套也不行）", () => {
+    expect(
+      applyEdits("abcdef", [
+        { old: "abcdef", new: "X" },
+        { old: "bc", new: "Y" },
       ]),
     ).toBeUndefined()
   })
@@ -147,6 +167,69 @@ describe("proofread：任何异常都 fail-open", () => {
       },
     })
     expect(收到的用户提示).toBe(文本)
+  })
+
+  test("分段校对带前后文：提示里标明上下文与待校对文本，编辑只落目标文本", async () => {
+    let 收到的用户提示 = ""
+    const 结果 = await proofread({
+      text: "肌肤持续不断。",
+      contextBefore: "这是前面的句子。",
+      contextAfter: "这是后面的句子。",
+      call: async (input) => {
+        收到的用户提示 = input.prompt
+        return '{"edits":[{"old":"肌肤","new":"几乎"}]}'
+      },
+    })
+    expect(结果).toEqual({ text: "几乎持续不断。", corrected: true })
+    expect(收到的用户提示).toContain("这是前面的句子。")
+    expect(收到的用户提示).toContain("这是后面的句子。")
+    expect(收到的用户提示).toContain("待校对文本")
+    expect(收到的用户提示).toContain("肌肤持续不断。")
+  })
+
+  test("整理专名词表：请求与环境合并、trim、去空去重、最多 200 项", () => {
+    expect(整理专名词表([" 欧文分校 ", "", "格洛丽亚"], "甲，乙\n欧文分校")).toEqual([
+      "欧文分校",
+      "格洛丽亚",
+      "甲",
+      "乙",
+    ])
+    expect(整理专名词表(Array.from({ length: 250 }, (_, i) => `词${i}`)).length).toBe(200)
+  })
+
+  test("注入专名词表：提示含词表与保护说明，旧调用不传时提示仍只是原文", async () => {
+    let 提示 = ""
+    const 结果 = await proofread({
+      text: "会议在欧文分校召开。",
+      glossary: ["欧文分校", " 格洛丽亚 ", "", "欧文分校"],
+      call: async (input) => {
+        提示 = input.prompt
+        return '{"edits":[]}'
+      },
+    })
+    expect(结果).toEqual({ text: "会议在欧文分校召开。", corrected: false })
+    expect(提示).toContain("专名词表")
+    expect(提示).toContain("欧文分校")
+    expect(提示).toContain("格洛丽亚")
+    expect(提示).not.toContain("、、")
+  })
+
+  test("允许用〔?原词〕存疑标注：标注多出的字符不计入扩写幅度", async () => {
+    const 原文 = "这是浸在治安线。"
+    const 结果 = await proofread({
+      text: 原文,
+      call: async () => '{"edits":[{"old":"浸在治安线","new":"〔?浸在治安线〕"}]}',
+    })
+    expect(结果).toEqual({ text: "这是〔?浸在治安线〕。", corrected: true })
+  })
+
+  test("带上下文但模型编辑改了前文 ⇒ 落不到目标文本，整批拒绝保留原文", async () => {
+    const 结果 = await proofread({
+      text: "肌肤持续不断。",
+      contextBefore: "这是前面的句子。",
+      call: async () => '{"edits":[{"old":"这是前面的句子。","new":"改前文"}]}',
+    })
+    expect(结果).toEqual({ text: "肌肤持续不断。", corrected: false })
   })
 
   test("空文本 / 超长文本不调模型", async () => {

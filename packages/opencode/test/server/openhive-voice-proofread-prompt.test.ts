@@ -1,26 +1,92 @@
 /**
- * 校对提示词的两条口径（025 扩展，2026-12-14）。
- *
- * 这两条不是文风偏好，各有一条实测事故：
- * 1. 只写「禁止改动数字写法」时，关思考后 **3/3 次**把「1份」改成「一份」——正好撤销
- *    「转写里的数字一律用阿拉伯数字」这条要求；
- * 2. 不要求 `old` 覆盖完整上下文时，模型会给出「生产力」→「生产力、」这种半截替换，
- *    把「生产力的认知」改成「生产力、的认知」。
+ * 校对提示词契约（2026-12-26 用户规则）。
  *
  * 模型行为没法在单测里跑（不碰真模型），所以这里钉的是**提示词契约**：
- * 口径被谁删了，这条立刻红。
+ * 用户要求的 10 条校对规则或编辑清单 JSON 约束被删改，用例立刻红。
  */
 
 import { describe, expect, test } from "bun:test"
 import { 系统提示 } from "../../src/server/openhive/voice-proofread"
 
-describe("系统提示：数字写法与替换范围", () => {
-  test("要求数字保持阿拉伯写法、不得改成汉字数字", () => {
-    expect(系统提示).toContain("阿拉伯数字")
-    expect(系统提示).toContain("不得改成汉字数字")
+describe("系统提示：用户 10 条校对规则", () => {
+  test("一、断句：不沿用 ASR 标点，按语义重断句并合并残句（含操作步骤与 edit 形状示例）", () => {
+    expect(系统提示).toContain("首要任务是按语义重新断句并修正标点")
+    expect(系统提示).toContain("不要沿用为句界")
+    expect(系统提示).toContain("只当停顿参考")
+    expect(系统提示).toContain("按语义重新断句")
+    expect(系统提示).toContain("不要强补主语")
+    expect(系统提示).toContain("半截话")
+    expect(系统提示).toContain("主谓宾")
+    expect(系统提示).toContain("一句只保留一个句末标点")
+    expect(系统提示).toContain("不要连续标点")
+    expect(系统提示).toContain("一条 edit 覆盖整组连续残句")
+    expect(系统提示).toContain("我要说的是。这个案子。我们还要再查。")
+    expect(系统提示).toContain("我要说的是：这个案子我们还要再查。")
+    expect(系统提示).toContain("总起或提示下文")
+    expect(系统提示).toContain("冒号")
+    expect(系统提示).toContain("录音末尾明显未说完的尾句不要补写")
+    expect(系统提示).toContain("保持原样")
   })
 
-  test("要求 old 覆盖改动所需的完整上下文（不许只替换半个词组）", () => {
+  test("二、纠错：上下文纠错 + 疑似听错用〔?原词〕标注存疑", () => {
+    expect(系统提示).toContain("浸在治安线上")
+    expect(系统提示).toContain("治安战线")
+    expect(系统提示).toContain("〔?原词〕")
+    expect(系统提示).toContain("不要照抄")
+    expect(系统提示).toContain("不要瞎猜")
+  })
+
+  test("三、规范化：数字书面习惯、的地得、和/与", () => {
+    expect(系统提示).toContain("1天")
+    expect(系统提示).toContain("有一天")
+    expect(系统提示).toContain("的/地/得")
+    expect(系统提示).toContain("像兄长一样地沟通")
+    expect(系统提示).toContain("和/与")
+    // 旧口径与新规则冲突，必须移除（不能又要求数字保持阿拉伯写法）。
+    expect(系统提示).not.toContain("不得改成汉字数字")
+  })
+
+  test("四、保留原意：不要公文腔/加内容/删关键事实，口癖可精简但不改语气", () => {
+    expect(系统提示).toContain("公文腔")
+    expect(系统提示).toContain("不要增加")
+    expect(系统提示).toContain("关键事实")
+    expect(系统提示).toContain("口癖")
+    expect(系统提示).toContain("不能改变语气")
+    expect(系统提示).toContain("我很想和你说的是")
+  })
+
+  test("编辑清单与前后文约束仍在：old 逐字唯一、只改待校对文本", () => {
     expect(系统提示).toContain("完整上下文")
+    expect(系统提示).toContain("逐字出现且只出现一次")
+    expect(系统提示).toContain("【前文】")
+    expect(系统提示).toContain('{"edits"')
+  })
+
+  test("补充约束：补句不得增字、专名保护、判档、编辑最小化与空格换行保留", () => {
+    expect(系统提示).toContain("补句只能靠合并残句、重断句、改标点完成")
+    expect(系统提示).toContain("不得增补用户没说过的字词")
+    expect(系统提示).toContain("专名保护")
+    expect(系统提示).toContain("人名、地名、单位名、证件号、电话、编号、引文一律原样保留")
+    expect(系统提示).toContain("拿不准是否专名时按〔?原词〕标注")
+    expect(系统提示).toContain("有把握的同音错词直接改")
+    expect(系统提示).toContain("无理据又语义不通的只标〔?原词〕，不得同时改写")
+    expect(系统提示).toContain("原文正确或存疑的保持不动")
+    expect(系统提示).toContain("old 不得重叠或嵌套")
+    expect(系统提示).toContain("保留原空格与换行")
+    expect(系统提示).toContain("尽量用最少、最小的编辑")
+    expect(系统提示).toContain("〔?浸在治安线〕")
+    expect(系统提示).toContain("今天下午三点开会。")
+    expect(系统提示).toContain("专名词表")
+  })
+
+  test("输出前自检：唯一性、互不重叠、无新增事实、断句标点与唯一性处理顺序", () => {
+    expect(系统提示).toContain("输出前自检")
+    expect(系统提示).toContain("edits 互不重叠")
+    expect(系统提示).toContain("无新增事实")
+    expect(系统提示).toContain("无半截残句")
+    expect(系统提示).toContain("无连续标点")
+    expect(系统提示).toContain("先扩展 old 上下文")
+    expect(系统提示).toContain("扩展后仍无法唯一定位才放弃该处修改")
+    expect(系统提示).not.toContain("若无法满足唯一性则放弃该处修改")
   })
 })

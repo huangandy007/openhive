@@ -25,7 +25,7 @@ import { Provider } from "@/provider/provider"
  *
  * - 单条 `old` 必须在原文里**恰好出现一次**（出现两次就不知道该改哪一处）；
  * - 多条编辑的范围不得重叠；
- * - 条数 ≤ `MAX_EDITS`，总长变化 ≤ 20%；
+ * - 条数 ≤ `MAX_EDITS`，总长变化 ≤ 20%（`〔?原词〕` 存疑标注多出的 3 个标注字符不计入）；
  * - 模型输出解析不出来、调用失败、超时 ⇒ 原样返回（fail-open）。
  *
  * ## 不记转写文字
@@ -49,34 +49,89 @@ export const PATH = {
 /** 超过这个长度不校对：延迟随字数线性涨，长口述等不起（评测：600 字约 8–19 秒）。 */
 export const MAX_INPUT_CHARS = 1_500
 
-/** 单次最多接受的编辑条数：再多就不是「校对」而是「重写」。 */
-export const MAX_EDITS = 30
+/** 单次最多接受的编辑条数：500 字分段全面断句 + 纠错 + 规范化可能超过 30 条，留到 60；
+ *  仍有唯一性 / 不重叠 / 长度变化护栏防重写。 */
+export const MAX_EDITS = 60
 
 /** 结果相对原文的长度变化上限（20%）：重写、扩写、缩写都会撞到这条。 */
 const MAX_LENGTH_DELTA = 0.2
 
+/** 专名词表环境变量：逗号/顿号/换行分隔，内核启动后每次请求读取；也可由请求体 `glossary` 传入。 */
+export const 词表环境变量 = "OPENHIVE_VOICE_GLOSSARY"
+const MAX_GLOSSARY_TERMS = 200
+
+/** 合并请求词表与环境词表：trim、去空、去重、限量（保护提示词长度）。 */
+export function 整理专名词表(请求词表?: readonly string[], 环境词表?: string): string[] {
+  const 原始 = [...(请求词表 ?? []), ...(环境词表 ?? "").split(/[,，、\n\r]+/)]
+  const 见过 = new Set<string>()
+  const 结果: string[] = []
+  for (const 项 of 原始) {
+    const 词 = 项.trim()
+    if (词 === "" || 见过.has(词)) continue
+    见过.add(词)
+    结果.push(词)
+    if (结果.length >= MAX_GLOSSARY_TERMS) break
+  }
+  return 结果
+}
+
+function 是字符串数组(值: unknown): 值 is readonly string[] {
+  return Array.isArray(值) && 值.every((项) => typeof 项 === "string")
+}
+
 /**
- * 系统提示：只要三类修正，且必须回编辑清单 JSON。
+ * 系统提示（2026-12-26 收敛版）：校对只回编辑清单 JSON。
  *
- * 两条口径是实测补的（2026-12-14）：
- * - **数字保持阿拉伯写法**：只写「禁止改动数字写法」时，关思考后 3/3 次把「1份」改成
- *   「一份」，正好撤销「转写里的数字一律用阿拉伯数字」这条要求；
- * - **old 覆盖完整上下文**：不写时会出现「生产力」→「生产力、」这种把
- *   「生产力的认知」改成「生产力、的认知」的半截替换。
+ * 结构：断句优先 → 纠错/专名 → 规范化 → 保留原意 → 编辑与输出约束 → 三个示例
+ * （重断句 / 存疑标注 / 无需修改）。相比初版删除了重复规则，消解了“最小编辑 vs 整组重断句”、
+ * “强求主谓宾 vs 不增字”、“存疑保持不动 vs 〔?原词〕标注”、“数字写法 vs 事实数字”等冲突，
+ * 并补了录音尾句截断、专名词表与输出前标点自检。
+ *
+ * 仍保留的硬约束：
+ * - `old` 必须覆盖改动所需的完整上下文，避免半截替换（如只把「生产力」改成「生产力、」）；
+ * - 提供【前文】/【后文】/【专名词表】时只作理解与保护上下文，不参与 edits 落点；
+ * - `〔?原词〕` 的 3 个标注字符不计入扩写幅度（applyEdits）。
  */
-export const 系统提示 = `你在校对一段中文语音转写文本。只允许修正下面三类问题：
-1. 同音/近音错别字；
-2. 标点与断句；
-3. 明显的漏字或多字。
-禁止改写句式、润色、增删信息、调整语序、替换同义词。
-数字必须保持原文的阿拉伯数字写法（例如 1份、1个、47秒、23分钟），不得改成汉字数字（一份、一个）。
-每处修正的 old 要包含改动所需的完整上下文，不要只替换半个词组（例如不要只把「生产力」改成「生产力、」，要把带「的」的整段一起换掉）。
-不确定的地方保留原文。
+export const 系统提示 = `你在校对中文语音转写文本。只做纠错和轻度顺句，首要任务是按语义重新断句并修正标点；其次才是纠错、规范化与精简口癖。
+
+一、断句与标点
+1. 把 ASR 标点只当停顿参考，不要沿用为句界：ASR 常把一句话切成「半截话」（如「我要说的是。」）。按语义重新断句，把过短、缺成分或被句号割断的残句与相邻残句合并成完整句；合并后表达完整即可，不要强补主语，不要为凑主谓宾增字。
+2. 补句只能靠合并残句、重断句、改标点完成，不得增补用户没说过的字词。
+3. 按语义用「，、；：」和「。！？」切分：总起或提示下文（如「我要说的是」「如下」）后用冒号；句内停顿用逗号，避免一逗到底；一句只保留一个句末标点；不要连续标点，句号后不要紧跟逗号，不要留下半截残句。
+4. 重断句/合并残句时，用一条 edit 覆盖整组连续残句（old 从首句开头到末句结尾，new 为重断后的整组文本），不要拆成多条只改单个标点。
+5. 录音末尾明显未说完的尾句不要补写、不要猜补，保持原样。
+
+二、纠错与专名
+6. 同音/近音错词必须结合上下文纠正，只改有把握的。例如「浸在治安线上」搭配不通，应结合上下文改为「在治安战线上」。
+7. 判档与存疑：有把握的同音错词直接改；无理据又语义不通的只标〔?原词〕，不得同时改写；原文正确或存疑的保持不动（存疑的按〔?原词〕标注，只标不改，不猜改原词）。语义不通、疑似听错的词，不要照抄，也不要瞎猜：保留听写原词并用〔?原词〕标注（把「原词」换成听写的词），例如无法确认「治安线」时写作「〔?治安线〕」，交用户确认。
+8. 专名保护：人名、地名、单位名、证件号、电话、编号、引文一律原样保留，不纠不猜；拿不准是否专名时按〔?原词〕标注。
+
+三、规范化
+9. 数字按书面习惯处理，但不得改变事实含义：例如「1天」可改为「有一天」；金额、日期、编号、证件号、电话、数量、时间点等数字必须保持原值不变。
+10. 校正「的/地/得」：例如「像兄长一样的沟通」改为「像兄长一样地沟通」。
+11. 统一「和/与」等书面用词：仅在并列连接词位置考虑统一为书面表达（如「与」「及」），避免「和/与」混用；固定搭配、引语、口语人称保持原样，拿不准不改。
+
+四、保留原意
+12. 只做纠错和轻度顺句，不要改成公文腔，不要润色过度。
+13. 不要增加用户没说过的内容，不要删掉关键事实。
+14. 口语中的重复、口癖可以精简（如「我很想和你说的是」可精简为「我想说的是」），但不能改变语气。
+
+编辑与输出：
+- 每处修正的 old 要包含改动所需的完整上下文，不要只替换半个词组（例如不要只把「生产力」改成「生产力、」，要把带「的」的整段一起换掉）。
+- 编辑约束：各 edits 的 old 不得重叠或嵌套；old 必须逐字唯一（不够就扩展上下文；整组残句重断句时把整组作为一条 old，不要因标点不唯一就放弃断句）；尽量用最少、最小的编辑（不重写没问题的地方，重断句用整组替换，不拆成多条）；保留原空格与换行，不要额外重排格式。
+- 如果消息里提供了【前文】或【后文】，它们只用于理解上下文，不要修改、不要输出对它们的 edits；只校对【待校对文本】。
+- 若提供了【专名词表】，词表中的词必须原样保留；与词表近似但拿不准的按〔?原词〕标注。
+
+输出前自检：每个 old 在原文中逐字且唯一出现、edits 互不重叠、无新增事实；逐段通读校对后的文本，确认无半截残句、无连续标点、无缺句末标点；若某条 old 不唯一，先扩展 old 上下文，扩展后仍无法唯一定位才放弃该处修改。
+
+示例（仅示意口径与 edit 形状）：
+1) 重断句：原文「我要说的是。这个案子。我们还要再查。而且。证据也不完整。」→ 输出 {"edits":[{"old":"我要说的是。这个案子。我们还要再查。","new":"我要说的是：这个案子我们还要再查。"},{"old":"而且。证据也不完整。","new":"而且证据也不完整。"}]}
+2) 存疑标注：无法确认「浸在治安线」→ 输出 {"edits":[{"old":"浸在治安线","new":"〔?浸在治安线〕"}]}
+3) 无需修改：原文「今天下午三点开会。」→ 输出 {"edits":[]}
 
 严格按下面的 JSON 输出，不要输出任何其他文字：
 {"edits":[{"old":"原文中一段逐字连续的文字","new":"替换后的文字"}]}
 规则：old 必须在原文中逐字出现且只出现一次；没有需要修改的就输出 {"edits":[]}。`
-
 export interface Edit {
   readonly old: string
   readonly new: string
@@ -197,28 +252,56 @@ export function applyEdits(text: string, edits: readonly Edit[]): string | undef
   结果 += text.slice(游标)
 
   if (text.length > 0) {
-    const 变化 = Math.abs(结果.length - text.length) / text.length
+    // 存疑标注 〔?原词〕 比原词多 3 个标注字符（〔? + 〕），不算扩写；否则短文本里
+    // 标一个存疑词就可能被 20% 护栏误拒。
+    const 标注数 = 结果.match(/〔[?？][^〕]*〕/g)?.length ?? 0
+    const 有效长度 = Math.max(0, 结果.length - 标注数 * 3)
+    const 变化 = Math.abs(有效长度 - text.length) / text.length
     if (变化 > MAX_LENGTH_DELTA) return undefined
   }
   return 结果
 }
 
+/** 分段校对时把前后文/专名词表与目标文本分开标注；都为空时保持提示就是原文（既有契约不变）。 */
+function 建校对提示(
+  text: string,
+  contextBefore?: string,
+  contextAfter?: string,
+  glossary: readonly string[] = [],
+): string {
+  const 前 = contextBefore?.trim() ? contextBefore : undefined
+  const 后 = contextAfter?.trim() ? contextAfter : undefined
+  if (前 === undefined && 后 === undefined && glossary.length === 0) return text
+  const 块: string[] = []
+  if (前 !== undefined) 块.push("【前文，仅供理解，不要修改、不要输出】", 前)
+  if (后 !== undefined) 块.push("【后文，仅供理解，不要修改、不要输出】", 后)
+  if (glossary.length > 0) {
+    块.push("【专名词表（必须原样保留；与词表近似但拿不准的按〔?原词〕标注）】", glossary.join("、"))
+  }
+  块.push("【待校对文本】（只校对这一段；edits 的 old 必须逐字来自这段）", text)
+  return 块.join("\n")
+}
+
 /**
  * 调一次模型并落地编辑。空文本 / 超长 / 调用失败 / 输出不合形状 / 编辑落不下去
- * 一律原样返回（`corrected: false`）。
+ * 一律原样返回（`corrected: false`）。可选前后文只进提示，不参与 `applyEdits` 的落点。
  */
 export async function proofread(input: {
   readonly text: string
+  readonly contextBefore?: string
+  readonly contextAfter?: string
+  readonly glossary?: readonly string[]
   readonly call: ModelCall
 }): Promise<{ text: string; corrected: boolean }> {
-  const { text, call } = input
+  const { text, call, contextBefore, contextAfter, glossary } = input
   if (text.trim() === "" || text.length > MAX_INPUT_CHARS) {
     return { text, corrected: false }
   }
+  const 词表 = 整理专名词表(glossary)
 
   let 输出: string
   try {
-    输出 = await call({ system: 系统提示, prompt: text })
+    输出 = await call({ system: 系统提示, prompt: 建校对提示(text, contextBefore, contextAfter, 词表) })
   } catch {
     return { text, corrected: false }
   }
@@ -397,9 +480,22 @@ function handle(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖
     const text = body["text"]
     const providerID = body["providerID"]
     const modelID = body["modelID"]
+    const contextBefore = body["contextBefore"]
+    const contextAfter = body["contextAfter"]
+    const 请求词表 = body["glossary"]
     if (typeof text !== "string") return fail(BAD_REQUEST, "缺少 text")
     if (typeof providerID !== "string" || providerID === "") return fail(BAD_REQUEST, "缺少 providerID")
     if (typeof modelID !== "string" || modelID === "") return fail(BAD_REQUEST, "缺少 modelID")
+    if (contextBefore !== undefined && typeof contextBefore !== "string") {
+      return fail(BAD_REQUEST, "contextBefore 必须是字符串")
+    }
+    if (contextAfter !== undefined && typeof contextAfter !== "string") {
+      return fail(BAD_REQUEST, "contextAfter 必须是字符串")
+    }
+    if (请求词表 !== undefined && !是字符串数组(请求词表)) {
+      return fail(BAD_REQUEST, "glossary 必须是字符串数组")
+    }
+    const 词表 = 整理专名词表(请求词表, process.env[词表环境变量])
 
     // 空文本 / 超长文本：`proofread` 本来就原样返回；先挡掉省一次模型解析。
     if (text.trim() === "" || text.length > MAX_INPUT_CHARS) return ok({ text, corrected: false })
@@ -410,7 +506,15 @@ function handle(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖
       .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
     if (call === undefined) return ok({ text, corrected: false })
 
-    const 结果 = yield* Effect.promise(() => proofread({ text, call }))
+    const 结果 = yield* Effect.promise(() =>
+      proofread({
+        text,
+        call,
+        ...(contextBefore === undefined ? {} : { contextBefore }),
+        ...(contextAfter === undefined ? {} : { contextAfter }),
+        ...(词表.length === 0 ? {} : { glossary: 词表 }),
+      }),
+    )
     return ok(结果)
   })
 }

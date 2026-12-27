@@ -1265,6 +1265,7 @@ export const dict = {
   "voice.document.insert": "插入",
   "voice.document.placeholder": "语音识别文字会显示在这里",
   "voice.document.proofreadChecking": "正在校对…",
+  "voice.document.proofreadProgress": "正在校对…（{{done}}/{{total}} 段）",
   "voice.document.proofreadCorrected": "已校对",
   "voice.document.proofreadSkipped": "校对已跳过",
   "voice.document.proofreadUnavailable": "未校对：未选择模型，已保留原文",

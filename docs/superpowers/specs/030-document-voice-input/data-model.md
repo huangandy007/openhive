@@ -34,6 +34,7 @@ RichtextView
 | `path` | `string`（Map key） | 与 `RichtextView` 的 `props.path` 同源；路径相同即共享（分屏两视图共享草稿） |
 | `text` | `string` | 语音文本框当前全部文字；仅 final 追加与人工编辑可改；不写项目文件/持久化 |
 | `proofread.status` | `VoiceProofreadStatus` | 校对状态（见 §2.2） |
+| `proofread.progress` | `{ done: number; total: number } \| undefined` | 长文本分段校对进度；仅 `checking` 时出现，终态清掉 |
 
 ### 2.1 校验与规则
 
@@ -49,7 +50,7 @@ RichtextView
 | 状态 | 含义 | UI 文案（zh） |
 |---|---|---|
 | `idle` | 未校对 / 无状态（初值，也是编辑、清空、重录、取消在途校对后的归位） | 不显示状态条 |
-| `checking` | 已发起校对请求，等待结果 | 正在校对… |
+| `checking` | 已发起校对请求，等待结果；长文本分段时带 `progress` | 正在校对… / 正在校对…（done/total 段） |
 | `corrected` | 校对返回修改且已替换全文 | 已校对 |
 | `skipped` | 返回无需改动（`corrected=false` 或结果与原文相同） | 校对已跳过 |
 | `failed` | 请求失败/超时，或结果为空/仅空白 | 校对未完成，已保留原文 |
@@ -75,9 +76,17 @@ corrected / skipped / failed / unavailable ──(切换/卸载)──> 保留�
 checking ──(切换/卸载)──> idle（保留文本）
 ```
 
-> 说明：设计文档 §4.5 曾写「编辑但未取消时记 skipped」，与澄清 Q5 / spec FR-011 的「重置未校对」冲突，本模型按**澄清后 spec**执行：编辑 → `idle`。
+> 说明：设计文档 §4.5 曾写「编辑但未取消时记 skipped」，与澄清 Q5 / spec FR-011 的「重置未校对」冲突，本模型按**澄清后 spec**执行：全文单次校对期间编辑 → `idle`。
 > 切换/卸载仅取消在途校对（`checking → idle`）；已完成状态（`corrected/skipped/failed/unavailable`）不被破坏则随草稿保留（FR-016）。
 > 竞态判据使用按路径共享代次（§2.1）：任何实例推进该路径代次后，其他实例的在途回包一律丢弃。
+>
+> ### 长文本分段校对（2026-12-26 优化）
+>
+> - `text.length <= 600`：沿用全文单次校对（代次 + 快照保护）。
+> - `text.length > 600`：按段落/句子边界切成 ≤500 字的连续分段，每段带各 ≤120 字前后文，最多 3 路并发；每段独立请求、独立失败回退。
+> - 进度写入 `proofread.progress = { done, total }`，每段落定后推进；终态清掉 `progress`。
+> - 分段任务记录原始分段坐标与已应用替换；回包按「任务身份 + 路径代次 + 当前文本中片段定位」校验后落回，用户编辑某段只丢弃该段旧回包，未改段仍可落地；清空/重录/取消/切换/卸载/插入仍作废整个任务。
+> - 后端校对接口仅新增可选 `contextBefore` / `contextAfter`，只进提示、不参与编辑落点，旧调用方不变。
 
 ## 3. VoicePanelPrefs（当前浏览器会话，不持久化）
 

@@ -90,6 +90,32 @@ describe("读取与写入", () => {
     }
   })
 
+  test("[FR-009] 分段校对进度：checking 可带 done/total，更新文本时保留，结束状态清掉进度", () => {
+    设语音草稿文本("notes.md", "第一段。第二段。")
+    设语音草稿校对("notes.md", "checking", { done: 0, total: 2 })
+    expect(取语音草稿("notes.md")).toEqual({
+      text: "第一段。第二段。",
+      proofread: { status: "checking", progress: { done: 0, total: 2 } },
+    })
+
+    // 分段结果落地改文本时，校对状态与进度不能被冲掉。
+    设语音草稿文本("notes.md", "第一段（校）。第二段。")
+    expect(取语音草稿("notes.md")).toEqual({
+      text: "第一段（校）。第二段。",
+      proofread: { status: "checking", progress: { done: 0, total: 2 } },
+    })
+
+    设语音草稿校对("notes.md", "checking", { done: 1, total: 2 })
+    expect(取语音草稿("notes.md")?.proofread).toEqual({
+      status: "checking",
+      progress: { done: 1, total: 2 },
+    })
+
+    // 最终状态不带进度，遗留的进度必须清掉。
+    设语音草稿校对("notes.md", "corrected")
+    expect(取语音草稿("notes.md")?.proofread).toEqual({ status: "corrected" })
+  })
+
   test("[FR-016] 设校对状态对不存在路径无操作：不创建空文本条目", () => {
     设语音草稿校对("ghost.md", "checking")
     expect(取语音草稿("ghost.md")).toBe(undefined)

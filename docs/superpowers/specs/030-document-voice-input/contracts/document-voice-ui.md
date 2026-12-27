@@ -178,8 +178,8 @@ export interface 文档语音控制器 {
 | `onFinal` | 组合中入 `pendingFinals`；否则追加到 store `text` 末尾（不覆盖）；追加前读 `draftView.getSelection()`，仅在折叠于旧末尾时跟随新末尾，否则保持原选区；`scrollToEnd`；不触碰正文 | FR-005/006 |
 | `compositionend` | 面板先把 textarea 当前值（Chromium 提交后的文本）同步进草稿（若与草稿不同），再 `setComposing(false)`：依次 flush `pendingFinals`；若自然收尾已等待则触发校对一次 | FR-006/009 |
 | 自然收尾 | `onStateChange` 观察到 `finalizing→idle` 且未抑制、未出错：释放 coordinator；若组合队列空则 `startProofread()`，否则置 `needProofread`；取消/清空/切走/卸载抑制 | FR-009/016/017 |
-| `startProofread` | 文本 `trim()===""` ⇒ 不调用不显状态；模型 undefined ⇒ `unavailable` 不调用；否则捕获路径代次并 `checking` + 请求全文；响应：失败/空白→`failed`；`!corrected` 或等文本→`skipped`；改文→替换+`corrected`；**路径代次已变**或快照不符一律丢弃（跨控制器实例共享代次） | FR-009/010/011 |
-| `userEditedText` | 设 store 文本；推进该路径代次并置 `idle`；若原为 `corrected/skipped/failed/unavailable` 也回 `idle` | FR-006/011 |
+| `startProofread` | 文本 `trim()===""` ⇒ 不调用不显状态；模型 undefined ⇒ `unavailable` 不调用；否则：≤600 字走全文单次（捕获路径代次 + `checking` + 请求全文；失败/空白→`failed`；`!corrected` 或等文本→`skipped`；改文→替换+`corrected`；路径代次已变或快照不符丢弃）；>600 字按语义切 ≤500 字分段、带各 ≤120 字前后文、最多 3 路并发，`checking` 带 `progress {done,total}`，逐段校验落回（失败段保留原文；用户已改段丢弃），汇总 `corrected/skipped/failed/idle` | FR-009/010/011 |
+| `userEditedText` | 设 store 文本；全文单次校对或已完成状态 ⇒ 推进路径代次并置 `idle`；长文本分段校对进行中 ⇒ 保留 `checking` 与其它段进度，被编辑段的旧回包按片段定位丢弃、未改段仍可落地 | FR-006/011 |
 | `clear` | 推进路径代次并取消在途校对（`checking→idle`）；清空当前路径草稿；清空 `pendingFinals`；不动正文；若在录音不释放采集权；后续 final 从空文本追加 | FR-012 |
 | `cancelRecording` | 抑制校对；controller.cancel；释放 coordinator；推进路径代次；清空 `pendingFinals`；预览清空；保留已入文本框文本；不触发校对 | FR-007 |
 | `insert` | 采集忙碌阶段（`requesting_permission`/`connecting`/`recording`/`finalizing`）、文本 `""`、**输入法组合中或待定稿未冲刷**均返回 false（按钮同步禁用）+ 不 toast、不清草稿、不丢弃待定稿；若 `checking` 取消在途校对并置 `idle`；调用 `applyInsert(text)`；成功 → `清空语音草稿(path)` 返回 true（调用方收起面板）；失败 → 保留草稿/状态并 `toast("voice.error.insertFailed")` 返回 false | FR-015/019 |
@@ -204,7 +204,7 @@ export interface 文档语音控制器 {
 - 根：`data-slot="document-voice-panel"`。
 - 顶部状态槽（互斥）：
   - `phase` 为 `recording|finalizing` ⇒ `<VoicePreviewStrip phase=... stable=... volatile=... elapsedMs=... onCancel={cancelRecording} />`；
-  - 否则若 `draft.proofread.status !== "idle"` ⇒ `<VoiceProofreadStrip phase={status} text={对应固定中文} />`；
+  - 否则若 `draft.proofread.status !== "idle"` ⇒ `<VoiceProofreadStrip phase={status} text={对应固定中文} />`；长文本分段校对 `checking` 且带 `progress` 时，文案为 `voice.document.proofreadProgress`（「正在校对…（done/total 段）」）；
   - 否则不渲染状态槽。
 - 语音文本框：
   - `data-slot="document-voice-text"`；`<textarea>`，`value={draft.text}`；

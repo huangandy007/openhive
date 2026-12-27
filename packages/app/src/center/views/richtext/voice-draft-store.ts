@@ -11,9 +11,20 @@ import type { VoiceProofreadStatus } from "@/voice/types"
 
 export type { VoiceProofreadStatus } from "@/voice/types"
 
+export interface VoiceProofreadProgress {
+  readonly done: number
+  readonly total: number
+}
+
+export interface VoiceProofreadState {
+  readonly status: VoiceProofreadStatus
+  /** 分段校对进度；仅 `checking` 且长文本分段时出现，终态清掉。 */
+  readonly progress?: VoiceProofreadProgress
+}
+
 export interface VoiceDraft {
   readonly text: string
-  readonly proofread: { readonly status: VoiceProofreadStatus }
+  readonly proofread: VoiceProofreadState
 }
 
 const [表, set表] = createSignal<ReadonlyMap<string, VoiceDraft>>(new Map())
@@ -61,22 +72,31 @@ function 改表(path: string, 改: (旧: VoiceDraft | undefined) => VoiceDraft |
   })
 }
 
-/** 设文本；空文本且状态为 idle 时删除条目（无待插入草稿）。其它状态保留空文本。 */
+/** 设文本；空文本且状态为 idle 时删除条目（无待插入草稿）。其它状态（含分段进度）保留。 */
 export function 设语音草稿文本(path: string, text: string): void {
   改表(path, (旧) => {
-    const 状态 = 旧?.proofread.status ?? "idle"
-    if (text === "" && 状态 === "idle") return undefined
+    const 状态 = 旧?.proofread ?? { status: "idle" as const }
+    if (text === "" && 状态.status === "idle") return undefined
     if (旧 && 旧.text === text) return 旧
-    return { text, proofread: { status: 状态 } }
+    return { text, proofread: 状态 }
   })
 }
 
-/** 设校对状态；对不存在条目无操作（不创建无文本的残留状态）。 */
-export function 设语音草稿校对(path: string, status: VoiceProofreadStatus): void {
+/** 设校对状态（可选分段进度）；对不存在条目无操作（不创建无文本的残留状态）。 */
+export function 设语音草稿校对(
+  path: string,
+  status: VoiceProofreadStatus,
+  progress?: VoiceProofreadProgress,
+): void {
   改表(path, (旧) => {
     if (!旧) return undefined
-    if (旧.proofread.status === status) return 旧
-    return { ...旧, proofread: { status } }
+    const 旧进度 = 旧.proofread.progress
+    const 进度相同 = 旧进度?.done === progress?.done && 旧进度?.total === progress?.total
+    if (旧.proofread.status === status && 进度相同) return 旧
+    return {
+      ...旧,
+      proofread: progress === undefined ? { status } : { status, progress: { done: progress.done, total: progress.total } },
+    }
   })
 }
 

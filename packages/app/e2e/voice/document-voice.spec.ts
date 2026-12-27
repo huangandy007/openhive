@@ -45,6 +45,8 @@ interface 写请求 {
 
 interface 校对请求 {
   text: string
+  contextBefore?: string
+  contextAfter?: string
   providerID: string
   modelID: string
 }
@@ -1189,6 +1191,52 @@ test.describe("030 文档语音 · 真 Chromium 假后端", () => {
     await 语音文本为(page, "甲X乙丙丁")
 
     await 取消录音(page)
+  })
+
+  test("[FR-009][FR-011] 长文本分段校对：并行带上下文、进度可见、逐段落回与失败保留", async ({
+    page,
+  }) => {
+    const 环境 = await 准备页面(page)
+    环境.stopReply = [JSON.stringify({ type: "session.closed", reason: "done" })]
+
+    // 两个 450 字的段落：总计 901 字 > 600，按换行切成 2 段（451 + 450）。
+    const 长文 = "甲".repeat(450) + "\n" + "乙".repeat(450)
+    const 段0 = 长文.slice(0, 451)
+    const 段1 = 长文.slice(451)
+    const 放行: Array<() => void> = []
+    await page.route("**/openhive/voice/proofread", async (route) => {
+      if (route.request().method() !== "POST") return route.fallback()
+      const body = route.request().postDataJSON() as 校对请求
+      环境.proofreads.push(body)
+      await new Promise<void>((resolve) => 放行.push(resolve))
+      return 拼JSON(route, { text: `已校对：${body.text}`, corrected: true })
+    })
+
+    await 打开文件(page, DOC_MD)
+    await 进入编辑(page)
+    const ws = await 开始文档录音(page, 环境)
+    ws.send(JSON.stringify({ type: "final", text: 长文 }))
+    await 语音文本为(page, 长文)
+
+    await 语音面板(page).getByRole("button", { name: zh["voice.document.stop"] }).click()
+    await expect.poll(() => 环境.proofreads.length, { timeout: 15_000 }).toBe(2)
+    expect(环境.proofreads[0]?.text).toBe(段0)
+    expect(环境.proofreads[1]?.text).toBe(段1)
+    expect(环境.proofreads[0]?.contextBefore).toBeUndefined()
+    expect(环境.proofreads[1]?.contextBefore).toBe(段0.slice(-120))
+
+    const 状态 = () => 校对条(page).locator("[data-slot='voice-proofread-status']")
+    await expect(状态()).toHaveText("正在校对…（0/2 段）")
+
+    // 第一段先回：进度前进、只有第一段替换，第二段原文保留。
+    放行.shift()?.()
+    await expect(状态()).toHaveText("正在校对…（1/2 段）")
+    await 语音文本为(page, `已校对：${段0}${段1}`)
+
+    // 第二段回：整篇完成，两段都替换。
+    放行.shift()?.()
+    await expect(状态()).toHaveText("已校对")
+    await 语音文本为(page, `已校对：${段0}已校对：${段1}`)
   })
 
 })

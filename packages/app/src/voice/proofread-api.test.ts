@@ -42,6 +42,39 @@ describe("语音校对客户端", () => {
     expect(calls[0]?.init?.body).toBe(JSON.stringify(请求))
   })
 
+  test("分段请求可选带 contextBefore / contextAfter；未提供时不发多余字段", async () => {
+    const { send, calls } = 替身(() => json({ text: 请求.text, corrected: false }))
+    await createProofreadApi(send).proofread({
+      ...请求,
+      contextBefore: "前文",
+      contextAfter: "后文",
+    })
+
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      text: 请求.text,
+      contextBefore: "前文",
+      contextAfter: "后文",
+      providerID: 请求.providerID,
+      modelID: 请求.modelID,
+    })
+
+    await createProofreadApi(send).proofread({ ...请求, contextBefore: "仅前文" })
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({
+      text: 请求.text,
+      contextBefore: "仅前文",
+      providerID: 请求.providerID,
+      modelID: 请求.modelID,
+    })
+
+    await createProofreadApi(send).proofread({ ...请求, glossary: ["欧文分校", "格洛丽亚"] })
+    expect(JSON.parse(String(calls[2]?.init?.body))).toEqual({
+      text: 请求.text,
+      glossary: ["欧文分校", "格洛丽亚"],
+      providerID: 请求.providerID,
+      modelID: 请求.modelID,
+    })
+  })
+
   test("200 ＋ 合法体 ⇒ ok（原样带出 text / corrected）", async () => {
     const { send } = 替身(() => json({ text: "现代工作的特点是几乎持续不断的上下文切换。", corrected: true }))
 

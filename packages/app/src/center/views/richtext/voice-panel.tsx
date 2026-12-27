@@ -307,8 +307,16 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   }
 
   const 校对显示 = () => {
-    const 状态 = 草稿()?.proofread.status ?? "idle"
+    const 校对 = 草稿()?.proofread
+    const 状态 = 校对?.status ?? "idle"
     if (状态 === "idle") return undefined
+    if (状态 === "checking" && 校对?.progress) {
+      const { done, total } = 校对.progress
+      return {
+        phase: 状态,
+        text: language.t("voice.document.proofreadProgress", { done, total }),
+      }
+    }
     return { phase: 状态, text: language.t(校对文案键[状态]) }
   }
 

@@ -17,7 +17,16 @@ import {
   设语音草稿校对,
   设语音草稿文本,
   type VoiceDraft,
+  type VoiceProofreadProgress,
 } from "./voice-draft-store"
+import {
+  全文校对字数上限,
+  分段并发上限,
+  定位分段,
+  拆分校对分段,
+  type 已应用分段,
+  type 校对分段,
+} from "./voice-proofread-chunks"
 
 /**
  * 文档语音草稿控制器核心（030 T008 + T011 / 契约 §5 / data-model §5）。
@@ -30,8 +39,10 @@ import {
  * - final 只追加到 `voice-draft-store` 文本框末尾，绝不直接写正文（正文插入归 T014）；
  * - 输入法组合期间暂存 final，`compositionend` 按到达顺序 flush；
  * - 手动编辑/清空/重新开始录音把校对状态归位 idle；
- * - 自然收尾 `finalizing→idle`（未被抑制、未出错）触发全文校对；代次 + 快照保护旧回包；
- *   编辑/清空/重录/取消/生命周期/卸载均递增代次并作废在途结果（T011）。
+ * - 自然收尾 `finalizing→idle`（未被抑制、未出错）触发校对：≤600 字全文单次（代次 + 快照保护）；
+ *   >600 字按语义分段并发（每段执行独立、自动校验的 LLM 编辑清单），逐段落回并显示进度；
+ *   分段校对中用户只编辑某段时，仅该段旧回包丢弃，未改段仍可落地；清空/重录/取消/生命周期/
+ *   插入/卸载仍递增代次并作废全部在途结果（T011）。
  * - `insert()`（T014）：采集忙碌阶段（申请权限/连接/录音/定稿）或空文本拒绝；`checking` 时先
  *   取消在途校对（作废代次、`checking→idle`，已完成状态保留）；`applyInsert` 成功才清草稿，
  *   失败/抛错保留并 toast。正文写入配方归视图（`applyInsert`），本控制器不直接碰正文。
@@ -45,7 +56,7 @@ import {
 export interface 文档语音草稿存储 {
   get(path: string): VoiceDraft | undefined
   setText(path: string, text: string): void
-  setProofread(path: string, status: VoiceProofreadStatus): void
+  setProofread(path: string, status: VoiceProofreadStatus, progress?: VoiceProofreadProgress): void
   clear(path: string): void
   /** 按路径校对代次：共享 store 级，跨控制器实例（同路径分屏）共同失效旧回包。 */
   proofreadToken(path: string): number
@@ -92,7 +103,10 @@ export interface 文档语音控制器 {
   toggleRecording(): void
   /** 预览条取消：取消当前录音/定稿、丢弃组合队列、不触发校对；保留已入文本框 final。 */
   cancelRecording(): void
-  /** 文本框人工编辑：写 store；校对状态归位 idle（旧校正状态失效）。 */
+  /**
+   * 文本框人工编辑：写 store。全文单次校对 / 已完成状态 ⇒ 归位 idle；
+   * 长文本分段校对进行中 ⇒ 保留其它段的校对，被改段旧回包按内容匹配自动丢弃。
+   */
   userEditedText(text: string): void
   /** 输入法组合态：true 暂存 final，false 按序 flush。 */
   setComposing(composing: boolean): void
@@ -146,6 +160,20 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   let needProofread = false
   let 上一相位: VoicePhase = "idle"
 
+  interface 分段校对任务 {
+    readonly 代: number
+    readonly 分段们: readonly 校对分段[]
+    done: number
+    corrected: number
+    failed: number
+    skipped: number
+    edited: number
+    readonly 应用记录: 已应用分段[]
+  }
+
+  /** 长文本分段校对任务；清空 / 取消 / 重录 / 插入 / 卸载 / 失败时置空，回包按任务身份 + 路径代次丢弃。 */
+  let 分段任务: 分段校对任务 | undefined
+
   function 清空预览() {
     const 当前 = 预览()
     if (当前.stable === "" && 当前.volatile === "") return
@@ -170,6 +198,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
 
   /** 生命周期只取消在途校对（checking→idle）；已完成状态随草稿保留。 */
   function 取消在途校对() {
+    分段任务 = undefined
     const 草稿 = store.get(path)
     if (!草稿 || 草稿.proofread.status !== "checking") return
     if (草稿.text === "") store.clear(path)
@@ -181,6 +210,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
    * 已完成状态（corrected/skipped/failed/unavailable）保留（data-model §2.3）。
    */
   function 作废在途校对() {
+    分段任务 = undefined
     store.bumpProofreadToken(path)
     proofreadSnapshot = ""
     取消在途校对()
@@ -203,10 +233,106 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     })
   }
 
+  /** 把一段校对结果落回当前文本：失败保留原文；用户已改掉这段就丢弃旧回包。 */
+  function 落定分段(job: 分段校对任务, 段: 校对分段, 结果: ProofreadOutcome) {
+    job.done++
+    if (结果.kind === "failed" || 结果.text.trim() === "") {
+      job.failed++
+    } else if (!结果.corrected || 结果.text === 段.source) {
+      job.skipped++
+    } else {
+      const 当前 = 当前文本()
+      const 位置 = 定位分段(当前, 段.source, 段.start, job.应用记录)
+      if (位置 === undefined) {
+        // 用户改掉了这一段（或该片段已不唯一）：保留用户当前文字。
+        job.edited++
+      } else {
+        const 新文本 = 当前.slice(0, 位置) + 结果.text + 当前.slice(位置 + 段.source.length)
+        job.应用记录.push({ start: 段.start, end: 段.end, 新长度: 结果.text.length })
+        job.corrected++
+        store.setText(path, 新文本)
+      }
+    }
+    if (job.done < job.分段们.length) {
+      store.setProofread(path, "checking", { done: job.done, total: job.分段们.length })
+    }
+  }
+
+  function 落定分段任务(job: 分段校对任务) {
+    if (分段任务 === job) 分段任务 = undefined
+    const 状态: VoiceProofreadStatus =
+      job.corrected > 0
+        ? "corrected"
+        : job.failed > 0
+          ? "failed"
+          : job.skipped > 0
+            ? "skipped"
+            : job.edited > 0
+              ? "idle"
+              : "skipped"
+    if (状态 === "idle" && 当前文本() === "") store.clear(path)
+    else store.setProofread(path, 状态)
+  }
+
+  /** 长文本按段并发；每段独立超时/失败回退，先返回的段先落。 */
+  async function 运行分段任务(job: 分段校对任务, 模型: VoiceModelRef): Promise<void> {
+    const 有效 = () => 分段任务 === job && store.proofreadToken(path) === job.代
+    let 下一个 = 0
+    const 工人数 = Math.min(分段并发上限, job.分段们.length)
+    const 工人 = Array.from({ length: 工人数 }, async () => {
+      for (;;) {
+        if (!有效()) return
+        const 序号 = 下一个++
+        if (序号 >= job.分段们.length) return
+        const 段 = job.分段们[序号]!
+        let 结果: ProofreadOutcome
+        try {
+          结果 = await deps.proofreadApi.proofread({
+            text: 段.source,
+            ...(段.contextBefore.trim() === "" ? {} : { contextBefore: 段.contextBefore }),
+            ...(段.contextAfter.trim() === "" ? {} : { contextAfter: 段.contextAfter }),
+            providerID: 模型.providerID,
+            modelID: 模型.modelID,
+          })
+        } catch {
+          结果 = { kind: "failed" }
+        }
+        if (!有效()) return
+        落定分段(job, 段, 结果)
+      }
+    })
+    await Promise.all(工人)
+    if (!有效()) return
+    落定分段任务(job)
+  }
+
+  function 发起分段校对(文本: string, 模型: VoiceModelRef) {
+    const 分段们 = 拆分校对分段(文本)
+    if (分段们.length === 0) {
+      校对归位()
+      return
+    }
+    const 代 = store.bumpProofreadToken(path)
+    proofreadSnapshot = ""
+    const job: 分段校对任务 = {
+      代,
+      分段们,
+      done: 0,
+      corrected: 0,
+      failed: 0,
+      skipped: 0,
+      edited: 0,
+      应用记录: [],
+    }
+    分段任务 = job
+    store.setProofread(path, "checking", { done: 0, total: 分段们.length })
+    void 运行分段任务(job, 模型)
+  }
+
   /**
    * 对当前草稿全文发起一次校对（契约 §5 / FR-009/010/011）。
-   * 空白文本不请求不显状态；无模型置 unavailable；其余 checking + 代次 + 快照。
-   * 所有失败都在内部收口（不抛错、保留原文）。
+   * 空白文本不请求不显状态；无模型置 unavailable；≤600 字走全文单次（代次 + 快照），
+   * >600 字走分段并发（`发起分段校对`）。所有失败都在内部收口（不抛错、保留原文）。
    */
   async function startProofread(): Promise<void> {
     const 文本 = 当前文本()
@@ -227,6 +353,11 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       store.setProofread(path, "unavailable")
       return
     }
+    if (文本.length > 全文校对字数上限) {
+      发起分段校对(文本, 模型)
+      return
+    }
+    分段任务 = undefined
 
     const 本次代 = store.bumpProofreadToken(path)
     proofreadSnapshot = 文本
@@ -380,6 +511,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     }
     // 先拿采集权再重置校对状态与代次：拿不到（竞态）时什么都没发生，已有校对结果不被误清（T008 裁定）。
     if (!coordinator.tryAcquire(ownerId)) return
+    分段任务 = undefined
     校对归位()
     store.bumpProofreadToken(path)
     proofreadSnapshot = ""
@@ -391,6 +523,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
 
   function cancelRecording() {
     // 预览条取消：抑制自然收尾、作废在途校对；保留已入文本框 final。
+    分段任务 = undefined
     suppressProofread = true
     needProofread = false
     store.bumpProofreadToken(path)
@@ -402,7 +535,19 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   function userEditedText(text: string) {
-    // 人工编辑使旧校对结果作废：递增代次并把任意非 idle 状态归位 idle。
+    if (分段任务) {
+      // 长文本分段校对中：编辑不清空整个任务，未改动的段仍可落地；被改段由 定位分段 丢弃。
+      if (text.trim() === "") {
+        分段任务 = undefined
+        store.bumpProofreadToken(path)
+        校对归位()
+        store.setText(path, text)
+        return
+      }
+      store.setText(path, text)
+      return
+    }
+    // 全文单次校对 / 已完成状态：人工编辑使旧结果作废并归位 idle。
     store.bumpProofreadToken(path)
     校对归位()
     store.setText(path, text)
@@ -423,6 +568,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   function clear() {
     // 清空只作废在途/已排队的校对（代次递增 + 取消待校对）；不抑制后续自然收尾，
     // 录音中清空后继续追加的 final 仍按 FR-009 在自然收尾时校对。录音中不释放采集权。
+    分段任务 = undefined
     needProofread = false
     store.bumpProofreadToken(path)
     store.clear(path)

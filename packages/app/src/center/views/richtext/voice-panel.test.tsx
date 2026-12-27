@@ -1121,6 +1121,26 @@ describe("[FR-008] 高度与字号", () => {
 })
 
 describe("[FR-011] 校对状态文案来源与自然收尾归位", () => {
+  test("[FR-009] 分段校对进度：checking 带 progress 显示 done/total，终态清掉进度", async () => {
+    await 准备中文()
+    准备草稿("长文本草稿")
+    const { 宿主 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    设语音草稿校对(路径, "checking", { done: 1, total: 3 })
+    await 歇两拍()
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe("正在校对…（1/3 段）")
+
+    设语音草稿校对(路径, "checking", { done: 2, total: 3 })
+    await 歇两拍()
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe("正在校对…（2/3 段）")
+
+    设语音草稿校对(路径, "corrected")
+    await 歇两拍()
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe("已校对")
+  })
+
   test("[FR-011] 校对状态文案取自 i18n 词典：en 用英文占位，不硬编码中文", async () => {
     准备草稿("international", "checking")
     const { 宿主, 卸载 } = 挂面板({ locale: "en" })

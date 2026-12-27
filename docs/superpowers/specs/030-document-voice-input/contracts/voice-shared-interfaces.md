@@ -17,6 +17,7 @@ packages/app/src/voice/
 ├── support.test.ts          [移]
 ├── proofread-api.ts         [移] createProofreadApi / ProofreadApi / ProofreadRequest / ProofreadOutcome / PATH / TIMEOUT_MS
 ├── proofread-api.test.ts    [移]
+└── （2026-12-26）ProofreadRequest 可选 contextBefore / contextAfter（分段校对前后文）、glossary（专名词表）；旧调用方不传时请求体不变
 ├── voice-button.tsx         [移+适配] 可选 disabled / hint
 ├── voice-button.test.tsx    [移+增]
 ├── voice-preview-strip.tsx  [移]（不改行为）

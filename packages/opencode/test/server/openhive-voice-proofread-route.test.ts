@@ -116,6 +116,10 @@ describe("语音校对出口", () => {
       expect((yield* post(ME, { text: 原句, modelID: "m" })).status).toBe(400)
       expect((yield* post(ME, { text: 原句, providerID: "", modelID: "m" })).status).toBe(400)
       expect((yield* post(ME, { text: 原句, providerID: "p" })).status).toBe(400)
+      expect((yield* post(ME, { text: 原句, providerID: "p", modelID: "m", contextBefore: 1 })).status).toBe(400)
+      expect((yield* post(ME, { text: 原句, providerID: "p", modelID: "m", contextAfter: [] })).status).toBe(400)
+      expect((yield* post(ME, { text: 原句, providerID: "p", modelID: "m", glossary: ["欧文分校", 1] })).status).toBe(400)
+      expect((yield* post(ME, { text: 原句, providerID: "p", modelID: "m", glossary: "欧文分校" })).status).toBe(400)
 
       const 响应 = yield* post(ME, { text: 1, providerID: "p", modelID: "m" })
       expect((yield* json(错误, 响应)).error).toContain("text")
@@ -125,6 +129,21 @@ describe("语音校对出口", () => {
   it.live("模型不可用 ⇒ 200 + 原文（fail-open，不打断口述）", () =>
     Effect.gen(function* () {
       const 响应 = yield* post(ME, { text: 原句, providerID: "no-such-provider", modelID: "no-such-model" })
+      expect(响应.status).toBe(200)
+      expect(yield* json(校对, 响应)).toEqual({ text: 原句, corrected: false })
+    }),
+  )
+
+  it.live("分段校对的合法 contextBefore / contextAfter ⇒ 200 + 原文（模型不可用时 fail-open）", () =>
+    Effect.gen(function* () {
+      const 响应 = yield* post(ME, {
+        text: 原句,
+        contextBefore: "前文供理解",
+        contextAfter: "后文供理解",
+        glossary: ["欧文分校"],
+        providerID: "no-such-provider",
+        modelID: "no-such-model",
+      })
       expect(响应.status).toBe(200)
       expect(yield* json(校对, 响应)).toEqual({ text: 原句, corrected: false })
     }),
