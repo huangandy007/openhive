@@ -2,20 +2,26 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { toaster } from "@opencode-ai/ui/toast"
 import type { JSX } from "solid-js"
 import { render } from "solid-js/web"
+import { AuthSessionProvider, type AuthSession } from "@/auth/session-context"
 import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { ToastRegion } from "@/utils/toast"
+import { CodeView } from "@/center/views/code-view"
+import { HtmlView } from "@/center/views/html-view"
 import { VoiceButton } from "@/voice/voice-button"
+import type { VoiceRuntimeDeps } from "@/voice/support"
 import { 取草稿, 清空草稿, 记盘上版本, 设自动保存参数 } from "../richtext/draft-store"
-import { 创建RichtextView } from "../richtext-view"
+import { 创建RichtextView, type RichtextVoiceOptions } from "../richtext-view"
 import {
   取语音会话,
   取语音模式,
   取语音草稿,
   清空全部语音草稿,
   设语音会话,
+  设语音草稿校对,
   设语音草稿文本,
+  设语音段落状态,
   设语音模式,
 } from "./voice-draft-store"
 import { 重置语音面板偏好仅测试 } from "./voice-panel-prefs"
@@ -56,21 +62,27 @@ afterEach(() => {
 // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- `Platform` 是巨型联合类型，本文件只用到 `platform` 字段。
 const 假平台 = { platform: "web" } as unknown as Platform
 
-function 挂(内容: () => JSX.Element, locale: Locale = "zh", 带提示 = false) {
+function 挂(
+  内容: () => JSX.Element,
+  locale: Locale = "zh",
+  带提示 = false,
+  会话?: AuthSession,
+) {
   const 宿主 = document.createElement("div")
   document.body.appendChild(宿主)
   let 已卸 = false
+  const 主体 = () => (
+    <PlatformProvider value={假平台}>
+      <LanguageProvider locale={locale}>
+        <>
+          {带提示 ? <ToastRegion v2={false} /> : null}
+          {内容()}
+        </>
+      </LanguageProvider>
+    </PlatformProvider>
+  )
   const 停 = render(
-    () => (
-      <PlatformProvider value={假平台}>
-        <LanguageProvider locale={locale}>
-          <>
-            {带提示 ? <ToastRegion v2={false} /> : null}
-            {内容()}
-          </>
-        </LanguageProvider>
-      </PlatformProvider>
-    ),
+    会话 ? () => <AuthSessionProvider value={会话}>{主体()}</AuthSessionProvider> : 主体,
     宿主,
   )
   const 卸载 = () => {
@@ -149,10 +161,15 @@ function 填输入(宿主: HTMLElement, 选择器: string, 值: string) {
   元素.dispatchEvent(new Event("input", { bubbles: true }))
 }
 
-function 挂可编辑文档(选项: { 路径: string; 正文?: string; 带提示?: boolean }) {
+function 挂可编辑文档(选项: {
+  路径: string
+  正文?: string
+  带提示?: boolean
+  voice?: Partial<RichtextVoiceOptions>
+}) {
   let 盘上 = 选项.正文 ?? "第一行"
   const 交出去的: Array<{ path: string; content: string; base: string }> = []
-  const View = 创建RichtextView({ available: () => true })
+  const View = 创建RichtextView({ available: () => true, ...选项.voice })
   const { 宿主, 卸载 } = 挂(
     () => (
       <View
@@ -863,5 +880,356 @@ describe("[FR-021][FR-026][FR-029] T017 隐私与保存链路", () => {
     expect(交出.content).toContain("张警官")
     expect(交出.content).toContain("甲人工改")
     expect(取草稿(路径)?.content).toBe(交出.content)
+  })
+})
+
+// ── 031 T018 · 右栏/030 隔离与回归守卫 ────────────────────────────────────────
+//
+// T011 遗留：模式选择出现范围的直接否定断言（预览态 / 非 .md/.txt / 语音不可用 / 身份
+// 未开放）此前只有入口级断言；T018 在真实 RichtextView / 真实非目标视图上补齐模式选择
+// 槽位、`data-mode` 与模式文案的逐项不出现断言。DOM「不存在」一律布尔比较（LEARNINGS #013-12）。
+
+const 模式文案键 = [
+  "voice.mode.label",
+  "voice.mode.dictation",
+  "voice.mode.dialogue",
+  "voice.mode.interrogation",
+] as const satisfies ReadonlyArray<keyof typeof 中文词典>
+
+/** 模式选择三件套都不出现：语义槽、`data-mode` 与模式相关文案。 */
+function 断言无模式选择(宿主: HTMLElement, 说明 = "") {
+  expect(宿主.querySelector("[data-slot='document-voice-mode-select']") === null, `${说明}不应出现模式选择槽`).toBe(true)
+  expect(
+    宿主.querySelectorAll(
+      "[data-mode='dictation'], [data-mode='dialogue'], [data-mode='interrogation']",
+    ).length,
+    `${说明}不应出现语音模式 data-mode`,
+  ).toBe(0)
+  const 文案 = 宿主.textContent ?? ""
+  for (const 键 of 模式文案键) {
+    expect(文案.includes(中文词典[键]), `${说明}不应出现文案 ${键}`).toBe(false)
+  }
+}
+
+function 断言无031会话槽(宿主: HTMLElement, 说明 = "") {
+  for (const 名 of [
+    "document-voice-session-status",
+    "document-voice-raw-view",
+    "document-voice-record-view",
+    "document-voice-role-mapping",
+    "document-voice-speaker-actions",
+    "document-voice-insert-raw",
+    "document-voice-insert-record",
+  ]) {
+    expect(宿主.querySelector(`[data-slot='${名}']`) === null, `${说明}不应出现 ${名}`).toBe(true)
+  }
+}
+
+/** 真实控制器建连用的最小运行时：只记录 WS URL，授权返回空轨道，不进入音频采样。 */
+function 建建连记录运行时() {
+  const 地址们: string[] = []
+  let 捕获次数 = 0
+  let 关闭次数 = 0
+  const runtime: VoiceRuntimeDeps = {
+    getUserMedia: () => {
+      捕获次数++
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件只实现 controller 用到的 getTracks。
+      return Promise.resolve({ getTracks: () => [] } as unknown as MediaStream)
+    },
+    createWebSocket: (url) => {
+      地址们.push(url)
+      const socket = {
+        url,
+        readyState: 0,
+        bufferedAmount: 0,
+        send() {},
+        close() {
+          关闭次数++
+          socket.readyState = 3
+        },
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+      }
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试假件只实现 controller 建连用到的字段。
+      return socket as unknown as WebSocket
+    },
+    createAudioContext: () => {
+      throw new Error("单人口述 URL 用例不该进入音频采样")
+    },
+  }
+  return { runtime, 地址们, 捕获次数: () => 捕获次数, 关闭次数: () => 关闭次数 }
+}
+
+describe("[FR-001] T018 模式选择出现范围守卫（预览/非目标编辑器/不可用）", () => {
+  test("[FR-001] 预览态 .md 不显示语音入口/面板/模式选择", async () => {
+    await loadLocaleDict("zh")
+    const 视图 = 挂可编辑文档({ 路径: "/p/T018-预览.md" })
+    await 落定()
+
+    // 前提：确实停在预览态（工具栏在、正文编辑器不在）。
+    expect(视图.宿主.querySelector("[data-slot='richtext-editor-bar']") !== null).toBe(true)
+    expect(视图.宿主.querySelector("[data-slot='richtext-editor']") === null).toBe(true)
+    expect(有槽(视图.宿主, "document-voice-entry")).toBe(false)
+    expect(有槽(视图.宿主, "document-voice-panel")).toBe(false)
+    断言无模式选择(视图.宿主, "预览态")
+  })
+
+  test("[FR-001] 非 .md/.txt（.hgraph/.html/.ts）编辑态不显示语音入口/面板/模式选择；真实代码/HTML 视图亦无模式槽", async () => {
+    await loadLocaleDict("zh")
+    for (const 路径 of ["/p/T018-图谱.hgraph", "/p/T018-页面.html", "/p/T018-脚本.ts"]) {
+      清空草稿()
+      清空全部语音草稿()
+      const 视图 = 挂可编辑文档({
+        路径,
+        正文: 路径.endsWith(".hgraph") ? "{}" : "内容",
+      })
+      await 视图.进入编辑()
+
+      // 前提：确实进入编辑态，否则「无模式选择」只是因为没进编辑。
+      expect(视图.宿主.querySelector("[data-slot='richtext-editor']") !== null, 路径).toBe(true)
+      expect(有槽(视图.宿主, "document-voice-entry"), 路径).toBe(false)
+      expect(有槽(视图.宿主, "document-voice-panel"), 路径).toBe(false)
+      断言无模式选择(视图.宿主, 路径)
+      视图.卸载()
+      await 歇两拍()
+    }
+
+    // 真实非目标视图：代码视图（默认关闭/点开）与 HTML 预览视图都不出现任何模式槽。
+    const { 宿主: 代码宿主 } = 挂(() => (
+      <CodeView
+        path="/p/T018-脚本.ts"
+        load={async () => ({ type: "text" as const, content: "const 甲 = 1" })}
+        editor={async () => () => <div data-component="假编辑器" />}
+      />
+    ))
+    await 落定()
+    expect(代码宿主.querySelector("[data-component='code-view']") !== null).toBe(true)
+    断言无模式选择(代码宿主, "代码视图")
+
+    const { 宿主: 页面宿主 } = 挂(() => (
+      <HtmlView
+        path="/p/T018-页面.html"
+        load={async () => ({ type: "text" as const, content: "<h1>甲</h1>" })}
+        editor={async () => () => <div data-component="假编辑器" />}
+      />
+    ))
+    await 落定()
+    expect(页面宿主.querySelector("[data-component='html-view']") !== null).toBe(true)
+    断言无模式选择(页面宿主, "HTML 视图")
+  })
+
+  test("[FR-001] 语音不可用与身份 features.voice=false 编辑态均不显示入口/面板/模式选择", async () => {
+    await loadLocaleDict("zh")
+
+    // 1) 显式覆盖可用性为 false。
+    const 不可用 = 挂可编辑文档({ 路径: "/p/T018-不可用.md", voice: { available: () => false } })
+    await 不可用.进入编辑()
+    expect(不可用.宿主.querySelector("[data-slot='richtext-editor']") !== null).toBe(true)
+    expect(有槽(不可用.宿主, "document-voice-entry")).toBe(false)
+    expect(有槽(不可用.宿主, "document-voice-panel")).toBe(false)
+    断言无模式选择(不可用.宿主, "语音不可用")
+    不可用.卸载()
+    await 歇两拍()
+
+    // 2) 默认身份闸：features.voice=false（未注入 available）。
+    const 会话: AuthSession = {
+      identity: {
+        id: "u1",
+        policeNo: "000001",
+        name: "测试民警",
+        isAdmin: false,
+        mustChangePw: false,
+        governance: [],
+        features: { voice: false },
+      },
+      signOut: async () => {},
+    }
+    const View = 创建RichtextView()
+    const 身份关闭 = 挂(
+      () => (
+        <View
+          path="/p/T018-身份关闭.md"
+          load={async () => ({ type: "text" as const, content: "正文" })}
+          save={async (_p, content) => ({ ok: true as const, base: content })}
+        />
+      ),
+      "zh",
+      false,
+      会话,
+    )
+    await 落定()
+    const 编辑 = 身份关闭.宿主.querySelector<HTMLButtonElement>("[data-action='edit']")
+    expect(编辑 !== null).toBe(true)
+    编辑?.click()
+    await 落定()
+    expect(身份关闭.宿主.querySelector("[data-slot='richtext-editor']") !== null).toBe(true)
+    expect(有槽(身份关闭.宿主, "document-voice-entry")).toBe(false)
+    expect(有槽(身份关闭.宿主, "document-voice-panel")).toBe(false)
+    断言无模式选择(身份关闭.宿主, "身份未开放")
+  })
+
+  test("[FR-001] .md/.txt 编辑态展开面板显示三模式选择且默认单人口述，位于文档语音面板内", async () => {
+    await loadLocaleDict("zh")
+    for (const 路径 of ["/p/T018-模式.md", "/p/T018-模式.txt"]) {
+      清空草稿()
+      清空全部语音草稿()
+      const 视图 = 挂可编辑文档({ 路径 })
+      await 视图.进入编辑()
+      设语音草稿文本(路径, "草稿")
+      await 歇两拍()
+      await 展开语音面板(视图.宿主)
+
+      const 面板 = 查元素(视图.宿主, "[data-slot='document-voice-panel']")
+      const 模式组 = 查元素(视图.宿主, "[data-slot='document-voice-mode-select']")
+      expect(面板.contains(模式组), 路径).toBe(true)
+      const 按钮们 = [...模式组.querySelectorAll<HTMLButtonElement>("[data-mode]")]
+      expect(按钮们.map((钮) => 钮.getAttribute("data-mode"))).toEqual([
+        "dictation",
+        "dialogue",
+        "interrogation",
+      ])
+      expect(按钮们.map((钮) => 钮.textContent)).toEqual([
+        中文词典["voice.mode.dictation"],
+        中文词典["voice.mode.dialogue"],
+        中文词典["voice.mode.interrogation"],
+      ])
+      expect(按钮们.map((钮) => 钮.textContent)).toEqual(["单人口述", "双人对话", "多人审讯"])
+      expect(查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='dictation']").getAttribute("aria-pressed")).toBe("true")
+      expect(查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='dialogue']").getAttribute("aria-pressed")).toBe("false")
+      expect(查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='interrogation']").getAttribute("aria-pressed")).toBe("false")
+      expect(取语音模式(路径)).toBe("dictation")
+      expect(有槽(视图.宿主, "document-voice-text")).toBe(true)
+      断言无031会话槽(视图.宿主, `${路径} 单人口述默认`)
+      视图.卸载()
+      await 歇两拍()
+    }
+  })
+})
+
+describe("[FR-002][FR-004][FR-029][FR-030] T018 文档单人口述回归与控制器默认行为", () => {
+  test("[FR-030] 单人口述真实控制器建连 URL 无 diarizationSession，状态机进入 connecting 且卸载关闭连接", async () => {
+    await loadLocaleDict("zh")
+    const 运行时 = 建建连记录运行时()
+    const 路径 = "/p/T018-单人口述URL.md"
+    const 视图 = 挂可编辑文档({
+      路径,
+      正文: "第一行",
+      voice: { runtime: 运行时.runtime },
+    })
+    await 视图.进入编辑()
+
+    // 收起态：030 入口在，无模式选择（模式选择只在展开面板内）。
+    expect(有槽(视图.宿主, "document-voice-entry")).toBe(true)
+    断言无模式选择(视图.宿主, "收起态")
+
+    // 无草稿点入口：展开面板并开始单人口述（真实控制器 → 真实建连路径）。
+    await 展开语音面板(视图.宿主)
+    await 等到(() => 运行时.地址们.length === 1)
+
+    expect(运行时.捕获次数()).toBe(1)
+    const url = new URL(运行时.地址们[0])
+    expect(url.pathname).toBe("/stt/ws/transcribe")
+    expect(url.searchParams.get("model")).toBe("paraformer-zh-streaming")
+    expect(url.searchParams.has("diarizationSession")).toBe(false)
+    expect(url.search).toBe("?model=paraformer-zh-streaming")
+
+    // 展开后的面板保留 030 槽位；031 仅多出模式选择（默认单人口述），不出现任何会话槽。
+    for (const 名 of [
+      "document-voice-panel",
+      "document-voice-mode-select",
+      "document-voice-text",
+      "document-voice-actions",
+      "document-voice-mic",
+      "document-voice-clear",
+      "document-voice-insert",
+    ]) {
+      expect(有槽(视图.宿主, 名), `缺少 ${名}`).toBe(true)
+    }
+    断言无031会话槽(视图.宿主, "单人口述")
+
+    视图.卸载()
+    await 歇两拍()
+    expect(运行时.关闭次数()).toBeGreaterThanOrEqual(1)
+  })
+
+  test("[FR-004][FR-029] 单人口述保留 030 槽位/校对状态/可编辑/插入行为，全程无分离与整理请求", async () => {
+    await loadLocaleDict("zh")
+    const 路径 = "/p/T018-口述回归.md"
+    const 请求们: string[] = []
+    const 原fetch = globalThis.fetch
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针替身
+    globalThis.fetch = (async (输入: RequestInfo | URL) => {
+      请求们.push(typeof 输入 === "string" ? 输入 : 输入 instanceof URL ? 输入.href : 输入.url)
+      return new Response("{}", { status: 404 })
+    }) as unknown as typeof fetch
+    try {
+      const 视图 = 挂可编辑文档({ 路径, 正文: "开头" })
+      await 视图.进入编辑()
+      const 编辑框 = 取编辑框(视图.宿主)
+      选中正文(编辑框, 2, 2)
+
+      设语音草稿文本(路径, "口述内容")
+      设语音草稿校对(路径, "corrected")
+      await 歇两拍()
+      await 展开语音面板(视图.宿主)
+
+      for (const 名 of [
+        "document-voice-panel",
+        "document-voice-text",
+        "document-voice-actions",
+        "document-voice-mic",
+        "document-voice-clear",
+        "document-voice-insert",
+      ]) {
+        expect(有槽(视图.宿主, 名), `缺少 ${名}`).toBe(true)
+      }
+      expect(视图.宿主.querySelector("[data-action='voice-font-smaller']") !== null).toBe(true)
+      expect(视图.宿主.querySelector("[data-action='voice-font-larger']") !== null).toBe(true)
+      expect(取语音模式(路径)).toBe("dictation")
+      expect(查文本域(视图.宿主, "[data-slot='document-voice-text']").value).toBe("口述内容")
+      // 030 校对状态条照旧显示。
+      expect(有槽(视图.宿主, "voice-proofread-strip")).toBe(true)
+      expect(查元素(视图.宿主, "[data-slot='voice-proofread-status']").textContent).toBe(
+        中文词典["voice.document.proofreadCorrected"],
+      )
+      // 031 单人口述段落状态仍复用既有 030 校对状态条（既有行为不回归）。
+      设语音段落状态(路径, { status: "done" })
+      await 歇两拍()
+      expect(有槽(视图.宿主, "voice-proofread-strip")).toBe(true)
+      expect(查元素(视图.宿主, "[data-slot='voice-proofread-status']").textContent).toBe(
+        中文词典["voice.document.paragraphDone"],
+      )
+      断言无031会话槽(视图.宿主, "单人口述面板")
+
+      // 单人口述文本框保持可编辑，人工编辑写入草稿。
+      const 框 = 查文本域(视图.宿主, "[data-slot='document-voice-text']")
+      expect(框.readOnly).toBe(false)
+      框.value = "口述内容人工改"
+      框.dispatchEvent(new Event("input", { bubbles: true }))
+      await 歇两拍()
+      expect(取语音草稿(路径)?.text).toBe("口述内容人工改")
+
+      // 030 插入槽仍可用：写入正文、清草稿并收起面板。
+      查按钮(视图.宿主, "[data-slot='document-voice-insert']").click()
+      await 歇两拍()
+      expect(取编辑框(视图.宿主).value).toBe("开头口述内容人工改")
+      expect(取草稿(路径)?.content).toBe("开头口述内容人工改")
+      expect(取语音草稿(路径)).toBe(undefined)
+      expect(有槽(视图.宿主, "document-voice-panel")).toBe(false)
+      expect(有槽(视图.宿主, "document-voice-entry")).toBe(true)
+
+      // 无任何说话人分离/整理/段落接口请求（旧 030 行为不触发 031 新能力）。
+      const 违规 = 请求们.filter(
+        (地址) =>
+          地址.includes("/stt/diarization") ||
+          地址.includes("/openhive/voice/record") ||
+          地址.includes("/openhive/voice/paragraph"),
+      )
+      expect(违规).toEqual([])
+    } finally {
+      globalThis.fetch = 原fetch
+    }
   })
 })

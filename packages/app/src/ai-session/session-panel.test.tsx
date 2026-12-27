@@ -22,6 +22,7 @@ import { 技能句子 } from "./skill-drop"
 import type { VoiceRuntimeDeps } from "@/voice/support"
 import type { ProofreadApi, ProofreadOutcome } from "@/voice/proofread-api"
 import { createVoiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
+import { DocumentVoice } from "@/center/views/richtext/voice-panel"
 import type {
   ConflictChoice,
   MemoryApi,
@@ -5281,5 +5282,243 @@ describe("SessionPanel 轻量生效提示挂载（T010 / C-INJ-7 / FR-041）", (
     await 等到(() => 告警次数 > 初次告警)
     await 等到(() => 取文本(告警宿主.querySelector('[data-slot="memory-alert-entry"]')) === "记忆提议：0")
     expect(告警次数).toBe(初次告警 + 1)
+  })
+})
+
+
+// ── 031 T018 · 右栏/030 隔离与回归守卫 ────────────────────────────────────────
+//
+// T011 遗留：此前右栏隔离只在真实 `VoiceButton` 上断言，没有挂真实 `SessionPanel`。
+// 这里用本文件既有右栏装置（真 SessionPanel + 真 VoiceButton + 真控制器）补齐：
+// FR-002 右栏无模式选择 / 无分离或整理请求 / 无整理界面；FR-004/029/030 右栏 025 单人口述
+// 全流程与文档语音跨入口单路采集互斥不回归。DOM「不存在」一律布尔比较（LEARNINGS #013-12）。
+
+const 右栏禁现031槽 = [
+  "document-voice-entry",
+  "document-voice-panel",
+  "document-voice-mode-select",
+  "document-voice-mode-hint",
+  "document-voice-session-status",
+  "document-voice-text",
+  "document-voice-readonly-hint",
+  "document-voice-actions",
+  "document-voice-mic",
+  "document-voice-clear",
+  "document-voice-insert",
+  "document-voice-insert-raw",
+  "document-voice-insert-record",
+  "document-voice-session-inserts",
+  "document-voice-view-switch",
+  "document-voice-raw-view",
+  "document-voice-record-view",
+  "document-voice-role-mapping",
+  "document-voice-role-mapping-pending",
+  "document-voice-speaker-actions",
+  "voice-record-block",
+  "voice-turn",
+] as const
+
+const 右栏禁现031文案键 = [
+  "voice.mode.label",
+  "voice.mode.dictation",
+  "voice.mode.dialogue",
+  "voice.mode.interrogation",
+  "voice.document.roleMapping",
+  "voice.document.roleMappingHint",
+  "voice.document.roleMappingConfirm",
+  "voice.document.roleMappingPending",
+  "voice.document.rawView",
+  "voice.document.recordView",
+  "voice.document.dialogueSummary",
+  "voice.document.separating",
+  "voice.document.structuringInterrogation",
+  "voice.document.structuringDialogue",
+  "voice.document.organizeDialogue",
+  "voice.document.speakerRename",
+  "voice.document.speakerMerge",
+  "voice.document.speakerSplit",
+  "voice.document.insertRaw",
+  "voice.document.insertRecord",
+  "voice.document.separateUnavailable",
+  "voice.document.lowConfidence",
+  "voice.document.recordFailed",
+  "voice.document.recordUnavailable",
+  "voice.document.recordPartial",
+  "voice.document.recordFallback",
+  "voice.document.recordExpired",
+  "voice.document.recordRetry",
+] as const satisfies ReadonlyArray<keyof typeof 中文词典>
+
+function 断言右栏无031(宿主: HTMLElement, 阶段: string) {
+  for (const 槽名 of 右栏禁现031槽) {
+    expect(宿主.querySelector(`[data-slot="${槽名}"]`) === null, `${阶段} 不应出现 ${槽名}`).toBe(true)
+  }
+  expect(宿主.querySelectorAll("[data-mode]").length, `${阶段} 不应出现 data-mode`).toBe(0)
+  expect(
+    宿主.querySelectorAll("[data-slot^='document-voice-']").length,
+    `${阶段} 不应出现任何 document-voice-* 槽`,
+  ).toBe(0)
+  const 文案 = 宿主.textContent ?? ""
+  for (const 键 of 右栏禁现031文案键) {
+    expect(文案.includes(中文词典[键]), `${阶段} 不应出现文案 ${键}`).toBe(false)
+  }
+}
+
+describe("[FR-002][FR-004][FR-029][FR-030] T018 右栏隔离与 025/030 互斥回归", () => {
+  beforeEach(() => {
+    原工作节点 = Reflect.get(globalThis, "AudioWorkletNode")
+    Reflect.set(globalThis, "AudioWorkletNode", 假工作节点)
+  })
+
+  afterEach(() => {
+    if (原工作节点 === undefined) Reflect.deleteProperty(globalThis, "AudioWorkletNode")
+    else Reflect.set(globalThis, "AudioWorkletNode", 原工作节点)
+  })
+
+  test("[FR-002][FR-004][FR-029] 真实 SessionPanel 025 全流程（录音/定稿/校对）无模式选择、无分离或整理请求与界面，WS 无 diarizationSession", async () => {
+    await loadLocaleDict("zh")
+    const 设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 校对 = 造价校对()
+    const 请求们: string[] = []
+    const 原fetch = globalThis.fetch
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试网络探针替身。
+    globalThis.fetch = (async (输入: unknown) => {
+      const 地址 =
+        typeof 输入 === "string"
+          ? 输入
+          : 输入 instanceof URL
+            ? 输入.href
+            : typeof 输入 === "object" && 输入 !== null && "url" in 输入
+              ? String((输入 as { url: unknown }).url)
+              : String(输入)
+      请求们.push(地址)
+      return new Response("{}", { status: 404 })
+    }) as unknown as typeof fetch
+    try {
+      const { 宿主, 卸载 } = 挂可卸(() =>
+        语音右栏(
+          {
+            语言: "zh",
+            语音可用: true,
+            语音依赖: 设施.deps,
+            onVoiceToggleReady: (toggle) => 切换.push(toggle),
+            当前模型: () => ({ providerID: "prov", modelID: "mod" }),
+            校对接口: 校对.api,
+          },
+          () => "ses_1",
+        ),
+      )
+      await 排空()
+
+      // idle：右栏只有 025 麦克风，没有任何 031 槽位/文案。
+      断言右栏无031(宿主, "idle")
+      expect(取右栏麦克风(宿主).disabled).toBe(false)
+
+      // 025 录音：真实 WS URL 与现状逐字一致，不加 diarizationSession。
+      await 开始录音(设施, 切换)
+      const url = new URL(设施.ws().url)
+      expect(url.pathname).toBe("/stt/ws/transcribe")
+      expect(url.searchParams.get("model")).toBe("paraformer-zh-streaming")
+      expect(url.searchParams.has("diarizationSession")).toBe(false)
+      expect(url.search).toBe("?model=paraformer-zh-streaming")
+      expect(宿主.querySelector('[data-slot="voice-preview-strip"]') !== null).toBe(true)
+      断言右栏无031(宿主, "recording")
+
+      // 定稿 → 自然收尾 → 025 校对条（既有槽位允许）；全程无 031 界面。
+      设施.ws().下行({ type: "final", text: "这个帐户进账" })
+      expect(输入框里的话(宿主)).toBe("这个帐户进账")
+      切换.at(-1)!()
+      设施.ws().下行({ type: "session.closed" })
+      await 等到(() => 宿主.querySelector('[data-slot="voice-proofread-strip"]') !== null)
+      expect(校对.请求).toEqual([{ text: "这个帐户进账", providerID: "prov", modelID: "mod" }])
+      expect(校对状态文本(宿主)).toBe(中文词典["voice.proofread.checking"])
+      断言右栏无031(宿主, "proofreading")
+
+      校对.落定({ kind: "ok", text: "这个账户进账", corrected: true })
+      await 等到(() => 输入框里的话(宿主) === "这个账户进账")
+      expect(校对状态文本(宿主)).toBe(中文词典["voice.proofread.corrected"])
+      断言右栏无031(宿主, "proofread-done")
+
+      // 无任何分离/整理/段落请求；右栏校对走注入替身，全程无网络请求（探针自检见断言本身）。
+      const 违规 = 请求们.filter(
+        (地址) =>
+          地址.includes("/stt/diarization") ||
+          地址.includes("/openhive/voice/record") ||
+          地址.includes("/openhive/voice/paragraph"),
+      )
+      expect(违规).toEqual([])
+      expect(请求们).toEqual([])
+
+      卸载()
+      await 排空()
+    } finally {
+      globalThis.fetch = 原fetch
+    }
+  })
+
+  test("[FR-004][FR-029][FR-030] 文档语音与右栏共享单路采集协调器：文档占用时右栏禁用且不申请采集；释放后右栏可接手且无 diarizationSession", async () => {
+    await loadLocaleDict("zh")
+    const 协调器 = createVoiceCaptureCoordinator()
+    const 右设施 = 造语音设施()
+    const 文档设施 = 造语音设施()
+    const 切换: Array<() => void> = []
+    const 右栏 = 挂可卸(() =>
+      语音右栏(
+        {
+          语言: "zh",
+          语音可用: true,
+          语音依赖: 右设施.deps,
+          语音采集协调器: 协调器,
+          onVoiceToggleReady: (toggle) => 切换.push(toggle),
+        },
+        () => "ses_1",
+      ),
+    )
+    await 排空()
+    const 文档 = 挂可卸(() =>
+      语音中文环境(() => (
+        <DocumentVoice path="/p/T018-互斥文档.md" coordinator={协调器} runtime={文档设施.deps} currentModel={() => undefined} />
+      )),
+    )
+    await 排空()
+
+    expect(取右栏麦克风(右栏.宿主).disabled).toBe(false)
+
+    // 文档单人口述开始录音：取得 document:... owner（真实 DocumentVoice + 真控制器）。
+    const 入口 = 文档.宿主.querySelector<HTMLButtonElement>("[data-slot='document-voice-entry']")
+    expect(入口 !== null).toBe(true)
+    入口!.click()
+    await 排空()
+    expect(协调器.activeOwner() ?? "").toMatch(/^document:\/p\/T018-互斥文档\.md#\d+$/)
+    expect(文档设施.捕获次数()).toBe(1)
+    expect(文档.宿主.querySelector("[data-slot='document-voice-mode-select']") !== null).toBe(true)
+    expect(文档.宿主.querySelectorAll("[data-mode]").length).toBe(3)
+
+    // 右栏仍无 031 槽位；因文档占用而禁用，点击与 voice.toggle 均不申请采集权。
+    断言右栏无031(右栏.宿主, "文档占用")
+    const 钮 = 取右栏麦克风(右栏.宿主)
+    expect(钮.disabled).toBe(true)
+    expect(钮.getAttribute("title")).toBe(中文词典["voice.capture.busy"])
+    钮.click()
+    切换.at(-1)!()
+    await 排空()
+    expect(右设施.捕获次数()).toBe(0)
+    expect(协调器.activeOwner() ?? "").toMatch(/^document:/)
+
+    // 文档卸载释放 owner；右栏恢复并可按 025 流程接手（单人口述 URL 无 diarizationSession）。
+    文档.卸载()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(undefined)
+    await 开始录音(右设施, 切换)
+    expect(右设施.捕获次数()).toBe(1)
+    expect(协调器.activeOwner() ?? "").toMatch(/^prompt#\d+$/)
+    expect(new URL(右设施.ws().url).searchParams.has("diarizationSession")).toBe(false)
+    断言右栏无031(右栏.宿主, "右栏接手录音")
+
+    // 右栏卸载只释放自己的锁，协调器归空。
+    右栏.卸载()
+    await 排空()
+    expect(协调器.activeOwner()).toBe(undefined)
   })
 })
