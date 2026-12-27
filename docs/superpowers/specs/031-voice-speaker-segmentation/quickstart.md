@@ -9,7 +9,7 @@
 - Bun 1.4.4；仓库依赖已安装（不运行 `bun install` 以免污染 `bun.lock`，除非确需且随后核对）。
 - 本机 Playwright 真 Chromium 路径：`C:/Users/Administrator/AppData/Local/ms-playwright/chromium-1234/chrome-win64/chrome.exe`（`E2E_BROWSER`）。
 - Python 3.12 + 现有 STT 环境（FunASR 1.3.1、stt-server 源码路径、cam++ 模型已下载/离线导入）；具体路径按目标环境。
-- 若跑真实 2pass/真栈：需要 `stt_server` Python 包（迁移后 `PYTHONPATH=D:/stt-server/src;<仓库>/deploy/voice/stt/2pass`；旧外层 `tools/stt-2pass` 仅在纯搬迁前使用）、模型目录 `MODELSCOPE_CACHE=D:/stt-server/models`（或部署挂载路径）。
+- 若跑真实 2pass/真栈：需要 `stt_server` Python 包（`PYTHONPATH=D:/stt-server/src;<仓库>/deploy/voice/stt/2pass`）、模型目录 `MODELSCOPE_CACHE=D:/stt-server/models`（或部署挂载路径）。
 
 ## 2. 运行自动化测试
 
@@ -98,7 +98,7 @@ e2e 夹具通过 `page.routeWebSocket` 假 STT（含保留 `diarizationSession` 
 
 ```bash
 # 只在本机离线执行，不上传音频；模型缓存指向本机目录
-cd deploy/voice/stt/2pass  # 纯搬迁后的仓库路径
+cd deploy/voice/stt/2pass  # 仓库路径（唯一源）
 MODELSCOPE_CACHE='D:/stt-server/models' PYTHONUTF8=1 \
   timeout 300 python - <<'PY'
 # 可复用 spike 脚本：VAD 段 → cam++ embedding → 聚类；打印段耗时/RSS/归属

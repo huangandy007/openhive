@@ -1,0 +1,44 @@
+# Two-pass profile for deploy/voice/stt/2pass (ASCII only: stt-server reads
+# YAML with the platform default encoding).
+#
+# 8002 = streaming partials + offline punctuated final.
+# Kept separate from D:/stt-server/configs so the upstream checkout stays clean.
+
+vad:
+  kind: energy
+  threshold_dbfs: -40.0
+
+endpointing:
+  pre_roll_ms: 300
+  # 500 ms split mid-phrase on slow narration ("没完没了" -> "没完" + "每秒").
+  # 800 ms keeps a full breath pause inside one final; still ~0.8 s to finalize.
+  min_silence_ms: 800
+  max_utterance_ms: 30000
+
+stabilizer:
+  min_partials: 2
+  min_stable_ms: 400.0
+
+backends:
+  funasr:
+    type: funasr-2pass
+    options:
+      # streaming pass (partials / endpointing)
+      model: paraformer-zh-streaming
+      pool_workers: 4
+      chunk_size: [0, 10, 5]
+      # offline second pass (final, with punctuation)
+      offline_model: paraformer-zh
+      vad_model: fsmn-vad
+      punc_model: ct-punc
+      max_offline_seconds: 120.0
+      # Optional bias terms for SeACo-Paraformer (`paraformer-zh`): names,
+      # places, case jargon. One term per item, no spaces inside a term.
+      # Leave empty to disable. Restart the server after editing.
+      hotwords:
+        - 欧文分校
+        - 格洛丽亚
+        - 化合物筛选
+
+models:
+  paraformer-zh-streaming: funasr

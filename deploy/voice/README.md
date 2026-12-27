@@ -22,6 +22,7 @@
 | `nginx/entrypoint.sh` | 包装 entrypoint：先导出 `STT_INTERNAL_TOKEN` 再 exec 官方入口 | 容器内 |
 | `nginx/templates/voice.conf.template` | 同源前门：Origin → 限流 → auth_request → WS 升级 | 容器内 |
 | `stt/openhive.yaml` | VAD / endpointing / stabilizer / limits | 容器内 |
+| `stt/2pass/` | 自定义两遍 STT 启动层（`stt_2pass.py` / `zh_numbers.py` / `configs/2pass.yaml`）与最小 Python 回归 | 本机 / 容器内 |
 | `models.sha256.example` | 哈希清单格式样例（真实文件目标机生成） | 目标机 |
 | `assert-assets.ts` | 全部部署资产的静态断言（本机可跑） | 本机 / CI |
 | `check.sh` | 11 项状态码矩阵（契约 §6） | **目标机** |
@@ -30,6 +31,9 @@
 | `MODELS.md` | 模型来源/许可；只引用 `models.sha256`，不复制哈希 | 文档 |
 
 `nginx/certs/`、`models/`、`models.sha256`、`secrets/`、`logs/` 由部署方在目标机生成，均不入 git。
+
+自定义两遍 STT 启动层的唯一源在仓库 `deploy/voice/stt/2pass/`（原外层 `tools/stt-2pass` 已迁入）；
+本机回归命令见 `docs/superpowers/specs/031-voice-speaker-segmentation/quickstart.md §2.3`。
 
 ---
 
