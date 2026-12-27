@@ -171,6 +171,19 @@ export interface 按层插入结果 {
   readonly reason?: string
 }
 
+/**
+ * 031 T016 / FR-023：整理块可编辑字段（按块类型生效；`kind` 与 `sourceTurnIds` 不可改）。
+ * - `qa`：`question`/`answer` 必填非空，`confirmations` 可选（逐项 trim、空白项丢弃）；
+ * - `dialogue`/`note`：`text` 必填非空；
+ * - `fallback`：不可编辑（保留 `reasons`）。
+ */
+export interface 整理块更新 {
+  readonly question?: string
+  readonly answer?: string
+  readonly confirmations?: readonly string[]
+  readonly text?: string
+}
+
 export interface 文档语音控制器依赖 {
   path: string
   ownerId: string
@@ -298,6 +311,18 @@ export interface 文档语音控制器 {
    * 仅就绪会话；轮次不存在/空文本拒绝；已有整理稿清空并置 `recordStatus="idle"`，作废在途整理回包。
    */
   editTurn(turnId: TurnId, text: string): 会话修正结果
+  /**
+   * 031 T016 / FR-023：编辑整理层块（仅 `recordStatus="ready"` 且块非 fallback）。
+   * 保留 `kind`/`sourceTurnIds`，校验必填文本非空，不调用后端，`recordStatus` 保持 ready；
+   * 作废会话/整理代次，防止旧回包覆盖手工编辑。
+   */
+  editRecordBlock(index: number, update: 整理块更新): 会话修正结果
+  /**
+   * 031 T018 / FR-018：在整理层追加手动备注块（仅 `recordStatus="ready"`）。
+   * `sourceTurnIds` 缺省 `[]`（本地手工备注，允许空来源）；传入时须均指向现有轮次并去重。
+   * 空文本拒绝；不调用后端，`recordStatus` 保持 ready；作废会话/整理代次。
+   */
+  addRecordNote(text: string, sourceTurnIds?: readonly TurnId[]): 会话修正结果
   /**
    * 031 T015/T020：显式生成/重试整理稿。
    * 审讯需就绪且已完成角色映射；对话需就绪（无需角色映射，由用户显式触发）。
@@ -584,9 +609,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   function 全部已角色映射(speakers: readonly SpeakerLabel[]): boolean {
-    return (
-      speakers.length > 0 &&
-      speakers.every(
+    if (
+      speakers.length === 0 ||
+      !speakers.every(
         (说话人) =>
           (说话人.role === "investigator" ||
             说话人.role === "suspect" ||
@@ -594,7 +619,12 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
           typeof 说话人.roleLabel === "string" &&
           说话人.roleLabel.trim() !== "",
       )
-    )
+    ) {
+      return false
+    }
+    // FR-014：审讯问答整理至少需要一名侦查员与一名犯罪嫌疑人（后端 /record 同样拒绝全 other）。
+    const 角色集 = new Set(speakers.map((说话人) => 说话人.role))
+    return 角色集.has("investigator") && 角色集.has("suspect")
   }
 
   function 有整理结果(当前: VoiceSessionDraft): boolean {
@@ -831,6 +861,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
         }
         新说话人.push({ ...说话人, role: 项.role, roleLabel: 角色名 })
       }
+      if (!全部已角色映射(新说话人)) {
+        return 修正失败("至少需要一名侦查员和一名犯罪嫌疑人")
+      }
       const 映射变化 = 新说话人.some((说话人, 索引) => {
         const 旧 = 当前.speakers[索引]
         return 旧 === undefined || 说话人.role !== 旧.role || 说话人.roleLabel !== 旧.roleLabel
@@ -876,6 +909,101 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     const 当前 = 读存储会话()
     if (当前 === undefined) return 修正失败("会话不存在")
     return 启动整理记录(当前)
+  }
+
+  /** 整理层可编辑前置校验：多模式 + raw ready + record ready 且有块。 */
+  function 整理层可编辑(当前: VoiceSessionDraft): string | undefined {
+    if (当前.mode !== "interrogation" && 当前.mode !== "dialogue") {
+      return "当前模式不支持编辑整理稿"
+    }
+    if (当前.recordStatus !== "ready" || 当前.record === undefined) {
+      return "整理稿尚未就绪"
+    }
+    return undefined
+  }
+
+  function 编辑整理块(index: number, update: 整理块更新): 会话修正结果 {
+    return 修改就绪会话((当前) => {
+      const 预备错误 = 整理层可编辑(当前)
+      if (预备错误 !== undefined) return 修正失败(预备错误)
+      const 记录 = 当前.record!
+      if (!Number.isInteger(index) || index < 0 || index >= 记录.length) {
+        return 修正失败("整理块不存在")
+      }
+      const 块 = 记录[index]!
+      if (块.kind === "fallback") return 修正失败("回退块不可编辑")
+      let 新块: VoiceRecordBlock
+      if (块.kind === "qa") {
+        if (update.question !== undefined && typeof update.question !== "string") {
+          return 修正失败("问题文本非法")
+        }
+        if (update.answer !== undefined && typeof update.answer !== "string") {
+          return 修正失败("回答文本非法")
+        }
+        const 问题 = update.question ?? 块.question ?? ""
+        const 回答 = update.answer ?? 块.answer ?? ""
+        if (问题.trim() === "") return 修正失败("问题不能为空")
+        if (回答.trim() === "") return 修正失败("回答不能为空")
+        let 确认们: readonly string[] | undefined = 块.confirmations
+        if (update.confirmations !== undefined) {
+          if (
+            !Array.isArray(update.confirmations) ||
+            update.confirmations.some((确认) => typeof 确认 !== "string")
+          ) {
+            return 修正失败("确认说明非法")
+          }
+          确认们 = update.confirmations
+            .map((确认) => 确认.trim())
+            .filter((确认) => 确认 !== "")
+        }
+        const 规范化确认 = (确认们 ?? [])
+          .map((确认) => 确认.trim())
+          .filter((确认) => 确认 !== "")
+        新块 = {
+          kind: "qa",
+          sourceTurnIds: 块.sourceTurnIds,
+          question: 问题,
+          answer: 回答,
+          ...(规范化确认.length > 0 ? { confirmations: 规范化确认 } : {}),
+        }
+      } else {
+        if (update.text !== undefined && typeof update.text !== "string") {
+          return 修正失败("文本非法")
+        }
+        const 文本 = update.text ?? 块.text ?? ""
+        if (文本.trim() === "") return 修正失败("文本不能为空")
+        新块 = { ...块, text: 文本 }
+      }
+      作废记录任务()
+      const 新记录 = 记录.map((旧, 位置) => (位置 === index ? 新块 : 旧))
+      return { ok: true, session: { ...当前, record: 新记录 } }
+    })
+  }
+
+  function 添加整理备注(text: string, sourceTurnIds?: readonly TurnId[]): 会话修正结果 {
+    return 修改就绪会话((当前) => {
+      const 预备错误 = 整理层可编辑(当前)
+      if (预备错误 !== undefined) return 修正失败(预备错误)
+      const 文本 = typeof text === "string" ? text : ""
+      if (文本.trim() === "") return 修正失败("备注文本不能为空")
+      let 来源: TurnId[] = []
+      if (sourceTurnIds !== undefined) {
+        if (
+          !Array.isArray(sourceTurnIds) ||
+          sourceTurnIds.some((id) => typeof id !== "string" || id === "")
+        ) {
+          return 修正失败("来源轮次非法")
+        }
+        const 存在 = new Set(当前.turns.map((轮次) => 轮次.id))
+        for (const id of sourceTurnIds) {
+          if (!存在.has(id)) return 修正失败("来源轮次不存在")
+          if (!来源.includes(id)) 来源.push(id)
+        }
+      }
+      const 新块: VoiceRecordBlock = { kind: "note", sourceTurnIds: 来源, text: 文本 }
+      作废记录任务()
+      return { ok: true, session: { ...当前, record: [...当前.record!, 新块] } }
+    })
   }
 
   function 重命名说话人(speakerId: SpeakerLabelId, label: string): 会话修正结果 {
@@ -1930,6 +2058,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     mergeSpeakers: 合并说话人命令,
     splitSpeaker: 拆分说话人命令,
     editTurn: 编辑轮次,
+    editRecordBlock: 编辑整理块,
+    addRecordNote: 添加整理备注,
     generateRecord: 生成整理稿,
     highlightedTurnId: () => 高亮轮次(),
     highlightTurn: 高亮来源轮次,

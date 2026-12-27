@@ -56,10 +56,20 @@ export interface 说话人修正结果 {
 }
 
 export interface 拆分说话人选项 {
-  /** 指定已有目标说话人（移动轮次到已有说话人）；缺省则新建说话人。 */
+  /** 指定已有目标说话人（移动轮次/选中语音段到已有说话人）；缺省则新建说话人。 */
   readonly targetSpeakerId?: SpeakerLabelId
   /** 新建说话人时的展示标签；缺省 `说话人N`。 */
   readonly label?: string
+  /**
+   * 仅移动目标轮次内的这些语音段（必须均属于该轮次且为真子集，至少保留一段给原说话人）；
+   * 缺省且未设 `fromMs` 时移动整轮（向后兼容）。与 `fromMs` 互斥。
+   */
+  readonly segmentIds?: readonly SegmentId[]
+  /**
+   * 从该时间（含）起的目标轮次内语音段移到目标说话人（按段 `startMs` 取首个 >= 该值的段，
+   * 必须产生真子集）；缺省且未设 `segmentIds` 时移动整轮。与 `segmentIds` 互斥。
+   */
+  readonly fromMs?: number
 }
 
 /** 解析模式对应的预设聚类人数：dialogue 固定 2；interrogation 默认 3、可配 2–4。 */
@@ -749,13 +759,40 @@ export function 拆分说话人(
     return 拒绝("指定目标说话人时不能同时设置新标签")
   }
   if (options.label !== undefined && options.label.trim() === "") return 拒绝("新说话人标签不能为空")
+  if (options.segmentIds !== undefined && options.fromMs !== undefined) {
+    return 拒绝("不能同时指定拆分语音段与拆分位置")
+  }
   const 解析 = 解析修正状态(state)
   if (typeof 解析 === "string") return 拒绝(解析)
   const 目标轮次 = 解析.排序轮次.find((t) => t.id === turnId)
   if (!目标轮次) return 拒绝("轮次不存在")
   const 原说话人id = 目标轮次.speakerId
   const 轮次段索引 = 解析.段索引表.get(turnId)!
-  const movedIds = new Set(轮次段索引.map((i) => 解析.排序段[i]!.id))
+  const 轮次段们 = 轮次段索引.map((i) => 解析.排序段[i]!)
+  const 整轮ids = 轮次段们.map((seg) => seg.id)
+  let movedIds: Set<SegmentId>
+  if (options.segmentIds !== undefined) {
+    const 指定 = options.segmentIds
+    if (!Array.isArray(指定) || 指定.length === 0) return 拒绝("拆分语音段不能为空")
+    if (指定.some((id) => typeof id !== "string" || id === "")) return 拒绝("拆分语音段非法")
+    const 去重 = new Set(指定)
+    if (去重.size !== 指定.length) return 拒绝("拆分语音段重复")
+    const 轮次id集 = new Set(整轮ids)
+    for (const id of 去重) {
+      if (!轮次id集.has(id)) return 拒绝("拆分语音段不存在或不属于该轮次")
+    }
+    if (去重.size >= 整轮ids.length) return 拒绝("拆分必须至少保留一个语音段")
+    movedIds = 去重
+  } else if (options.fromMs !== undefined) {
+    if (typeof options.fromMs !== "number" || !Number.isFinite(options.fromMs)) {
+      return 拒绝("拆分位置非法")
+    }
+    const 起点 = 轮次段们.findIndex((seg) => seg.startMs >= options.fromMs!)
+    if (起点 <= 0) return 拒绝("拆分位置无效")
+    movedIds = new Set(轮次段们.slice(起点).map((seg) => seg.id))
+  } else {
+    movedIds = new Set(整轮ids)
+  }
 
   let 新说话人: SpeakerLabel | undefined
   let 目标说话人id: SpeakerLabelId

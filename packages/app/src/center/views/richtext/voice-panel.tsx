@@ -664,6 +664,8 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
                 onSplitSpeaker={(turnId, options) => 控制器().splitSpeaker(turnId, options)}
                 onGenerateRecord={() => 控制器().generateRecord()}
                 onEditTurn={(turnId, text) => 控制器().editTurn(turnId, text)}
+                onEditRecordBlock={(index, update) => 控制器().editRecordBlock(index, update)}
+                onAddRecordNote={(text) => 控制器().addRecordNote(text)}
                 onInsertRaw={() => 点插入层("raw")}
                 onInsertRecord={() => 点插入层("record")}
               />

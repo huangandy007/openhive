@@ -22,8 +22,13 @@
 - `document-voice-raw-view`：原始转写层（说话人轮次、时间、角色/标签、可编辑文本、沉默缺口、低置信提示、来源高亮）。
 - `document-voice-record-view`：整理层（对话纪要/审讯问答块/fallback 块）。
 - `document-voice-role-mapping`：审讯手动角色映射区域（说话人1/2/3 → 角色输入/选择；未确认前不能生成问答整理）。
+  - 自定义角色（`choice=custom`）额外显示 `voice-role-mapping-custom-role`（语义角色：`investigator`「侦查员」/`suspect`「犯罪嫌疑人」/`other`「其他」；不按文本推断，未显式选择前不可提交）。
+  - `document-voice-role-mapping-needs-roles`：已填满全部说话人但缺少侦查员或犯罪嫌疑人时显示，确认按钮同时禁用（控制器 `applyRoleMapping` 同样拒绝）。
 - `document-voice-speaker-actions`：说话人改名、合并/拆分操作入口。
+  - 选中轮次含多段语音时显示 `voice-speaker-split-point`（`""`=整个轮次；其余选项为第二段及之后语音段起点时间 + 文本摘要），提交流程传 `fromMs`；单段轮次不显示并保留整轮拆分。
 - `document-voice-insert-raw` / `document-voice-insert-record`（或等价选择）：审讯/对话两个插入出口；单人口述保持原 `document-voice-insert`。
+- 整理层编辑（`recordStatus=ready`）：`voice-record-edit`（`data-block-index`）→ `voice-record-edit-question` / `voice-record-edit-answer` / `voice-record-edit-confirmations`（qa）或 `voice-record-edit-text`（dialogue/note）→ `voice-record-edit-save` / `voice-record-edit-cancel` / `voice-record-edit-error`；`fallback` 块只读保留 `reasons`。
+- 整理层手动备注（`recordStatus=ready`）：`document-voice-add-note` 展开 `voice-record-note-input` + `voice-record-note-save` / `voice-record-note-cancel` / `voice-record-note-error`；生成 `note` 块 `sourceTurnIds: []`，无来源时不渲染 `voice-record-sources`。
 
 ### 2.1 模式选择规则
 
@@ -87,6 +92,8 @@ export interface 文档语音控制器依赖 {
     4. `dialogue`：完成即 ready，默认原始层；整理由显式 `整理对话` 触发 `structureApi.record({mode:"dialogue",...})`；
     5. `interrogation`：完成即原始层 ready；**未完成手动角色映射不调用 `/record`、不生成问答整理**；角色映射完成动作由 UI 调用控制器 `applyRoleMapping(...)` 后触发 `structureApi.record({mode:"interrogation",...})`；模型失败/部分校验失败按返回状态展示（fallback 块）；
   - 说话人改名/合并/拆分、原始 turn 编辑：更新 session；整理稿按规则标记过期/失效（参见 data-model §4.3）；清空/重录/取消/切换/卸载作废在途 diarization/校对/整理任务；
+  - 角色映射校验（FR-014）：所有说话人均须有非空 `roleLabel` 与合法 `role`，且至少一名 `investigator` + 一名 `suspect`（`other` 允许额外存在）；不满足时 `applyRoleMapping` 拒绝且不调用 `/record`；
+  - 整理层手工编辑/备注（FR-023/FR-018）：`editRecordBlock(index, update)` 更新 qa 问/答/确认说明或 dialogue/note 文本（保留 `kind`/`sourceTurnIds`、必填非空、fallback 拒绝），`addRecordNote(text, sourceTurnIds?)` 追加手动 `note` 块（缺省 `sourceTurnIds: []`，传入时须存在并去重）；二者仅 `recordStatus=ready` 可用、不调用后端、`recordStatus` 保持 ready，作废会话/整理代次防旧回包覆盖；原始轮次编辑仍按原规则把整理稿置 `idle`；
   - `canInsert`/`insert`：返回/插入目标由 UI 选择（raw 或 record）；单人口述保持原签名；多模式插入文本按选中的层（raw 按轮次格式/record 按块格式）生成；成功清草稿并收起面板，失败保留并提示；原有保存/冲突/撤销走 `applyInsert`→`RichtextView` `改草稿`。
 - 生命周期：路径切换/分屏/隐藏/卸载继续 `cancelForLifecycle()`；会话任务需按任务身份/代次丢弃返回，不得写回新会话或已清空路径。
 

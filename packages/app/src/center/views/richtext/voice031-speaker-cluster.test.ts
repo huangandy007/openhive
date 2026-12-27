@@ -613,4 +613,105 @@ describe("拆分说话人（FR-014 手动修正）", () => {
       expect(result.silences).toBe(state.silences)
     }
   })
+
+  /** 同说话人连续两段合并成一个轮次（混合说话人场景），后接另一说话人的轮次与沉默。 */
+  function 混合状态(): 完整修正输入 {
+    const segments: VoiceSegmentRecord[] = [
+      段("seg-1", 0, 1000, "甲一", A),
+      段("seg-2", 1000, 2000, "甲二", A),
+      段("seg-3", 14000, 15000, "乙一", B),
+    ]
+    const assignments: SpeakerAssignment[] = [
+      分配("seg-1", "s1"),
+      分配("seg-2", "s1"),
+      分配("seg-3", "s2", "low"),
+    ]
+    const state: 完整修正输入 = {
+      segments,
+      speakers: [
+        { id: "s1", label: "说话人1", confidence: "high" },
+        { id: "s2", label: "说话人2", confidence: "low" },
+      ],
+      turns: 合并为轮次(segments, assignments),
+      silences: 计算沉默缺口(segments),
+    }
+    return 标记校对(state)
+  }
+
+  test("[FR-014] 混合轮次按时间边界拆分（fromMs）：仅后段移到新说话人，两轮次文本/时间正确、无丢段、校对重置规则保留", () => {
+    const state = 混合状态()
+    const before = JSON.parse(JSON.stringify(state))
+    expect(state.turns.map((t) => [t.id, t.speakerId, t.startMs, t.endMs, t.text])).toEqual([
+      ["t1", "s1", 0, 2000, "甲一甲二"],
+      ["t2", "s2", 14000, 15000, "乙一"],
+    ])
+    const result = 拆分说话人(state, "t1", { fromMs: 1000 })
+    expect(result.ok).toBe(true)
+    expect(result.speakers).toEqual([
+      { id: "s1", label: "说话人1", confidence: "high" },
+      { id: "s2", label: "说话人2", confidence: "low" },
+      { id: "s3", label: "说话人3", confidence: "high" },
+    ])
+    expect(
+      result.turns.map((t) => [t.speakerId, t.startMs, t.endMs, t.text, t.correctedText]),
+    ).toEqual([
+      ["s1", 0, 1000, "甲一", undefined],
+      ["s3", 1000, 2000, "甲二", undefined],
+      ["s2", 14000, 15000, "乙一", "校对:乙一"],
+    ])
+    expect(result.silences).toEqual([{ startMs: 2000, endMs: 14000 }])
+    断言全覆盖(state.segments, result.turns)
+    expect(state).toEqual(before)
+  })
+
+  test("[FR-014] 混合轮次按 segmentIds 拆分：等价于边界拆分，可移到已有说话人且不新建说话人", () => {
+    const state = 混合状态()
+    const byIds = 拆分说话人(state, "t1", { segmentIds: ["seg-2"] })
+    expect(byIds.ok).toBe(true)
+    expect(byIds.turns.map((t) => [t.speakerId, t.startMs, t.endMs, t.text])).toEqual([
+      ["s1", 0, 1000, "甲一"],
+      ["s3", 1000, 2000, "甲二"],
+      ["s2", 14000, 15000, "乙一"],
+    ])
+    断言全覆盖(state.segments, byIds.turns)
+
+    const toExisting = 拆分说话人(state, "t1", {
+      segmentIds: ["seg-2"],
+      targetSpeakerId: "s2",
+    })
+    expect(toExisting.ok).toBe(true)
+    expect(toExisting.speakers).toEqual([
+      { id: "s1", label: "说话人1", confidence: "high" },
+      { id: "s2", label: "说话人2", confidence: "low" },
+    ])
+    expect(toExisting.turns.map((t) => [t.speakerId, t.startMs, t.endMs, t.text])).toEqual([
+      ["s1", 0, 1000, "甲一"],
+      ["s2", 1000, 2000, "甲二"],
+      ["s2", 14000, 15000, "乙一"],
+    ])
+    断言全覆盖(state.segments, toExisting.turns)
+  })
+
+  test("[FR-014] 非法分段拆分（空/重复/不存在/跨轮次/全选/位置无效/冲突）安全拒绝并原样返回", () => {
+    const state = 混合状态()
+    const cases = [
+      拆分说话人(state, "t1", { segmentIds: [] }),
+      拆分说话人(state, "t1", { segmentIds: ["seg-2", "seg-2"] }),
+      拆分说话人(state, "t1", { segmentIds: ["seg-9"] }),
+      拆分说话人(state, "t1", { segmentIds: ["seg-3"] }),
+      拆分说话人(state, "t1", { segmentIds: ["seg-1", "seg-2"] }),
+      拆分说话人(state, "t1", { fromMs: 0 }),
+      拆分说话人(state, "t1", { fromMs: 1500 }),
+      拆分说话人(state, "t1", { fromMs: Number.NaN }),
+      拆分说话人(state, "t1", { fromMs: 1000, segmentIds: ["seg-2"] }),
+      拆分说话人(state, "t1", { segmentIds: ["seg-2"], targetSpeakerId: "s1" }),
+    ]
+    for (const result of cases) {
+      expect(result.ok).toBe(false)
+      expect(result.reason).toBeTruthy()
+      expect(result.speakers).toBe(state.speakers)
+      expect(result.turns).toBe(state.turns)
+      expect(result.silences).toBe(state.silences)
+    }
+  })
 })

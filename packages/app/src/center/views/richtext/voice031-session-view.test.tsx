@@ -17,6 +17,7 @@ import { VoiceButton } from "@/voice/voice-button"
 import { 创建文档语音控制器, type 文档语音控制器 } from "./voice-draft-controller"
 import {
   取语音会话,
+  取语音模式,
   清空全部语音草稿,
   设语音会话,
   设语音草稿文本,
@@ -158,6 +159,12 @@ function 填输入(宿主: HTMLElement, 选择器: string, 值: string) {
   元素.dispatchEvent(new Event("input", { bubbles: true }))
 }
 
+function 填文本域(宿主: HTMLElement, 选择器: string, 值: string) {
+  const 元素 = 查文本域(宿主, 选择器)
+  元素.value = 值
+  元素.dispatchEvent(new Event("input", { bubbles: true }))
+}
+
 interface 假底层语音 extends VoiceController {
   deps: VoiceControllerDeps
   enterPhase(phase: VoicePhase): void
@@ -200,6 +207,7 @@ let 控制器序号 = 0
 interface 控制器环境 {
   controller: 文档语音控制器
   recordRequests: RecordRequest[]
+  inserted: string[]
 }
 
 interface 控制器环境选项 {
@@ -209,10 +217,12 @@ interface 控制器环境选项 {
   cluster?: (segments: readonly VoiceSegmentRecord[], presetSpeakers: number) => SpeakerClusterResult
   onVoice?: (voice: 假底层语音) => void
   recordHandler?: (input: RecordRequest) => RecordOutcome | Promise<RecordOutcome>
+  applyInsert?: (text: string) => boolean
 }
 
 function 建控制器环境(选项: 控制器环境选项 = {}): 控制器环境 {
   const recordRequests: RecordRequest[] = []
+  const inserted: string[] = []
   const structureApi: StructureApi = {
     async paragraph() {
       return { kind: "failed" }
@@ -240,12 +250,15 @@ function 建控制器环境(选项: 控制器环境选项 = {}): 控制器环境
     },
     currentModel: 选项.currentModel ?? (() => undefined),
     toast: () => {},
-    applyInsert: () => true,
+    applyInsert: (text) => {
+      inserted.push(text)
+      return 选项.applyInsert ? 选项.applyInsert(text) : true
+    },
     structureApi,
     ...(选项.diarizationApi === undefined ? {} : { diarizationApi: 选项.diarizationApi }),
     ...(选项.cluster === undefined ? {} : { cluster: 选项.cluster }),
   })
-  return { controller, recordRequests }
+  return { controller, recordRequests, inserted }
 }
 
 /** 走真实停止后流水线得到 ready 会话（保留待处理会话 ID，可 `beginSessionTask()`）。 */
@@ -517,6 +530,8 @@ function 挂会话视图(控制器: 文档语音控制器) {
             onSplitSpeaker={(turnId, options) => 控制器.splitSpeaker(turnId, options)}
             onGenerateRecord={() => 控制器.generateRecord()}
             onEditTurn={(turnId, text) => 控制器.editTurn(turnId, text)}
+            onEditRecordBlock={(index, update) => 控制器.editRecordBlock(index, update)}
+            onAddRecordNote={(text) => 控制器.addRecordNote(text)}
             onInsertRaw={() => 控制器.insertLayer("raw")}
             onInsertRecord={() => 控制器.insertLayer("record")}
           />
@@ -560,6 +575,8 @@ function 挂存储探针(存储: Storage) {
 
 const 映射选择 = (id: string) => `[data-slot='voice-role-mapping-select'][data-speaker-id='${id}']`
 const 映射自定义 = (id: string) => `[data-slot='voice-role-mapping-custom'][data-speaker-id='${id}']`
+const 映射自定义角色 = (id: string) =>
+  `[data-slot='voice-role-mapping-custom-role'][data-speaker-id='${id}']`
 const 改名输入 = (id: string) => `input[data-slot='voice-speaker-rename-input'][data-speaker-id='${id}']`
 const 改名按钮 = (id: string) => `button[data-slot='voice-speaker-rename'][data-speaker-id='${id}']`
 
@@ -750,8 +767,10 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
     expect(选项文本).toContain(中文词典["voice.document.roleCustomPlaceholder"])
 
     选下拉(宿主, 映射选择("s1"), "investigator_a")
-    选下拉(宿主, 映射选择("s2"), "investigator_b")
+    选下拉(宿主, 映射选择("s2"), "suspect")
     填输入(宿主, 映射自定义("s3"), "记录员")
+    await 歇两拍()
+    选下拉(宿主, 映射自定义角色("s3"), "other")
     await 歇两拍()
 
     expect(查按钮(宿主, "[data-slot='document-voice-role-mapping-confirm']").disabled).toBe(
@@ -764,7 +783,7 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
     const 映射后 = 取语音会话(路径)!
     expect(映射后.speakers).toEqual([
       { id: "s1", label: "说话人1", role: "investigator", roleLabel: "侦查员甲", confidence: "high" },
-      { id: "s2", label: "说话人2", role: "investigator", roleLabel: "侦查员乙", confidence: "high" },
+      { id: "s2", label: "说话人2", role: "suspect", roleLabel: "犯罪嫌疑人", confidence: "high" },
       { id: "s3", label: "说话人3", role: "other", roleLabel: "记录员", confidence: "high" },
     ])
     expect(映射后.roleMappingConfirmed).toBe(true)
@@ -781,7 +800,7 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
       })),
     ).toEqual([
       { id: "s1", label: "侦查员甲", role: "investigator", roleLabel: "侦查员甲" },
-      { id: "s2", label: "侦查员乙", role: "investigator", roleLabel: "侦查员乙" },
+      { id: "s2", label: "犯罪嫌疑人", role: "suspect", roleLabel: "犯罪嫌疑人" },
       { id: "s3", label: "记录员", role: "other", roleLabel: "记录员" },
     ])
     expect(首次请求.turns.map((轮次) => 轮次.text)).toEqual(["甲校对", "乙原话", "丙校对"])
@@ -793,7 +812,7 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
     const 轮次们 = [...宿主.querySelectorAll<HTMLElement>("[data-slot='voice-turn']")]
     expect(
       轮次们.map((轮) => 查元素(轮, "[data-slot='voice-turn-speaker']").textContent),
-    ).toEqual(["侦查员甲", "侦查员乙", "记录员"])
+    ).toEqual(["侦查员甲", "犯罪嫌疑人", "记录员"])
     expect(有(宿主, "[data-slot='document-voice-role-mapping-pending']")).toBe(false)
 
     // 映射后改名：显示名同步、角色语义保持、文本/轮次不变。
@@ -828,10 +847,11 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
     const 重名后 = 取语音会话(路径)!
     expect(重名后.speakers.map((说话人) => 说话人.roleLabel)).toEqual([
       "张警官",
-      "侦查员乙",
+      "犯罪嫌疑人",
       "张警官",
     ])
     expect(重名后.speakers[0]?.role).toBe("investigator")
+    expect(重名后.speakers[1]?.role).toBe("suspect")
     expect(重名后.speakers[2]?.role).toBe("other")
     expect(重名后.roleMappingConfirmed).toBe(true)
     expect(有(宿主, "[data-slot='document-voice-role-mapping-error']")).toBe(false)
@@ -847,7 +867,7 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
     expect(env.recordRequests).toHaveLength(2)
     expect(env.recordRequests[1]?.speakers.map((说话人) => [说话人.label, 说话人.role])).toEqual([
       ["张警官", "investigator"],
-      ["侦查员乙", "investigator"],
+      ["犯罪嫌疑人", "suspect"],
       ["张警官", "other"],
     ])
   })
@@ -864,8 +884,10 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
     填输入(宿主, 映射自定义("s1"), "张警官")
     选下拉(宿主, 映射选择("s2"), "suspect")
     填输入(宿主, 映射自定义("s2"), "王某")
-    // 未选择任何默认角色、直接输入自定义名：保持 other，不从文本自动推断角色。
+    // 直接输入自定义名后必须显式选择语义角色（不按文本推断）；选「其他」保持 other。
     填输入(宿主, 映射自定义("s3"), "记录员")
+    await 歇两拍()
+    选下拉(宿主, 映射自定义角色("s3"), "other")
     await 歇两拍()
 
     expect(查下拉(宿主, 映射选择("s1")).value).toBe("custom")
@@ -923,6 +945,108 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
       中文词典["voice.document.roleMappingPending"],
     )
     expect(env.recordRequests).toEqual([])
+  })
+
+  test("[FR-014] 直接自定义角色名+显式语义选择：侦查员张警官/嫌疑人王某 映射成功，会话与请求角色正确且不按文本推断", async () => {
+    await 准备中文()
+    const env = 建控制器环境({ currentModel: () => 视图模型 })
+    装载会话(建审讯就绪会话({ anonymous: true }))
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    // 直接输入自定义名（不先选默认角色）：语义角色选择器出现且初始未选，确认仍禁用（不按文本推断）。
+    填输入(宿主, 映射自定义("s1"), "张警官")
+    await 歇两拍()
+    expect(查下拉(宿主, 映射选择("s1")).value).toBe("custom")
+    expect(查下拉(宿主, 映射自定义角色("s1")).value).toBe("")
+    const 角色选项 = [...查下拉(宿主, 映射自定义角色("s1")).options].map((项) => 项.textContent)
+    expect(角色选项).toContain(中文词典["voice.document.roleInvestigator"])
+    expect(角色选项).toContain(中文词典["voice.document.roleSuspect"])
+    expect(角色选项).toContain(中文词典["voice.document.roleOther"])
+    选下拉(宿主, 映射自定义角色("s1"), "investigator")
+
+    填输入(宿主, 映射自定义("s2"), "嫌疑人王某")
+    await 歇两拍()
+    expect(查下拉(宿主, 映射自定义角色("s2")).value).toBe("")
+    expect(查按钮(宿主, "[data-slot='document-voice-role-mapping-confirm']").disabled).toBe(true)
+    选下拉(宿主, 映射自定义角色("s2"), "suspect")
+
+    填输入(宿主, 映射自定义("s3"), "记录员")
+    await 歇两拍()
+    选下拉(宿主, 映射自定义角色("s3"), "other")
+    await 歇两拍()
+    expect(查按钮(宿主, "[data-slot='document-voice-role-mapping-confirm']").disabled).toBe(false)
+
+    点按钮(宿主, "[data-slot='document-voice-role-mapping-confirm']")
+    await 歇两拍()
+
+    const 映射后 = 取语音会话(路径)!
+    expect(映射后.roleMappingConfirmed).toBe(true)
+    expect(映射后.speakers.map((人) => [人.role, 人.roleLabel])).toEqual([
+      ["investigator", "张警官"],
+      ["suspect", "嫌疑人王某"],
+      ["other", "记录员"],
+    ])
+    expect(env.recordRequests).toHaveLength(1)
+    const 请求 = env.recordRequests[0]!
+    expect(请求.speakers.map((人) => [人.label, 人.role, 人.roleLabel])).toEqual([
+      ["张警官", "investigator", "张警官"],
+      ["嫌疑人王某", "suspect", "嫌疑人王某"],
+      ["记录员", "other", "记录员"],
+    ])
+    // 后端同款 Q/A 闸门：请求角色集合须同时包含侦查员与嫌疑人。
+    const 角色集 = new Set(请求.speakers.map((人) => 人.role))
+    expect(角色集.has("investigator")).toBe(true)
+    expect(角色集.has("suspect")).toBe(true)
+    expect(
+      查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t1'] [data-slot='voice-turn-speaker']")
+        .textContent,
+    ).toBe("张警官")
+    expect(
+      查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t2'] [data-slot='voice-turn-speaker']")
+        .getAttribute("data-role"),
+    ).toBe("suspect")
+  })
+
+  test("[FR-014] 全 other 或缺嫌疑人时确认按钮禁用并提示必要角色：不调用 record、不写会话；补齐后启用", async () => {
+    await 准备中文()
+    const env = 建控制器环境({ currentModel: () => 视图模型 })
+    装载会话(建审讯就绪会话({ anonymous: true }))
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    for (const [id, 名] of [["s1", "甲"], ["s2", "乙"], ["s3", "丙"]] as const) {
+      填输入(宿主, 映射自定义(id), 名)
+      await 歇两拍()
+      选下拉(宿主, 映射自定义角色(id), "other")
+      await 歇两拍()
+    }
+    const 待确认 = () => 查按钮(宿主, "[data-slot='document-voice-role-mapping-confirm']")
+    expect(待确认().disabled).toBe(true)
+    expect(
+      查元素(宿主, "[data-slot='document-voice-role-mapping-needs-roles']").textContent,
+    ).toBe(中文词典["voice.document.roleMappingNeedsRoles"])
+    expect(env.recordRequests).toEqual([])
+    expect(取语音会话(路径)?.roleMappingConfirmed).toBe(undefined)
+
+    选下拉(宿主, 映射选择("s1"), "investigator_a")
+    选下拉(宿主, 映射选择("s2"), "suspect")
+    await 歇两拍()
+    expect(待确认().disabled).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-role-mapping-needs-roles']")).toBe(false)
+    expect(env.recordRequests).toEqual([])
+
+    选下拉(宿主, 映射选择("s2"), "investigator_b")
+    await 歇两拍()
+    expect(待确认().disabled).toBe(true)
+    expect(
+      查元素(宿主, "[data-slot='document-voice-role-mapping-needs-roles']").textContent,
+    ).toBe(中文词典["voice.document.roleMappingNeedsRoles"])
+    待确认().click()
+    await 歇两拍()
+    expect(env.recordRequests).toEqual([])
+    expect(取语音会话(路径)?.roleMappingConfirmed).toBe(undefined)
+    expect(取语音会话(路径)?.speakers.every((人) => 人.role === undefined)).toBe(true)
   })
 })
 
@@ -1205,6 +1329,73 @@ describe("[FR-014][FR-024] 合并与拆分说话人", () => {
     ).toBe(true)
     expect(env.recordRequests).toEqual([])
   })
+
+  test("[FR-014][FR-012][FR-024] 混合轮次按拆分位置拆段：选择第二段起点拆成两轮次、保留/重置校对正确、整理稿过期；单段轮次无拆分位置", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    装载会话(建修正会话())
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    // 单段轮次（t3 仅 seg5）：不显示拆分位置选择器。
+    选下拉(宿主, "select[data-slot='voice-speaker-split-turn']", "t3")
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='voice-speaker-split-point']")).toBe(false)
+
+    // 多段轮次（t1 = seg1 甲一 00:00 + seg2 甲二 00:02）：显示整轮 + 第二段起点选项。
+    选下拉(宿主, "select[data-slot='voice-speaker-split-turn']", "t1")
+    await 歇两拍()
+    const 位置选择 = 查下拉(宿主, "select[data-slot='voice-speaker-split-point']")
+    expect(位置选择.value).toBe("")
+    const 选项们 = [...位置选择.options]
+    expect(选项们.map((项) => 项.value)).toEqual(["", "2000"])
+    expect(选项们[0]?.textContent).toBe(中文词典["voice.document.speakerSplitWhole"])
+    expect(选项们[1]?.textContent ?? "").toContain("00:02")
+    expect(选项们[1]?.textContent ?? "").toContain("甲二")
+
+    选下拉(宿主, "select[data-slot='voice-speaker-split-point']", "2000")
+    填输入(宿主, "input[data-slot='voice-speaker-split-label']", "记录员")
+    await 歇两拍()
+    点按钮(宿主, "button[data-slot='voice-speaker-split']")
+    await 歇两拍()
+
+    const 拆分后 = 取语音会话(路径)!
+    expect(拆分后.speakers.map((人) => [人.id, 人.label])).toEqual([
+      ["s1", "说话人1"],
+      ["s2", "说话人2"],
+      ["s3", "说话人3"],
+      ["s4", "记录员"],
+    ])
+    expect(
+      拆分后.turns.map((轮次) => [轮次.speakerId, 轮次.startMs, 轮次.endMs, 轮次.text]),
+    ).toEqual([
+      ["s1", 0, 2000, "甲一"],
+      ["s4", 2000, 4000, "甲二"],
+      ["s2", 14000, 18000, "乙一乙二"],
+      ["s3", 28000, 30000, "丙一"],
+      ["s1", 40000, 42000, "甲三"],
+    ])
+    expect(拆分后.turns[0]?.correctedText).toBe(undefined)
+    expect(拆分后.turns[1]?.correctedText).toBe(undefined)
+    expect(拆分后.turns[2]?.correctedText).toBe("乙一乙二校对")
+    expect(拆分后.turns[3]?.correctedText).toBe("丙一校对")
+    expect(拆分后.turns[4]?.correctedText).toBe("甲三校对")
+    expect(拆分后.silences).toEqual([
+      { startMs: 4000, endMs: 14000 },
+      { startMs: 18000, endMs: 28000 },
+      { startMs: 30000, endMs: 40000 },
+    ])
+    expect(拆分后.roleMappingConfirmed).toBe(false)
+    expect(拆分后.recordStatus).toBe("idle")
+    expect(拆分后.record).toBe(undefined)
+    expect(env.recordRequests).toEqual([])
+
+    const 原始层 = 查元素(宿主, "[data-slot='document-voice-raw-view']")
+    const 轮次们 = [...原始层.querySelectorAll<HTMLElement>("[data-slot='voice-turn']")]
+    expect(轮次们).toHaveLength(5)
+    expect(查元素(轮次们[1], "[data-slot='voice-turn-speaker']").textContent).toBe("记录员")
+    expect(查元素(轮次们[1], "[data-slot='voice-turn-text']").textContent).toBe("甲二")
+  })
 })
 
 describe("[FR-013][FR-014][FR-021] 控制器命令校验", () => {
@@ -1302,8 +1493,10 @@ describe("[FR-014][FR-021][FR-025] 在途令牌作废与重挂持久化", () => 
     )
     await 展开面板(第一次.宿主)
     选下拉(第一次.宿主, 映射选择("s1"), "investigator_a")
-    选下拉(第一次.宿主, 映射选择("s2"), "investigator_b")
+    选下拉(第一次.宿主, 映射选择("s2"), "suspect")
     填输入(第一次.宿主, 映射自定义("s3"), "记录员")
+    await 歇两拍()
+    选下拉(第一次.宿主, 映射自定义角色("s3"), "other")
     await 歇两拍()
     点按钮(第一次.宿主, "[data-slot='document-voice-role-mapping-confirm']")
     await 歇两拍()
@@ -1311,7 +1504,7 @@ describe("[FR-014][FR-021][FR-025] 在途令牌作废与重挂持久化", () => 
     expect(快照.roleMappingConfirmed).toBe(true)
     expect(快照.speakers.map((说话人) => 说话人.roleLabel)).toEqual([
       "侦查员甲",
-      "侦查员乙",
+      "犯罪嫌疑人",
       "记录员",
     ])
 
@@ -1330,19 +1523,19 @@ describe("[FR-014][FR-021][FR-025] 在途令牌作废与重挂持久化", () => 
       [...宿主2.querySelectorAll<HTMLElement>("[data-slot='voice-turn-speaker']")].map(
         (元素) => 元素.textContent,
       ),
-    ).toEqual(["侦查员甲", "侦查员乙", "记录员"])
+    ).toEqual(["侦查员甲", "犯罪嫌疑人", "记录员"])
     const 选择们 = [
       ...宿主2.querySelectorAll<HTMLSelectElement>("[data-slot='voice-role-mapping-select']"),
     ]
-    expect(选择们.map((选择) => 选择.value)).toEqual([
-      "investigator_a",
-      "investigator_b",
-      "custom",
-    ])
+    expect(选择们.map((选择) => 选择.value)).toEqual(["investigator_a", "suspect", "custom"])
     const 自定义们 = [
       ...宿主2.querySelectorAll<HTMLInputElement>("[data-slot='voice-role-mapping-custom']"),
     ]
     expect(自定义们.map((输入) => 输入.value)).toEqual(["", "", "记录员"])
+    const 自定义角色们 = [
+      ...宿主2.querySelectorAll<HTMLSelectElement>("[data-slot='voice-role-mapping-custom-role']"),
+    ]
+    expect(自定义角色们.map((选择) => 选择.value)).toEqual(["other"])
     expect(有(宿主2, "[data-slot='document-voice-role-mapping-pending']")).toBe(false)
     expect(查按钮(宿主2, "[data-slot='document-voice-role-mapping-confirm']").disabled).toBe(false)
   })
@@ -2059,6 +2252,175 @@ describe("[FR-016][FR-020][FR-028] 英文 locale 文案走 i18n", () => {
     const 插入错误 = 查元素(宿主, "[data-slot='document-voice-insert-error']")
     expect(插入错误.textContent).toBe(英文词典["voice.error.insertFailed"])
     expect((插入错误.textContent ?? "").match(/[\u4e00-\u9fff]/) === null).toBe(true)
+  })
+})
+
+describe("[FR-023][FR-018][FR-016][FR-020] 整理层编辑与手动备注（视图）", () => {
+  test("[FR-023][FR-016] 整理层 qa/note 块行内编辑：保存后显示新文本、保留来源/类型、recordStatus 仍 ready、不调用 record；空值与 fallback 拒绝", async () => {
+    await 准备中文()
+    const env = 建控制器环境({ currentModel: () => 视图模型 })
+    装载会话(造整理就绪会话())
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    const 编辑按钮们 = [...宿主.querySelectorAll<HTMLButtonElement>("[data-slot='voice-record-edit']")]
+    expect(编辑按钮们.map((按钮) => 按钮.getAttribute("data-block-index"))).toEqual(["0", "1"])
+    expect(编辑按钮们[0]?.textContent).toBe(中文词典["common.edit"])
+    expect(有(宿主, "[data-slot='voice-record-edit'][data-block-index='2']")).toBe(false)
+
+    点按钮(宿主, "[data-slot='voice-record-edit'][data-block-index='0']")
+    await 歇两拍()
+    expect(查文本域(宿主, "[data-slot='voice-record-edit-question']").value).toBe("你叫什么？")
+    expect(查文本域(宿主, "[data-slot='voice-record-edit-answer']").value).toBe("我叫张三。")
+    expect(查文本域(宿主, "[data-slot='voice-record-edit-confirmations']").value).toBe(
+      "侦查员复述后，嫌疑人确认姓名",
+    )
+    填文本域(宿主, "[data-slot='voice-record-edit-question']", "你叫什么名字？")
+    填文本域(宿主, "[data-slot='voice-record-edit-answer']", "我叫李四。")
+    填文本域(宿主, "[data-slot='voice-record-edit-confirmations']", "确认一\n确认二")
+    点按钮(宿主, "[data-slot='voice-record-edit-save'][data-block-index='0']")
+    await 歇两拍()
+
+    let 会话 = 取语音会话(路径)!
+    expect(会话.recordStatus).toBe("ready")
+    expect(会话.record?.[0]).toEqual({
+      kind: "qa",
+      sourceTurnIds: ["t1", "t3"],
+      question: "你叫什么名字？",
+      answer: "我叫李四。",
+      confirmations: ["确认一", "确认二"],
+    })
+    expect(env.recordRequests).toEqual([])
+    expect(查元素(宿主, "[data-slot='voice-record-question']").textContent).toBe("你叫什么名字？")
+    expect(查元素(宿主, "[data-slot='voice-record-answer']").textContent).toBe("我叫李四。")
+    expect(
+      [...宿主.querySelectorAll<HTMLElement>("[data-slot='voice-record-confirmation']")].map(
+        (项) => 项.textContent,
+      ),
+    ).toEqual(["确认一", "确认二"])
+
+    点按钮(宿主, "[data-slot='voice-record-edit'][data-block-index='1']")
+    await 歇两拍()
+    填文本域(宿主, "[data-slot='voice-record-edit-text']", "不保存的备注")
+    点按钮(宿主, "[data-slot='voice-record-edit-cancel'][data-block-index='1']")
+    await 歇两拍()
+    expect(取语音会话(路径)?.record?.[1]).toEqual(造完整整理块()[1])
+    expect(有(宿主, "[data-slot='voice-record-edit-text']")).toBe(false)
+
+    点按钮(宿主, "[data-slot='voice-record-edit'][data-block-index='1']")
+    await 歇两拍()
+    填文本域(宿主, "[data-slot='voice-record-edit-text']", "   ")
+    点按钮(宿主, "[data-slot='voice-record-edit-save'][data-block-index='1']")
+    await 歇两拍()
+    const 编辑错误 = 查元素(宿主, "[data-slot='voice-record-edit-error']")
+    expect(编辑错误.textContent).toBe("文本不能为空")
+    expect(取语音会话(路径)?.record?.[1]).toEqual(造完整整理块()[1])
+    expect(取语音会话(路径)?.recordStatus).toBe("ready")
+    填文本域(宿主, "[data-slot='voice-record-edit-text']", "侦查员提醒如实回答（已核对）")
+    点按钮(宿主, "[data-slot='voice-record-edit-save'][data-block-index='1']")
+    await 歇两拍()
+    expect(取语音会话(路径)?.record?.[1]).toEqual({
+      kind: "note",
+      sourceTurnIds: ["t2"],
+      text: "侦查员提醒如实回答（已核对）",
+    })
+    expect(查元素(宿主, "[data-slot='voice-record-note-text']").textContent).toBe(
+      "侦查员提醒如实回答（已核对）",
+    )
+    expect(env.recordRequests).toEqual([])
+    expect(
+      [...宿主.querySelectorAll<HTMLElement>("[data-slot='voice-record-fallback-reason']")].map(
+        (项) => 项.textContent,
+      ),
+    ).toEqual(["关键事实未保留"])
+    expect(有(宿主, "[data-slot='voice-record-edit'][data-block-index='2']")).toBe(false)
+  })
+
+  test("[FR-018][FR-016] 手动添加备注：空文本拒绝并提示、合法添加 sourceTurnIds=[] 且无来源时不显示来源槽、可取消", async () => {
+    await 准备中文()
+    const env = 建控制器环境({ currentModel: () => 视图模型 })
+    装载会话(造整理就绪会话())
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    const 添加按钮 = 查按钮(宿主, "[data-slot='document-voice-add-note']")
+    expect(添加按钮.textContent).toBe(中文词典["voice.document.addNote"])
+    点按钮(宿主, "[data-slot='document-voice-add-note']")
+    await 歇两拍()
+    点按钮(宿主, "[data-slot='voice-record-note-save']")
+    await 歇两拍()
+    const 错误 = 查元素(宿主, "[data-slot='voice-record-note-error']")
+    expect(错误.textContent).toBe("备注文本不能为空")
+    expect(取语音会话(路径)?.record?.length).toBe(造完整整理块().length)
+
+    填文本域(宿主, "[data-slot='voice-record-note-input']", "补充：嫌疑人沉默十分钟")
+    点按钮(宿主, "[data-slot='voice-record-note-save']")
+    await 歇两拍()
+    const 会话 = 取语音会话(路径)!
+    expect(会话.recordStatus).toBe("ready")
+    expect(会话.record?.length).toBe(造完整整理块().length + 1)
+    expect(会话.record?.at(-1)).toEqual({
+      kind: "note",
+      sourceTurnIds: [],
+      text: "补充：嫌疑人沉默十分钟",
+    })
+    expect(env.recordRequests).toEqual([])
+    const 块们 = [...宿主.querySelectorAll<HTMLElement>("[data-slot='voice-record-block']")]
+    const 手动备注块 = 块们.at(-1)!
+    expect(手动备注块.getAttribute("data-kind")).toBe("note")
+    expect(手动备注块.getAttribute("data-source-turn-ids")).toBe("")
+    expect(查元素(手动备注块, "[data-slot='voice-record-note-text']").textContent).toBe(
+      "补充：嫌疑人沉默十分钟",
+    )
+    expect(手动备注块.querySelector("[data-slot='voice-record-sources']") === null).toBe(true)
+    expect((手动备注块.textContent ?? "").includes(中文词典["voice.document.sourceTurns"])).toBe(false)
+
+    点按钮(宿主, "[data-slot='document-voice-add-note']")
+    await 歇两拍()
+    填文本域(宿主, "[data-slot='voice-record-note-input']", "丢弃的备注")
+    点按钮(宿主, "[data-slot='voice-record-note-cancel']")
+    await 歇两拍()
+    expect(取语音会话(路径)?.record?.length).toBe(造完整整理块().length + 1)
+  })
+
+  test("[FR-020][FR-023][FR-018] DocumentVoice 串联：编辑整理块并添加手动备注后插入整理稿，正文含最新文本与备注且无来源槽异常", async () => {
+    await 准备中文()
+    const env = 建控制器环境({ currentModel: () => 视图模型 })
+    装载会话(造整理就绪会话(), "实时转写")
+    const { 宿主 } = 挂到(
+      () => <DocumentVoice path={路径} controller={env.controller} />,
+      "zh",
+    )
+    await 展开面板(宿主)
+
+    点按钮(宿主, "[data-slot='voice-record-edit'][data-block-index='0']")
+    await 歇两拍()
+    填文本域(宿主, "[data-slot='voice-record-edit-question']", "最终问题？")
+    填文本域(宿主, "[data-slot='voice-record-edit-answer']", "最终回答。")
+    点按钮(宿主, "[data-slot='voice-record-edit-save'][data-block-index='0']")
+    await 歇两拍()
+    点按钮(宿主, "[data-slot='document-voice-add-note']")
+    await 歇两拍()
+    填文本域(宿主, "[data-slot='voice-record-note-input']", "补充备注：已核对身份")
+    点按钮(宿主, "[data-slot='voice-record-note-save']")
+    await 歇两拍()
+
+    expect(env.recordRequests).toEqual([])
+    expect(宿主.querySelectorAll("[data-slot='voice-record-block']").length).toBe(
+      造完整整理块().length + 1,
+    )
+    点按钮(宿主, "[data-slot='document-voice-insert-record']")
+    await 歇两拍()
+
+    expect(env.inserted).toHaveLength(1)
+    const 文本 = env.inserted[0]!
+    expect(文本).toContain("问：最终问题？")
+    expect(文本).toContain("答：最终回答。")
+    expect(文本).toContain("备注：补充备注：已核对身份")
+    expect(文本.includes("你叫什么？")).toBe(false)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
   })
 })
 

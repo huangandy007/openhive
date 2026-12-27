@@ -107,7 +107,7 @@ export interface VoiceDraft {
 | **SpeakerLabel** | 匿名说话人簇与手动角色映射 | 对话默认 2 个、审讯默认 3 个（范围 2–4）；匿名标签唯一；角色可自定义；不做实数身份 |
 | **VoiceTurn** | 同一说话人连续段合并后的轮次 | 引用 speakerId；`startMs/endMs` 覆盖其段；`text` 来自段文本；校对失败保留 `text` |
 | **SilenceGap** | 长时间无语音缺口 | 由相邻 segment/turn 时间差计算；仅记录时间，不生成文本 |
-| **VoiceRecordBlock** | 整理层输出块 | `sourceTurnIds` 必须指向本会话已有 turn（去重）；`qa` 仅审讯、`dialogue/note` 对话/审讯；`fallback` 用于事实/结构校验失败块 |
+| **VoiceRecordBlock** | 整理层输出块 | 后端返回块 `sourceTurnIds` 必须指向本会话已有 turn（去重）；`qa` 仅审讯、`dialogue/note` 对话/审讯；`fallback` 用于事实/结构校验失败块；**本地手动备注例外**：前端 `addRecordNote` 追加的 `note` 允许 `sourceTurnIds: []`（无来源，不渲染来源槽） |
 | **VoiceParagraphState** | 单人口述段落排版状态 | 只在 dictation 模式；成功更新 `text`；失败保留校对文本 |
 | **DiarizationSession**（STT 进程内存） | 一场录音的段列表 | 按 `diarizationSession` key；TTL/上限；仅内存；不含 PCM |
 | **SpeakerClusterResult** | 聚类纯函数结果 | 输入 segments+preset count；输出 assignments/confidence/cluster count；可确定复现 |
@@ -175,6 +175,8 @@ rawStatus=ready
 
 - 用户改名/角色映射：更新 speakers label/role，原始/整理展示使用最新 speaker 映射；若角色映射改变 Q/A 归属，整理稿重置/提示重新生成（不静默保留错误归属）。
 - 用户编辑原始 turn 文本：更新 `correctedText`，引用该 turn 的整理稿标为过期/清空 record，提示可重新整理；不自动覆盖用户编辑。
+- 用户编辑整理层块（qa 问/答/确认说明、dialogue/note 文本）或手动添加备注：原地更新/追加 `record`，保留 `kind`/`sourceTurnIds`（手动备注 `sourceTurnIds: []`）、校验必填非空、`recordStatus` 保持 `ready`、不调用 `/record`；作废会话/整理代次防止旧回包覆盖。
+- 角色映射校验：全部说话人须有非空 `roleLabel` 与合法 `role`，且至少含一名 `investigator` 与一名 `suspect`（`other` 可额外存在），否则拒绝映射/不调用 `/record`（与后端 Q/A 角色闸门一致）。
 - 合并/拆分说话人：重算 turns/silences 与 speaker 引用；整理稿视为过期（需重新整理）或保留并提示；MVP 选择**标记 recordStatus=`idle`（需重新生成）**，避免旧块引用错 speaker。
 - 清空/重录/取消/切文档/切预览/分屏隐藏/卸载：取消在途 diarization/校对/整理任务（按任务身份+路径 token），保留/清理规则见 FR-021 与 030 既有规则；不把旧回包写入新状态。
 
@@ -194,7 +196,7 @@ rawStatus=ready
 - 聚类排序 deterministic（按簇大小、最小 startMs 等固定规则）；缺失 embedding 的段标记 `confidence:"low"`；全缺/聚类失败 → 降级未分离。
 - 轮次合并：按时间排序，连续同 speaker 段合并为 turn；跨 speaker 强制拆；`turn.startMs = min(seg.startMs)`，`turn.endMs = max(seg.endMs)`；不丢段。
 - 沉默缺口：相邻 turn/seg 间 gap ≥ `SILENCE_GAP_MIN_MS`（实现常量化，初始默认 10_000ms，可调；单测固定并在 quickstart 记常量值）记录；不生成文字。
-- 手动合并/拆分的输入必须引用存在的 speaker/turn；结果保持段/轮次全覆盖且无重叠。
+- 手动合并/拆分的输入必须引用存在的 speaker/turn；结果保持段/轮次全覆盖且无重叠。拆分支持整轮（缺省）、`segmentIds`（目标轮次内真子集）与 `fromMs`（从该时间起的目标轮次内语音段，须产生真子集）；非法引用/空集/全选/越界/选项冲突拒绝且原样返回；受影响轮次 `correctedText` 重置，未受影响保留。
 
 ### 5.3 原始层校对
 

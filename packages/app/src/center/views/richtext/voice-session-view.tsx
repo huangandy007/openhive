@@ -7,6 +7,7 @@ import type {
   角色指派,
   角色映射输入,
   插入层,
+  整理块更新,
 } from "./voice-draft-controller"
 import { 层可插入, 格式化时间, 说话人显示名 } from "./voice-insert-content"
 import type {
@@ -63,6 +64,10 @@ export interface VoiceSessionViewProps {
   onGenerateRecord?: () => 会话修正结果
   /** 031 T016：编辑原始轮次文本（控制器 `editTurn`）。 */
   onEditTurn: (turnId: TurnId, text: string) => 会话修正结果
+  /** 031 T016/FR-023：编辑整理层块（控制器 `editRecordBlock`）。 */
+  onEditRecordBlock?: (index: number, update: 整理块更新) => 会话修正结果
+  /** 031 T018/FR-018：在整理层追加手动备注块（控制器 `addRecordNote`）。 */
+  onAddRecordNote?: (text: string) => 会话修正结果
   /** 031 T016：插入原始转写（控制器 `insertLayer("raw")`；成功由父层收起面板）。 */
   onInsertRaw?: () => 按层插入结果
   /** 031 T016：插入整理稿（控制器 `insertLayer("record")`；成功由父层收起面板）。 */
@@ -74,8 +79,8 @@ type 默认角色选择 = "" | "investigator_a" | "investigator_b" | "suspect" |
 interface 映射草稿项 {
   readonly choice: 默认角色选择
   readonly custom: string
-  /** 自定义名称对应的语义角色（同步自会话时保留原 role，避免重名/改名后语义漂移）。 */
-  readonly role: SpeakerRole
+  /** 自定义名称对应的语义角色；"" 表示尚未显式选择（不从文本推断）。 */
+  readonly role: SpeakerRole | ""
 }
 
 interface 角色文案 {
@@ -85,7 +90,7 @@ interface 角色文案 {
   readonly customPlaceholder: string
 }
 
-const 空草稿项: 映射草稿项 = { choice: "", custom: "", role: "other" }
+const 空草稿项: 映射草稿项 = { choice: "", custom: "", role: "" }
 
 const 钮类 =
   "flex h-7 cursor-pointer items-center rounded px-2 text-[13px] text-v2-text-text-base transition-colors hover:bg-v2-overlay-simple-overlay-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
@@ -111,7 +116,7 @@ function 从会话生成映射草稿(
   for (const 说话人 of 说话人们) {
     const 角色名 = 说话人.roleLabel?.trim() ?? ""
     if (角色名 === "") {
-      表[说话人.id] = { choice: "", custom: "", role: 说话人.role ?? "other" }
+      表[说话人.id] = { choice: "", custom: "", role: 说话人.role ?? "" }
       continue
     }
     if (角色名 === 文案.investigatorA && 说话人.role !== "suspect") {
@@ -121,7 +126,7 @@ function 从会话生成映射草稿(
     } else if (角色名 === 文案.suspect && 说话人.role !== "investigator") {
       表[说话人.id] = { choice: "suspect", custom: "", role: "suspect" }
     } else {
-      表[说话人.id] = { choice: "custom", custom: 角色名, role: 说话人.role ?? "other" }
+      表[说话人.id] = { choice: "custom", custom: 角色名, role: 说话人.role ?? "" }
     }
   }
   return 表
@@ -138,7 +143,10 @@ function 有效指派(项: 映射草稿项 | undefined, 文案: 角色文案): �
   if (项.choice === "suspect") return { role: "suspect", roleLabel: 文案.suspect }
   const 名 = 项.custom.trim()
   if (项.choice !== "custom" || 名 === "") return undefined
-  // 自定义名称不改写语义角色：只保留用户此前选择/会话已有的语义角色，不按文本推断。
+  // 自定义名称不改写语义角色：必须由用户显式选择 investigator/suspect/other，不按文本推断。
+  if (项.role !== "investigator" && 项.role !== "suspect" && 项.role !== "other") {
+    return undefined
+  }
   return { role: 项.role, roleLabel: 名 }
 }
 
@@ -264,6 +272,99 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     设编辑错误(undefined)
   }
 
+  // 031 I5 / FR-023：整理层块行内编辑与手动备注（写入/校验由控制器负责）。
+  const [编辑块索引, 设编辑块索引] = createSignal<number | undefined>(undefined)
+  const [编辑块问题, 设编辑块问题] = createSignal("")
+  const [编辑块回答, 设编辑块回答] = createSignal("")
+  const [编辑块确认, 设编辑块确认] = createSignal("")
+  const [编辑块文本, 设编辑块文本] = createSignal("")
+  const [编辑块错误, 设编辑块错误] = createSignal<string | undefined>(undefined)
+
+  function 取消编辑整理块() {
+    设编辑块索引(undefined)
+    设编辑块问题("")
+    设编辑块回答("")
+    设编辑块确认("")
+    设编辑块文本("")
+    设编辑块错误(undefined)
+  }
+  createEffect(() => {
+    const 索引 = 编辑块索引()
+    if (索引 === undefined) return
+    const 块们 = props.session.record
+    if (
+      props.session.recordStatus !== "ready" ||
+      块们 === undefined ||
+      索引 < 0 ||
+      索引 >= 块们.length ||
+      块们[索引]?.kind === "fallback"
+    ) {
+      取消编辑整理块()
+    }
+  })
+  function 开始编辑整理块(索引: number, 块: VoiceRecordBlock) {
+    if (props.session.recordStatus !== "ready" || 块.kind === "fallback") return
+    设编辑块索引(索引)
+    设编辑块问题(块.question ?? "")
+    设编辑块回答(块.answer ?? "")
+    设编辑块确认((块.confirmations ?? []).join("\n"))
+    设编辑块文本(块.text ?? "")
+    设编辑块错误(undefined)
+  }
+  function 保存编辑整理块(索引: number, 块: VoiceRecordBlock) {
+    const 回调 = props.onEditRecordBlock
+    if (回调 === undefined) return
+    const 更新: 整理块更新 =
+      块.kind === "qa"
+        ? {
+            question: 编辑块问题(),
+            answer: 编辑块回答(),
+            confirmations: 编辑块确认()
+              .split(/\r?\n/)
+              .map((项) => 项.trim())
+              .filter((项) => 项 !== ""),
+          }
+        : { text: 编辑块文本() }
+    const 结果 = 回调(索引, 更新)
+    if (!结果.ok) {
+      设编辑块错误(本地化错误(结果.reason, "common.requestFailed"))
+      return
+    }
+    取消编辑整理块()
+  }
+
+  const [备注表单开, 设备注表单开] = createSignal(false)
+  const [备注草稿, 设备注草稿] = createSignal("")
+  const [备注错误, 设备注错误] = createSignal<string | undefined>(undefined)
+  createEffect(() => {
+    if (props.session.recordStatus !== "ready") {
+      设备注表单开(false)
+      设备注草稿("")
+      设备注错误(undefined)
+    }
+  })
+  function 开始添加备注() {
+    if (props.session.recordStatus !== "ready") return
+    设备注表单开(true)
+    设备注草稿("")
+    设备注错误(undefined)
+  }
+  function 取消添加备注() {
+    设备注表单开(false)
+    设备注草稿("")
+    设备注错误(undefined)
+  }
+  function 保存手动备注() {
+    const 回调 = props.onAddRecordNote
+    if (回调 === undefined) return
+    const 结果 = 回调(备注草稿())
+    if (!结果.ok) {
+      设备注错误(本地化错误(结果.reason, "common.requestFailed"))
+      return
+    }
+    取消添加备注()
+  }
+
   // 031 T016：按层插入出口（就绪判定与控制器共用 voice-insert-content 单一出处）。
   const 可插原始 = () => 层可插入(props.session, "raw")
   const 可插整理 = () => 层可插入(props.session, "record")
@@ -317,6 +418,27 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
   createEffect(() => {
     const ids = new Set(props.session.turns.map((轮次) => 轮次.id))
     if (!ids.has(拆分轮次())) 设拆分轮次("")
+  })
+  // 031 I4：拆分位置（多段轮次才可选；"" = 整轮，向后兼容单段/整轮拆分）。
+  const [拆分位置, 设拆分位置] = createSignal("")
+  const 拆分轮次语音段 = createMemo(() => {
+    const 轮次 = 轮次表().get(拆分轮次())
+    if (轮次 === undefined) return []
+    return props.session.segments
+      .filter((段) => 段.startMs >= 轮次.startMs && 段.endMs <= 轮次.endMs)
+      .slice()
+      .sort(
+        (甲, 乙) =>
+          甲.startMs - 乙.startMs ||
+          甲.endMs - 乙.endMs ||
+          (甲.id < 乙.id ? -1 : 甲.id > 乙.id ? 1 : 0),
+      )
+  })
+  createEffect(() => {
+    const 可选 = 拆分轮次语音段()
+      .slice(1)
+      .map((段) => String(段.startMs))
+    if (!可选.includes(拆分位置())) 设拆分位置("")
   })
 
   const [映射错误, 设映射错误] = createSignal<string | undefined>(undefined)
@@ -375,13 +497,28 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
   const 显示说话人操作 = () =>
     props.session.rawStatus === "ready" && props.session.speakers.length > 0
 
-  const 映射可提交 = () => {
-    if (props.session.speakers.length === 0) return false
+  const 映射角色集 = (): Set<SpeakerRole> | undefined => {
+    if (props.session.speakers.length === 0) return undefined
     const 草稿表 = 映射草稿()
     const 文案 = 角色文案()
-    return props.session.speakers.every(
-      (说话人) => 有效指派(草稿表[说话人.id], 文案) !== undefined,
-    )
+    const 角色们 = new Set<SpeakerRole>()
+    for (const 说话人 of props.session.speakers) {
+      const 指派 = 有效指派(草稿表[说话人.id], 文案)
+      if (指派 === undefined) return undefined
+      角色们.add(指派.role)
+    }
+    return 角色们
+  }
+
+  const 映射可提交 = () => {
+    const 集合 = 映射角色集()
+    if (集合 === undefined) return false
+    return 集合.has("investigator") && 集合.has("suspect")
+  }
+
+  const 映射缺必要角色 = () => {
+    const 集合 = 映射角色集()
+    return 集合 !== undefined && !(集合.has("investigator") && 集合.has("suspect"))
   }
 
   function 设选择(speakerId: string, 原始值: string) {
@@ -391,8 +528,8 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
       if (值 === "custom") {
         return { ...旧, [speakerId]: { choice: "custom", custom: 当前.custom, role: 当前.role } }
       }
-      const role: SpeakerRole =
-        值 === "suspect" ? "suspect" : 值 === "" ? "other" : "investigator"
+      const role: SpeakerRole | "" =
+        值 === "suspect" ? "suspect" : 值 === "" ? "" : "investigator"
       return { ...旧, [speakerId]: { choice: 值, custom: "", role } }
     })
   }
@@ -410,7 +547,7 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
           },
         }
       }
-      // 自定义输入只替换显示名，保留用户已选的语义角色（默认未选时为空草稿项的 other）；
+      // 自定义输入只替换显示名，保留已显式选的语义角色（未选则保持空，等待用户选择）；
       // 不从姓名文本推断角色（FR-014：不自动推断/不自动实名）。
       return {
         ...旧,
@@ -419,10 +556,22 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     })
   }
 
+  function 设自定义语义(speakerId: string, 原始值: string) {
+    const role: SpeakerRole | "" =
+      原始值 === "investigator" || 原始值 === "suspect" || 原始值 === "other"
+        ? 原始值
+        : ""
+    设映射草稿((旧) => {
+      const 当前 = 旧[speakerId] ?? 空草稿项
+      return { ...旧, [speakerId]: { ...当前, role } }
+    })
+  }
+
   function 确认映射() {
     const 文案 = 角色文案()
     const 草稿表 = 映射草稿()
     const 映射: Record<string, 角色指派> = {}
+    const 角色们 = new Set<SpeakerRole>()
     for (const 说话人 of props.session.speakers) {
       const 指派 = 有效指派(草稿表[说话人.id], 文案)
       if (指派 === undefined) {
@@ -430,6 +579,11 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
         return
       }
       映射[说话人.id] = 指派
+      角色们.add(指派.role)
+    }
+    if (!角色们.has("investigator") || !角色们.has("suspect")) {
+      设映射错误(language.t("voice.document.roleMappingNeedsRoles"))
+      return
     }
     const 结果 = props.onApplyRoleMapping(映射)
     if (!结果.ok) {
@@ -459,13 +613,28 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
 
   function 执行拆分() {
     const 标签 = 拆分新标签().trim()
-    const 结果 = props.onSplitSpeaker(拆分轮次(), 标签 === "" ? undefined : { label: 标签 })
+    const 位置 = 拆分位置()
+    const 选项: { label?: string; fromMs?: number } = {}
+    if (标签 !== "") 选项.label = 标签
+    if (位置 !== "") {
+      const 边界 = Number(位置)
+      if (!Number.isFinite(边界)) {
+        设说话人错误("拆分位置非法")
+        return
+      }
+      选项.fromMs = 边界
+    }
+    const 结果 = props.onSplitSpeaker(
+      拆分轮次(),
+      Object.keys(选项).length === 0 ? undefined : 选项,
+    )
     if (!结果.ok) {
       设说话人错误(结果.reason ?? "无法拆分说话人")
       return
     }
     设说话人错误(undefined)
     设拆分新标签("")
+    设拆分位置("")
   }
 
   const 时间线 = createMemo<readonly 时间线条目[]>(() => {
@@ -486,8 +655,9 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     )
   })
 
-  /** 整理块来源轮次列表：展示最新说话人显示名，可点击跳原始层；失效来源降级提示。 */
+  /** 整理块来源轮次列表：展示最新说话人显示名，可点击跳原始层；失效来源降级提示；无来源（手动备注）不渲染。 */
   function 来源轮次列表(块: VoiceRecordBlock): JSX.Element {
+    if (块.sourceTurnIds.length === 0) return <></>
     return (
       <div
         data-slot="voice-record-sources"
@@ -849,118 +1019,322 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
               {language.t("voice.document.recordPartial")}
             </div>
           </Show>
+          <Show when={props.session.recordStatus === "ready" && props.onAddRecordNote !== undefined}>
+            <div class="flex flex-col gap-1">
+              <div class="flex justify-end">
+                <button
+                  type="button"
+                  data-slot="document-voice-add-note"
+                  onMouseDown={(事件) => 事件.preventDefault()}
+                  onClick={开始添加备注}
+                  class={钮类}
+                >
+                  {language.t("voice.document.addNote")}
+                </button>
+              </div>
+              <Show when={备注表单开()}>
+                <div class="flex flex-col gap-1 rounded-md border border-v2-border-border-strong p-2">
+                  <textarea
+                    data-slot="voice-record-note-input"
+                    rows={2}
+                    value={备注草稿()}
+                    aria-label={language.t("voice.document.addNote")}
+                    onInput={(事件) => 设备注草稿(事件.currentTarget.value)}
+                    class="w-full resize-y rounded border border-v2-border-border-strong bg-v2-background-bg-base p-2 text-[13px] text-v2-text-text-base"
+                  />
+                  <Show when={备注错误()}>
+                    {(错误) => (
+                      <span
+                        data-slot="voice-record-note-error"
+                        role="alert"
+                        class="text-[12px] text-v2-state-fg-danger"
+                      >
+                        {错误()}
+                      </span>
+                    )}
+                  </Show>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      data-slot="voice-record-note-save"
+                      onMouseDown={(事件) => 事件.preventDefault()}
+                      onClick={保存手动备注}
+                      class={钮类}
+                    >
+                      {language.t("common.save")}
+                    </button>
+                    <button
+                      type="button"
+                      data-slot="voice-record-note-cancel"
+                      onMouseDown={(事件) => 事件.preventDefault()}
+                      onClick={取消添加备注}
+                      class={钮类}
+                    >
+                      {language.t("common.cancel")}
+                    </button>
+                  </div>
+                </div>
+              </Show>
+            </div>
+          </Show>
           <For each={props.session.record ?? []}>
-            {(块) => (
-              <article
-                data-slot="voice-record-block"
-                data-kind={块.kind}
-                data-source-turn-ids={块.sourceTurnIds.join(",")}
-                class={`flex flex-col gap-2 rounded-md border border-v2-border-border-strong p-2 ${
-                  块.kind === "fallback" ? "bg-v2-overlay-simple-overlay-hover" : ""
-                }`}
-              >
-                <Show when={块.kind === "qa"}>
-                  <div class="flex flex-col gap-1">
-                    <div class="flex flex-col gap-0.5">
-                      <span class="text-[12px] text-v2-text-text-muted">
-                        {language.t("voice.document.blockQuestion")}
-                      </span>
-                      <p
-                        data-slot="voice-record-question"
-                        class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
-                      >
-                        {块.question}
-                      </p>
-                    </div>
-                    <div class="flex flex-col gap-0.5">
-                      <span class="text-[12px] text-v2-text-text-muted">
-                        {language.t("voice.document.blockAnswer")}
-                      </span>
-                      <p
-                        data-slot="voice-record-answer"
-                        class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
-                      >
-                        {块.answer}
-                      </p>
-                    </div>
-                    <Show when={(块.confirmations?.length ?? 0) > 0}>
-                      <div
-                        data-slot="voice-record-confirmations"
-                        class="flex flex-col gap-0.5"
-                      >
-                        <span class="text-[12px] text-v2-text-text-muted">
-                          {language.t("voice.document.blockConfirmation")}
-                        </span>
-                        <ul class="list-disc pl-4">
-                          <For each={块.confirmations ?? []}>
-                            {(确认) => (
-                              <li
-                                data-slot="voice-record-confirmation"
-                                class="text-[13px] text-v2-text-text-base"
-                              >
-                                {确认}
-                              </li>
-                            )}
-                          </For>
-                        </ul>
+            {(块, 索引) => {
+              const 序号 = 索引()
+              const 正在编辑 = () => 编辑块索引() === 序号
+              const 可编辑 = () =>
+                块.kind !== "fallback" &&
+                props.session.recordStatus === "ready" &&
+                props.onEditRecordBlock !== undefined
+              return (
+                <article
+                  data-slot="voice-record-block"
+                  data-kind={块.kind}
+                  data-block-index={序号}
+                  data-source-turn-ids={块.sourceTurnIds.join(",")}
+                  class={`flex flex-col gap-2 rounded-md border border-v2-border-border-strong p-2 ${
+                    块.kind === "fallback" ? "bg-v2-overlay-simple-overlay-hover" : ""
+                  }`}
+                >
+                  <Show when={块.kind === "qa"}>
+                    <Show
+                      when={正在编辑()}
+                      fallback={
+                        <div class="flex flex-col gap-1">
+                          <div class="flex flex-col gap-0.5">
+                            <span class="text-[12px] text-v2-text-text-muted">
+                              {language.t("voice.document.blockQuestion")}
+                            </span>
+                            <p
+                              data-slot="voice-record-question"
+                              class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                            >
+                              {块.question}
+                            </p>
+                          </div>
+                          <div class="flex flex-col gap-0.5">
+                            <span class="text-[12px] text-v2-text-text-muted">
+                              {language.t("voice.document.blockAnswer")}
+                            </span>
+                            <p
+                              data-slot="voice-record-answer"
+                              class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                            >
+                              {块.answer}
+                            </p>
+                          </div>
+                          <Show when={(块.confirmations?.length ?? 0) > 0}>
+                            <div
+                              data-slot="voice-record-confirmations"
+                              class="flex flex-col gap-0.5"
+                            >
+                              <span class="text-[12px] text-v2-text-text-muted">
+                                {language.t("voice.document.blockConfirmation")}
+                              </span>
+                              <ul class="list-disc pl-4">
+                                <For each={块.confirmations ?? []}>
+                                  {(确认) => (
+                                    <li
+                                      data-slot="voice-record-confirmation"
+                                      class="text-[13px] text-v2-text-text-base"
+                                    >
+                                      {确认}
+                                    </li>
+                                  )}
+                                </For>
+                              </ul>
+                            </div>
+                          </Show>
+                        </div>
+                      }
+                    >
+                      <div class="flex flex-col gap-1">
+                        <label class="flex flex-col gap-0.5">
+                          <span class="text-[12px] text-v2-text-text-muted">
+                            {language.t("voice.document.blockQuestion")}
+                          </span>
+                          <textarea
+                            data-slot="voice-record-edit-question"
+                            rows={2}
+                            value={编辑块问题()}
+                            aria-label={language.t("voice.document.blockQuestion")}
+                            onInput={(事件) => 设编辑块问题(事件.currentTarget.value)}
+                            class="w-full resize-y rounded border border-v2-border-border-strong bg-v2-background-bg-base p-2 text-[13px] text-v2-text-text-base"
+                          />
+                        </label>
+                        <label class="flex flex-col gap-0.5">
+                          <span class="text-[12px] text-v2-text-text-muted">
+                            {language.t("voice.document.blockAnswer")}
+                          </span>
+                          <textarea
+                            data-slot="voice-record-edit-answer"
+                            rows={3}
+                            value={编辑块回答()}
+                            aria-label={language.t("voice.document.blockAnswer")}
+                            onInput={(事件) => 设编辑块回答(事件.currentTarget.value)}
+                            class="w-full resize-y rounded border border-v2-border-border-strong bg-v2-background-bg-base p-2 text-[13px] text-v2-text-text-base"
+                          />
+                        </label>
+                        <label class="flex flex-col gap-0.5">
+                          <span class="text-[12px] text-v2-text-text-muted">
+                            {language.t("voice.document.blockConfirmation")}
+                          </span>
+                          <textarea
+                            data-slot="voice-record-edit-confirmations"
+                            rows={2}
+                            value={编辑块确认()}
+                            aria-label={language.t("voice.document.blockConfirmation")}
+                            onInput={(事件) => 设编辑块确认(事件.currentTarget.value)}
+                            class="w-full resize-y rounded border border-v2-border-border-strong bg-v2-background-bg-base p-2 text-[13px] text-v2-text-text-base"
+                          />
+                        </label>
                       </div>
                     </Show>
-                  </div>
-                </Show>
-                <Show when={块.kind === "dialogue"}>
-                  <div class="flex flex-col gap-0.5">
-                    <span class="text-[12px] text-v2-text-text-muted">
-                      {language.t("voice.document.dialogueSummary")}
-                    </span>
-                    <p
-                      data-slot="voice-record-dialogue-text"
-                      class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
-                    >
-                      {块.text}
-                    </p>
-                  </div>
-                </Show>
-                <Show when={块.kind === "note"}>
-                  <div class="flex flex-col gap-0.5">
-                    <span class="text-[12px] text-v2-text-text-muted">
-                      {language.t("voice.document.blockNote")}
-                    </span>
-                    <p
-                      data-slot="voice-record-note-text"
-                      class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
-                    >
-                      {块.text}
-                    </p>
-                  </div>
-                </Show>
-                <Show when={块.kind === "fallback"}>
-                  <div data-slot="voice-record-fallback" class="flex flex-col gap-0.5">
-                    <span
-                      data-slot="voice-record-fallback-label"
-                      class="text-[12px] text-v2-state-fg-danger"
-                    >
-                      {language.t("voice.document.recordFallback")}
-                    </span>
-                    <ul
-                      data-slot="voice-record-fallback-reasons"
-                      class="list-disc pl-4"
-                    >
-                      <For each={块.reasons ?? []}>
-                        {(原因) => (
-                          <li
-                            data-slot="voice-record-fallback-reason"
-                            class="text-[13px] text-v2-state-fg-danger"
+                  </Show>
+                  <Show when={块.kind === "dialogue"}>
+                    <Show
+                      when={正在编辑()}
+                      fallback={
+                        <div class="flex flex-col gap-0.5">
+                          <span class="text-[12px] text-v2-text-text-muted">
+                            {language.t("voice.document.dialogueSummary")}
+                          </span>
+                          <p
+                            data-slot="voice-record-dialogue-text"
+                            class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
                           >
-                            {原因}
-                          </li>
+                            {块.text}
+                          </p>
+                        </div>
+                      }
+                    >
+                      <div class="flex flex-col gap-0.5">
+                        <span class="text-[12px] text-v2-text-text-muted">
+                          {language.t("voice.document.dialogueSummary")}
+                        </span>
+                        <textarea
+                          data-slot="voice-record-edit-text"
+                          rows={3}
+                          value={编辑块文本()}
+                          aria-label={language.t("voice.document.dialogueSummary")}
+                          onInput={(事件) => 设编辑块文本(事件.currentTarget.value)}
+                          class="w-full resize-y rounded border border-v2-border-border-strong bg-v2-background-bg-base p-2 text-[13px] text-v2-text-text-base"
+                        />
+                      </div>
+                    </Show>
+                  </Show>
+                  <Show when={块.kind === "note"}>
+                    <Show
+                      when={正在编辑()}
+                      fallback={
+                        <div class="flex flex-col gap-0.5">
+                          <span class="text-[12px] text-v2-text-text-muted">
+                            {language.t("voice.document.blockNote")}
+                          </span>
+                          <p
+                            data-slot="voice-record-note-text"
+                            class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                          >
+                            {块.text}
+                          </p>
+                        </div>
+                      }
+                    >
+                      <div class="flex flex-col gap-0.5">
+                        <span class="text-[12px] text-v2-text-text-muted">
+                          {language.t("voice.document.blockNote")}
+                        </span>
+                        <textarea
+                          data-slot="voice-record-edit-text"
+                          rows={3}
+                          value={编辑块文本()}
+                          aria-label={language.t("voice.document.blockNote")}
+                          onInput={(事件) => 设编辑块文本(事件.currentTarget.value)}
+                          class="w-full resize-y rounded border border-v2-border-border-strong bg-v2-background-bg-base p-2 text-[13px] text-v2-text-text-base"
+                        />
+                      </div>
+                    </Show>
+                  </Show>
+                  <Show when={块.kind === "fallback"}>
+                    <div data-slot="voice-record-fallback" class="flex flex-col gap-0.5">
+                      <span
+                        data-slot="voice-record-fallback-label"
+                        class="text-[12px] text-v2-state-fg-danger"
+                      >
+                        {language.t("voice.document.recordFallback")}
+                      </span>
+                      <ul
+                        data-slot="voice-record-fallback-reasons"
+                        class="list-disc pl-4"
+                      >
+                        <For each={块.reasons ?? []}>
+                          {(原因) => (
+                            <li
+                              data-slot="voice-record-fallback-reason"
+                              class="text-[13px] text-v2-state-fg-danger"
+                            >
+                              {原因}
+                            </li>
+                          )}
+                        </For>
+                      </ul>
+                    </div>
+                  </Show>
+                  <Show when={正在编辑()}>
+                    <div class="flex flex-col gap-1">
+                      <Show when={编辑块错误()}>
+                        {(错误) => (
+                          <span
+                            data-slot="voice-record-edit-error"
+                            data-block-index={序号}
+                            role="alert"
+                            class="text-[12px] text-v2-state-fg-danger"
+                          >
+                            {错误()}
+                          </span>
                         )}
-                      </For>
-                    </ul>
-                  </div>
-                </Show>
-                {来源轮次列表(块)}
-              </article>
-            )}
+                      </Show>
+                      <div class="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          data-slot="voice-record-edit-save"
+                          data-block-index={序号}
+                          onMouseDown={(事件) => 事件.preventDefault()}
+                          onClick={() => 保存编辑整理块(序号, 块)}
+                          class={钮类}
+                        >
+                          {language.t("common.save")}
+                        </button>
+                        <button
+                          type="button"
+                          data-slot="voice-record-edit-cancel"
+                          data-block-index={序号}
+                          onMouseDown={(事件) => 事件.preventDefault()}
+                          onClick={取消编辑整理块}
+                          class={钮类}
+                        >
+                          {language.t("common.cancel")}
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
+                  <Show when={可编辑() && !正在编辑()}>
+                    <div class="flex justify-end">
+                      <button
+                        type="button"
+                        data-slot="voice-record-edit"
+                        data-block-index={序号}
+                        onMouseDown={(事件) => 事件.preventDefault()}
+                        onClick={() => 开始编辑整理块(序号, 块)}
+                        class={钮类}
+                      >
+                        {language.t("common.edit")}
+                      </button>
+                    </div>
+                  </Show>
+                  {来源轮次列表(块)}
+                </article>
+              )
+            }}
           </For>
         </div>
       </Show>
@@ -988,6 +1362,16 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
               class="text-[12px] text-v2-state-fg-danger"
             >
               {language.t("voice.document.roleMappingPending")}
+            </span>
+          </Show>
+          <Show when={映射缺必要角色()}>
+            <span
+              data-slot="document-voice-role-mapping-needs-roles"
+              role="status"
+              aria-live="polite"
+              class="text-[12px] text-v2-state-fg-danger"
+            >
+              {language.t("voice.document.roleMappingNeedsRoles")}
             </span>
           </Show>
           <div class="flex flex-col gap-2">
@@ -1025,6 +1409,23 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                     onInput={(事件) => 设自定义(说话人.id, 事件.currentTarget.value)}
                     class={输入类}
                   />
+                  <Show when={映射草稿()[说话人.id]?.choice === "custom"}>
+                    <select
+                      data-slot="voice-role-mapping-custom-role"
+                      data-speaker-id={说话人.id}
+                      aria-label={`${说话人.label} ${language.t("voice.document.roleMapping")}`}
+                      value={映射草稿()[说话人.id]?.role ?? ""}
+                      onChange={(事件) => 设自定义语义(说话人.id, 事件.currentTarget.value)}
+                      class={选择类}
+                    >
+                      <option value="">—</option>
+                      <option value="investigator">
+                        {language.t("voice.document.roleInvestigator")}
+                      </option>
+                      <option value="suspect">{language.t("voice.document.roleSuspect")}</option>
+                      <option value="other">{language.t("voice.document.roleOther")}</option>
+                    </select>
+                  </Show>
                 </div>
               )}
             </For>
@@ -1164,6 +1565,24 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                 )}
               </For>
             </select>
+            <Show when={拆分轮次语音段().length > 1}>
+              <select
+                data-slot="voice-speaker-split-point"
+                aria-label={language.t("voice.document.speakerSplitPoint")}
+                value={拆分位置()}
+                onChange={(事件) => 设拆分位置(事件.currentTarget.value)}
+                class={选择类}
+              >
+                <option value="">{language.t("voice.document.speakerSplitWhole")}</option>
+                <For each={拆分轮次语音段().slice(1)}>
+                  {(段) => (
+                    <option value={String(段.startMs)}>
+                      {`${格式化时间(段.startMs)} · ${段.text.trim().slice(0, 16)}`}
+                    </option>
+                  )}
+                </For>
+              </select>
+            </Show>
             <input
               type="text"
               data-slot="voice-speaker-split-label"

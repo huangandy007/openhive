@@ -161,6 +161,12 @@ function 填输入(宿主: HTMLElement, 选择器: string, 值: string) {
   元素.dispatchEvent(new Event("input", { bubbles: true }))
 }
 
+function 填文本域(宿主: HTMLElement, 选择器: string, 值: string) {
+  const 元素 = 查文本域(宿主, 选择器)
+  元素.value = 值
+  元素.dispatchEvent(new Event("input", { bubbles: true }))
+}
+
 function 挂可编辑文档(选项: {
   路径: string
   正文?: string
@@ -479,6 +485,54 @@ describe("[FR-020][FR-028] 按层插入内容", () => {
     expect(有槽(视图.宿主, "document-voice-panel")).toBe(false)
     expect(有槽(视图.宿主, "document-voice-entry")).toBe(true)
     expect(取入口(视图.宿主).textContent).toBe(`🎤 ${中文词典["voice.button.label"]}`)
+  })
+
+  test("[FR-023][FR-018][FR-020] 整理层编辑与手动备注后插入整理稿：正文使用最新文本并包含手动备注", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 10 })
+    const 路径 = "/p/编辑整理稿插入.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "开头" })
+    await 视图.进入编辑()
+    const 编辑框 = 取编辑框(视图.宿主)
+    选中正文(编辑框, 2, 2)
+    装载会话(路径, 造整理就绪会话())
+    await 歇两拍()
+    await 展开语音面板(视图.宿主)
+
+    // 编辑 qa 块 0。
+    查按钮(视图.宿主, "[data-slot='voice-record-edit'][data-block-index='0']").click()
+    await 歇两拍()
+    填文本域(视图.宿主, "[data-slot='voice-record-edit-question']", "最终问？")
+    填文本域(视图.宿主, "[data-slot='voice-record-edit-answer']", "最终答。")
+    查按钮(视图.宿主, "[data-slot='voice-record-edit-save'][data-block-index='0']").click()
+    await 歇两拍()
+
+    // 添加手动备注（无来源）。
+    查按钮(视图.宿主, "[data-slot='document-voice-add-note']").click()
+    await 歇两拍()
+    填文本域(视图.宿主, "[data-slot='voice-record-note-input']", "补充：已核对身份")
+    查按钮(视图.宿主, "[data-slot='voice-record-note-save']").click()
+    await 歇两拍()
+
+    const 会话 = 取语音会话(路径)!
+    expect(会话.recordStatus).toBe("ready")
+    expect(会话.record?.at(-1)).toEqual({
+      kind: "note",
+      sourceTurnIds: [],
+      text: "补充：已核对身份",
+    })
+
+    查按钮(视图.宿主, "[data-slot='document-voice-insert-record']").click()
+    await 等到(() => 视图.交出去的.length === 1)
+    const 写入 = 视图.交出去的[0]!
+    expect(写入.path).toBe(路径)
+    expect(写入.content).toStartWith("开头问：最终问？")
+    expect(写入.content).toContain("答：最终答。")
+    expect(写入.content).toContain("备注：补充：已核对身份")
+    expect(写入.content.includes("你叫什么？")).toBe(false)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(有槽(视图.宿主, "document-voice-panel")).toBe(false)
   })
 
   test("[FR-020][FR-028] 插入原始转写：按轮次时间/最新说话人标签/校对文本格式化，改名后立即生效，不含沉默", async () => {

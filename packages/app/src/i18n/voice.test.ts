@@ -20,7 +20,9 @@ import { dict as zh } from "./zh"
  * 2026-12-25 追加 13 个 `voice.document.*` / `voice.capture.busy`（030 文档语音输入固定文案）。
  * 2026-12-26 追加 1 个 `voice.document.proofreadProgress`（长文本分段校对进度，30 → 31）。
  * 2026-12-27 追加 49 个 `voice.mode.*` / `voice.document.*`（031 三模式固定文案，31 → 80）。
- * 前 31 个不动；下限由 31 提到 80。
+ * 2026-12-27 追加 6 个 `voice.document.*`（031 评审 I2/I4/I5：自定义语义角色、必填角色提示、
+ * 拆分位置/整轮、添加备注，80 → 86）。
+ * 前 31 个不动；下限由 31 提到 86。
  */
 const VOICE_ZH: Record<string, string> = {
   "voice.button.label": "语音输入",
@@ -89,10 +91,15 @@ const VOICE_ZH: Record<string, string> = {
   "voice.document.roleInvestigatorB": "侦查员乙",
   "voice.document.roleSuspect": "犯罪嫌疑人",
   "voice.document.roleCustomPlaceholder": "自定义角色名称",
+  "voice.document.roleInvestigator": "侦查员",
+  "voice.document.roleOther": "其他",
+  "voice.document.roleMappingNeedsRoles": "至少需要一名侦查员和一名犯罪嫌疑人",
   "voice.document.speakerRename": "说话人改名",
   "voice.document.speakerRenamePlaceholder": "输入说话人名称",
   "voice.document.speakerMerge": "合并说话人",
   "voice.document.speakerSplit": "拆分说话人",
+  "voice.document.speakerSplitPoint": "拆分位置",
+  "voice.document.speakerSplitWhole": "整个轮次",
   "voice.document.speakerMergeTarget": "选择合并到的说话人",
   "voice.document.organizeDialogue": "整理对话",
   "voice.document.recordRetry": "重新整理",
@@ -100,6 +107,7 @@ const VOICE_ZH: Record<string, string> = {
   "voice.document.blockAnswer": "答",
   "voice.document.blockConfirmation": "确认说明",
   "voice.document.blockNote": "备注",
+  "voice.document.addNote": "添加备注",
   "voice.document.sourceTurns": "来源轮次",
   "voice.document.silenceGap": "沉默 {{duration}}",
   "voice.document.insertRaw": "插入原始转写",
@@ -114,8 +122,8 @@ describe("025 语音 i18n key", () => {
     expect(Object.keys(enDict).sort()).toEqual(Object.keys(zhDict).sort())
   })
 
-  test("80 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
-    expect(Object.keys(VOICE_ZH)).toHaveLength(80)
+  test("86 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
+    expect(Object.keys(VOICE_ZH)).toHaveLength(86)
 
     for (const [key, 文案] of Object.entries(VOICE_ZH)) {
       expect(typeof enDict[key]).toBe("string")
@@ -124,7 +132,7 @@ describe("025 语音 i18n key", () => {
     }
   })
 
-  test("voice.* 只有这 80 个 key（不多建）", () => {
+  test("voice.* 只有这 86 个 key（不多建）", () => {
     const 已有 = (dict: Record<string, string>) =>
       Object.keys(dict)
         .filter((key) => key.startsWith("voice."))
@@ -240,13 +248,20 @@ describe("025 语音 i18n key", () => {
     expect(zhDict["voice.document.roleInvestigatorB"]).toBe("侦查员乙")
     expect(zhDict["voice.document.roleSuspect"]).toBe("犯罪嫌疑人")
     expect(zhDict["voice.document.roleCustomPlaceholder"]).toContain("角色")
+    expect(zhDict["voice.document.roleInvestigator"]).toBe("侦查员")
+    expect(zhDict["voice.document.roleOther"]).toBe("其他")
+    expect(zhDict["voice.document.roleMappingNeedsRoles"]).toContain("侦查员")
+    expect(zhDict["voice.document.roleMappingNeedsRoles"]).toContain("犯罪嫌疑人")
     expect(zhDict["voice.document.speakerRename"]).toContain("改名")
     expect(zhDict["voice.document.speakerMerge"]).toContain("合并")
     expect(zhDict["voice.document.speakerSplit"]).toContain("拆分")
+    expect(zhDict["voice.document.speakerSplitPoint"]).toContain("拆分")
+    expect(zhDict["voice.document.speakerSplitWhole"]).toBe("整个轮次")
     expect(zhDict["voice.document.blockQuestion"]).toBe("问")
     expect(zhDict["voice.document.blockAnswer"]).toBe("答")
     expect(zhDict["voice.document.blockConfirmation"]).toBe("确认说明")
     expect(zhDict["voice.document.blockNote"]).toBe("备注")
+    expect(zhDict["voice.document.addNote"]).toContain("备注")
     expect(zhDict["voice.document.sourceTurns"]).toBe("来源轮次")
     for (const key of [
       "voice.document.roleMapping",
@@ -257,15 +272,21 @@ describe("025 语音 i18n key", () => {
       "voice.document.roleInvestigatorB",
       "voice.document.roleSuspect",
       "voice.document.roleCustomPlaceholder",
+      "voice.document.roleInvestigator",
+      "voice.document.roleOther",
+      "voice.document.roleMappingNeedsRoles",
       "voice.document.speakerRename",
       "voice.document.speakerRenamePlaceholder",
       "voice.document.speakerMerge",
       "voice.document.speakerSplit",
+      "voice.document.speakerSplitPoint",
+      "voice.document.speakerSplitWhole",
       "voice.document.speakerMergeTarget",
       "voice.document.blockQuestion",
       "voice.document.blockAnswer",
       "voice.document.blockConfirmation",
       "voice.document.blockNote",
+      "voice.document.addNote",
       "voice.document.sourceTurns",
     ]) {
       expect(enDict[key].length).toBeGreaterThan(0)
