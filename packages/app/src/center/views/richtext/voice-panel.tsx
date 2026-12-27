@@ -134,6 +134,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   const language = useLanguage()
   const [展开, 设展开] = createSignal(false)
   const [模式提示, 设模式提示] = createSignal<模式切换原因 | undefined>(undefined)
+  const [录音提示, 设录音提示] = createSignal<"draft_pending" | undefined>(undefined)
 
   let 语音框: HTMLTextAreaElement | undefined
 
@@ -228,6 +229,16 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     })
   })
 
+  /** 031 I6：统一走控制器 toggleRecording 返回值；多模式有未插入草稿时显示拒绝提示。 */
+  const 启动录音 = () => {
+    const 结果 = 控制器().toggleRecording()
+    if (结果.ok) {
+      设录音提示(undefined)
+      return
+    }
+    if (结果.reason === "draft_pending") 设录音提示("draft_pending")
+  }
+
   // 生命周期：切换文档 / 路径变化 / 卸载时取消录音与在途校对并释放采集权（草稿保留）。
   createEffect(() => {
     const 当前 = 控制器()
@@ -309,7 +320,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     if (占用()) return
     const 有草稿 = 草稿文本() !== ""
     设展开(true)
-    if (!有草稿) 控制器().toggleRecording()
+    if (!有草稿) 启动录音()
   }
 
   const 话筒禁用 = () => 阶段() === "finalizing" || 占用()
@@ -321,7 +332,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   }
   const 点话筒 = () => {
     if (话筒禁用()) return
-    控制器().toggleRecording()
+    启动录音()
   }
 
   const 缩小字号 = () => 设语音框字号(步进语音框字号(语音框字号(), -1))
@@ -368,6 +379,11 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     if (原因 === undefined) return
     if (原因 === "draft_pending" && !有未插入草稿()) 设模式提示(undefined)
     if (原因 === "recording" && !采集忙碌()) 设模式提示(undefined)
+  })
+
+  // 031 I6：新录音拒绝提示同样随草稿插入/清空自动消失。
+  createEffect(() => {
+    if (录音提示() !== undefined && !有未插入草稿()) 设录音提示(undefined)
   })
 
   // 组合中 / 待定稿未冲刷时不允许插入（控制器 `canInsert()` 的同一判据；不丢已识别 final）。
@@ -518,6 +534,16 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
                 {文案()}
               </span>
             )}
+          </Show>
+          <Show when={录音提示() === "draft_pending"}>
+            <span
+              data-slot="document-voice-recording-hint"
+              role="status"
+              aria-live="polite"
+              class="text-[12px] text-v2-state-fg-danger"
+            >
+              {language.t("voice.document.newRecordingBlocked")}
+            </span>
           </Show>
 
           {/* 状态槽互斥：录音/定稿只显示预览条；其余阶段才按校对态显示校对条。 */}

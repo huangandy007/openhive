@@ -732,6 +732,92 @@ describe("[FR-003] 模式切换与未插入草稿保护", () => {
   })
 })
 
+describe("[FR-003][FR-021] 多模式未插入草稿时拒绝开始新录音（I6）", () => {
+  for (const mode of ["dialogue", "interrogation"] as const) {
+    test(`[FR-003][FR-021] ${mode} 就绪会话+文本：toggleRecording 拒绝且不清会话/文本、不启动采集；clear 后可重新录音且不混旧文本`, () => {
+      清空全部语音草稿()
+      设语音模式(路径, mode)
+      设语音会话(路径, 造会话(mode, { rawStatus: "ready" }))
+      设语音草稿文本(路径, "旧实时转写")
+      const env = 建环境()
+      const 原会话 = env.controller.session()
+      expect(原会话).toEqual(造会话(mode, { rawStatus: "ready" }))
+
+      const 结果 = env.controller.toggleRecording()
+      expect(结果).toEqual({ ok: false, reason: "draft_pending" })
+      expect(env.controller.state().phase).toBe("idle")
+      expect(env.voice.calls.toggle).toBe(0)
+      expect(env.controller.sessionId()).toBe(undefined)
+      expect(env.controller.session()).toEqual(原会话)
+      expect(取语音会话(路径)).toEqual(原会话)
+      expect(取语音草稿(路径)?.text).toBe("旧实时转写")
+      expect(取语音模式(路径)).toBe(mode)
+
+      // 清空后重新选多模式并开始：不混入旧文本/旧会话。
+      env.controller.clear()
+      expect(取语音草稿(路径)).toBe(undefined)
+      expect(取语音会话(路径)).toBe(undefined)
+      expect(env.controller.setMode(mode)).toEqual({ ok: true, mode })
+      expect(env.controller.toggleRecording()).toEqual({ ok: true })
+      expect(env.controller.state().phase).toBe("requesting_permission")
+      env.voice.enterPhase("recording")
+      env.voice.final("新录音文本")
+      expect(取语音草稿(路径)?.text).toBe("新录音文本")
+      env.controller.cancelRecording()
+    })
+  }
+
+  test("[FR-003][FR-021] 插入原始转写清空会话/文本后可重新开始录音且不混旧文本", () => {
+    设语音模式(路径, "dialogue")
+    设语音会话(路径, 造会话("dialogue", { rawStatus: "ready" }))
+    设语音草稿文本(路径, "旧实时转写")
+    const env = 建环境()
+
+    expect(env.controller.insertLayer("raw")).toEqual({ ok: true })
+    expect(env.inserted).toHaveLength(1)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+
+    expect(env.controller.setMode("dialogue")).toEqual({ ok: true, mode: "dialogue" })
+    expect(env.controller.toggleRecording()).toEqual({ ok: true })
+    env.voice.enterPhase("recording")
+    env.voice.final("新录音")
+    expect(取语音草稿(路径)?.text).toBe("新录音")
+    env.controller.cancelRecording()
+  })
+
+  test("[FR-003][FR-030] 单人口述重新录音保持 030 既有行为：允许开始且不清旧草稿文本", () => {
+    设语音草稿文本(路径, "旧口述")
+    const env = 建环境()
+
+    expect(env.controller.toggleRecording()).toEqual({ ok: true })
+    expect(env.controller.state().phase).toBe("requesting_permission")
+    expect(取语音草稿(路径)?.text).toBe("旧口述")
+    env.controller.cancelRecording()
+  })
+
+  test("[FR-021][FR-025] 整理在途时拒绝新录音且不打断迟到回包", async () => {
+    const 记录 = 建可控记录接口()
+    const env = 建整理环境({ recordApi: 记录.api, session: 造审讯整理会话() })
+    设语音草稿文本(路径, "实时转写")
+    expect(env.controller.applyRoleMapping(审讯角色映射).ok).toBe(true)
+    const 处理中 = env.controller.session()!
+    expect(处理中.recordStatus).toBe("processing")
+
+    expect(env.controller.toggleRecording()).toEqual({ ok: false, reason: "draft_pending" })
+    expect(env.controller.state().phase).toBe("idle")
+    expect(env.controller.session()).toEqual(处理中)
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+    expect(记录.requests).toHaveLength(1)
+
+    记录.resolve(0, { kind: "ok", status: "ok", blocks: 整理块们 })
+    await 冲刷微任务()
+    expect(env.controller.session()?.recordStatus).toBe("ready")
+    expect(env.controller.session()?.record).toEqual(整理块们)
+  })
+})
+
 describe("[FR-001][FR-003] deps.mode 初始值与 clear/insert 归位", () => {
   test("[FR-001][FR-003] deps.mode 仅作初始值：clear 后 mode 与 store 归位 dictation，下次录音按 dictation 走", async () => {
     const 校对 = 建记录校对接口()
@@ -1071,8 +1157,14 @@ describe("[FR-021][FR-023] 会话 ID 生成与生命周期清理", () => {
       expect(停止后令牌?.sessionId).toBe(第一id)
       expect(env.controller.isSessionTaskCurrent(停止后令牌)).toBe(true)
 
-      // 下一次录音生成新 ID，旧令牌作废。
+      // 有未插入会话草稿时不允许直接开始新录音（I6）；清空后重新选模式再录，生成新 ID、旧令牌作废。
       env.voice.enterPhase("idle")
+      expect(env.controller.toggleRecording()).toEqual({ ok: false, reason: "draft_pending" })
+      expect(env.controller.sessionId()).toBe(undefined)
+      expect(env.controller.isSessionTaskCurrent(停止后令牌)).toBe(true)
+      expect(env.controller.session()?.rawStatus).toBe("failed")
+      env.controller.clear()
+      expect(env.controller.setMode(mode)).toEqual({ ok: true, mode })
       开始录音(env)
       const 第二id = env.controller.sessionId()
       expect(typeof 第二id).toBe("string")
@@ -1167,6 +1259,7 @@ describe("[FR-021][FR-023] 会话 ID 生成与生命周期清理", () => {
 
 describe("[FR-021][FR-025] 过期会话任务回包作废", () => {
   async function 准备停止后的会话(选项: 建环境选项 = {}) {
+    清空全部语音草稿()
     const env = 建环境({ mode: "dialogue", ...选项 })
     开始录音(env)
     env.voice.final("甲乙")
@@ -1230,10 +1323,18 @@ describe("[FR-021][FR-025] 过期会话任务回包作废", () => {
     expect(取语音会话(路径)).toEqual(生命周期前会话)
     expect(生命周期环境.controller.session()).toEqual(生命周期前会话)
 
-    // 新录音
+    // 新录音：未插入会话草稿时拒绝开始且不清状态/不换令牌；清空并重新选模式后才开始新会话。
     const 新录环境 = await 准备停止后的会话()
     const 旧录制令牌 = 新录环境.controller.beginSessionTask()
     expect(旧录制令牌).toBeTruthy()
+    const 旧会话 = 新录环境.controller.session()
+    expect(新录环境.controller.toggleRecording()).toEqual({ ok: false, reason: "draft_pending" })
+    expect(新录环境.controller.state().phase).toBe("idle")
+    expect(新录环境.controller.session()).toEqual(旧会话)
+    expect(取语音草稿(路径)?.text).toBe("甲乙")
+    expect(新录环境.controller.isSessionTaskCurrent(旧录制令牌)).toBe(true)
+    新录环境.controller.clear()
+    expect(新录环境.controller.setMode("dialogue")).toEqual({ ok: true, mode: "dialogue" })
     开始录音(新录环境)
     expect(新录环境.controller.isSessionTaskCurrent(旧录制令牌)).toBe(false)
     await 自然收尾(新录环境)
@@ -2402,7 +2503,6 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       "cancelForLifecycle",
       "dispose",
       "userEditedText",
-      "newRecording",
       "newTask",
     ] as const
     for (const 动作 of 动作们) {
@@ -2414,10 +2514,7 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       else if (动作 === "cancelForLifecycle") env.controller.cancelForLifecycle()
       else if (动作 === "dispose") env.controller.dispose()
       else if (动作 === "userEditedText") env.controller.userEditedText("用户改写")
-      else if (动作 === "newRecording") {
-        env.controller.toggleRecording()
-        env.voice.enterPhase("recording")
-      } else {
+      else {
         const 新令牌 = env.controller.beginSessionTask()
         expect(新令牌, 动作).toBeTruthy()
         新会话 = 造会话("interrogation", { rawStatus: "ready" })
@@ -2446,9 +2543,6 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
         expect(会话?.speakers, 动作).toEqual([])
         expect(会话?.turns, 动作).toEqual([])
         expect(env.会话回调.at(-1)?.rawStatus, 动作).toBe("failed")
-      } else if (动作 === "newRecording") {
-        expect(env.controller.session(), 动作).toBe(undefined)
-        expect(env.controller.state().phase, 动作).toBe("recording")
       } else if (动作 === "newTask") {
         expect(env.controller.session(), 动作).toEqual(新会话!)
       } else {
@@ -2489,7 +2583,6 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       "cancelForLifecycle",
       "dispose",
       "userEditedText",
-      "newRecording",
       "newTask",
     ] as const
     for (const 动作 of 动作们) {
@@ -2502,10 +2595,7 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       else if (动作 === "cancelForLifecycle") env.controller.cancelForLifecycle()
       else if (动作 === "dispose") env.controller.dispose()
       else if (动作 === "userEditedText") env.controller.userEditedText("用户改写")
-      else if (动作 === "newRecording") {
-        env.controller.toggleRecording()
-        env.voice.enterPhase("recording")
-      } else {
+      else {
         const 新令牌 = env.controller.beginSessionTask()
         expect(新令牌, 动作).toBeTruthy()
         新会话 = 造会话("interrogation", { rawStatus: "ready" })
@@ -2525,9 +2615,6 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
         expect(取语音会话(路径), 动作).toBe(undefined)
         expect(env.controller.session(), 动作).toBe(undefined)
         expect(取语音草稿(路径)?.text, 动作).toBe("实时文本")
-      } else if (动作 === "newRecording") {
-        expect(env.controller.session(), 动作).toBe(undefined)
-        expect(env.controller.state().phase, 动作).toBe("recording")
       } else if (动作 === "newTask") {
         expect(env.controller.session(), 动作).toEqual(新会话!)
       } else {
@@ -3200,17 +3287,21 @@ describe("[FR-011][FR-012][FR-014][FR-016][FR-017][FR-018][FR-019][FR-025][FR-02
       expect(取语音草稿(路径)?.text).toBe("人工修改文本框")
     }
 
-    // 新录音：清理派生状态，迟到回包丢弃
+    // 新录音：存在未插入会话时拒绝开始，不打断在途整理、不丢会话与文本；迟到回包仍落地
     {
       清空全部语音草稿()
       const 记录 = 建可控记录接口()
       const env = 建整理环境({ recordApi: 记录.api, session: 造审讯整理会话(), onSessionChange: () => {} })
+      设语音草稿文本(路径, "实时转写")
       expect(env.controller.applyRoleMapping(审讯角色映射).ok).toBe(true)
-      env.controller.toggleRecording()
-      expect(env.controller.session()).toBe(undefined)
+      const 处理中 = env.controller.session()!
+      expect(env.controller.toggleRecording()).toEqual({ ok: false, reason: "draft_pending" })
+      expect(env.controller.session()).toEqual(处理中)
+      expect(取语音草稿(路径)?.text).toBe("实时转写")
       记录.resolve(0, { kind: "ok", status: "ok", blocks: 整理块们 })
       await 冲刷微任务()
-      expect(env.controller.session()).toBe(undefined)
+      expect(env.controller.session()?.recordStatus).toBe("ready")
+      expect(env.controller.session()?.record).toEqual(整理块们)
     }
   })
 
@@ -5167,7 +5258,7 @@ describe("[FR-011][FR-012][FR-020][FR-025][FR-027][FR-028] T020 双人对话可�
     expect(改名环境.inserted).toEqual([对话部分整理插入期望.replace("说话人2", "患者")])
   })
 
-  test("[FR-011][FR-012][FR-021][FR-025] 双人对话整理在途作废：清空/取消/生命周期/新录音/插入/重试旧回包全部丢弃", async () => {
+  test("[FR-011][FR-012][FR-021][FR-025] 双人对话整理在途作废：清空/取消/生命周期/插入/重试旧回包全部丢弃；存在未插入草稿时新录音被拒且不打断在途整理", async () => {
     // 清空
     const 清空记录 = 建可控记录接口()
     const 清空环境 = 建整理环境({ mode: "dialogue", recordApi: 清空记录.api, session: 造对话修正会话() })
@@ -5208,16 +5299,20 @@ describe("[FR-011][FR-012][FR-020][FR-025][FR-027][FR-028] T020 双人对话可�
     await 冲刷微任务()
     expect(生命周期环境.controller.session()).toEqual(收口)
 
-    // 新录音
+    // 新录音：未插入会话/文本时拒绝开始、不打断在途整理、不丢会话
     清空全部语音草稿()
     const 新录记录 = 建可控记录接口()
     const 新录环境 = 建整理环境({ mode: "dialogue", recordApi: 新录记录.api, session: 造对话修正会话() })
+    设语音草稿文本(路径, "实时转写")
     expect(新录环境.controller.generateRecord().ok).toBe(true)
-    开始录音(新录环境)
+    const 新录处理中 = 新录环境.controller.session()!
+    expect(新录环境.controller.toggleRecording()).toEqual({ ok: false, reason: "draft_pending" })
+    expect(新录环境.controller.session()).toEqual(新录处理中)
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
     新录记录.resolve(0, { kind: "ok", status: "ok", blocks: 对话整理块们 })
     await 冲刷微任务()
-    expect(新录环境.controller.session()).toBe(undefined)
-    新录环境.controller.cancelRecording()
+    expect(新录环境.controller.session()?.recordStatus).toBe("ready")
+    expect(新录环境.controller.session()?.record).toEqual(对话整理块们)
 
     // 插入
     清空全部语音草稿()

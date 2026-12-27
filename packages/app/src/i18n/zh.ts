@@ -1278,6 +1278,7 @@ export const dict = {
   "voice.mode.interrogation": "多人审讯",
   "voice.document.modeSwitchBlocked": "当前语音草稿尚未插入，请先插入或清空后再切换模式",
   "voice.document.modeRecordingLocked": "录音中不能切换模式，请先停止录音",
+  "voice.document.newRecordingBlocked": "当前语音草稿尚未插入，请先插入或清空后再开始新录音",
   "voice.document.recordingReadonly": "录音中仅只读展示，停止后可编辑",
   "voice.document.rawView": "原始转写",
   "voice.document.recordView": "整理稿",

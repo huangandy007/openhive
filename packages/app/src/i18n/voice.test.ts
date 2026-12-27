@@ -22,7 +22,8 @@ import { dict as zh } from "./zh"
  * 2026-12-27 追加 49 个 `voice.mode.*` / `voice.document.*`（031 三模式固定文案，31 → 80）。
  * 2026-12-27 追加 6 个 `voice.document.*`（031 评审 I2/I4/I5：自定义语义角色、必填角色提示、
  * 拆分位置/整轮、添加备注，80 → 86）。
- * 前 31 个不动；下限由 31 提到 86。
+ * 2026-12-27 追加 1 个 `voice.document.newRecordingBlocked`（031 评审 I6 多模式新录音守卫，86 → 87）。
+ * 前 31 个不动；下限由 31 提到 87。
  */
 const VOICE_ZH: Record<string, string> = {
   "voice.button.label": "语音输入",
@@ -63,6 +64,7 @@ const VOICE_ZH: Record<string, string> = {
   "voice.mode.interrogation": "多人审讯",
   "voice.document.modeSwitchBlocked": "当前语音草稿尚未插入，请先插入或清空后再切换模式",
   "voice.document.modeRecordingLocked": "录音中不能切换模式，请先停止录音",
+  "voice.document.newRecordingBlocked": "当前语音草稿尚未插入，请先插入或清空后再开始新录音",
   "voice.document.recordingReadonly": "录音中仅只读展示，停止后可编辑",
   "voice.document.rawView": "原始转写",
   "voice.document.recordView": "整理稿",
@@ -122,8 +124,8 @@ describe("025 语音 i18n key", () => {
     expect(Object.keys(enDict).sort()).toEqual(Object.keys(zhDict).sort())
   })
 
-  test("86 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
-    expect(Object.keys(VOICE_ZH)).toHaveLength(86)
+  test("87 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
+    expect(Object.keys(VOICE_ZH)).toHaveLength(87)
 
     for (const [key, 文案] of Object.entries(VOICE_ZH)) {
       expect(typeof enDict[key]).toBe("string")
@@ -132,7 +134,7 @@ describe("025 语音 i18n key", () => {
     }
   })
 
-  test("voice.* 只有这 86 个 key（不多建）", () => {
+  test("voice.* 只有这 87 个 key（不多建）", () => {
     const 已有 = (dict: Record<string, string>) =>
       Object.keys(dict)
         .filter((key) => key.startsWith("voice."))
@@ -167,6 +169,7 @@ describe("025 语音 i18n key", () => {
     expect(zhDict["voice.mode.interrogation"]).toBe("多人审讯")
     expect(zhDict["voice.document.modeSwitchBlocked"]).toContain("未插入")
     expect(zhDict["voice.document.modeRecordingLocked"]).toContain("停止录音")
+    expect(zhDict["voice.document.newRecordingBlocked"]).toContain("未插入")
     expect(zhDict["voice.document.recordingReadonly"]).toContain("只读")
     for (const key of [
       "voice.mode.label",
@@ -175,6 +178,7 @@ describe("025 语音 i18n key", () => {
       "voice.mode.interrogation",
       "voice.document.modeSwitchBlocked",
       "voice.document.modeRecordingLocked",
+      "voice.document.newRecordingBlocked",
       "voice.document.recordingReadonly",
     ]) {
       expect(enDict[key].length).toBeGreaterThan(0)

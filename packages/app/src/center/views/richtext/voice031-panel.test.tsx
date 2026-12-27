@@ -574,6 +574,53 @@ describe("[FR-003] 模式切换与未插入草稿保护", () => {
     expect(宿主.querySelector("[data-slot='document-voice-mode-hint']") === null).toBe(true)
   })
 
+  test("[FR-003][FR-021] 多模式未插入草稿时点话筒拒绝开始新录音并提示，清空后可重新开始", async () => {
+    await 准备中文()
+    const 对话会话: VoiceSessionDraft = { ...面板会话夹具, mode: "dialogue" }
+    设语音模式(路径, "dialogue")
+    设语音会话(路径, 对话会话)
+    设语音草稿文本(路径, "实时转写")
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+    await 展开面板(宿主, env)
+    expect(env.controller.state().phase).toBe("idle")
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+
+    取按钮(宿主, "document-voice-mic").click()
+    await 歇两拍()
+
+    // 拒绝开始：不启动录音、不清会话/文本、不改模式，面板给出明确提示。
+    expect(env.controller.state().phase).toBe("idle")
+    expect(env.controller.sessionId()).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(取语音会话(路径)).toEqual(对话会话)
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+    const 提示 = 取槽(宿主, "document-voice-recording-hint")
+    expect(提示.textContent).toBe(中文词典["voice.document.newRecordingBlocked"])
+    expect(提示.getAttribute("role")).toBe("status")
+
+    // 程序化 toggleRecording 同样受守卫（不只是按钮禁用）且无副作用。
+    expect(env.controller.toggleRecording()).toEqual({ ok: false, reason: "draft_pending" })
+    expect(env.controller.state().phase).toBe("idle")
+    expect(取语音会话(路径)).toEqual(对话会话)
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+
+    // 清空后提示消失、可重新选多模式并正常开始新录音。
+    取按钮(宿主, "document-voice-clear").click()
+    await 歇两拍()
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(宿主.querySelector("[data-slot='document-voice-recording-hint']") === null).toBe(true)
+    点(取模式按钮(宿主, "dialogue"))
+    await 歇两拍()
+    取按钮(宿主, "document-voice-mic").click()
+    await 歇两拍()
+    expect(env.controller.state().phase).toBe("requesting_permission")
+    expect(typeof env.controller.sessionId()).toBe("string")
+    expect(宿主.querySelector("[data-slot='document-voice-recording-hint']") === null).toBe(true)
+    env.controller.cancelRecording()
+  })
+
   test("[FR-003][FR-004] 录音忙碌阶段模式选择禁用并提示先停止；绕过 disabled 也不改变模式", async () => {
     await 准备中文()
     const env = 建真环境()

@@ -143,6 +143,13 @@ export interface 模式切换结果 {
   readonly reason?: 模式切换原因
 }
 
+/** 031 I6 / FR-003：开始录音结果；多模式存在未插入草稿/会话时拒绝并提示先插入或清空。 */
+export type 录音启动原因 = "draft_pending"
+export interface 录音启动结果 {
+  readonly ok: boolean
+  readonly reason?: 录音启动原因
+}
+
 /** 会话任务令牌（FR-021）：停止后异步流水线按此校验；过期回包丢弃、不写回新状态。 */
 export interface 会话任务令牌 {
   readonly token: number
@@ -225,8 +232,12 @@ export interface 文档语音控制器 {
   elapsedMs(): number
   preview(): { stable: string; volatile: string }
   blocked(): boolean
-  /** 话筒乒乓：idle/error 开始（error 先 dismiss 再试）；recording 结束定稿；其余阶段忽略。 */
-  toggleRecording(): void
+  /**
+   * 话筒乒乓：idle/error 开始（error 先 dismiss 再试）；recording 结束定稿；其余阶段忽略。
+   * 031 I6：多模式（dialogue/interrogation）存在未插入草稿/会话时拒绝开始并返回
+   * `{ok:false, reason:"draft_pending"}`，不清会话派生状态/旧文本；单人口述保持 030 行为。
+   */
+  toggleRecording(): 录音启动结果
   /** 预览条取消：取消当前录音/定稿、丢弃组合队列、不触发校对；保留已入文本框 final。 */
   cancelRecording(): void
   /**
@@ -1826,20 +1837,25 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     写状态(初始.error === undefined ? { phase: 初始.phase } : { phase: 初始.phase, error: 初始.error })
   }
 
-  function toggleRecording() {
-    if (coordinator.isBlocked(ownerId)) return
+  function toggleRecording(): 录音启动结果 {
+    if (coordinator.isBlocked(ownerId)) return { ok: false }
     const phase = 状态().phase
     if (phase === "recording") {
       语音控制器.toggle()
-      return
+      return { ok: true }
     }
-    if (phase !== "idle" && phase !== "error") return
+    if (phase !== "idle" && phase !== "error") return { ok: false }
+    // 031 I6 / FR-003/FR-021：多模式存在未插入草稿/会话时禁止开始新录音，
+    // 不清会话派生状态、不混入旧文本；用户插入或清空后才可重新开始。
+    if (当前模式() !== "dictation" && 存在未插入草稿()) {
+      return { ok: false, reason: "draft_pending" }
+    }
     if (phase === "error") {
       // error 上 toggle 只做 dismiss（回 idle）；需要再 toggle 一次才开始新会话。
       语音控制器.toggle()
     }
     // 先拿采集权再重置校对状态与代次：拿不到（竞态）时什么都没发生，已有校对结果不被误清（T008 裁定）。
-    if (!coordinator.tryAcquire(ownerId)) return
+    if (!coordinator.tryAcquire(ownerId)) return { ok: false }
     分段任务 = undefined
     校对归位()
     store.bumpProofreadToken(path)
@@ -1849,6 +1865,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     清空预览()
     开始新会话()
     语音控制器.toggle()
+    return { ok: true }
   }
 
   function cancelRecording() {

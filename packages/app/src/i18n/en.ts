@@ -1201,6 +1201,7 @@ export const dict = {
   "voice.mode.interrogation": "Multi-person interrogation",
   "voice.document.modeSwitchBlocked": "A voice draft has not been inserted yet. Insert or clear it before switching modes.",
   "voice.document.modeRecordingLocked": "Stop recording before switching modes.",
+  "voice.document.newRecordingBlocked": "A voice draft has not been inserted yet. Insert or clear it before starting a new recording.",
   "voice.document.recordingReadonly": "Read-only live transcript while recording; editable after stopping.",
   "voice.document.rawView": "Raw transcript",
   "voice.document.recordView": "Organized text",
