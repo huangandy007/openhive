@@ -1,7 +1,14 @@
 import { createEffect, createMemo, createSignal, For, Show, type JSX } from "solid-js"
 import { useLanguage } from "@/context/language"
 import type { 拆分说话人选项 } from "./voice-speaker-cluster"
-import type { 会话修正结果, 角色指派, 角色映射输入 } from "./voice-draft-controller"
+import type {
+  按层插入结果,
+  会话修正结果,
+  角色指派,
+  角色映射输入,
+  插入层,
+} from "./voice-draft-controller"
+import { 层可插入, 格式化时间, 说话人显示名 } from "./voice-insert-content"
 import type {
   SpeakerLabel,
   SpeakerLabelId,
@@ -13,17 +20,19 @@ import type {
 } from "./voice-session-types"
 
 /**
- * 031 T014/T015 · 原始转写层 / 整理层 / 手动角色映射 / 说话人修正
+ * 031 T014/T015/T016 · 原始转写层 / 整理层 / 手动角色映射 / 说话人修正 / 原始轮次编辑 / 插入出口
  * （FR-010 / FR-011 / FR-012 / FR-013 / FR-014 / FR-015 / FR-016 / FR-017 / FR-018 /
- * FR-019 / FR-024 / FR-025 / FR-027 / FR-028）。
+ * FR-019 / FR-020 / FR-024 / FR-025 / FR-027 / FR-028）。
  *
  * 纯展示 + 命令回调：会话读写与过期保护全部由控制器负责（`applyRoleMapping` /
  * `renameSpeaker` / `mergeSpeakers` / `splitSpeaker` / `editTurn` / `generateRecord` /
- * `highlightTurn`），本组件不碰网络、不调用 `/record`、不写本地存储。
+ * `insertLayer` / `highlightTurn`），本组件不碰网络、不调用 `/record`、不写本地存储。
  *
  * 稳定槽位：
  * - `document-voice-raw-view`：轮次（`data-turn-id` / `data-highlighted` / 说话人 / 时间 /
- *   校对文本回退 / 校对失败标记 / 低置信提示）与沉默缺口（仅时间，不生成文字）；
+ *   校对文本回退 / 校对失败标记 / 低置信提示 / 行内编辑）与沉默缺口（仅时间，不生成文字）；
+ * - `document-voice-insert-record` / `document-voice-insert-raw`：按层插入整理稿/原始转写
+ *   （未就绪禁用；错误显示在 `document-voice-insert-error`）；
  * - `document-voice-record-view`：审讯整理层（`voice-record-block`：`qa` 问/答/确认说明、
  *   `note` 备注、`fallback` 拒绝原因与来源；每块来源 `voice-record-source` 可点击跳原始层）；
  * - `document-voice-view-switch`：原始/整理双层切换（`data-view="raw"|"record"`）；
@@ -50,6 +59,12 @@ export interface VoiceSessionViewProps {
   onSplitSpeaker: (turnId: TurnId, options?: 拆分说话人选项) => 会话修正结果
   /** 031 T015：重新生成整理稿（控制器 `generateRecord`）。 */
   onGenerateRecord?: () => 会话修正结果
+  /** 031 T016：编辑原始轮次文本（控制器 `editTurn`）。 */
+  onEditTurn: (turnId: TurnId, text: string) => 会话修正结果
+  /** 031 T016：插入原始转写（控制器 `insertLayer("raw")`；成功由父层收起面板）。 */
+  onInsertRaw?: () => 按层插入结果
+  /** 031 T016：插入整理稿（控制器 `insertLayer("record")`；成功由父层收起面板）。 */
+  onInsertRecord?: () => 按层插入结果
 }
 
 type 默认角色选择 = "" | "investigator_a" | "investigator_b" | "suspect" | "custom"
@@ -78,24 +93,6 @@ const 输入类 =
 
 const 选择类 =
   "h-7 rounded border border-v2-border-border-strong bg-v2-background-bg-base px-1 text-[12px] text-v2-text-text-base"
-
-/** 毫秒 → `mm:ss`（≥1h 时 `h:mm:ss`）；非法/负值按 0。 */
-function 格式化时间(ms: number): string {
-  const 总秒 = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000))
-  const 时 = Math.floor(总秒 / 3600)
-  const 分 = Math.floor((总秒 % 3600) / 60)
-  const 秒 = 总秒 % 60
-  const 补 = (值: number) => String(值).padStart(2, "0")
-  return 时 > 0 ? `${时}:${补(分)}:${补(秒)}` : `${补(分)}:${补(秒)}`
-}
-
-/** 原始层展示名：已映射显示 `roleLabel`，否则匿名 `label`；缺失回退说话人 id（不伪造）。 */
-function 说话人显示名(说话人: SpeakerLabel | undefined, 回退id: string): string {
-  if (说话人 === undefined) return 回退id
-  const 角色名 = 说话人.roleLabel?.trim() ?? ""
-  if (角色名 !== "") return 角色名
-  return 说话人.label !== "" ? 说话人.label : 回退id
-}
 
 function 解析选择值(值: string): 默认角色选择 {
   if (值 === "investigator_a" || 值 === "investigator_b" || 值 === "suspect" || 值 === "custom") {
@@ -227,6 +224,60 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     设用户层("raw")
     设本地高亮(turnId)
     props.onHighlightTurn?.(turnId)
+  }
+
+  // 031 T016：原始轮次行内编辑（仅就绪会话可编辑；写入/过期由控制器 editTurn 负责）。
+  const [编辑轮次id, 设编辑轮次id] = createSignal<TurnId | undefined>(undefined)
+  const [编辑草稿, 设编辑草稿] = createSignal("")
+  const [编辑错误, 设编辑错误] = createSignal<string | undefined>(undefined)
+  createEffect(() => {
+    const id = 编辑轮次id()
+    if (id === undefined) return
+    if (props.session.rawStatus !== "ready" || !轮次表().has(id)) {
+      设编辑轮次id(undefined)
+      设编辑草稿("")
+      设编辑错误(undefined)
+    }
+  })
+  function 开始编辑轮次(轮次: VoiceTurn) {
+    if (props.session.rawStatus !== "ready") return
+    设编辑轮次id(轮次.id)
+    设编辑草稿(轮次.correctedText ?? 轮次.text)
+    设编辑错误(undefined)
+  }
+  function 保存编辑轮次(turnId: TurnId) {
+    const 结果 = props.onEditTurn(turnId, 编辑草稿())
+    if (!结果.ok) {
+      设编辑错误(结果.reason ?? "无法保存轮次")
+      return
+    }
+    设编辑轮次id(undefined)
+    设编辑草稿("")
+    设编辑错误(undefined)
+  }
+  function 取消编辑轮次() {
+    设编辑轮次id(undefined)
+    设编辑草稿("")
+    设编辑错误(undefined)
+  }
+
+  // 031 T016：按层插入出口（就绪判定与控制器共用 voice-insert-content 单一出处）。
+  const 可插原始 = () => 层可插入(props.session, "raw")
+  const 可插整理 = () => 层可插入(props.session, "record")
+  const [插入错误, 设插入错误] = createSignal<string | undefined>(undefined)
+  createEffect(() => {
+    void props.session
+    设插入错误(undefined)
+  })
+  function 执行按层插入(层: 插入层) {
+    const 回调 = 层 === "raw" ? props.onInsertRaw : props.onInsertRecord
+    if (回调 === undefined || !层可插入(props.session, 层)) return
+    const 结果 = 回调()
+    if (!结果.ok) {
+      设插入错误(结果.reason ?? "插入失败")
+      return
+    }
+    设插入错误(undefined)
   }
 
   // 角色映射草稿：随会话说话人（id/label/role/roleLabel）变化同步；用户输入不回写会话。
@@ -506,6 +557,40 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
         </div>
       </Show>
 
+      <div data-slot="document-voice-session-inserts" class="flex flex-wrap items-center gap-1">
+        <button
+          type="button"
+          data-slot="document-voice-insert-record"
+          disabled={!可插整理() || props.onInsertRecord === undefined}
+          onMouseDown={(事件) => 事件.preventDefault()}
+          onClick={() => 执行按层插入("record")}
+          class={钮类}
+        >
+          {language.t("voice.document.insertRecord")}
+        </button>
+        <button
+          type="button"
+          data-slot="document-voice-insert-raw"
+          disabled={!可插原始() || props.onInsertRaw === undefined}
+          onMouseDown={(事件) => 事件.preventDefault()}
+          onClick={() => 执行按层插入("raw")}
+          class={钮类}
+        >
+          {language.t("voice.document.insertRaw")}
+        </button>
+        <Show when={插入错误()}>
+          {(错误) => (
+            <span
+              data-slot="document-voice-insert-error"
+              role="alert"
+              class="text-[12px] text-v2-state-fg-danger"
+            >
+              {错误()}
+            </span>
+          )}
+        </Show>
+      </div>
+
       <Show when={整理状态()}>
         {(状态) => (
           <div class="flex flex-wrap items-center gap-2">
@@ -614,12 +699,71 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                       {格式化时间(轮次.startMs)}–{格式化时间(轮次.endMs)}
                     </span>
                   </div>
-                  <p
-                    data-slot="voice-turn-text"
-                    class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                  <Show
+                    when={编辑轮次id() === 轮次.id}
+                    fallback={
+                      <p
+                        data-slot="voice-turn-text"
+                        class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                      >
+                        {轮次.correctedText ?? 轮次.text}
+                      </p>
+                    }
                   >
-                    {轮次.correctedText ?? 轮次.text}
-                  </p>
+                    <div
+                      class="flex flex-col gap-1"
+                      onClick={(事件) => 事件.stopPropagation()}
+                    >
+                      <textarea
+                        data-slot="voice-turn-edit-input"
+                        data-turn-id={轮次.id}
+                        rows={3}
+                        value={编辑草稿()}
+                        aria-label={`${language.t("voice.document.rawView")} ${轮次.id}`}
+                        onInput={(事件) => 设编辑草稿(事件.currentTarget.value)}
+                        class="w-full resize-y rounded border border-v2-border-border-strong bg-v2-background-bg-base p-2 text-[13px] text-v2-text-text-base"
+                      />
+                      <Show when={编辑错误()}>
+                        {(错误) => (
+                          <span
+                            data-slot="voice-turn-edit-error"
+                            role="alert"
+                            class="text-[12px] text-v2-state-fg-danger"
+                          >
+                            {错误()}
+                          </span>
+                        )}
+                      </Show>
+                      <div class="flex flex-wrap items-center gap-1">
+                        <button
+                          type="button"
+                          data-slot="voice-turn-edit-save"
+                          data-turn-id={轮次.id}
+                          onMouseDown={(事件) => 事件.preventDefault()}
+                          onClick={(事件) => {
+                            事件.stopPropagation()
+                            保存编辑轮次(轮次.id)
+                          }}
+                          class={钮类}
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          data-slot="voice-turn-edit-cancel"
+                          data-turn-id={轮次.id}
+                          onMouseDown={(事件) => 事件.preventDefault()}
+                          onClick={(事件) => {
+                            事件.stopPropagation()
+                            取消编辑轮次()
+                          }}
+                          class={钮类}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  </Show>
                   <Show when={轮次.proofreadStatus === "failed"}>
                     <span
                       data-slot="voice-turn-proofread-failed"
@@ -635,6 +779,23 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                     >
                       {language.t("voice.document.lowConfidence")}
                     </span>
+                  </Show>
+                  <Show when={props.session.rawStatus === "ready" && 编辑轮次id() !== 轮次.id}>
+                    <div class="flex justify-end">
+                      <button
+                        type="button"
+                        data-slot="voice-turn-edit"
+                        data-turn-id={轮次.id}
+                        onMouseDown={(事件) => 事件.preventDefault()}
+                        onClick={(事件) => {
+                          事件.stopPropagation()
+                          开始编辑轮次(轮次)
+                        }}
+                        class={钮类}
+                      >
+                        编辑
+                      </button>
+                    </div>
                   </Show>
                 </article>
               )

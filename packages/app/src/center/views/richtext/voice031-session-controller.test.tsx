@@ -20,6 +20,7 @@ import {
   取语音草稿,
   清空全部语音草稿,
   设语音会话,
+  设语音段落状态,
   设语音草稿文本,
   设语音模式,
 } from "./voice-draft-store"
@@ -2920,5 +2921,265 @@ describe("[FR-011][FR-012][FR-014][FR-016][FR-017][FR-018][FR-019][FR-025][FR-02
     expect(会话2.record).toBe(undefined)
     expect(会话2.rawStatus).toBe("ready")
     expect(会话2.rawError).toBe(undefined)
+  })
+})
+
+describe("[FR-016][FR-020][FR-021][FR-028] 按层插入（T016）", () => {
+  function 造带角色审讯会话(覆盖: Partial<VoiceSessionDraft> = {}): VoiceSessionDraft {
+    return 造审讯整理会话({
+      speakers: [
+        { id: "s1", label: "说话人1", role: "investigator", roleLabel: "侦查员甲", confidence: "high" },
+        { id: "s2", label: "说话人2", role: "investigator", roleLabel: "侦查员乙", confidence: "high" },
+        { id: "s3", label: "说话人3", role: "suspect", roleLabel: "犯罪嫌疑人", confidence: "high" },
+      ],
+      roleMappingConfirmed: true,
+      ...覆盖,
+    })
+  }
+
+  const 原始转写文本 = [
+    "[00:00–00:02] 侦查员甲：甲校对",
+    "[00:02–00:04] 侦查员乙：乙校对",
+    "[00:04–00:06] 犯罪嫌疑人：丙原话",
+  ].join("\n")
+
+  test("[FR-020][FR-028] insertLayer(raw)：按轮次顺序/时间/最新显示名/校对文本生成，不含沉默，成功后清草稿会话段落并归位 dictation", () => {
+    const 初始 = 造带角色审讯会话({ recordStatus: "ready", record: 整理块们 })
+    const env = 建整理环境({ session: 初始 })
+    设语音草稿文本(路径, "实时转写")
+    设语音段落状态(路径, { status: "done" })
+    expect(env.controller.renameSpeaker("s1", "张警官").ok).toBe(true)
+
+    const 结果 = env.controller.insertLayer("raw")
+    expect(结果).toEqual({ ok: true })
+
+    const 期望 = 原始转写文本.replace("侦查员甲", "张警官")
+    expect(env.inserted).toEqual([期望])
+    expect(期望.includes("张警官")).toBe(true)
+    expect(期望.includes("侦查员甲")).toBe(false)
+    expect(期望.includes("沉默")).toBe(false)
+    expect(期望.includes("00:06–00:16")).toBe(false)
+    expect(期望.includes("乙校对")).toBe(true)
+    expect(期望.includes("丙原话")).toBe(true)
+
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(取语音段落状态(路径)).toBe(undefined)
+    expect(env.controller.session()).toBe(undefined)
+    expect(env.toast).toEqual([])
+  })
+
+  test("[FR-020][FR-027][FR-028] insertLayer(record)：qa/确认/备注/dialogue/fallback 原因与来源原文格式化，不伪造问答、跳过失效来源", () => {
+    const 块们: readonly VoiceRecordBlock[] = [
+      {
+        kind: "qa",
+        sourceTurnIds: ["t1", "t3"],
+        question: "你叫什么？",
+        answer: "我叫张三。",
+        confirmations: ["已确认"],
+      },
+      { kind: "note", sourceTurnIds: ["t2"], text: "提醒如实回答" },
+      { kind: "dialogue", sourceTurnIds: ["t1"], text: "对话纪要正文" },
+      {
+        kind: "fallback",
+        sourceTurnIds: ["t2", "t3", "t99"],
+        reasons: ["关键事实未保留", "缺少确认"],
+      },
+    ]
+    const env = 建整理环境({
+      session: 造带角色审讯会话({ recordStatus: "ready", record: 块们 }),
+    })
+    设语音草稿文本(路径, "实时转写")
+
+    const 结果 = env.controller.insertLayer("record")
+    expect(结果).toEqual({ ok: true })
+
+    const 期望 = [
+      "问：你叫什么？",
+      "答：我叫张三。",
+      "确认说明：",
+      "- 已确认",
+      "",
+      "备注：提醒如实回答",
+      "",
+      "对话纪要正文",
+      "",
+      "【该整理块未通过校验，已回退原始转写】",
+      "原因：关键事实未保留；缺少确认",
+      "来源原始转写：",
+      "[00:02–00:04] 侦查员乙：乙校对",
+      "[00:04–00:06] 犯罪嫌疑人：丙原话",
+    ].join("\n")
+    expect(env.inserted).toEqual([期望])
+    expect(期望.includes("t99")).toBe(false)
+    expect(期望.includes("沉默")).toBe(false)
+    expect(期望.includes("00:06–00:16")).toBe(false)
+    // fallback 不伪造问/答。
+    const fallback段 = 期望.slice(期望.indexOf("【该整理块未通过校验"))
+    expect(fallback段.includes("问：")).toBe(false)
+    expect(fallback段.includes("答：")).toBe(false)
+
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(env.toast).toEqual([])
+  })
+
+  test("[FR-020][FR-021] insertLayer 未就绪/空内容/单人口述拒绝：无 applyInsert、无 toast、会话与草稿不变", () => {
+    const 情形们: Array<{
+      名称: string
+      层: "raw" | "record"
+      会话?: VoiceSessionDraft
+      模式?: VoiceMode
+    }> = [
+      { 名称: "无会话", 层: "raw", 模式: "interrogation" },
+      { 名称: "无会话 record", 层: "record", 模式: "interrogation" },
+      { 名称: "分离中 raw", 层: "raw", 会话: 造带角色审讯会话({ rawStatus: "separating" }) },
+      { 名称: "分离中 record", 层: "record", 会话: 造带角色审讯会话({ rawStatus: "separating" }) },
+      {
+        名称: "分离失败 raw",
+        层: "raw",
+        会话: 造审讯整理会话({
+          rawStatus: "failed",
+          rawError: "说话人分离不可用",
+          speakers: [],
+          turns: [],
+        }),
+      },
+      {
+        名称: "原始层全空白",
+        层: "raw",
+        会话: 造带角色审讯会话({
+          turns: [{ id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "  ", correctedText: "  " }],
+        }),
+      },
+      {
+        名称: "整理处理中",
+        层: "record",
+        会话: 造带角色审讯会话({ recordStatus: "processing", record: undefined }),
+      },
+      {
+        名称: "整理失败",
+        层: "record",
+        会话: 造带角色审讯会话({ recordStatus: "failed", recordError: "整理未完成", record: undefined }),
+      },
+      {
+        名称: "整理过期",
+        层: "record",
+        会话: 造带角色审讯会话({ recordStatus: "idle", record: undefined }),
+      },
+      {
+        名称: "整理无记录",
+        层: "record",
+        会话: 造带角色审讯会话({ recordStatus: "ready", record: undefined }),
+      },
+      {
+        名称: "整理空记录",
+        层: "record",
+        会话: 造带角色审讯会话({ recordStatus: "ready", record: [] }),
+      },
+      { 名称: "单人口述会话", 层: "raw", 会话: 造审讯整理会话({ mode: "dictation" }) },
+    ]
+
+    for (const 情形 of 情形们) {
+      清空全部语音草稿()
+      const env = 建整理环境(
+        情形.会话 === undefined
+          ? (情形.模式 === undefined ? {} : { mode: 情形.模式 })
+          : { session: 情形.会话 },
+      )
+      if (情形.会话 === undefined) 设语音模式(路径, 情形.模式 ?? "interrogation")
+      设语音草稿文本(路径, "保留草稿")
+      const 前会话 = 取语音会话(路径)
+      const 前草稿 = 取语音草稿(路径)
+
+      const 结果 = env.controller.insertLayer(情形.层)
+      expect(结果.ok, 情形.名称).toBe(false)
+      expect((结果.reason ?? "").trim() !== "", 情形.名称).toBe(true)
+      expect(env.inserted, 情形.名称).toEqual([])
+      expect(env.toast, 情形.名称).toEqual([])
+      expect(取语音会话(路径), 情形.名称).toEqual(前会话)
+      expect(取语音草稿(路径), 情形.名称).toEqual(前草稿)
+      expect(取语音模式(路径), 情形.名称).toBe(前会话?.mode ?? 情形.模式 ?? "interrogation")
+    }
+  })
+
+  test("[FR-020][FR-021] 整理在途时按层插入成功：清理会话/草稿，迟到整理回包不重建会话", async () => {
+    const 记录 = 建可控记录接口()
+    const env = 建整理环境({ recordApi: 记录.api, session: 造带角色审讯会话() })
+    设语音草稿文本(路径, "实时转写")
+
+    expect(env.controller.applyRoleMapping(审讯角色映射).ok).toBe(true)
+    expect(env.controller.session()?.recordStatus).toBe("processing")
+    expect(记录.requests).toHaveLength(1)
+
+    expect(env.controller.insertLayer("raw")).toEqual({ ok: true })
+    expect(env.inserted).toEqual([原始转写文本])
+    expect(env.controller.session()).toBe(undefined)
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+
+    记录.resolve(0, { kind: "ok", status: "ok", blocks: 整理块们 })
+    await 冲刷微任务()
+    expect(env.controller.session()).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(env.inserted).toEqual([原始转写文本])
+    expect(env.toast).toEqual([])
+  })
+
+  test("[FR-020][FR-021] 整理在途时按层插入失败（返回 false/抛错）：保留草稿并 toast，处理中收口 failed，迟到回包不覆盖", async () => {
+    const 失败方式们: Array<{ 名称: string; applyInsert: () => boolean }> = [
+      { 名称: "返回 false", applyInsert: () => false },
+      {
+        名称: "抛错",
+        applyInsert: () => {
+          throw new Error("insert boom")
+        },
+      },
+    ]
+    for (const 方式 of 失败方式们) {
+      清空全部语音草稿()
+      const 记录 = 建可控记录接口()
+      const env = 建环境({
+        mode: "interrogation",
+        currentModel: () => 整理测试模型,
+        structureApi: 记录.api,
+        applyInsert: 方式.applyInsert,
+      })
+      const 初始 = 造带角色审讯会话()
+      设语音模式(路径, "interrogation")
+      设语音会话(路径, 初始)
+      设语音草稿文本(路径, "实时转写")
+
+      expect(env.controller.applyRoleMapping(审讯角色映射).ok, 方式.名称).toBe(true)
+      expect(env.controller.session()?.recordStatus, 方式.名称).toBe("processing")
+
+      const 结果 = env.controller.insertLayer("raw")
+      expect(结果.ok, 方式.名称).toBe(false)
+      expect((结果.reason ?? "").trim() !== "", 方式.名称).toBe(true)
+      expect(env.inserted, 方式.名称).toEqual([原始转写文本])
+      expect(env.toast, 方式.名称).toEqual(["voice.error.insertFailed"])
+
+      const 失败后 = env.controller.session()!
+      expect(失败后.recordStatus, 方式.名称).toBe("failed")
+      expect(失败后.recordError, 方式.名称).toBe(会话取消提示)
+      expect(失败后.record, 方式.名称).toBe(undefined)
+      expect(失败后.rawStatus, 方式.名称).toBe("ready")
+      expect(失败后.turns, 方式.名称).toEqual(初始.turns)
+      expect(失败后.speakers, 方式.名称).toEqual(初始.speakers)
+      expect(取语音草稿(路径)?.text, 方式.名称).toBe("实时转写")
+      expect(取语音模式(路径), 方式.名称).toBe("interrogation")
+
+      记录.resolve(0, { kind: "ok", status: "ok", blocks: 整理块们 })
+      await 冲刷微任务()
+      const 迟到后 = env.controller.session()!
+      expect(迟到后.recordStatus, 方式.名称).toBe("failed")
+      expect(迟到后.record, 方式.名称).toBe(undefined)
+      expect(迟到后.turns, 方式.名称).toEqual(初始.turns)
+      expect(env.inserted, 方式.名称).toEqual([原始转写文本])
+    }
   })
 })

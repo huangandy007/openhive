@@ -514,6 +514,9 @@ function 挂会话视图(控制器: 文档语音控制器) {
             onMergeSpeakers={(fromId, intoId) => 控制器.mergeSpeakers(fromId, intoId)}
             onSplitSpeaker={(turnId, options) => 控制器.splitSpeaker(turnId, options)}
             onGenerateRecord={() => 控制器.generateRecord()}
+            onEditTurn={(turnId, text) => 控制器.editTurn(turnId, text)}
+            onInsertRaw={() => 控制器.insertLayer("raw")}
+            onInsertRecord={() => 控制器.insertLayer("record")}
           />
         )}
       </Show>

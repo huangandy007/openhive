@@ -184,6 +184,7 @@ function 建假控制器(选项: { 插入结果?: boolean } = {}): 假控制器 
       if (插入结果) 清空语音草稿(路径)
       return 插入结果
     },
+    insertLayer: () => ({ ok: false, reason: "测试替身" }),
     // 031 新增方法的最小替身（T010 只扩展接口；面板模式 UI 在 T011 测）。
     mode: () => "dictation",
     setMode: () => ({ ok: true, mode: "dictation" }),

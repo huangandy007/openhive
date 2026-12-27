@@ -14,8 +14,10 @@ import { VoiceProofreadStrip } from "@/voice/voice-proofread-strip"
 import {
   创建文档语音控制器,
   type 模式切换原因,
+  type 按层插入结果,
   type 文档语音控制器,
   type 文档语音草稿存储,
+  type 插入层,
 } from "./voice-draft-controller"
 import { 取语音草稿, 语音草稿字数, type VoiceMode, type VoiceParagraphState } from "./voice-draft-store"
 import { VoiceSessionView } from "./voice-session-view"
@@ -370,6 +372,13 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     if (控制器().insert()) 设展开(false)
   }
 
+  /** 031 T016：按层插入（raw/record）；成功由控制器清草稿/会话，面板按既有流程收起。 */
+  const 点插入层 = (层: 插入层): 按层插入结果 => {
+    const 结果 = 控制器().insertLayer(层)
+    if (结果.ok) 设展开(false)
+    return 结果
+  }
+
   const 校对显示 = () => {
     const 校对 = 草稿()?.proofread
     const 状态 = 校对?.status ?? "idle"
@@ -605,16 +614,18 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
             >
               {language.t("voice.document.clear")}
             </button>
-            <button
-              type="button"
-              data-slot="document-voice-insert"
-              disabled={插入禁用()}
-              onMouseDown={(事件) => 事件.preventDefault()}
-              onClick={点插入}
-              class={动作钮类}
-            >
-              {language.t("voice.document.insert")}
-            </button>
+            <Show when={!会话视图()}>
+              <button
+                type="button"
+                data-slot="document-voice-insert"
+                disabled={插入禁用()}
+                onMouseDown={(事件) => 事件.preventDefault()}
+                onClick={点插入}
+                class={动作钮类}
+              >
+                {language.t("voice.document.insert")}
+              </button>
+            </Show>
             <Show when={占用()}>
               <span
                 id={面板提示id}
@@ -636,6 +647,9 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
                 onMergeSpeakers={(fromId, intoId) => 控制器().mergeSpeakers(fromId, intoId)}
                 onSplitSpeaker={(turnId, options) => 控制器().splitSpeaker(turnId, options)}
                 onGenerateRecord={() => 控制器().generateRecord()}
+                onEditTurn={(turnId, text) => 控制器().editTurn(turnId, text)}
+                onInsertRaw={() => 点插入层("raw")}
+                onInsertRecord={() => 点插入层("record")}
               />
             )}
           </Show>

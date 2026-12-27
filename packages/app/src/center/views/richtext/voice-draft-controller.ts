@@ -57,6 +57,13 @@ import type {
 } from "./voice-session-types"
 import { 构建轮次 } from "./voice-turns"
 import {
+  整理层插入文本,
+  原始层插入文本,
+  层可插入,
+  type 插入层,
+} from "./voice-insert-content"
+export type { 插入层 } from "./voice-insert-content"
+import {
   全文校对字数上限,
   分段并发上限,
   定位分段,
@@ -156,6 +163,12 @@ export interface 会话修正结果 {
   readonly session?: VoiceSessionDraft
 }
 
+/** 031 T016：按层插入结果；未就绪/空内容拒绝时 ok=false + reason（无副作用、无 toast）。 */
+export interface 按层插入结果 {
+  readonly ok: boolean
+  readonly reason?: string
+}
+
 export interface 文档语音控制器依赖 {
   path: string
   ownerId: string
@@ -224,6 +237,12 @@ export interface 文档语音控制器 {
    * 或输入法组合中/待定稿未冲刷时返回 false（不丢已识别文字、不 toast）。
    */
   insert(): boolean
+  /**
+   * 031 T016：按层插入多模式会话内容（raw=原始转写 / record=整理稿），经既有 `applyInsert`
+   * 复用正文自动保存/冲突/撤销。成功清草稿/会话/段落并收起；写入失败保留草稿/会话并 toast；
+   * 未就绪/空内容/单人口述/录音或 IME 中拒绝（ok=false + reason，无副作用）。
+   */
+  insertLayer(layer: 插入层): 按层插入结果
   /** 切换文档/切预览/卸载：取消录音与组合队列、取消在途校对、保留已入草稿、释放采集权。 */
   cancelForLifecycle(): void
   dispose(): void
@@ -1695,6 +1714,53 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     return false
   }
 
+  /**
+   * 031 T016：按层插入多模式会话。文本由当前会话生成（voice-insert-content），
+   * 成果仍走 `applyInsert`（RichtextView 既有 `改草稿` 自动保存/冲突/撤销）。
+   * 未就绪/空内容/单人口述/忙碌/IME 拒绝且无任何副作用（不清草稿、不 toast、不作废在途）。
+   */
+  function 执行按层插入(层: 插入层): 按层插入结果 {
+    if (层 !== "raw" && 层 !== "record") return { ok: false, reason: "未知插入层" }
+    if (采集忙碌阶段()) return { ok: false, reason: "录音中不能插入" }
+    if (输入法组合中() || 待定稿数() > 0) return { ok: false, reason: "输入法组合中不能插入" }
+    const 会话 = 读存储会话()
+    if (会话 === undefined) return { ok: false, reason: "没有可插入的语音会话" }
+    if (会话.mode === "dictation") return { ok: false, reason: "单人口述请使用普通插入" }
+    if (!层可插入(会话, 层)) {
+      return {
+        ok: false,
+        reason: 层 === "raw" ? "原始转写尚未就绪或为空" : "整理稿尚未就绪或为空",
+      }
+    }
+    const 文本 = 层 === "raw" ? 原始层插入文本(会话) : 整理层插入文本(会话)
+    if (文本 === "") {
+      return { ok: false, reason: 层 === "raw" ? "没有可插入的原始转写" : "没有可插入的整理稿" }
+    }
+
+    // 插入尝试作废在途校对/会话/整理回包：失败也不得让旧回包覆盖已保留状态。
+    作废在途校对()
+    作废会话任务()
+    作废记录任务()
+
+    let 成功 = false
+    try {
+      成功 = deps.applyInsert(文本)
+    } catch {
+      成功 = false
+    }
+    if (成功) {
+      丢弃会话运行态()
+      清全部派生状态()
+      store.clear(path)
+      写存储模式("dictation")
+      设本次录音模式(undefined)
+      return { ok: true }
+    }
+    收口在途会话(会话取消提示)
+    deps.toast("voice.error.insertFailed")
+    return { ok: false, reason: "插入失败" }
+  }
+
   function cancelForLifecycle() {
     生命周期清理("cancel")
   }
@@ -1716,6 +1782,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     canInsert,
     clear,
     insert,
+    insertLayer: 执行按层插入,
     cancelForLifecycle,
     dispose,
     mode: () => 当前模式(),
