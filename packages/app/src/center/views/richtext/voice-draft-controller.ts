@@ -5,20 +5,37 @@ import {
   type VoiceController,
   type VoiceControllerDeps,
 } from "@/voice/controller"
+import type { DiarizationApi } from "@/voice/diarization-api"
 import type { VoiceModelRef } from "@/voice/model-source"
 import type { ProofreadApi, ProofreadOutcome } from "@/voice/proofread-api"
+import type { StructureApi } from "@/voice/structure-api"
 import { 浏览器语音依赖, type VoiceRuntimeDeps } from "@/voice/support"
 import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
 import {
+  取会话代次,
   取校对代次,
+  取语音会话,
+  取语音段落状态,
+  取语音模式,
   取语音草稿,
+  推进会话代次,
   推进校对代次,
   清空语音草稿,
+  设语音会话,
+  设语音段落状态,
+  设语音模式,
   设语音草稿校对,
   设语音草稿文本,
   type VoiceDraft,
   type VoiceProofreadProgress,
 } from "./voice-draft-store"
+import type {
+  SpeakerClusterResult,
+  VoiceMode,
+  VoiceParagraphState,
+  VoiceSegmentRecord,
+  VoiceSessionDraft,
+} from "./voice-session-types"
 import {
   全文校对字数上限,
   分段并发上限,
@@ -61,6 +78,15 @@ export interface 文档语音草稿存储 {
   /** 按路径校对代次：共享 store 级，跨控制器实例（同路径分屏）共同失效旧回包。 */
   proofreadToken(path: string): number
   bumpProofreadToken(path: string): number
+  /** 031 可选扩展；旧替身不实现时回退到模块级 `voice-draft-store`。 */
+  getMode?(path: string): VoiceMode
+  setMode?(path: string, mode: VoiceMode): void
+  getSession?(path: string): VoiceSessionDraft | undefined
+  setSession?(path: string, session: VoiceSessionDraft | undefined): void
+  getParagraph?(path: string): VoiceParagraphState | undefined
+  setParagraph?(path: string, state: VoiceParagraphState | undefined): void
+  sessionToken?(path: string): number
+  bumpSessionToken?(path: string): number
 }
 
 const 默认草稿存储: 文档语音草稿存储 = {
@@ -70,6 +96,28 @@ const 默认草稿存储: 文档语音草稿存储 = {
   clear: 清空语音草稿,
   proofreadToken: 取校对代次,
   bumpProofreadToken: 推进校对代次,
+  getMode: 取语音模式,
+  setMode: 设语音模式,
+  getSession: 取语音会话,
+  setSession: 设语音会话,
+  getParagraph: 取语音段落状态,
+  setParagraph: 设语音段落状态,
+  sessionToken: 取会话代次,
+  bumpSessionToken: 推进会话代次,
+}
+
+/** 模式切换结果（FR-003）：拒绝时保持当前模式与草稿不变，`reason` 供 UI 提示。 */
+export type 模式切换原因 = "draft_pending" | "recording"
+export interface 模式切换结果 {
+  readonly ok: boolean
+  readonly mode: VoiceMode
+  readonly reason?: 模式切换原因
+}
+
+/** 会话任务令牌（FR-021）：停止后异步流水线按此校验；过期回包丢弃、不写回新状态。 */
+export interface 会话任务令牌 {
+  readonly token: number
+  readonly sessionId: string
 }
 
 export interface 文档语音控制器依赖 {
@@ -92,6 +140,18 @@ export interface 文档语音控制器依赖 {
   }
   /** 可选草稿存储替身；默认读写 `voice-draft-store`。 */
   store?: 文档语音草稿存储
+  /** 031 可选：固定模式覆盖；不传时读取 store 按路径模式（默认 dictation）。 */
+  mode?: VoiceMode
+  /** 031 可选：仅 dialogue/interrogation 开始录音时取用的会话 ID 来源；不传/空值自动生成。 */
+  sessionId?: () => string | undefined
+  /** 031 可选：说话人分离会话查询客户端（T013 使用）。 */
+  diarizationApi?: DiarizationApi
+  /** 031 可选：段落排版/整理客户端（T012/T015 使用）。 */
+  structureApi?: StructureApi
+  /** 031 可选：说话人聚类纯函数（T013 使用；默认 `聚类说话人`）。 */
+  cluster?: (segments: readonly VoiceSegmentRecord[], presetSpeakers: number) => SpeakerClusterResult
+  /** 031 可选：会话草稿变化回调（T011/T013 视图/面板消费）。 */
+  onSessionChange?: (session: VoiceSessionDraft | undefined) => void
 }
 
 export interface 文档语音控制器 {
@@ -106,6 +166,7 @@ export interface 文档语音控制器 {
   /**
    * 文本框人工编辑：写 store。全文单次校对 / 已完成状态 ⇒ 归位 idle；
    * 长文本分段校对进行中 ⇒ 保留其它段的校对，被改段旧回包按内容匹配自动丢弃。
+   * 031：双人/审讯录音阶段只读，直接忽略（不静默覆盖转写）。
    */
   userEditedText(text: string): void
   /** 输入法组合态：true 暂存 final，false 按序 flush。 */
@@ -128,6 +189,48 @@ export interface 文档语音控制器 {
   /** 切换文档/切预览/卸载：取消录音与组合队列、取消在途校对、保留已入草稿、释放采集权。 */
   cancelForLifecycle(): void
   dispose(): void
+  /** 031：当前语音模式（默认 dictation；读取 store 时响应式）。 */
+  mode(): VoiceMode
+  /**
+   * 031：切换模式（FR-003）。存在未插入草稿时拒绝并保持当前模式（reason=draft_pending）；
+   * 采集忙碌时拒绝（reason=recording）；成功仅影响下一次录音/停止流程。
+   */
+  setMode(mode: VoiceMode): 模式切换结果
+  /** 031：双人/审讯采集阶段转写文本框只读守卫（FR-023）；单人口述恒 false。 */
+  transcriptReadOnly(): boolean
+  /** 031：当前录音的活动会话 ID（开始录音生成；停止即清）；未录音/单人口述为 undefined。 */
+  sessionId(): string | undefined
+  /** 031：当前路径会话草稿（响应式，读 store）。 */
+  session(): VoiceSessionDraft | undefined
+  /** 031：当前路径段落排版状态（响应式，读 store）。 */
+  paragraphState(): VoiceParagraphState | undefined
+  /**
+   * 031：取得会话任务令牌（停止后流水线入口）。多模式且存在刚结束/进行中的会话 ID 时
+   * 递增代次并返回 `{token, sessionId}`；单人口述/无会话 ID 返回 undefined。
+   */
+  beginSessionTask(): 会话任务令牌 | undefined
+  /** 031：令牌是否仍有效（路径会话代次未变、会话 ID 未换、模式未变回 dictation）。 */
+  isSessionTaskCurrent(token: 会话任务令牌 | undefined): boolean
+  /**
+   * 031：仅在令牌有效时写入会话草稿并触发 `onSessionChange`；过期回包丢弃并返回 false。
+   * 有效时可用同一令牌多次提交阶段更新（separating → proofreading → ready）。
+   */
+  commitSession(token: 会话任务令牌, session: VoiceSessionDraft | undefined): boolean
+}
+
+let 会话ID序号 = 0
+
+/** 031 生成唯一非空会话 ID（UUID 优先；宿主无 crypto 时回退本地唯一串）。 */
+export function 生成会话ID(): string {
+  const 全局 = globalThis as { crypto?: { randomUUID?: () => string } }
+  try {
+    const id = 全局.crypto?.randomUUID?.()
+    if (typeof id === "string" && id !== "") return id
+  } catch {
+    // 宿主 crypto 不可用时回退。
+  }
+  会话ID序号++
+  return `voice-session-${Date.now().toString(36)}-${会话ID序号.toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
 
 export function 创建文档语音控制器(deps: 文档语音控制器依赖): 文档语音控制器 {
@@ -137,6 +240,145 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
 
   const [状态, 写状态] = createSignal<VoiceState>({ phase: "idle" })
   const [预览, 写预览] = createSignal({ stable: "", volatile: "" })
+
+  // 031：模式与会话基础状态。
+  // - 模式：deps.mode 覆盖优先；否则读 store 按路径模式（默认 dictation）。setMode 成功时
+  //   写 store，并在 deps.mode 存在时写本地覆盖，保证同一实例立即读到新模式。
+  // - 会话 ID：活动 ID 仅在多模式录音会话存在；停止按钮（recording→finalizing）即清活动 ID，
+  //   并把 ID 转入 `待处理会话ID` 供停止后流水线通过 `beginSessionTask()` 取用。
+  // - 本次录音模式：录音开始时的模式快照；录音中即使清空草稿导致 store 模式归位默认，
+  //   只读守卫与停止分支仍按本次录音模式判定。
+  const [本地模式, 设本地模式] = createSignal<VoiceMode | undefined>(undefined)
+  const [活动会话ID, 设活动会话ID] = createSignal<string | undefined>(undefined)
+  const [本次录音模式, 设本次录音模式] = createSignal<VoiceMode | undefined>(undefined)
+  let 待处理会话ID: string | undefined
+
+  const 读存储模式 = (): VoiceMode => (store.getMode ? store.getMode(path) : 取语音模式(path))
+  const 写存储模式 = (mode: VoiceMode): void => {
+    if (store.setMode) store.setMode(path, mode)
+    else 设语音模式(path, mode)
+  }
+  const 读存储会话 = (): VoiceSessionDraft | undefined =>
+    store.getSession ? store.getSession(path) : 取语音会话(path)
+  const 写存储会话 = (session: VoiceSessionDraft | undefined): void => {
+    if (store.setSession) store.setSession(path, session)
+    else 设语音会话(path, session)
+  }
+  const 读存储段落 = (): VoiceParagraphState | undefined =>
+    store.getParagraph ? store.getParagraph(path) : 取语音段落状态(path)
+  const 写存储段落 = (state: VoiceParagraphState | undefined): void => {
+    if (store.setParagraph) store.setParagraph(path, state)
+    else 设语音段落状态(path, state)
+  }
+  const 读会话代次 = (): number => (store.sessionToken ? store.sessionToken(path) : 取会话代次(path))
+  const 推进存储会话代次 = (): number =>
+    store.bumpSessionToken ? store.bumpSessionToken(path) : 推进会话代次(path)
+
+  const 当前模式 = (): VoiceMode => 本地模式() ?? deps.mode ?? 读存储模式()
+
+  function 存在未插入草稿(): boolean {
+    if (读存储会话() !== undefined) return true
+    const 草稿 = store.get(path)
+    return 草稿 !== undefined && (草稿.text !== "" || 草稿.session !== undefined)
+  }
+
+  function 通知会话(session: VoiceSessionDraft | undefined): void {
+    deps.onSessionChange?.(session)
+  }
+
+  /** 清除会话/段落派生状态（文本/校对/模式不动）；曾存在会话时通知 UI。 */
+  function 清全部派生状态(): void {
+    const 曾有会话 = 读存储会话() !== undefined
+    写存储会话(undefined)
+    if (读存储段落() !== undefined) 写存储段落(undefined)
+    if (曾有会话) 通知会话(undefined)
+  }
+
+  function 作废会话任务(): void {
+    推进存储会话代次()
+  }
+
+  function 清会话运行态(): void {
+    设活动会话ID(undefined)
+    待处理会话ID = undefined
+  }
+
+  function 丢弃会话运行态(): void {
+    清会话运行态()
+    作废会话任务()
+  }
+
+  /** 停止录音（recording→finalizing）：活动会话 ID 转入待处理，并作废在途任务。 */
+  function 停止时会话清理(): void {
+    const id = 活动会话ID()
+    if (id !== undefined) {
+      待处理会话ID = id
+      设活动会话ID(undefined)
+    }
+    作废会话任务()
+  }
+
+  function 会话流程ID(): string | undefined {
+    return 活动会话ID() ?? 待处理会话ID
+  }
+
+  /** 开始新录音：清理上一轮派生状态/任务，按当前模式持久化选择并生成新会话 ID。 */
+  function 开始新会话(): void {
+    清全部派生状态()
+    清会话运行态()
+    作废会话任务()
+    const mode = 当前模式()
+    设本次录音模式(mode)
+    if (!存在未插入草稿() && 读存储模式() !== mode) 写存储模式(mode)
+    if (mode === "dictation") return
+    let 外部ID: string | undefined
+    try {
+      const 值 = deps.sessionId?.()
+      外部ID = typeof 值 === "string" && 值.trim() !== "" ? 值 : undefined
+    } catch {
+      外部ID = undefined
+    }
+    设活动会话ID(外部ID ?? 生成会话ID())
+  }
+
+  function 设置模式(next: VoiceMode): 模式切换结果 {
+    const 当前 = 当前模式()
+    if (next === 当前) return { ok: true, mode: 当前 }
+    if (采集忙碌阶段()) return { ok: false, mode: 当前, reason: "recording" }
+    if (存在未插入草稿()) return { ok: false, mode: 当前, reason: "draft_pending" }
+    丢弃会话运行态()
+    清全部派生状态()
+    写存储模式(next)
+    if (deps.mode !== undefined) 设本地模式(next)
+    return { ok: true, mode: next }
+  }
+
+  function 转写只读(): boolean {
+    const mode = 本次录音模式() ?? 当前模式()
+    return mode !== "dictation" && 采集忙碌阶段()
+  }
+
+  function 开始会话任务(): 会话任务令牌 | undefined {
+    if (当前模式() === "dictation") return undefined
+    const sessionId = 会话流程ID()
+    if (sessionId === undefined || sessionId.trim() === "") return undefined
+    const token = 推进存储会话代次()
+    return { token, sessionId }
+  }
+
+  function 会话任务仍有效(token: 会话任务令牌 | undefined): boolean {
+    if (token === undefined) return false
+    if (当前模式() === "dictation") return false
+    if (读会话代次() !== token.token) return false
+    return 会话流程ID() === token.sessionId
+  }
+
+  function 提交会话(token: 会话任务令牌, session: VoiceSessionDraft | undefined): boolean {
+    if (!会话任务仍有效(token)) return false
+    写存储会话(session)
+    通知会话(session)
+    return true
+  }
 
   // IME 组合与待定稿队列：两者都会让「插入」暂不可用（FR-015 / 复审修复），因此做成信号
   // 让面板能及时禁用按钮；非组合态下行为与之前一致。
@@ -413,16 +655,33 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       coordinator.release(ownerId)
       清空预览()
     }
+    if (前一相位 === "recording" && next.phase === "finalizing") {
+      // 停止按钮：活动会话 ID 立即清掉，并作废在途会话任务；ID 转入待处理供停止后流水线。
+      停止时会话清理()
+    }
     if (next.phase === "error") {
       suppressProofread = true
       needProofread = false
+      设本次录音模式(undefined)
+      丢弃会话运行态()
+      清全部派生状态()
     }
     if (前一相位 === "finalizing" && next.phase === "idle" && next.error === undefined && !suppressProofread) {
-      if (待定稿数() > 0) {
-        needProofread = true
+      const 录音模式 = 本次录音模式() ?? 当前模式()
+      if (录音模式 === "dictation") {
+        if (待定稿数() > 0) {
+          needProofread = true
+        } else {
+          安排校对()
+        }
       } else {
-        安排校对()
+        // 双人/审讯：不自动触发单人口述校对；停止后的会话流水线（T013）在此挂接：
+        // `const 任务 = beginSessionTask()`（令牌携带刚结束的 sessionId）→ diarizationApi →
+        // cluster → 轮次校对 → commitSession；任何过期回包由令牌丢弃。
+        needProofread = false
+        停止时会话清理()
       }
+      设本次录音模式(undefined)
     }
   }
 
@@ -435,6 +694,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     suppressProofread = true
     needProofread = false
     store.bumpProofreadToken(path)
+    设本次录音模式(undefined)
+    丢弃会话运行态()
+    清全部派生状态()
     coordinator.release(ownerId)
     清空预览()
     取消在途校对()
@@ -470,6 +732,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     suppressProofread = true
     needProofread = false
     store.bumpProofreadToken(path)
+    设本次录音模式(undefined)
+    // 031：取消在途会话任务并清会话 ID；已完成的草稿/会话数据按既有规则保留。
+    丢弃会话运行态()
     设待定稿([])
     // 生命周期即取消本次组合会话（面板收起/控制器换文档）；复用注入控制器时若仍留着组合态，
     // 后续 final 会被挂进已被清空的待定稿队列，直到一次永不到来的 compositionend。
@@ -489,6 +754,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     onPreview,
     onError,
     onStateChange,
+    // 031：仅多模式录音提供活动 sessionId；单人口述/停止后返回 undefined ⇒ URL 逐字不变。
+    diarizationSessionId: () => 活动会话ID(),
   })
 
   const 初始 = 语音控制器.state()
@@ -518,6 +785,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     suppressProofread = false
     needProofread = false
     清空预览()
+    开始新会话()
     语音控制器.toggle()
   }
 
@@ -527,6 +795,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     suppressProofread = true
     needProofread = false
     store.bumpProofreadToken(path)
+    设本次录音模式(undefined)
+    丢弃会话运行态()
+    清全部派生状态()
     设待定稿([])
     语音控制器.cancel()
     coordinator.release(ownerId)
@@ -535,6 +806,10 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   function userEditedText(text: string) {
+    // 031 FR-023：双人/审讯录音（含定稿）期间转写只读，忽略人工编辑，不静默覆盖实时转写。
+    if (转写只读()) return
+    // 人工编辑使在途/待处理的会话任务回包作废，不得覆盖用户编辑。
+    丢弃会话运行态()
     if (分段任务) {
       // 长文本分段校对中：编辑不清空整个任务，未改动的段仍可落地；被改段由 定位分段 丢弃。
       if (text.trim() === "") {
@@ -571,8 +846,14 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     分段任务 = undefined
     needProofread = false
     store.bumpProofreadToken(path)
+    // 031：清会话/段落派生状态与任务；录音中仍保留本次录音模式用于只读守卫与停止分支。
+    丢弃会话运行态()
+    清全部派生状态()
     store.clear(path)
+    设本地模式(undefined)
+    写存储模式("dictation")
     设待定稿([])
+    if (!采集忙碌阶段()) 设本次录音模式(undefined)
   }
 
   function 采集忙碌阶段(): boolean {
@@ -608,6 +889,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     // 作废在途 / 已排队的校对（代次++ + checking→idle；已完成状态保留）：
     // 无论插入成功或失败，旧回包都不得再改草稿；失败时也不会在插入后突然开始校对。
     作废在途校对()
+    // 031：插入尝试使在途会话任务作废；成功则连会话/段落状态一起清掉。
+    作废会话任务()
 
     let 成功 = false
     try {
@@ -616,7 +899,12 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       成功 = false
     }
     if (成功) {
+      丢弃会话运行态()
+      清全部派生状态()
       store.clear(path)
+      设本地模式(undefined)
+      写存储模式("dictation")
+      设本次录音模式(undefined)
       return true
     }
     deps.toast("voice.error.insertFailed")
@@ -646,5 +934,14 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     insert,
     cancelForLifecycle,
     dispose,
+    mode: () => 当前模式(),
+    setMode: 设置模式,
+    transcriptReadOnly: 转写只读,
+    sessionId: () => 活动会话ID(),
+    session: () => 读存储会话(),
+    paragraphState: () => 读存储段落(),
+    beginSessionTask: 开始会话任务,
+    isSessionTaskCurrent: 会话任务仍有效,
+    commitSession: 提交会话,
   }
 }

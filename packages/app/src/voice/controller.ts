@@ -86,6 +86,12 @@ export interface VoiceControllerDeps {
    * 既有调用方不传即零行为变化；错误路径仍只通过 `onError` 提示一次。
    */
   onStateChange?: (state: VoiceState) => void
+  /**
+   * 新增（031 T010 / 契约 §3.3）：仅多模式录音提供；返回非空 sessionId 时
+   * WS URL 追加 `&diarizationSession=<encodeURIComponent(id)>`，返回 undefined/空串
+   * 或不传时 URL 与现状逐字一致（单人口述/右栏不传）。
+   */
+  diarizationSessionId?: () => string | undefined
 }
 
 export interface VoiceController {
@@ -115,7 +121,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** 同源 WS 地址：协议随页面走（http → ws、https → wss），`?model=` 必填。 */
-function buildWsUrl(): string {
+function buildWsUrl(sessionId?: string): string {
   // 非 http(s) 的 location（SSR / happy-dom 的 about:blank / file:）不能作为同源基址；
   // 真实页面永远有 http(s) href，这里只给测试与宿主兜底，不改变线上路径。
   let base: URL
@@ -128,7 +134,10 @@ function buildWsUrl(): string {
   const url = new URL(VOICE_WS_PATH, base)
   url.protocol = base.protocol === "https:" ? "wss:" : "ws:"
   url.searchParams.set("model", VOICE_MODEL)
-  return url.toString()
+  const 基础 = url.toString()
+  if (sessionId === undefined || sessionId === "") return 基础
+  // 契约 §3.3 指定 encodeURIComponent（区别于 URLSearchParams 把空格编码成 `+`）。
+  return `${基础}&diarizationSession=${encodeURIComponent(sessionId)}`
 }
 
 /** 失败落点：`error` 是终止态（需用户 dismiss）；`idle` 是工具条恢复、允许重试的收尾。 */
@@ -497,7 +506,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
     let socket: WebSocket
     try {
-      socket = deps.createWebSocket(buildWsUrl())
+      const 会话ID = (() => {
+        try {
+          const 值 = deps.diarizationSessionId?.()
+          return typeof 值 === "string" && 值 !== "" ? 值 : undefined
+        } catch {
+          return undefined
+        }
+      })()
+      socket = deps.createWebSocket(buildWsUrl(会话ID))
     } catch (error) {
       // 原生 WebSocket 拿不到握手 HTTP 状态；注入工厂若把 429 透出来则按限流（可重试）。
       if (httpStatusOf(error) === 429) fail(VOICE_ERROR.rateLimited, "idle")

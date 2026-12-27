@@ -241,6 +241,8 @@ interface 建立选项 {
   wsThrow?: unknown
   /** 注入 `onStateChange`（T002 共享层适配）；不传时保持既有调用方形态。 */
   onStateChange?: (state: VoiceState) => void
+  /** 031：多模式会话 ID getter；不传/返回 undefined 时 WS URL 保持逐字不变。 */
+  diarizationSessionId?: () => string | undefined
 }
 
 /** 组装一套全部注入的控制器与可观测假件。 */
@@ -290,6 +292,9 @@ function 建立(选项: 建立选项 = {}) {
     onError: (key) => 调用.onError.push(key),
     now: 选项.now,
     ...(选项.document === undefined ? {} : { document: 选项.document }),
+    ...(选项.diarizationSessionId === undefined
+      ? {}
+      : { diarizationSessionId: 选项.diarizationSessionId }),
     ...(选项.onStateChange === undefined
       ? {}
       : {
@@ -1397,5 +1402,72 @@ describe("T002 onStateChange（共享层适配）", () => {
     f.ws().下行({ type: "session.closed" })
     expect(f.controller.state()).toEqual({ phase: "idle" })
     expect(f.调用.stateChanges).toEqual([])
+  })
+})
+
+describe("031 多模式 diarizationSession query [FR-013][FR-030]", () => {
+  function 期望无会话URL(): string {
+    let 基: URL
+    try {
+      基 = new URL(typeof globalThis.location?.href === "string" ? globalThis.location.href : "")
+      if (基.protocol !== "http:" && 基.protocol !== "https:") 基 = new URL("http://localhost/")
+    } catch {
+      基 = new URL("http://localhost/")
+    }
+    const 协议 = 基.protocol === "https:" ? "wss:" : "ws:"
+    return `${协议}//${基.host}/stt/ws/transcribe?model=paraformer-zh-streaming`
+  }
+
+  test("[FR-030] 未传 diarizationSessionId：WS URL 与现状逐字一致（无新增 query）", async () => {
+    const f = 建立()
+    f.controller.toggle()
+    await 排空()
+    expect(f.ws().url).toBe(期望无会话URL())
+    expect(new URL(f.ws().url).search).toBe("?model=paraformer-zh-streaming")
+    expect(new URL(f.ws().url).searchParams.has("diarizationSession")).toBe(false)
+  })
+
+  test("[FR-030] diarizationSessionId 返回 undefined 或空串：不追加 query", async () => {
+    for (const 值 of [() => undefined, () => ""] as const) {
+      const f = 建立({ diarizationSessionId: 值 })
+      f.controller.toggle()
+      await 排空()
+      expect(f.ws().url).toBe(期望无会话URL())
+      expect(new URL(f.ws().url).searchParams.has("diarizationSession")).toBe(false)
+    }
+  })
+
+  test("[FR-013] 非空会话 ID 追加 &diarizationSession=<encodeURIComponent(id)>，状态机语义不变", async () => {
+    const id = "会话 a/b?c=d&e"
+    const f = 建立({ diarizationSessionId: () => id })
+    await 到录音(f)
+
+    const url = new URL(f.ws().url)
+    expect(url.pathname).toBe("/stt/ws/transcribe")
+    expect(url.searchParams.get("model")).toBe("paraformer-zh-streaming")
+    expect(url.searchParams.get("diarizationSession")).toBe(id)
+    expect(f.ws().url).toBe(`${期望无会话URL()}&diarizationSession=${encodeURIComponent(id)}`)
+    expect(f.ws().url).toContain("%20")
+    expect(f.ws().url).not.toContain("+")
+
+    // 定稿/取消语义不受影响。
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("finalizing")
+    f.ws().下行({ type: "session.closed" })
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.controller.elapsedMs()).toBe(0)
+    expect(f.controller.droppedFrames()).toBe(0)
+  })
+
+  test("[FR-013] 每次建连读取当前 getter 值（换会话后 URL 随之变化）", async () => {
+    let sid: string | undefined = "会话一"
+    const f = 建立({ diarizationSessionId: () => sid })
+    await 到录音(f)
+    expect(new URL(f.ws().url).searchParams.get("diarizationSession")).toBe("会话一")
+
+    f.controller.cancel()
+    sid = "会话二"
+    await 到录音(f)
+    expect(new URL(f.ws().url).searchParams.get("diarizationSession")).toBe("会话二")
   })
 })
