@@ -159,6 +159,21 @@ if (compose) {
       COMPOSE,
       "models.sha256 只读挂载",
     )
+    expect(
+      /\.\/stt\/2pass:\/app\/2pass:ro/.test(stt),
+      COMPOSE,
+      "[FR-013] 2pass 启动层代码与配置只读挂载到 /app/2pass（不派生新镜像）",
+    )
+    expect(
+      /STT__LIMITS__MAX_SESSION_SECONDS:\s*"10800"/.test(stt),
+      COMPOSE,
+      "[FR-024] STT__LIMITS__MAX_SESSION_SECONDS=\"10800\"（≥2h 长会话）",
+    )
+    expect(
+      /MODELSCOPE_CACHE:\s*"\/app\/models"/.test(stt),
+      COMPOSE,
+      "MODELSCOPE_CACHE 指向 /app/models（2pass 模型缓存根）",
+    )
   }
   expect(/^ {2}nginx:\s*$/m.test(compose), COMPOSE, "存在 nginx 段")
   expect(
@@ -195,7 +210,7 @@ if (sttYaml) {
     ["backends.funasr.options.chunk_size", "[0, 10, 5]"],
     ["models.paraformer-zh-streaming", "funasr"],
     ["limits.max_sessions", "24"],
-    ["limits.max_session_seconds", "300"],
+    ["limits.max_session_seconds", "10800"],
     ["limits.audio_queue_chunks", "64"],
     ["limits.audio_overflow_policy", "drop_oldest"],
   ]
@@ -226,6 +241,45 @@ if (sttYaml) {
     !/^\s*auth\s*:/m.test(sttYaml),
     STT_YAML,
     "不硬编码 auth.tokens（token 只经 secret/env 注入）",
+  )
+}
+
+// ─────────────── 2b. 2pass 启动层与 cam++ / 长会话配置（031） ───────────────
+const TWOPASS_DIR = "deploy/voice/stt/2pass"
+const TWOPASS_FILES = [
+  `${TWOPASS_DIR}/stt_2pass.py`,
+  `${TWOPASS_DIR}/diarization.py`,
+  `${TWOPASS_DIR}/zh_numbers.py`,
+  `${TWOPASS_DIR}/configs/2pass.yaml`,
+]
+for (const rel of TWOPASS_FILES) read(rel)
+const twopassLaunch = read(`${TWOPASS_DIR}/stt_2pass.py`)
+if (twopassLaunch) {
+  expect(
+    /DiarizationMiddleware/.test(twopassLaunch),
+    `${TWOPASS_DIR}/stt_2pass.py`,
+    "入口用 DiarizationMiddleware 包装 ASGI 应用",
+  )
+}
+const TWOPASS_YAML = `${TWOPASS_DIR}/configs/2pass.yaml`
+const twopassYaml = read(TWOPASS_YAML)
+if (twopassYaml) {
+  const values = yamlScalars(twopassYaml)
+  expect(
+    values.get("backends.funasr.type") === "funasr-2pass",
+    TWOPASS_YAML,
+    "backends.funasr.type = funasr-2pass",
+  )
+  expect(
+    values.get("backends.funasr.options.spk_model") === "cam++",
+    TWOPASS_YAML,
+    "[FR-013] backends.funasr.options.spk_model = cam++（说话人 embedding）",
+  )
+  const limit = Number(values.get("limits.max_session_seconds") ?? NaN)
+  expect(
+    limit >= 10800,
+    TWOPASS_YAML,
+    `[FR-024] limits.max_session_seconds ≥ 10800（实得 ${values.get("limits.max_session_seconds") ?? "缺失"}；契约 ≥7200）`,
   )
 }
 
@@ -379,6 +433,13 @@ if (modelsExample) {
     "样例含 FunASR 模型相对路径",
   )
   expect(modelsExample.includes("silero_vad.onnx"), MODELS_EXAMPLE, "样例含 silero_vad.onnx")
+  expect(
+    modelsExample.includes(
+      "models/iic/speech_campplus_sv_zh-cn_16k-common/campplus_cn_common.bin",
+    ),
+    MODELS_EXAMPLE,
+    "[FR-013] 样例含 cam++ 模型相对路径（speech_campplus_sv_zh-cn_16k-common/campplus_cn_common.bin）",
+  )
 }
 
 // ─────────────────────── 5. 两个 entrypoint（LF + sh -n） ───────────────────────
@@ -394,9 +455,17 @@ for (const rel of SCRIPTS) {
     expect(/export STT__AUTH__TOKENS=/.test(text), rel, "导出 STT__AUTH__TOKENS")
     expect(/\/app\/models\.sha256/.test(text), rel, "启动前逐文件校验 models.sha256")
     expect(
-      /exec stt-server --config \/app\/configs\/openhive\.yaml --host 0\.0\.0\.0/.test(text),
+      /exec python3 \/app\/2pass\/stt_2pass\.py --config \/app\/2pass\/configs\/2pass\.yaml --host 0\.0\.0\.0/.test(
+        text,
+      ),
       rel,
-      "exec stt-server（openhive.yaml + 0.0.0.0）",
+      "[FR-013] 模型校验后 exec 2pass 启动层（/app/2pass/stt_2pass.py + 2pass.yaml + 0.0.0.0）",
+    )
+    expect(
+      /if\s+spk_model\b/.test(text) &&
+        /speech_campplus_sv_zh-cn_16k-common\/campplus_cn_common\.bin/.test(text),
+      rel,
+      "[FR-013] 配置了 spk_model 时额外校验 cam++ 模型（speech_campplus_sv_zh-cn_16k-common）",
     )
   } else {
     expect(/export STT_INTERNAL_TOKEN="\$TOKEN"/.test(text), rel, "导出 STT_INTERNAL_TOKEN 供 envsubst 渲染")
@@ -592,6 +661,17 @@ if (modelsMd) {
   expect(/许可|license/i.test(modelsMd), MODELS_MD, "记录来源/许可")
   expect(modelsMd.includes("paraformer-zh-streaming"), MODELS_MD, "记录 FunASR 模型 paraformer-zh-streaming")
   expect(modelsMd.includes("silero"), MODELS_MD, "记录 silero_vad")
+  expect(
+    /cam\+\+/.test(modelsMd) && modelsMd.includes("speech_campplus_sv_zh-cn_16k-common"),
+    MODELS_MD,
+    "[FR-013] 记录 cam++ 说话人模型 speech_campplus_sv_zh-cn_16k-common",
+  )
+  expect(
+    modelsMd.includes("campplus_cn_common.bin") &&
+      modelsMd.includes("models/iic/speech_campplus_sv_zh-cn_16k-common/"),
+    MODELS_MD,
+    "[FR-013] 记录 cam++ 模型文件路径示例（MODELSCOPE_CACHE/models/iic/...）",
+  )
 }
 
 const README_MD = "deploy/voice/README.md"
@@ -607,6 +687,13 @@ if (readmeMd) {
   expect(readmeMd.includes("MODELS.md"), README_MD, "引用 MODELS.md")
   expect(readmeMd.includes("目标机"), README_MD, "运行期项写明「目标机执行」")
   expect(readmeMd.includes("未跑"), README_MD, "本机跑不了的项如实标注「未跑」")
+  expect(
+    readmeMd.includes("stt_2pass.py") || readmeMd.includes("stt/2pass"),
+    README_MD,
+    "[FR-013] 记录 2pass 启动层入口与挂载路径",
+  )
+  expect(readmeMd.includes("cam++"), README_MD, "[FR-013] 记录 cam++ 说话人模型与长会话验收")
+  expect(readmeMd.includes("10800"), README_MD, "[FR-024] 记录长会话上限 10800（≥2h 验收）")
 }
 
 // ─────────────────────────── 汇总 ───────────────────────────

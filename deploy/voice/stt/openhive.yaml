@@ -1,3 +1,7 @@
+# 参考配置（025/030 静态断言保留）；当前容器入口执行仓库 2pass 启动层，
+# 运行时配置以 deploy/voice/stt/2pass/configs/2pass.yaml 为准（含 spk_model: cam++）。
+# 长会话上限与 2pass 同步为 10800（≥2 小时验收）。
+
 vad:
   kind: silero
   model_path: /app/models/silero_vad.onnx
@@ -25,6 +29,6 @@ models:
 
 limits:
   max_sessions: 24
-  max_session_seconds: 300
+  max_session_seconds: 10800
   audio_queue_chunks: 64
   audio_overflow_policy: drop_oldest

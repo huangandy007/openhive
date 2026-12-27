@@ -11,19 +11,30 @@
 |---|---|---|---|
 | `paraformer-zh-streaming`（FunASR） | 中文流式 ASR | FunASR 仓库 <https://github.com/modelscope/FunASR>，模型页见 ModelScope 的 `paraformer-zh-streaming` 条目 | 以 FunASR 仓库 `LICENSE` 与 ModelScope 模型页声明为准；部署前由资产管理员留档确认 |
 | `silero_vad.onnx`（Silero VAD） | 语音活动检测（断句） | <https://github.com/snakers4/silero-vad> | MIT（以仓库 `LICENSE` 为准） |
+| `speech_campplus_sv_zh-cn_16k-common`（cam++） | 说话人 embedding（192 维，CPU 懒加载；仅带 `diarizationSession` 的会话） | ModelScope <https://www.modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common>（CAM++ / 3D-Speaker，约 27MB） | Apache License 2.0（模型页声明，部署前由资产管理员留档确认） |
 | stt-server 运行时（非模型） | WebSocket / 推理服务 | <https://github.com/victoryangzhijie/stt-server>，固定 commit `9bd5e41c` | 以上游仓库 `LICENSE` 为准；本 feature 不派生镜像 |
 
 目录约定（容器内 `/app/models`，对应仓库旁 `deploy/voice/models/`，不入 git）：
 
 ```text
 models/
-├── silero_vad.onnx
-└── funasr/
-    └── paraformer-zh-streaming/
-        ├── model.pt
-        ├── config.yaml
-        └── tokens.json
+├── silero_vad.onnx                       # 025/030 参考配置（openhive.yaml）
+├── funasr/
+│   └── paraformer-zh-streaming/          # 025/030 参考配置
+│       ├── model.pt
+│       ├── config.yaml
+│       └── tokens.json
+└── models/iic/                           # ModelScope 缓存布局（MODELSCOPE_CACHE=/app/models）
+    ├── speech_campplus_sv_zh-cn_16k-common/
+    │   ├── campplus_cn_common.bin        # cam++ 权重（约 27MB）
+    │   └── config.yaml
+    └── ...                               # paraformer-zh-streaming / paraformer-zh / fsmn-vad / ct-punc
 ```
+
+2pass 启动层（`deploy/voice/stt/2pass/configs/2pass.yaml`）按模型名从
+`MODELSCOPE_CACHE/models/iic/<模型名>/` 解析：`paraformer-zh-streaming`、`paraformer-zh`、
+`fsmn-vad`、`ct-punc` 与 `cam++`（`speech_campplus_sv_zh-cn_16k-common`，路径示例见
+`models.sha256.example`）。cam++ 为 CPU 模型，无 GPU 依赖；模型文件不进 git。
 
 ## 2. 校验（唯一哈希源）
 
@@ -35,6 +46,10 @@ models/
 
 - `models.sha256` 是 `sha256sum` 文本格式：每行 `<哈希><两个空格><相对 /app/models 的路径>`。
 - 容器入口 `entrypoint.sh` 启动前逐文件校验；不一致或缺失 ⇒ 退出非 0（容器 restart loop 是期望信号）。
+- 当 `2pass.yaml` 配置了 `spk_model: cam++` 时，入口额外要求 cam++ 权重
+  （`models/iic/speech_campplus_sv_zh-cn_16k-common/campplus_cn_common.bin`）已列入
+  `models.sha256` 且校验通过；未配置/置空则不要求（说话人通道关闭，转写照常）。
+  校验通过后入口 exec 仓库 `deploy/voice/stt/2pass/stt_2pass.py`。
 - 仓库只提交 `models.sha256.example`（格式样例，占位值不是真实哈希）。
 - 模型升级 ⇒ 重新生成 `models.sha256`；`MODELS.md` 仍只引用文件名，不写哈希。
 

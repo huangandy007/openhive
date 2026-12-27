@@ -7,6 +7,7 @@ services:
     volumes:
       - ./entrypoint.sh:/app/entrypoint.sh:ro
       - ./stt/openhive.yaml:/app/configs/openhive.yaml:ro
+      - ./stt/2pass:/app/2pass:ro
       - ./models:/app/models:ro
       - ./models.sha256:/app/models.sha256:ro
     secrets: [stt_internal_token]
@@ -15,7 +16,9 @@ services:
       MKL_NUM_THREADS: "1"
       STT__SERVER__PORT: "8000"
       STT__LIMITS__MAX_SESSIONS: "24"
-      STT__LIMITS__MAX_SESSION_SECONDS: "300"
+      STT__LIMITS__MAX_SESSION_SECONDS: "10800"
+      PYTHONUTF8: "1"
+      MODELSCOPE_CACHE: "/app/models"
     healthcheck:
       test: ["CMD", "python3", "-c",
              "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).getcode()==200 else 1)"]

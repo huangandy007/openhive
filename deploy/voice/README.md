@@ -17,13 +17,13 @@
 
 | 文件 | 作用 | 运行位置 |
 |---|---|---|
-| `docker-compose.yaml` | stt-server（无宿主端口）+ nginx（80/443） | 目标机 |
-| `entrypoint.sh` | stt-server 入口：token 非空 + `models.sha256` 逐文件校验 | 容器内 |
+| `docker-compose.yaml` | stt-server（无宿主端口）+ nginx（80/443）；挂载 2pass 启动层 | 目标机 |
+| `entrypoint.sh` | stt-server 入口：token 非空 + `models.sha256` 逐文件校验（配置 `spk_model` 时额外校验 cam++）→ exec 2pass 启动层 | 容器内 |
 | `nginx/entrypoint.sh` | 包装 entrypoint：先导出 `STT_INTERNAL_TOKEN` 再 exec 官方入口 | 容器内 |
 | `nginx/templates/voice.conf.template` | 同源前门：Origin → 限流 → auth_request → WS 升级 | 容器内 |
-| `stt/openhive.yaml` | VAD / endpointing / stabilizer / limits | 容器内 |
-| `stt/2pass/` | 自定义两遍 STT 启动层（`stt_2pass.py` / `zh_numbers.py` / `configs/2pass.yaml`）与最小 Python 回归 | 本机 / 容器内 |
-| `models.sha256.example` | 哈希清单格式样例（真实文件目标机生成） | 目标机 |
+| `stt/openhive.yaml` | 参考配置（025/030 静态断言保留；长会话已同步 10800；运行时以 `stt/2pass/configs/2pass.yaml` 为准） | 容器内 |
+| `stt/2pass/` | 自定义两遍 STT 启动层（`stt_2pass.py` / `diarization.py` / `zh_numbers.py` / `configs/2pass.yaml`）与 Python 回归；含 cam++ 说话人分离 | 本机 / 容器内 |
+| `models.sha256.example` | 哈希清单格式样例（含 cam++ 相对路径；真实文件目标机生成） | 目标机 |
 | `assert-assets.ts` | 全部部署资产的静态断言（本机可跑） | 本机 / CI |
 | `check.sh` | 11 项状态码矩阵（契约 §6） | **目标机** |
 | `smoke.ts` | 5–10 路合成音频冒烟 | **目标机** |
@@ -34,6 +34,20 @@
 
 自定义两遍 STT 启动层的唯一源在仓库 `deploy/voice/stt/2pass/`（原外层 `tools/stt-2pass` 已迁入）；
 本机回归命令见 `docs/superpowers/specs/031-voice-speaker-segmentation/quickstart.md §2.3`。
+
+### 1.1 2pass 启动层与说话人分离（031）
+
+- 容器不派生新镜像、不改上游 `stt-server` 源码：compose 把 `./stt/2pass` 只读挂载到 `/app/2pass`，
+  并把 `MODELSCOPE_CACHE` 指向 `/app/models`、`STT__LIMITS__MAX_SESSION_SECONDS` 设为 `"10800"`（≥2 小时验收）。
+- 入口 `entrypoint.sh` 保持 token 非空与 `models.sha256` 逐文件校验；当 `2pass.yaml` 配置
+  `spk_model: cam++` 时，还要求 cam++ 权重 `models/iic/speech_campplus_sv_zh-cn_16k-common/campplus_cn_common.bin`
+  已列入 `models.sha256` 且校验通过，随后 exec：
+  `python3 /app/2pass/stt_2pass.py --config /app/2pass/configs/2pass.yaml --host 0.0.0.0`。
+- cam++（`speech_campplus_sv_zh-cn_16k-common`，约 27MB，Apache-2.0，CPU）按需懒加载：
+  仅带 `diarizationSession` 的会话提取 192 维 embedding；模型缺失/加载失败时 fail-open（段保留、无 embedding），
+  不影响 ASR final。来源/许可/路径见 [`MODELS.md`](./MODELS.md)。
+- 长会话与说话人分离的真实验收（2 小时连续录音 CPU 长时、真实样本归属）只能在目标机执行，
+  按 `docs/superpowers/specs/031-voice-speaker-segmentation/quickstart.md §4` 记录；本机记「未跑（目标机）」。
 
 ---
 
@@ -144,6 +158,8 @@ bun deploy/voice/smoke.ts --dry
 | `check.sh` 第 4 项内部 4401 观测 | 需 wscat/人工 |
 | `smoke.ts` 真实 5–10 路 | 需目标机与多账号 |
 | 真机听写 / 20/40 路压测 / CER | 见 `quickstart.md §5` |
+| 2pass 容器内启动 / cam++ 模型校验 / 2 小时长会话（10800s） | 本机无 docker；需目标机模型与音频 |
+| `/stt/diarization/sessions/{id}` 经 nginx 前门查询 | 本机无 nginx/docker；见 031 quickstart §4 |
 
 ---
 
