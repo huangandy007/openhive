@@ -316,6 +316,9 @@ const 特征乙: readonly number[] = [0, 1, 0, 0]
 const 特征丙: readonly number[] = [0, 0, 1, 0]
 const 特征丁: readonly number[] = [0, 0, 0, 1]
 
+const 会话取消提示 = "处理已取消，已保留原始转写"
+const 会话编辑取消提示 = "原文已编辑，处理已取消，已保留原始转写"
+
 function 造审讯段(): VoiceSegmentRecord[] {
   return [
     { id: "seg-1", startMs: 0, endMs: 1500, text: "我是侦查员。", embedding: 特征甲 },
@@ -1522,6 +1525,36 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
     expect(sessionStorage.length).toBe(0)
   })
 
+  test("[FR-009][FR-018] 同说话人跨长沉默仍按段计算沉默缺口（不因轮次合并丢失）", async () => {
+    const 段们: VoiceSegmentRecord[] = [
+      { id: "seg-1", startMs: 0, endMs: 1000, text: "第一段", embedding: 特征甲 },
+      { id: "seg-2", startMs: 16000, endMs: 17000, text: "第二段", embedding: 特征甲 },
+      { id: "seg-3", startMs: 17000, endMs: 18000, text: "对方回应", embedding: 特征乙 },
+    ]
+    const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+    const 校对 = 建自动校对接口((text) => ({ kind: "ok", text, corrected: false }))
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    env.voice.final("实时文本")
+    await 自然收尾(env)
+
+    const 会话 = 取语音会话(路径)
+    expect(会话?.rawStatus).toBe("ready")
+    expect(会话?.speakers).toHaveLength(2)
+    expect(会话?.turns.map((t) => [t.speakerId, t.startMs, t.endMs, t.text])).toEqual([
+      ["s1", 0, 17000, "第一段第二段"],
+      ["s2", 17000, 18000, "对方回应"],
+    ])
+    // 沉默按相邻段计算：同说话人合并成轮次后 1000→16000 的缺口仍保留。
+    expect(会话?.silences).toEqual([{ startMs: 1000, endMs: 16000 }])
+  })
+
   test("[FR-009][FR-013] 双人固定 2 人；审讯可配 2/4、无效配置回退默认 3", async () => {
     // dialogue：configuredSpeakers=4 被忽略，固定 2 人。
     const 对话预设们: number[] = []
@@ -1970,6 +2003,31 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
     ])
   })
 
+  test("[FR-015][FR-025] 长轮次拼接保留纯空白片段", async () => {
+    const 带空白长文 = "甲".repeat(500) + " ".repeat(150)
+    const 段们 = 造交替段([带空白长文, "乙"])
+    const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+    const 校对 = 建自动校对接口((text) => ({ kind: "ok", text: `${text}【校】`, corrected: true }))
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    env.voice.final("实时文本")
+    await 自然收尾(env)
+
+    expect(校对.requests.map((r) => r.text)).toEqual(["甲".repeat(500), "乙"])
+    const 会话 = 取语音会话(路径)
+    expect(会话?.rawStatus).toBe("ready")
+    expect(会话?.turns.map((t) => [t.text, t.correctedText, t.proofreadStatus])).toEqual([
+      [带空白长文, `${"甲".repeat(500)}【校】${" ".repeat(150)}`, "done"],
+      ["乙", "乙【校】", "done"],
+    ])
+  })
+
   test("[FR-021][FR-025] 分离阶段令牌/生命周期/编辑/清空/切换/新任务作废：迟到回包全部丢弃，不覆盖新状态", async () => {
     async function 起挂起分离环境() {
       const 分离 = 建可控分离接口()
@@ -1989,12 +2047,21 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       return { env, 分离, 校对, 会话id }
     }
 
-    const 动作们 = ["clear", "cancelForLifecycle", "dispose", "userEditedText", "newRecording", "newTask"] as const
+    const 动作们 = [
+      "clear",
+      "cancelRecording",
+      "cancelForLifecycle",
+      "dispose",
+      "userEditedText",
+      "newRecording",
+      "newTask",
+    ] as const
     for (const 动作 of 动作们) {
       清空全部语音草稿()
       const { env, 分离, 校对, 会话id } = await 起挂起分离环境()
       let 新会话: VoiceSessionDraft | undefined
       if (动作 === "clear") env.controller.clear()
+      else if (动作 === "cancelRecording") env.controller.cancelRecording()
       else if (动作 === "cancelForLifecycle") env.controller.cancelForLifecycle()
       else if (动作 === "dispose") env.controller.dispose()
       else if (动作 === "userEditedText") env.controller.userEditedText("用户改写")
@@ -2017,9 +2084,19 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       if (动作 === "clear") {
         expect(取语音会话(路径), 动作).toBe(undefined)
         expect(取语音草稿(路径), 动作).toBe(undefined)
+      } else if (动作 === "cancelRecording") {
+        expect(取语音会话(路径), 动作).toBe(undefined)
+        expect(env.controller.session(), 动作).toBe(undefined)
+        expect(取语音草稿(路径)?.text, 动作).toBe("实时文本")
       } else if (动作 === "userEditedText") {
         expect(取语音草稿(路径)?.text, 动作).toBe("用户改写")
-        expect(env.controller.session()?.rawStatus, 动作).toBe("separating")
+        const 会话 = env.controller.session()
+        expect(会话?.rawStatus, 动作).toBe("failed")
+        expect(会话?.rawError, 动作).toBe(会话编辑取消提示)
+        expect(会话?.segments, 动作).toEqual([])
+        expect(会话?.speakers, 动作).toEqual([])
+        expect(会话?.turns, 动作).toEqual([])
+        expect(env.会话回调.at(-1)?.rawStatus, 动作).toBe("failed")
       } else if (动作 === "newRecording") {
         expect(env.controller.session(), 动作).toBe(undefined)
         expect(env.controller.state().phase, 动作).toBe("recording")
@@ -2027,7 +2104,13 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
         expect(env.controller.session(), 动作).toEqual(新会话!)
       } else {
         expect(取语音草稿(路径)?.text, 动作).toBe("实时文本")
-        expect(env.controller.session()?.rawStatus, 动作).toBe("separating")
+        const 会话 = env.controller.session()
+        expect(会话?.rawStatus, 动作).toBe("failed")
+        expect(会话?.rawError, 动作).toBe(会话取消提示)
+        expect(会话?.segments, 动作).toEqual([])
+        expect(会话?.speakers, 动作).toEqual([])
+        expect(会话?.turns, 动作).toEqual([])
+        expect(env.会话回调.at(-1)?.rawStatus, 动作).toBe("failed")
       }
     }
   })
@@ -2051,13 +2134,22 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       return { env, 校对 }
     }
 
-    const 动作们 = ["clear", "cancelForLifecycle", "dispose", "userEditedText", "newRecording", "newTask"] as const
+    const 动作们 = [
+      "clear",
+      "cancelRecording",
+      "cancelForLifecycle",
+      "dispose",
+      "userEditedText",
+      "newRecording",
+      "newTask",
+    ] as const
     for (const 动作 of 动作们) {
       清空全部语音草稿()
       const { env, 校对 } = await 起挂起校对环境()
       const 动作前会话 = env.controller.session()
       let 新会话: VoiceSessionDraft | undefined
       if (动作 === "clear") env.controller.clear()
+      else if (动作 === "cancelRecording") env.controller.cancelRecording()
       else if (动作 === "cancelForLifecycle") env.controller.cancelForLifecycle()
       else if (动作 === "dispose") env.controller.dispose()
       else if (动作 === "userEditedText") env.controller.userEditedText("用户改写")
@@ -2080,15 +2172,27 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       if (动作 === "clear") {
         expect(取语音会话(路径), 动作).toBe(undefined)
         expect(取语音草稿(路径), 动作).toBe(undefined)
+      } else if (动作 === "cancelRecording") {
+        expect(取语音会话(路径), 动作).toBe(undefined)
+        expect(env.controller.session(), 动作).toBe(undefined)
+        expect(取语音草稿(路径)?.text, 动作).toBe("实时文本")
       } else if (动作 === "newRecording") {
         expect(env.controller.session(), 动作).toBe(undefined)
         expect(env.controller.state().phase, 动作).toBe("recording")
       } else if (动作 === "newTask") {
         expect(env.controller.session(), 动作).toEqual(新会话!)
       } else {
-        expect(env.controller.session(), 动作).toEqual(动作前会话!)
-        expect(env.controller.session()?.turns.every((t) => t.proofreadStatus === "checking"), 动作).toBe(true)
+        const 会话 = env.controller.session()
+        expect(会话?.rawStatus, 动作).toBe("failed")
+        expect(会话?.rawError, 动作).toBe(动作 === "userEditedText" ? 会话编辑取消提示 : 会话取消提示)
+        expect(会话?.turns.every((t) => t.proofreadStatus === "idle"), 动作).toBe(true)
+        expect(会话?.turns.every((t) => !Object.hasOwn(t, "correctedText")), 动作).toBe(true)
+        expect(会话?.speakers, 动作).toEqual(动作前会话!.speakers)
+        expect(会话?.segments, 动作).toEqual(动作前会话!.segments)
+        expect(会话?.turns.map((t) => t.text), 动作).toEqual(动作前会话!.turns.map((t) => t.text))
+        expect(会话?.silences, 动作).toEqual(动作前会话!.silences)
         expect(取语音草稿(路径)?.text, 动作).toBe(动作 === "userEditedText" ? "用户改写" : "实时文本")
+        expect(env.会话回调.at(-1)?.rawStatus, 动作).toBe("failed")
       }
     }
   })

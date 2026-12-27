@@ -38,7 +38,7 @@ import type {
   VoiceSessionDraft,
   VoiceTurn,
 } from "./voice-session-types"
-import { 合并为轮次, 计算沉默缺口 } from "./voice-turns"
+import { 构建轮次 } from "./voice-turns"
 import {
   全文校对字数上限,
   分段并发上限,
@@ -231,6 +231,8 @@ const 会话分离失败提示 = "说话人分离不可用，已保留原始转�
 const 会话无语音段提示 = "未获取到语音段，说话人分离未完成，已保留原始转写"
 const 会话聚类失败提示 = "说话人分离不可用（聚类失败），已保留原始转写"
 const 会话合并失败提示 = "说话人分离结果无法合并为轮次，已保留原始转写"
+const 会话取消提示 = "处理已取消，已保留原始转写"
+const 会话编辑取消提示 = "原文已编辑，处理已取消，已保留原始转写"
 
 type 轮次校对结果 =
   | { readonly kind: "stale" }
@@ -344,6 +346,27 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     写存储会话(undefined)
     if (读存储段落() !== undefined) 写存储段落(undefined)
     if (曾有会话) 通知会话(undefined)
+  }
+
+  /**
+   * 031 T013：令牌作废/取消/编辑时，把仍在途的 separating/proofreading 会话立即收口为终态，
+   * 保留已有段/说话人/轮次内容，不留下无在途任务的进度态（FR-021）。
+   * `checking` 轮次按 030 取消语义归位 `idle`；已完成 done/failed 保持不变。
+   */
+  function 收口在途会话(rawError: string): void {
+    const 当前 = 读存储会话()
+    if (当前 === undefined) return
+    if (当前.rawStatus !== "separating" && 当前.rawStatus !== "proofreading") return
+    const 收口: VoiceSessionDraft = {
+      ...当前,
+      rawStatus: "failed",
+      rawError,
+      turns: 当前.turns.map((轮次) =>
+        轮次.proofreadStatus === "checking" ? { ...轮次, proofreadStatus: "idle" } : 轮次,
+      ),
+    }
+    写存储会话(收口)
+    通知会话(收口)
   }
 
   function 作废会话任务(): void {
@@ -829,7 +852,17 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     await Promise.all(工人)
     if (陈旧 || !仍有效()) return { kind: "stale" }
     if (失败 || 结果们.some((项) => 项 === undefined)) return { kind: "failed" }
-    return { kind: "ok", text: 结果们.map((项) => 项 ?? "").join("") }
+    // 按原文本位置拼回：`拆分校对分段` 会跳过纯空白片段，这里用原文切片保留这些空白。
+    let 拼回 = ""
+    let 游标 = 0
+    for (let 序号 = 0; 序号 < 分段们.length; 序号++) {
+      const 段 = 分段们[序号]
+      拼回 += 文本.slice(游标, 段.start)
+      拼回 += 结果们[序号] ?? 段.source
+      游标 = 段.end
+    }
+    拼回 += 文本.slice(游标)
+    return { kind: "ok", text: 拼回 }
   }
 
   /**
@@ -905,8 +938,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     let 轮次们: VoiceSessionDraft["turns"]
     let 沉默们: VoiceSessionDraft["silences"]
     try {
-      轮次们 = 合并为轮次(段们, 聚类结果.assignments)
-      沉默们 = 计算沉默缺口(轮次们)
+      const 构建 = 构建轮次(段们, 聚类结果.assignments)
+      轮次们 = 构建.turns
+      沉默们 = 构建.silences
     } catch {
       提交阶段(失败会话草稿(mode, 会话合并失败提示, 段们))
       return
@@ -1071,8 +1105,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     needProofread = false
     store.bumpProofreadToken(path)
     设本次录音模式(undefined)
-    // 031：取消在途会话任务并清会话 ID；已完成的草稿/会话数据按既有规则保留。
+    // 031：取消在途会话任务并清会话 ID；已完成数据按既有规则保留。
     丢弃会话运行态()
+    收口在途会话(会话取消提示)
     设待定稿([])
     // 生命周期即取消本次组合会话（面板收起/控制器换文档）；复用注入控制器时若仍留着组合态，
     // 后续 final 会被挂进已被清空的待定稿队列，直到一次永不到来的 compositionend。
@@ -1146,8 +1181,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   function userEditedText(text: string) {
     // 031 FR-023：双人/审讯录音（含定稿）期间转写只读，忽略人工编辑，不静默覆盖实时转写。
     if (转写只读()) return
-    // 人工编辑使在途/待处理的会话任务回包作废，不得覆盖用户编辑。
+    // 人工编辑使在途/待处理的会话任务回包作废，不得覆盖用户编辑；在途会话收口为终态。
     丢弃会话运行态()
+    收口在途会话(会话编辑取消提示)
     // 031：段落结果基于旧文本，人工编辑后清除旧段落状态（在途回包随下方代次推进作废）。
     清理段落状态()
     if (分段任务) {
@@ -1245,6 +1281,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       设本次录音模式(undefined)
       return true
     }
+    收口在途会话(会话取消提示)
     deps.toast("voice.error.insertFailed")
     return false
   }
