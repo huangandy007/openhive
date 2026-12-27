@@ -122,13 +122,15 @@ export function 合并为轮次(
 }
 
 /**
- * 计算相邻时间区间之间的沉默缺口：仅当 `next.startMs - prevEnd >= 阈值` 时记录。
- * 输出对象只含 `startMs/endMs`，不携带/生成任何文本；不修改入参。
+ * 计算相邻时间区间之间的沉默缺口：仅当 `next.startMs - prevEnd > 0` 且 `>= 阈值` 时记录。
+ * 负/NaN（或非有限）阈值回退默认 `SILENCE_GAP_MIN_MS`；输出对象只含 `startMs/endMs`，
+ * 不携带/生成任何文本；不修改入参。
  */
 export function 计算沉默缺口(
   时间段们: readonly 时间区间[],
   阈值: number = SILENCE_GAP_MIN_MS,
 ): readonly SilenceGap[] {
+  const 有效阈值 = Number.isFinite(阈值) && 阈值 >= 0 ? 阈值 : SILENCE_GAP_MIN_MS
   const 有效 = 时间段们.filter(
     (item) =>
       Number.isFinite(item.startMs) &&
@@ -142,7 +144,7 @@ export function 计算沉默缺口(
   for (const item of 排好序) {
     if (前一结束 !== undefined) {
       const gap = item.startMs - 前一结束
-      if (gap >= 阈值) gaps.push({ startMs: 前一结束, endMs: item.startMs })
+      if (gap > 0 && gap >= 有效阈值) gaps.push({ startMs: 前一结束, endMs: item.startMs })
     }
     前一结束 = 前一结束 === undefined ? item.endMs : Math.max(前一结束, item.endMs)
   }

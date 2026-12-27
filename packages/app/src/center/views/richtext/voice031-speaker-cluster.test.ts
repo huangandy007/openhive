@@ -68,6 +68,17 @@ function 由结果构造修正状态(
   return { segments, speakers, turns, silences }
 }
 
+function 标记校对(state: 完整修正输入): 完整修正输入 {
+  return {
+    ...state,
+    turns: state.turns.map((turn) => ({
+      ...turn,
+      correctedText: `校对:${turn.text}`,
+      proofreadStatus: "done" as const,
+    })),
+  }
+}
+
 function 断言全覆盖(segments: readonly VoiceSegmentRecord[], turns: readonly VoiceTurn[]): void {
   const sorted = [...segments].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || (a.id < b.id ? -1 : 1))
   expect(turns.map((t) => t.text).join("")).toBe(sorted.map((s) => s.text).join(""))
@@ -341,6 +352,44 @@ describe("合并说话人（FR-014 手动修正）", () => {
     expect(result.turns[0]).toMatchObject({ speakerId: "s1", text: "甲乙丙", confidence: "low" })
   })
 
+  test("[FR-014][FR-010] 合并后：未受影响轮次保留 correctedText/proofreadStatus，受影响轮次重置", () => {
+    // A(seg1) / B(seg2, seg4) / C(seg3)；把 A 并入 B：seg1 与 seg2 相邻合并为新轮次（受影响），
+    // seg3(C) 与 seg4(B) 轮次边界/说话人/文本不变（未受影响）。
+    const segments: VoiceSegmentRecord[] = [
+      段("seg-1", 0, 1000, "甲", A),
+      段("seg-2", 1000, 2000, "乙", B),
+      段("seg-3", 2000, 3000, "丙", C),
+      段("seg-4", 3000, 4000, "丁", B),
+    ]
+    const cluster = 聚类说话人(segments, 3)
+    expect(cluster.status).toBe("clustered")
+    const base = 由结果构造修正状态(segments, cluster.speakers, cluster.assignments)
+    const state = 标记校对(base)
+    const aSpeaker = state.turns[0]!.speakerId
+    const bSpeaker = state.turns[1]!.speakerId
+    expect(state.turns.map((t) => t.text)).toEqual(["甲", "乙", "丙", "丁"])
+    expect(aSpeaker).not.toBe(bSpeaker)
+
+    const result = 合并说话人(state, aSpeaker, bSpeaker)
+    expect(result.ok).toBe(true)
+    expect(result.speakers.some((s) => s.id === aSpeaker)).toBe(false)
+    expect(result.turns.map((t) => ({ speakerId: t.speakerId, text: t.text }))).toEqual([
+      { speakerId: bSpeaker, text: "甲乙" },
+      { speakerId: state.turns[2]!.speakerId, text: "丙" },
+      { speakerId: bSpeaker, text: "丁" },
+    ])
+    // 受影响轮次（边界/说话人/文本已变）重置校对字段
+    const merged = result.turns[0]!
+    expect(merged.correctedText).toBeUndefined()
+    expect(merged.proofreadStatus).toBeUndefined()
+    expect("correctedText" in merged).toBe(false)
+    // 未受影响轮次保留校对字段
+    expect(result.turns[1]).toMatchObject({ text: "丙", correctedText: "校对:丙", proofreadStatus: "done" })
+    expect(result.turns[2]).toMatchObject({ text: "丁", correctedText: "校对:丁", proofreadStatus: "done" })
+    // 入参未被修改
+    expect(state.turns.map((t) => t.correctedText)).toEqual(["校对:甲", "校对:乙", "校对:丙", "校对:丁"])
+  })
+
   test("[FR-014] 无效引用/非法输入安全拒绝并原样返回（不修改、不丢段）", () => {
     const state = 双人状态()
     const cases = [
@@ -426,6 +475,34 @@ describe("拆分说话人（FR-014 手动修正）", () => {
       { id: "t1", speakerId: "s1", startMs: 0, endMs: 3000, text: "甲乙丙", confidence: "high" },
     ])
     断言全覆盖(state.segments, result.turns)
+  })
+
+  test("[FR-014][FR-010] 拆分后：未受影响轮次保留 correctedText/proofreadStatus，受影响轮次重置", () => {
+    const base = 双人状态() // 轮次：t1 s1 甲 / t2 s2 乙 / t3 s1 丙
+    const state = 标记校对(base)
+    expect(state.turns.map((t) => t.correctedText)).toEqual(["校对:甲", "校对:乙", "校对:丙"])
+
+    // 新建说话人：t2 的说话人改变 → 重置；t1/t3 不变 → 保留
+    const toNew = 拆分说话人(state, "t2")
+    expect(toNew.ok).toBe(true)
+    expect(toNew.turns.map((t) => t.text)).toEqual(["甲", "乙", "丙"])
+    expect(toNew.turns[0]).toMatchObject({ speakerId: "s1", correctedText: "校对:甲", proofreadStatus: "done" })
+    expect(toNew.turns[1]!.speakerId).toBe("s3")
+    expect(toNew.turns[1]!.correctedText).toBeUndefined()
+    expect(toNew.turns[1]!.proofreadStatus).toBeUndefined()
+    expect("correctedText" in toNew.turns[1]!).toBe(false)
+    expect(toNew.turns[2]).toMatchObject({ speakerId: "s1", correctedText: "校对:丙", proofreadStatus: "done" })
+
+    // 移动到已有说话人：三段时间合并成 t1，边界/文本改变 → 全部重置
+    const toExisting = 拆分说话人(state, "t2", { targetSpeakerId: "s1" })
+    expect(toExisting.ok).toBe(true)
+    expect(toExisting.turns).toHaveLength(1)
+    expect(toExisting.turns[0]).toMatchObject({ speakerId: "s1", text: "甲乙丙" })
+    expect(toExisting.turns[0]!.correctedText).toBeUndefined()
+    expect(toExisting.turns[0]!.proofreadStatus).toBeUndefined()
+    expect("correctedText" in toExisting.turns[0]!).toBe(false)
+    // 入参未被修改
+    expect(state.turns.map((t) => t.correctedText)).toEqual(["校对:甲", "校对:乙", "校对:丙"])
   })
 
   test("[FR-014][FR-024] 拆分低置信轮次：新说话人继承 low，剩余说话人按剩余段重算", () => {

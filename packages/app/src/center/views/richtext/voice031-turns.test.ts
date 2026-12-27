@@ -193,6 +193,30 @@ describe("计算沉默缺口", () => {
     expect(计算沉默缺口(items, 5000)).toEqual([{ startMs: 1000, endMs: 6000 }])
     expect(计算沉默缺口(items, 5001)).toEqual([])
   })
+
+  test("[FR-018] 非正缺口不记录；负/NaN 阈值回退默认 10_000ms", () => {
+    // 相接/重叠区间 gap <= 0：即使阈值 0 也不产生零长度或负缺口
+    expect(
+      计算沉默缺口(
+        [
+          { startMs: 0, endMs: 5000 },
+          { startMs: 5000, endMs: 6000 },
+          { startMs: 1000, endMs: 2000 },
+        ],
+        0,
+      ),
+    ).toEqual([])
+    // 阈值 0 时正缺口仍记录
+    expect(计算沉默缺口([{ startMs: 0, endMs: 1000 }, { startMs: 2000, endMs: 3000 }], 0)).toEqual([
+      { startMs: 1000, endMs: 2000 },
+    ])
+    // 负阈值 / NaN 阈值回退默认 10_000ms
+    const shortGap = [{ startMs: 0, endMs: 1000 }, { startMs: 6000, endMs: 7000 }]
+    expect(计算沉默缺口(shortGap, -1)).toEqual([])
+    expect(计算沉默缺口(shortGap, Number.NaN)).toEqual([])
+    const longGap = [{ startMs: 0, endMs: 1000 }, { startMs: 12_000, endMs: 13_000 }]
+    expect(计算沉默缺口(longGap, Number.NaN)).toEqual([{ startMs: 1000, endMs: 12_000 }])
+  })
 })
 
 describe("构建轮次（轮次 + 沉默）", () => {
