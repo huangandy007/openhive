@@ -104,6 +104,21 @@ describe("合并为轮次", () => {
     expect(segments.map((s) => s.id)).toEqual(["seg-3", "seg-1", "seg-2"])
   })
 
+  test("[FR-009][FR-018] 同说话人短间隔仍合并；间隔达到 SILENCE_GAP_MIN_MS 时拆分轮次", () => {
+    const segments = [
+      段("a", 0, 1000, "甲"),
+      段("b", 10_999, 11_000, "乙"), // gap 9999 < 10000 ⇒ 合并
+      段("c", 21_000, 22_000, "丙"), // gap 10000 ⇒ 拆分
+      段("d", 22_000, 23_000, "丁"), // 相邻 ⇒ 合并
+    ]
+    const assignments = ["a", "b", "c", "d"].map((id) => 分配(id, "s1"))
+    const turns = 合并为轮次(segments, assignments)
+    expect(turns).toEqual([
+      { id: "t1", speakerId: "s1", startMs: 0, endMs: 11_000, text: "甲乙", confidence: "high" },
+      { id: "t2", speakerId: "s1", startMs: 21_000, endMs: 23_000, text: "丙丁", confidence: "high" },
+    ])
+  })
+
   test("[FR-009] 空段与单段边界", () => {
     expect(合并为轮次([], [])).toEqual([])
     const segments = [段("seg-1", 0, 1200, "单段")]
@@ -220,15 +235,18 @@ describe("计算沉默缺口", () => {
 })
 
 describe("构建轮次（轮次 + 沉默）", () => {
-  test("[FR-018] 同说话人跨长沉默合并为同一轮次，沉默仅时间不编造文字", () => {
+  test("[FR-018] 同说话人跨长沉默拆分为两轮次，沉默仅时间不编造文字且时间线顺序正确", () => {
     const segments = [段("a", 0, 1000, "前"), 段("b", 16_000, 17_000, "后")]
     const result = 构建轮次(segments, [分配("a", "s1"), 分配("b", "s1")])
     expect(result.turns).toEqual([
-      { id: "t1", speakerId: "s1", startMs: 0, endMs: 17_000, text: "前后", confidence: "high" },
+      { id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "前", confidence: "high" },
+      { id: "t2", speakerId: "s1", startMs: 16_000, endMs: 17_000, text: "后", confidence: "high" },
     ])
     expect(result.silences).toEqual([{ startMs: 1000, endMs: 16_000 }])
-    // 不伪造沉默文字：轮次文本严格等于来源段文本拼接
-    expect(result.turns[0]!.text).toBe(segments.map((s) => s.text).join(""))
+    // 不伪造沉默文字：轮次文本严格等于来源段文本拼接；轮次不跨沉默区间。
+    expect(result.turns.map((t) => t.text).join("")).toBe(segments.map((s) => s.text).join(""))
+    expect(result.turns[0]!.endMs).toBeLessThanOrEqual(result.silences[0]!.startMs)
+    expect(result.turns[1]!.startMs).toBeGreaterThanOrEqual(result.silences[0]!.endMs)
   })
 
   test("[FR-018] 跨说话人长沉默：不因沉默多出轮次或文字", () => {

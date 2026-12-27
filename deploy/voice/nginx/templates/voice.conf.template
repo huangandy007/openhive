@@ -15,6 +15,10 @@ map $http_origin $voice_origin_ok {
 
 limit_conn_zone $voice_user zone=voice_conn:10m;
 limit_req_zone  $voice_user zone=voice_req:10m rate=10r/m;
+# 说话人分离会话查询（GET）独立桶：浏览器 WS 关闭握手异步，不能与 /stt/ 的
+# 单连接限流（limit_conn voice_conn 1）共用，否则 WS(1)+GET(1) 在生产恒 429。
+limit_conn_zone $voice_user zone=voice_diarization_conn:10m;
+limit_req_zone  $voice_user zone=voice_diarization_req:10m rate=30r/m;
 limit_conn_status 429;        # 默认是 503
 limit_req_status  429;        # 默认是 503
 
@@ -51,6 +55,30 @@ server {
         proxy_set_header X-Openhive-Voice-Auth "1";   # 让内核验签 openhive_uid
         proxy_set_header Upgrade "";                  # 子请求不是 WS，别把 Upgrade 带过去
         proxy_set_header Connection "";
+    }
+
+    # 031 说话人分离会话查询（GET /stt/diarization/sessions/{id}）：与 WS 同套
+    # Origin 403/auth_request/Bearer/审计保护，但使用独立限流桶且不套 /stt/ 的
+    # limit_conn voice_conn 1 —— 停止录音后浏览器 WS 关闭握手尚未完成时即可查询。
+    location /stt/diarization/ {
+        if ($voice_origin_ok = 0) { return 403; }
+
+        limit_conn voice_diarization_conn 4;
+        limit_req zone=voice_diarization_req burst=10 nodelay;
+
+        auth_request /_auth;
+        auth_request_set $openhive_user $upstream_http_x_user_id;
+
+        proxy_pass ${STT_UPSTREAM}/diarization/;   # /stt/diarization/sessions/x → /diarization/sessions/x
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Authorization "Bearer ${STT_INTERNAL_TOKEN}";
+        proxy_set_header X-User-Id $openhive_user;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        access_log /var/log/nginx/stt-access.log stt_meta;
     }
 
     # 语音入口：Origin 校验（403）先于 auth_request，限流键来自签名 cookie。

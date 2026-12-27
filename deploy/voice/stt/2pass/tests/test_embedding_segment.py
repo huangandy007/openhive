@@ -690,3 +690,105 @@ def test_t004_main_wraps_upstream_app_with_diarization_middleware(monkeypatch):
     assert captured["config"] == "configs/2pass.yaml"
     assert captured["run_kwargs"]["host"] == "127.0.0.1"
     assert captured["run_kwargs"]["port"] == 9000
+
+
+# ---------------------------------------------------------------------------
+# T005 / G-07: cam++ offline read-only cache — prefer explicit local model dir
+# ---------------------------------------------------------------------------
+
+
+def _fake_funasr_automodel(monkeypatch, *, error: Exception | None = None):
+    """Install a fake ``funasr.AutoModel`` so tests never import/load real models."""
+    calls: list[dict[str, Any]] = []
+
+    class FakeAutoModel:
+        def __init__(self, **kwargs: Any) -> None:
+            calls.append(dict(kwargs))
+            if error is not None:
+                raise error
+
+    monkeypatch.setitem(
+        sys.modules, "funasr", SimpleNamespace(AutoModel=FakeAutoModel)
+    )
+    return calls, FakeAutoModel
+
+
+def test_t005_speaker_loader_prefers_local_modelscope_cache_dir(tmp_path, monkeypatch):
+    cache = tmp_path / "models"
+    local = cache / "models" / "iic" / "speech_campplus_sv_zh-cn_16k-common"
+    local.mkdir(parents=True)
+    (local / "configuration.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(cache))
+    monkeypatch.delenv("OPENHIVE_SPK_MODEL_DIR", raising=False)
+    calls, fake_cls = _fake_funasr_automodel(monkeypatch)
+
+    model = stt_2pass.load_speaker_model("cam++")
+
+    assert isinstance(model, fake_cls)
+    assert len(calls) == 1
+    assert Path(calls[0]["model"]) == local
+    assert calls[0]["device"] == "cpu"
+    assert calls[0]["disable_update"] is True
+
+
+def test_t005_speaker_loader_honours_explicit_local_dir_override(tmp_path, monkeypatch):
+    override = tmp_path / "custom-campplus"
+    override.mkdir()
+    empty_cache = tmp_path / "empty-cache"
+    empty_cache.mkdir()
+    monkeypatch.setenv("OPENHIVE_SPK_MODEL_DIR", str(override))
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(empty_cache))
+    calls, fake_cls = _fake_funasr_automodel(monkeypatch)
+
+    model = stt_2pass.load_speaker_model("cam++")
+
+    assert isinstance(model, fake_cls)
+    assert Path(calls[0]["model"]) == override
+    assert calls[0]["device"] == "cpu"
+    assert calls[0]["disable_update"] is True
+
+
+def test_t005_speaker_loader_falls_back_to_model_name_without_local_cache(tmp_path, monkeypatch):
+    empty_cache = tmp_path / "empty-cache"
+    empty_cache.mkdir()
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(empty_cache))
+    monkeypatch.delenv("OPENHIVE_SPK_MODEL_DIR", raising=False)
+    calls, fake_cls = _fake_funasr_automodel(monkeypatch)
+
+    model = stt_2pass.load_speaker_model("cam++")
+
+    assert isinstance(model, fake_cls)
+    assert calls[0]["model"] == "cam++"
+    assert calls[0]["device"] == "cpu"
+    assert calls[0]["disable_update"] is True
+
+
+def test_t005_speaker_loader_accepts_existing_local_path_as_model_name(tmp_path, monkeypatch):
+    local = tmp_path / "campplus-local"
+    local.mkdir()
+    monkeypatch.delenv("MODELSCOPE_CACHE", raising=False)
+    monkeypatch.delenv("OPENHIVE_SPK_MODEL_DIR", raising=False)
+    calls, fake_cls = _fake_funasr_automodel(monkeypatch)
+
+    model = stt_2pass.load_speaker_model(str(local))
+
+    assert isinstance(model, fake_cls)
+    assert Path(calls[0]["model"]) == local
+
+
+def test_t005_speaker_loader_fail_open_when_local_load_raises(tmp_path, monkeypatch):
+    cache = tmp_path / "models"
+    local = cache / "models" / "iic" / "speech_campplus_sv_zh-cn_16k-common"
+    local.mkdir(parents=True)
+    (local / "configuration.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(cache))
+    monkeypatch.delenv("OPENHIVE_SPK_MODEL_DIR", raising=False)
+    calls, _ = _fake_funasr_automodel(monkeypatch, error=RuntimeError("offline load failed"))
+
+    embedder = stt_2pass.LazySpeakerEmbedder("cam++", loader=stt_2pass.load_speaker_model)
+
+    # Model load failure is fail-open: no exception, no embedding, attempted once only.
+    assert embedder.extract(SECOND_PCM) is None
+    assert embedder.extract(SECOND_PCM) is None
+    assert len(calls) == 1
+    assert Path(calls[0]["model"]) == local

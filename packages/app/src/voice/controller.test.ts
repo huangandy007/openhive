@@ -470,6 +470,26 @@ describe("状态迁移", () => {
     expect(f.controller.state().phase).toBe("idle")
   })
 
+  test("[031] finalizing 收到 session.closed：先关闭 WS（release）再通知 idle，避免说话人分离查询撞单连接限流", async () => {
+    let 关连接次数见idle = -1
+    const f = 建立({
+      onStateChange: (state) => {
+        if (state.phase === "idle") 关连接次数见idle = f.ws().closeCalls
+      },
+    })
+    await 到录音(f)
+    f.controller.toggle()
+    expect(f.controller.state().phase).toBe("finalizing")
+    expect(f.ws().closeCalls).toBe(0)
+
+    f.ws().下行({ type: "session.closed" })
+
+    expect(f.controller.state()).toEqual({ phase: "idle" })
+    expect(f.ws().closeCalls).toBe(1)
+    // onStateChange 的同步回调里必须已经 close 过 WS（下游据此启动 diarization GET）。
+    expect(关连接次数见idle).toBe(1)
+  })
+
   test("finalizing 收到 final 仍保持 finalizing，等 session.closed 才回 idle", async () => {
     const f = 建立()
     await 到录音(f)

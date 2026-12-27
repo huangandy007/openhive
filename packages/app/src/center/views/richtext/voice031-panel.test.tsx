@@ -1409,7 +1409,7 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-023][FR-024] T019 
     await 歇两拍()
 
     expect(分离calls).toEqual([会话ID!])
-    expect(校对请求.map((请求) => 请求.text)).toEqual(["甲话甲续", "乙话乙续"])
+    expect(校对请求.map((请求) => 请求.text)).toEqual(["甲话甲续", "乙话", "乙续"])
     expect(段落请求).toEqual([])
     expect(记录请求).toEqual([])
     const 会话 = 取语音会话(路径)!
@@ -1428,14 +1428,15 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-023][FR-024] T019 
       ]),
     ).toEqual([
       ["s1", 0, 2000, "校：甲话甲续", "high"],
-      ["s2", 2000, 16000, "校：乙话乙续", "low"],
+      ["s2", 2000, 3000, "校：乙话", "high"],
+      ["s2", 15000, 16000, "校：乙续", "low"],
     ])
     expect(有槽(面板.宿主, "document-voice-raw-view")).toBe(true)
     expect(有槽(面板.宿主, "document-voice-record-view")).toBe(false)
     expect(有槽(面板.宿主, "document-voice-view-switch")).toBe(false)
     expect(有槽(面板.宿主, "document-voice-role-mapping")).toBe(false)
     expect(有槽(面板.宿主, "document-voice-record-status")).toBe(false)
-    expect(面板.宿主.querySelectorAll("[data-slot='voice-turn']").length).toBe(2)
+    expect(面板.宿主.querySelectorAll("[data-slot='voice-turn']").length).toBe(3)
     expect(有槽(面板.宿主, "voice-turn-low-confidence")).toBe(true)
     expect(取按钮(面板.宿主, "document-voice-insert-raw").disabled).toBe(false)
     expect(取按钮(面板.宿主, "document-voice-insert-record").disabled).toBe(true)
@@ -1455,7 +1456,7 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-023][FR-024] T019 
     取按钮(面板.宿主, "document-voice-insert-raw").click()
     await 歇两拍()
     expect(插入记录).toEqual([
-      "[00:00–00:02] 说话人1：校：甲话甲续\n[00:02–00:16] 说话人2：校：乙话乙续",
+      "[00:00–00:02] 说话人1：校：甲话甲续\n[00:02–00:03] 说话人2：校：乙话\n[00:15–00:16] 说话人2：校：乙续",
     ])
     expect(记录请求).toEqual([])
     expect(段落请求).toEqual([])

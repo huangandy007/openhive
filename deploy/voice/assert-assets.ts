@@ -372,6 +372,69 @@ if (conf) {
     )
   }
 
+  const diar = nginxBlock(conf, /location\s+\/stt\/diarization\/\s*\{/)
+  expect(diar !== null, CONF, "存在 location /stt/diarization/（说话人分离查询独立入口）")
+  const diarAt = conf.search(/location\s+\/stt\/diarization\/\s*\{/)
+  const sttAt = conf.search(/location\s+\/stt\/\s*\{/)
+  expect(
+    diarAt >= 0 && sttAt >= 0 && diarAt < sttAt,
+    CONF,
+    "/stt/diarization/ 位于 /stt/ 之前（最长前缀匹配同时明确顺序）",
+  )
+  if (diar !== null) {
+    expect(
+      /if\s*\(\$voice_origin_ok\s*=\s*0\)\s*\{\s*return\s+403;\s*\}/.test(diar),
+      CONF,
+      "[FR-019] /stt/diarization/ 先判 Origin：if ($voice_origin_ok = 0) return 403",
+    )
+    expect(
+      !/limit_conn\s+voice_conn\s+1;/.test(diar),
+      CONF,
+      "[FR-023] /stt/diarization/ 不套 /stt/ 的单连接限流（浏览器 WS 关闭握手期间查询不撞 429）",
+    )
+    expect(
+      /limit_conn\s+voice_diarization_conn\s+\d+;/.test(diar),
+      CONF,
+      "/stt/diarization/ 使用独立连接限流桶 voice_diarization_conn",
+    )
+    expect(
+      /limit_req\s+zone=voice_diarization_req\s+burst=\d+\s+nodelay;/.test(diar),
+      CONF,
+      "/stt/diarization/ 使用独立请求限流桶 voice_diarization_req",
+    )
+    expect(/auth_request\s+\/_auth;/.test(diar), CONF, "/stt/diarization/ auth_request /_auth")
+    expect(
+      /auth_request_set\s+\$openhive_user\s+\$upstream_http_x_user_id;/.test(diar),
+      CONF,
+      "/stt/diarization/ auth_request_set 取 X-User-Id",
+    )
+    expect(
+      /proxy_pass\s+\$\{STT_UPSTREAM\}\/diarization\/;/.test(diar),
+      CONF,
+      "/stt/diarization/ proxy_pass ${STT_UPSTREAM}/diarization/（映射到上游 /diarization/）",
+    )
+    expect(
+      /proxy_set_header\s+Authorization\s+"Bearer\s+\$\{STT_INTERNAL_TOKEN\}";/.test(diar),
+      CONF,
+      "[FR-021] /stt/diarization/ 注入内部 Bearer（覆盖客户端值）",
+    )
+    expect(
+      /access_log\s+\/var\/log\/nginx\/stt-access\.log\s+stt_meta;/.test(diar),
+      CONF,
+      "/stt/diarization/ 使用 stt_meta 审计格式",
+    )
+  }
+  expect(
+    /limit_conn_zone\s+\$voice_user\s+zone=voice_diarization_conn:10m;/.test(conf),
+    CONF,
+    "limit_conn_zone voice_diarization_conn 以 $voice_user（源自 cookie）为键",
+  )
+  expect(
+    /limit_req_zone\s+\$voice_user\s+zone=voice_diarization_req:10m\s+rate=\d+r\/m;/.test(conf),
+    CONF,
+    "limit_req_zone voice_diarization_req 以 $voice_user（源自 cookie）为键",
+  )
+
   const openhive = nginxBlock(conf, /location\s+\/openhive\/\s*\{/)
   expect(openhive !== null, CONF, "存在 location /openhive/")
   if (openhive !== null) {

@@ -18,6 +18,17 @@ export const 分段字数上限 = 500
 export const 分段并发上限 = 3
 /** 每段附带的前/后文最大长度，只用于模型理解，不参与编辑落点。 */
 export const 分段上下文长度 = 120
+/**
+ * 段落排版单次请求上限（UTF-16 长度）。与内核 `/paragraph` 的 `MAX_INPUT_CHARS=1500`
+ * 对齐：超过上限时客户端分块请求并合并，避免长文本恒 `failed`。
+ */
+export const 段落排版分段上限 = 1500
+
+export interface 段落排版分段 {
+  readonly start: number
+  readonly end: number
+  readonly source: string
+}
 
 export interface 校对分段 {
   readonly start: number
@@ -62,6 +73,27 @@ function 找切点(text: string, start: number, 上限: number): number {
     }
   }
   return 找硬切点(text, start, 上限)
+}
+
+/**
+ * 把长文本切成覆盖全部字符的连续排版分段（不跳过空白，保证原文逐字保留）。
+ * 优先在换行/句末标点/逗号处切；每段长度不超过 `上限`（硬切也不拆代理对）。
+ */
+export function 拆分段落排版分段(
+  text: string,
+  上限: number = 段落排版分段上限,
+): 段落排版分段[] {
+  if (text === "") return []
+  const 有效上限 =
+    Number.isFinite(上限) && 上限 >= 1 ? Math.max(1, Math.floor(上限)) : 段落排版分段上限
+  const 分段们: 段落排版分段[] = []
+  let start = 0
+  while (start < text.length) {
+    const end = 找切点(text, start, 有效上限)
+    分段们.push({ start, end, source: text.slice(start, end) })
+    start = end
+  }
+  return 分段们
 }
 
 /**

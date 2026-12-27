@@ -390,8 +390,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function finish() {
-    setPhase("idle")
+    // 031：先释放/关闭 WS，再把 idle 通知出去；下游（文档控制器）在 idle 回调里
+    // 启动 diarization GET，避免 WS 尚未关闭就发起查询（与 /stt/ 单连接限流冲突）。
     release()
+    setPhase("idle")
   }
 
   function handleIncoming(data: unknown) {

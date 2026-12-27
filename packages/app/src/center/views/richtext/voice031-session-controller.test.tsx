@@ -138,6 +138,8 @@ function 建假协调器(): 假协调器 {
 interface 建环境选项 {
   mode?: VoiceMode
   path?: string
+  ownerId?: string
+  coordinator?: VoiceCaptureCoordinator
   sessionId?: () => string | undefined
   proofreadApi?: ProofreadApi
   currentModel?: () => VoiceModelRef | undefined
@@ -151,7 +153,14 @@ interface 建环境选项 {
 }
 
 function 建环境(选项: 建环境选项 = {}) {
-  const 协调器 = 建假协调器()
+  const 协调器 =
+    选项.coordinator === undefined
+      ? 建假协调器()
+      : {
+          coordinator: 选项.coordinator,
+          owner: () => 选项.coordinator!.activeOwner(),
+        }
+  const 测试所有者 = 选项.ownerId ?? 所有者
   const toast: string[] = []
   const inserted: string[] = []
   const proofreadRequests: ProofreadRequest[] = []
@@ -169,7 +178,7 @@ function 建环境(选项: 建环境选项 = {}) {
   const 测试路径 = 选项.path ?? 路径
   const deps: 文档语音控制器依赖 = {
     path: 测试路径,
-    ownerId: 所有者,
+    ownerId: 测试所有者,
     coordinator: 协调器.coordinator,
     createVoiceController,
     proofreadApi: 选项.proofreadApi ?? {
@@ -913,6 +922,121 @@ describe("[FR-023] 录音中只读守卫", () => {
   })
 })
 
+describe("[FR-003][FR-021][FR-023] 录音中清空与分屏模式竞态", () => {
+  const 分离用段 = (): VoiceSegmentRecord[] => [
+    { id: "seg-1", startMs: 0, endMs: 1000, text: "清空前", embedding: 特征甲 },
+    { id: "seg-2", startMs: 1000, endMs: 2000, text: "清空后", embedding: 特征乙 },
+  ]
+
+  test("[FR-003][FR-021][FR-023] 多模式录音中 clear 清空草稿/派生但保留模式、只读与会话 ID；继续 final 后停止进入分离校对流水线", async () => {
+    const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 分离用段() }))
+    const 校对 = 建自动校对接口((text) => ({ kind: "ok", text, corrected: false }))
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    const 会话id = env.controller.sessionId()
+    expect(typeof 会话id).toBe("string")
+    env.voice.final("清空前")
+    // 模拟录音中残留的旧派生状态，clear 必须一并清掉。
+    设语音会话(路径, 造会话("dialogue", { rawStatus: "ready" }))
+    设语音段落状态(路径, { status: "done" })
+
+    env.controller.clear()
+
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音段落状态(路径)).toBe(undefined)
+    expect(env.controller.mode()).toBe("dialogue")
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(env.controller.transcriptReadOnly()).toBe(true)
+    expect(env.controller.sessionId()).toBe(会话id)
+    expect(env.voice.deps.diarizationSessionId?.()).toBe(会话id)
+
+    env.voice.final("清空后")
+    expect(取语音草稿(路径)?.text).toBe("清空后")
+    env.controller.userEditedText("人工覆盖")
+    expect(取语音草稿(路径)?.text).toBe("清空后")
+
+    await 自然收尾(env)
+    await 等到(() => 取语音会话(路径)?.rawStatus === "ready")
+
+    expect(分离.calls).toEqual([会话id!])
+    const 会话 = 取语音会话(路径)!
+    expect(会话.mode).toBe("dialogue")
+    expect(会话.rawStatus).toBe("ready")
+    expect(会话.segments.map((段) => 段.text)).toEqual(["清空前", "清空后"])
+    expect(会话.turns.map((轮) => 轮.text)).toEqual(["清空前", "清空后"])
+    expect(校对.requests).toHaveLength(2)
+    expect(env.controller.transcriptReadOnly()).toBe(false)
+  })
+
+  test("[FR-003][FR-021] 分屏另一实例在录音中切换模式被拒（共享协调器），不改 store 模式/不打断采集", () => {
+    const 共享 = 建假协调器()
+    const 环境A = 建环境({
+      mode: "dialogue",
+      ownerId: "document:docs/note.md#split-a",
+      coordinator: 共享.coordinator,
+      onSessionChange: () => {},
+    })
+    const 环境B = 建环境({
+      ownerId: "document:docs/note.md#split-b",
+      coordinator: 共享.coordinator,
+    })
+    开始录音(环境A)
+    expect(共享.owner()).toBe("document:docs/note.md#split-a")
+
+    expect(环境B.controller.setMode("interrogation")).toEqual({
+      ok: false,
+      mode: "dialogue",
+      reason: "recording",
+    })
+    expect(环境B.controller.setMode("dictation")).toEqual({
+      ok: false,
+      mode: "dialogue",
+      reason: "recording",
+    })
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(环境A.controller.mode()).toBe("dialogue")
+    expect(环境A.controller.sessionId()).toBeTruthy()
+  })
+
+  test("[FR-003][FR-021] 外部把 store 模式改为 dictation：本次录音按开始快照只读并进入分离流水线，停止后恢复会话模式", async () => {
+    const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 分离用段() }))
+    const 校对 = 建自动校对接口((text) => ({ kind: "ok", text, corrected: false }))
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    const 会话id = env.controller.sessionId()
+
+    // 绕过控制器直接改共享 store（等价于另一实例对外部存储的写入）。
+    设语音模式(路径, "dictation")
+    expect(env.controller.mode()).toBe("dialogue")
+    expect(env.controller.transcriptReadOnly()).toBe(true)
+
+    env.voice.final("外部改模式后的转写")
+    expect(取语音草稿(路径)?.text).toBe("外部改模式后的转写")
+    await 自然收尾(env)
+    await 等到(() => 取语音会话(路径)?.rawStatus === "ready")
+
+    expect(分离.calls).toEqual([会话id!])
+    const 会话 = 取语音会话(路径)!
+    expect(会话.mode).toBe("dialogue")
+    expect(会话.rawStatus).toBe("ready")
+    expect(env.controller.mode()).toBe("dialogue")
+    expect(取语音模式(路径)).toBe("dialogue")
+  })
+})
+
 describe("[FR-021][FR-023] 会话 ID 生成与生命周期清理", () => {
   test("[FR-021] 多模式每次开始生成唯一非空会话 ID 并传给底层；单人口述不生成、不调用外部 getter", () => {
     let 外部调用 = 0
@@ -979,7 +1103,7 @@ describe("[FR-021][FR-023] 会话 ID 生成与生命周期清理", () => {
     expect(fallback.voice.deps.diarizationSessionId?.()).toBe(id)
   })
 
-  test("[FR-021] 取消/清空/生命周期/卸载/错误均清理 sessionId 与待处理会话", () => {
+  test("[FR-021] 取消/清空/生命周期/卸载/错误均清理 sessionId 与待处理会话", async () => {
     // 取消
     const 取消 = 建环境({ mode: "dialogue" })
     开始录音(取消)
@@ -989,11 +1113,13 @@ describe("[FR-021][FR-023] 会话 ID 生成与生命周期清理", () => {
     expect(取消.voice.deps.diarizationSessionId?.()).toBe(undefined)
     expect(取消.controller.beginSessionTask()).toBe(undefined)
 
-    // 清空
+    // 清空（空闲停止后清空归位 dictation；录音中清空保留本次会话见上文录音中清空用例）
     const 清空 = 建环境({ mode: "dialogue" })
     开始录音(清空)
     清空.voice.final("待清空")
     expect(清空.controller.sessionId()).toBeTruthy()
+    await 自然收尾(清空)
+    expect(清空.controller.sessionId()).toBe(undefined)
     清空.controller.clear()
     expect(清空.controller.sessionId()).toBe(undefined)
     expect(清空.voice.deps.diarizationSessionId?.()).toBe(undefined)
@@ -1415,6 +1541,156 @@ describe("[FR-005][FR-006][FR-007][FR-008][FR-021][FR-025] 单人口述段落排
     expect(localStorage.length).toBe(0)
     expect(sessionStorage.length).toBe(0)
   })
+
+  test("[FR-007][FR-025] >1500 字长文本段落排版：控制器分块（每块 ≤1500）并发请求、逐块校验只插换行并合并为 done", async () => {
+    const 长文 = "第一句话。".repeat(600)
+    expect(长文.length).toBeGreaterThan(1500)
+    const 校对 = 建记录校对接口()
+    const 校对Api: ProofreadApi = {
+      async proofread(input) {
+        校对.requests.push(input)
+        return { kind: "ok", text: input.text, corrected: false }
+      },
+    }
+    const 段落请求: ParagraphRequest[] = []
+    let 在途 = 0
+    let 最大在途 = 0
+    const 段落Api: StructureApi = {
+      async paragraph(input) {
+        段落请求.push(input)
+        在途++
+        最大在途 = Math.max(最大在途, 在途)
+        await Promise.resolve()
+        在途--
+        const 切 = input.text.indexOf("。")
+        const text =
+          切 === -1 ? input.text : input.text.slice(0, 切 + 1) + "\n\n" + input.text.slice(切 + 1)
+        return { kind: "ok", status: text === input.text ? "unchanged" : "formatted", text }
+      },
+      async record() {
+        return { kind: "failed" }
+      },
+    }
+    const env = 建环境({
+      proofreadApi: 校对Api,
+      currentModel: () => 测试模型,
+      structureApi: 段落Api,
+    })
+    开始录音(env)
+    env.voice.final(长文)
+    await 自然收尾(env)
+    await 等到(
+      () => ["done", "skipped", "failed"].includes(env.controller.paragraphState()?.status ?? ""),
+      4000,
+    )
+
+    expect(段落请求.length).toBeGreaterThanOrEqual(2)
+    for (const 请求 of 段落请求) {
+      expect(请求.text.length).toBeLessThanOrEqual(1500)
+      expect(请求.providerID).toBe(测试模型.providerID)
+      expect(请求.modelID).toBe(测试模型.modelID)
+      expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+    }
+    expect(段落请求.map((请求) => 请求.text).join("")).toBe(长文)
+    expect(最大在途).toBeGreaterThanOrEqual(2)
+    expect(最大在途).toBeLessThanOrEqual(3)
+
+    const 最终 = 取语音草稿(路径)?.text ?? ""
+    expect(最终.replaceAll("\n", "")).toBe(长文)
+    expect(最终.includes("\n\n")).toBe(true)
+    expect(env.controller.paragraphState()).toEqual({ status: "done" })
+    expect(取语音草稿(路径)?.proofread.status).toBe("skipped")
+    expect(env.diarizationCalls).toEqual([])
+  })
+
+  test("[FR-007][FR-025] 长文本段落任一分块 failed 或校验失败：整体 failed 保留校对文本并提示；全部 unchanged 则 skipped", async () => {
+    const 长文 = "第一句话。".repeat(400)
+    for (const 坏 of ["failed", "改写"] as const) {
+      清空全部语音草稿()
+      const 请求们: ParagraphRequest[] = []
+      let 序号 = 0
+      const 段落Api: StructureApi = {
+        async paragraph(input) {
+          请求们.push(input)
+          const 当前序号 = 序号++
+          if (当前序号 === 1) {
+            return 坏 === "failed"
+              ? { kind: "failed" as const }
+              : { kind: "ok" as const, status: "formatted" as const, text: "改写全文" }
+          }
+          const 切 = input.text.indexOf("。")
+          const text =
+            切 === -1 ? input.text : input.text.slice(0, 切 + 1) + "\n" + input.text.slice(切 + 1)
+          return { kind: "ok" as const, status: "formatted" as const, text }
+        },
+        async record() {
+          return { kind: "failed" as const }
+        },
+      }
+      const 校对 = 建记录校对接口()
+      const 校对Api: ProofreadApi = {
+        async proofread(input) {
+          校对.requests.push(input)
+          return { kind: "ok", text: input.text, corrected: false }
+        },
+      }
+      const env = 建环境({
+        proofreadApi: 校对Api,
+        currentModel: () => 测试模型,
+        structureApi: 段落Api,
+      })
+      开始录音(env)
+      env.voice.final(长文)
+      await 自然收尾(env)
+      await 等到(
+        () => ["done", "skipped", "failed"].includes(env.controller.paragraphState()?.status ?? ""),
+        4000,
+      )
+
+      expect(取语音草稿(路径)?.text, 坏).toBe(长文)
+      expect(env.controller.paragraphState(), 坏).toEqual({
+        status: "failed",
+        message: "voice.document.paragraphFailed",
+      })
+      expect(请求们.length, 坏).toBeGreaterThanOrEqual(2)
+    }
+
+    // 多分块全部 unchanged：整体 skipped，保留原文。
+    清空全部语音草稿()
+    const 原样请求们: ParagraphRequest[] = []
+    const 原样段落Api: StructureApi = {
+      async paragraph(input) {
+        原样请求们.push(input)
+        return { kind: "ok" as const, status: "unchanged" as const, text: input.text }
+      },
+      async record() {
+        return { kind: "failed" as const }
+      },
+    }
+    const 校对 = 建记录校对接口()
+    const 校对Api: ProofreadApi = {
+      async proofread(input) {
+        校对.requests.push(input)
+        return { kind: "ok" as const, text: input.text, corrected: false }
+      },
+    }
+    const env = 建环境({
+      proofreadApi: 校对Api,
+      currentModel: () => 测试模型,
+      structureApi: 原样段落Api,
+    })
+    开始录音(env)
+    env.voice.final(长文)
+    await 自然收尾(env)
+    await 等到(
+      () => ["done", "skipped", "failed"].includes(env.controller.paragraphState()?.status ?? ""),
+      4000,
+    )
+
+    expect(原样请求们.length).toBeGreaterThanOrEqual(2)
+    expect(取语音草稿(路径)?.text).toBe(长文)
+    expect(env.controller.paragraphState()).toEqual({ status: "skipped" })
+  })
 })
 
 describe("[FR-026] 隐私与无泄漏", () => {
@@ -1596,7 +1872,7 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
     expect(sessionStorage.length).toBe(0)
   })
 
-  test("[FR-009][FR-018] 同说话人跨长沉默仍按段计算沉默缺口（不因轮次合并丢失）", async () => {
+  test("[FR-009][FR-018] 同说话人跨长沉默拆分轮次且保留沉默缺口（时间线顺序 轮次→沉默→轮次）", async () => {
     const 段们: VoiceSegmentRecord[] = [
       { id: "seg-1", startMs: 0, endMs: 1000, text: "第一段", embedding: 特征甲 },
       { id: "seg-2", startMs: 16000, endMs: 17000, text: "第二段", embedding: 特征甲 },
@@ -1619,11 +1895,13 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
     expect(会话?.rawStatus).toBe("ready")
     expect(会话?.speakers).toHaveLength(2)
     expect(会话?.turns.map((t) => [t.speakerId, t.startMs, t.endMs, t.text])).toEqual([
-      ["s1", 0, 17000, "第一段第二段"],
+      ["s1", 0, 1000, "第一段"],
+      ["s1", 16000, 17000, "第二段"],
       ["s2", 17000, 18000, "对方回应"],
     ])
-    // 沉默按相邻段计算：同说话人合并成轮次后 1000→16000 的缺口仍保留。
     expect(会话?.silences).toEqual([{ startMs: 1000, endMs: 16000 }])
+    expect(会话?.turns[0]!.endMs).toBeLessThanOrEqual(会话!.silences[0]!.startMs)
+    expect(会话?.turns[1]!.startMs).toBeGreaterThanOrEqual(会话!.silences[0]!.endMs)
   })
 
   test("[FR-009][FR-013] 双人固定 2 人；审讯可配 2/4、无效配置回退默认 3", async () => {
@@ -3229,9 +3507,9 @@ describe("[FR-016][FR-020][FR-021][FR-028] 按层插入（T016）", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("[FR-021][FR-022][FR-024][FR-025][FR-026][FR-029] T017 长时/生命周期/隐私与降级集成", () => {
-  test("[FR-022][FR-026] 2 小时连续录音段级夹具：一次分离、逐轮校对、无整场重跑/音频/无界增长，数组线性有界", async () => {
+  test("[FR-022][FR-026] 2 小时连续录音段级夹具（1440×5s）：一次分离、逐轮校对、无整场重跑/音频/无界增长，数组线性有界", async () => {
     const 两小时毫秒 = 2 * 60 * 60 * 1000
-    const 段数 = 240
+    const 段数 = 1440
     const 每段毫秒 = 两小时毫秒 / 段数
     const 维数 = 192
     const 特征甲 = Array.from({ length: 维数 }, (_, 索引) => (索引 === 0 ? 1 : 0))
@@ -3270,7 +3548,7 @@ describe("[FR-021][FR-022][FR-024][FR-025][FR-026][FR-029] T017 长时/生命周
     expect(env.inserted).toEqual([])
 
     await 自然收尾(env)
-    await 等到(() => 取语音会话(路径)?.rawStatus === "ready", 4000)
+    await 等到(() => 取语音会话(路径)?.rawStatus === "ready", 15000)
 
     expect(分离.calls).toEqual([会话id!])
     expect(校对.requests).toHaveLength(段数)
@@ -3810,15 +4088,25 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
           id: "t2",
           speakerId: "s2",
           startMs: 2000,
+          endMs: 3000,
+          text: "乙一",
+          correctedText: "校：乙一",
+          proofreadStatus: "done",
+          confidence: "high",
+        },
+        {
+          id: "t3",
+          speakerId: "s2",
+          startMs: 15000,
           endMs: 16000,
-          text: "乙一乙二",
-          correctedText: "校：乙一乙二",
+          text: "乙二",
+          correctedText: "校：乙二",
           proofreadStatus: "done",
           confidence: "low",
         },
       ])
       expect(会话.silences).toEqual([{ startMs: 3000, endMs: 15000 }])
-      expect(校对.requests.map((请求) => 请求.text)).toEqual(["甲一甲二", "乙一乙二"])
+      expect(校对.requests.map((请求) => 请求.text)).toEqual(["甲一甲二", "乙一", "乙二"])
       for (const 请求 of 校对.requests) {
         expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
       }
@@ -3922,8 +4210,18 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
         id: "t1",
         speakerId: "s1",
         startMs: 0,
+        endMs: 4000,
+        text: "甲一甲二",
+        correctedText: "甲一甲二校对",
+        proofreadStatus: "done",
+        confidence: "high",
+      },
+      {
+        id: "t2",
+        speakerId: "s1",
+        startMs: 14000,
         endMs: 20000,
-        text: "甲一甲二乙一乙二",
+        text: "乙一乙二",
         confidence: "low",
       },
     ])
@@ -4359,7 +4657,7 @@ describe("[FR-011][FR-012][FR-020][FR-025][FR-027][FR-028] T020 双人对话可�
           expect(controller.mergeSpeakers("s2", "s1").ok).toBe(true)
         },
         验证: (会话) => {
-          expect(会话.turns).toHaveLength(1)
+          expect(会话.turns).toHaveLength(2)
           expect(会话.speakers).toHaveLength(1)
         },
       },
@@ -4620,5 +4918,192 @@ describe("[FR-011][FR-012][FR-020][FR-025][FR-027][FR-028] T020 双人对话可�
       localStorage.clear()
       sessionStorage.clear()
     }
+  })
+})
+
+
+/* -------------------------------------------------------------------------- */
+/* 长会话整理分批（>400 轮 / >60000 字）                                       */
+/* -------------------------------------------------------------------------- */
+
+function 造长对话会话(轮次数: number): VoiceSessionDraft {
+  const turns = Array.from({ length: 轮次数 }, (_, 索引) => ({
+    id: `t${索引 + 1}`,
+    speakerId: 索引 % 2 === 0 ? "s1" : "s2",
+    startMs: 索引 * 1000,
+    endMs: (索引 + 1) * 1000,
+    text: `第${索引 + 1}句`,
+    correctedText: `校${索引 + 1}`,
+    proofreadStatus: "done" as const,
+    confidence: "high" as const,
+  }))
+  return {
+    mode: "dialogue",
+    segments: [],
+    speakers: [
+      { id: "s1", label: "说话人1", confidence: "high" },
+      { id: "s2", label: "说话人2", confidence: "high" },
+    ],
+    turns,
+    silences: [],
+    rawStatus: "ready",
+  }
+}
+
+describe("[FR-011][FR-012][FR-021][FR-025] 长会话整理分批", () => {
+  test("[FR-011][FR-021][FR-025] >400 轮次自动分批（每批 ≤350 轮 / ≤50000 字）：多请求按序合并为 ready，轮次不重不漏不编造", async () => {
+    const 会话 = 造长对话会话(430)
+    const 请求们: RecordRequest[] = []
+    const 记录Api: StructureApi = {
+      async paragraph() {
+        return { kind: "failed" as const }
+      },
+      async record(input) {
+        请求们.push(input)
+        const 批次 = 请求们.length
+        return {
+          kind: "ok" as const,
+          status: "ok" as const,
+          blocks: [
+            {
+              kind: "dialogue" as const,
+              sourceTurnIds: input.turns.map((轮次) => 轮次.id),
+              text: `批${批次}`,
+            },
+          ],
+        }
+      },
+    }
+    const env = 建整理环境({
+      mode: "dialogue",
+      session: 会话,
+      recordApi: 记录Api,
+      onSessionChange: () => {},
+    })
+
+    expect(env.controller.generateRecord().ok).toBe(true)
+    await 等到(() => 取语音会话(路径)?.recordStatus !== "processing", 4000)
+
+    expect(请求们).toHaveLength(2)
+    for (const 请求 of 请求们) {
+      expect(请求.mode).toBe("dialogue")
+      expect(请求.turns.length).toBeLessThanOrEqual(350)
+      const 字数 = 请求.turns.reduce((合计, 轮次) => 合计 + 轮次.text.length, 0)
+      expect(字数).toBeLessThanOrEqual(50_000)
+      expect(请求.speakers).toEqual([
+        { id: "s1", label: "说话人1" },
+        { id: "s2", label: "说话人2" },
+      ])
+      expect(请求.providerID).toBe(整理测试模型.providerID)
+      expect(请求.modelID).toBe(整理测试模型.modelID)
+    }
+    expect(请求们.map((请求) => 请求.turns.length)).toEqual([350, 80])
+    const 全部ids = 请求们.flatMap((请求) => 请求.turns.map((轮次) => 轮次.id))
+    expect(全部ids).toEqual(会话.turns.map((轮次) => 轮次.id))
+    expect(new Set(全部ids).size).toBe(430)
+
+    const 完成 = 取语音会话(路径)!
+    expect(完成.recordStatus).toBe("ready")
+    expect(完成.record).toEqual([
+      {
+        kind: "dialogue",
+        sourceTurnIds: 会话.turns.slice(0, 350).map((轮次) => 轮次.id),
+        text: "批1",
+      },
+      {
+        kind: "dialogue",
+        sourceTurnIds: 会话.turns.slice(350).map((轮次) => 轮次.id),
+        text: "批2",
+      },
+    ])
+    expect(完成.rawStatus).toBe("ready")
+    expect(完成.turns).toEqual(会话.turns)
+    expect(完成.recordError).toBe(undefined)
+  })
+
+  test("[FR-012][FR-025] >400 轮次任一批失败：整体 failed 保留原始转写与提示，不写入部分块", async () => {
+    const 会话 = 造长对话会话(430)
+    const 请求们: RecordRequest[] = []
+    const 记录Api: StructureApi = {
+      async paragraph() {
+        return { kind: "failed" as const }
+      },
+      async record(input) {
+        请求们.push(input)
+        if (请求们.length === 2) return { kind: "failed" as const }
+        return {
+          kind: "ok" as const,
+          status: "ok" as const,
+          blocks: [
+            {
+              kind: "dialogue" as const,
+              sourceTurnIds: [input.turns[0]!.id],
+              text: "第一批成功",
+            },
+          ],
+        }
+      },
+    }
+    const env = 建整理环境({
+      mode: "dialogue",
+      session: 会话,
+      recordApi: 记录Api,
+      onSessionChange: () => {},
+    })
+
+    expect(env.controller.generateRecord().ok).toBe(true)
+    await 等到(() => 取语音会话(路径)?.recordStatus !== "processing", 4000)
+
+    expect(请求们).toHaveLength(2)
+    const 完成 = 取语音会话(路径)!
+    expect(完成.recordStatus).toBe("failed")
+    expect(完成.record).toBe(undefined)
+    expect(完成.recordError ?? "").toContain("整理未完成")
+    expect(完成.rawStatus).toBe("ready")
+    expect(完成.turns).toEqual(会话.turns)
+  })
+
+  test("[FR-021][FR-025] >400 轮次整理在途被编辑作废：旧回包到达后不发起剩余批次、不覆盖新状态", async () => {
+    const 会话 = 造长对话会话(430)
+    const 请求们: RecordRequest[] = []
+    const 待决: Array<(结果: RecordOutcome) => void> = []
+    const 记录Api: StructureApi = {
+      async paragraph() {
+        return { kind: "failed" as const }
+      },
+      record(input) {
+        请求们.push(input)
+        return new Promise<RecordOutcome>((resolve) => {
+          待决.push(resolve)
+        })
+      },
+    }
+    const env = 建整理环境({
+      mode: "dialogue",
+      session: 会话,
+      recordApi: 记录Api,
+      onSessionChange: () => {},
+    })
+
+    expect(env.controller.generateRecord().ok).toBe(true)
+    expect(请求们).toHaveLength(1)
+    expect(取语音会话(路径)?.recordStatus).toBe("processing")
+
+    // 旧批次回包尚未返回时编辑轮次：记录代递增、整理过期。
+    expect(env.controller.editTurn("t1", "改后").ok).toBe(true)
+    expect(取语音会话(路径)?.recordStatus).toBe("idle")
+
+    待决[0]!({
+      kind: "ok",
+      status: "ok",
+      blocks: [{ kind: "dialogue", sourceTurnIds: ["t1"], text: "旧批" }],
+    })
+    await 冲刷微任务()
+
+    expect(请求们).toHaveLength(1)
+    const 完成 = 取语音会话(路径)!
+    expect(完成.recordStatus).toBe("idle")
+    expect(完成.record).toBe(undefined)
+    expect(完成.turns[0]?.correctedText).toBe("改后")
   })
 })

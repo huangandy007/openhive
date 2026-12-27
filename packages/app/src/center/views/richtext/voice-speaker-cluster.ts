@@ -32,7 +32,12 @@ export const 审讯预设人数下限 = 2
 export const 审讯预设人数上限 = 4
 /** 段到簇质心余弦低于此值（或缺失特征）标低置信。 */
 export const 聚类低置信阈值 = 0.5
-/** 单次聚类最多处理的有效 embedding 段数，超出确定性降级，避免 n² 矩阵 OOM。 */
+/**
+ * 单次聚类最多处理的有效 embedding 段数，超出确定性降级。
+ * 聚类为 O(n²) 时间（最近邻链）+ n² Float32 相似度矩阵（3000 段约 36MB）；
+ * 2 小时录音按 5s/段约 1440 段、密集 2.5s/段约 2880 段，3000 上限覆盖目标长会话并
+ * 约束浏览器内存；超限仍安全降级 `too_many_segments`，不 OOM/不伪造。
+ */
 export const 聚类最大有效段数 = 3000
 
 export interface 说话人修正输入 {
@@ -286,47 +291,164 @@ export function 聚类说话人(
     return r
   }
 
-  const 合并簇 = (a: number, b: number): void => {
-    const keep = Math.min(a, b)
-    const gone = Math.max(a, b)
+  // 精确全局平均连接合并（与旧实现选择顺序逐位一致），但用「每簇最近邻 + 索引堆」
+  // 代替每轮 O(n²) 全对扫描：堆键为 (相似度 desc, 规范簇对 (a,b) 字典序 asc)，
+  // 与「严格 > + active 升序」的平局规则等价；相似度更新/行重算为 O(n² log n) 级别。
+  const 最佳他簇 = new Int32Array(n).fill(-1)
+  const 最佳相似 = new Float32Array(n).fill(Number.NEGATIVE_INFINITY)
+  const 堆: number[] = []
+  const 堆位 = new Int32Array(n).fill(-1)
+
+  const 重算最佳 = (行: number): void => {
+    let 优 = -1
+    let 优相似 = Number.NEGATIVE_INFINITY
+    const 基 = 行 * n
+    for (const c of active) {
+      if (c === 行) continue
+      const s = 相似度[基 + c]!
+      // active 按根 id 升序：严格 > 让平局保留最小邻簇 id。
+      if (s > 优相似 || (s === 优相似 && (优 === -1 || c < 优))) {
+        优相似 = s
+        优 = c
+      }
+    }
+    最佳他簇[行] = 优
+    最佳相似[行] = 优相似
+  }
+  for (let i = 0; i < n; i++) 重算最佳(i)
+
+  const 行更优 = (甲: number, 乙: number): boolean => {
+    const sa = 最佳相似[甲]!
+    const sb = 最佳相似[乙]!
+    if (sa !== sb) return sa > sb
+    const oa = 最佳他簇[甲]!
+    const ob = 最佳他簇[乙]!
+    if (oa < 0 || ob < 0) return oa >= 0
+    const a1 = 甲 < oa ? 甲 : oa
+    const a2 = 甲 < oa ? oa : 甲
+    const b1 = 乙 < ob ? 乙 : ob
+    const b2 = 乙 < ob ? ob : 乙
+    if (a1 !== b1) return a1 < b1
+    if (a2 !== b2) return a2 < b2
+    return 甲 < 乙
+  }
+  const 交换堆 = (i: number, j: number): void => {
+    const a = 堆[i]!
+    const b = 堆[j]!
+    堆[i] = b
+    堆[j] = a
+    堆位[b] = i
+    堆位[a] = j
+  }
+  const 上浮 = (idx: number): number => {
+    let i = idx
+    while (i > 0) {
+      const p = (i - 1) >> 1
+      if (行更优(堆[p]!, 堆[i]!)) break
+      交换堆(p, i)
+      i = p
+    }
+    return i
+  }
+  const 下沉 = (idx: number): number => {
+    let i = idx
+    const len = 堆.length
+    for (;;) {
+      const l = 2 * i + 1
+      const r = l + 1
+      let 优 = i
+      if (l < len && 行更优(堆[l]!, 堆[优]!)) 优 = l
+      if (r < len && 行更优(堆[r]!, 堆[优]!)) 优 = r
+      if (优 === i) break
+      交换堆(i, 优)
+      i = 优
+    }
+    return i
+  }
+  for (let i = 0; i < n; i++) {
+    堆.push(i)
+    堆位[i] = i
+  }
+  for (let i = (堆.length >> 1) - 1; i >= 0; i--) 下沉(i)
+
+  const 更新堆行 = (行: number): void => {
+    const idx = 堆位[行]!
+    if (idx < 0) return
+    const ni = 上浮(idx)
+    下沉(ni)
+  }
+  const 移除堆行 = (行: number): void => {
+    const idx = 堆位[行]!
+    if (idx < 0) return
+    const lastIdx = 堆.length - 1
+    const last = 堆[lastIdx]!
+    堆位[行] = -1
+    堆.pop()
+    if (idx < lastIdx) {
+      堆[idx] = last
+      堆位[last] = idx
+      const ni = 上浮(idx)
+      下沉(ni)
+    }
+  }
+
+  // 合并次数有界：最多 n - 目标簇数 次，无死循环。
+  while (active.length > 目标簇数 && 堆.length > 0) {
+    const 甲 = 堆[0]!
+    const 乙 = 最佳他簇[甲]!
+    if (乙 < 0) break
+    const keep = Math.min(甲, 乙)
+    const gone = Math.max(甲, 乙)
+    if (keep === gone) break
+    移除堆行(gone)
+
     const sa = 簇大小[keep]!
     const sb = 簇大小[gone]!
     const total = sa + sb
+    const keepBase = keep * n
+    const goneBase = gone * n
     for (const c of active) {
       if (c === keep || c === gone) continue
-      const merged = (sa * 相似度[keep * n + c]! + sb * 相似度[gone * n + c]!) / total
-      相似度[keep * n + c] = merged
+      const merged = (sa * 相似度[keepBase + c]! + sb * 相似度[goneBase + c]!) / total
+      相似度[keepBase + c] = merged
       相似度[c * n + keep] = merged
     }
-    相似度[keep * n + keep] = 1
+    相似度[keepBase + keep] = 1
     簇大小[keep] = total
     parent[gone] = keep
-    const idx = active.indexOf(gone)
-    if (idx !== -1) active.splice(idx, 1)
-  }
+    const gonePos = active.indexOf(gone)
+    if (gonePos !== -1) active.splice(gonePos, 1)
 
-  // 平均连接层次聚类：每轮取全局最大平均相似度簇对合并（平局取最小根 id 对，确定性）。
-  // 合并次数有界：最多 n - 目标簇数 轮，无死循环。
-  while (active.length > 目标簇数) {
-    let 最优相似 = Number.NEGATIVE_INFINITY
-    let 最优a = -1
-    let 最优b = -1
-    for (let ai = 0; ai < active.length; ai++) {
-      const a = active[ai]!
-      const row = a * n
-      for (let bi = ai + 1; bi < active.length; bi++) {
-        const b = active[bi]!
-        const s = 相似度[row + b]!
-        // active 按根 id 升序，严格 > 让平局保留最小 (a,b)。
-        if (s > 最优相似) {
-          最优相似 = s
-          最优a = a
-          最优b = b
+    // keep 行最近邻需整体重算；其他行仅在旧最近邻 gone / 相似度下降时重算。
+    重算最佳(keep)
+    更新堆行(keep)
+    for (const c of active) {
+      if (c === keep) continue
+      const oldOther = 最佳他簇[c]!
+      const oldSim = 最佳相似[c]!
+      const newKeepSim = 相似度[keepBase + c]!
+      if (oldOther === gone) {
+        重算最佳(c)
+        更新堆行(c)
+      } else if (oldOther === keep) {
+        if (newKeepSim >= oldSim) {
+          if (newKeepSim !== oldSim) {
+            最佳相似[c] = newKeepSim
+            更新堆行(c)
+          }
+        } else {
+          重算最佳(c)
+          更新堆行(c)
         }
+      } else if (
+        newKeepSim > oldSim ||
+        (newKeepSim === oldSim && keep < oldOther)
+      ) {
+        最佳他簇[c] = keep
+        最佳相似[c] = newKeepSim
+        更新堆行(c)
       }
     }
-    if (最优a === -1) break
-    合并簇(最优a, 最优b)
   }
 
   interface 簇信息 {

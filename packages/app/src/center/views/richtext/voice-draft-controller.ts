@@ -13,6 +13,7 @@ import type {
   RecordOutcome,
   RecordRequest,
   RecordSpeakerInput,
+  RecordTurnInput,
   StructureApi,
 } from "@/voice/structure-api"
 import { 浏览器语音依赖, type VoiceRuntimeDeps } from "@/voice/support"
@@ -68,6 +69,7 @@ import {
   分段并发上限,
   定位分段,
   拆分校对分段,
+  拆分段落排版分段,
   type 已应用分段,
   type 校对分段,
 } from "./voice-proofread-chunks"
@@ -323,6 +325,12 @@ const 整理失败提示 = "整理未完成，已保留原始转写"
 const 整理无模型提示 = "未选择模型，整理未完成，已保留原始转写"
 const 整理接口缺失提示 = "整理接口不可用，已保留原始转写"
 const 整理空内容提示 = "没有可整理的转写内容，已保留原始转写"
+/**
+ * 031 长会话整理分批上限：后台上限为 400 轮 / 60000 字；前端留余量按 350 轮 / 50000 字
+ * 分批连续请求，结果按批次顺序合并（任一批次失败即整体 failed 保留原始转写）。
+ */
+const 整理批次最大轮次数 = 350
+const 整理批次最大总字数 = 50_000
 
 type 轮次校对结果 =
   | { readonly kind: "stale" }
@@ -393,6 +401,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   let 待处理会话ID: string | undefined
   /** 031 T015：整理请求代次；每次显式/自动生成递增，过期（编辑/合并/拆分/重映射/生命周期）递增作废旧回包。 */
   let 记录代 = 0
+  /** 031：当前会话任务对应的录音模式快照（不依赖随时可能被外部改写的 store.mode）。 */
+  let 活动任务模式: VoiceMode | undefined
 
   const 读存储模式 = (): VoiceMode => (store.getMode ? store.getMode(path) : 取语音模式(path))
   const 写存储模式 = (mode: VoiceMode): void => {
@@ -427,7 +437,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     写存储模式(deps.mode)
   }
 
-  const 当前模式 = (): VoiceMode => 读存储模式()
+  // 录音/定稿期间以本次录音开始时的模式快照为准：外部实例误改 store.mode 不得让本次
+  // 录音悄悄变成单人口述（FR-003/FR-021）。
+  const 当前模式 = (): VoiceMode => 本次录音模式() ?? 读存储模式()
 
   function 通知会话(session: VoiceSessionDraft | undefined): void {
     deps.onSessionChange?.(session)
@@ -481,6 +493,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     设活动会话ID(undefined)
     设高亮轮次(undefined)
     待处理会话ID = undefined
+    活动任务模式 = undefined
     作废记录任务()
   }
 
@@ -524,7 +537,11 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   function 设置模式(next: VoiceMode): 模式切换结果 {
     const 当前 = 当前模式()
     if (next === 当前) return { ok: true, mode: 当前 }
-    if (采集忙碌阶段()) return { ok: false, mode: 当前, reason: "recording" }
+    // 采集忙碌（本实例录音/定稿，或同路径分屏另一实例持有采集权）一律拒绝改模式，
+    // 避免录音期间的 store.mode 与本次录音快照漂移（FR-003）。
+    if (采集忙碌阶段() || coordinator.isBlocked(ownerId)) {
+      return { ok: false, mode: 当前, reason: "recording" }
+    }
     if (存在未插入草稿()) return { ok: false, mode: 当前, reason: "draft_pending" }
     丢弃会话运行态()
     清全部派生状态()
@@ -538,16 +555,18 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   function 开始会话任务(): 会话任务令牌 | undefined {
-    if (当前模式() === "dictation") return undefined
+    const mode = 当前模式()
+    if (mode === "dictation") return undefined
     const sessionId = 会话流程ID()
     if (sessionId === undefined || sessionId.trim() === "") return undefined
     const token = 推进存储会话代次()
+    活动任务模式 = mode
     return { token, sessionId }
   }
 
   function 会话任务仍有效(token: 会话任务令牌 | undefined): boolean {
     if (token === undefined) return false
-    if (当前模式() === "dictation") return false
+    if (活动任务模式 === undefined || 活动任务模式 === "dictation") return false
     if (读会话代次() !== token.token) return false
     return 会话流程ID() === token.sessionId
   }
@@ -656,6 +675,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
    * 031 T015/T020：发起一次整理（审讯：手动映射确认后自动调用 / 显式 `generateRecord`；
    * 对话：仅用户显式 `generateRecord`，不自动触发）。先作废旧整理回包与旧会话令牌，
    * 写 processing（或立即 failed 提示），再异步调用 `/record`。不自动重试；失败/超时保留原始层。
+   * >400 轮 / >60000 字由 `拆分整理请求` 分批连续请求并按批次合并。
    */
   function 启动整理记录(当前: VoiceSessionDraft): 会话修正结果 {
     if (当前.mode !== "interrogation" && 当前.mode !== "dialogue") {
@@ -698,42 +718,80 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     const 处理中 = 整理处理中会话(当前)
     写存储会话(处理中)
     通知会话(处理中)
-    void 运行整理请求(请求, 本次代)
+    void 运行整理请求(拆分整理请求(请求), 本次代)
     return { ok: true, session: 处理中 }
   }
 
-  async function 运行整理请求(请求: RecordRequest, 代: number): Promise<void> {
+  /** 031 长会话：按 ≤350 轮 / ≤50000 字切分 `/record` 请求，保持轮次顺序与来源不变。 */
+  function 拆分整理请求(请求: RecordRequest): RecordRequest[] {
+    const 总字数 = 请求.turns.reduce((合计, 轮次) => 合计 + 轮次.text.length, 0)
+    if (请求.turns.length <= 整理批次最大轮次数 && 总字数 <= 整理批次最大总字数) return [请求]
+    const 批次们: RecordRequest[] = []
+    let 当前批次: RecordTurnInput[] = []
+    let 当前字数 = 0
+    const 提交 = () => {
+      if (当前批次.length === 0) return
+      批次们.push({ ...请求, turns: 当前批次 })
+      当前批次 = []
+      当前字数 = 0
+    }
+    for (const 轮次 of 请求.turns) {
+      if (
+        当前批次.length >= 整理批次最大轮次数 ||
+        (当前批次.length > 0 && 当前字数 + 轮次.text.length > 整理批次最大总字数)
+      ) {
+        提交()
+      }
+      当前批次.push(轮次)
+      当前字数 += 轮次.text.length
+    }
+    提交()
+    return 批次们
+  }
+
+  /** 会话仍处于可落定整理结果的同一次处理中（模式/就绪/角色映射/processing 全一致）。 */
+  function 整理仍可落地(当前: VoiceSessionDraft | undefined): 当前 is VoiceSessionDraft {
+    if (当前 === undefined) return false
+    if (当前.mode !== "interrogation" && 当前.mode !== "dialogue") return false
+    if (当前.rawStatus !== "ready") return false
+    if (当前.recordStatus !== "processing") return false
+    if (当前.mode === "interrogation" && 当前.roleMappingConfirmed !== true) return false
+    return true
+  }
+
+  async function 运行整理请求(批次们: readonly RecordRequest[], 代: number): Promise<void> {
     const 接口 = deps.structureApi
     if (接口 === undefined) return
-    let 结果: RecordOutcome
-    try {
-      结果 = await 接口.record(请求)
-    } catch {
-      结果 = { kind: "failed" }
+    const 合并块们: VoiceRecordBlock[] = []
+    let 批次失败 = false
+    for (const 请求 of 批次们) {
+      // 过期（重映射/编辑/合并/拆分/清空/生命周期/新录音/新整理）：停止后续批次，不落地。
+      if (代 !== 记录代) return
+      let 结果: RecordOutcome
+      try {
+        结果 = await 接口.record(请求)
+      } catch {
+        结果 = { kind: "failed" }
+      }
+      if (代 !== 记录代) return
+      if (!整理仍可落地(读存储会话())) return
+      if (
+        结果.kind !== "ok" ||
+        (结果.status !== "ok" && 结果.status !== "partial") ||
+        结果.blocks.length === 0
+      ) {
+        批次失败 = true
+        break
+      }
+      合并块们.push(...结果.blocks)
     }
-    // 过期（重映射/编辑/合并/拆分/清空/生命周期/新录音/新整理）丢弃，绝不覆盖新状态。
     if (代 !== 记录代) return
     const 当前 = 读存储会话()
-    if (当前 === undefined) return
-    if (
-      (当前.mode !== "interrogation" && 当前.mode !== "dialogue") ||
-      当前.rawStatus !== "ready"
-    ) {
-      return
-    }
-    if (当前.recordStatus !== "processing") return
-    if (当前.mode === "interrogation" && 当前.roleMappingConfirmed !== true) return
+    if (!整理仍可落地(当前)) return
 
-    let 下一: VoiceSessionDraft
-    if (
-      结果.kind === "ok" &&
-      (结果.status === "ok" || 结果.status === "partial") &&
-      结果.blocks.length > 0
-    ) {
-      下一 = 整理完成会话(当前, 结果.blocks)
-    } else {
-      下一 = 整理失败会话(当前, 整理失败提示)
-    }
+    const 下一: VoiceSessionDraft = 批次失败
+      ? 整理失败会话(当前, 整理失败提示)
+      : 整理完成会话(当前, 合并块们)
     写存储会话(下一)
     通知会话(下一)
   }
@@ -974,7 +1032,10 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
 
   /**
    * 031 单人口述段落排版 pass（FR-007 / FR-025 / data-model §4.1）。
-   * 复用路径校对代次 + 文本快照作废回包；失败/校验失败保留校对文本并标 failed 提示，不抛错、不重试。
+   * >1500 字按 `拆分段落排版分段` 分块并发（上限复用 `分段并发上限`）逐块请求并校验
+   * 只插入换行，再按原文顺序合并；任一块失败/校验失败整体 failed 保留校对文本并提示；
+   * 全部 unchanged ⇒ skipped；任一块 formatted ⇒ done 更新文本。
+   * 复用路径校对代次 + 文本快照作废回包；不抛错、不重试。
    */
   async function 运行段落排版(校对文本: string, 模型: VoiceModelRef, 代: number): Promise<void> {
     const 接口 = deps.structureApi
@@ -982,38 +1043,78 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     if (store.proofreadToken(path) !== 代 || 当前文本() !== 校对文本) return
     写存储段落({ status: "processing" })
 
-    let 结果: ParagraphOutcome
-    try {
-      结果 = await 接口.paragraph({
-        text: 校对文本,
-        providerID: 模型.providerID,
-        modelID: 模型.modelID,
-      })
-    } catch {
-      结果 = { kind: "failed" }
-    }
+    const 分段们 = 拆分段落排版分段(校对文本)
+    const 结果们: Array<string | undefined> = Array.from({ length: 分段们.length }, () => undefined)
+    let 失败 = false
+    let 陈旧 = false
+    let 已格式化 = false
+    let 下一个 = 0
+    const 工人 = Array.from({ length: Math.min(分段并发上限, 分段们.length) }, async () => {
+      for (;;) {
+        if (失败 || 陈旧) return
+        if (store.proofreadToken(path) !== 代) {
+          陈旧 = true
+          return
+        }
+        const 序号 = 下一个++
+        if (序号 >= 分段们.length) return
+        const 段 = 分段们[序号]!
+        let 结果: ParagraphOutcome
+        try {
+          结果 = await 接口.paragraph({
+            text: 段.source,
+            providerID: 模型.providerID,
+            modelID: 模型.modelID,
+          })
+        } catch {
+          结果 = { kind: "failed" }
+        }
+        if (store.proofreadToken(path) !== 代) {
+          陈旧 = true
+          return
+        }
+        if (结果.kind === "failed") {
+          失败 = true
+          return
+        }
+        if (结果.status === "unchanged") {
+          结果们[序号] = 段.source
+          continue
+        }
+        if (!仅插入换行(段.source, 结果.text)) {
+          失败 = true
+          return
+        }
+        已格式化 = true
+        结果们[序号] = 结果.text
+      }
+    })
+    await Promise.all(工人)
 
     // 代次变了（编辑/清空/重录/取消/生命周期/卸载/插入/新一轮校对）⇒ 旧回包丢弃，
     // 不动文本与状态（也不能清掉新流程可能已写入的段落状态）。
-    if (store.proofreadToken(path) !== 代) return
+    if (陈旧 || store.proofreadToken(path) !== 代) return
     if (当前文本() !== 校对文本) {
       // 同路径绕过控制器改了文本（未推进代次）：取消处理中状态，旧回包不落地。
       取消在途段落()
       return
     }
-    if (结果.kind === "failed") {
+    if (失败 || 结果们.some((项) => 项 === undefined)) {
       写存储段落({ status: "failed", message: 段落失败提示 })
       return
     }
-    if (结果.status === "unchanged") {
+    const 合并 = 结果们.map((项) => 项 ?? "").join("")
+    if (!仅插入换行(校对文本, 合并)) {
+      写存储段落({ status: "failed", message: 段落失败提示 })
+      return
+    }
+    // 保留旧语义：以各块后端状态为准；全部 unchanged 才 skipped，任一 formatted 即 done
+    //（即使 formatted 结果恰好与原文逐字相同，也按后端「已整理」落状态）。
+    if (!已格式化) {
       写存储段落({ status: "skipped" })
       return
     }
-    if (!仅插入换行(校对文本, 结果.text)) {
-      写存储段落({ status: "failed", message: 段落失败提示 })
-      return
-    }
-    store.setText(path, 结果.text)
+    if (合并 !== 校对文本) store.setText(path, 合并)
     写存储段落({ status: "done" })
   }
 
@@ -1492,6 +1593,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
         // 任何过期回包由令牌丢弃。
         needProofread = false
         停止时会话清理()
+        // 若 store.mode 在录音期间被外部/分屏实例改写，停止时按本次录音模式恢复，避免
+        // 界面模式与刚生成的会话模式不一致（FR-003/FR-021）。
+        if (读存储模式() !== 录音模式) 写存储模式(录音模式)
         void 运行会话流水线(录音模式)
       }
       设本次录音模式(undefined)
@@ -1663,13 +1767,26 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     分段任务 = undefined
     needProofread = false
     store.bumpProofreadToken(path)
-    // 031：清会话/段落派生状态与任务；录音中仍保留本次录音模式用于只读守卫与停止分支。
+    if (采集忙碌阶段()) {
+      // 031：录音/定稿进行中清空只清草稿文本与派生状态（FR-021），保留本次录音模式、
+      // 活动/待处理会话 ID 与只读守卫：继续录音后停止仍按开始时模式进入分离/校对流水线。
+      作废记录任务()
+      作废会话任务()
+      活动任务模式 = undefined
+      设高亮轮次(undefined)
+      清全部派生状态()
+      store.clear(path)
+      写存储模式(本次录音模式() ?? 读存储模式())
+      设待定稿([])
+      return
+    }
+    // 031：空闲清空：清会话/段落派生状态与任务；模式及其他运行态归位默认单人口述。
     丢弃会话运行态()
     清全部派生状态()
     store.clear(path)
     写存储模式("dictation")
     设待定稿([])
-    if (!采集忙碌阶段()) 设本次录音模式(undefined)
+    设本次录音模式(undefined)
   }
 
   function 采集忙碌阶段(): boolean {

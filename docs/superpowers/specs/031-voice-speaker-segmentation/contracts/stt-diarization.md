@@ -49,11 +49,11 @@ WS /stt/ws/transcribe?model=paraformer-zh-streaming[&diarizationSession=<session
 
 ## 4. 查询接口
 
-对外经 nginx `/stt/` 前缀透传（上游内部路径去掉 `/stt`）：
+对外经 nginx `/stt/diarization/` 独立 location 透传（上游内部路径去掉 `/stt`，转发到 `/diarization/`）：
 
 ```http
 GET /stt/diarization/sessions/{sessionId}
-Authorization: Bearer <nginx 注入的内部 token>   # 运行期由既有 nginx /stt/ 鉴权与限流覆盖
+Authorization: Bearer <nginx 注入的内部 token>   # 独立限流桶 + 同套 Origin/auth_request/Bearer 保护
 ```
 
 响应 200（合法会话）：
@@ -77,7 +77,10 @@ Authorization: Bearer <nginx 注入的内部 token>   # 运行期由既有 nginx
 - 缺 `sessionId` 或非法路径：`400`（或路由 404）；前端按失败处理并降级。
 - 若某段无 embedding：`embedding` 字段省略（不是 `null` 数组）；前端标记低置信。
 - 响应只含段元数据与文本；不返回音频、不返回 speaker 标签（聚类在前端完成）。
-- 运行期边界：生产经 nginx `location /stt/`（Origin/auth_request/限流/Bearer），不能额外暴露公网端口；开发真栈经既有 Vite `/stt` 代理；测试用假响应/本地进程。
+- 运行期边界：生产经 nginx `location /stt/`（WS：Origin/auth_request/限流/Bearer）与
+  `location /stt/diarization/`（查询：同套 Origin/auth_request/Bearer/审计，独立限流桶，不套
+  `limit_conn voice_conn 1`，避免 WS 关闭握手期间查询撞 429），不能额外暴露公网端口；开发真栈经既有
+  Vite `/stt` 代理；测试用假响应/本地进程。
 
 ## 5. 配置与部署
 

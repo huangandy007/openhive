@@ -103,16 +103,6 @@ function 解析选择值(值: string): 默认角色选择 {
   return ""
 }
 
-function 自定义指派(文本: string, 文案: 角色文案): 角色指派 | undefined {
-  const 名 = 文本.trim()
-  if (名 === "") return undefined
-  if (名 === 文案.investigatorA || 名 === 文案.investigatorB) {
-    return { role: "investigator", roleLabel: 名 }
-  }
-  if (名 === 文案.suspect) return { role: "suspect", roleLabel: 名 }
-  return { role: "other", roleLabel: 名 }
-}
-
 function 从会话生成映射草稿(
   说话人们: readonly SpeakerLabel[],
   文案: 角色文案,
@@ -148,8 +138,7 @@ function 有效指派(项: 映射草稿项 | undefined, 文案: 角色文案): �
   if (项.choice === "suspect") return { role: "suspect", roleLabel: 文案.suspect }
   const 名 = 项.custom.trim()
   if (项.choice !== "custom" || 名 === "") return undefined
-  const 默认 = 自定义指派(名, 文案)
-  if (默认 !== undefined && (默认.role === "investigator" || 默认.role === "suspect")) return 默认
+  // 自定义名称不改写语义角色：只保留用户此前选择/会话已有的语义角色，不按文本推断。
   return { role: 项.role, roleLabel: 名 }
 }
 
@@ -421,10 +410,11 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
           },
         }
       }
-      const 角色 = 自定义指派(值, 角色文案())
+      // 自定义输入只替换显示名，保留用户已选的语义角色（默认未选时为空草稿项的 other）；
+      // 不从姓名文本推断角色（FR-014：不自动推断/不自动实名）。
       return {
         ...旧,
-        [speakerId]: { choice: "custom", custom: 值, role: 角色?.role ?? "other" },
+        [speakerId]: { choice: "custom", custom: 值, role: 当前.role },
       }
     })
   }
@@ -720,6 +710,8 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                   data-slot="voice-turn"
                   data-turn-id={轮次.id}
                   data-speaker-id={轮次.speakerId}
+                  data-start-ms={轮次.startMs}
+                  data-end-ms={轮次.endMs}
                   data-confidence={轮次.confidence ?? "high"}
                   data-proofread-status={轮次.proofreadStatus ?? "idle"}
                   data-highlighted={高亮() ? "true" : "false"}

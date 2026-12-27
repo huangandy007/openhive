@@ -41,8 +41,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import os
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -71,11 +73,70 @@ SAMPLE_RATE = 16_000
 SPEAKER_EMBEDDING_DIM = 192
 
 
+# ModelScope/FunASR model id for the cam++ speaker embedding model. Under the
+# offline read-only deployment cache (MODELSCOPE_CACHE=/app/models), ModelScope's
+# cache layout is ``<cache>/models/<model_id>`` (verified against the local
+# D:/stt-server/models layout); resolving to that directory avoids hub/network
+# lookups and metadata writes at load time. Explicit local paths and
+# OPENHIVE_SPK_MODEL_DIR take precedence.
+_CAMPPUS_MODEL_ID = "iic/speech_campplus_sv_zh-cn_16k-common"
+_SPEAKER_MODEL_ALIASES = {
+    "cam++": _CAMPPUS_MODEL_ID,
+    "campplus": _CAMPPUS_MODEL_ID,
+    "campplus_cn_common": _CAMPPUS_MODEL_ID,
+    "speech_campplus_sv_zh-cn_16k-common": _CAMPPUS_MODEL_ID,
+}
+SPEAKER_MODEL_DIR_ENV = "OPENHIVE_SPK_MODEL_DIR"
+
+
+def resolve_speaker_model_source(model_name: str) -> str:
+    """Resolve a configured speaker model name to a local dir when available.
+
+    Resolution order:
+    1. ``model_name`` itself if it is an existing directory;
+    2. ``OPENHIVE_SPK_MODEL_DIR`` (explicit offline deployment override) if it
+       is an existing directory and the configured name is a known cam++ alias
+       (or a ModelScope model id);
+    3. ``<MODELSCOPE_CACHE>/models/<model_id>`` then ``<MODELSCOPE_CACHE>/<model_id>``
+       for cam++ aliases / ``<iic>/<model>`` model ids;
+    4. the original ``model_name`` (fallback to ModelScope/FunASR resolution).
+    """
+    cleaned = model_name.strip() if isinstance(model_name, str) else ""
+    if not cleaned:
+        return cleaned
+    direct = Path(cleaned).expanduser()
+    if direct.is_dir():
+        return str(direct)
+
+    model_id = _SPEAKER_MODEL_ALIASES.get(cleaned.lower())
+    if model_id is None and "/" in cleaned:
+        model_id = cleaned
+
+    if model_id is not None:
+        override = os.environ.get(SPEAKER_MODEL_DIR_ENV, "").strip()
+        if override:
+            override_path = Path(override).expanduser()
+            if override_path.is_dir():
+                return str(override_path)
+        cache = os.environ.get("MODELSCOPE_CACHE", "").strip()
+        if cache:
+            cache_root = Path(cache).expanduser()
+            for candidate in (cache_root / "models" / model_id, cache_root / model_id):
+                if candidate.is_dir():
+                    return str(candidate)
+    return cleaned
+
+
 def load_speaker_model(model_name: str) -> Any:
-    """Load the FunASR speaker embedding model on CPU (called lazily)."""
+    """Load the FunASR speaker embedding model on CPU (called lazily).
+
+    Prefers an existing local model directory (offline read-only cache safe);
+    falls back to the configured name when no local directory is present.
+    """
     from funasr import AutoModel
 
-    return AutoModel(model=model_name, device="cpu", disable_update=True)
+    source = resolve_speaker_model_source(model_name)
+    return AutoModel(model=source, device="cpu", disable_update=True)
 
 
 def _normalize_embedding(raw: Any) -> list[float] | None:

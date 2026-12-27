@@ -1,9 +1,9 @@
 /**
  * 031 语音轮次合并与沉默缺口（data-model §5.2 · FR-009 / FR-018 / FR-024）。
  *
- * 纯函数：按时间排序后把同一说话人的连续段合并为轮次，跨说话人强制拆开；
- * 相邻时间段间隔 >= SILENCE_GAP_MIN_MS 记录为仅含时间的 SilenceGap（不生成任何文字）。
- * 不修改入参，不碰 store / DOM / 网络。
+ * 纯函数：按时间排序后把同一说话人的连续段合并为轮次，跨说话人或相邻段间隔
+ * >= SILENCE_GAP_MIN_MS 强制拆开；相邻时间段间隔 >= SILENCE_GAP_MIN_MS 记录为仅含时间的
+ * SilenceGap（不生成任何文字）。不修改入参，不碰 store / DOM / 网络。
  */
 
 import type {
@@ -45,14 +45,17 @@ function 校验时间段(startMs: number, endMs: number, 名称: string): void {
 }
 
 /**
- * 按时间顺序把段合并为轮次：同一说话人连续段合并，说话人切换即拆开。
+ * 按时间顺序把段合并为轮次：同一说话人连续段合并，说话人切换即拆开；
+ * 同一说话人相邻段间隔 >= 沉默阈值时同样拆开（轮次不得跨过沉默区间，保持时间线顺序）。
  * `startMs = min(段.startMs)`、`endMs = max(段.endMs)`、`text` 为段原文直接拼接；
  * 任一段分配为 low 置信则整个轮次标 low。所有段必须恰好被分配一次。
  */
 export function 合并为轮次(
   segments: readonly VoiceSegmentRecord[],
   assignments: readonly SpeakerAssignment[],
+  沉默阈值: number = SILENCE_GAP_MIN_MS,
 ): readonly VoiceTurn[] {
+  const 有效阈值 = Number.isFinite(沉默阈值) && 沉默阈值 >= 0 ? 沉默阈值 : SILENCE_GAP_MIN_MS
   const 分配表 = new Map<SegmentId, SpeakerAssignment>()
   for (const item of assignments) {
     if (分配表.has(item.segmentId)) throw new Error(`说话人分配重复：${item.segmentId}`)
@@ -100,7 +103,11 @@ export function 合并为轮次(
       throw new Error(`语音段说话人 id 非法：${seg.id}`)
     }
     const low = 分配.confidence !== "high"
-    if (当前 && 当前.speakerId === 分配.speakerId) {
+    if (
+      当前 &&
+      当前.speakerId === 分配.speakerId &&
+      seg.startMs - 当前.endMs < 有效阈值
+    ) {
       当前.startMs = Math.min(当前.startMs, seg.startMs)
       当前.endMs = Math.max(当前.endMs, seg.endMs)
       当前.文本们.push(seg.text)
@@ -151,14 +158,14 @@ export function 计算沉默缺口(
   return gaps
 }
 
-/** 一次性得到轮次与沉默缺口（沉默按相邻段计算，含同说话人长停顿）。 */
+/** 一次性得到轮次与沉默缺口（沉默按相邻段计算，含同说话人长停顿并拆分轮次）。 */
 export function 构建轮次(
   segments: readonly VoiceSegmentRecord[],
   assignments: readonly SpeakerAssignment[],
   沉默阈值: number = SILENCE_GAP_MIN_MS,
 ): 轮次构建结果 {
   return {
-    turns: 合并为轮次(segments, assignments),
+    turns: 合并为轮次(segments, assignments, 沉默阈值),
     silences: 计算沉默缺口(segments, 沉默阈值),
   }
 }

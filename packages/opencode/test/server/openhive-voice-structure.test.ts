@@ -826,6 +826,33 @@ describe("校验模型块：schema / 来源引用 / 角色 [FR-016][FR-019][FR-0
     expect(匿名.kind).toBe("fallback")
   })
 
+  test("[FR-014][FR-019] 自定义角色名保留语义角色（张警官=investigator、王某=suspect）⇒ 审讯 qa 块与 record 通过", async () => {
+    const 自定义上下文 = {
+      mode: "interrogation" as const,
+      speakers: [
+        { id: "s1", label: "张警官", role: "investigator" as const, roleLabel: "张警官" },
+        { id: "s2", label: "王某", role: "suspect" as const, roleLabel: "王某" },
+      ],
+      turns: [
+        { id: "c1", speakerId: "s1", startMs: 0, endMs: 1000, text: "你叫什么名字？" },
+        { id: "c2", speakerId: "s2", startMs: 1000, endMs: 2000, text: "我叫张三。" },
+      ],
+      glossary: ["张三"],
+    }
+    const 块 = {
+      kind: "qa",
+      sourceTurnIds: ["c1", "c2"],
+      question: "你叫什么名字？",
+      answer: "我叫张三。",
+    } as const
+    expect(校验模型块(块, 自定义上下文)).toEqual(块)
+    const 结果 = await record({
+      ...自定义上下文,
+      call: async () => JSON.stringify({ blocks: [块] }),
+    })
+    expect(结果).toEqual({ status: "ok", blocks: [块] })
+  })
+
   test("[FR-011][FR-016] 对话块不做问答角色硬校验（无角色也可通过）", () => {
     const 匿名对话 = {
       mode: "dialogue" as const,
@@ -1020,6 +1047,51 @@ describe("受保护事实校验：数字/日期/金额/账号/电话/证件号/�
     // A-not-A 问句不当作否定反转
     expect(试否定("是不是张三？", "是张三。").kind).toBe("note")
     expect(试否定("有没有去过？", "去过。").kind).toBe("note")
+  })
+
+  test("[FR-017][FR-019] 事实校验对称：块新增来源不存在的否定/确定性表达 ⇒ 拒绝；没有/没、未曾/未等价归一放行", () => {
+    function 试否定(源: string, 块: string) {
+      const 上下文 = {
+        mode: "interrogation" as const,
+        speakers: 事实说话人,
+        turns: [{ id: "z", speakerId: "d", startMs: 0, endMs: 1000, text: 源 }],
+        glossary: [],
+      }
+      return 校验模型块({ kind: "note", sourceTurnIds: ["z"], text: 块 }, 上下文)
+    }
+
+    for (const [源, 块] of [
+      ["他去了现场。", "他没有去现场。"],
+      ["他去了现场。", "他没去现场。"],
+      ["他是张三。", "他不是张三。"],
+      ["他去了现场。", "他可能去了现场。"],
+      ["他去了现场。", "他确定去了现场。"],
+      ["他去了现场。", "他不一定去了现场。"],
+    ] as const) {
+      const 结果 = 试否定(源, 块)
+      expect(结果.kind, `${源} → ${块}`).toBe("fallback")
+      if (结果.kind === "fallback") {
+        expect(结果.reasons.some((r) => r.includes("来源中不存在的否定/确定性表达"))).toBe(true)
+      }
+    }
+
+    // 语义不变的常见等价写法（没有/没、未曾/未）不得误拒；原有否定仍被保留。
+    for (const [源, 块] of [
+      ["他没有去现场。", "他没去现场。"],
+      ["他没去现场。", "他没有去现场。"],
+      ["他未曾去过现场。", "他未去过现场。"],
+      ["他未去过现场。", "他未曾去过现场。"],
+      ["他可能去了现场。", "他可能去了现场。"],
+      ["他去了现场。", "他去了现场。"],
+    ] as const) {
+      expect(试否定(源, 块).kind, `${源} → ${块}`).toBe("note")
+    }
+
+    // 删除来源否定仍拒绝（原单向保护保留）。
+    expect(试否定("他没有去现场。", "他去了现场。").kind).toBe("fallback")
+    // A-not-A 问句与「未来」不误判。
+    expect(试否定("你是不是张三？", "你是张三。").kind).toBe("note")
+    expect(试否定("他未来会去。", "他会去。").kind).toBe("note")
   })
 
   test("[FR-019] 事实校验只针对块引用的来源轮次：引用缺了含事实的轮次 ⇒ 拒绝", () => {

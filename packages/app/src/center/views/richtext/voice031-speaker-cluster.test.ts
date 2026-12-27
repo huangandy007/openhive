@@ -253,6 +253,70 @@ describe("聚类说话人", () => {
     expect(dup.assignments).toEqual([])
   })
 
+  test("[FR-013][FR-024] 长会话 1500 段 × 192 维（5s/段）真实分布：线性规模聚类在宽松时限内完成且确定性", () => {
+    const 段数 = 1500
+    const 维数 = 192
+    const 段们: VoiceSegmentRecord[] = Array.from({ length: 段数 }, (_, 索引) => {
+      const 簇 = 索引 % 3
+      const 向量 = new Array<number>(维数).fill(0)
+      向量[簇 * 8] = 1
+      for (let d = 1; d <= 7; d++) 向量[簇 * 8 + d] = ((索引 * 7 + d * 13) % 17) / 100
+      向量[24 + ((索引 * 3) % 168)] = 0.05
+      return {
+        id: `seg-${String(索引 + 1).padStart(4, "0")}`,
+        startMs: 索引 * 5000,
+        endMs: (索引 + 1) * 5000,
+        text: `第${索引 + 1}段`,
+        embedding: 向量,
+      }
+    })
+    const 开始 = Date.now()
+    const 结果 = 聚类说话人(段们, 3)
+    const 耗时 = Date.now() - 开始
+    expect(结果.status).toBe("clustered")
+    expect(结果.speakerCount).toBe(3)
+    expect(结果.assignments).toHaveLength(段数)
+    for (let 簇 = 0; 簇 < 3; 簇++) {
+      const 归属 = new Set(
+        结果.assignments
+          .filter((_, 索引) => 索引 % 3 === 簇)
+          .map((分配项) => 分配项.speakerId),
+      )
+      expect(归属.size).toBe(1)
+    }
+    expect(结果.assignments.every((分配项) => 分配项.confidence === "high")).toBe(true)
+    console.log(`[cluster-bench] 1500×192 耗时 ${耗时}ms`)
+    expect(耗时).toBeLessThan(30_000)
+    // 确定性：重复调用结果完全一致。
+    expect(聚类说话人(段们, 3)).toEqual(结果)
+  })
+
+  test("[FR-013] 优化后可处理上限内 3000 有效段（不再 O(n³) 退化），簇归属正确且可复现", () => {
+    const 段数 = 聚类最大有效段数
+    const 段们: VoiceSegmentRecord[] = Array.from({ length: 段数 }, (_, 索引) => ({
+      id: `seg-${索引}`,
+      startMs: 索引 * 5000,
+      endMs: (索引 + 1) * 5000,
+      text: `第${索引}段`,
+      embedding: 索引 % 2 === 0 ? A : B,
+    }))
+    const 开始 = Date.now()
+    const 结果 = 聚类说话人(段们, 2)
+    const 耗时 = Date.now() - 开始
+    expect(结果.status).toBe("clustered")
+    expect(结果.speakerCount).toBe(2)
+    expect(结果.assignments).toHaveLength(段数)
+    const 偶 = 结果.assignments[0]?.speakerId
+    const 奇 = 结果.assignments[1]?.speakerId
+    expect(偶).not.toBe(奇)
+    expect(
+      结果.assignments.every((分配项, 索引) => 分配项.speakerId === (索引 % 2 === 0 ? 偶 : 奇)),
+    ).toBe(true)
+    console.log(`[cluster-bench] 3000×4 耗时 ${耗时}ms`)
+    expect(耗时).toBeLessThan(30_000)
+    expect(聚类说话人(段们, 2)).toEqual(结果)
+  })
+
   test("[FR-024] 有效段过多时确定性降级（有界，不分配 n² 矩阵）", () => {
     expect(聚类最大有效段数).toBeGreaterThan(0)
     const many = Array.from({ length: 聚类最大有效段数 + 1 }, (_, i) =>

@@ -20,7 +20,7 @@
 | `docker-compose.yaml` | stt-server（无宿主端口）+ nginx（80/443）；挂载 2pass 启动层 | 目标机 |
 | `entrypoint.sh` | stt-server 入口：token 非空 + `models.sha256` 逐文件校验（配置 `spk_model` 时额外校验 cam++）→ exec 2pass 启动层 | 容器内 |
 | `nginx/entrypoint.sh` | 包装 entrypoint：先导出 `STT_INTERNAL_TOKEN` 再 exec 官方入口 | 容器内 |
-| `nginx/templates/voice.conf.template` | 同源前门：Origin → 限流 → auth_request → WS 升级 | 容器内 |
+| `nginx/templates/voice.conf.template` | 同源前门：Origin → 限流 → auth_request → WS 升级；`/stt/diarization/` 查询使用独立限流桶（不套 `/stt/` 单连接限流） | 容器内 |
 | `stt/openhive.yaml` | 参考配置（025/030 静态断言保留；长会话已同步 10800；运行时以 `stt/2pass/configs/2pass.yaml` 为准） | 容器内 |
 | `stt/2pass/` | 自定义两遍 STT 启动层（`stt_2pass.py` / `diarization.py` / `zh_numbers.py` / `configs/2pass.yaml`）与 Python 回归；含 cam++ 说话人分离 | 本机 / 容器内 |
 | `models.sha256.example` | 哈希清单格式样例（含 cam++ 相对路径；真实文件目标机生成） | 目标机 |
@@ -49,9 +49,19 @@
 - **cam++ 运行时降级（校验通过之后）**：cam++（`speech_campplus_sv_zh-cn_16k-common`，约 27MB，
   Apache-2.0，CPU）按需懒加载，仅带 `diarizationSession` 的会话提取 192 维 embedding；只有运行时
   模型加载失败或单段提取失败才 fail-open（段保留、无 embedding），不影响 ASR final。
-  来源/许可/路径见 [`MODELS.md`](./MODELS.md)；目标机容器内启动与 cam++ 实机校验仍记「未跑（目标机）」。
+  `stt_2pass.load_speaker_model` 加载前会优先解析**本地模型目录**：`<MODELSCOPE_CACHE>/models/iic/
+  speech_campplus_sv_zh-cn_16k-common`（或 `<MODELSCOPE_CACHE>/iic/...`；可用 `OPENHIVE_SPK_MODEL_DIR`
+  显式覆盖），仅在本地目录不存在时回退到型号名 `cam++`（可能触发 ModelScope 解析）；本地目录存在时
+  离线只读缓存下不依赖网络/缓存写入。来源/许可/路径见 [`MODELS.md`](./MODELS.md)；目标机容器内启动、
+  离线只读缓存下 cam++ 实机加载与 `/stt/diarization/` 经 nginx 查询仍记「未跑（目标机）」。
 - 长会话与说话人分离的真实验收（2 小时连续录音 CPU 长时、真实样本归属）只能在目标机执行，
   按 `docs/superpowers/specs/031-voice-speaker-segmentation/quickstart.md §4` 记录；本机记「未跑（目标机）」。
+- **nginx 说话人分离查询入口（031）**：`voice.conf.template` 在 `/stt/` 之前新增
+  `location /stt/diarization/`，保留 Origin 403 / `auth_request /_auth` / 内部 Bearer / `stt_meta`
+  审计，但使用独立限流桶（`voice_diarization_conn` / `voice_diarization_req`）且**不套**
+  `limit_conn voice_conn 1`：浏览器在 `session.closed` 后 WS 关闭握手可能尚未完成，查询不能因此
+  与 WS 连接合并计数触发 429。`/stt/` 的 WS 单连接限流与 Origin/auth_request/Bearer 保持原样。
+  本机仅静态断言；真实 nginx 运行期（`nginx -t` / `check.sh` / 连接上限实测）记「未跑（目标机）」。
 
 ---
 

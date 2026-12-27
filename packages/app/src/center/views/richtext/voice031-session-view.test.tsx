@@ -25,6 +25,7 @@ import {
 import { 重置语音面板偏好仅测试 } from "./voice-panel-prefs"
 import { DocumentVoice } from "./voice-panel"
 import { VoiceSessionView } from "./voice-session-view"
+import { 构建轮次 } from "./voice-turns"
 import type {
   SpeakerClusterResult,
   SpeakerLabel,
@@ -639,6 +640,51 @@ describe("[FR-010][FR-013][FR-014][FR-015][FR-016][FR-018][FR-024] 原始转写�
     expect(env.controller.highlightTurn("不存在")).toBe(false)
     expect(env.controller.highlightedTurnId()).toBe("t1")
   })
+
+  test("[FR-009][FR-018] 同说话人长沉默拆分轮次：原始层 DOM 时间线顺序为 轮次→沉默→轮次，起止时间正确", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    const segments: VoiceSegmentRecord[] = [
+      { id: "seg-a", startMs: 0, endMs: 1000, text: "前" },
+      { id: "seg-b", startMs: 16000, endMs: 17000, text: "后" },
+    ]
+    const { turns, silences } = 构建轮次(segments, [
+      { segmentId: "seg-a", speakerId: "s1", confidence: "high" },
+      { segmentId: "seg-b", speakerId: "s1", confidence: "high" },
+    ])
+    const 会话: VoiceSessionDraft = {
+      mode: "interrogation",
+      segments,
+      speakers: [{ id: "s1", label: "说话人1", confidence: "high" }],
+      turns,
+      silences,
+      rawStatus: "ready",
+    }
+    装载会话(会话)
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    const 原始层 = 查元素(宿主, "[data-slot='document-voice-raw-view']")
+    const 子们 = [...原始层.children]
+    expect(子们.map((元素) => 元素.getAttribute("data-slot"))).toEqual([
+      "voice-turn",
+      "voice-silence-gap",
+      "voice-turn",
+    ])
+    expect(
+      子们.map((元素) => [
+        元素.getAttribute("data-slot"),
+        元素.getAttribute("data-start-ms"),
+        元素.getAttribute("data-end-ms"),
+       ]),
+    ).toEqual([
+      ["voice-turn", "0", "1000"],
+      ["voice-silence-gap", "1000", "16000"],
+      ["voice-turn", "16000", "17000"],
+    ])
+    expect(子们[0]?.getAttribute("data-turn-id")).toBe("t1")
+    expect(子们[2]?.getAttribute("data-turn-id")).toBe("t2")
+  })
 })
 
 describe("[FR-013][FR-014][FR-024] 未映射审讯只出原始层", () => {
@@ -806,6 +852,56 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
     ])
   })
 
+  test("[FR-014][FR-019] 自定义角色名保留已选语义角色：张警官=investigator、王某=suspect，请求角色正确且不按文本推断", async () => {
+    await 准备中文()
+    const env = 建控制器环境({ currentModel: () => 视图模型 })
+    装载会话(建审讯就绪会话({ anonymous: true }))
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    // 先选默认语义角色，再改写为自定义姓名：语义角色必须保留（不再按文本名称落回 other）。
+    选下拉(宿主, 映射选择("s1"), "investigator_a")
+    填输入(宿主, 映射自定义("s1"), "张警官")
+    选下拉(宿主, 映射选择("s2"), "suspect")
+    填输入(宿主, 映射自定义("s2"), "王某")
+    // 未选择任何默认角色、直接输入自定义名：保持 other，不从文本自动推断角色。
+    填输入(宿主, 映射自定义("s3"), "记录员")
+    await 歇两拍()
+
+    expect(查下拉(宿主, 映射选择("s1")).value).toBe("custom")
+    expect(查下拉(宿主, 映射选择("s2")).value).toBe("custom")
+    点按钮(宿主, "[data-slot='document-voice-role-mapping-confirm']")
+    await 歇两拍()
+
+    const 映射后 = 取语音会话(路径)!
+    expect(映射后.roleMappingConfirmed).toBe(true)
+    expect(映射后.speakers.map((说话人) => [说话人.role, 说话人.roleLabel])).toEqual([
+      ["investigator", "张警官"],
+      ["suspect", "王某"],
+      ["other", "记录员"],
+    ])
+    expect(env.recordRequests).toHaveLength(1)
+    expect(
+      env.recordRequests[0]?.speakers.map((说话人) => [说话人.label, 说话人.role, 说话人.roleLabel]),
+    ).toEqual([
+      ["张警官", "investigator", "张警官"],
+      ["王某", "suspect", "王某"],
+      ["记录员", "other", "记录员"],
+    ])
+    expect(
+      查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t1'] [data-slot='voice-turn-speaker']")
+        .getAttribute("data-role"),
+    ).toBe("investigator")
+    expect(
+      查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t2'] [data-slot='voice-turn-speaker']")
+        .getAttribute("data-role"),
+    ).toBe("suspect")
+    expect(
+      查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t3'] [data-slot='voice-turn-speaker']")
+        .getAttribute("data-role"),
+    ).toBe("other")
+  })
+
   test("[FR-014] 映射不完整时确认按钮禁用且缺失角色不落库；重复点击不会部分写入", async () => {
     await 准备中文()
     const env = 建控制器环境()
@@ -916,9 +1012,10 @@ describe("[FR-010][FR-014] 对话模式与说话人改名", () => {
     const 合并后 = 取语音会话(路径)!
     expect(合并后.mode).toBe("dialogue")
     expect(合并后.speakers.map((说话人) => 说话人.id)).toEqual(["s1"])
-    expect(合并后.turns).toHaveLength(1)
-    expect(合并后.turns[0]?.speakerId).toBe("s1")
-    expect(合并后.turns[0]?.text).toBe("医生原话患者原话")
+    expect(合并后.turns.map((轮次) => [轮次.speakerId, 轮次.startMs, 轮次.endMs, 轮次.text])).toEqual([
+      ["s1", 0, 4000, "医生原话"],
+      ["s1", 14000, 18000, "患者原话"],
+    ])
     expect(合并后.silences).toEqual([{ startMs: 4000, endMs: 14000 }])
     expect(合并后.roleMappingConfirmed).toBe(undefined)
     expect(有(宿主, "[data-slot='document-voice-role-mapping']")).toBe(false)
@@ -926,7 +1023,7 @@ describe("[FR-010][FR-014] 对话模式与说话人改名", () => {
       [...宿主.querySelectorAll<HTMLElement>("[data-slot='voice-turn-speaker']")].map(
         (元素) => 元素.textContent,
       ),
-    ).toEqual(["说话人1"])
+    ).toEqual(["说话人1", "说话人1"])
     expect(env.recordRequests).toEqual([])
 
     卸载()
@@ -994,15 +1091,19 @@ describe("[FR-014][FR-024] 合并与拆分说话人", () => {
     expect(合并后.speakers[0]?.confidence).toBe("low")
     expect(合并后.speakers[1]?.confidence).toBe("high")
     expect(合并后.speakers[0]?.roleLabel).toBe("侦查员甲")
-    expect(合并后.turns).toHaveLength(3)
-    expect(合并后.turns.map((轮次) => 轮次.speakerId)).toEqual(["s1", "s3", "s1"])
-    expect(合并后.turns.map((轮次) => 轮次.text)).toEqual(["甲一甲二乙一乙二", "丙一", "甲三"])
-    expect(合并后.turns[0]?.startMs).toBe(0)
-    expect(合并后.turns[0]?.endMs).toBe(18000)
-    expect(合并后.turns[0]?.confidence).toBe("low")
-    expect(合并后.turns[0]?.correctedText).toBe(undefined)
-    expect(合并后.turns[1]?.correctedText).toBe("丙一校对")
-    expect(合并后.turns[2]?.correctedText).toBe("甲三校对")
+    expect(合并后.turns).toHaveLength(4)
+    expect(合并后.turns.map((轮次) => [轮次.speakerId, 轮次.startMs, 轮次.endMs, 轮次.text])).toEqual([
+      ["s1", 0, 4000, "甲一甲二"],
+      ["s1", 14000, 18000, "乙一乙二"],
+      ["s3", 28000, 30000, "丙一"],
+      ["s1", 40000, 42000, "甲三"],
+    ])
+    expect(合并后.turns[0]?.confidence).toBe("high")
+    expect(合并后.turns[0]?.correctedText).toBe("甲一甲二校对")
+    expect(合并后.turns[1]?.confidence).toBe("low")
+    expect(合并后.turns[1]?.correctedText).toBe(undefined)
+    expect(合并后.turns[2]?.correctedText).toBe("丙一校对")
+    expect(合并后.turns[3]?.correctedText).toBe("甲三校对")
     expect(合并后.silences).toEqual([
       { startMs: 4000, endMs: 14000 },
       { startMs: 18000, endMs: 28000 },
@@ -1015,12 +1116,13 @@ describe("[FR-014][FR-024] 合并与拆分说话人", () => {
     expect(有(宿主, "[data-slot='document-voice-speaker-error']")).toBe(false)
     const 原始层 = 查元素(宿主, "[data-slot='document-voice-raw-view']")
     const 轮次们 = [...原始层.querySelectorAll<HTMLElement>("[data-slot='voice-turn']")]
-    expect(轮次们).toHaveLength(3)
+    expect(轮次们).toHaveLength(4)
     expect(查元素(轮次们[0], "[data-slot='voice-turn-speaker']").textContent).toBe("侦查员甲")
-    expect(查元素(轮次们[0], "[data-slot='voice-turn-text']").textContent).toBe(
-      "甲一甲二乙一乙二",
-    )
+    expect(查元素(轮次们[0], "[data-slot='voice-turn-text']").textContent).toBe("甲一甲二校对")
+    expect(查元素(轮次们[1], "[data-slot='voice-turn-text']").textContent).toBe("乙一乙二")
     expect(有(轮次们[0], "[data-slot='voice-turn-low-confidence']")).toBe(true)
+    expect(有(轮次们[1], "[data-slot='voice-turn-low-confidence']")).toBe(true)
+    expect(有(轮次们[2], "[data-slot='voice-turn-low-confidence']")).toBe(false)
     expect(原始层.querySelectorAll("[data-slot='voice-silence-gap']").length).toBe(3)
     expect(
       有(宿主, "[data-slot='voice-speaker-low-confidence'][data-speaker-id='s1']"),
@@ -1520,7 +1622,7 @@ describe("[FR-014][FR-025][FR-026] 无存储/网络副作用", () => {
       点按钮(宿主, "[data-slot='document-voice-role-mapping-confirm']")
       await 歇两拍()
 
-      expect(取语音会话(路径)?.turns.length).toBe(3)
+      expect(取语音会话(路径)?.turns.length).toBe(4)
       expect(env.recordRequests).toHaveLength(1)
       expect(env.recordRequests[0]?.mode).toBe("interrogation")
       expect(fetchCalls).toBe(0)
@@ -2075,18 +2177,23 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
       expect(原始文案.includes(角色), `不应出现审讯角色 ${角色}`).toBe(false)
     }
     const 轮次们 = [...原始层.querySelectorAll<HTMLElement>("[data-slot='voice-turn']")]
-    expect(轮次们.map((轮) => 轮.getAttribute("data-turn-id"))).toEqual(["t1", "t2"])
+    expect(轮次们.map((轮) => 轮.getAttribute("data-turn-id"))).toEqual(["t1", "t2", "t3"])
     expect(查元素(轮次们[0], "[data-slot='voice-turn-speaker']").textContent).toBe("说话人1")
     expect(查元素(轮次们[0], "[data-slot='voice-turn-time']").textContent).toBe("00:00–00:02")
     expect(查元素(轮次们[0], "[data-slot='voice-turn-text']").textContent).toBe("校：甲一甲二")
     expect(有(轮次们[0], "[data-slot='voice-turn-low-confidence']")).toBe(false)
     expect(查元素(轮次们[1], "[data-slot='voice-turn-speaker']").textContent).toBe("说话人2")
-    expect(查元素(轮次们[1], "[data-slot='voice-turn-time']").textContent).toBe("00:02–00:16")
-    expect(查元素(轮次们[1], "[data-slot='voice-turn-text']").textContent).toBe("校：乙一乙二")
-    expect(查元素(轮次们[1], "[data-slot='voice-turn-low-confidence']").textContent).toBe(
+    expect(查元素(轮次们[1], "[data-slot='voice-turn-time']").textContent).toBe("00:02–00:03")
+    expect(查元素(轮次们[1], "[data-slot='voice-turn-text']").textContent).toBe("校：乙一")
+    expect(有(轮次们[1], "[data-slot='voice-turn-low-confidence']")).toBe(true)
+    expect(轮次们[1].getAttribute("data-confidence")).toBe("high")
+    expect(查元素(轮次们[2], "[data-slot='voice-turn-speaker']").textContent).toBe("说话人2")
+    expect(查元素(轮次们[2], "[data-slot='voice-turn-time']").textContent).toBe("00:15–00:16")
+    expect(查元素(轮次们[2], "[data-slot='voice-turn-text']").textContent).toBe("校：乙二")
+    expect(查元素(轮次们[2], "[data-slot='voice-turn-low-confidence']").textContent).toBe(
       中文词典["voice.document.lowConfidence"],
     )
-    expect(轮次们[1].getAttribute("data-confidence")).toBe("low")
+    expect(轮次们[2].getAttribute("data-confidence")).toBe("low")
 
     const 沉默 = 查元素(原始层, "[data-slot='voice-silence-gap']")
     expect(沉默.getAttribute("data-start-ms")).toBe("3000")
@@ -2180,8 +2287,18 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
         id: "t1",
         speakerId: "s1",
         startMs: 0,
+        endMs: 4000,
+        text: "甲原话",
+        correctedText: "甲校对",
+        proofreadStatus: "done",
+        confidence: "high",
+      },
+      {
+        id: "t2",
+        speakerId: "s1",
+        startMs: 14000,
         endMs: 18000,
-        text: "甲原话乙原话",
+        text: "乙原话",
         confidence: "low",
       },
     ])
@@ -2191,10 +2308,17 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
     expect(有(宿主, "[data-slot='document-voice-role-mapping']")).toBe(false)
     expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
     const 合并轮次 = [...宿主.querySelectorAll<HTMLElement>("[data-slot='voice-turn']")]
-    expect(合并轮次).toHaveLength(1)
-    expect(查元素(合并轮次[0], "[data-slot='voice-turn-speaker']").textContent).toBe("张医生")
-    expect(查元素(合并轮次[0], "[data-slot='voice-turn-text']").textContent).toBe("甲原话乙原话")
+    expect(合并轮次).toHaveLength(2)
+    expect(合并轮次.map((轮) => 查元素(轮, "[data-slot='voice-turn-speaker']").textContent)).toEqual([
+      "张医生",
+      "张医生",
+    ])
+    expect(合并轮次.map((轮) => 查元素(轮, "[data-slot='voice-turn-text']").textContent)).toEqual([
+      "甲校对",
+      "乙原话",
+    ])
     expect(有(合并轮次[0], "[data-slot='voice-turn-low-confidence']")).toBe(true)
+    expect(有(合并轮次[1], "[data-slot='voice-turn-low-confidence']")).toBe(true)
     expect(有(宿主, "[data-slot='voice-speaker-low-confidence'][data-speaker-id='s1']")).toBe(true)
     expect(env.recordRequests).toEqual([])
   })
