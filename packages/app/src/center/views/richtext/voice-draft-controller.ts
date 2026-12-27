@@ -5,7 +5,7 @@ import {
   type VoiceController,
   type VoiceControllerDeps,
 } from "@/voice/controller"
-import type { DiarizationApi } from "@/voice/diarization-api"
+import type { DiarizationApi, DiarizationOutcome } from "@/voice/diarization-api"
 import type { VoiceModelRef } from "@/voice/model-source"
 import type { ProofreadApi, ProofreadOutcome } from "@/voice/proofread-api"
 import type { ParagraphOutcome, StructureApi } from "@/voice/structure-api"
@@ -29,13 +29,16 @@ import {
   type VoiceDraft,
   type VoiceProofreadProgress,
 } from "./voice-draft-store"
+import { 解析预设人数, 聚类说话人 } from "./voice-speaker-cluster"
 import type {
   SpeakerClusterResult,
   VoiceMode,
   VoiceParagraphState,
   VoiceSegmentRecord,
   VoiceSessionDraft,
+  VoiceTurn,
 } from "./voice-session-types"
+import { 合并为轮次, 计算沉默缺口 } from "./voice-turns"
 import {
   全文校对字数上限,
   分段并发上限,
@@ -150,6 +153,8 @@ export interface 文档语音控制器依赖 {
   structureApi?: StructureApi
   /** 031 可选：说话人聚类纯函数（T013 使用；默认 `聚类说话人`）。 */
   cluster?: (segments: readonly VoiceSegmentRecord[], presetSpeakers: number) => SpeakerClusterResult
+  /** 031 可选：审讯预设说话人数（仅 interrogation 生效，2–4；dialogue 固定 2；无效回退默认 3）。 */
+  configuredSpeakers?: number
   /** 031 可选：会话草稿变化回调（T011/T013 视图/面板消费）。 */
   onSessionChange?: (session: VoiceSessionDraft | undefined) => void
 }
@@ -221,6 +226,32 @@ export interface 文档语音控制器 {
 let 会话ID序号 = 0
 
 const 段落失败提示 = "voice.document.paragraphFailed"
+
+const 会话分离失败提示 = "说话人分离不可用，已保留原始转写"
+const 会话无语音段提示 = "未获取到语音段，说话人分离未完成，已保留原始转写"
+const 会话聚类失败提示 = "说话人分离不可用（聚类失败），已保留原始转写"
+const 会话合并失败提示 = "说话人分离结果无法合并为轮次，已保留原始转写"
+
+type 轮次校对结果 =
+  | { readonly kind: "stale" }
+  | { readonly kind: "ok"; readonly text: string }
+  | { readonly kind: "failed" }
+
+function 失败会话草稿(
+  mode: VoiceMode,
+  rawError: string,
+  segments: readonly VoiceSegmentRecord[] = [],
+): VoiceSessionDraft {
+  return {
+    mode,
+    segments,
+    speakers: [],
+    turns: [],
+    silences: [],
+    rawStatus: "failed",
+    rawError,
+  }
+}
 
 /**
  * 031 FR-007 / data-model §5.4：段落结果只允许在原校对文本上插入 `\n`。
@@ -728,6 +759,229 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     void 运行段落排版(校文, 模型, 本次代)
   }
 
+  /** 031 T013：单次校对请求（捕获异常为 failed，不重试）；可附前后文但只发文本，不发结构。 */
+  async function 校对一段文本(
+    文本: string,
+    模型: VoiceModelRef,
+    上下文?: { readonly contextBefore: string; readonly contextAfter: string },
+  ): Promise<ProofreadOutcome> {
+    try {
+      return await deps.proofreadApi.proofread({
+        text: 文本,
+        ...(上下文 === undefined || 上下文.contextBefore.trim() === ""
+          ? {}
+          : { contextBefore: 上下文.contextBefore }),
+        ...(上下文 === undefined || 上下文.contextAfter.trim() === ""
+          ? {}
+          : { contextAfter: 上下文.contextAfter }),
+        providerID: 模型.providerID,
+        modelID: 模型.modelID,
+      })
+    } catch {
+      return { kind: "failed" }
+    }
+  }
+
+  /**
+   * 031 T013：单个轮次的原文校对。只发送 turn.text（说话人/时间/角色/轮次边界留在客户端）；
+   * 长轮次复用 `拆分校对分段` 按段并发、按原文顺序拼回；任一段失败/空响应则整轮 failed。
+   * 每次 await 后检查会话令牌，过期返回 stale 由调用方丢弃；不自动重试。
+   */
+  async function 校对轮次文本(
+    文本: string,
+    模型: VoiceModelRef,
+    仍有效: () => boolean,
+  ): Promise<轮次校对结果> {
+    if (文本.length <= 全文校对字数上限) {
+      const 结果 = await 校对一段文本(文本, 模型)
+      if (!仍有效()) return { kind: "stale" }
+      if (结果.kind === "failed" || 结果.text.trim() === "") return { kind: "failed" }
+      return { kind: "ok", text: 结果.corrected && 结果.text !== 文本 ? 结果.text : 文本 }
+    }
+    const 分段们 = 拆分校对分段(文本)
+    if (分段们.length === 0) return { kind: "ok", text: 文本 }
+    const 结果们: Array<string | undefined> = Array.from({ length: 分段们.length }, () => undefined)
+    let 失败 = false
+    let 陈旧 = false
+    let 下一个 = 0
+    const 工人 = Array.from({ length: Math.min(分段并发上限, 分段们.length) }, async () => {
+      for (;;) {
+        if (失败 || 陈旧) return
+        if (!仍有效()) {
+          陈旧 = true
+          return
+        }
+        const 序号 = 下一个++
+        if (序号 >= 分段们.length) return
+        const 段 = 分段们[序号]
+        const 结果 = await 校对一段文本(段.source, 模型, 段)
+        if (!仍有效()) {
+          陈旧 = true
+          return
+        }
+        if (结果.kind === "failed" || 结果.text.trim() === "") {
+          失败 = true
+          return
+        }
+        结果们[序号] = 结果.corrected && 结果.text !== 段.source ? 结果.text : 段.source
+      }
+    })
+    await Promise.all(工人)
+    if (陈旧 || !仍有效()) return { kind: "stale" }
+    if (失败 || 结果们.some((项) => 项 === undefined)) return { kind: "failed" }
+    return { kind: "ok", text: 结果们.map((项) => 项 ?? "").join("") }
+  }
+
+  /**
+   * 031 T013：双人/审讯自然收尾后的原始转写流水线（仅 dialogue/interrogation）。
+   * separating → diarization 会话查询 → 聚类 → 轮次/沉默 → 逐轮 proofreading → ready。
+   * 失败降级保留实时文本、不伪造说话人/轮次；所有阶段写入经令牌校验，过期直接丢弃。
+   * 本轮只做原始层；整理层（structureApi.record）由 T015 在角色映射确认后调用。
+   */
+  async function 运行会话流水线(mode: VoiceMode): Promise<void> {
+    if (mode === "dictation") return
+    const task = 开始会话任务()
+    if (task === undefined) return
+    const 仍有效 = () => 会话任务仍有效(task)
+    const 提交阶段 = (draft: VoiceSessionDraft): boolean => 提交会话(task, draft)
+
+    // 阶段 1：separating（保留实时文本；不伪造说话人/轮次）。
+    const 初始分离: VoiceSessionDraft = {
+      mode,
+      segments: [],
+      speakers: [],
+      turns: [],
+      silences: [],
+      rawStatus: "separating",
+    }
+    if (!提交阶段(初始分离)) return
+
+    const 分离接口 = deps.diarizationApi
+    if (分离接口 === undefined) {
+      提交阶段(失败会话草稿(mode, 会话分离失败提示))
+      return
+    }
+    let 分离结果: DiarizationOutcome
+    try {
+      分离结果 = await 分离接口.session(task.sessionId)
+    } catch {
+      分离结果 = { kind: "failed" }
+    }
+    if (!仍有效()) return
+    if (分离结果.kind !== "ok") {
+      提交阶段(失败会话草稿(mode, 会话分离失败提示))
+      return
+    }
+    if (分离结果.segments.length === 0) {
+      提交阶段(失败会话草稿(mode, 会话无语音段提示))
+      return
+    }
+
+    // 缺失/非字符串段文本按空串处理：保留段与时间，不把 undefined 拼进文本。
+    const 段们: VoiceSegmentRecord[] = 分离结果.segments.map((段) => ({
+      ...段,
+      text: typeof 段.text === "string" ? 段.text : "",
+    }))
+
+    const preset = 解析预设人数(mode, deps.configuredSpeakers)
+    const 聚类 = deps.cluster ?? 聚类说话人
+    let 聚类结果: SpeakerClusterResult | undefined
+    try {
+      聚类结果 = 聚类(段们, preset.count)
+    } catch {
+      聚类结果 = undefined
+    }
+    if (聚类结果 === undefined) {
+      提交阶段(失败会话草稿(mode, 会话聚类失败提示, 段们))
+      return
+    }
+    if (聚类结果.status !== "clustered") {
+      const 提示 =
+        聚类结果.notice !== undefined && 聚类结果.notice.trim() !== "" ? 聚类结果.notice : 会话分离失败提示
+      提交阶段(失败会话草稿(mode, 提示, 段们))
+      return
+    }
+
+    let 轮次们: VoiceSessionDraft["turns"]
+    let 沉默们: VoiceSessionDraft["silences"]
+    try {
+      轮次们 = 合并为轮次(段们, 聚类结果.assignments)
+      沉默们 = 计算沉默缺口(轮次们)
+    } catch {
+      提交阶段(失败会话草稿(mode, 会话合并失败提示, 段们))
+      return
+    }
+
+    // 阶段 2：proofreading（先标 checking 提交，再逐轮落定，单轮失败不影响其他轮）。
+    if (!仍有效()) return
+    let 当前轮次: readonly VoiceTurn[] = 轮次们.map((轮次) => ({
+      ...轮次,
+      proofreadStatus: "checking" as const,
+    }))
+    if (
+      !提交阶段({
+        mode,
+        segments: 段们,
+        speakers: 聚类结果.speakers,
+        turns: 当前轮次,
+        silences: 沉默们,
+        rawStatus: "proofreading",
+      })
+    ) {
+      return
+    }
+
+    let 模型: VoiceModelRef | undefined
+    try {
+      模型 = deps.currentModel()
+    } catch {
+      模型 = undefined
+    }
+
+    for (let 序号 = 0; 序号 < 当前轮次.length; 序号++) {
+      const 轮次 = 当前轮次[序号]
+      let 新轮次: VoiceTurn
+      if (轮次.text.trim() === "") {
+        // 空/纯空白轮次无可校对内容：不请求模型，原样保留并标完成。
+        新轮次 = { ...轮次, correctedText: 轮次.text, proofreadStatus: "done" }
+      } else if (模型 === undefined) {
+        新轮次 = { ...轮次, proofreadStatus: "failed" }
+      } else {
+        const 结果 = await 校对轮次文本(轮次.text, 模型, 仍有效)
+        if (结果.kind === "stale") return
+        if (!仍有效()) return
+        新轮次 =
+          结果.kind === "ok"
+            ? { ...轮次, correctedText: 结果.text, proofreadStatus: "done" }
+            : { ...轮次, proofreadStatus: "failed" }
+      }
+      if (!仍有效()) return
+      当前轮次 = 当前轮次.map((旧轮次, 索引) => (索引 === 序号 ? 新轮次 : 旧轮次))
+      if (
+        !提交阶段({
+          mode,
+          segments: 段们,
+          speakers: 聚类结果.speakers,
+          turns: 当前轮次,
+          silences: 沉默们,
+          rawStatus: "proofreading",
+        })
+      ) {
+        return
+      }
+    }
+
+    if (!仍有效()) return
+    提交阶段({
+      mode,
+      segments: 段们,
+      speakers: 聚类结果.speakers,
+      turns: 当前轮次,
+      silences: 沉默们,
+      rawStatus: "ready",
+    })
+  }
+
   function onStateChange(next: VoiceState) {
     const 前一相位 = 上一相位
     上一相位 = next.phase
@@ -758,11 +1012,12 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
           安排校对()
         }
       } else {
-        // 双人/审讯：不自动触发单人口述校对；停止后的会话流水线（T013）在此挂接：
-        // `const 任务 = beginSessionTask()`（令牌携带刚结束的 sessionId）→ diarizationApi →
-        // cluster → 轮次校对 → commitSession；任何过期回包由令牌丢弃。
+        // 双人/审讯：不自动触发单人口述校对；停止后启动会话流水线（T013）。
+        // 令牌携带刚结束的 sessionId → diarizationApi → cluster → 轮次校对 → commitSession；
+        // 任何过期回包由令牌丢弃。
         needProofread = false
         停止时会话清理()
+        void 运行会话流水线(录音模式)
       }
       设本次录音模式(undefined)
     }
