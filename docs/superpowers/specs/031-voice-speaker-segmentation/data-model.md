@@ -183,6 +183,7 @@ rawStatus=ready
 ### 5.1 Diarization / 段
 
 - `startMs >= 0`，`endMs > startMs`（或允许零长度过滤）；`startMs` 按升序；同会话 `id` 唯一。
+- 会话全局时间轴由启动层按 WS 连接维护（`SessionTimeline`，以连接首个 chunk `ingest_ts` 为原点；`startMs = max(上一段 endMs, ingest 偏移候选)`、`endMs = startMs + pcmMs`），相邻段不重叠、沉默缺口由 ingest 时间差近似保留；无连接时间轴/无 ingest 时回退本地 `audio_time_ms` 公式。非实时/批量上行会使停顿缺口只是近似。
 - `embedding` 若存在：有限数值数组、维度由模型固定（192）；缺失不阻止段保存。
 - 会话 ID：调用方生成非空字符串（UUID/随机 ID）；查询仅返回对应会话；创建/读取后 TTL 清理；不存音频。
 - 段记录在 STT `final` 事件发出前写入；若有 offline pass 失败，仍用实际发出文本记录该段；embedding 失败允许省略，但段不丢。

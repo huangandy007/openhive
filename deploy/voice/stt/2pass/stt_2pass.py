@@ -27,6 +27,10 @@ Behaviour
   embedded with `cam++` (lazy-loaded once on CPU in the executor) and appended
   to the in-process diarization registry BEFORE the final event. Load or
   extraction failures are fail-open: the segment is kept without `embedding`.
+  Segment `startMs/endMs` use the per-connection `SessionTimeline` (chunk
+  ingest timestamps) so segments keep a monotonic, non-overlapping
+  session-global timeline with inter-utterance silence gaps; without a
+  timeline/ingest timestamps they fall back to local audio/PCM bounds.
   Sessions without the query parameter never load `cam++` or extract.
 
 Nothing under D:/stt-server or the openhive repo is modified.
@@ -118,6 +122,26 @@ def _segment_bounds(audio_time_ms: float, pcm_bytes: int) -> tuple[float, float]
     end_ms = float(audio_time_ms)
     start_ms = max(0.0, end_ms - pcm_bytes / (SAMPLE_RATE * 2) * 1000.0)
     return start_ms, end_ms
+
+
+def _resolve_segment_bounds(
+    *,
+    audio_ms: float,
+    pcm: bytes,
+    first_ingest_ts: float | None,
+    last_ingest_ts: float | None,
+) -> tuple[float, float]:
+    """Prefer the connection timeline; fall back to local audio/PCM bounds."""
+    timeline = diarization.get_diarization_timeline()
+    if timeline is not None and first_ingest_ts is not None:
+        bounds = timeline.bounds(
+            first_ingest_ts=first_ingest_ts,
+            last_ingest_ts=last_ingest_ts,
+            pcm_ms=len(pcm) / (SAMPLE_RATE * 2) * 1000.0,
+        )
+        if bounds is not None:
+            return bounds
+    return _segment_bounds(audio_ms, len(pcm))
 
 
 class LazySpeakerEmbedder:
@@ -229,10 +253,23 @@ class TwoPassStream(FunasrStream):
         self._hotwords = hotwords
         self._speaker_embedder = speaker_embedder
         self._pcm = bytearray()
+        self._first_ingest_ts: float | None = None
+        self._last_ingest_ts: float | None = None
 
     async def push_audio(self, chunk: Any) -> None:
         if self._done:
             return
+        ingest_ts = getattr(chunk, "ingest_ts", None)
+        if (
+            isinstance(ingest_ts, (int, float))
+            and not isinstance(ingest_ts, bool)
+            and math.isfinite(ingest_ts)
+        ):
+            value = float(ingest_ts)
+            if self._first_ingest_ts is None or value < self._first_ingest_ts:
+                self._first_ingest_ts = value
+            if self._last_ingest_ts is None or value > self._last_ingest_ts:
+                self._last_ingest_ts = value
         self._pcm += chunk.data
         await super().push_audio(chunk)
 
@@ -258,6 +295,10 @@ class TwoPassStream(FunasrStream):
             self._pcm.clear()
             self._buffer.clear()
             audio_ms = self._audio_ms
+            first_ingest_ts = self._first_ingest_ts
+            last_ingest_ts = self._last_ingest_ts
+            self._first_ingest_ts = None
+            self._last_ingest_ts = None
         text = self._hypothesis
         if pcm and len(pcm) // 2 <= self._max_offline_samples:
             try:
@@ -270,7 +311,12 @@ class TwoPassStream(FunasrStream):
         text = to_arabic(text)
         session_id = diarization.get_diarization_session_id()
         if session_id:
-            start_ms, end_ms = _segment_bounds(audio_ms, len(pcm))
+            start_ms, end_ms = _resolve_segment_bounds(
+                audio_ms=audio_ms,
+                pcm=pcm,
+                first_ingest_ts=first_ingest_ts,
+                last_ingest_ts=last_ingest_ts,
+            )
             embedding = None
             if (
                 pcm

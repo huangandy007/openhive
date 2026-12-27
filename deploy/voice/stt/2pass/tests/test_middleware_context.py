@@ -28,6 +28,8 @@ from diarization import (  # noqa: E402
     parse_diarization_session_id,
 )
 
+import diarization  # noqa: E402
+
 
 class FakeClock:
     def __init__(self, now_ms: int = 1_000_000) -> None:
@@ -478,3 +480,117 @@ def test_fr030_non_diarization_http_passes_through_without_context_leak():
     assert json.loads(body) == {"upstream": True}
     assert upstream.calls == [("GET", "/healthz", b"diarizationSession=nope")]
     assert registry.snapshot("nope") is None
+
+
+class TimelineWSApp:
+    """Records the per-connection timeline seen by handler + child tasks."""
+
+    def __init__(self) -> None:
+        self.timelines: list[Any] = []
+        self.child_timelines: list[Any] = []
+
+    async def __call__(self, scope, receive, send) -> None:
+        self.timelines.append(diarization.get_diarization_timeline())
+
+        async def child() -> Any:
+            await asyncio.sleep(0)
+            return diarization.get_diarization_timeline()
+
+        self.child_timelines.append(await asyncio.create_task(child()))
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.close", "code": 1000})
+
+
+def test_t004_ws_session_creates_timeline_propagates_and_resets():
+    upstream = TimelineWSApp()
+    app = DiarizationMiddleware(
+        upstream, registry=DiarizationSessionRegistry(clock=FakeClock())
+    )
+    outer = diarization.SessionTimeline()
+
+    async def scenario() -> None:
+        token = diarization.set_diarization_timeline(outer)
+        try:
+            await _run_ws(
+                app, b"model=paraformer-zh-streaming&diarizationSession=sess-tl"
+            )
+            assert diarization.get_diarization_timeline() is outer
+            await _run_ws(app, b"model=paraformer-zh-streaming")
+            assert diarization.get_diarization_timeline() is outer
+        finally:
+            diarization.diarization_timeline_var.reset(token)
+
+    asyncio.run(scenario())
+    assert isinstance(upstream.timelines[0], diarization.SessionTimeline)
+    assert upstream.timelines[0] is upstream.child_timelines[0]
+    assert upstream.timelines[1] is None
+    assert upstream.child_timelines[1] is None
+
+
+class ConcurrentTimelineWSApp:
+    def __init__(self, expected: int = 2) -> None:
+        self.expected = expected
+        self.arrived = 0
+        self.release: asyncio.Event | None = None
+        self.by_query: dict[str, tuple[Any, Any]] = {}
+
+    async def __call__(self, scope, receive, send) -> None:
+        if self.release is None:
+            self.release = asyncio.Event()
+        self.arrived += 1
+        if self.arrived >= self.expected:
+            self.release.set()
+        await self.release.wait()
+        timeline = diarization.get_diarization_timeline()
+        await asyncio.sleep(0)
+        query_key = scope["query_string"].decode("utf-8")
+        self.by_query[query_key] = (
+            timeline,
+            diarization.get_diarization_timeline(),
+        )
+        await send({"type": "websocket.accept"})
+        await send({"type": "websocket.close", "code": 1000})
+
+
+def test_t004_concurrent_ws_sessions_have_isolated_timelines():
+    upstream = ConcurrentTimelineWSApp()
+    app = DiarizationMiddleware(
+        upstream, registry=DiarizationSessionRegistry(clock=FakeClock())
+    )
+
+    async def scenario() -> None:
+        await asyncio.gather(
+            _run_ws(app, b"diarizationSession=timeline-a"),
+            _run_ws(app, b"diarizationSession=timeline-b"),
+        )
+
+    asyncio.run(scenario())
+    first = upstream.by_query["diarizationSession=timeline-a"]
+    second = upstream.by_query["diarizationSession=timeline-b"]
+    assert isinstance(first[0], diarization.SessionTimeline)
+    assert isinstance(second[0], diarization.SessionTimeline)
+    assert first[0] is not second[0]
+    assert first[0] is first[1]
+    assert second[0] is second[1]
+
+
+def test_t004_ws_timeline_resets_when_handler_raises():
+    class FailingApp:
+        async def __call__(self, scope, receive, send) -> None:
+            raise RuntimeError("handler failed")
+
+    app = DiarizationMiddleware(
+        FailingApp(), registry=DiarizationSessionRegistry(clock=FakeClock())
+    )
+    outer = diarization.SessionTimeline()
+
+    async def scenario() -> None:
+        token = diarization.set_diarization_timeline(outer)
+        try:
+            with pytest.raises(RuntimeError, match="handler failed"):
+                await _run_ws(app, b"diarizationSession=sess-fail")
+            assert diarization.get_diarization_timeline() is outer
+        finally:
+            diarization.diarization_timeline_var.reset(token)
+
+    asyncio.run(scenario())

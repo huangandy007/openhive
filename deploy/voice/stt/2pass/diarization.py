@@ -13,15 +13,19 @@ The custom 2-pass launcher must not patch stt-server. This module provides:
   parameter and exposes it through ``diarization_session_var`` (a
   ``ContextVar``), so upstream handlers and tasks they spawn (Session feeder ->
   reader -> TwoPassStream.finalize) can read it via
-  ``get_diarization_session_id()``. Requests without the parameter see
-  ``None`` and never create a session entry.
+  ``get_diarization_session_id()``. When a session id is present it also
+  creates a per-connection ``SessionTimeline`` exposed via
+  ``diarization_timeline_var`` / ``get_diarization_timeline()`` so segments
+  get a monotonic session-global timeline; both vars are reset in ``finally``.
+  Requests without the parameter see ``None`` and never create a session entry
+  or timeline.
 - HTTP routes handled by the wrapper (internal paths; nginx strips ``/stt``):
   ``GET /diarization/sessions/{sessionId}`` -> ``{sessionId, segments}`` or
   404 ``{"error": "session_not_found"}``; ``DELETE`` removes the session.
 
-T004 reads ``get_diarization_session_id()`` and calls ``append_segment(...)``
-(module-level default registry shared with ``DiarizationMiddleware``) before
-emitting the final event.
+T004 reads ``get_diarization_session_id()`` / ``get_diarization_timeline()``
+and calls ``append_segment(...)`` (module-level default registry shared with
+``DiarizationMiddleware``) before emitting the final event.
 """
 
 from __future__ import annotations
@@ -58,16 +62,20 @@ __all__ = [
     "SESSION_ROUTE_PREFIX",
     "DiarizationMiddleware",
     "DiarizationSessionRegistry",
+    "SessionTimeline",
     "append_segment",
     "cleanup_expired",
     "delete_session",
     "diarization_session_var",
+    "diarization_timeline_var",
     "get_diarization_session_id",
+    "get_diarization_timeline",
     "get_session",
     "normalize_session_id",
     "parse_diarization_session_id",
     "session_registry",
     "set_diarization_session_id",
+    "set_diarization_timeline",
 ]
 
 Scope = dict[str, Any]
@@ -153,6 +161,95 @@ def _is_finite_number(value: Any) -> bool:
         return math.isfinite(value)
     except (TypeError, OverflowError):
         return False
+
+
+class SessionTimeline:
+    """Per-WS-connection monotonic session-global timeline (in memory).
+
+    Upstream creates one ``FunasrStream`` per VAD utterance with its own
+    ``_audio_ms`` starting at 0, so the local ``audio_time_ms``/PCM formula can
+    never produce a session-global axis. This timeline is created by
+    ``DiarizationMiddleware`` for each WebSocket connection carrying a
+    ``diarizationSession`` and shared with its streams via ContextVar.
+
+    The zero point is the first ingested chunk timestamp observed on the
+    connection. ``bounds`` takes the stream's first/last chunk ingest
+    timestamps plus its PCM duration and returns monotonic non-overlapping
+    bounds:
+
+    - candidate start = max(first ingest offset, last ingest offset - pcm_ms)
+    - start = max(previous segment end, candidate start)
+    - end = start + pcm_ms
+
+    Inter-utterance silence gaps are therefore preserved from wall-clock
+    ingest timestamp differences. Limitation: non-real-time or batched clients
+    (chunks arriving faster/slower than audio duration) make these wall-clock
+    timestamps only an approximation of real silence gaps; bounds remain
+    non-overlapping and monotonic regardless.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._origin_ts: float | None = None
+        self._previous_end_ms = 0.0
+
+    @property
+    def origin_ts(self) -> float | None:
+        with self._lock:
+            return self._origin_ts
+
+    @property
+    def previous_end_ms(self) -> float:
+        with self._lock:
+            return self._previous_end_ms
+
+    def bounds(
+        self,
+        *,
+        first_ingest_ts: float,
+        last_ingest_ts: float | None = None,
+        pcm_ms: float,
+    ) -> tuple[float, float] | None:
+        """Return session-global ``(start_ms, end_ms)`` or None if unusable."""
+        if not _is_finite_number(first_ingest_ts) or not _is_finite_number(pcm_ms):
+            return None
+        pcm_ms_value = float(pcm_ms)
+        if pcm_ms_value <= 0:
+            return None
+        first_ts = float(first_ingest_ts)
+        if last_ingest_ts is not None and _is_finite_number(last_ingest_ts):
+            last_ts = max(first_ts, float(last_ingest_ts))
+        else:
+            last_ts = first_ts
+
+        with self._lock:
+            if self._origin_ts is None:
+                self._origin_ts = first_ts
+            origin = self._origin_ts
+            first_offset_ms = max(0.0, (first_ts - origin) * 1000.0)
+            last_offset_ms = max(0.0, (last_ts - origin) * 1000.0)
+            candidate_start_ms = max(first_offset_ms, last_offset_ms - pcm_ms_value)
+            start_ms = max(self._previous_end_ms, candidate_start_ms)
+            end_ms = start_ms + pcm_ms_value
+            self._previous_end_ms = end_ms
+        return start_ms, end_ms
+
+
+# ContextVar carrying the per-WS-connection timeline (None when no diarization
+# session id was supplied).
+diarization_timeline_var: ContextVar[SessionTimeline | None] = ContextVar(
+    "diarization_session_timeline", default=None
+)
+
+
+def get_diarization_timeline() -> SessionTimeline | None:
+    """Return the current WebSocket connection's timeline, if any."""
+    return diarization_timeline_var.get()
+
+
+def set_diarization_timeline(timeline: SessionTimeline | None) -> Token:
+    """Set the current connection timeline (paired with var.reset(token))."""
+    return diarization_timeline_var.set(timeline)
 
 
 def _clean_embedding(embedding: Any) -> list[float] | None:
@@ -475,11 +572,14 @@ class DiarizationMiddleware:
         scope_type = scope.get("type")
         if scope_type == "websocket":
             session_id = parse_diarization_session_id(scope.get("query_string"))
-            token = diarization_session_var.set(session_id)
+            timeline = SessionTimeline() if session_id is not None else None
+            session_token = diarization_session_var.set(session_id)
+            timeline_token = diarization_timeline_var.set(timeline)
             try:
                 await self._app(scope, receive, send)
             finally:
-                diarization_session_var.reset(token)
+                diarization_timeline_var.reset(timeline_token)
+                diarization_session_var.reset(session_token)
             return
         if scope_type == "http" and await self._handle_http(scope, send):
             return

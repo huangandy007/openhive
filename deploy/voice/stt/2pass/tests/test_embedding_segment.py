@@ -146,6 +146,17 @@ def _session_context(session_id: str | None):
         diarization.diarization_session_var.reset(token)
 
 
+@contextmanager
+def _timeline_context(session_id: str | None, timeline: Any):
+    session_token = diarization.set_diarization_session_id(session_id)
+    timeline_token = diarization.set_diarization_timeline(timeline)
+    try:
+        yield
+    finally:
+        diarization.diarization_timeline_var.reset(timeline_token)
+        diarization.diarization_session_var.reset(session_token)
+
+
 def _make_provider(loader: FakeLoader, model_name: str | None = "cam++") -> Any:
     return stt_2pass.LazySpeakerEmbedder(model_name, loader=loader)
 
@@ -175,6 +186,27 @@ def _make_stream(
 
 async def _push_and_finalize(stream: Any, pcm: bytes = SECOND_PCM) -> list[Any]:
     await stream.push_audio(AudioChunk(data=pcm, ingest_ts=0.0))
+    await stream.finalize()
+    return [event async for event in stream.events()]
+
+
+async def _push_utterance(
+    stream: Any,
+    start_ingest_ts: float,
+    *,
+    duration_ms: int = 1000,
+    chunks: int = 2,
+) -> list[Any]:
+    """Drive a stream via public push_audio with realistic per-chunk ingest_ts."""
+    chunk_ms = duration_ms // chunks
+    chunk_pcm = b"\x00\x00" * int(SAMPLE_RATE * chunk_ms / 1000)
+    for index in range(chunks):
+        await stream.push_audio(
+            AudioChunk(
+                data=chunk_pcm,
+                ingest_ts=start_ingest_ts + index * chunk_ms / 1000.0,
+            )
+        )
     await stream.finalize()
     return [event async for event in stream.events()]
 
@@ -279,39 +311,180 @@ def test_t004_segment_appended_before_final_event_with_matching_text(monkeypatch
     assert segment["embedding"] == DEFAULT_EMBEDDING
 
 
-def test_t004_segment_time_conversion_uses_audio_time_and_pcm_length():
+def test_t004_session_timeline_preserves_silence_gap_across_utterances_without_overlap():
     loader = FakeLoader()
     embedder = _make_provider(loader)
-    cases = [
-        (SECOND_PCM, 5000.0, 4000.0, 5000.0),
-        (SECOND_PCM, 500.0, 0.0, 500.0),  # start clamped at 0
-        (b"\x00\x00" * 12_000, 2500.0, 1750.0, 2500.0),  # 750 ms pcm
-    ]
+    timeline = diarization.SessionTimeline()
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        async def scenario() -> list[list[Any]]:
-            all_events: list[list[Any]] = []
-            with _session_context("sess-time"):
-                for pcm, audio_ms, _, _ in cases:
-                    stream, _, _ = _make_stream(embedder, executor, offline_text="好的")
-                    await stream.push_audio(AudioChunk(data=pcm, ingest_ts=0.0))
-                    stream._audio_ms = audio_ms
-                    await stream.finalize()
-                    all_events.append([event async for event in stream.events()])
-            return all_events
+        async def scenario() -> tuple[list[Any], list[Any]]:
+            with _timeline_context("sess-timeline", timeline):
+                stream1, _, _ = _make_stream(embedder, executor, offline_text="甲段")
+                events1 = await _push_utterance(stream1, 100.0)
+                # 2 s of silence after utterance 1 (which spans 100.0..101.0).
+                stream2, _, _ = _make_stream(embedder, executor, offline_text="乙段")
+                events2 = await _push_utterance(stream2, 103.0)
+            return events1, events2
 
-        all_events = asyncio.run(scenario())
+        events1, events2 = asyncio.run(scenario())
 
-    segments = diarization.get_session("sess-time")["segments"]
-    assert len(segments) == len(cases)
-    for segment, events, (_, _, expected_start, expected_end) in zip(
-        segments, all_events, cases
-    ):
-        assert segment["startMs"] == pytest.approx(expected_start)
-        assert segment["endMs"] == pytest.approx(expected_end)
-        assert segment["endMs"] > segment["startMs"]
-        final = _finals(events)[0]
-        assert final.audio_time_ms == pytest.approx(expected_end)
+    assert [event.text for event in _finals(events1)] == ["甲段"]
+    assert [event.text for event in _finals(events2)] == ["乙段"]
+    segments = diarization.get_session("sess-timeline")["segments"]
+    assert len(segments) == 2
+    assert segments[0]["startMs"] == pytest.approx(0.0)
+    assert segments[0]["endMs"] == pytest.approx(1000.0)
+    assert segments[1]["startMs"] == pytest.approx(3000.0)
+    assert segments[1]["endMs"] == pytest.approx(4000.0)
+    # Globally monotonic and non-overlapping; the 2 s silence gap is preserved.
+    assert segments[1]["startMs"] > segments[0]["endMs"]
+    assert segments[1]["startMs"] - segments[0]["endMs"] == pytest.approx(2000.0)
+    assert all(segment["endMs"] > segment["startMs"] for segment in segments)
+    assert all(segment["embedding"] == DEFAULT_EMBEDDING for segment in segments)
+
+
+def test_t004_session_timeline_clamps_overlapping_ingest_to_previous_end():
+    loader = FakeLoader()
+    embedder = _make_provider(loader)
+    timeline = diarization.SessionTimeline()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        async def scenario() -> None:
+            with _timeline_context("sess-clamp", timeline):
+                stream1, _, _ = _make_stream(embedder, executor, offline_text="甲段")
+                await _push_utterance(stream1, 100.0)
+                # Second utterance's first ingest is only 500 ms after the first
+                # one started, which would overlap utterance 1 (1 s long).
+                stream2, _, _ = _make_stream(embedder, executor, offline_text="乙段")
+                await _push_utterance(stream2, 100.5)
+
+        asyncio.run(scenario())
+
+    segments = diarization.get_session("sess-clamp")["segments"]
+    assert len(segments) == 2
+    assert segments[0]["startMs"] == pytest.approx(0.0)
+    assert segments[0]["endMs"] == pytest.approx(1000.0)
+    assert segments[1]["startMs"] == pytest.approx(1000.0)
+    assert segments[1]["endMs"] == pytest.approx(2000.0)
+    assert segments[1]["startMs"] == segments[0]["endMs"]
+
+
+def test_t004_middleware_query_drives_two_utterance_session_timeline():
+    loader = FakeLoader()
+    embedder = _make_provider(loader)
+    captured: dict[str, Any] = {}
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        class StreamingWsApp:
+            async def __call__(self, scope, receive, send) -> None:
+                await send({"type": "websocket.accept"})
+
+                async def run() -> tuple[list[Any], list[Any]]:
+                    stream1, _, _ = _make_stream(
+                        embedder, executor, offline_text="甲段"
+                    )
+                    events1 = await _push_utterance(stream1, 100.0)
+                    stream2, _, _ = _make_stream(
+                        embedder, executor, offline_text="乙段"
+                    )
+                    events2 = await _push_utterance(stream2, 103.0)
+                    return events1, events2
+
+                captured["events"] = await asyncio.create_task(run())
+                await send({"type": "websocket.close", "code": 1000})
+
+        app = diarization.DiarizationMiddleware(StreamingWsApp())
+
+        async def scenario() -> None:
+            sent: list[dict[str, Any]] = []
+
+            async def receive() -> dict[str, Any]:
+                return {"type": "websocket.connect"}
+
+            async def send(message: dict[str, Any]) -> None:
+                sent.append(message)
+
+            scope: dict[str, Any] = {
+                "type": "websocket",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "scheme": "ws",
+                "path": "/ws/transcribe",
+                "raw_path": b"/ws/transcribe",
+                "query_string": (
+                    b"model=paraformer-zh-streaming&diarizationSession=sess-ws"
+                ),
+                "root_path": "",
+                "headers": [],
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+                "subprotocols": [],
+            }
+            await app(scope, receive, send)
+            captured["sent"] = sent
+
+        asyncio.run(scenario())
+
+    events1, events2 = captured["events"]
+    assert [event.text for event in _finals(events1)] == ["甲段"]
+    assert [event.text for event in _finals(events2)] == ["乙段"]
+    segments = diarization.get_session("sess-ws")["segments"]
+    assert len(segments) == 2
+    assert segments[0]["startMs"] == pytest.approx(0.0)
+    assert segments[0]["endMs"] == pytest.approx(1000.0)
+    assert segments[1]["startMs"] == pytest.approx(3000.0)
+    assert segments[1]["endMs"] == pytest.approx(4000.0)
+    assert loader.calls == ["cam++"]
+    assert [message["type"] for message in captured["sent"]] == [
+        "websocket.accept",
+        "websocket.close",
+    ]
+
+
+def test_t004_without_timeline_falls_back_to_local_audio_time_bounds():
+    loader = FakeLoader()
+    embedder = _make_provider(loader)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        async def scenario() -> None:
+            with _timeline_context("sess-local-fallback", None):
+                stream1, _, _ = _make_stream(embedder, executor, offline_text="甲段")
+                await _push_utterance(stream1, 100.0)
+                stream2, _, _ = _make_stream(embedder, executor, offline_text="乙段")
+                await _push_utterance(stream2, 103.0)
+
+        asyncio.run(scenario())
+
+    segments = diarization.get_session("sess-local-fallback")["segments"]
+    assert len(segments) == 2
+    # No connection timeline => previous local per-stream bounds (each 0..1000).
+    for segment in segments:
+        assert segment["startMs"] == pytest.approx(0.0)
+        assert segment["endMs"] == pytest.approx(1000.0)
+
+
+def test_t004_timeline_without_ingest_ts_falls_back_to_local_bounds():
+    loader = FakeLoader()
+    embedder = _make_provider(loader)
+    timeline = diarization.SessionTimeline()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        async def scenario() -> None:
+            with _timeline_context("sess-no-ingest", timeline):
+                stream, _, _ = _make_stream(embedder, executor, offline_text="甲段")
+                # A chunk-like object without ingest_ts (upstream always sends
+                # AudioChunk, but the stream must still degrade safely).
+                await stream.push_audio(
+                    SimpleNamespace(data=SECOND_PCM, duration_ms=1000.0)
+                )
+                await stream.finalize()
+                [event async for event in stream.events()]
+
+        asyncio.run(scenario())
+
+    segment = diarization.get_session("sess-no-ingest")["segments"][0]
+    assert segment["startMs"] == pytest.approx(0.0)
+    assert segment["endMs"] == pytest.approx(1000.0)
 
 
 def test_t004_extracts_192_dim_embedding_in_executor():

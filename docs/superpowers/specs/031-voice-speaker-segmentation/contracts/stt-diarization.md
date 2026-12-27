@@ -26,7 +26,14 @@ WS /stt/ws/transcribe?model=paraformer-zh-streaming[&diarizationSession=<session
 `TwoPassStream.finalize()` 在既有离线转写与数字规范化后、发出 `BackendEvent(kind="final")` **之前**执行：
 
 1. 若当前 stream 有 `sessionId`：
-   - 计算本段 `startMs = max(0, audioTimeMs - pcmBytes / (16000*2) * 1000)`、`endMs = audioTimeMs`；
+   - **会话全局时间轴**：上游每个 VAD 段新建一个 `FunasrStream`（其 `audio_time_ms` 从 0 开始、仅按本流 PCM 累加），无法单独给出会话全局位置。启动层在 `DiarizationMiddleware` 中为每个带 `diarizationSession` 的 WebSocket 连接创建内存 `SessionTimeline`，经 `diarization_timeline_var`（contextvar）传给上游 handler 及其子任务，并在 `finally` 中重置；不同连接互不共享、无全局泄漏。
+   - `TwoPassStream.push_audio` 记录本 VAD 段每个 chunk 的 `ingest_ts`（首/末）；`finalize` 时若存在该连接的时间轴且有 ingest 时间戳：
+     - 以该连接首个 ingest 时间戳为原点；
+     - `pcmMs = pcmBytes / (16000*2) * 1000`；`candidateStartMs = max((firstIngest - origin) * 1000, (lastIngest - origin) * 1000 - pcmMs)`（均不小于 0）；
+     - `startMs = max(上一段 endMs, candidateStartMs)`，`endMs = startMs + pcmMs`；
+     - 段按时间单调不重叠，段间沉默缺口由相邻段的 ingest 时间差近似保留（`SilenceGap = next.startMs - prev.endMs`）。
+   - 无时间轴或无 ingest 时间戳时回退到本地公式：`startMs = max(0, audioTimeMs - pcmBytes / (16000*2) * 1000)`、`endMs = audioTimeMs`。
+   - **限制**：停顿缺口依赖客户端实时上行音频；非实时/批量客户端（chunk 到达快于/慢于音频时长）的 ingest 时间戳只能近似真实停顿，但段仍保证单调不重叠且 `endMs - startMs == pcmMs`。
    - 以本 VAD 段 PCM 提取 `cam++` 192 维 embedding（CPU，executor 中执行；首次会话才懒加载模型；失败则省略 `embedding`，不丢段/不抛错）；
    - 生成段记录 `{ id, startMs, endMs, text, embedding? }`，`text` 与即将发出的 final 文本一致；
    - 追加到进程内会话表（追加成功后才 emit final 事件，保证前端在收到 `session.closed` 后查询能看到该段）。
