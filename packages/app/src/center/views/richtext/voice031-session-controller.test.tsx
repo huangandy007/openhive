@@ -3718,3 +3718,460 @@ describe("[FR-021][FR-022][FR-024][FR-025][FR-026][FR-029] T017 长时/生命周
     }
   })
 })
+
+/* -------------------------------------------------------------------------- */
+/* T019 · 双人对话原始层与说话人修正                                           */
+/* -------------------------------------------------------------------------- */
+
+function 造对话修正会话(): VoiceSessionDraft {
+  return {
+    mode: "dialogue",
+    segments: [
+      { id: "seg1", startMs: 0, endMs: 2000, text: "甲一" },
+      { id: "seg2", startMs: 2000, endMs: 4000, text: "甲二" },
+      { id: "seg3", startMs: 14000, endMs: 18000, text: "乙一" },
+      { id: "seg4", startMs: 18000, endMs: 20000, text: "乙二" },
+    ],
+    speakers: [
+      { id: "s1", label: "说话人1", confidence: "high" },
+      { id: "s2", label: "说话人2", confidence: "low" },
+    ],
+    turns: [
+      {
+        id: "t1",
+        speakerId: "s1",
+        startMs: 0,
+        endMs: 4000,
+        text: "甲一甲二",
+        correctedText: "甲一甲二校对",
+        proofreadStatus: "done",
+        confidence: "high",
+      },
+      {
+        id: "t2",
+        speakerId: "s2",
+        startMs: 14000,
+        endMs: 20000,
+        text: "乙一乙二",
+        correctedText: "乙一乙二校对",
+        proofreadStatus: "done",
+        confidence: "low",
+      },
+    ],
+    silences: [{ startMs: 4000, endMs: 14000 }],
+    rawStatus: "ready",
+  }
+}
+
+describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人对话原始层与说话人修正", () => {
+  test("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] 双人对话自然收尾：固定 2 人/轮次/时间/沉默/逐轮校对/低置信，默认只出原始层且不自动整理", async () => {
+    localStorage.clear()
+    sessionStorage.clear()
+    const 本地 = 挂存储探针(localStorage)
+    const 会话存储 = 挂存储探针(sessionStorage)
+    const idb = 挂IndexedDB探针()
+    try {
+      const 甲特征: readonly number[] = [1, 0, 0, 0]
+      const 乙特征: readonly number[] = [0, 1, 0, 0]
+      const 段们: VoiceSegmentRecord[] = [
+        { id: "seg-1", startMs: 0, endMs: 1000, text: "甲一", embedding: 甲特征 },
+        { id: "seg-2", startMs: 1000, endMs: 2000, text: "甲二", embedding: 甲特征 },
+        { id: "seg-3", startMs: 2000, endMs: 3000, text: "乙一", embedding: 乙特征 },
+        // 缺 embedding：真实聚类按时间最近归入 s2 并标低置信（FR-024 低置信路径）。
+        { id: "seg-4", startMs: 15000, endMs: 16000, text: "乙二" },
+      ]
+      const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+      const 校对 = 建自动校对接口((text) => ({ kind: "ok", text: `校：${text}`, corrected: true }))
+      const 结构 = 建假段落接口()
+      const 预设们: number[] = []
+      const env = 建环境({
+        mode: "dialogue",
+        configuredSpeakers: 4,
+        cluster: (segments, preset) => {
+          预设们.push(preset)
+          return 聚类说话人(segments, preset)
+        },
+        diarizationApi: 分离.api,
+        proofreadApi: 校对.api,
+        currentModel: () => 测试模型,
+        structureApi: 结构.api,
+        onSessionChange: () => {},
+      })
+      开始录音(env)
+      const 会话id = env.controller.sessionId()
+      expect(typeof 会话id).toBe("string")
+      env.voice.final("对话实时文本")
+      await 自然收尾(env)
+      await 等到(() => 取语音会话(路径)?.rawStatus === "ready")
+
+      const 会话 = 取语音会话(路径)!
+      expect(会话.mode).toBe("dialogue")
+      expect(会话.rawStatus).toBe("ready")
+      expect(预设们).toEqual([2])
+      expect(分离.calls).toEqual([会话id!])
+      expect(会话.segments).toHaveLength(4)
+      expect(会话.speakers).toEqual([
+        { id: "s1", label: "说话人1", confidence: "high" },
+        { id: "s2", label: "说话人2", confidence: "low" },
+      ])
+      expect(
+        会话.speakers.every((人) => 人.role === undefined && 人.roleLabel === undefined),
+      ).toBe(true)
+      expect(会话.turns).toEqual([
+        {
+          id: "t1",
+          speakerId: "s1",
+          startMs: 0,
+          endMs: 2000,
+          text: "甲一甲二",
+          correctedText: "校：甲一甲二",
+          proofreadStatus: "done",
+          confidence: "high",
+        },
+        {
+          id: "t2",
+          speakerId: "s2",
+          startMs: 2000,
+          endMs: 16000,
+          text: "乙一乙二",
+          correctedText: "校：乙一乙二",
+          proofreadStatus: "done",
+          confidence: "low",
+        },
+      ])
+      expect(会话.silences).toEqual([{ startMs: 3000, endMs: 15000 }])
+      expect(校对.requests.map((请求) => 请求.text)).toEqual(["甲一甲二", "乙一乙二"])
+      for (const 请求 of 校对.requests) {
+        expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+      }
+      expect(会话.recordStatus).toBe(undefined)
+      expect(会话.record).toBe(undefined)
+      expect(会话.recordError).toBe(undefined)
+      expect(会话.roleMappingConfirmed).toBe(undefined)
+      expect(取语音草稿(路径)?.text).toBe("对话实时文本")
+      expect(取语音草稿(路径)?.proofread.status).toBe("idle")
+      expect(取语音段落状态(路径)).toBe(undefined)
+      expect(结构.requests).toEqual([])
+      expect(结构.recordRequests).toEqual([])
+
+      // 阶段回调不产生整理/角色映射；最后停在原始层 ready。
+      expect(env.会话回调[0]).toEqual({
+        mode: "dialogue",
+        segments: [],
+        speakers: [],
+        turns: [],
+        silences: [],
+        rawStatus: "separating",
+      })
+      expect(env.会话回调.some((项) => 项?.rawStatus === "proofreading")).toBe(true)
+      expect(env.会话回调.at(-1)?.rawStatus).toBe("ready")
+
+      // generateRecord 仍拒绝对话（T020 才开放），不改会话、不调用 /record。
+      const 快照 = 取语音会话(路径)!
+      const 整理结果 = env.controller.generateRecord()
+      expect(整理结果.ok).toBe(false)
+      expect((整理结果.reason ?? "").includes("仅多人审讯")).toBe(true)
+      expect(env.controller.applyRoleMapping({ s1: { role: "other", roleLabel: "甲" } }).ok).toBe(false)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(结构.recordRequests).toEqual([])
+      expect(结构.requests).toEqual([])
+      expect(取语音会话(路径)).toEqual(快照)
+
+      // 无本地存储写入，且探针自检避免假绿。
+      expect(本地.写.mock.calls).toEqual([])
+      expect(会话存储.写.mock.calls).toEqual([])
+      expect(idb.调用).toEqual([])
+      expect(localStorage.length).toBe(0)
+      expect(sessionStorage.length).toBe(0)
+      localStorage.setItem("probe", "1")
+      sessionStorage.setItem("probe", "1")
+      expect(本地.写.mock.calls.length).toBe(1)
+      expect(会话存储.写.mock.calls.length).toBe(1)
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针自检
+      ;(globalThis.indexedDB as unknown as { open: (name: string) => unknown }).open("probe")
+      expect(idb.调用).toEqual(["open:probe"])
+    } finally {
+      idb.还原()
+      本地.还原()
+      会话存储.还原()
+      localStorage.clear()
+      sessionStorage.clear()
+    }
+  })
+
+  test("[FR-009][FR-010][FR-014] 双人对话说话人修正：改名只同步标签不改文本/时间；合并重算轮次与沉默、保留低置信且不强制角色映射", async () => {
+    const 预设 = 造对话修正会话()
+    const env = 建环境({
+      mode: "dialogue",
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    设语音会话(路径, 预设)
+
+    const 改名 = env.controller.renameSpeaker("s1", " 医生 ")
+    expect(改名.ok).toBe(true)
+    const 改名后 = 取语音会话(路径)!
+    expect(改名后.speakers).toEqual([
+      { id: "s1", label: "医生", confidence: "high" },
+      { id: "s2", label: "说话人2", confidence: "low" },
+    ])
+    expect(改名后.turns).toEqual(预设.turns)
+    expect(改名后.silences).toEqual(预设.silences)
+    expect(改名后.segments).toEqual(预设.segments)
+    expect(改名后.roleMappingConfirmed).toBe(undefined)
+    expect(改名后.recordStatus).toBe(undefined)
+    expect(env.recordCalls).toEqual([])
+
+    const 合并 = env.controller.mergeSpeakers("s2", "s1")
+    expect(合并.ok).toBe(true)
+    const 合并后 = 取语音会话(路径)!
+    expect(合并后.mode).toBe("dialogue")
+    expect(合并后.speakers).toEqual([{ id: "s1", label: "医生", confidence: "low" }])
+    expect(
+      合并后.speakers.every((人) => 人.role === undefined && 人.roleLabel === undefined),
+    ).toBe(true)
+    expect(合并后.turns).toEqual([
+      {
+        id: "t1",
+        speakerId: "s1",
+        startMs: 0,
+        endMs: 20000,
+        text: "甲一甲二乙一乙二",
+        confidence: "low",
+      },
+    ])
+    expect(合并后.silences).toEqual([{ startMs: 4000, endMs: 14000 }])
+    expect(合并后.roleMappingConfirmed).toBe(undefined)
+    expect(合并后.recordStatus).toBe(undefined)
+    expect(合并后.record).toBe(undefined)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(env.recordCalls).toEqual([])
+  })
+
+  test("[FR-009][FR-010][FR-014][FR-024] 双人对话拆分说话人：新建低置信说话人并重算轮次/沉默，低置信保留、不强制角色映射、不触发整理", async () => {
+    const 预设 = 造对话修正会话()
+    const env = 建环境({
+      mode: "dialogue",
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    设语音会话(路径, 预设)
+
+    const 结果 = env.controller.splitSpeaker("t2", { label: "患者" })
+    expect(结果.ok).toBe(true)
+    const 拆分后 = 取语音会话(路径)!
+    expect(拆分后.speakers).toEqual([
+      { id: "s1", label: "说话人1", confidence: "high" },
+      { id: "s3", label: "患者", confidence: "low" },
+    ])
+    expect(拆分后.turns).toEqual([
+      {
+        id: "t1",
+        speakerId: "s1",
+        startMs: 0,
+        endMs: 4000,
+        text: "甲一甲二",
+        correctedText: "甲一甲二校对",
+        proofreadStatus: "done",
+        confidence: "high",
+      },
+      {
+        id: "t2",
+        speakerId: "s3",
+        startMs: 14000,
+        endMs: 20000,
+        text: "乙一乙二",
+        confidence: "low",
+      },
+    ])
+    expect(拆分后.silences).toEqual([{ startMs: 4000, endMs: 14000 }])
+    expect(拆分后.roleMappingConfirmed).toBe(undefined)
+    expect(拆分后.recordStatus).toBe(undefined)
+    expect(env.recordCalls).toEqual([])
+  })
+
+  test("[FR-009][FR-010][FR-012][FR-014][FR-020] 双人对话原始层就绪：原始插入可用且带最新改名标签/时间/校对文本回退，整理插入拒绝、无整理与角色映射", async () => {
+    const 预设 = 造对话修正会话()
+    const 会话: VoiceSessionDraft = {
+      ...预设,
+      turns: [
+        {
+          id: "t1",
+          speakerId: "s1",
+          startMs: 0,
+          endMs: 4000,
+          text: "甲一甲二",
+          correctedText: "甲一甲二校对",
+          proofreadStatus: "done",
+          confidence: "high",
+        },
+        {
+          id: "t2",
+          speakerId: "s2",
+          startMs: 14000,
+          endMs: 20000,
+          text: "乙一乙二",
+          proofreadStatus: "failed",
+          confidence: "low",
+        },
+      ],
+    }
+    const env = 建环境({
+      mode: "dialogue",
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    设语音会话(路径, 会话)
+    expect(env.controller.renameSpeaker("s1", "医生").ok).toBe(true)
+
+    const 整理插入 = env.controller.insertLayer("record")
+    expect(整理插入).toEqual({ ok: false, reason: "整理稿尚未就绪或为空" })
+    expect(env.inserted).toEqual([])
+    expect(取语音会话(路径)?.recordStatus).toBe(undefined)
+    expect(取语音会话(路径)?.record).toBe(undefined)
+    expect(env.recordCalls).toEqual([])
+
+    const 原始插入 = env.controller.insertLayer("raw")
+    expect(原始插入).toEqual({ ok: true })
+    expect(env.inserted).toEqual([
+      "[00:00–00:04] 医生：甲一甲二校对\n[00:14–00:20] 说话人2：乙一乙二",
+    ])
+    expect(env.recordCalls).toEqual([])
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+  })
+
+  test("[FR-009][FR-013][FR-024][FR-025][FR-018] 双人对话降级矩阵：分离缺失/失败/空段/聚类抛错/缺特征/超上限均 failed 提示、保留实时文本、不伪造说话人/轮次、不调用校对/整理", async () => {
+    const 两段带特征: VoiceSegmentRecord[] = [
+      { id: "seg-1", startMs: 0, endMs: 1000, text: "甲", embedding: 特征甲 },
+      { id: "seg-2", startMs: 2000, endMs: 3000, text: "乙", embedding: 特征乙 },
+    ]
+    const 两段缺特征: VoiceSegmentRecord[] = [
+      { id: "seg-1", startMs: 0, endMs: 1000, text: "甲" },
+      { id: "seg-2", startMs: 2000, endMs: 3000, text: "乙" },
+    ]
+    const 三千零一段: VoiceSegmentRecord[] = Array.from({ length: 3001 }, (_, 索引) => ({
+      id: `seg-${索引}`,
+      startMs: 索引,
+      endMs: 索引 + 1,
+      text: `第${索引}段`,
+      embedding: [1, 0, 0, 0],
+    }))
+    const 情形们: Array<{
+      名称: string
+      diarizationApi?: DiarizationApi
+      cluster?: (segments: readonly VoiceSegmentRecord[], presetSpeakers: number) => SpeakerClusterResult
+      期望提示: string
+      期望段数: number
+    }> = [
+      { 名称: "无分离接口", 期望提示: "说话人分离不可用", 期望段数: 0 },
+      {
+        名称: "分离返回失败",
+        diarizationApi: {
+          async session() {
+            return { kind: "failed" }
+          },
+        },
+        期望提示: "说话人分离不可用",
+        期望段数: 0,
+      },
+      {
+        名称: "分离抛错",
+        diarizationApi: {
+          async session() {
+            throw new Error("diarization boom")
+          },
+        },
+        期望提示: "说话人分离不可用",
+        期望段数: 0,
+      },
+      {
+        名称: "空段",
+        diarizationApi: {
+          async session(sessionId) {
+            return { kind: "ok", sessionId, segments: [] }
+          },
+        },
+        期望提示: "未获取到语音段",
+        期望段数: 0,
+      },
+      {
+        名称: "聚类抛错",
+        diarizationApi: {
+          async session(sessionId) {
+            return { kind: "ok", sessionId, segments: 两段带特征 }
+          },
+        },
+        cluster: () => {
+          throw new Error("cluster boom")
+        },
+        期望提示: "聚类失败",
+        期望段数: 2,
+      },
+      {
+        名称: "缺特征降级",
+        diarizationApi: {
+          async session(sessionId) {
+            return { kind: "ok", sessionId, segments: 两段缺特征 }
+          },
+        },
+        期望提示: "缺少说话人特征",
+        期望段数: 2,
+      },
+      {
+        名称: "超过聚类上限",
+        diarizationApi: {
+          async session(sessionId) {
+            return { kind: "ok", sessionId, segments: 三千零一段 }
+          },
+        },
+        期望提示: "有效语音段过多",
+        期望段数: 3001,
+      },
+    ]
+
+    for (const 情形 of 情形们) {
+      清空全部语音草稿()
+      const 校对 = 建自动校对接口(() => ({ kind: "ok", text: "不应调用", corrected: true }))
+      const 结构 = 建假段落接口()
+      const env = 建环境({
+        mode: "dialogue",
+        proofreadApi: 校对.api,
+        currentModel: () => 测试模型,
+        structureApi: 结构.api,
+        onSessionChange: () => {},
+        ...(情形.diarizationApi === undefined ? {} : { diarizationApi: 情形.diarizationApi }),
+        ...(情形.cluster === undefined ? {} : { cluster: 情形.cluster }),
+      })
+      开始录音(env)
+      env.voice.final("对话实时文本")
+      await 自然收尾(env)
+      await 等到(() => 取语音会话(路径)?.rawStatus === "failed")
+
+      const 会话 = 取语音会话(路径)!
+      expect(会话.mode, 情形.名称).toBe("dialogue")
+      expect(会话.rawStatus, 情形.名称).toBe("failed")
+      expect((会话.rawError ?? "").includes(情形.期望提示), 情形.名称).toBe(true)
+      expect(会话.speakers, 情形.名称).toEqual([])
+      expect(会话.turns, 情形.名称).toEqual([])
+      expect(会话.silences, 情形.名称).toEqual([])
+      expect(会话.segments, 情形.名称).toHaveLength(情形.期望段数)
+      expect(会话.recordStatus, 情形.名称).toBe(undefined)
+      expect(会话.record, 情形.名称).toBe(undefined)
+      expect(会话.recordError, 情形.名称).toBe(undefined)
+      expect(会话.roleMappingConfirmed, 情形.名称).toBe(undefined)
+      expect(取语音草稿(路径)?.text, 情形.名称).toBe("对话实时文本")
+      expect(校对.requests, 情形.名称).toEqual([])
+      expect(结构.requests, 情形.名称).toEqual([])
+      expect(结构.recordRequests, 情形.名称).toEqual([])
+      expect(env.toast, 情形.名称).toEqual([])
+      const 当时回调 = env.会话回调.length
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(校对.requests.length, 情形.名称).toBe(0)
+      expect(结构.recordRequests.length, 情形.名称).toBe(0)
+      expect(env.会话回调.length, 情形.名称).toBe(当时回调)
+      expect(取语音会话(路径), 情形.名称).toEqual(会话)
+    }
+  })
+})

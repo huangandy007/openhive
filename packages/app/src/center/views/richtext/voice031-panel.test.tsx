@@ -10,7 +10,7 @@ import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
 import type { DiarizationApi, DiarizationOutcome } from "@/voice/diarization-api"
 import type { VoiceModelRef } from "@/voice/model-source"
 import type { ProofreadApi, ProofreadRequest } from "@/voice/proofread-api"
-import type { ParagraphOutcome, ParagraphRequest, StructureApi } from "@/voice/structure-api"
+import type { ParagraphOutcome, ParagraphRequest, RecordRequest, StructureApi } from "@/voice/structure-api"
 import type { VoicePhase, VoiceState } from "@/voice/types"
 import { VoiceButton } from "@/voice/voice-button"
 import { 创建文档语音控制器, type 文档语音控制器 } from "./voice-draft-controller"
@@ -1319,3 +1319,148 @@ describe("[FR-021][FR-022][FR-024][FR-026] T017 长时/生命周期/隐私与降
 function 取语音按钮模式(宿主: HTMLElement, 模式: VoiceMode): string | null {
   return 取模式按钮(宿主, 模式).getAttribute("aria-pressed")
 }
+
+/* -------------------------------------------------------------------------- */
+/* T019 · 双人对话原始层与说话人修正（面板）                                    */
+/* -------------------------------------------------------------------------- */
+
+const 面板对话段: VoiceSegmentRecord[] = [
+  { id: "seg-1", startMs: 0, endMs: 1000, text: "甲话", embedding: [1, 0, 0, 0] },
+  { id: "seg-2", startMs: 1000, endMs: 2000, text: "甲续", embedding: [1, 0, 0, 0] },
+  { id: "seg-3", startMs: 2000, endMs: 3000, text: "乙话", embedding: [0, 1, 0, 0] },
+  { id: "seg-4", startMs: 15000, endMs: 16000, text: "乙续" },
+]
+
+describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-023][FR-024] T019 双人对话面板流程", () => {
+  test("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-023][FR-024] 双人对话面板：模式选中/录音只读与模式锁/停止后原始层 2 人无映射无整理/未插入切换被拒/原始插入", async () => {
+    await 准备中文()
+    设语音模式(路径, "dialogue")
+    const 分离calls: string[] = []
+    const 分离接口: DiarizationApi = {
+      async session(sessionId) {
+        分离calls.push(sessionId)
+        return { kind: "ok", sessionId, segments: 面板对话段 }
+      },
+    }
+    const 校对请求: ProofreadRequest[] = []
+    const 校对接口: ProofreadApi = {
+      async proofread(input) {
+        校对请求.push(input)
+        return { kind: "ok", text: `校：${input.text}`, corrected: true }
+      },
+    }
+    const 段落请求: ParagraphRequest[] = []
+    const 记录请求: RecordRequest[] = []
+    const 结构接口: StructureApi = {
+      async paragraph(input) {
+        段落请求.push(input)
+        return { kind: "failed" }
+      },
+      async record(input) {
+        记录请求.push(input)
+        return { kind: "failed" }
+      },
+    }
+    const 插入记录: string[] = []
+    const 面板 = 挂自建面板({
+      diarizationApi: 分离接口,
+      proofreadApi: 校对接口,
+      structureApi: 结构接口,
+      currentModel: () => 测试模型,
+      applyInsert: (text) => {
+        插入记录.push(text)
+        return true
+      },
+    })
+
+    取按钮(面板.宿主, "document-voice-entry").click()
+    await 歇两拍()
+    expect(取模式按钮(面板.宿主, "dialogue").getAttribute("aria-pressed")).toBe("true")
+    const 底层 = 面板.voice()
+    expect(底层 !== undefined).toBe(true)
+    const 会话ID = 底层!.deps.diarizationSessionId?.()
+    expect(typeof 会话ID).toBe("string")
+    expect((会话ID ?? "").trim().length).toBeGreaterThan(0)
+    底层!.enterPhase("recording")
+    await 歇两拍()
+    底层!.final("甲话")
+    底层!.final("乙话")
+    await 歇两拍()
+
+    // 录音中：只读展示、人工输入不覆盖实时转写、模式选择禁用且绕过点击不改模式/草稿。
+    const 框 = 取语音框(面板.宿主)
+    expect(框.readOnly).toBe(true)
+    expect(框.value).toBe("甲话乙话")
+    框.value = "人工篡改"
+    框.dispatchEvent(new Event("input", { bubbles: true }))
+    await 歇两拍()
+    expect(取语音草稿(路径)?.text).toBe("甲话乙话")
+    expect(取模式按钮(面板.宿主, "dictation").disabled).toBe(true)
+    点(取模式按钮(面板.宿主, "dictation"))
+    await 歇两拍()
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(取语音草稿(路径)?.text).toBe("甲话乙话")
+
+    // 停止并自然收尾：原始层 2 人 + 沉默 + 低置信；无角色映射/整理层/整理请求。
+    取按钮(面板.宿主, "document-voice-mic").click()
+    await 歇两拍()
+    底层!.enterPhase("idle")
+    await 等到(() => 取语音会话(路径)?.rawStatus === "ready")
+    await 歇两拍()
+
+    expect(分离calls).toEqual([会话ID!])
+    expect(校对请求.map((请求) => 请求.text)).toEqual(["甲话甲续", "乙话乙续"])
+    expect(段落请求).toEqual([])
+    expect(记录请求).toEqual([])
+    const 会话 = 取语音会话(路径)!
+    expect(会话.mode).toBe("dialogue")
+    expect(会话.speakers.map((人) => 人.label)).toEqual(["说话人1", "说话人2"])
+    expect(会话.roleMappingConfirmed).toBe(undefined)
+    expect(会话.recordStatus).toBe(undefined)
+    expect(会话.silences).toEqual([{ startMs: 3000, endMs: 15000 }])
+    expect(
+      会话.turns.map((轮) => [
+        轮.speakerId,
+        轮.startMs,
+        轮.endMs,
+        轮.correctedText,
+        轮.confidence,
+      ]),
+    ).toEqual([
+      ["s1", 0, 2000, "校：甲话甲续", "high"],
+      ["s2", 2000, 16000, "校：乙话乙续", "low"],
+    ])
+    expect(有槽(面板.宿主, "document-voice-raw-view")).toBe(true)
+    expect(有槽(面板.宿主, "document-voice-record-view")).toBe(false)
+    expect(有槽(面板.宿主, "document-voice-view-switch")).toBe(false)
+    expect(有槽(面板.宿主, "document-voice-role-mapping")).toBe(false)
+    expect(有槽(面板.宿主, "document-voice-record-status")).toBe(false)
+    expect(面板.宿主.querySelectorAll("[data-slot='voice-turn']").length).toBe(2)
+    expect(有槽(面板.宿主, "voice-turn-low-confidence")).toBe(true)
+    expect(取按钮(面板.宿主, "document-voice-insert-raw").disabled).toBe(false)
+    expect(取按钮(面板.宿主, "document-voice-insert-record").disabled).toBe(true)
+    expect(取语音框(面板.宿主).readOnly).toBe(false)
+
+    // 有未插入会话/文本时切模式被拒；保留模式、会话与文本。
+    点(取模式按钮(面板.宿主, "dictation"))
+    await 歇两拍()
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(取语音会话(路径)?.mode).toBe("dialogue")
+    expect(取语音草稿(路径)?.text).toBe("甲话乙话")
+    expect(取槽(面板.宿主, "document-voice-mode-hint").textContent).toBe(
+      中文词典["voice.document.modeSwitchBlocked"],
+    )
+
+    // 原始插入出口：写入最新标签/时间/校对文本，随后清草稿/会话并归位单人口述。
+    取按钮(面板.宿主, "document-voice-insert-raw").click()
+    await 歇两拍()
+    expect(插入记录).toEqual([
+      "[00:00–00:02] 说话人1：校：甲话甲续\n[00:02–00:16] 说话人2：校：乙话乙续",
+    ])
+    expect(记录请求).toEqual([])
+    expect(段落请求).toEqual([])
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+  })
+})
