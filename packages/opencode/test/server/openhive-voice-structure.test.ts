@@ -32,6 +32,8 @@ import {
   record,
   受保护否定确定性短语,
   抽取存疑标记,
+  抽取否定确定性表达,
+  抽取时间令牌,
   抽取数字令牌,
   校验整理请求,
   校验模型块,
@@ -1168,6 +1170,157 @@ describe("受保护事实校验：数字/日期/金额/账号/电话/证件号/�
   })
 })
 
+describe("评审探针：裸没/未+动作动词、中文时刻、有+一个存在量词 [FR-017][FR-019][FR-028]", () => {
+  const 探针说话人: readonly RecordSpeaker[] = [
+    { id: "p", label: "侦查员甲", role: "investigator" },
+    { id: "d", label: "犯罪嫌疑人", role: "suspect" },
+  ]
+  function 试块(源: string, 块: string, glossary: readonly string[] = []) {
+    return 校验模型块(
+      { kind: "note", sourceTurnIds: ["z"], text: 块 },
+      {
+        mode: "interrogation",
+        speakers: 探针说话人,
+        turns: [{ id: "z", speakerId: "d", startMs: 0, endMs: 1000, text: 源 }],
+        glossary,
+      },
+    )
+  }
+
+  test("[FR-019] 否定动词表覆盖裸没/没有/未曾/未 + 常见动作动词（基础形与过形最长优先）", () => {
+    expect(抽取否定确定性表达("他没说去过现场")).toContain("否:没说")
+    expect(抽取否定确定性表达("他没拿钱")).toContain("否:没拿")
+    expect(抽取否定确定性表达("他没有说")).toEqual(抽取否定确定性表达("他没说"))
+    expect(抽取否定确定性表达("他未曾拿")).toEqual(抽取否定确定性表达("他未拿"))
+    expect(抽取否定确定性表达("没给、没带、没看、没听、没做、没讲、没买、没卖、没签")).toEqual(
+      expect.arrayContaining([
+        "否:没给",
+        "否:没带",
+        "否:没看",
+        "否:没听",
+        "否:没做",
+        "否:没讲",
+        "否:没买",
+        "否:没卖",
+        "否:没签",
+      ]),
+    )
+    // 屈折形优先于基础形，避免「没去过」被截成「没去」而与「没去」混同
+    expect(抽取否定确定性表达("没去过")).toContain("否:没去过")
+    expect(抽取否定确定性表达("没去")).toContain("否:没去")
+    expect(抽取否定确定性表达("没去过")).not.toContain("否:没去")
+    expect(抽取否定确定性表达("没看见")).toContain("否:没看见")
+    expect(抽取否定确定性表达("没看见")).not.toContain("否:没看")
+  })
+
+  test("[FR-019] A-not-A、未来与常见固定短语（没关系/没办法/没问题/未成年）不误判为否定动作", () => {
+    expect(抽取否定确定性表达("你拿不拿钱？")).toEqual([])
+    expect(抽取否定确定性表达("是不是张三？")).toEqual([])
+    expect(抽取否定确定性表达("未来会去")).toEqual([])
+    expect(抽取否定确定性表达("没关系，没办法，没问题，未成年")).toEqual([])
+  })
+
+  test("[FR-019] 评审探针：他没说/他没拿被删否定 ⇒ fallback；没有说↔没说 仍等价", () => {
+    for (const [源, 块] of [
+      ["他没说去过现场。", "他说去过现场。"],
+      ["他没拿钱。", "他拿了钱。"],
+      ["他没有说。", "他说了。"],
+    ] as const) {
+      const 结果 = 试块(源, 块)
+      expect(结果.kind, `${源} → ${块}`).toBe("fallback")
+      if (结果.kind === "fallback") {
+        expect(结果.reasons.some((r) => r.includes("否定/确定性表达未保留"))).toBe(true)
+      }
+    }
+    for (const [源, 块] of [
+      ["他没有说。", "他没说。"],
+      ["他没说。", "他没有说。"],
+      ["他没拿钱。", "他没拿钱。"],
+      ["他没说去过现场。", "他没说去过现场。"],
+    ] as const) {
+      expect(试块(源, 块).kind, `${源} → ${块}`).toBe("note")
+    }
+  })
+
+  test("[FR-019] 抽取时间令牌：中文时刻含时段归一，固定日期词单列；非时间「一点也不」不误抽", () => {
+    expect(抽取时间令牌("下午三点开会")).toEqual(["TM:下午三点"])
+    expect(抽取时间令牌("三点开会")).toEqual(["TM:三点"])
+    expect(抽取时间令牌("下午3点开会")).toEqual([]) // 阿拉伯时刻由数字令牌保护
+    expect(new Set(抽取时间令牌("三点钟"))).toEqual(new Set(["TM:三点"]))
+    expect(new Set(抽取时间令牌("上午十时十分"))).toEqual(new Set(["TM:上午十点十分"]))
+    expect(new Set(抽取时间令牌("下午三点半"))).toEqual(new Set(["TM:下午三点半"]))
+    expect(new Set(抽取时间令牌("凌晨一点"))).toEqual(new Set(["TM:凌晨一点"]))
+    expect(new Set(抽取时间令牌("一点半"))).toEqual(new Set(["TM:一点半"]))
+    expect(new Set(抽取时间令牌("一点钟"))).toEqual(new Set(["TM:一点"]))
+    expect(抽取时间令牌("今天下午三点在湖州")).toEqual(expect.arrayContaining(["TW:今天", "TM:下午三点"]))
+    expect(抽取时间令牌("次日再来")).toEqual(["TW:次日"])
+    expect(抽取时间令牌("他一点也不担心")).toEqual([])
+    expect(抽取时间令牌("有一点担心")).toEqual([])
+    expect(抽取时间令牌("快一点走")).toEqual([])
+  })
+
+  test("[FR-019] 评审探针：下午三点→下午四点 / 三点→四点 / 次日→当日 / 今天→明天 ⇒ fallback", () => {
+    for (const [源, 块] of [
+      ["下午三点在湖州见到了张三。", "下午四点在湖州见到了张三。"],
+      ["三点见。", "四点见。"],
+      ["下午三点开会。", "三点开会。"],
+      ["次日再来。", "当日再来。"],
+      ["今天去现场。", "明天去现场。"],
+      ["他上午十时十分到的。", "他上午十一点到的。"],
+    ] as const) {
+      const 结果 = 试块(源, 块)
+      expect(结果.kind, `${源} → ${块}`).toBe("fallback")
+      if (结果.kind === "fallback") {
+        expect(结果.reasons.some((r) => /时间/.test(r))).toBe(true)
+      }
+    }
+    for (const 文本 of [
+      "下午三点在湖州见到了张三。",
+      "三点见。",
+      "他上午十时十分到的。",
+      "他一点也不担心。",
+      "今天去现场。",
+    ]) {
+      expect(试块(文本, 文本).kind, 文本).toBe("note")
+    }
+  })
+
+  test("[FR-019] 有+一个存在量词不保护、有人等价放行；五万/十万与三个/四个等数值仍保护", () => {
+    expect(抽取数字令牌("现场有一个人")).toEqual([])
+    expect(抽取数字令牌("现场有人")).toEqual([])
+    expect(抽取数字令牌("他给了五万")).toContain("C:五万")
+    expect(抽取数字令牌("他给了十万")).toContain("C:十万")
+    expect(抽取数字令牌("来了三个")).toContain("C:三个")
+    expect(抽取数字令牌("只有一个人")).toContain("C:一个")
+    expect(抽取数字令牌("共有一个人")).toContain("C:一个")
+
+    expect(试块("现场有一个人。", "现场有人。").kind).toBe("note")
+    expect(试块("他给了五万。", "他给了十万。").kind).toBe("fallback")
+    expect(试块("现场只有一个人。", "现场只有人。").kind).toBe("fallback")
+    expect(试块("现场有一个人。", "现场有两个人。").kind).toBe("fallback")
+  })
+
+  test("[FR-028] 专名/地名/单位名经 glossary 显式保护：丢词或引入来源没有的词表词项 ⇒ fallback", () => {
+    const 源 = "湖州市公安局城南派出所民警张三在德清县见到了李四。"
+    const 词表 = ["张三", "李四", "湖州市公安局", "城南派出所", "德清县", "杭州市公安局", "余杭区"] as const
+    expect(试块(源, 源, 词表).kind).toBe("note")
+    for (const [块, 期望] of [
+      ["湖州市公安局城南派出所民警张四在德清县见到了李四。", "专名词表词项未保留"],
+      ["湖州市公安局城北派出所民警张三在德清县见到了李四。", "专名词表词项未保留"],
+      ["湖州市公安局城南派出所民警张三在余杭区见到了李四。", "专名词表词项未保留"],
+      ["杭州市公安局城南派出所民警张三在德清县见到了李四。", "来源中不存在的专名词表词项"],
+    ] as const) {
+      const 结果 = 试块(源, 块, 词表)
+      expect(结果.kind, `${源} → ${块}`).toBe("fallback")
+      if (结果.kind === "fallback") {
+        expect(结果.reasons.some((r) => /专名词表/.test(r))).toBe(true)
+        // 保留至少一条具体原因，避免误命中无关词
+        expect(结果.reasons.some((r) => r.includes(期望))).toBe(true)
+      }
+    }
+  })
+})
+
 describe("校验模型输出 / record：状态 ok/partial/failed 与 fallback [FR-011][FR-012][FR-019][FR-025]", () => {
   const 合法Qa = {
     kind: "qa",
@@ -1359,5 +1512,49 @@ describe("校验模型输出 / record：状态 ok/partial/failed 与 fallback [F
     })
     expect(结果).toEqual({ status: "failed", blocks: [] })
     expect(调用次数).toBe(0)
+  })
+
+  test("[FR-019] record 评审探针：中文时刻与裸没删否定同时出现 ⇒ failed + fallback（保留两条原因）", async () => {
+    const 结果 = await record({
+      mode: "interrogation",
+      speakers: 审讯说话人,
+      turns: [
+        { id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "他下午三点在湖州见到了谁？" },
+        { id: "t2", speakerId: "s2", startMs: 1100, endMs: 2000, text: "他没说去过现场。" },
+      ],
+      call: async () =>
+        JSON.stringify({
+          blocks: [
+            {
+              kind: "qa",
+              sourceTurnIds: ["t1", "t2"],
+              question: "他下午四点在湖州见到了谁？",
+              answer: "他说去过现场。",
+            },
+          ],
+        }),
+    })
+    expect(结果.status).toBe("failed")
+    expect(结果.blocks.length).toBe(1)
+    const 块 = 结果.blocks[0]
+    expect(块?.kind).toBe("fallback")
+    if (块?.kind === "fallback") {
+      expect(块.reasons.some((r) => /时间/.test(r))).toBe(true)
+      expect(块.reasons.some((r) => r.includes("否定/确定性表达未保留"))).toBe(true)
+    }
+  })
+
+  test("[FR-019] record 评审探针：来源「现场有一个人」→ 块「现场有人」不误拒", async () => {
+    const 结果 = await record({
+      mode: "dialogue",
+      speakers: [{ id: "s1", label: "说话人1" }],
+      turns: [{ id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "现场有一个人。" }],
+      call: async () =>
+        JSON.stringify({ blocks: [{ kind: "dialogue", sourceTurnIds: ["t1"], text: "现场有人。" }] }),
+    })
+    expect(结果).toEqual({
+      status: "ok",
+      blocks: [{ kind: "dialogue", sourceTurnIds: ["t1"], text: "现场有人。" }],
+    })
   })
 })

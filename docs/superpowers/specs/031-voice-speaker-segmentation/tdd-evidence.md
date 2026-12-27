@@ -302,7 +302,7 @@
   - RED：`assert-assets.ts` → `断言失败：4 项（通过 149 项）`（缺新 location/独立限流 zone）；`S controller.test.ts -t "先关闭 WS"` → `Expected: 1 / Received: 0`（idle 通知时 WebSocket 尚未 close）。
   - GREEN：`assert-assets.ts` → `全部通过：162 项静态断言`（退出 0）；`S controller.test.ts` → `66 pass / 0 fail / 381 expect()`。
   - MUTATION：`finish()` 改回先 `setPhase("idle")` 再 `release()` → 新用例 `0 pass / 1 fail`（`Expected: 1 Received: 0`）；nginx 把 `/stt/diarization/` 的 `limit_conn voice_diarization_conn 4;` 换回 `limit_conn voice_conn 1;` → `assert-assets` `断言失败：2 项（通过 160 项）`；均还原。
-  - 覆盖：controller `先关闭 WS` 顺序用例；nginx 静态断言校验新 location 顺序/Origin/auth_request/Bearer/审计/独立桶/不套 `voice_conn 1`，并保留原 `/stt/` 断言。
+  - 覆盖：controller `先关闭 WS` 顺序用例；nginx 静态断言校验新 location 顺序/auth_request/Bearer/审计/独立桶/不套 `voice_conn 1`，并保留原 `/stt/` 断言（Review Fix Round 2 已改为 `/stt/diarization/` 不设 Origin 403，见 §6）。
   - 未跑：真实 nginx 运行期（`nginx -t`、WS 关闭期间 GET 不 429、11 项矩阵）目标机未验证（G-06）。
 - **Important 2：自定义角色保留语义角色**
   - RED：`B voice031-session-view.test.tsx -t "自定义角色名保留已选语义角色"` → `0 pass / 1 fail`（张警官/王某落为 `other`）。
@@ -356,3 +356,32 @@
 | 根 `bun run lint` | `Found 8548 warnings and 1 error.`（约 39.5s/4753 files）；唯一 error 仍为预存 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179` 的 `'\200B'` 八进制转义（自基线未改、非 031 范围）；Fix Wave 改动的 8 个生产文件 scoped lint：`61 warnings / 0 errors` | 1（预存） |
 
 **仍未跑（TDD-009 登记）**：目标机真实 nginx `/stt/diarization/` 运行期与限流/保护矩阵（G-06）、真实只读缓存 cam++ 加载（G-07）、真实 2h 音频 CPU/内存/停止耗时（G-01）、真实中文审讯样本归属/事实人工抽查（G-02/G-03）、真实 LLM 质量（G-04）、目标机 Docker/compose/11 项矩阵/回滚（G-05）。
+
+## 6. 评审 Review Fix Round 2（2026-12-27，C1 + I1）
+
+> 完整报告：`.superpowers/sdd/review-fix-backend-report.md`（不入库）。命令均带 `timeout`；未运行根 `bun test`、未执行 `bun install`、未推送；`bun.lock` 未变。nginx 仅静态验证，运行期仍「未跑（目标机）」。
+
+### 6.1 RED / GREEN / MUTATION
+
+- **C1：nginx `/stt/diarization/` 同源 GET 403**
+  - RED：先改 `deploy/voice/assert-assets.ts`（要求 `/stt/diarization/` 不得含 `$voice_origin_ok`/`return 403`，并新增 README 说明断言）→ `timeout 120 bun deploy/voice/assert-assets.ts` 退出 1：`FAIL ...不设 Origin 403 门`、`FAIL README ...同源 GET`、`断言失败：2 项（通过 162 项）`。
+  - GREEN：移除 `voice.conf.template` 中 `/stt/diarization/` 的 `if ($voice_origin_ok = 0) { return 403; }`，保留 auth_request/auth_request_set/内部 Bearer/独立限流/审计/位于 `/stt/` 之前；更新 README/契约/quickstart → 同命令 `全部通过：164 项静态断言`（退出 0）。`sh -n deploy/voice/entrypoint.sh`、`sh -n deploy/voice/nginx/entrypoint.sh` 均退出 0。
+  - MUTATION：在 `/stt/diarization/` 加回 `if ($voice_origin_ok = 0) { return 403; }` → `assert-assets` 退出 1：`断言失败：1 项（通过 163 项）`（no-Origin 断言红）；还原后复跑 164/164。
+  - 语义：浏览器同源 `fetch(GET, credentials:"same-origin")` 不发送 `Origin`（仅 Referer），只读已鉴权 GET 不设 Origin 门；`/stt/` WS 握手的 Origin 403/auth/单连接限流断言原样保留。
+- **I1：FR-019 事实校验漏检与误拒**
+  - RED：新增探针用例（`openhive-voice-structure.test.ts` 导出 `抽取否定确定性表达`/`抽取时间令牌`、裸没+说/拿、中文时刻/固定日期词、有+一个人↔有人、glossary 人名/地名/单位、record 探针；`-route.test.ts` 成功路径探针）→ `O structure/route/prompt` 退出 1：route 探针 `Expected: "failed"/"fallback", Received: "ok"/"qa"`；纯函数文件因新导出缺失报 `Export named '抽取否定确定性表达' not found`（功能缺失）。
+  - GREEN：实现动词表（基础形+过屈折形最长优先、固定短语掩码）、中文时刻/固定日期词抽取与双向比对、`有+一个` 存在量词跳过（只有/共有/各有/均有/都有保留）→ `O structure/prompt/route` 退出 0：`108 pass / 0 fail / 656 expect()`；`O proofread 5 文件` 退出 0：`49 pass / 0 fail / 163 expect()`；`cd packages/opencode && bun run typecheck` 退出 0（`$ tsgo --noEmit`）。
+  - MUTATION（均还原后复跑 108 pass）：① `否定基础动词` 删「说/拿」→ `83 pass / 4 fail`；② 中文时刻正则 `(点钟|点|时)` 改 `(点钟)` → `83 pass / 4 fail`；③ `有+一个` 跳过分支加 `&& false` 禁用 → `85 pass / 2 fail`。
+  - 边界（如实）：任意自由文本人名/地名/单位名仅在配置进专名词表（`OPENHIVE_VOICE_GLOSSARY` 或请求 `glossary`）时受确定性校验；离线不做自由文本中文 NER/新事实语义推断，由提示词+人工抽查兜底（spec Clarifications / G-11）。
+
+### 6.2 门禁记录
+
+| 命令（worktree 内） | 实际输出 | 退出码 |
+|---|---|---|
+| `cd packages/opencode && timeout 240 bun test ./test/server/openhive-voice-structure.test.ts ./test/server/openhive-voice-structure-prompt.test.ts ./test/server/openhive-voice-structure-route.test.ts` | `108 pass / 0 fail / 656 expect()`（3 文件） | 0 |
+| `cd packages/opencode && timeout 240 bun test ./test/server/openhive-voice-proofread*.test.ts`（5 文件） | `49 pass / 0 fail / 163 expect()` | 0 |
+| `cd packages/opencode && timeout 300 bun run typecheck` | `$ tsgo --noEmit`，无报错 | 0 |
+| `timeout 120 bun deploy/voice/assert-assets.ts` | `全部通过：164 项静态断言` | 0 |
+| `sh -n deploy/voice/entrypoint.sh` / `sh -n deploy/voice/nginx/entrypoint.sh` | 均无输出 | 0 / 0 |
+
+**仍未跑**：目标机 nginx 运行期（`nginx -t`、无 Origin 同源 GET 返回 200/404、WS 关闭期间并发查询不 429、真实 429/保护矩阵、`check.sh` 11 项）记「未跑（目标机）」（G-06）；任意自由文本专名 NER/语义新事实不做（设计边界，G-11）。

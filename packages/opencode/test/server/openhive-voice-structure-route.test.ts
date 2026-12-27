@@ -424,6 +424,46 @@ describe("整理出口：模型成功 / partial / 失败 [FR-011][FR-016][FR-017
     }
   })
 
+  test("[FR-019] 评审探针成功路径：中文时刻/裸没改写经 POST /record 被拒为 fallback", async () => {
+    const 记录 = 新记录()
+    const handler = 应用(记录, {
+      成功: true,
+      生成: async () => ({
+        text: JSON.stringify({
+          blocks: [
+            {
+              kind: "qa",
+              sourceTurnIds: ["t1", "t2"],
+              question: "他下午四点在湖州见到了谁？",
+              answer: "他说去过现场。",
+            },
+          ],
+        }),
+      }),
+    })
+    const 体 = 合法体({
+      turns: [
+        { id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "他下午三点在湖州见到了谁？" },
+        { id: "t2", speakerId: "s2", startMs: 1100, endMs: 2000, text: "他没说去过现场。" },
+      ],
+    })
+    const { status, body } = await 回包(handler, 体)
+    expect(status).toBe(200)
+    expect(body).toEqual({
+      status: "failed",
+      blocks: [
+        {
+          kind: "fallback",
+          sourceTurnIds: ["t1", "t2"],
+          reasons: expect.arrayContaining([
+            expect.stringContaining("时间"),
+            expect.stringContaining("否定/确定性表达未保留"),
+          ]),
+        },
+      ],
+    })
+  })
+
   test("[FR-012][FR-019][FR-025] 至少一块被拒 ⇒ 200 partial，被拒块为 fallback（保留来源与原因）", async () => {
     const 记录 = 新记录()
     const 生成器: 生成器 = async () => ({

@@ -15,6 +15,7 @@
 - **T001–T022 已实现并提交**（共 30 个提交，`3af6cd07d8..f73be5ba50`）：两遍 STT 启动层迁移、会话元数据/查询通道、cam++ 段 embedding、部署资产、前端纯逻辑/接口客户端、内核 `/paragraph` 与 `/record`（含事实校验/fallback）、三模式 UI/控制器、审讯双层笔录、双人对话/可选整理、长时/降级/隐私/只读集成、右栏与 030 隔离、FR 覆盖守卫、全量门禁、TDD 证据、真浏览器 e2e。
 - **T023 本次完成**：可运行项实跑（Python pytest、部署静态断言、脚本语法、smoke dry）、环境盘点、真实 2h/真实审讯样本/目标机部署缺口登记、SC 映射、回滚引用、验收报告。
 - **最终评审 Fix Wave（2026-12-27，同分支追加提交）**：修复 1 Critical + 6 Important（`/stt/diarization/` nginx 独立限流 + 停止先释放 WS；自定义角色保留语义角色；录音中 `clear()`/分屏模式快照；事实校验否定/确定性双向；长会话段落分块/整理分批/聚类精确堆优化/2h 真实分布夹具；同说话人长沉默拆轮次；cam++ 本地模型目录解析）。逐项 RED/GREEN/变异与实测见 `tdd-evidence.md` §5；任务级完整报告见 `.superpowers/sdd/tasks/final-fix-report.md`。
+- **评审 Review Fix Round 2（2026-12-27，同分支追加提交）**：修复后端/nginx 2 项——**C1** 移除 `location /stt/diarization/` 的 Origin 403 门（浏览器同源 GET 不发送 Origin；保留 auth_request/内部 Bearer/独立限流/审计，`/stt/` WS 的 Origin 403 不变），静态断言由「要求 Origin 403」改为「不得有 Origin 403 门」并补 README/契约/quickstart；**I1** 事实校验补裸 `没/没有/未/未曾` + 常见动作动词（说/拿/给/带/看/听/做…，屈折形优先）、中文时刻（`下午三点`/`上午十时十分`，含时段前缀归一）与相对日期词（今天/昨天/次日/今晚/明早…）双向比对、`有+一个` 存在量词不计数值（「有一个人」↔「有人」放行；五万/十万/三个/只有一个人仍保护），并在 spec/契约/数据模型写明任意人名/地名/单位名仅在配置 glossary 时受确定保护（离线不做自由文本 NER/新事实语义推断）。逐项 RED/GREEN/变异与实测见 `tdd-evidence.md` §6 与 `.superpowers/sdd/review-fix-backend-report.md`。
 - **未改变生产代码**（T023 自身）；`bun.lock` 未变；未运行 `bun install`；未运行根目录 `bun test`；未推送。
 
 ### 1.2 改动文件（T023）
@@ -29,6 +30,7 @@
 - **T022（本报告引用其记录）**：真 Chromium e2e（假 STT/diarization/structure）`36 passed (1.4m)`，退出码 0；3 项针对性变异均红并已还原；新增/适配 e2e 文件无 TS 错误。
 - **T023（本次实跑）**：Python pytest `60 passed`（退出 0）；`assert-assets.ts` `全部通过：149 项静态断言`（退出 0）；`sh -n` 三脚本均 0；`smoke.ts --dry` 退出 0。
 - **最终评审 Fix Wave（2026-12-27 实跑）**：Python pytest `65 passed`；`assert-assets.ts` `全部通过：162 项静态断言`（新增 `/stt/diarization/` 独立限流/保护断言）；APP/opencode 两包 typecheck 0；`sh -n` 三脚本 0；受影响 app/opencode 测试与既有 025/030 回归全绿（命令与计数见 §3.1/`tdd-evidence.md` §5）。真浏览器 e2e 是否重跑记录于 §3.2。
+- **评审 Review Fix Round 2（2026-12-27 实跑）**：opencode 结构三文件 `108 pass / 0 fail / 656 expect()`；proofread 五文件 `49 pass / 0 fail / 163 expect()`；`cd packages/opencode && bun run typecheck` 0；`assert-assets.ts` `全部通过：164 项静态断言`；`sh -n deploy/voice/entrypoint.sh` / `nginx/entrypoint.sh` 均 0（命令/输出与变异记录见 §3.5 与 `tdd-evidence.md` §6）。
 
 ---
 
@@ -62,13 +64,13 @@ timeout 120 bun deploy/voice/assert-assets.ts
 实际输出摘要：
 
 ```text
-全部通过：162 项静态断言
+全部通过：164 项静态断言
 运行期项（docker compose config / 起容器 / 11 项状态码矩阵）本机无 docker/nginx，未跑。
 ASSERT_ASSETS_EXIT=0
-（PASS 行 162，FAIL 行 0）
+（PASS 行 164，FAIL 行 0）
 ```
 
-静态断言覆盖（本机实跑通过）：compose 中 stt-server 无 `ports:`、2pass 只读挂载、`MODELSCOPE_CACHE=/app/models`、`STT__LIMITS__MAX_SESSION_SECONDS="10800"`；`stt/openhive.yaml` 中 `limits.max_sessions=24`、`limits.max_session_seconds=10800`；`2pass.yaml` 中 `backends.funasr.type=funasr-2pass`、`spk_model=cam++`、`max_session_seconds ≥ 10800`；nginx 模板 Origin/auth_request/限流/`/metrics` 不暴露，新增 `location /stt/diarization/`（先于 `/stt/`、Origin 403/auth_request/Bearer/审计、独立 `voice_diarization_conn`/`voice_diarization_req` 限流桶且不套 `limit_conn voice_conn 1`）；`/stt/` 原有单连接限流与保护断言保持；cam++ 相对路径样例；entrypoint 的 token 闸门、`models.sha256` 逐文件校验、cam++ 硬闸门先于 `sys.exit(1)`/`exec` 2pass 启动层。
+静态断言覆盖（本机实跑通过）：compose 中 stt-server 无 `ports:`、2pass 只读挂载、`MODELSCOPE_CACHE=/app/models`、`STT__LIMITS__MAX_SESSION_SECONDS="10800"`；`stt/openhive.yaml` 中 `limits.max_sessions=24`、`limits.max_session_seconds=10800`；`2pass.yaml` 中 `backends.funasr.type=funasr-2pass`、`spk_model=cam++`、`max_session_seconds ≥ 10800`；nginx 模板 `/stt/` 的 Origin/auth_request/限流/`/metrics` 不暴露，新增 `location /stt/diarization/`（先于 `/stt/`、**不设 Origin 403**（浏览器同源 GET 不发送 Origin）、auth_request/Bearer/审计、独立 `voice_diarization_conn`/`voice_diarization_req` 限流桶且不套 `limit_conn voice_conn 1`）；`/stt/` 原有单连接限流与 Origin/auth 保护断言保持；README 记录同源 GET 行为与目标机 `nginx -t`/GET 检查；cam++ 相对路径样例；entrypoint 的 token 闸门、`models.sha256` 逐文件校验、cam++ 硬闸门先于 `sys.exit(1)`/`exec` 2pass 启动层。
 
 ### 2.3 Shell 语法与 smoke dry
 
@@ -189,6 +191,23 @@ cd packages/app && E2E_BROWSER="C:/Users/Administrator/AppData/Local/ms-playwrig
 
 - **仍未跑**：目标机真实 nginx `/stt/diarization/` 运行期（`nginx -t`/WS 关闭期间查询不 429/保护矩阵）、真实只读缓存 cam++ 加载、真实 2h 录音 CPU/内存/停止耗时、真实中文审讯样本归属与人工抽查、真实 LLM 质量、目标机 Docker/compose/11 项矩阵/回滚（见 §7.1）。
 
+### 3.5 评审 Review Fix Round 2 实跑矩阵（2026-12-27，C1 + I1）
+
+> 完整 RED/GREEN/变异输出见 `.superpowers/sdd/review-fix-backend-report.md` 与 `tdd-evidence.md` §6。均在 worktree 内执行，带 `timeout`；未运行根 `bun test`；未执行 `bun install`；`git diff --stat bun.lock` 为空。nginx 仅静态验证，运行期仍「未跑（目标机）」。
+
+| # | 命令（摘要） | 实际输出 | 退出码 |
+|---|---|---|---|
+| 1 | `O openhive-voice-structure{,-prompt,-route}.test.ts` | `108 pass / 0 fail / 656 expect()`（新增 12 条探针/回归用例） | 0 |
+| 2 | `O openhive-voice-proofread*.test.ts`（5 文件） | `49 pass / 0 fail / 163 expect()` | 0 |
+| 3 | `cd packages/opencode && bun run typecheck` | `$ tsgo --noEmit`，无报错 | 0 |
+| 4 | `bun deploy/voice/assert-assets.ts` | `全部通过：164 项静态断言` | 0 |
+| 5 | `sh -n deploy/voice/entrypoint.sh` / `sh -n deploy/voice/nginx/entrypoint.sh` | 均无输出 | 0 / 0 |
+
+- RED：`assert-assets.ts` → `断言失败：2 项（通过 162 项）`（新断言要求 `/stt/diarization/` 无 Origin 403 门 + README 说明同源 GET）；`O structure/route` → route 探针实得 `status:"ok"`（未拒绝中文时刻/裸没改写），纯函数新导出缺失；均属功能缺失。
+- MUTATION（均还原并复跑 GREEN）：① 否定基础动词删「说/拿」→ `83 pass / 4 fail`；② 中文时刻正则去掉「点/时」→ `83 pass / 4 fail`；③ `有+一个` 跳过分支禁用 → `85 pass / 2 fail`；④ `/stt/diarization/` 加回 `if ($voice_origin_ok = 0) return 403` → assert `断言失败：1 项（通过 163 项）`。
+- 静态断言改动：删除「`/stt/diarization/` 必设 Origin 403」；新增「不得含 `$voice_origin_ok`/`return 403`」且保留 auth_request/auth_request_set/Bearer/独立限流桶/审计/位于 `/stt/` 之前；新增 README 同源 GET 说明与 `nginx -t`/`/stt/diarization/sessions/` 命令断言；`/stt/` WS 的 Origin 403/auth/限流断言原样保留。
+- 文档口径：`spec.md` Clarifications 增「事实校验口径（评审修订）」；`contracts/voice-structure-api.md`、`data-model.md §5.5`、`contracts/stt-diarization.md`、`quickstart.md`、`deploy/voice/README.md` 同步更新。
+
 ---
 
 ## 4. 真实验收状态
@@ -279,7 +298,7 @@ BASE_URL=... COOKIE_FILE=... N=5 SECONDS=10 bun deploy/voice/smoke.ts
 | SC-002 单人口述无分离/只插换行/失败保留/030 回归 0 | T012/T013/T018 等单测 + T022 场景 2–4 + 030 e2e 回归（36/36，均假 STT/LLM）通过 | 真实 LLM `/paragraph` 质量未跑 |
 | SC-003 双人 ≥95% 归属/默认原文/可选整理/失败保留 | T006/T019/T020 夹具 + T022 场景 5–6 通过；自动化夹具路径验证，**未形成真实样本 ≥95% 统计** | **真实单麦样本准确率未跑**；真实 2 人中文样本未测 |
 | SC-004 审讯 ≥95% 归属/映射/双层/确认/沉默/来源 | T006/T013–T016/T019 单测 + T022 场景 7–8 通过；夹具路径通过，**未形成真实样本 ≥95% 统计** | **真实 3 人审讯准确率/重叠失败矩阵未跑** |
-| SC-005 关键事实保真/失败回退 | T009 事实校验单测（数字/否定/确定性双向/来源/fallback）+ T015/T016/T020 组件 + T022 fallback 场景通过；**普通专名仅在显式专名词表（glossary）中受程序保护，自由文本中来源不存在的新事实不做语义推断**（按确定性校验口径） | 真实 LLM 质量与人工抽查未跑；确定性校验边角 minor 见缺口表 |
+| SC-005 关键事实保真/失败回退 | T009 事实校验单测（数字/时间/否定/确定性双向/来源/fallback）+ T015/T016/T020 组件 + T022 fallback 场景通过；Review Fix 后确定性校验覆盖裸 `没/没有/未/未曾`+常见动作动词（说/拿…）、中文时刻（下午三点/上午十时十分）与相对日期词（今天/昨天/次日…）、`有+一个`↔`有人` 存在量词；**任意人名、地名、单位名仅在配置进专名词表（`OPENHIVE_VOICE_GLOSSARY` 或请求 glossary）时才受程序确定性保护；离线不做自由文本中文 NER，也不做新事实语义推断**，未进词表的自由文本专名/新事实由 LLM 提示词 + 人工抽查兜底 | 真实 LLM 质量与人工抽查未跑；任意专名 NER/语义新事实不做（设计边界，见 G-11）；确定性校验边角 minor 见缺口表 |
 | SC-006 降级无伪造 | T017 降级矩阵 + T022 分离 404/500 场景 11–12 通过（假模型） | 真实 cam++/ASR/LLM 故障目标机未跑 |
 | SC-007 隐私边界（无落盘/存储/上传/声纹） | T017 假 IndexedDB/localStorage 探针 + T022 真实浏览器探针（假 STT，零写入/无音频 HTTP 上传）通过 | 真栈全链路零落盘/零上传未跑（目标机） |
 | SC-008 长时 2h/有界/不重跑/不阻塞 | T017 7200s/**1440×5s** 夹具 + 3001 段降级 + >1500 字段落分块 + >400 轮整理分批 + T022 只读/录音流程通过 | **真实 2h CPU/内存未跑**；真实 >3000 段分布未评估 |
@@ -298,14 +317,15 @@ BASE_URL=... COOKIE_FILE=... N=5 SECONDS=10 bun deploy/voice/smoke.ts
 |---|---|---|---|---|---|
 | G-01 | 真实 2 小时连续录音 CPU/内存/停止后耗时/真实段数分布 | **未跑** | 无真实 2h 音频；无目标机容器/真实模型；合成夹具已升级为 1440×5s，单测/假模型不冒充真实 2h | 目标机按 `quickstart.md §4.5` 执行并记录耗时/RSS/段数 | 部署方 / 目标机 |
 | G-02 | 真实单麦中文审讯样本说话人归属准确率/混淆、重叠发言失败矩阵 | **未跑** | 无真实中文审讯音频 | 目标机按 `quickstart.md §4.3` 执行，记录准确率与失败样本 | 部署方 / 业务验收 |
-| G-03 | 审讯整理稿关键事实/人工抽查（确认说明、口癖、数字/专名/否定/`〔?原词〕`、来源定位）；人工金标准（gold）核对 | **未跑** | 真实 LLM 与真实音频未运行 | 目标机按 `quickstart.md §4.4` 人工抽查；注入失败样本确认 fallback，记录金标准核对结果 | 业务验收 / 部署方 |
+| G-03 | 审讯整理稿关键事实/人工抽查（确认说明、口癖、数字/专名/否定/`〔?原词〕`、来源定位）；人工金标准（gold）核对 | **未跑** | 真实 LLM 与真实音频未运行；自由文本专名需配置 glossary 才受确定性保护（G-11） | 目标机按 `quickstart.md §4.4` 人工抽查（请求带专名词表）；注入失败样本确认 fallback，记录金标准核对结果 | 业务验收 / 部署方 |
 | G-04 | 真实 FunASR / cam++ / LLM 加载与离线可用性；真实模型（gold/real models）评测 | **未跑** | 本机有缓存但未真实加载；不修改 `/d/stt-server`；无目标容器 | 目标机离线容器启动后验证日志 `two_pass.spk_model_ready`、段 embedding 与 `/healthz`；另行记录真实模型评测 | 部署方 / 目标机 |
 | G-05 | 目标机 Docker/nginx/compose 启动、`check.sh` 11 项矩阵、`smoke.ts` 5–10 路、回滚演练、cam++ 哈希校验 | **未跑** | 本机无 docker/nginx；`deploy/voice/{models,models.sha256,secrets,nginx/certs}` 不存在 | 目标机执行 §5.1 命令与 README §2–§7，生成真实 `models.sha256` 后校验 | 部署方 / 目标机 |
-| G-06 | `/stt/diarization/sessions/{id}` 经 nginx 前门（新增独立 `/stt/diarization/` location 与限流桶）查询及超限/404 真栈行为 | **未跑（运行期）** | 无 nginx/docker；仅假 STT e2e、单测与 162 项静态断言覆盖；`nginx -t`/真实 429 矩阵未验证 | 目标机按 `quickstart.md §4.2` 与 `deploy/voice/README.md` 验证 `/stt/diarization/` 查询、WS 关闭期间并发查询不 429、Origin/auth_request/Bearer 保护 | 部署方 / 目标机 |
+| G-06 | `/stt/diarization/sessions/{id}` 经 nginx 前门（独立 `/stt/diarization/` location 与限流桶、不设 Origin 403）查询及超限/404 真栈行为 | **未跑（运行期）** | 无 nginx/docker；仅假 STT e2e、单测与 164 项静态断言覆盖；`nginx -t`/真实 429 矩阵未验证；浏览器同源 GET 不发送 Origin（静态已改，运行期待验） | 目标机按 `quickstart.md §4.2` 与 `deploy/voice/README.md` 验证 `nginx -t`、**无 Origin 的同源 GET 返回 200/404（不是 403）**、无 Cookie 401、WS 关闭期间并发查询不 429、auth_request/Bearer 保护 | 部署方 / 目标机 |
 | G-07 | T004/T005：离线只读 `MODELSCOPE_CACHE` + cam++ 加载 | **代码已修复（本地目录优先）；目标机运行期未验证** | `load_speaker_model` 解析 `OPENHIVE_SPK_MODEL_DIR`/`MODELSCOPE_CACHE/models/iic/speech_campplus_sv_zh-cn_16k-common` 再回退名称；Python 单测假加载器通过；真实只读缓存运行期未跑 | 目标机只读离线缓存实测日志 `two_pass.spk_model_ready` 与段 embedding | 开发者 / 部署方 |
 | G-08 | 真实浏览器零写入/无音频上传的真栈（real-stack）版本 | **未跑** | T022 为假 STT/假路由 e2e；真栈未跑 | 目标机真栈跑真浏览器验收，配合网络/存储探针 | 部署方 / QA |
 | G-09 | 根 `bun run lint` 全绿 | **未通过（预存）** | 唯一 error 在 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179`（`'\200B'` 八进制转义），自基线未改，非 031 范围；另有 8493 warnings | 另立任务修上游/session-ui；本次未修、未隐藏 | 上游/后续任务 |
 | G-10 | `typecheck:e2e` 全绿 | **未通过（预存）** | 4 条既有 `e2e/real-stack/*` 错误（`sidebar-project-switch-real.spec.ts:195/232`、`slash-probe-real.spec.ts:129`、`stack.ts:125`），与 031 voice spec 无关 | 后续清理 real-stack e2e 类型；本次 voice spec 无 TS 错误 | 后续任务 |
+| G-11 | 任意自由文本人名/地名/单位名 NER 与新事实语义推断（未配置 glossary 的部分） | **不做（设计边界，按评审修订口径）** | 离线环境无法确定性实现任意中文 NER；按评审与 spec 明确：仅专名词表（请求 `glossary` + `OPENHIVE_VOICE_GLOSSARY`）内词项受程序校验，其余由 LLM 提示词约束 + 人工抽查兜底；不冒充 100% 任意专名识别 | 需要更强保护时把业务专名加入 `OPENHIVE_VOICE_GLOSSARY` 或请求 glossary；目标机人工抽查记录漏检案例 | 产品 / 部署方 |
 
 ### 7.2 已知 deferred / minor/ruling（继承自 `progress.md`、`tdd-evidence.md`）
 
@@ -329,6 +349,7 @@ BASE_URL=... COOKIE_FILE=... N=5 SECONDS=10 bun deploy/voice/smoke.ts
 ## 8. 验收结论
 
 - **可运行项**：本机 Python pytest `65 passed`（Fix Wave 后）、部署静态断言 `162/162`（Fix Wave 后）、`sh -n` 3 脚本、`smoke --dry` 全部通过；Fix Wave 重跑 app/opencode 受影响测试矩阵、两包 typecheck、025/030 回归、真浏览器假夹具 e2e `36/36` 均通过（详见 §3.4）。无新增运行失败（根 `bun run lint` 仍为预存 1 error，见 §3.4）。
+- **Review Fix Round 2 可运行项**：opencode 结构三文件 `108 pass / 0 fail / 656 expect()`、proofread 五文件 `49 pass / 0 fail / 163 expect()`、`packages/opencode` typecheck 0、`assert-assets.ts` `164/164`、`sh -n` 两 entrypoint 0；4 项变异均红并已还原（详见 §3.5）。nginx 运行期（`nginx -t` / 同源 GET 不 403 / 限流矩阵）仍「未跑（目标机）」（G-06）。
 - **不声称通过项**：真实 2 小时连续录音 CPU/内存、真实单麦审讯样本归属/重叠/关键事实人工抽查、真实模型/离线 cam++ 加载、目标机 Docker/nginx/compose/11 项矩阵/5–10 路冒烟/回滚演练、真实 LLM 质量与真实栈隐私回归均**未跑**，已逐项登记在 §4–§7。
 - **交付口径**：自动化验收（假 STT/假 diarization/假 LLM + 合成夹具 + 真浏览器假后端）已齐；真实世界验收需在目标机按本报告 §4、§5、§7 与 `quickstart.md §4–§6` 补跑后再判定上线绿。
 - **T023 验收清单**：
