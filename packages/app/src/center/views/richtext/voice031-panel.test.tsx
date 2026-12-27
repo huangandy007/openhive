@@ -7,11 +7,15 @@ import { PlatformProvider, type Platform } from "@/context/platform"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { createVoiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
+import type { VoiceModelRef } from "@/voice/model-source"
+import type { ProofreadApi } from "@/voice/proofread-api"
+import type { ParagraphOutcome, ParagraphRequest, StructureApi } from "@/voice/structure-api"
 import type { VoicePhase, VoiceState } from "@/voice/types"
 import { VoiceButton } from "@/voice/voice-button"
 import { 创建文档语音控制器, type 文档语音控制器 } from "./voice-draft-controller"
 import {
   取语音模式,
+  取语音段落状态,
   取语音草稿,
   清空全部语音草稿,
   设语音草稿校对,
@@ -128,6 +132,53 @@ function 建假底层语音(deps: VoiceControllerDeps): 假底层语音 {
 
 let 控制器序号 = 0
 
+const 测试模型: VoiceModelRef = { providerID: "provider-a", modelID: "model-a" }
+
+interface 假段落接口 {
+  api: StructureApi
+  requests: ParagraphRequest[]
+  resolve(index: number, outcome: ParagraphOutcome): void
+  reject(index: number, reason?: unknown): void
+}
+
+/** 手动落定的假段落排版接口：请求挂起直到 resolve/reject。 */
+function 建假段落接口(): 假段落接口 {
+  const requests: ParagraphRequest[] = []
+  const 待决: Array<{
+    resolve: (outcome: ParagraphOutcome) => void
+    reject: (reason: unknown) => void
+  }> = []
+  return {
+    requests,
+    api: {
+      paragraph(input) {
+        requests.push(input)
+        return new Promise<ParagraphOutcome>((resolve, reject) => {
+          待决.push({ resolve, reject })
+        })
+      },
+      async record() {
+        return { kind: "failed" as const }
+      },
+    },
+    resolve(index, outcome) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决段落请求`)
+      项.resolve(outcome)
+    },
+    reject(index, reason = new Error("paragraph boom")) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决段落请求`)
+      项.reject(reason)
+    },
+  }
+}
+
+async function 等微任务() {
+  for (let i = 0; i < 12; i++) await Promise.resolve()
+  await 歇两拍()
+}
+
 interface 真环境 {
   controller: 文档语音控制器
   coordinator: VoiceCaptureCoordinator
@@ -135,7 +186,15 @@ interface 真环境 {
 }
 
 /** 真实文档语音控制器 + 假底层语音；草稿走真实模块级内存 store。 */
-function 建真环境(选项: { mode?: VoiceMode; path?: string } = {}): 真环境 {
+function 建真环境(
+  选项: {
+    mode?: VoiceMode
+    path?: string
+    proofreadApi?: ProofreadApi
+    currentModel?: () => VoiceModelRef | undefined
+    structureApi?: StructureApi
+  } = {},
+): 真环境 {
   const 路径值 = 选项.path ?? 路径
   let voice: 假底层语音 | undefined
   const coordinator = createVoiceCaptureCoordinator()
@@ -147,15 +206,16 @@ function 建真环境(选项: { mode?: VoiceMode; path?: string } = {}): 真环�
       voice = 建假底层语音(deps)
       return voice
     },
-    proofreadApi: {
+    proofreadApi: 选项.proofreadApi ?? {
       async proofread() {
         return { kind: "failed" }
       },
     },
-    currentModel: () => undefined,
+    currentModel: 选项.currentModel ?? (() => undefined),
     toast: () => {},
     applyInsert: () => true,
     ...(选项.mode === undefined ? {} : { mode: 选项.mode }),
+    ...(选项.structureApi === undefined ? {} : { structureApi: 选项.structureApi }),
   })
   return { controller, coordinator, voice: () => voice }
 }
@@ -214,6 +274,16 @@ async function 展开面板(宿主: HTMLElement, env: 真环境) {
 
 function 点(元素: HTMLElement) {
   元素.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+}
+
+/** 面板已展开且有草稿：点话筒开始 → recording → finalizing → idle 触发单人口述校对/段落流程。 */
+async function 触发口述自然收尾(宿主: HTMLElement, env: { voice: () => 假底层语音 | undefined }) {
+  取按钮(宿主, "document-voice-mic").click()
+  await 歇两拍()
+  env.voice()!.enterPhase("recording")
+  env.voice()!.enterPhase("finalizing")
+  env.voice()!.enterPhase("idle")
+  await 等微任务()
 }
 
 /** 给 Storage 挂写入探针（happy-dom 的 Storage Proxy 不能靠原型 spy）。 */
@@ -478,6 +548,226 @@ describe("[FR-023] 录音中文本框只读规则", () => {
     框.dispatchEvent(new Event("input", { bubbles: true }))
     await 歇两拍()
     expect(取语音草稿(路径)?.text).toBe("人工修改")
+  })
+})
+
+describe("[FR-005][FR-006][FR-007][FR-008][FR-021][FR-025] 单人口述段落排版面板反馈", () => {
+  test("[FR-005][FR-006][FR-007][FR-021] 面板真实控制器透传 structureApi：口述校对后复用校对状态条显示 processing，完成后更新文本与 done", async () => {
+    await 准备中文()
+    const 段落 = 建假段落接口()
+    const 校对: ProofreadApi = {
+      async proofread() {
+        return { kind: "ok", text: "校对稿", corrected: true }
+      },
+    }
+    let voice: 假底层语音 | undefined
+    const coordinator = createVoiceCaptureCoordinator()
+    设语音草稿文本(路径, "原识别")
+    const { 宿主 } = 挂到(
+      () => (
+        <DocumentVoice
+          path={路径}
+          coordinator={coordinator}
+          createVoiceController={(deps) => {
+            voice = 建假底层语音(deps)
+            return voice
+          }}
+          proofreadApi={校对}
+          currentModel={() => 测试模型}
+          structureApi={段落.api}
+        />
+      ),
+      "zh",
+    )
+
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(voice !== undefined).toBe(true)
+
+    await 触发口述自然收尾(宿主, { voice: () => voice })
+
+    expect(段落.requests).toEqual([
+      { text: "校对稿", providerID: 测试模型.providerID, modelID: 测试模型.modelID },
+    ])
+    expect(取语音框(宿主).value).toBe("校对稿")
+    expect(取槽(宿主, "voice-proofread-strip").textContent).toBe(
+      中文词典["voice.document.paragraphProcessing"],
+    )
+    expect(有槽(宿主, "document-voice-mode-select")).toBe(true)
+
+    段落.resolve(0, { kind: "ok", status: "formatted", text: "校对\n稿" })
+    await 等微任务()
+
+    expect(取语音框(宿主).value).toBe("校对\n稿")
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe(中文词典["voice.document.paragraphDone"])
+    expect(取语音段落状态(路径)).toEqual({ status: "done" })
+    expect(取语音框(宿主).readOnly).toBe(false)
+  })
+
+  test("[FR-007][FR-025] 段落失败复用校对状态条提示并保留校对文本；编辑后提示消失且可继续编辑", async () => {
+    await 准备中文()
+    const 段落 = 建假段落接口()
+    const 校对: ProofreadApi = {
+      async proofread() {
+        return { kind: "ok", text: "校对稿", corrected: true }
+      },
+    }
+    const env = 建真环境({
+      proofreadApi: 校对,
+      currentModel: () => 测试模型,
+      structureApi: 段落.api,
+    })
+    设语音草稿文本(路径, "原识别")
+    const { 宿主 } = 挂面板(env)
+    await 展开面板(宿主, env)
+    await 触发口述自然收尾(宿主, env)
+    expect(段落.requests).toHaveLength(1)
+
+    段落.resolve(0, { kind: "failed" })
+    await 等微任务()
+
+    expect(取语音框(宿主).value).toBe("校对稿")
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe(
+      中文词典["voice.document.paragraphFailed"],
+    )
+    expect(取语音段落状态(路径)).toEqual({
+      status: "failed",
+      message: "voice.document.paragraphFailed",
+    })
+    expect(取语音框(宿主).readOnly).toBe(false)
+
+    const 框 = 取语音框(宿主)
+    框.value = "人工改"
+    框.dispatchEvent(new Event("input", { bubbles: true }))
+    await 歇两拍()
+    expect(取语音草稿(路径)?.text).toBe("人工改")
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
+  })
+
+  test("[FR-007] 段落 unchanged 保留校对文本并复用状态条显示跳过提示", async () => {
+    await 准备中文()
+    const 段落 = 建假段落接口()
+    const 校对: ProofreadApi = {
+      async proofread() {
+        return { kind: "ok", text: "别本", corrected: false }
+      },
+    }
+    const env = 建真环境({
+      proofreadApi: 校对,
+      currentModel: () => 测试模型,
+      structureApi: 段落.api,
+    })
+    设语音草稿文本(路径, "原稿")
+    const { 宿主 } = 挂面板(env)
+    await 展开面板(宿主, env)
+    await 触发口述自然收尾(宿主, env)
+
+    expect(段落.requests).toEqual([
+      { text: "原稿", providerID: 测试模型.providerID, modelID: 测试模型.modelID },
+    ])
+    段落.resolve(0, { kind: "ok", status: "unchanged", text: "原稿" })
+    await 等微任务()
+
+    expect(取语音框(宿主).value).toBe("原稿")
+    expect(取槽(宿主, "voice-proofread-status").textContent).toBe(
+      中文词典["voice.document.paragraphSkipped"],
+    )
+    expect(取语音段落状态(路径)).toEqual({ status: "skipped" })
+  })
+
+  test("[FR-005][FR-008][FR-021] 双人/审讯不触发段落排版、不显示段落状态条；右栏无段落状态/槽位", async () => {
+    await 准备中文()
+    const { 宿主: 右栏 } = 挂到(() => <VoiceButton state={{ phase: "idle" }} available onToggle={() => {}} />, "zh")
+    expect(有槽(右栏, "voice-proofread-strip")).toBe(false)
+    expect(有槽(右栏, "voice-proofread-status")).toBe(false)
+    expect((右栏.textContent ?? "").includes(中文词典["voice.document.paragraphProcessing"])).toBe(false)
+    expect((右栏.textContent ?? "").includes(中文词典["voice.document.paragraphFailed"])).toBe(false)
+
+    const 段落 = 建假段落接口()
+    const env = 建真环境({
+      mode: "dialogue",
+      proofreadApi: {
+        async proofread() {
+          return { kind: "failed" }
+        },
+      },
+      currentModel: () => 测试模型,
+      structureApi: 段落.api,
+    })
+    const { 宿主 } = 挂面板(env)
+    await 展开面板(宿主, env)
+    取按钮(宿主, "document-voice-mic").click()
+    await 歇两拍()
+    env.voice()!.enterPhase("recording")
+    env.voice()!.final("实时转写")
+    env.voice()!.enterPhase("finalizing")
+    env.voice()!.enterPhase("idle")
+    await 等微任务()
+
+    expect(段落.requests).toEqual([])
+    expect(取语音段落状态(路径)).toBe(undefined)
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
+    expect(有槽(宿主, "voice-proofread-status")).toBe(false)
+    expect((宿主.textContent ?? "").includes(中文词典["voice.document.paragraphProcessing"])).toBe(false)
+  })
+
+  test("[FR-026] 单人口述段落排版流程不写本地存储、不发网络请求", async () => {
+    await 准备中文()
+    localStorage.clear()
+    sessionStorage.clear()
+    const 本地 = 挂存储探针(localStorage)
+    const 会话 = 挂存储探针(sessionStorage)
+    const 原fetch = globalThis.fetch
+    let fetchCalls = 0
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针替身
+    globalThis.fetch = (async () => {
+      fetchCalls++
+      throw new Error("段落排版流程不应发起网络请求")
+    }) as unknown as typeof fetch
+
+    try {
+      const 段落 = 建假段落接口()
+      const 校对: ProofreadApi = {
+        async proofread() {
+          return { kind: "ok", text: "校对稿", corrected: true }
+        },
+      }
+      const env = 建真环境({
+        proofreadApi: 校对,
+        currentModel: () => 测试模型,
+        structureApi: 段落.api,
+      })
+      设语音草稿文本(路径, "原识别")
+      const { 宿主 } = 挂面板(env)
+      await 展开面板(宿主, env)
+      await 触发口述自然收尾(宿主, env)
+      段落.resolve(0, { kind: "ok", status: "formatted", text: "校对\n稿" })
+      await 等微任务()
+
+      expect(取语音框(宿主).value).toBe("校对\n稿")
+      expect(fetchCalls).toBe(0)
+      expect(本地.写.mock.calls).toEqual([])
+      expect(本地.删.mock.calls).toEqual([])
+      expect(本地.清.mock.calls).toEqual([])
+      expect(会话.写.mock.calls).toEqual([])
+      expect(会话.删.mock.calls).toEqual([])
+      expect(会话.清.mock.calls).toEqual([])
+      expect(localStorage.length).toBe(0)
+      expect(sessionStorage.length).toBe(0)
+
+      // 探针自检，避免假绿。
+      localStorage.setItem("probe", "1")
+      sessionStorage.setItem("probe", "1")
+      expect(本地.写.mock.calls.length).toBe(1)
+      expect(会话.写.mock.calls.length).toBe(1)
+    } finally {
+      本地.还原()
+      会话.还原()
+      globalThis.fetch = 原fetch
+      localStorage.clear()
+      sessionStorage.clear()
+    }
   })
 })
 

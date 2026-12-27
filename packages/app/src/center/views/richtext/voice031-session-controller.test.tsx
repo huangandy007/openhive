@@ -4,7 +4,7 @@ import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
 import type { DiarizationApi } from "@/voice/diarization-api"
 import type { VoiceModelRef } from "@/voice/model-source"
 import type { ProofreadApi, ProofreadOutcome, ProofreadRequest } from "@/voice/proofread-api"
-import type { ParagraphRequest, RecordRequest, StructureApi } from "@/voice/structure-api"
+import type { ParagraphOutcome, ParagraphRequest, RecordRequest, StructureApi } from "@/voice/structure-api"
 import type { VoicePhase, VoiceState } from "@/voice/types"
 import type { VoiceDraft } from "./voice-draft-store"
 import {
@@ -234,6 +234,50 @@ function 建记录校对接口(结果: ProofreadOutcome = { kind: "failed" }) {
     },
   }
   return { api, requests }
+}
+
+interface 假段落接口 {
+  api: StructureApi
+  requests: ParagraphRequest[]
+  recordRequests: RecordRequest[]
+  resolve(index: number, outcome: ParagraphOutcome): void
+  reject(index: number, reason?: unknown): void
+}
+
+/** 手动落定的假段落排版接口：请求挂起直到 resolve/reject，用于钉状态迁移与竞态。 */
+function 建假段落接口(): 假段落接口 {
+  const requests: ParagraphRequest[] = []
+  const recordRequests: RecordRequest[] = []
+  const 待决: Array<{
+    resolve: (outcome: ParagraphOutcome) => void
+    reject: (reason: unknown) => void
+  }> = []
+  return {
+    requests,
+    recordRequests,
+    api: {
+      paragraph(input) {
+        requests.push(input)
+        return new Promise<ParagraphOutcome>((resolve, reject) => {
+          待决.push({ resolve, reject })
+        })
+      },
+      async record(input) {
+        recordRequests.push(input)
+        return { kind: "failed" as const }
+      },
+    },
+    resolve(index, outcome) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决段落请求`)
+      项.resolve(outcome)
+    },
+    reject(index, reason = new Error("paragraph boom")) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决段落请求`)
+      项.reject(reason)
+    },
+  }
 }
 
 async function 冲刷微任务() {
@@ -848,6 +892,275 @@ describe("[FR-021][FR-025] 过期会话任务回包作废", () => {
     expect(取语音会话(路径)).toBe(undefined)
     expect(取语音草稿(路径)?.text).toBe("用户改写")
     expect(原文本).toBe("甲乙")
+  })
+})
+
+describe("[FR-005][FR-006][FR-007][FR-008][FR-021][FR-025] 单人口述段落排版 pass", () => {
+  async function 起口述段落(
+    校对结果: ProofreadOutcome,
+    选项: { 文本?: string; currentModel?: () => VoiceModelRef | undefined; applyInsert?: (text: string) => boolean } = {},
+  ) {
+    const 段落 = 建假段落接口()
+    const 校对 = 建记录校对接口(校对结果)
+    const env = 建环境({
+      proofreadApi: 校对.api,
+      currentModel: 选项.currentModel ?? (() => 测试模型),
+      structureApi: 段落.api,
+      ...(选项.applyInsert === undefined ? {} : { applyInsert: 选项.applyInsert }),
+    })
+    开始录音(env)
+    env.voice.final(选项.文本 ?? "原识别")
+    await 自然收尾(env)
+    return { env, 校对, 段落 }
+  }
+
+  test("[FR-005][FR-006][FR-007][FR-021] 校对 corrected 后调用段落排版；formatted 更新文本并标 done，不调分离/整理", async () => {
+    const { env, 校对, 段落 } = await 起口述段落({ kind: "ok", text: "校对第一句第二句。", corrected: true })
+
+    expect(校对.requests).toHaveLength(1)
+    expect(校对.requests[0]?.text).toBe("原识别")
+    expect(段落.requests).toEqual([
+      { text: "校对第一句第二句。", providerID: 测试模型.providerID, modelID: 测试模型.modelID },
+    ])
+    expect(Object.keys(段落.requests[0]).sort()).toEqual(["modelID", "providerID", "text"])
+    expect(取语音草稿(路径)?.text).toBe("校对第一句第二句。")
+    expect(取语音草稿(路径)?.proofread.status).toBe("corrected")
+    expect(env.controller.paragraphState()).toEqual({ status: "processing" })
+    expect(取语音段落状态(路径)).toEqual({ status: "processing" })
+    expect(env.diarizationCalls).toEqual([])
+    expect(段落.recordRequests).toEqual([])
+
+    段落.resolve(0, { kind: "ok", status: "formatted", text: "校对第一句\n\n第二句。" })
+    await 冲刷微任务()
+
+    expect(取语音草稿(路径)?.text).toBe("校对第一句\n\n第二句。")
+    expect(取语音草稿(路径)?.proofread.status).toBe("corrected")
+    expect(env.controller.paragraphState()).toEqual({ status: "done" })
+    expect(段落.requests).toHaveLength(1)
+    expect(env.diarizationCalls).toEqual([])
+    expect(段落.recordRequests).toEqual([])
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(env.toast).toEqual([])
+  })
+
+  test("[FR-006][FR-007] 校对 skipped 后仍调用段落排版；unchanged 保留校对文本并标 skipped", async () => {
+    const { env, 段落 } = await 起口述段落({ kind: "ok", text: "别本", corrected: false }, { 文本: "原稿" })
+
+    expect(取语音草稿(路径)?.text).toBe("原稿")
+    expect(取语音草稿(路径)?.proofread.status).toBe("skipped")
+    expect(段落.requests).toEqual([{ text: "原稿", providerID: 测试模型.providerID, modelID: 测试模型.modelID }])
+    expect(env.controller.paragraphState()).toEqual({ status: "processing" })
+
+    段落.resolve(0, { kind: "ok", status: "unchanged", text: "原稿" })
+    await 冲刷微任务()
+
+    expect(取语音草稿(路径)).toEqual({
+      text: "原稿",
+      proofread: { status: "skipped" },
+      paragraph: { status: "skipped" },
+    })
+    expect(env.controller.paragraphState()).toEqual({ status: "skipped" })
+    expect(段落.requests).toHaveLength(1)
+    expect(env.toast).toEqual([])
+  })
+
+  test("[FR-007][FR-025] 段落失败/抛错/改写校验失败：保留校对文本、标 failed 提示、不自动重试且不阻塞编辑", async () => {
+    const 情形们: Array<{ 名称: string; 落定: (段落: 假段落接口) => void }> = [
+      { 名称: "failed", 落定: (段落) => 段落.resolve(0, { kind: "failed" }) },
+      { 名称: "抛错", 落定: (段落) => 段落.reject(0) },
+      {
+        名称: "改写",
+        落定: (段落) => 段落.resolve(0, { kind: "ok", status: "formatted", text: "校对稿被改写" }),
+      },
+    ]
+    for (const { 名称, 落定 } of 情形们) {
+      清空全部语音草稿()
+      const { env, 段落 } = await 起口述段落({ kind: "ok", text: "校对稿", corrected: true })
+      expect(段落.requests, 名称).toHaveLength(1)
+
+      落定(段落)
+      await 冲刷微任务()
+
+      expect(取语音草稿(路径)?.text, 名称).toBe("校对稿")
+      expect(取语音草稿(路径)?.proofread.status, 名称).toBe("corrected")
+      expect(取语音段落状态(路径), 名称).toEqual({
+        status: "failed",
+        message: "voice.document.paragraphFailed",
+      })
+      expect(段落.requests, 名称).toHaveLength(1)
+      expect(env.toast, 名称).toEqual([])
+
+      // 失败不阻塞编辑；用户编辑作废过期失败提示与校对状态。
+      expect(env.controller.canInsert(), 名称).toBe(true)
+      env.controller.userEditedText("继续编辑")
+      expect(取语音草稿(路径)?.text, 名称).toBe("继续编辑")
+      expect(取语音段落状态(路径), 名称).toBe(undefined)
+    }
+  })
+
+  test("[FR-007][FR-025] 段落失败后仍可插入草稿，不被阻塞", async () => {
+    const { env, 段落 } = await 起口述段落({ kind: "ok", text: "校对稿", corrected: true })
+    段落.resolve(0, { kind: "failed" })
+    await 冲刷微任务()
+    expect(取语音段落状态(路径)?.status).toBe("failed")
+
+    expect(env.controller.insert()).toBe(true)
+    expect(env.inserted).toEqual(["校对稿"])
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音段落状态(路径)).toBe(undefined)
+  })
+
+  test("[FR-006][FR-007][FR-008] 校对 failed 或无模型 unavailable：不调用段落排版、不写段落状态", async () => {
+    const 失败 = await 起口述段落({ kind: "failed" }, { 文本: "原识" })
+    expect(失败.校对.requests).toHaveLength(1)
+    expect(失败.段落.requests).toEqual([])
+    expect(取语音草稿(路径)).toEqual({ text: "原识", proofread: { status: "failed" } })
+    expect(取语音段落状态(路径)).toBe(undefined)
+
+    清空全部语音草稿()
+    const 无模型 = await 起口述段落(
+      { kind: "ok", text: "不应调用", corrected: true },
+      { 文本: "原文", currentModel: () => undefined },
+    )
+    expect(无模型.校对.requests).toEqual([])
+    expect(无模型.段落.requests).toEqual([])
+    expect(取语音草稿(路径)).toEqual({ text: "原文", proofread: { status: "unavailable" } })
+    expect(取语音段落状态(路径)).toBe(undefined)
+  })
+
+  test("[FR-007][FR-008][FR-021] 段落处理中用户编辑：旧回包丢弃、处理中状态清除、不覆盖编辑", async () => {
+    const { env, 段落 } = await 起口述段落({ kind: "ok", text: "校对稿", corrected: true })
+    expect(env.controller.paragraphState()).toEqual({ status: "processing" })
+
+    env.controller.userEditedText("用户改写")
+    expect(取语音草稿(路径)).toEqual({ text: "用户改写", proofread: { status: "idle" } })
+    expect(取语音段落状态(路径)).toBe(undefined)
+
+    段落.resolve(0, { kind: "ok", status: "formatted", text: "校对\n稿" })
+    await 冲刷微任务()
+
+    expect(取语音草稿(路径)).toEqual({ text: "用户改写", proofread: { status: "idle" } })
+    expect(env.controller.paragraphState()).toBe(undefined)
+    expect(env.toast).toEqual([])
+  })
+
+  test("[FR-008][FR-021][FR-025] 清空/取消/重录/切走/卸载均作废在途段落回包且不回写状态", async () => {
+    const 动作们 = ["clear", "cancelRecording", "toggleRecording", "cancelForLifecycle", "dispose"] as const
+    for (const 动作 of 动作们) {
+      清空全部语音草稿()
+      const { env, 段落 } = await 起口述段落({ kind: "ok", text: "校对稿", corrected: true })
+      expect(段落.requests, 动作).toHaveLength(1)
+      expect(env.controller.paragraphState(), 动作).toEqual({ status: "processing" })
+
+      if (动作 === "clear") {
+        env.controller.clear()
+        expect(取语音草稿(路径), 动作).toBe(undefined)
+        expect(取语音段落状态(路径), 动作).toBe(undefined)
+      } else if (动作 === "cancelRecording") {
+        env.controller.cancelRecording()
+        expect(取语音草稿(路径)?.text, 动作).toBe("校对稿")
+        expect(取语音段落状态(路径), 动作).toBe(undefined)
+      } else if (动作 === "toggleRecording") {
+        env.controller.toggleRecording()
+        expect(env.controller.state().phase, 动作).toBe("requesting_permission")
+        expect(取语音草稿(路径)?.text, 动作).toBe("校对稿")
+        expect(取语音草稿(路径)?.proofread.status, 动作).toBe("idle")
+        expect(取语音段落状态(路径), 动作).toBe(undefined)
+      } else {
+        env.controller[动作]()
+        expect(取语音草稿(路径)?.text, 动作).toBe("校对稿")
+        expect(取语音草稿(路径)?.proofread.status, 动作).toBe("corrected")
+        expect(取语音段落状态(路径), 动作).toBe(undefined)
+      }
+
+      段落.resolve(0, { kind: "ok", status: "formatted", text: "校对\n稿" })
+      await 冲刷微任务()
+
+      expect(段落.requests, 动作).toHaveLength(1)
+      expect(取语音段落状态(路径), 动作).toBe(undefined)
+      if (动作 === "clear") {
+        expect(取语音草稿(路径), 动作).toBe(undefined)
+      } else {
+        expect(取语音草稿(路径)?.text, 动作).toBe("校对稿")
+      }
+      if (动作 === "toggleRecording") {
+        expect(env.controller.state().phase, 动作).toBe("requesting_permission")
+      }
+    }
+  })
+
+  test("[FR-008][FR-021] 段落处理中插入：允许插入并作废在途回包；失败保留草稿且清掉处理中状态", async () => {
+    const 成功 = await 起口述段落({ kind: "ok", text: "校对稿", corrected: true })
+    expect(成功.env.controller.canInsert()).toBe(true)
+    expect(成功.env.controller.insert()).toBe(true)
+    expect(成功.env.inserted).toEqual(["校对稿"])
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音段落状态(路径)).toBe(undefined)
+
+    成功.段落.resolve(0, { kind: "ok", status: "formatted", text: "校对\n稿" })
+    await 冲刷微任务()
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音段落状态(路径)).toBe(undefined)
+    expect(成功.env.inserted).toEqual(["校对稿"])
+
+    清空全部语音草稿()
+    const 失败 = await 起口述段落(
+      { kind: "ok", text: "校对稿", corrected: true },
+      { applyInsert: () => false },
+    )
+    expect(失败.env.controller.insert()).toBe(false)
+    expect(失败.env.toast).toEqual(["voice.error.insertFailed"])
+    expect(取语音草稿(路径)?.text).toBe("校对稿")
+    expect(取语音段落状态(路径)).toBe(undefined)
+
+    失败.段落.resolve(0, { kind: "ok", status: "formatted", text: "校对\n稿" })
+    await 冲刷微任务()
+    expect(取语音草稿(路径)?.text).toBe("校对稿")
+    expect(取语音段落状态(路径)).toBe(undefined)
+  })
+
+  test("[FR-006][FR-007] 长文本分段校对完成后触发一次段落排版", async () => {
+    const 长文 = "甲".repeat(601)
+    const 段落 = 建假段落接口()
+    const 校对请求: ProofreadRequest[] = []
+    const 校对Api: ProofreadApi = {
+      async proofread(input) {
+        校对请求.push(input)
+        return { kind: "ok", text: input.text, corrected: false }
+      },
+    }
+    const env = 建环境({ proofreadApi: 校对Api, currentModel: () => 测试模型, structureApi: 段落.api })
+    开始录音(env)
+    env.voice.final(长文)
+    await 自然收尾(env)
+
+    expect(校对请求).toHaveLength(2)
+    expect(段落.requests).toEqual([{ text: 长文, providerID: 测试模型.providerID, modelID: 测试模型.modelID }])
+    expect(env.controller.paragraphState()).toEqual({ status: "processing" })
+    expect(取语音草稿(路径)?.proofread.status).toBe("skipped")
+
+    段落.resolve(0, { kind: "ok", status: "unchanged", text: 长文 })
+    await 冲刷微任务()
+    expect(取语音草稿(路径)?.paragraph).toEqual({ status: "skipped" })
+    expect(env.controller.paragraphState()).toEqual({ status: "skipped" })
+    expect(段落.requests).toHaveLength(1)
+    expect(env.diarizationCalls).toEqual([])
+    expect(段落.recordRequests).toEqual([])
+  })
+
+  test("[FR-005][FR-026] 单人口述段落排版不调用说话人分离/整理、不写本地存储", async () => {
+    localStorage.clear()
+    sessionStorage.clear()
+    const { env, 段落 } = await 起口述段落({ kind: "ok", text: "校对稿", corrected: true })
+    段落.resolve(0, { kind: "ok", status: "formatted", text: "校对\n稿" })
+    await 冲刷微任务()
+
+    expect(取语音草稿(路径)?.text).toBe("校对\n稿")
+    expect(env.diarizationCalls).toEqual([])
+    expect(段落.recordRequests).toEqual([])
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(localStorage.length).toBe(0)
+    expect(sessionStorage.length).toBe(0)
   })
 })
 

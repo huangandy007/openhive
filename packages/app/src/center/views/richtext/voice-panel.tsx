@@ -6,8 +6,9 @@ import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/c
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
 import { currentVoiceModel, type VoiceModelRef } from "@/voice/model-source"
 import { createProofreadApi, type ProofreadApi } from "@/voice/proofread-api"
+import { createStructureApi, type StructureApi } from "@/voice/structure-api"
 import type { VoiceRuntimeDeps } from "@/voice/support"
-import type { VoiceProofreadStatus } from "@/voice/types"
+import type { ProofreadPhase, VoiceProofreadStatus } from "@/voice/types"
 import { VoicePreviewStrip } from "@/voice/voice-preview-strip"
 import { VoiceProofreadStrip } from "@/voice/voice-proofread-strip"
 import {
@@ -16,7 +17,7 @@ import {
   type 文档语音控制器,
   type 文档语音草稿存储,
 } from "./voice-draft-controller"
-import { 取语音草稿, 语音草稿字数, type VoiceMode } from "./voice-draft-store"
+import { 取语音草稿, 语音草稿字数, type VoiceMode, type VoiceParagraphState } from "./voice-draft-store"
 import {
   语音框最大字号,
   语音框最大高度比例,
@@ -69,6 +70,8 @@ export interface DocumentVoiceProps {
   runtime?: VoiceRuntimeDeps
   createVoiceController?: (deps: VoiceControllerDeps) => VoiceController
   proofreadApi?: ProofreadApi
+  /** 031：段落排版/整理客户端（测试注入；默认 `createStructureApi()`）。 */
+  structureApi?: StructureApi
   currentModel?: () => VoiceModelRef | undefined
   coordinator?: VoiceCaptureCoordinator
   /** 转发给控制器 `applyInsert`（T010/T014 接正文插入）。 */
@@ -87,6 +90,21 @@ const 校对文案键 = {
   failed: "voice.proofread.failed",
   unavailable: "voice.document.proofreadUnavailable",
 } as const satisfies Record<Exclude<VoiceProofreadStatus, "idle">, keyof typeof en>
+
+/** 031 单人口述段落状态 → 既有校对状态条相位/文案（复用 `voice-proofread-strip` 槽）。 */
+const 段落条相位 = {
+  processing: "checking",
+  done: "corrected",
+  skipped: "skipped",
+  failed: "failed",
+} as const satisfies Record<Exclude<VoiceParagraphState["status"], "idle">, ProofreadPhase>
+
+const 段落文案键 = {
+  processing: "voice.document.paragraphProcessing",
+  done: "voice.document.paragraphDone",
+  skipped: "voice.document.paragraphSkipped",
+  failed: "voice.document.paragraphFailed",
+} as const satisfies Record<Exclude<VoiceParagraphState["status"], "idle">, keyof typeof en>
 
 const 钮类 =
   "flex h-7 cursor-pointer items-center rounded px-2 text-[13px] text-v2-text-text-muted transition-colors hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-base disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-v2-text-text-muted"
@@ -193,6 +211,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
       runtime: props.runtime,
       createVoiceController: props.createVoiceController,
       proofreadApi: props.proofreadApi ?? createProofreadApi(),
+      structureApi: props.structureApi ?? createStructureApi(),
       currentModel: props.currentModel ?? currentVoiceModel,
       toast: (key) => showToast(language.t(key as Parameters<typeof language.t>[0])),
       applyInsert: (text) => (props.applyInsert ? props.applyInsert(text) : false),
@@ -364,6 +383,17 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     return { phase: 状态, text: language.t(校对文案键[状态]) }
   }
 
+  // 031：单人口述段落进度/失败提示复用既有校对状态条；多模式不显示段落状态。
+  const 段落显示 = () => {
+    if (当前模式() !== "dictation") return undefined
+    const 状态 = 控制器().paragraphState()?.status ?? "idle"
+    if (状态 === "idle") return undefined
+    return { phase: 段落条相位[状态], text: language.t(段落文案键[状态]) }
+  }
+
+  /** 状态槽互斥：段落阶段优先于校对完成态，均复用同一个校对状态条槽位。 */
+  const 状态条显示 = () => 段落显示() ?? 校对显示()
+
   return (
     <>
       <Show when={!展开()}>
@@ -443,7 +473,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
               onCancel={() => 控制器().cancelRecording()}
             />
           </Show>
-          <Show when={!录音阶段() && 校对显示()}>
+          <Show when={!录音阶段() && 状态条显示()}>
             {(信息) => <VoiceProofreadStrip phase={信息().phase} text={信息().text} />}
           </Show>
 

@@ -8,7 +8,7 @@ import {
 import type { DiarizationApi } from "@/voice/diarization-api"
 import type { VoiceModelRef } from "@/voice/model-source"
 import type { ProofreadApi, ProofreadOutcome } from "@/voice/proofread-api"
-import type { StructureApi } from "@/voice/structure-api"
+import type { ParagraphOutcome, StructureApi } from "@/voice/structure-api"
 import { 浏览器语音依赖, type VoiceRuntimeDeps } from "@/voice/support"
 import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
 import {
@@ -219,6 +219,22 @@ export interface 文档语音控制器 {
 }
 
 let 会话ID序号 = 0
+
+const 段落失败提示 = "voice.document.paragraphFailed"
+
+/**
+ * 031 FR-007 / data-model §5.4：段落结果只允许在原校对文本上插入 `\n`。
+ * 跳过结果中多出的换行后，其余字符必须与原文逐字一致（含原文换行，不得删除/改写）。
+ */
+function 仅插入换行(原文: string, 结果: string): boolean {
+  let i = 0
+  for (let j = 0; j < 结果.length; j++) {
+    if (结果[j] === "\n" && (i >= 原文.length || 原文[i] !== "\n")) continue
+    if (i >= 原文.length || 结果[j] !== 原文[i]) return false
+    i++
+  }
+  return i === 原文.length
+}
 
 /** 031 生成唯一非空会话 ID（UUID 优先；宿主无 crypto 时回退本地唯一串）。 */
 export function 生成会话ID(): string {
@@ -441,13 +457,69 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     else store.setProofread(path, "idle")
   }
 
-  /** 生命周期只取消在途校对（checking→idle）；已完成状态随草稿保留。 */
+  /** 生命周期只取消在途校对（checking→idle）与在途段落（processing→清除）；已完成状态随草稿保留。 */
   function 取消在途校对() {
     分段任务 = undefined
+    取消在途段落()
     const 草稿 = store.get(path)
     if (!草稿 || 草稿.proofread.status !== "checking") return
     if (草稿.text === "") store.clear(path)
     else store.setProofread(path, "idle")
+  }
+
+  /** 作废在途段落状态（仅 processing）；已完成 done/skipped/failed 按调用方决定是否保留。 */
+  function 取消在途段落() {
+    if (读存储段落()?.status === "processing") 写存储段落(undefined)
+  }
+
+  /** 用户编辑：段落结果基于旧文本，连同已完成/失败提示一并清除（不写回过期状态）。 */
+  function 清理段落状态() {
+    if (读存储段落() !== undefined) 写存储段落(undefined)
+  }
+
+  /**
+   * 031 单人口述段落排版 pass（FR-007 / FR-025 / data-model §4.1）。
+   * 复用路径校对代次 + 文本快照作废回包；失败/校验失败保留校对文本并标 failed 提示，不抛错、不重试。
+   */
+  async function 运行段落排版(校对文本: string, 模型: VoiceModelRef, 代: number): Promise<void> {
+    const 接口 = deps.structureApi
+    if (接口 === undefined) return
+    if (store.proofreadToken(path) !== 代 || 当前文本() !== 校对文本) return
+    写存储段落({ status: "processing" })
+
+    let 结果: ParagraphOutcome
+    try {
+      结果 = await 接口.paragraph({
+        text: 校对文本,
+        providerID: 模型.providerID,
+        modelID: 模型.modelID,
+      })
+    } catch {
+      结果 = { kind: "failed" }
+    }
+
+    // 代次变了（编辑/清空/重录/取消/生命周期/卸载/插入/新一轮校对）⇒ 旧回包丢弃，
+    // 不动文本与状态（也不能清掉新流程可能已写入的段落状态）。
+    if (store.proofreadToken(path) !== 代) return
+    if (当前文本() !== 校对文本) {
+      // 同路径绕过控制器改了文本（未推进代次）：取消处理中状态，旧回包不落地。
+      取消在途段落()
+      return
+    }
+    if (结果.kind === "failed") {
+      写存储段落({ status: "failed", message: 段落失败提示 })
+      return
+    }
+    if (结果.status === "unchanged") {
+      写存储段落({ status: "skipped" })
+      return
+    }
+    if (!仅插入换行(校对文本, 结果.text)) {
+      写存储段落({ status: "failed", message: 段落失败提示 })
+      return
+    }
+    store.setText(path, 结果.text)
+    写存储段落({ status: "done" })
   }
 
   /**
@@ -503,7 +575,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     }
   }
 
-  function 落定分段任务(job: 分段校对任务) {
+  function 落定分段任务(job: 分段校对任务): VoiceProofreadStatus {
     if (分段任务 === job) 分段任务 = undefined
     const 状态: VoiceProofreadStatus =
       job.corrected > 0
@@ -517,6 +589,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
               : "skipped"
     if (状态 === "idle" && 当前文本() === "") store.clear(path)
     else store.setProofread(path, 状态)
+    return 状态
   }
 
   /** 长文本按段并发；每段独立超时/失败回退，先返回的段先落。 */
@@ -548,7 +621,11 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     })
     await Promise.all(工人)
     if (!有效()) return
-    落定分段任务(job)
+    const 状态 = 落定分段任务(job)
+    // 校对成功/跳过且未被用户编辑 ⇒ 段落排版；失败或用户编辑过则保留现状不触发。
+    if ((状态 === "corrected" || 状态 === "skipped") && job.edited === 0) {
+      void 运行段落排版(当前文本(), 模型, job.代)
+    }
   }
 
   function 发起分段校对(文本: string, 模型: VoiceModelRef) {
@@ -641,11 +718,14 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     }
     if (!结果.corrected || 校文 === proofreadSnapshot) {
       store.setProofread(path, "skipped")
+      // 校对跳过（未改写）同样视为校对完成，进入段落排版；输入是当前保留的校对文本。
+      void 运行段落排版(当前文本(), 模型, 本次代)
       return
     }
 
     store.setText(path, 校文)
     store.setProofread(path, "corrected")
+    void 运行段落排版(校文, 模型, 本次代)
   }
 
   function onStateChange(next: VoiceState) {
@@ -813,6 +893,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     if (转写只读()) return
     // 人工编辑使在途/待处理的会话任务回包作废，不得覆盖用户编辑。
     丢弃会话运行态()
+    // 031：段落结果基于旧文本，人工编辑后清除旧段落状态（在途回包随下方代次推进作废）。
+    清理段落状态()
     if (分段任务) {
       // 长文本分段校对中：编辑不清空整个任务，未改动的段仍可落地；被改段由 定位分段 丢弃。
       if (text.trim() === "") {
