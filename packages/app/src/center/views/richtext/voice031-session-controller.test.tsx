@@ -27,6 +27,7 @@ import {
 } from "./voice-draft-store"
 import {
   创建文档语音控制器,
+  轮次校对并发上限,
   type 文档语音控制器依赖,
   type 文档语音草稿存储,
   type 角色映射输入,
@@ -529,6 +530,60 @@ function 建自动校对接口(变换: (text: string) => ProofreadOutcome): {
         requests.push(input)
         return 变换(input.text)
       },
+    },
+  }
+}
+
+interface 待决并发校对 {
+  done: boolean
+  resolve(outcome: ProofreadOutcome): void
+  reject(reason: unknown): void
+}
+
+/** 031 I7：可观察同时在途数的可控校对接口，用于验证逐轮校对有界并发与乱序回包。 */
+function 建并发可控校对接口() {
+  const requests: ProofreadRequest[] = []
+  const 待决: 待决并发校对[] = []
+  let active = 0
+  let maxActive = 0
+  return {
+    requests,
+    maxActive: () => maxActive,
+    active: () => active,
+    api: {
+      proofread(input: ProofreadRequest) {
+        requests.push(input)
+        active++
+        if (active > maxActive) maxActive = active
+        return new Promise<ProofreadOutcome>((resolve, reject) => {
+          const 项: 待决并发校对 = {
+            done: false,
+            resolve(outcome) {
+              if (项.done) return
+              项.done = true
+              active--
+              resolve(outcome)
+            },
+            reject(reason) {
+              if (项.done) return
+              项.done = true
+              active--
+              reject(reason)
+            },
+          }
+          待决.push(项)
+        })
+      },
+    } satisfies ProofreadApi,
+    resolve(index: number, outcome: ProofreadOutcome) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决校对请求`)
+      项.resolve(outcome)
+    },
+    reject(index: number, reason: unknown = new Error("proofread boom")) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决校对请求`)
+      项.reject(reason)
     },
   }
 }
@@ -2573,7 +2628,8 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       env.voice.final("实时文本")
       await 自然收尾(env)
       expect(env.controller.session()?.rawStatus).toBe("proofreading")
-      expect(校对.requests).toHaveLength(1)
+      await 等到(() => 校对.requests.length >= 轮次校对并发上限, 3000)
+      expect(校对.requests).toHaveLength(轮次校对并发上限)
       return { env, 校对 }
     }
 
@@ -2603,10 +2659,12 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       }
       const 动作后回调数 = env.会话回调.length
 
-      校对.resolve(0, { kind: "ok", text: "不应写入", corrected: true })
+      for (let 索引 = 0; 索引 < 轮次校对并发上限; 索引++) {
+        校对.resolve(索引, { kind: "ok", text: "不应写入", corrected: true })
+      }
       await 冲刷微任务()
 
-      expect(校对.requests, 动作).toHaveLength(1)
+      expect(校对.requests, 动作).toHaveLength(轮次校对并发上限)
       expect(env.会话回调.length, 动作).toBe(动作后回调数)
       if (动作 === "clear") {
         expect(取语音会话(路径), 动作).toBe(undefined)
@@ -2873,6 +2931,156 @@ function 建整理环境(选项: {
   }
   return env
 }
+
+describe("[FR-022][FR-021][FR-025] 逐轮校对有界并发（I7）", () => {
+  test("[FR-022][FR-021][FR-025] 逐轮校对有界并发：同时在途 >1 且 ≤ 上限，乱序回包按索引写回、单轮失败隔离、逐轮进度提交", async () => {
+    const 段们 = 造交替段(["甲一", "乙二", "甲三", "乙四", "甲五"])
+    const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+    const 校对 = 建并发可控校对接口()
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    env.voice.final("实时文本")
+    await 自然收尾(env)
+
+    await 等到(() => 校对.requests.length >= 轮次校对并发上限, 3000)
+    await 冲刷微任务()
+    expect(校对.requests.map((r) => r.text)).toEqual(["甲一", "乙二", "甲三"])
+    expect(校对.requests).toHaveLength(轮次校对并发上限)
+    expect(校对.maxActive()).toBeGreaterThan(1)
+    expect(校对.maxActive()).toBeLessThanOrEqual(轮次校对并发上限)
+    expect(校对.active()).toBe(轮次校对并发上限)
+    const 初始会话 = 取语音会话(路径)!
+    expect(初始会话.rawStatus).toBe("proofreading")
+    expect(初始会话.turns.map((t) => t.proofreadStatus)).toEqual([
+      "checking",
+      "checking",
+      "checking",
+      "checking",
+      "checking",
+    ])
+
+    // 乱序：先完成第 3 轮（请求索引 2），应回写 t3 并继续派发 t4。
+    校对.resolve(2, { kind: "ok", text: "甲三校", corrected: true })
+    await 等到(() => 校对.requests.length >= 4, 3000)
+    await 冲刷微任务()
+    expect(校对.requests[3]?.text).toBe("乙四")
+    expect(校对.active()).toBeLessThanOrEqual(轮次校对并发上限)
+    const 进度1 = env.controller.session()!
+    expect(进度1.turns.map((t) => [t.id, t.text, t.correctedText, t.proofreadStatus])).toEqual([
+      ["t1", "甲一", undefined, "checking"],
+      ["t2", "乙二", undefined, "checking"],
+      ["t3", "甲三", "甲三校", "done"],
+      ["t4", "乙四", undefined, "checking"],
+      ["t5", "甲五", undefined, "checking"],
+    ])
+
+    // 第 2 轮失败不拖垮其他轮，并继续派发 t5。
+    校对.resolve(1, { kind: "failed" })
+    await 等到(() => 校对.requests.length >= 5, 3000)
+    await 冲刷微任务()
+    expect(校对.requests[4]?.text).toBe("甲五")
+    expect(校对.active()).toBeLessThanOrEqual(轮次校对并发上限)
+    const 进度2 = env.controller.session()!
+    expect(进度2.turns[1]?.proofreadStatus).toBe("failed")
+    expect(Object.hasOwn(进度2.turns[1]!, "correctedText")).toBe(false)
+
+    校对.resolve(4, { kind: "ok", text: "甲五校", corrected: true })
+    校对.resolve(3, { kind: "ok", text: "乙四校", corrected: true })
+    校对.resolve(0, { kind: "ok", text: "甲一校", corrected: true })
+    await 等到(() => 取语音会话(路径)?.rawStatus === "ready", 3000)
+
+    expect(校对.requests).toHaveLength(5)
+    expect(校对.maxActive()).toBe(轮次校对并发上限)
+    expect(校对.active()).toBe(0)
+    const 会话 = 取语音会话(路径)!
+    expect(
+      会话.turns.map((t) => ({
+        id: t.id,
+        speakerId: t.speakerId,
+        startMs: t.startMs,
+        endMs: t.endMs,
+        text: t.text,
+      })),
+    ).toEqual(
+      初始会话.turns.map((t) => ({
+        id: t.id,
+        speakerId: t.speakerId,
+        startMs: t.startMs,
+        endMs: t.endMs,
+        text: t.text,
+      })),
+    )
+    expect(会话.turns.map((t) => [t.id, t.correctedText, t.proofreadStatus])).toEqual([
+      ["t1", "甲一校", "done"],
+      ["t2", undefined, "failed"],
+      ["t3", "甲三校", "done"],
+      ["t4", "乙四校", "done"],
+      ["t5", "甲五校", "done"],
+    ])
+    const 校对阶段们 = env.会话回调.filter((s) => s?.rawStatus === "proofreading")
+    expect(
+      校对阶段们.some(
+        (s) => s?.turns[2]?.proofreadStatus === "done" && s?.turns[0]?.proofreadStatus === "checking",
+      ),
+    ).toBe(true)
+    expect(env.toast).toEqual([])
+  })
+
+  test("[FR-021][FR-022][FR-025] 在途校对遇清空/取消/生命周期：停止派发新轮、忽略迟到回包、无写入/无重试", async () => {
+    const 动作们 = ["clear", "cancelRecording", "cancelForLifecycle", "dispose", "userEditedText"] as const
+    for (const 动作 of 动作们) {
+      清空全部语音草稿()
+      const 段们 = 造交替段(["甲一", "乙二", "甲三", "乙四", "甲五"])
+      const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+      const 校对 = 建并发可控校对接口()
+      const env = 建环境({
+        mode: "dialogue",
+        diarizationApi: 分离.api,
+        proofreadApi: 校对.api,
+        currentModel: () => 测试模型,
+        onSessionChange: () => {},
+      })
+      开始录音(env)
+      env.voice.final("实时文本")
+      await 自然收尾(env)
+      await 等到(() => 校对.requests.length >= 轮次校对并发上限, 3000)
+      expect(校对.requests).toHaveLength(轮次校对并发上限)
+      expect(env.会话回调.length, 动作).toBeGreaterThan(0)
+
+      if (动作 === "clear") env.controller.clear()
+      else if (动作 === "cancelRecording") env.controller.cancelRecording()
+      else if (动作 === "cancelForLifecycle") env.controller.cancelForLifecycle()
+      else if (动作 === "dispose") env.controller.dispose()
+      else env.controller.userEditedText("用户改写")
+      const 动作后回调数 = env.会话回调.length
+
+      // 解散全部在途请求：过期任务必须忽略结果且不再派发 t4/t5。
+      for (let 索引 = 0; 索引 < 轮次校对并发上限; 索引++) {
+        校对.resolve(索引, { kind: "ok", text: `不应落地${索引}`, corrected: true })
+      }
+      await 冲刷微任务()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      expect(校对.requests, 动作).toHaveLength(轮次校对并发上限)
+      expect(校对.active(), 动作).toBe(0)
+      expect(env.会话回调.length, 动作).toBe(动作后回调数)
+      const 会话 = env.controller.session()
+      if (动作 === "clear" || 动作 === "cancelRecording") {
+        expect(会话, 动作).toBe(undefined)
+      } else {
+        expect(会话?.rawStatus, 动作).toBe("failed")
+        expect(会话?.turns.every((t) => t.proofreadStatus === "idle"), 动作).toBe(true)
+        expect(会话?.turns.every((t) => !Object.hasOwn(t, "correctedText")), 动作).toBe(true)
+      }
+    }
+  })
+})
 
 describe("[FR-011][FR-012][FR-014][FR-016][FR-017][FR-018][FR-019][FR-025][FR-027][FR-028] 审讯整理层与后端串联（T015）", () => {
   test("[FR-011][FR-014][FR-016][FR-017][FR-019][FR-027] 手动角色映射确认后调用 record：请求形状正确、处理中保留原始层、ok 落地清理错误", async () => {
@@ -4051,7 +4259,23 @@ describe("[FR-021][FR-022][FR-024][FR-025][FR-026][FR-029] T017 长时/生命周
     }))
     const 整场文本 = 段们.map((段) => 段.text).join("")
     const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
-    const 校对 = 建自动校对接口((text) => ({ kind: "ok", text: `校${text}`, corrected: true }))
+    const 自动校对 = 建自动校对接口((text) => ({ kind: "ok", text: `校${text}`, corrected: true }))
+    let 在途 = 0
+    let 最大在途 = 0
+    const 校对 = {
+      requests: 自动校对.requests,
+      api: {
+        async proofread(input: ProofreadRequest): Promise<ProofreadOutcome> {
+          在途++
+          最大在途 = Math.max(最大在途, 在途)
+          try {
+            return await 自动校对.api.proofread(input)
+          } finally {
+            在途--
+          }
+        },
+      } satisfies ProofreadApi,
+    }
     const 段落 = 建假段落接口()
     const env = 建环境({
       mode: "dialogue",
@@ -4080,6 +4304,9 @@ describe("[FR-021][FR-022][FR-024][FR-025][FR-026][FR-029] T017 长时/生命周
 
     expect(分离.calls).toEqual([会话id!])
     expect(校对.requests).toHaveLength(段数)
+    expect(最大在途).toBeGreaterThan(1)
+    expect(最大在途).toBeLessThanOrEqual(轮次校对并发上限)
+    expect(在途).toBe(0)
     expect(段落.requests).toEqual([])
     expect(段落.recordRequests).toEqual([])
     const 会话 = 取语音会话(路径)!

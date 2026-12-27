@@ -367,6 +367,11 @@ const 整理空内容提示 = "没有可整理的转写内容，已保留原始�
  */
 const 整理批次最大轮次数 = 350
 const 整理批次最大总字数 = 50_000
+/**
+ * 031 I7 / FR-022：原始层逐轮校对并行上限（2 小时 1440 轮由串行 1440 次往返变为约
+ * ceil(1440 / 3) = 480 批）。长轮次内部再按 `分段并发上限`(3) 拆段，最坏同时在途请求 ≤ 3×3 = 9。
+ */
+export const 轮次校对并发上限 = 3
 
 type 轮次校对结果 =
   | { readonly kind: "stale" }
@@ -1669,8 +1674,14 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       模型 = undefined
     }
 
-    for (let 序号 = 0; 序号 < 当前轮次.length; 序号++) {
-      const 轮次 = 当前轮次[序号]
+    // 031 I7 / FR-022：逐轮校对有界并发（最多 `轮次校对并发上限` 轮同时在途）。
+    // 单轮失败隔离、按索引写回乱序回包、每完成一轮提交一次进度；令牌过期/取消后立即
+    // 停止派发新轮并忽略在途回包（不写入、不重试）。
+    let 陈旧 = false
+    const 有效 = () => !陈旧 && 仍有效()
+    let 下一个 = 0
+    const 校对一轮 = async (序号: number): Promise<void> => {
+      const 轮次 = 当前轮次[序号]!
       let 新轮次: VoiceTurn
       if (轮次.text.trim() === "") {
         // 空/纯空白轮次无可校对内容：不请求模型，原样保留并标完成。
@@ -1678,29 +1689,46 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       } else if (模型 === undefined) {
         新轮次 = { ...轮次, proofreadStatus: "failed" }
       } else {
-        const 结果 = await 校对轮次文本(轮次.text, 模型, 仍有效)
-        if (结果.kind === "stale") return
-        if (!仍有效()) return
+        const 结果 = await 校对轮次文本(轮次.text, 模型, 有效)
+        if (结果.kind === "stale" || !有效()) {
+          陈旧 = true
+          return
+        }
         新轮次 =
           结果.kind === "ok"
             ? { ...轮次, correctedText: 结果.text, proofreadStatus: "done" }
             : { ...轮次, proofreadStatus: "failed" }
       }
-      if (!仍有效()) return
-      当前轮次 = 当前轮次.map((旧轮次, 索引) => (索引 === 序号 ? 新轮次 : 旧轮次))
-      if (
-        !提交阶段({
-          mode,
-          segments: 段们,
-          speakers: 聚类结果.speakers,
-          turns: 当前轮次,
-          silences: 沉默们,
-          rawStatus: "proofreading",
-        })
-      ) {
+      if (!有效()) {
+        陈旧 = true
         return
       }
+      当前轮次 = 当前轮次.map((旧轮次, 索引) => (索引 === 序号 ? 新轮次 : 旧轮次))
+      const 已提交 = 提交阶段({
+        mode,
+        segments: 段们,
+        speakers: 聚类结果.speakers,
+        turns: 当前轮次,
+        silences: 沉默们,
+        rawStatus: "proofreading",
+      })
+      if (!已提交) 陈旧 = true
     }
+    const 工人数 = Math.min(轮次校对并发上限, 当前轮次.length)
+    const 工人 = Array.from({ length: 工人数 }, async () => {
+      for (;;) {
+        if (!有效()) {
+          陈旧 = true
+          return
+        }
+        const 序号 = 下一个++
+        if (序号 >= 当前轮次.length) return
+        await 校对一轮(序号)
+        if (陈旧) return
+      }
+    })
+    await Promise.all(工人)
+    if (陈旧 || !仍有效()) return
 
     if (!仍有效()) return
     提交阶段({
