@@ -134,6 +134,50 @@ describe("旧草稿形状与默认模式 [FR-001][FR-003][FR-030]", () => {
     expect(取语音模式("mode-only-check.md")).toBe("dialogue")
   })
 
+  test("[FR-001][FR-003][FR-005] 设空文本不连带清掉 mode/session/paragraph（仅无任何可选内容才删条目）", () => {
+    // 仅模式：空文本不得重置模式选择；草稿仍不可见。
+    设语音模式("keep-mode.md", "dialogue")
+    设语音草稿文本("keep-mode.md", "")
+    expect(取语音模式("keep-mode.md")).toBe("dialogue")
+    expect(取语音草稿("keep-mode.md")).toBe(undefined)
+
+    // 有文本的草稿清空文本：保留模式，草稿回到不可见状态。
+    设语音草稿文本("keep-mode.md", "草稿")
+    expect(取语音草稿("keep-mode.md")).toEqual({
+      text: "草稿",
+      proofread: { status: "idle" },
+      mode: "dialogue",
+    })
+    设语音草稿文本("keep-mode.md", "")
+    expect(取语音模式("keep-mode.md")).toBe("dialogue")
+    expect(取语音草稿("keep-mode.md")).toBe(undefined)
+
+    // 空文本会话草稿不得被 setText("") 连带丢掉。
+    设语音会话("keep-session.md", 会话夹具)
+    设语音草稿文本("keep-session.md", "")
+    expect(取语音会话("keep-session.md")).toEqual(会话夹具)
+    expect(取语音草稿("keep-session.md")).toEqual({
+      text: "",
+      proofread: { status: "idle" },
+      session: 会话夹具,
+    })
+
+    // 空文本段落状态同样保留。
+    设语音段落状态("keep-para.md", { status: "processing" })
+    设语音草稿文本("keep-para.md", "")
+    expect(取语音段落状态("keep-para.md")).toEqual({ status: "processing" })
+    expect(取语音草稿("keep-para.md")).toEqual({
+      text: "",
+      proofread: { status: "idle" },
+      paragraph: { status: "processing" },
+    })
+
+    // 旧形状（无任何 031 可选字段）仍按旧语义删条目。
+    设语音草稿文本("plain.md", "会删")
+    设语音草稿文本("plain.md", "")
+    expect(取语音草稿("plain.md")).toBe(undefined)
+  })
+
   test("[FR-001] 读取模式建立 Solid 响应式依赖：写入模式与清空驱动重算", () => {
     const 读到: VoiceMode[] = []
     const dispose = createRoot((dispose) => {

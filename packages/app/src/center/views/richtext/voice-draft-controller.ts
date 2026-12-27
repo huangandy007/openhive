@@ -242,13 +242,12 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   const [预览, 写预览] = createSignal({ stable: "", volatile: "" })
 
   // 031：模式与会话基础状态。
-  // - 模式：deps.mode 覆盖优先；否则读 store 按路径模式（默认 dictation）。setMode 成功时
-  //   写 store，并在 deps.mode 存在时写本地覆盖，保证同一实例立即读到新模式。
+  // - 模式：deps.mode 只作初始值（无未插入草稿且 store 仍为默认 dictation 时写入一次）；
+  //   之后 mode() 只读 store，使 clear/insert/清空全部/同路径其它实例始终与 store 一致。
   // - 会话 ID：活动 ID 仅在多模式录音会话存在；停止按钮（recording→finalizing）即清活动 ID，
   //   并把 ID 转入 `待处理会话ID` 供停止后流水线通过 `beginSessionTask()` 取用。
   // - 本次录音模式：录音开始时的模式快照；录音中即使清空草稿导致 store 模式归位默认，
   //   只读守卫与停止分支仍按本次录音模式判定。
-  const [本地模式, 设本地模式] = createSignal<VoiceMode | undefined>(undefined)
   const [活动会话ID, 设活动会话ID] = createSignal<string | undefined>(undefined)
   const [本次录音模式, 设本次录音模式] = createSignal<VoiceMode | undefined>(undefined)
   let 待处理会话ID: string | undefined
@@ -274,13 +273,19 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   const 推进存储会话代次 = (): number =>
     store.bumpSessionToken ? store.bumpSessionToken(path) : 推进会话代次(path)
 
-  const 当前模式 = (): VoiceMode => 本地模式() ?? deps.mode ?? 读存储模式()
-
   function 存在未插入草稿(): boolean {
     if (读存储会话() !== undefined) return true
     const 草稿 = store.get(path)
     return 草稿 !== undefined && (草稿.text !== "" || 草稿.session !== undefined)
   }
+
+  // deps.mode 仅作初始值：store 仍为默认 dictation 且无未插入草稿时种入一次；
+  // 已有草稿/已有非默认模式选择时以 store 为准（不覆盖草稿模式，也不形成永久覆盖）。
+  if (deps.mode !== undefined && deps.mode !== "dictation" && 读存储模式() === "dictation" && !存在未插入草稿()) {
+    写存储模式(deps.mode)
+  }
+
+  const 当前模式 = (): VoiceMode => 读存储模式()
 
   function 通知会话(session: VoiceSessionDraft | undefined): void {
     deps.onSessionChange?.(session)
@@ -322,14 +327,13 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     return 活动会话ID() ?? 待处理会话ID
   }
 
-  /** 开始新录音：清理上一轮派生状态/任务，按当前模式持久化选择并生成新会话 ID。 */
+  /** 开始新录音：清理上一轮派生状态/任务，按当前模式生成新会话 ID（模式已由 store 统一持有）。 */
   function 开始新会话(): void {
     清全部派生状态()
     清会话运行态()
     作废会话任务()
     const mode = 当前模式()
     设本次录音模式(mode)
-    if (!存在未插入草稿() && 读存储模式() !== mode) 写存储模式(mode)
     if (mode === "dictation") return
     let 外部ID: string | undefined
     try {
@@ -349,7 +353,6 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     丢弃会话运行态()
     清全部派生状态()
     写存储模式(next)
-    if (deps.mode !== undefined) 设本地模式(next)
     return { ok: true, mode: next }
   }
 
@@ -850,7 +853,6 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     丢弃会话运行态()
     清全部派生状态()
     store.clear(path)
-    设本地模式(undefined)
     写存储模式("dictation")
     设待定稿([])
     if (!采集忙碌阶段()) 设本次录音模式(undefined)
@@ -902,7 +904,6 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       丢弃会话运行态()
       清全部派生状态()
       store.clear(path)
-      设本地模式(undefined)
       写存储模式("dictation")
       设本次录音模式(undefined)
       return true

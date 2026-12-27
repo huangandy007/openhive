@@ -128,11 +128,21 @@ function 改表(path: string, 改: (旧: VoiceDraft | undefined) => VoiceDraft |
   })
 }
 
-/** 设文本；空文本且状态为 idle 时删除条目（无待插入草稿）。其它状态（含分段进度）保留。 */
+/**
+ * 设文本；空文本且状态为 idle 时清除草稿文本。
+ *
+ * 旧形状（无任何 031 可选字段）按旧语义删除条目；若条目还带 mode/session/paragraph，
+ * 只清文本、保留可选状态（仅模式的条目仍为不可见草稿），不静默丢模式/会话/段落。
+ */
 export function 设语音草稿文本(path: string, text: string): void {
   改表(path, (旧) => {
     const 状态 = 旧?.proofread ?? { status: "idle" as const }
-    if (text === "" && 状态.status === "idle") return undefined
+    if (text === "" && 状态.status === "idle") {
+      if (!旧) return undefined
+      if (旧.mode === undefined && 旧.session === undefined && 旧.paragraph === undefined) return undefined
+      if (旧.text === "") return 旧
+      return { ...旧, text: "", proofread: 状态 }
+    }
     if (旧 && 旧.text === text) return 旧
     if (!旧) return { text, proofread: 状态 }
     return { ...旧, text, proofread: 状态 }

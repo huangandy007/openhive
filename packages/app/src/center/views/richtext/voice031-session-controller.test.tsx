@@ -15,6 +15,7 @@ import {
   清空全部语音草稿,
   设语音会话,
   设语音草稿文本,
+  设语音模式,
 } from "./voice-draft-store"
 import {
   创建文档语音控制器,
@@ -435,6 +436,102 @@ describe("[FR-003] 模式切换与未插入草稿保护", () => {
     expect(env.controller.state().phase).toBe("recording")
     expect(env.controller.sessionId()).toBe(原会话ID)
     expect(env.voice.calls.toggle).toBe(toggle前)
+  })
+})
+
+describe("[FR-001][FR-003] deps.mode 初始值与 clear/insert 归位", () => {
+  test("[FR-001][FR-003] deps.mode 仅作初始值：clear 后 mode 与 store 归位 dictation，下次录音按 dictation 走", async () => {
+    const 校对 = 建记录校对接口()
+    const env = 建环境({ mode: "dialogue", proofreadApi: 校对.api, currentModel: () => 测试模型 })
+    expect(env.controller.mode()).toBe("dialogue")
+    expect(取语音模式(路径)).toBe("dialogue")
+
+    开始录音(env)
+    env.voice.final("对话草稿")
+    expect(env.controller.sessionId()).toBeTruthy()
+    await 自然收尾(env)
+    expect(env.controller.mode()).toBe("dialogue")
+
+    env.controller.clear()
+    expect(env.controller.mode()).toBe("dictation")
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(取语音草稿(路径)).toBe(undefined)
+
+    // 下一次录音：按 dictation，无会话 ID、非只读、自然收尾走旧校对。
+    开始录音(env)
+    expect(env.controller.mode()).toBe("dictation")
+    expect(env.controller.sessionId()).toBe(undefined)
+    expect(env.voice.deps.diarizationSessionId?.()).toBe(undefined)
+    expect(env.controller.transcriptReadOnly()).toBe(false)
+    env.voice.final("口述")
+    await 自然收尾(env)
+    expect(校对.requests.length).toBe(1)
+    expect(校对.requests[0]?.text).toBe("口述")
+  })
+
+  test("[FR-003][FR-021] deps.mode 初始值：成功 insert 清空会话并归位 dictation；失败 insert 保留会话与模式", async () => {
+    const 成功 = 建环境({ mode: "dialogue" })
+    开始录音(成功)
+    成功.voice.final("可插入")
+    await 自然收尾(成功)
+    const 令牌 = 成功.controller.beginSessionTask()
+    expect(令牌).toBeTruthy()
+    const 会话 = 造会话("dialogue", { rawStatus: "ready" })
+    expect(成功.controller.commitSession(令牌!, 会话)).toBe(true)
+    expect(成功.controller.session()).toEqual(会话)
+    expect(成功.controller.mode()).toBe("dialogue")
+
+    expect(成功.controller.insert()).toBe(true)
+    expect(成功.inserted).toEqual(["可插入"])
+    expect(成功.controller.mode()).toBe("dictation")
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(成功.controller.session()).toBe(undefined)
+    expect(取语音段落状态(路径)).toBe(undefined)
+    expect(成功.controller.isSessionTaskCurrent(令牌)).toBe(false)
+    expect(成功.controller.beginSessionTask()).toBe(undefined)
+
+    清空全部语音草稿()
+    const 失败 = 建环境({ mode: "dialogue", applyInsert: () => false })
+    开始录音(失败)
+    失败.voice.final("插不进去")
+    await 自然收尾(失败)
+    const 失败令牌 = 失败.controller.beginSessionTask()
+    expect(失败令牌).toBeTruthy()
+    const 失败会话 = 造会话("dialogue", { rawStatus: "ready" })
+    expect(失败.controller.commitSession(失败令牌!, 失败会话)).toBe(true)
+    expect(失败.controller.mode()).toBe("dialogue")
+
+    expect(失败.controller.insert()).toBe(false)
+    expect(失败.toast).toContain("voice.error.insertFailed")
+    expect(失败.controller.mode()).toBe("dialogue")
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(取语音草稿(路径)?.text).toBe("插不进去")
+    expect(取语音会话(路径)).toEqual(失败会话)
+    expect(失败.controller.session()).toEqual(失败会话)
+  })
+
+  test("[FR-001][FR-003] mode() 跟随 store：外部改模式/清空全部/同路径其他实例操作均生效", () => {
+    const env = 建环境({ mode: "dialogue" })
+    expect(env.controller.mode()).toBe("dialogue")
+    expect(取语音模式(路径)).toBe("dialogue")
+
+    设语音模式(路径, "interrogation")
+    expect(取语音模式(路径)).toBe("interrogation")
+    expect(env.controller.mode()).toBe("interrogation")
+
+    清空全部语音草稿()
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(env.controller.mode()).toBe("dictation")
+
+    设语音模式(路径, "dialogue")
+    expect(env.controller.mode()).toBe("dialogue")
+    const 另一实例 = 建环境()
+    expect(另一实例.controller.mode()).toBe("dialogue")
+    expect(另一实例.controller.setMode("dictation")).toEqual({ ok: true, mode: "dictation" })
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(env.controller.mode()).toBe("dictation")
   })
 })
 
