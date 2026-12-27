@@ -624,7 +624,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
 
   function 拆分说话人命令(turnId: TurnId, options?: 拆分说话人选项): 会话修正结果 {
     return 修改就绪会话((当前) => {
-      const 结果 = 纯函数拆分说话人(当前, turnId, options)
+      const 规范选项: 拆分说话人选项 | undefined =
+        options?.label === undefined ? options : { ...options, label: options.label.trim() }
+      const 结果 = 纯函数拆分说话人(当前, turnId, 规范选项)
       if (!结果.ok) return 修正失败(结果.reason ?? "无法拆分说话人")
       设高亮轮次(undefined)
       const 基线 = 有整理结果(当前) ? 标记整理过期(当前) : 当前

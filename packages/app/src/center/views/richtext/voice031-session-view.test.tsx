@@ -7,6 +7,9 @@ import { PlatformProvider, type Platform } from "@/context/platform"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { createVoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
+import type { DiarizationApi } from "@/voice/diarization-api"
+import type { VoiceModelRef } from "@/voice/model-source"
+import type { ProofreadApi } from "@/voice/proofread-api"
 import type { RecordRequest, StructureApi } from "@/voice/structure-api"
 import type { VoicePhase, VoiceState } from "@/voice/types"
 import { VoiceButton } from "@/voice/voice-button"
@@ -22,6 +25,7 @@ import { 重置语音面板偏好仅测试 } from "./voice-panel-prefs"
 import { DocumentVoice } from "./voice-panel"
 import { VoiceSessionView } from "./voice-session-view"
 import type {
+  SpeakerClusterResult,
   SpeakerLabel,
   VoiceSegmentRecord,
   VoiceSessionDraft,
@@ -81,6 +85,11 @@ function 挂到(内容: () => JSX.Element, locale: "zh" | "en" = "zh") {
 const 歇两拍 = async () => {
   await Promise.resolve()
   await Promise.resolve()
+}
+
+async function 等微任务() {
+  for (let i = 0; i < 12; i++) await Promise.resolve()
+  await 歇两拍()
 }
 
 async function 准备中文() {
@@ -190,7 +199,15 @@ interface 控制器环境 {
   recordRequests: RecordRequest[]
 }
 
-function 建控制器环境(): 控制器环境 {
+interface 控制器环境选项 {
+  diarizationApi?: DiarizationApi
+  proofreadApi?: ProofreadApi
+  currentModel?: () => VoiceModelRef | undefined
+  cluster?: (segments: readonly VoiceSegmentRecord[], presetSpeakers: number) => SpeakerClusterResult
+  onVoice?: (voice: 假底层语音) => void
+}
+
+function 建控制器环境(选项: 控制器环境选项 = {}): 控制器环境 {
   const recordRequests: RecordRequest[] = []
   const structureApi: StructureApi = {
     async paragraph() {
@@ -206,18 +223,77 @@ function 建控制器环境(): 控制器环境 {
     path: 路径,
     ownerId: `document:${路径}#view-${++控制器序号}`,
     coordinator,
-    createVoiceController: (deps) => 建假底层语音(deps),
-    proofreadApi: {
+    createVoiceController: (deps) => {
+      const voice = 建假底层语音(deps)
+      选项.onVoice?.(voice)
+      return voice
+    },
+    proofreadApi: 选项.proofreadApi ?? {
       async proofread() {
         return { kind: "failed" }
       },
     },
-    currentModel: () => undefined,
+    currentModel: 选项.currentModel ?? (() => undefined),
     toast: () => {},
     applyInsert: () => true,
     structureApi,
+    ...(选项.diarizationApi === undefined ? {} : { diarizationApi: 选项.diarizationApi }),
+    ...(选项.cluster === undefined ? {} : { cluster: 选项.cluster }),
   })
   return { controller, recordRequests }
+}
+
+/** 走真实停止后流水线得到 ready 会话（保留待处理会话 ID，可 `beginSessionTask()`）。 */
+async function 建流水线就绪环境(): Promise<控制器环境 & { voice: 假底层语音 }> {
+  设语音模式(路径, "interrogation")
+  const 模型: VoiceModelRef = { providerID: "provider-a", modelID: "model-a" }
+  const 段们: VoiceSegmentRecord[] = [
+    { id: "seg1", startMs: 0, endMs: 2000, text: "甲" },
+    { id: "seg2", startMs: 2000, endMs: 4000, text: "乙" },
+    { id: "seg3", startMs: 4000, endMs: 6000, text: "丙" },
+  ]
+  const 聚类结果: SpeakerClusterResult = {
+    status: "clustered",
+    presetSpeakers: 3,
+    presetFallback: false,
+    speakerCount: 3,
+    speakers: [
+      { id: "s1", label: "说话人1", confidence: "high" },
+      { id: "s2", label: "说话人2", confidence: "high" },
+      { id: "s3", label: "说话人3", confidence: "high" },
+    ],
+    assignments: [
+      { segmentId: "seg1", speakerId: "s1", confidence: "high" },
+      { segmentId: "seg2", speakerId: "s2", confidence: "high" },
+      { segmentId: "seg3", speakerId: "s3", confidence: "high" },
+    ],
+  }
+  let voice: 假底层语音 | undefined
+  const env = 建控制器环境({
+    diarizationApi: {
+      async session(sessionId) {
+        return { kind: "ok", sessionId, segments: 段们 }
+      },
+    },
+    proofreadApi: {
+      async proofread(input) {
+        return { kind: "ok", text: `${input.text}校对`, corrected: true }
+      },
+    },
+    currentModel: () => 模型,
+    cluster: () => 聚类结果,
+    onVoice: (value) => {
+      voice = value
+    },
+  })
+  env.controller.toggleRecording()
+  if (voice === undefined) throw new Error("未创建假底层语音")
+  voice.enterPhase("recording")
+  voice.enterPhase("finalizing")
+  voice.enterPhase("idle")
+  await 等微任务()
+  expect(env.controller.session()?.rawStatus).toBe("ready")
+  return { ...env, voice }
 }
 
 function 装载会话(会话: VoiceSessionDraft, 文本 = "实时转写") {
@@ -1003,6 +1079,124 @@ describe("[FR-013][FR-014][FR-021] 控制器命令校验", () => {
     expect(env.controller.applyRoleMapping({}).ok).toBe(false)
     expect(取语音会话(路径)).toEqual(分离中)
     expect(env.recordRequests).toEqual([])
+  })
+})
+
+describe("[FR-014][FR-021][FR-025] 在途令牌作废与重挂持久化", () => {
+  test("[FR-014][FR-021] ready 状态下角色映射/改名/合并/拆分均作废已取令牌：旧 commitSession 返回 false 且不覆盖会话", async () => {
+    await 准备中文()
+    const env = await 建流水线就绪环境()
+    const 覆盖 = (当前: VoiceSessionDraft): VoiceSessionDraft => ({
+      ...当前,
+      rawError: "旧令牌覆盖",
+    })
+
+    const token1 = env.controller.beginSessionTask()
+    expect(token1 !== undefined).toBe(true)
+    expect(
+      env.controller.applyRoleMapping({
+        s1: { role: "investigator", roleLabel: "侦查员甲" },
+        s2: { role: "investigator", roleLabel: "侦查员乙" },
+        s3: { role: "suspect", roleLabel: "犯罪嫌疑人" },
+      }).ok,
+    ).toBe(true)
+    const 映射后 = env.controller.session()!
+    expect(env.controller.commitSession(token1!, 覆盖(映射后))).toBe(false)
+    expect(取语音会话(路径)).toEqual(映射后)
+    expect(取语音会话(路径)?.rawError).toBe(undefined)
+
+    const token2 = env.controller.beginSessionTask()
+    expect(token2 !== undefined).toBe(true)
+    expect(env.controller.renameSpeaker("s1", "张警官").ok).toBe(true)
+    const 改名后 = env.controller.session()!
+    expect(env.controller.commitSession(token2!, 覆盖(改名后))).toBe(false)
+    expect(取语音会话(路径)).toEqual(改名后)
+
+    const token3 = env.controller.beginSessionTask()
+    expect(token3 !== undefined).toBe(true)
+    expect(env.controller.mergeSpeakers("s2", "s1").ok).toBe(true)
+    const 合并后 = env.controller.session()!
+    expect(合并后.turns).toHaveLength(2)
+    expect(env.controller.commitSession(token3!, 覆盖(合并后))).toBe(false)
+    expect(取语音会话(路径)).toEqual(合并后)
+
+    const token4 = env.controller.beginSessionTask()
+    expect(token4 !== undefined).toBe(true)
+    expect(env.controller.splitSpeaker("t2", { label: "记录员" }).ok).toBe(true)
+    const 拆分后 = env.controller.session()!
+    expect(拆分后.speakers.some((说话人) => 说话人.label === "记录员")).toBe(true)
+    expect(env.controller.commitSession(token4!, 覆盖(拆分后))).toBe(false)
+    expect(取语音会话(路径)).toEqual(拆分后)
+    expect(env.recordRequests).toEqual([])
+  })
+
+  test("[FR-014][FR-021] 角色映射跨视图重挂持久化：卸载后重挂仍显示已确认映射、原始层角色标签与选择", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    装载会话(建审讯就绪会话({ anonymous: true }), "实时转写")
+    const 第一次 = 挂到(
+      () => <DocumentVoice path={路径} controller={env.controller} />,
+      "zh",
+    )
+    await 展开面板(第一次.宿主)
+    选下拉(第一次.宿主, 映射选择("s1"), "investigator_a")
+    选下拉(第一次.宿主, 映射选择("s2"), "investigator_b")
+    填输入(第一次.宿主, 映射自定义("s3"), "记录员")
+    await 歇两拍()
+    点按钮(第一次.宿主, "[data-slot='document-voice-role-mapping-confirm']")
+    await 歇两拍()
+    const 快照 = 取语音会话(路径)!
+    expect(快照.roleMappingConfirmed).toBe(true)
+    expect(快照.speakers.map((说话人) => 说话人.roleLabel)).toEqual([
+      "侦查员甲",
+      "侦查员乙",
+      "记录员",
+    ])
+
+    第一次.卸载()
+    await 歇两拍()
+    expect(取语音会话(路径)).toEqual(快照)
+
+    const env2 = 建控制器环境()
+    const { 宿主: 宿主2 } = 挂到(
+      () => <DocumentVoice path={路径} controller={env2.controller} />,
+      "zh",
+    )
+    await 展开面板(宿主2)
+    expect(取语音会话(路径)).toEqual(快照)
+    expect(
+      [...宿主2.querySelectorAll<HTMLElement>("[data-slot='voice-turn-speaker']")].map(
+        (元素) => 元素.textContent,
+      ),
+    ).toEqual(["侦查员甲", "侦查员乙", "记录员"])
+    const 选择们 = [
+      ...宿主2.querySelectorAll<HTMLSelectElement>("[data-slot='voice-role-mapping-select']"),
+    ]
+    expect(选择们.map((选择) => 选择.value)).toEqual([
+      "investigator_a",
+      "investigator_b",
+      "custom",
+    ])
+    const 自定义们 = [
+      ...宿主2.querySelectorAll<HTMLInputElement>("[data-slot='voice-role-mapping-custom']"),
+    ]
+    expect(自定义们.map((输入) => 输入.value)).toEqual(["", "", "记录员"])
+    expect(有(宿主2, "[data-slot='document-voice-role-mapping-pending']")).toBe(false)
+    expect(查按钮(宿主2, "[data-slot='document-voice-role-mapping-confirm']").disabled).toBe(false)
+  })
+
+  test("[FR-014] 拆分说话人控制器命令裁剪自定义标签首尾空白，纯空白仍拒绝", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    装载会话(建修正会话())
+    const 结果 = env.controller.splitSpeaker("t4", { label: "  记录员  " })
+    expect(结果.ok).toBe(true)
+    const 当前 = 取语音会话(路径)!
+    expect(当前.speakers.find((说话人) => 说话人.id === "s4")?.label).toBe("记录员")
+    const 拒绝 = env.controller.splitSpeaker("t1", { label: "   " })
+    expect(拒绝.ok).toBe(false)
+    expect(拒绝.reason).toBe("新说话人标签不能为空")
+    expect(取语音会话(路径)).toEqual(当前)
   })
 })
 
