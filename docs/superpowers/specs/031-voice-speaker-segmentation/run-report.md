@@ -16,6 +16,7 @@
 - **T023 本次完成**：可运行项实跑（Python pytest、部署静态断言、脚本语法、smoke dry）、环境盘点、真实 2h/真实审讯样本/目标机部署缺口登记、SC 映射、回滚引用、验收报告。
 - **最终评审 Fix Wave（2026-12-27，同分支追加提交）**：修复 1 Critical + 6 Important（`/stt/diarization/` nginx 独立限流 + 停止先释放 WS；自定义角色保留语义角色；录音中 `clear()`/分屏模式快照；事实校验否定/确定性双向；长会话段落分块/整理分批/聚类精确堆优化/2h 真实分布夹具；同说话人长沉默拆轮次；cam++ 本地模型目录解析）。逐项 RED/GREEN/变异与实测见 `tdd-evidence.md` §5；任务级完整报告见 `.superpowers/sdd/tasks/final-fix-report.md`。
 - **评审 Review Fix Round 2（2026-12-27，同分支追加提交）**：修复后端/nginx 2 项——**C1** 移除 `location /stt/diarization/` 的 Origin 403 门（浏览器同源 GET 不发送 Origin；保留 auth_request/内部 Bearer/独立限流/审计，`/stt/` WS 的 Origin 403 不变），静态断言由「要求 Origin 403」改为「不得有 Origin 403 门」并补 README/契约/quickstart；**I1** 事实校验补裸 `没/没有/未/未曾` + 常见动作动词（说/拿/给/带/看/听/做…，屈折形优先）、中文时刻（`下午三点`/`上午十时十分`，含时段前缀归一）与相对日期词（今天/昨天/次日/今晚/明早…）双向比对、`有+一个` 存在量词不计数值（「有一个人」↔「有人」放行；五万/十万/三个/只有一个人仍保护），并在 spec/契约/数据模型写明任意人名/地名/单位名仅在配置 glossary 时受确定保护（离线不做自由文本 NER/新事实语义推断）。逐项 RED/GREEN/变异与实测见 `tdd-evidence.md` §6 与 `.superpowers/sdd/review-fix-backend-report.md`。
+- **前端评审修复（2026-12-27，同分支追加提交）**：I2/I4/I5（自定义语义角色与必填角色、混合轮次分段拆分、整理层编辑与手动备注，报告 `.superpowers/sdd/review-fix-frontend1-report.md`）；I3（`status:"failed"` 带 fallback 块时保留并可在整理层查看原因/来源，仍不可插入/编辑）；I6（多模式未插入草稿时拒绝开始新录音并提示，不丢会话/旧文本）；I7（逐轮校对有界并发上限 3，2h/1440 轮约 480 批）；glossary 配置接线（`文档语音控制器依赖` / `DocumentVoiceProps` / `RichtextVoiceOptions.glossary` → 校对/段落/整理请求，FR-028）。逐项 RED/GREEN/变异与门禁见 `.superpowers/sdd/review-fix-frontend2-report.md`。
 - **未改变生产代码**（T023 自身）；`bun.lock` 未变；未运行 `bun install`；未运行根目录 `bun test`；未推送。
 
 ### 1.2 改动文件（T023）
@@ -331,7 +332,7 @@ BASE_URL=... COOKIE_FILE=... N=5 SECONDS=10 bun deploy/voice/smoke.ts
 
 | ID | 项 | 状态 / 影响 | 后续建议 |
 |---|---|---|---|
-| D-01 | **T015 Important（ruling 延后）**：`status:"failed"` 且含 fallback 块时只显示通用失败并保留原始层，不渲染各块被拒原因 | 功能可用、原文不丢；用户看不到逐块拒绝原因 | 在 T015 视图补 fallback reason 渲染与测试；不阻塞本次交付 |
+| D-01 | **T015 Important（评审 I3 已修复）**：`status:"failed"` 且含 fallback 块时只显示通用失败并保留原始层，不渲染各块被拒原因 | 已修复：控制器保留 `record` fallback 块并置 `recordStatus:"failed"`；视图默认原始层+失败提示，可切换整理层查看逐块 `reasons`/来源；插入整理稿仍禁用（见 `.superpowers/sdd/review-fix-frontend2-report.md`） | 已修复；真栈真实模型失败样本的人工抽查仍归 G-03 目标机验收 |
 | D-02 | **T017 Important（Fix Wave 已修复）**：录音中 `clear()` 归位 store mode 且停止后不进入流水线；分屏外部改模式竞态 | 已统一规则：录音/定稿中 `clear()` 清草稿/派生但保留录音模式、只读与会话 ID；`setMode` 在共享协调器被占用时拒绝；停止按开始模式恢复 store mode 并进入流水线（测试见 §3.1） | 已修复；目标机真栈交互仍归 G-05/G-10 验收 |
 | D-03 | **T006 性能风险（Fix Wave 已修复）**：3000 有效段上限 + 旧平均连接聚类 O(n³) 扫描 | 已改为每簇最近邻 + 索引堆的精确平均连接（与旧实现逐位一致），1500×192 实测 ~0.30s、3000×4 ~0.16s；保留 3000 段安全上限（矩阵约 36MB；2h 按 5s/段约 1440 段）并保持 `too_many_segments` 降级 | 已修复；真实 2h 段数分布仍由 G-01 目标机评估 |
 | D-04 | **T020 minor**：对话整理失败/过期时「整理对话」与「重新整理」两个入口同时可见 | 不丢数据、不阻塞操作，UI 稍冗余 | 后续去重入口并补用例 |

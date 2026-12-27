@@ -19,8 +19,9 @@
 - `document-voice-mode-select`（或一组 `data-mode` 按钮）：仅在 `DocumentVoice` 展开态/入口区出现，选项值与文案：`dictation`「单人口述」、`dialogue`「双人对话」、`interrogation`「多人审讯」；默认 `dictation`。
   - 右栏不得出现该槽位/该组按钮。
 - `document-voice-session-status`：停止后的阶段/进度（分离说话人 / 校对 / 整理）；复用既有状态条样式与无障碍属性；单人口述原有校对条保留。
+- `document-voice-recording-hint`（031 评审 I6）：多模式存在未插入草稿/会话时点话筒或程序化开始新录音被拒后的提示（`voice.document.newRecordingBlocked`）；草稿插入/清空或成功开始录音后消失。
 - `document-voice-raw-view`：原始转写层（说话人轮次、时间、角色/标签、可编辑文本、沉默缺口、低置信提示、来源高亮）。
-- `document-voice-record-view`：整理层（对话纪要/审讯问答块/fallback 块）。
+- `document-voice-record-view`：整理层（对话纪要/审讯问答块/fallback 块）。`recordStatus="failed"` 但后端仍返回合法 `fallback` 块（全部块被拒）时保留块与拒绝原因：默认视图仍可停在原始层并显示失败提示，用户可切到整理层查看每个 fallback 块的 `reasons` 与来源；`document-voice-insert-record` 仍禁用、无编辑/备注入口。
 - `document-voice-role-mapping`：审讯手动角色映射区域（说话人1/2/3 → 角色输入/选择；未确认前不能生成问答整理）。
   - 自定义角色（`choice=custom`）额外显示 `voice-role-mapping-custom-role`（语义角色：`investigator`「侦查员」/`suspect`「犯罪嫌疑人」/`other`「其他」；不按文本推断，未显式选择前不可提交）。
   - `document-voice-role-mapping-needs-roles`：已填满全部说话人但缺少侦查员或犯罪嫌疑人时显示，确认按钮同时禁用（控制器 `applyRoleMapping` 同样拒绝）。
@@ -34,6 +35,7 @@
 
 - 默认 `dictation`；切换模式只影响下一次录音/停止后的流程；
 - 若当前存在未插入草稿：显示提示并保持当前草稿模式；不允许静默切换/覆盖（FR-003）；用户可先插入/清空；
+- 多模式（`dialogue`/`interrogation`）存在未插入草稿或会话（`session !== undefined` 或草稿文本非空）时，开始新录音（`toggleRecording` / 话筒 / 入口）一律拒绝并提示先插入或清空，不清会话派生状态、不混入旧文本；单人口述保持 030 既有重新录音行为（031 评审 I6）；
 - 录音中模式选择禁用或提示先停止；
 - 模式选择不可用/隐藏：右栏、预览态、非 `.md/.txt`、语音能力不可用/身份未开放。
 
@@ -77,12 +79,18 @@ export interface 文档语音控制器依赖 {
   structureApi?: StructureApi                 // 段落 + 整理
   cluster?: (segments, presetSpeakers) => SpeakerClusterResult
   onSessionChange?: (session: VoiceSessionDraft | undefined) => void // 可选
+  glossary?: readonly string[]                 // 031 I1 后续 / FR-028：显式专名词表（人名/地名/单位名等）
 }
 ```
+
+- **`glossary`（FR-028）**：`文档语音控制器依赖.glossary` / `DocumentVoiceProps.glossary` / `RichtextVoiceOptions.glossary` 为显式专名词表配置入口；非空时透传 `proofreadApi.proofread`、`structureApi.paragraph`、`structureApi.record` 请求的 `glossary`（与内核环境词表 `OPENHIVE_VOICE_GLOSSARY` 合并去重由后端完成）；缺省/空数组不发送 `glossary` 键。这是任意专名的显式确定性保护路径。
 
 控制器新增行为：
 
 - **单人口述**：不改既有 `toggleRecording`/`onFinal`/校对/插入流程；校对结束后（corrected/skipped 且未被取消）调用 `structureApi.paragraph`，成功则更新 text/paragraph 状态，失败/校验失败保留校对文本并标记 failed；用户编辑/清空/重录/取消/切换/卸载/插入沿用既有 token 作废段落回包。
+- **开始新录音守卫（FR-003/FR-021，031 评审 I6）**：`toggleRecording(): { ok: boolean; reason?: "draft_pending" }`；多模式且 `存在未插入草稿`（`session !== undefined` 或草稿文本非空）时返回 `{ ok:false, reason:"draft_pending" }`，不取采集权、不启动底层录音、不清会话派生状态/旧文本、不作废在途任务；插入/清空（或切回单人口述）后才可重新开始。程序化调用与面板点击同走该守卫。
+- **逐轮校对并发（FR-022，031 评审 I7）**：原始层轮次校对有界并发，常量 `轮次校对并发上限 = 3`；单轮失败隔离、按轮次索引写回乱序回包、每完成一轮提交一次 `proofreading` 进度；令牌过期/取消/清空后停止派发新轮并忽略在途回包，不写入/不重试。长轮次内部再按 `分段并发上限`(3) 拆段，最坏同时在途请求 ≤ 3×3 = 9。
+- **整理失败保留 fallback 块（FR-012/FR-019，031 评审 I3）**：`/record` 返回 `kind:"ok"`、`status:"failed"` 且 `blocks` 非空（全部块被拒的 fallback 块）时，控制器保留 `record` 块并置 `recordStatus:"failed"`/`recordError`，原始层不动；`status:"failed"` 且无块时按原行为清空 `record`。视图允许切到整理层查看 fallback 原因/来源，但整理稿插入保持禁用、不可编辑/加备注。
 - **双人/审讯**：
   - 录音中 `onFinal` 保持实时文本展示；不自动触发校对；
   - 自然收尾（`finalizing→idle`，未抑制、未出错）启动会话流水线：
