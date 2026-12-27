@@ -79,6 +79,11 @@ export interface DocumentVoiceProps {
   structureApi?: StructureApi
   /** 031：说话人分离会话查询客户端（测试注入；默认 `createDiarizationApi()`）。 */
   diarizationApi?: DiarizationApi
+  /**
+   * 031 I1 后续 / FR-028：显式专名词表（人名/地名/单位名等），透传控制器到校对/段落/整理请求；
+   * 缺省或空数组不发送，内核仍合并环境词表 `OPENHIVE_VOICE_GLOSSARY`。
+   */
+  glossary?: readonly string[]
   currentModel?: () => VoiceModelRef | undefined
   coordinator?: VoiceCaptureCoordinator
   /** 转发给控制器 `applyInsert`（T010/T014 接正文插入）。 */
@@ -226,6 +231,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
       applyInsert: (text) => (props.applyInsert ? props.applyInsert(text) : false),
       store: props.store,
       draftView: 草稿视图,
+      ...(props.glossary === undefined ? {} : { glossary: props.glossary }),
     })
   })
 

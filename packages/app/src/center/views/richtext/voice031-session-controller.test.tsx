@@ -151,6 +151,7 @@ interface 建环境选项 {
   onSessionChange?: (session: VoiceSessionDraft | undefined) => void
   store?: 文档语音草稿存储
   applyInsert?: (text: string) => boolean
+  glossary?: readonly string[]
 }
 
 function 建环境(选项: 建环境选项 = {}) {
@@ -215,6 +216,7 @@ function 建环境(选项: 建环境选项 = {}) {
     }
   }
   if (选项.store !== undefined) deps.store = 选项.store
+  if (选项.glossary !== undefined) deps.glossary = 选项.glossary
 
   const controller = 创建文档语音控制器(deps)
   if (!voice) throw new Error("假 controller 未被创建")
@@ -2917,6 +2919,7 @@ function 建整理环境(选项: {
   hasModel?: boolean
   mode?: VoiceMode
   onSessionChange?: (session: VoiceSessionDraft | undefined) => void
+  glossary?: readonly string[]
 }) {
   const env = 建环境({
     mode: 选项.mode ?? "interrogation",
@@ -2924,6 +2927,7 @@ function 建整理环境(选项: {
       选项.hasModel === false ? undefined : (选项.model ?? 整理测试模型),
     ...(选项.recordApi === undefined ? {} : { structureApi: 选项.recordApi }),
     ...(选项.onSessionChange === undefined ? {} : { onSessionChange: 选项.onSessionChange }),
+    ...(选项.glossary === undefined ? {} : { glossary: 选项.glossary }),
   })
   if (选项.session !== undefined) {
     设语音模式(路径, 选项.session.mode)
@@ -4241,6 +4245,160 @@ describe("[FR-016][FR-020][FR-021][FR-028] 按层插入（T016）", () => {
 /* -------------------------------------------------------------------------- */
 /* T017 · 长时 / 生命周期 / 隐私与降级集成                                      */
 /* -------------------------------------------------------------------------- */
+
+describe("[FR-028] 显式专名词表 glossary 透传（I1 后续）", () => {
+  const 词表 = ["张三", "湖州市公安局"] as const
+
+  test("[FR-028] 单人口述短文本与长文本：proofread（全文/分段）与 paragraph 请求携带 glossary", async () => {
+    // 短文本：全文一次校对 + 段落排版
+    const 短校对 = 建记录校对接口({ kind: "ok", text: "校对稿", corrected: true })
+    const 短段落 = 建假段落接口()
+    const 短 = 建环境({
+      glossary: 词表,
+      proofreadApi: 短校对.api,
+      currentModel: () => 测试模型,
+      structureApi: 短段落.api,
+    })
+    开始录音(短)
+    短.voice.final("原识别")
+    await 自然收尾(短)
+    await 等到(() => 短段落.requests.length === 1, 3000)
+    expect(短校对.requests).toHaveLength(1)
+    expect(短校对.requests[0]?.glossary).toEqual(词表)
+    expect(短段落.requests[0]?.glossary).toEqual(词表)
+    短段落.resolve(0, { kind: "ok", status: "unchanged", text: "校对稿" })
+    await 冲刷微任务()
+    expect(短.controller.paragraphState()?.status).toBe("skipped")
+
+    // 长文本：分段校对（多次 proofread）+ 段落排版
+    清空全部语音草稿()
+    const 长校对 = 建自动校对接口((text) => ({ kind: "ok", text, corrected: false }))
+    const 长段落 = 建假段落接口()
+    const 长 = 建环境({
+      glossary: 词表,
+      proofreadApi: 长校对.api,
+      currentModel: () => 测试模型,
+      structureApi: 长段落.api,
+    })
+    开始录音(长)
+    长.voice.final("甲".repeat(601))
+    await 自然收尾(长)
+    await 等到(() => 长段落.requests.length === 1, 3000)
+    expect(长校对.requests.length).toBeGreaterThanOrEqual(2)
+    for (const 请求 of 长校对.requests) expect(请求.glossary).toEqual(词表)
+    expect(长段落.requests[0]?.glossary).toEqual(词表)
+    长段落.resolve(0, { kind: "ok", status: "unchanged", text: "甲".repeat(601) })
+    await 冲刷微任务()
+  })
+
+  test("[FR-028] 多模式逐轮校对与整理请求携带 glossary", async () => {
+    const 段们 = 造交替段(["甲话", "乙话"])
+    const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+    const 校对 = 建自动校对接口((text) => ({ kind: "ok", text: `校${text}`, corrected: true }))
+    const 记录请求们: RecordRequest[] = []
+    const structureApi: StructureApi = {
+      async paragraph() {
+        return { kind: "failed" }
+      },
+      async record(input) {
+        记录请求们.push(input)
+        return { kind: "ok", status: "ok", blocks: 对话整理块们 }
+      },
+    }
+    const env = 建环境({
+      mode: "dialogue",
+      glossary: 词表,
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      structureApi,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    env.voice.final("实时")
+    await 自然收尾(env)
+    await 等到(() => 取语音会话(路径)?.rawStatus === "ready", 3000)
+
+    expect(校对.requests).toHaveLength(2)
+    for (const 请求 of 校对.requests) expect(请求.glossary).toEqual(词表)
+    expect(env.controller.generateRecord().ok).toBe(true)
+    await 冲刷微任务()
+    expect(记录请求们).toHaveLength(1)
+    expect(记录请求们[0]?.glossary).toEqual(词表)
+  })
+
+  test("[FR-028] glossary 缺省或空数组时不发送 glossary 键（proofread/paragraph/record 不变）", async () => {
+    for (const 词表输入 of [undefined, [] as readonly string[]] as const) {
+      清空全部语音草稿()
+      const 校对请求们: ProofreadRequest[] = []
+      const 段落请求们: ParagraphRequest[] = []
+      const 口述 = 建环境({
+        ...(词表输入 === undefined ? {} : { glossary: 词表输入 }),
+        proofreadApi: {
+          async proofread(input) {
+            校对请求们.push(input)
+            return { kind: "ok", text: input.text, corrected: false }
+          },
+        },
+        currentModel: () => 测试模型,
+        structureApi: {
+          async paragraph(input) {
+            段落请求们.push(input)
+            return { kind: "failed" }
+          },
+          async record() {
+            return { kind: "failed" }
+          },
+        },
+      })
+      开始录音(口述)
+      口述.voice.final("原识别")
+      await 自然收尾(口述)
+      await 等到(() => 段落请求们.length === 1, 3000)
+      expect(校对请求们).toHaveLength(1)
+      expect("glossary" in 校对请求们[0]!).toBe(false)
+      expect("glossary" in 段落请求们[0]!).toBe(false)
+
+      清空全部语音草稿()
+      const 段们 = 造交替段(["甲话", "乙话"])
+      const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+      const 多校对请求们: ProofreadRequest[] = []
+      const 记录请求们: RecordRequest[] = []
+      const 多 = 建环境({
+        mode: "dialogue",
+        ...(词表输入 === undefined ? {} : { glossary: 词表输入 }),
+        diarizationApi: 分离.api,
+        proofreadApi: {
+          async proofread(input) {
+            多校对请求们.push(input)
+            return { kind: "ok", text: input.text, corrected: false }
+          },
+        },
+        currentModel: () => 测试模型,
+        structureApi: {
+          async paragraph() {
+            return { kind: "failed" }
+          },
+          async record(input) {
+            记录请求们.push(input)
+            return { kind: "ok", status: "ok", blocks: 对话整理块们 }
+          },
+        },
+        onSessionChange: () => {},
+      })
+      开始录音(多)
+      多.voice.final("实时")
+      await 自然收尾(多)
+      await 等到(() => 取语音会话(路径)?.rawStatus === "ready", 3000)
+      expect(多校对请求们).toHaveLength(2)
+      for (const 请求 of 多校对请求们) expect("glossary" in 请求).toBe(false)
+      expect(多.controller.generateRecord().ok).toBe(true)
+      await 冲刷微任务()
+      expect(记录请求们).toHaveLength(1)
+      expect("glossary" in 记录请求们[0]!).toBe(false)
+    }
+  })
+})
 
 describe("[FR-021][FR-022][FR-024][FR-025][FR-026][FR-029] T017 长时/生命周期/隐私与降级集成", () => {
   test("[FR-022][FR-026] 2 小时连续录音段级夹具（1440×5s）：一次分离、逐轮校对、无整场重跑/音频/无界增长，数组线性有界", async () => {

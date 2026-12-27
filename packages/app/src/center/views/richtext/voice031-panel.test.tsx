@@ -397,6 +397,7 @@ interface 自建面板选项 {
   applyInsert?: (text: string) => boolean
   split?: () => boolean | undefined
   paneVisible?: () => boolean | undefined
+  glossary?: readonly string[]
 }
 
 /** 不注入 controller：让 DocumentVoice 自建控制器，验证生产接线（diarizationApi 等）确实透传。 */
@@ -424,6 +425,7 @@ function 挂自建面板(选项: 自建面板选项 = {}) {
         applyInsert={选项.applyInsert ?? (() => true)}
         diarizationApi={选项.diarizationApi}
         structureApi={选项.structureApi}
+        glossary={选项.glossary}
         split={选项.split?.()}
         paneVisible={选项.paneVisible?.()}
       />
@@ -895,6 +897,43 @@ describe("[FR-005][FR-006][FR-007][FR-008][FR-021][FR-025] 单人口述段落排
     expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
     expect(有槽(宿主, "voice-proofread-status")).toBe(false)
     expect((宿主.textContent ?? "").includes(中文词典["voice.document.paragraphProcessing"])).toBe(false)
+  })
+
+  test("[FR-028] DocumentVoice glossary 透传到控制器校对请求；缺省不发送 glossary 键", async () => {
+    await 准备中文()
+    for (const 场景 of [
+      { glossary: ["张三", "湖州市公安局"] as readonly string[], 发送: true },
+      { glossary: undefined, 发送: false },
+    ] as const) {
+      清空全部语音草稿()
+      const 请求们: ProofreadRequest[] = []
+      const 面板 = 挂自建面板({
+        ...(场景.glossary === undefined ? {} : { glossary: 场景.glossary }),
+        proofreadApi: {
+          async proofread(input) {
+            请求们.push(input)
+            return { kind: "failed" as const }
+          },
+        },
+        currentModel: () => 测试模型,
+      })
+      取按钮(面板.宿主, "document-voice-entry").click()
+      await 歇两拍()
+      const 底层 = 面板.voice()
+      expect(底层 !== undefined).toBe(true)
+      底层!.enterPhase("recording")
+      底层!.final("你好")
+      取按钮(面板.宿主, "document-voice-mic").click()
+      await 歇两拍()
+      底层!.enterPhase("idle")
+      await 等微任务()
+
+      expect(请求们).toHaveLength(1)
+      expect("glossary" in 请求们[0]!).toBe(场景.发送)
+      if (场景.发送) expect(请求们[0]?.glossary).toEqual(["张三", "湖州市公安局"])
+      面板.卸载()
+      await 歇两拍()
+    }
   })
 
   test("[FR-026] 单人口述段落排版流程不写本地存储、不发网络请求", async () => {

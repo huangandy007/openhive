@@ -152,6 +152,7 @@ function 建假控制器(选项: { 插入结果?: boolean } = {}): 假控制器 
       const phase = 状态().phase
       if (phase === "idle" || phase === "error") 写状态({ phase: "recording" })
       else if (phase === "recording") 写状态({ phase: "finalizing" })
+      return { ok: true }
     },
     cancelRecording() {
       calls.cancelRecording++

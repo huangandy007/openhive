@@ -180,6 +180,8 @@ interface 语音接入 {
   readonly proofreadApi: ProofreadApi
   readonly currentModel: () => VoiceModelRef | undefined
   readonly coordinator: VoiceCaptureCoordinator
+  /** 031 I1 后续 / FR-028：显式专名词表，透传文档语音控制器。 */
+  readonly glossary?: readonly string[]
 }
 
 /**
@@ -513,6 +515,7 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
               proofreadApi={语音.proofreadApi}
               currentModel={语音.currentModel}
               coordinator={语音.coordinator}
+              glossary={语音.glossary}
               split={栏可见性?.split()}
               paneVisible={栏可见性?.visible()}
               applyInsert={插入语音文本}
@@ -592,6 +595,8 @@ export interface RichtextVoiceOptions {
   proofreadApi?: ProofreadApi
   currentModel?: () => VoiceModelRef | undefined
   coordinator?: VoiceCaptureCoordinator
+  /** 031 I1 后续 / FR-028：显式专名词表（人名/地名/单位名等）；缺省/空数组不发送。 */
+  glossary?: readonly string[]
 }
 
 /**
@@ -607,6 +612,7 @@ export function 创建RichtextView(voice?: RichtextVoiceOptions): ViewComponent 
     proofreadApi: voice?.proofreadApi ?? createProofreadApi(),
     currentModel: voice?.currentModel ?? currentVoiceModel,
     coordinator: voice?.coordinator ?? voiceCaptureCoordinator,
+    ...(voice?.glossary === undefined ? {} : { glossary: voice.glossary }),
   }
   return (props) => 图文视图(props, 接入)
 }

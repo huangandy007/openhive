@@ -225,6 +225,12 @@ export interface 文档语音控制器依赖 {
   configuredSpeakers?: number
   /** 031 可选：会话草稿变化回调（T011/T013 视图/面板消费）。 */
   onSessionChange?: (session: VoiceSessionDraft | undefined) => void
+  /**
+   * 031 I1 后续 / FR-028：显式专名词表（人名/地名/单位名等，确定性保护路径）。
+   * 非空时透传给校对/段落/整理请求的 `glossary`；缺省或空数组不发送该键，
+   * 内核仍会合并环境词表 `OPENHIVE_VOICE_GLOSSARY`。
+   */
+  glossary?: readonly string[]
 }
 
 export interface 文档语音控制器 {
@@ -394,6 +400,15 @@ function 失败会话草稿(
   }
 }
 
+/** 031 FR-028：规范显式专名词表；未提供/全空白视为未配置（不发送 glossary 键）。 */
+function 归一专名词表(词表: readonly string[] | undefined): readonly string[] | undefined {
+  if (词表 === undefined) return undefined
+  const 清洗 = 词表
+    .map((项) => (typeof 项 === "string" ? 项.trim() : ""))
+    .filter((项) => 项 !== "")
+  return 清洗.length > 0 ? 清洗 : undefined
+}
+
 /**
  * 031 FR-007 / data-model §5.4：段落结果只允许在原校对文本上插入 `\n`。
  * 跳过结果中多出的换行后，其余字符必须与原文逐字一致（含原文换行，不得删除/改写）。
@@ -425,6 +440,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   const store = deps.store ?? 默认草稿存储
   const { path, ownerId, coordinator } = deps
   const draftView = deps.draftView
+  const 专名词表 = 归一专名词表(deps.glossary)
 
   const [状态, 写状态] = createSignal<VoiceState>({ phase: "idle" })
   const [预览, 写预览] = createSignal({ stable: "", volatile: "" })
@@ -696,7 +712,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
    * 031 T015/T020：构造 `/record` 请求。mode 取会话模式（dialogue/interrogation）；
    * 展示名取 `roleLabel ?? label`、`role`/`roleLabel` 仅在存在时透传（对话匿名标签可省略）；
    * 轮次文本取 `correctedText ?? text`（T007 只转发 `text`）；空白/沉默轮次不送后端（避免伪造/400）。
-   * `glossary` 不在此处附（后端仍合并环境词表 `OPENHIVE_VOICE_GLOSSARY`）。
+   * 显式 `glossary` 非空时透传（后端仍合并环境词表 `OPENHIVE_VOICE_GLOSSARY`）。
    */
   function 构造整理请求(会话: VoiceSessionDraft, 模型: VoiceModelRef): RecordRequest | undefined {
     const 轮次们 = 会话.turns
@@ -723,6 +739,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       turns: 轮次们,
       providerID: 模型.providerID,
       modelID: 模型.modelID,
+      ...(专名词表 === undefined ? {} : { glossary: 专名词表 }),
     }
   }
 
@@ -1225,6 +1242,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
             text: 段.source,
             providerID: 模型.providerID,
             modelID: 模型.modelID,
+            ...(专名词表 === undefined ? {} : { glossary: 专名词表 }),
           })
         } catch {
           结果 = { kind: "failed" }
@@ -1367,6 +1385,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
             ...(段.contextAfter.trim() === "" ? {} : { contextAfter: 段.contextAfter }),
             providerID: 模型.providerID,
             modelID: 模型.modelID,
+            ...(专名词表 === undefined ? {} : { glossary: 专名词表 }),
           })
         } catch {
           结果 = { kind: "failed" }
@@ -1447,6 +1466,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
         text: 文本,
         providerID: 模型.providerID,
         modelID: 模型.modelID,
+        ...(专名词表 === undefined ? {} : { glossary: 专名词表 }),
       })
     } catch {
       结果 = { kind: "failed" }
@@ -1501,6 +1521,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
           : { contextAfter: 上下文.contextAfter }),
         providerID: 模型.providerID,
         modelID: 模型.modelID,
+        ...(专名词表 === undefined ? {} : { glossary: 专名词表 }),
       })
     } catch {
       return { kind: "failed" }
