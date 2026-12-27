@@ -16,10 +16,19 @@ import { useCenterTabs } from "@/center/tab-context"
 import { type ContentTab } from "@/center/tab-store"
 import { 取草稿, 开始编辑 } from "@/center/views/richtext/draft-store"
 import {
+  取会话代次,
+  取语音会话,
+  取语音模式,
+  取语音段落状态,
   取语音草稿,
   清空全部语音草稿,
+  推进会话代次,
+  设语音会话,
+  设语音模式,
+  设语音段落状态,
   设语音草稿校对,
   设语音草稿文本,
+  type VoiceSessionDraft,
 } from "@/center/views/richtext/voice-draft-store"
 import { currentVoiceModel, registerVoiceModelSource, 清空语音模型来源 } from "@/voice/model-source"
 import { currentProject, setCurrentProject } from "@/project/current-project"
@@ -465,6 +474,77 @@ describe("中栏 tab 与左栏模块切换的联动（FR-006）", () => {
     await 冲一遍()
 
     expect(取语音草稿("卷宗/纪要.md")).toBeUndefined()
+  })
+
+  test("[FR-021][FR-026] 换项目清空 031 语音新状态：mode/session/paragraph 与会话代次一起清理", async () => {
+    setCurrentProject(undefined)
+    mount(() => (
+      <WorkspaceEntry>
+        <OpenTabs tabs={[专案]} />
+      </WorkspaceEntry>
+    ))
+    await 冲一遍()
+
+    const 语音会话: VoiceSessionDraft = {
+      mode: "interrogation",
+      segments: [{ id: "seg-1", startMs: 0, endMs: 1000, text: "你好" }],
+      speakers: [{ id: "s1", label: "说话人1" }],
+      turns: [{ id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "你好" }],
+      silences: [],
+      rawStatus: "ready",
+    }
+    设语音模式("卷宗/审讯.md", "interrogation")
+    设语音草稿文本("卷宗/审讯.md", "实时转写")
+    设语音会话("卷宗/审讯.md", 语音会话)
+    设语音段落状态("卷宗/口述.md", { status: "processing" })
+    设语音模式("卷宗/纯模式.md", "dialogue")
+    const 旧代次 = 推进会话代次("卷宗/审讯.md")
+    expect(取语音模式("卷宗/审讯.md")).toBe("interrogation")
+    expect(取语音会话("卷宗/审讯.md")).toEqual(语音会话)
+    expect(取语音段落状态("卷宗/口述.md")).toEqual({ status: "processing" })
+
+    setCurrentProject({ id: "p2", name: "另一个案子" })
+    await 冲一遍()
+
+    expect(取语音草稿("卷宗/审讯.md")).toBeUndefined()
+    expect(取语音会话("卷宗/审讯.md")).toBeUndefined()
+    expect(取语音模式("卷宗/审讯.md")).toBe("dictation")
+    expect(取语音段落状态("卷宗/口述.md")).toBeUndefined()
+    expect(取语音模式("卷宗/纯模式.md")).toBe("dictation")
+    expect(取会话代次("卷宗/审讯.md")).toBe(0)
+    expect(旧代次).toBeGreaterThan(0)
+  })
+
+  test("[FR-021][FR-026] 工作区卸载也清空 031 语音新状态：mode/session/paragraph 不留到下一个会话", async () => {
+    setCurrentProject(undefined)
+    const 已挂数 = 挂过的.length
+    mount(() => (
+      <WorkspaceEntry>
+        <OpenTabs tabs={[专案]} />
+      </WorkspaceEntry>
+    ))
+    await 冲一遍()
+
+    const 语音会话: VoiceSessionDraft = {
+      mode: "dialogue",
+      segments: [{ id: "seg-1", startMs: 0, endMs: 1000, text: "你好" }],
+      speakers: [{ id: "s1", label: "说话人1" }],
+      turns: [{ id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "你好" }],
+      silences: [],
+      rawStatus: "ready",
+    }
+    设语音模式("卷宗/对话.md", "dialogue")
+    设语音草稿文本("卷宗/对话.md", "登出前会话")
+    设语音会话("卷宗/对话.md", 语音会话)
+    设语音段落状态("卷宗/口述.md", { status: "done" })
+
+    挂过的.splice(已挂数).forEach((卸载) => 卸载())
+    await 冲一遍()
+
+    expect(取语音草稿("卷宗/对话.md")).toBeUndefined()
+    expect(取语音会话("卷宗/对话.md")).toBeUndefined()
+    expect(取语音模式("卷宗/对话.md")).toBe("dictation")
+    expect(取语音段落状态("卷宗/口述.md")).toBeUndefined()
   })
 
   test("换项目清空语音模型来源：旧项目选中的模型不带到新项目校对", async () => {

@@ -1,27 +1,32 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
 import { toaster } from "@opencode-ai/ui/toast"
-import type { JSX } from "solid-js"
+import { createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { LanguageProvider, loadLocaleDict } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { createVoiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
+import type { DiarizationApi, DiarizationOutcome } from "@/voice/diarization-api"
 import type { VoiceModelRef } from "@/voice/model-source"
-import type { ProofreadApi } from "@/voice/proofread-api"
+import type { ProofreadApi, ProofreadRequest } from "@/voice/proofread-api"
 import type { ParagraphOutcome, ParagraphRequest, StructureApi } from "@/voice/structure-api"
 import type { VoicePhase, VoiceState } from "@/voice/types"
 import { VoiceButton } from "@/voice/voice-button"
 import { 创建文档语音控制器, type 文档语音控制器 } from "./voice-draft-controller"
 import {
+  取语音会话,
   取语音模式,
   取语音段落状态,
   取语音草稿,
   清空全部语音草稿,
+  设语音会话,
+  设语音模式,
   设语音草稿校对,
   设语音草稿文本,
   type VoiceMode,
 } from "./voice-draft-store"
+import type { VoiceSegmentRecord, VoiceSessionDraft } from "./voice-session-types"
 import { 重置语音面板偏好仅测试 } from "./voice-panel-prefs"
 import { DocumentVoice, type DocumentVoiceProps } from "./voice-panel"
 
@@ -309,6 +314,139 @@ function 挂存储探针(存储: Storage) {
       定义("clear", 原清)
     },
   }
+}
+
+async function 等到(条件: () => boolean, 超时毫秒 = 1500) {
+  const 截止 = Date.now() + 超时毫秒
+  while (!条件()) {
+    if (Date.now() > 截止) throw new Error("等待条件超时")
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+/** IndexedDB 写入探针（happy-dom 默认没有 indexedDB，装上假实现并自检，避免假绿）。 */
+function 挂IndexedDB探针() {
+  const 调用: string[] = []
+  const 假 = {
+    open(name: string) {
+      调用.push(`open:${name}`)
+      return {}
+    },
+    deleteDatabase(name: string) {
+      调用.push(`delete:${name}`)
+      return {}
+    },
+    databases() {
+      调用.push("databases")
+      return Promise.resolve([])
+    },
+  }
+  const 原 = Object.getOwnPropertyDescriptor(globalThis, "indexedDB")
+  Object.defineProperty(globalThis, "indexedDB", { value: 假, configurable: true, writable: true })
+  return {
+    调用,
+    还原() {
+      if (原 === undefined) delete (globalThis as { indexedDB?: unknown }).indexedDB
+      else Object.defineProperty(globalThis, "indexedDB", 原)
+    },
+  }
+}
+
+interface 假面板分离接口 {
+  api: DiarizationApi
+  calls: string[]
+  resolve(index: number, outcome: DiarizationOutcome): void
+  reject(index: number, reason?: unknown): void
+}
+
+function 建可控面板分离接口(): 假面板分离接口 {
+  const calls: string[] = []
+  const 待决: Array<{
+    resolve: (outcome: DiarizationOutcome) => void
+    reject: (reason: unknown) => void
+  }> = []
+  return {
+    calls,
+    api: {
+      session(sessionId) {
+        calls.push(sessionId)
+        return new Promise<DiarizationOutcome>((resolve, reject) => {
+          待决.push({ resolve, reject })
+        })
+      },
+    },
+    resolve(index, outcome) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决分离请求`)
+      项.resolve(outcome)
+    },
+    reject(index, reason = new Error("diarization boom")) {
+      const 项 = 待决[index]
+      if (!项) throw new Error(`没有第 ${index} 个待决分离请求`)
+      项.reject(reason)
+    },
+  }
+}
+
+interface 自建面板选项 {
+  path?: () => string
+  diarizationApi?: DiarizationApi
+  structureApi?: StructureApi
+  proofreadApi?: ProofreadApi
+  currentModel?: () => VoiceModelRef | undefined
+  applyInsert?: (text: string) => boolean
+  split?: () => boolean | undefined
+  paneVisible?: () => boolean | undefined
+}
+
+/** 不注入 controller：让 DocumentVoice 自建控制器，验证生产接线（diarizationApi 等）确实透传。 */
+function 挂自建面板(选项: 自建面板选项 = {}) {
+  let voice: 假底层语音 | undefined
+  const coordinator = createVoiceCaptureCoordinator()
+  const 当前路径 = () => (选项.path ? 选项.path() : 路径)
+  const { 宿主, 卸载 } = 挂到(
+    () => (
+      <DocumentVoice
+        path={当前路径()}
+        coordinator={coordinator}
+        createVoiceController={(deps) => {
+          voice = 建假底层语音(deps)
+          return voice
+        }}
+        proofreadApi={
+          选项.proofreadApi ?? {
+            async proofread() {
+              return { kind: "failed" as const }
+            },
+          }
+        }
+        currentModel={选项.currentModel ?? (() => undefined)}
+        applyInsert={选项.applyInsert ?? (() => true)}
+        diarizationApi={选项.diarizationApi}
+        structureApi={选项.structureApi}
+        split={选项.split?.()}
+        paneVisible={选项.paneVisible?.()}
+      />
+    ),
+    "zh",
+  )
+  return { 宿主, 卸载, voice: () => voice, coordinator }
+}
+
+const 面板会话取消提示 = "处理已取消，已保留原始转写"
+
+const 对话两段: VoiceSegmentRecord[] = [
+  { id: "seg-1", startMs: 0, endMs: 30000, text: "甲话", embedding: [1, 0, 0, 0] },
+  { id: "seg-2", startMs: 30000, endMs: 60000, text: "乙话", embedding: [0, 1, 0, 0] },
+]
+
+const 面板会话夹具: VoiceSessionDraft = {
+  mode: "interrogation",
+  segments: [{ id: "seg-1", startMs: 0, endMs: 1000, text: "你好" }],
+  speakers: [{ id: "s1", label: "说话人1" }],
+  turns: [{ id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "你好" }],
+  silences: [],
+  rawStatus: "ready",
 }
 
 describe("[FR-001] 文档语音模式选择与默认值", () => {
@@ -878,3 +1016,306 @@ describe("[FR-026] 无存储/网络副作用", () => {
     }
   })
 })
+
+describe("[FR-021][FR-022][FR-024][FR-026] T017 长时/生命周期/隐私与降级集成（面板）", () => {
+  test("[FR-021][FR-024][FR-026] DocumentVoice 自建控制器透传 diarizationApi：双人自然收尾与插入全流程，无存储/IndexedDB/额外网络，仅插入写正文", async () => {
+    await 准备中文()
+    localStorage.clear()
+    sessionStorage.clear()
+    const 本地 = 挂存储探针(localStorage)
+    const 会话存储 = 挂存储探针(sessionStorage)
+    const idb = 挂IndexedDB探针()
+    const 原fetch = globalThis.fetch
+    let fetchCalls = 0
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针替身
+    globalThis.fetch = (async () => {
+      fetchCalls++
+      throw new Error("双人完整流程不应发起额外网络请求")
+    }) as unknown as typeof fetch
+
+    try {
+      设语音模式(路径, "dialogue")
+      const 分离calls: string[] = []
+      const 分离接口: DiarizationApi = {
+        async session(sessionId) {
+          分离calls.push(sessionId)
+          return { kind: "ok", sessionId, segments: 对话两段 }
+        },
+      }
+      const 校对请求: ProofreadRequest[] = []
+      const 校对接口: ProofreadApi = {
+        async proofread(input) {
+          校对请求.push(input)
+          return { kind: "ok", text: `校：${input.text}`, corrected: true }
+        },
+      }
+      const 插入记录: string[] = []
+      const 面板 = 挂自建面板({
+        diarizationApi: 分离接口,
+        proofreadApi: 校对接口,
+        currentModel: () => 测试模型,
+        applyInsert: (text) => {
+          插入记录.push(text)
+          return true
+        },
+      })
+
+      取按钮(面板.宿主, "document-voice-entry").click()
+      await 歇两拍()
+      const 底层 = 面板.voice()
+      expect(底层 !== undefined).toBe(true)
+      const 会话ID = 底层!.deps.diarizationSessionId?.()
+      expect(typeof 会话ID).toBe("string")
+      expect((会话ID ?? "").trim().length).toBeGreaterThan(0)
+      底层!.enterPhase("recording")
+      await 歇两拍()
+      expect(底层!.deps.diarizationSessionId?.()).toBe(会话ID!)
+      底层!.final("实时转写")
+      await 歇两拍()
+
+      // 录音中：只追加实时文本；不查询分离、不校对、不写存储/IndexedDB/网络、不写正文。
+      expect(分离calls).toEqual([])
+      expect(校对请求).toEqual([])
+      expect(插入记录).toEqual([])
+      expect(取语音草稿(路径)?.text).toBe("实时转写")
+
+      取按钮(面板.宿主, "document-voice-mic").click()
+      await 歇两拍()
+      底层!.enterPhase("idle")
+      await 等到(() => 取语音会话(路径)?.rawStatus === "ready")
+
+      expect(分离calls).toEqual([会话ID!])
+      expect(校对请求).toHaveLength(2)
+      for (const 请求 of 校对请求) {
+        expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+      }
+      const 会话 = 取语音会话(路径)!
+      expect(会话.mode).toBe("dialogue")
+      expect(会话.speakers.map((人) => 人.label)).toEqual(["说话人1", "说话人2"])
+      expect(会话.turns.map((轮) => 轮.speakerId)).toEqual(["s1", "s2"])
+      expect(会话.turns.map((轮) => 轮.correctedText)).toEqual(["校：甲话", "校：乙话"])
+      expect(取语音段落状态(路径)).toBe(undefined)
+      expect(会话.recordStatus).toBe(undefined)
+      expect(有槽(面板.宿主, "document-voice-raw-view")).toBe(true)
+
+      // 就绪后仍未插入：不写正文、不触碰存储/IndexedDB、无额外网络。
+      expect(插入记录).toEqual([])
+      expect(取语音草稿(路径)?.text).toBe("实时转写")
+      expect(本地.写.mock.calls).toEqual([])
+      expect(本地.删.mock.calls).toEqual([])
+      expect(本地.清.mock.calls).toEqual([])
+      expect(会话存储.写.mock.calls).toEqual([])
+      expect(会话存储.删.mock.calls).toEqual([])
+      expect(会话存储.清.mock.calls).toEqual([])
+      expect(idb.调用).toEqual([])
+      expect(fetchCalls).toBe(0)
+      expect(localStorage.length).toBe(0)
+      expect(sessionStorage.length).toBe(0)
+
+      // 只有用户点插入，才进入正文写入。
+      const 插原始 = 取按钮(面板.宿主, "document-voice-insert-raw")
+      expect(插原始.disabled).toBe(false)
+      插原始.click()
+      await 歇两拍()
+
+      expect(插入记录).toHaveLength(1)
+      expect(插入记录[0]).toContain("校：甲话")
+      expect(插入记录[0]).toContain("校：乙话")
+      expect(取语音草稿(路径)).toBe(undefined)
+      expect(取语音会话(路径)).toBe(undefined)
+      expect(取语音模式(路径)).toBe("dictation")
+      expect(本地.写.mock.calls).toEqual([])
+      expect(会话存储.写.mock.calls).toEqual([])
+      expect(idb.调用).toEqual([])
+      expect(fetchCalls).toBe(0)
+
+      // 探针自检，避免假绿。
+      localStorage.setItem("probe", "1")
+      sessionStorage.setItem("probe", "1")
+      expect(本地.写.mock.calls.length).toBe(1)
+      expect(会话存储.写.mock.calls.length).toBe(1)
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针自检
+      ;(globalThis.indexedDB as unknown as { open: (name: string) => unknown }).open("probe")
+      expect(idb.调用).toEqual(["open:probe"])
+      await globalThis.fetch("/probe").catch(() => {})
+      expect(fetchCalls).toBe(1)
+    } finally {
+      idb.还原()
+      本地.还原()
+      会话存储.还原()
+      globalThis.fetch = 原fetch
+      localStorage.clear()
+      sessionStorage.clear()
+    }
+  })
+
+  test("[FR-021][FR-024][FR-025] 分屏切换/栏隐藏/切文档/卸载均取消在途分离，迟到回包不写回新状态", async () => {
+    await 准备中文()
+    const 动作们 = ["split", "hide", "path", "unmount"] as const
+    for (const 动作 of 动作们) {
+      清空全部语音草稿()
+      const 初始路径 = `/p/031-t017-${动作}-a.md`
+      const 目标路径 = `/p/031-t017-${动作}-b.md`
+      const 分离 = 建可控面板分离接口()
+      const 校对请求: ProofreadRequest[] = []
+      const 校对接口: ProofreadApi = {
+        async proofread(input) {
+          校对请求.push(input)
+          return { kind: "ok", text: input.text, corrected: false }
+        },
+      }
+      const [路径信号, 设路径] = createSignal(初始路径)
+      const [分屏, 设分屏] = createSignal(false)
+      const [隐藏, 设隐藏] = createSignal(false)
+      设语音模式(初始路径, "dialogue")
+      const 面板 = 挂自建面板({
+        path: () => 路径信号(),
+        diarizationApi: 分离.api,
+        proofreadApi: 校对接口,
+        currentModel: () => 测试模型,
+        split: () => 分屏(),
+        paneVisible: () => !隐藏(),
+      })
+
+      取按钮(面板.宿主, "document-voice-entry").click()
+      await 歇两拍()
+      const 底层 = 面板.voice()
+      expect(底层 !== undefined, 动作).toBe(true)
+      底层!.enterPhase("recording")
+      await 歇两拍()
+      底层!.final("保留文本")
+      await 歇两拍()
+      取按钮(面板.宿主, "document-voice-mic").click()
+      await 歇两拍()
+      底层!.enterPhase("idle")
+      await 等到(() => 取语音会话(初始路径)?.rawStatus === "separating")
+      expect(分离.calls, 动作).toHaveLength(1)
+
+      if (动作 === "split") 设分屏(true)
+      else if (动作 === "hide") 设隐藏(true)
+      else if (动作 === "path") 设路径(目标路径)
+      else 面板.卸载()
+
+      await 等到(() => 取语音会话(初始路径)?.rawStatus === "failed")
+      const 收口 = 取语音会话(初始路径)!
+      expect(收口.rawError, 动作).toBe(面板会话取消提示)
+      expect(收口.segments, 动作).toEqual([])
+      expect(收口.speakers, 动作).toEqual([])
+      expect(收口.turns, 动作).toEqual([])
+      expect(收口.silences, 动作).toEqual([])
+      expect(取语音草稿(初始路径)?.text, 动作).toBe("保留文本")
+      expect(取语音会话(目标路径), 动作).toBe(undefined)
+
+      分离.resolve(0, { kind: "ok", sessionId: 分离.calls[0], segments: 对话两段 })
+      await 等微任务()
+
+      expect(校对请求, 动作).toEqual([])
+      expect(取语音会话(初始路径), 动作).toEqual(收口)
+      expect(取语音草稿(初始路径)?.text, 动作).toBe("保留文本")
+      expect(取语音会话(目标路径), 动作).toBe(undefined)
+      if (动作 === "path") expect(取语音模式(目标路径), 动作).toBe("dictation")
+      if (动作 !== "unmount") 面板.卸载()
+    }
+  })
+
+  test("[FR-003][FR-021][FR-023][FR-029] 双人录音只读守卫与模式切换草稿保护集成：人工输入不覆盖实时转写、模式不丢草稿；单人口述仍可编辑", async () => {
+    await 准备中文()
+    设语音模式(路径, "dialogue")
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+    await 展开面板(宿主, env)
+
+    取按钮(宿主, "document-voice-mic").click()
+    await 歇两拍()
+    env.voice()!.enterPhase("recording")
+    await 歇两拍()
+    env.voice()!.final("实时转写")
+    await 歇两拍()
+
+    const 框 = 取语音框(宿主)
+    expect(框.readOnly).toBe(true)
+    框.value = "人工篡改"
+    框.dispatchEvent(new Event("input", { bubbles: true }))
+    await 歇两拍()
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+
+    // 录音中绕过 disabled 切模式：拒绝且不丢实时转写、不改模式。
+    点(取模式按钮(宿主, "dictation"))
+    await 歇两拍()
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+    expect(取模式按钮(宿主, "dictation").disabled).toBe(true)
+
+    // 停止后解除只读；实时文本与会话保留。
+    取按钮(宿主, "document-voice-mic").click()
+    await 歇两拍()
+    env.voice()!.enterPhase("idle")
+    await 等微任务()
+    expect(取语音框(宿主).readOnly).toBe(false)
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+    expect(取语音模式(路径)).toBe("dialogue")
+
+    // 有未插入草稿（文本+会话）时切换被拒，会话/文本不变并显示提示。
+    点(取模式按钮(宿主, "dictation"))
+    await 歇两拍()
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+    expect(取语音会话(路径)?.mode).toBe("dialogue")
+    expect(取槽(宿主, "document-voice-mode-hint").textContent).toBe(
+      中文词典["voice.document.modeSwitchBlocked"],
+    )
+
+    // 清空后可切回单人口述；单人口述录音中仍可编辑（030 行为不回归）。
+    取按钮(宿主, "document-voice-clear").click()
+    await 歇两拍()
+    expect(取语音模式(路径)).toBe("dictation")
+    取按钮(宿主, "document-voice-mic").click()
+    await 歇两拍()
+    env.voice()!.enterPhase("recording")
+    await 歇两拍()
+    const 口述框 = 取语音框(宿主)
+    expect(口述框.readOnly).toBe(false)
+    env.voice()!.final("口述")
+    await 歇两拍()
+    口述框.value = "口述人工改"
+    口述框.dispatchEvent(new Event("input", { bubbles: true }))
+    await 歇两拍()
+    expect(取语音草稿(路径)?.text).toBe("口述人工改")
+    env.controller.cancelRecording()
+    await 歇两拍()
+  })
+
+  test("[FR-003][FR-021] 已有多模式会话+文本草稿时面板切换模式被拒：会话/文本均保留，清空后才可切换", async () => {
+    await 准备中文()
+    设语音模式(路径, "interrogation")
+    设语音会话(路径, 面板会话夹具)
+    设语音草稿文本(路径, "实时转写")
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+    await 展开面板(宿主, env)
+
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+    点(取模式按钮(宿主, "dictation"))
+    await 歇两拍()
+
+    expect(取语音模式(路径)).toBe("interrogation")
+    expect(取语音按钮模式(宿主, "interrogation")).toBe("true")
+    expect(取语音会话(路径)).toEqual(面板会话夹具)
+    expect(取语音草稿(路径)?.text).toBe("实时转写")
+    expect(取槽(宿主, "document-voice-mode-hint").textContent).toBe(
+      中文词典["voice.document.modeSwitchBlocked"],
+    )
+    expect(有槽(宿主, "document-voice-raw-view")).toBe(true)
+
+    取按钮(宿主, "document-voice-clear").click()
+    await 歇两拍()
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(宿主.querySelector("[data-slot='document-voice-mode-hint']") === null).toBe(true)
+  })
+})
+
+function 取语音按钮模式(宿主: HTMLElement, 模式: VoiceMode): string | null {
+  return 取模式按钮(宿主, 模式).getAttribute("aria-pressed")
+}

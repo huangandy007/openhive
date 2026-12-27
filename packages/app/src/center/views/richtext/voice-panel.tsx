@@ -5,6 +5,7 @@ import { showToast } from "@/utils/toast"
 import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
 import { currentVoiceModel, type VoiceModelRef } from "@/voice/model-source"
+import { createDiarizationApi, type DiarizationApi } from "@/voice/diarization-api"
 import { createProofreadApi, type ProofreadApi } from "@/voice/proofread-api"
 import { createStructureApi, type StructureApi } from "@/voice/structure-api"
 import type { VoiceRuntimeDeps } from "@/voice/support"
@@ -76,6 +77,8 @@ export interface DocumentVoiceProps {
   proofreadApi?: ProofreadApi
   /** 031：段落排版/整理客户端（测试注入；默认 `createStructureApi()`）。 */
   structureApi?: StructureApi
+  /** 031：说话人分离会话查询客户端（测试注入；默认 `createDiarizationApi()`）。 */
+  diarizationApi?: DiarizationApi
   currentModel?: () => VoiceModelRef | undefined
   coordinator?: VoiceCaptureCoordinator
   /** 转发给控制器 `applyInsert`（T010/T014 接正文插入）。 */
@@ -216,6 +219,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
       createVoiceController: props.createVoiceController,
       proofreadApi: props.proofreadApi ?? createProofreadApi(),
       structureApi: props.structureApi ?? createStructureApi(),
+      diarizationApi: props.diarizationApi ?? createDiarizationApi(),
       currentModel: props.currentModel ?? currentVoiceModel,
       toast: (key) => showToast(language.t(key as Parameters<typeof language.t>[0])),
       applyInsert: (text) => (props.applyInsert ? props.applyInsert(text) : false),

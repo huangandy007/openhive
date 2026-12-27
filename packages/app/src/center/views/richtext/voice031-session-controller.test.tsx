@@ -19,6 +19,7 @@ import {
   取语音模式,
   取语音草稿,
   清空全部语音草稿,
+  清空语音草稿,
   设语音会话,
   设语音段落状态,
   设语音草稿文本,
@@ -136,6 +137,7 @@ function 建假协调器(): 假协调器 {
 
 interface 建环境选项 {
   mode?: VoiceMode
+  path?: string
   sessionId?: () => string | undefined
   proofreadApi?: ProofreadApi
   currentModel?: () => VoiceModelRef | undefined
@@ -164,8 +166,9 @@ function 建环境(选项: 建环境选项 = {}) {
     return voice
   }
 
+  const 测试路径 = 选项.path ?? 路径
   const deps: 文档语音控制器依赖 = {
-    path: 路径,
+    path: 测试路径,
     ownerId: 所有者,
     coordinator: 协调器.coordinator,
     createVoiceController,
@@ -294,6 +297,65 @@ function 建假段落接口(): 假段落接口 {
 
 async function 冲刷微任务() {
   for (let i = 0; i < 80; i++) await Promise.resolve()
+}
+
+async function 等到(条件: () => boolean, 超时毫秒 = 3000) {
+  const 截止 = Date.now() + 超时毫秒
+  while (!条件()) {
+    if (Date.now() > 截止) throw new Error("等待条件超时")
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
+/** IndexedDB 写入探针（happy-dom 默认没有 indexedDB，装上假实现并自检，避免假绿）。 */
+function 挂IndexedDB探针() {
+  const 调用: string[] = []
+  const 假 = {
+    open(name: string) {
+      调用.push(`open:${name}`)
+      return {}
+    },
+    deleteDatabase(name: string) {
+      调用.push(`delete:${name}`)
+      return {}
+    },
+    databases() {
+      调用.push("databases")
+      return Promise.resolve([])
+    },
+  }
+  const 原 = Object.getOwnPropertyDescriptor(globalThis, "indexedDB")
+  Object.defineProperty(globalThis, "indexedDB", { value: 假, configurable: true, writable: true })
+  return {
+    调用,
+    还原() {
+      if (原 === undefined) delete (globalThis as { indexedDB?: unknown }).indexedDB
+      else Object.defineProperty(globalThis, "indexedDB", 原)
+    },
+  }
+}
+
+/** 递归扫描会话/草稿里是否混入音频载体（ArrayBuffer/TypedArray 或 audio/pcm 等键）。 */
+function 扫描音频痕迹(值: unknown, 路径串 = "root"): string[] {
+  const 命中: string[] = []
+  const 音频键 = new Set(["audio", "audioData", "pcm", "samples", "webm", "blob", "arrayBuffer", "mediaBlob"])
+  const 递归 = (当前: unknown, 路径: string) => {
+    if (当前 === null || 当前 === undefined || typeof 当前 !== "object") return
+    if (当前 instanceof ArrayBuffer || ArrayBuffer.isView(当前)) {
+      命中.push(`${路径}:${Object.prototype.toString.call(当前)}`)
+      return
+    }
+    if (Array.isArray(当前)) {
+      当前.forEach((项, 索引) => 递归(项, `${路径}[${索引}]`))
+      return
+    }
+    for (const 键 of Object.keys(当前)) {
+      if (音频键.has(键)) 命中.push(`${路径}.${键}`)
+      递归(Reflect.get(当前, 键), `${路径}.${键}`)
+    }
+  }
+  递归(值, 路径串)
+  return 命中
 }
 
 function 开始录音(env: ReturnType<typeof 建环境>) {
@@ -3180,6 +3242,479 @@ describe("[FR-016][FR-020][FR-021][FR-028] 按层插入（T016）", () => {
       expect(迟到后.record, 方式.名称).toBe(undefined)
       expect(迟到后.turns, 方式.名称).toEqual(初始.turns)
       expect(env.inserted, 方式.名称).toEqual([原始转写文本])
+    }
+  })
+})
+
+/* -------------------------------------------------------------------------- */
+/* T017 · 长时 / 生命周期 / 隐私与降级集成                                      */
+/* -------------------------------------------------------------------------- */
+
+describe("[FR-021][FR-022][FR-024][FR-025][FR-026][FR-029] T017 长时/生命周期/隐私与降级集成", () => {
+  test("[FR-022][FR-026] 2 小时连续录音段级夹具：一次分离、逐轮校对、无整场重跑/音频/无界增长，数组线性有界", async () => {
+    const 两小时毫秒 = 2 * 60 * 60 * 1000
+    const 段数 = 240
+    const 每段毫秒 = 两小时毫秒 / 段数
+    const 维数 = 192
+    const 特征甲 = Array.from({ length: 维数 }, (_, 索引) => (索引 === 0 ? 1 : 0))
+    const 特征乙 = Array.from({ length: 维数 }, (_, 索引) => (索引 === 1 ? 1 : 0))
+    const 段们: VoiceSegmentRecord[] = Array.from({ length: 段数 }, (_, 索引) => ({
+      id: `seg-${String(索引 + 1).padStart(4, "0")}`,
+      startMs: 索引 * 每段毫秒,
+      endMs: (索引 + 1) * 每段毫秒,
+      text: `第${String(索引 + 1).padStart(3, "0")}段语音`,
+      embedding: 索引 % 2 === 0 ? 特征甲 : 特征乙,
+    }))
+    const 整场文本 = 段们.map((段) => 段.text).join("")
+    const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+    const 校对 = 建自动校对接口((text) => ({ kind: "ok", text: `校${text}`, corrected: true }))
+    const 段落 = 建假段落接口()
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      structureApi: 段落.api,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    const 会话id = env.controller.sessionId()
+    expect(typeof 会话id).toBe("string")
+
+    // 模拟 2 小时内持续到达的段级 final：只追加文本，不以音频/整场重跑形式处理。
+    for (const 段 of 段们) env.voice.final(段.text)
+    expect(取语音草稿(路径)?.text).toBe(整场文本)
+    expect(分离.calls).toEqual([])
+    expect(校对.requests).toEqual([])
+    expect(段落.requests).toEqual([])
+    expect(段落.recordRequests).toEqual([])
+    expect(env.controller.session()).toBe(undefined)
+    expect(env.inserted).toEqual([])
+
+    await 自然收尾(env)
+    await 等到(() => 取语音会话(路径)?.rawStatus === "ready", 4000)
+
+    expect(分离.calls).toEqual([会话id!])
+    expect(校对.requests).toHaveLength(段数)
+    expect(段落.requests).toEqual([])
+    expect(段落.recordRequests).toEqual([])
+    const 会话 = 取语音会话(路径)!
+    expect(会话.mode).toBe("dialogue")
+    expect(会话.rawStatus).toBe("ready")
+    expect(会话.segments).toHaveLength(段数)
+    expect(会话.segments.at(-1)?.endMs).toBe(两小时毫秒)
+    expect(会话.turns).toHaveLength(段数)
+    expect(会话.turns.at(-1)?.endMs).toBe(两小时毫秒)
+    expect(会话.speakers.map((人) => 人.label)).toEqual(["说话人1", "说话人2"])
+    expect(会话.silences.length).toBe(0)
+    expect(会话.turns.every((轮) => 轮.proofreadStatus === "done")).toBe(true)
+    expect(会话.turns.every((轮) => (轮.correctedText ?? "").startsWith("校"))).toBe(true)
+
+    // 逐轮校对：每次只送单轮文本，绝不把整场文本作为一次请求重跑。
+    const 单轮最长 = Math.max(...会话.turns.map((轮) => 轮.text.length))
+    for (const 请求 of 校对.requests) {
+      expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+      expect(请求.text.length).toBeLessThanOrEqual(单轮最长)
+      expect(请求.text).not.toBe(整场文本)
+    }
+    expect(校对.requests.map((请求) => 请求.text)).toEqual(会话.turns.map((轮) => 轮.text))
+
+    // 实时文本保留；无音频载体；会话结构随段数线性有界（不出现二次增长或大块二进制）。
+    expect(取语音草稿(路径)?.text).toBe(整场文本)
+    expect(env.inserted).toEqual([])
+    expect(扫描音频痕迹(会话)).toEqual([])
+    expect(扫描音频痕迹(取语音草稿(路径))).toEqual([])
+    expect(JSON.stringify(会话).length).toBeLessThan(JSON.stringify(段们).length * 3)
+  })
+
+  test("[FR-024][FR-025] 超过聚类上限（3001 段 > 3000）：真实聚类确定性降级 too_many_segments，不伪造说话人/轮次", async () => {
+    const 段们: VoiceSegmentRecord[] = Array.from({ length: 3001 }, (_, 索引) => ({
+      id: `seg-${索引}`,
+      startMs: 索引,
+      endMs: 索引 + 1,
+      text: `第${索引}段`,
+      embedding: [1, 0, 0, 0],
+    }))
+    const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+    const 校对 = 建自动校对接口(() => ({ kind: "ok", text: "不应调用", corrected: true }))
+    const 段落 = 建假段落接口()
+    const env = 建环境({
+      mode: "interrogation",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      structureApi: 段落.api,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    env.voice.final("保留实时文本")
+    await 自然收尾(env)
+
+    const 会话 = 取语音会话(路径)!
+    expect(会话.rawStatus).toBe("failed")
+    expect(会话.rawError ?? "").toContain("有效语音段过多")
+    expect(会话.speakers).toEqual([])
+    expect(会话.turns).toEqual([])
+    expect(会话.silences).toEqual([])
+    expect(会话.segments).toHaveLength(3001)
+    expect(校对.requests).toEqual([])
+    expect(段落.requests).toEqual([])
+    expect(段落.recordRequests).toEqual([])
+    expect(取语音草稿(路径)?.text).toBe("保留实时文本")
+    expect(env.toast).toEqual([])
+    expect(env.会话回调.at(-1)?.rawStatus).toBe("failed")
+    expect(env.会话回调.at(-1)?.speakers).toEqual([])
+    expect(env.会话回调.at(-1)?.turns).toEqual([])
+  })
+
+  test("[FR-021][FR-025] 清空全部/按路径清空作废在途分离、段落与整理任务，不写回过期路径或新状态", async () => {
+    // 1) 按路径清空只作废该路径在途分离，另一路径正常完成（不串写）。
+    const 路径A = "docs/t017-a.md"
+    const 路径B = "docs/t017-b.md"
+    const 分离A = 建可控分离接口()
+    const 分离B = 建可控分离接口()
+    const 校对A = 建自动校对接口(() => ({ kind: "ok", text: "A 校", corrected: true }))
+    const 校对B = 建自动校对接口((text) => ({ kind: "ok", text: `B 校 ${text}`, corrected: true }))
+    const 环境A = 建环境({
+      mode: "dialogue",
+      path: 路径A,
+      diarizationApi: 分离A.api,
+      proofreadApi: 校对A.api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    const 环境B = 建环境({
+      mode: "dialogue",
+      path: 路径B,
+      diarizationApi: 分离B.api,
+      proofreadApi: 校对B.api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(环境A)
+    环境A.voice.final("A 文")
+    await 自然收尾(环境A)
+    开始录音(环境B)
+    环境B.voice.final("B 文")
+    await 自然收尾(环境B)
+    expect(取语音会话(路径A)?.rawStatus).toBe("separating")
+    expect(取语音会话(路径B)?.rawStatus).toBe("separating")
+    清空语音草稿(路径A)
+    分离A.resolve(0, { kind: "ok", sessionId: 分离A.calls[0], segments: 造审讯段() })
+    分离B.resolve(0, { kind: "ok", sessionId: 分离B.calls[0], segments: 造交替段(["乙一", "乙二"]) })
+    await 等到(() => 取语音会话(路径B)?.rawStatus === "ready")
+    expect(取语音会话(路径A)).toBe(undefined)
+    expect(取语音草稿(路径A)).toBe(undefined)
+    expect(校对A.requests).toEqual([])
+    expect(校对B.requests.map((请求) => 请求.text)).toEqual(["乙一", "乙二"])
+    expect(取语音会话(路径B)?.turns.map((轮) => 轮.text)).toEqual(["乙一", "乙二"])
+
+    // 2) 清空全部作废在途段落回包，不回写段落状态/文本。
+    清空全部语音草稿()
+    const 段落 = 建假段落接口()
+    const 校对段落 = 建记录校对接口({ kind: "ok", text: "校对稿", corrected: true })
+    const 口述 = 建环境({
+      proofreadApi: 校对段落.api,
+      currentModel: () => 测试模型,
+      structureApi: 段落.api,
+    })
+    开始录音(口述)
+    口述.voice.final("原识别")
+    await 自然收尾(口述)
+    await 等到(() => 段落.requests.length === 1)
+    expect(取语音段落状态(路径)).toEqual({ status: "processing" })
+    清空全部语音草稿()
+    段落.resolve(0, { kind: "ok", status: "formatted", text: "校对\n稿" })
+    await 冲刷微任务()
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音段落状态(路径)).toBe(undefined)
+    expect(口述.inserted).toEqual([])
+
+    // 3) 清空全部作废在途整理回包，不重建会话/草稿。
+    清空全部语音草稿()
+    const 记录 = 建可控记录接口()
+    const 整理 = 建整理环境({ recordApi: 记录.api, session: 造审讯整理会话(), onSessionChange: () => {} })
+    expect(整理.controller.applyRoleMapping(审讯角色映射).ok).toBe(true)
+    expect(记录.requests).toHaveLength(1)
+    清空全部语音草稿()
+    记录.resolve(0, { kind: "ok", status: "ok", blocks: 整理块们 })
+    await 冲刷微任务()
+    expect(整理.controller.session()).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音草稿(路径)).toBe(undefined)
+  })
+
+  test("[FR-026][FR-022] 口述与多模式完整流程（含整理/插入）不写 localStorage/sessionStorage/IndexedDB/项目文件，无额外网络/音频上传", async () => {
+    localStorage.clear()
+    sessionStorage.clear()
+    const 本地 = 挂存储探针(localStorage)
+    const 会话存储 = 挂存储探针(sessionStorage)
+    const idb = 挂IndexedDB探针()
+    const 原fetch = globalThis.fetch
+    let fetchCalls = 0
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针替身
+    globalThis.fetch = (async () => {
+      fetchCalls++
+      throw new Error("注入替身流程不应发起额外网络请求")
+    }) as unknown as typeof fetch
+
+    try {
+      // 单人口述：校对 → 段落 → 用户插入。
+      const 段落 = 建假段落接口()
+      const 校对 = 建记录校对接口({ kind: "ok", text: "口述校对", corrected: true })
+      const 口述 = 建环境({
+        proofreadApi: 校对.api,
+        currentModel: () => 测试模型,
+        structureApi: 段落.api,
+      })
+      开始录音(口述)
+      口述.voice.final("口述原文")
+      await 自然收尾(口述)
+      await 等到(() => 段落.requests.length === 1)
+      段落.resolve(0, { kind: "ok", status: "formatted", text: "口述\n校对" })
+      await 冲刷微任务()
+      expect(取语音草稿(路径)?.text).toBe("口述\n校对")
+      expect(口述.inserted).toEqual([])
+      expect(口述.controller.insert()).toBe(true)
+      expect(口述.inserted).toEqual(["口述\n校对"])
+      expect(取语音草稿(路径)).toBe(undefined)
+
+      // 多模式审讯：分离 → 逐轮校对 → 角色映射 → 整理 → 插入整理稿。
+      清空全部语音草稿()
+      const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 造审讯段() }))
+      const 多校对 = 建自动校对接口((text) => ({ kind: "ok", text: `校${text}`, corrected: true }))
+      const 记录 = 建可控记录接口()
+      const 多 = 建环境({
+        mode: "interrogation",
+        diarizationApi: 分离.api,
+        proofreadApi: 多校对.api,
+        currentModel: () => 测试模型,
+        structureApi: 记录.api,
+        onSessionChange: () => {},
+      })
+      开始录音(多)
+      多.voice.final("审讯实时文本")
+      await 自然收尾(多)
+      await 等到(() => 取语音会话(路径)?.rawStatus === "ready")
+      expect(分离.calls).toHaveLength(1)
+      expect(多.inserted).toEqual([])
+      expect(多.controller.applyRoleMapping(审讯角色映射).ok).toBe(true)
+      expect(记录.requests).toHaveLength(1)
+      记录.resolve(0, { kind: "ok", status: "ok", blocks: 整理块们 })
+      await 冲刷微任务()
+      expect(取语音会话(路径)?.recordStatus).toBe("ready")
+      expect(多.inserted).toEqual([])
+
+      // 请求体只含文本/结构，不含音频或 embedding 上传。
+      for (const 请求 of 多校对.requests) {
+        expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+        expect(扫描音频痕迹(请求)).toEqual([])
+      }
+      const 整理请求 = 记录.requests[0]
+      expect(Object.keys(整理请求).sort()).toEqual(["mode", "modelID", "providerID", "speakers", "turns"])
+      expect(JSON.stringify(整理请求)).not.toContain("embedding")
+      expect(扫描音频痕迹(整理请求)).toEqual([])
+
+      expect(多.controller.insertLayer("record")).toEqual({ ok: true })
+      expect(多.inserted).toHaveLength(1)
+      expect(多.inserted[0]).toContain("问：")
+      expect(取语音会话(路径)).toBe(undefined)
+      expect(取语音草稿(路径)).toBe(undefined)
+
+      // 全流程无任何持久化/额外网络（分段/整理 API 均为注入替身）。
+      expect(本地.写.mock.calls).toEqual([])
+      expect(本地.删.mock.calls).toEqual([])
+      expect(本地.清.mock.calls).toEqual([])
+      expect(会话存储.写.mock.calls).toEqual([])
+      expect(会话存储.删.mock.calls).toEqual([])
+      expect(会话存储.清.mock.calls).toEqual([])
+      expect(idb.调用).toEqual([])
+      expect(fetchCalls).toBe(0)
+      expect(localStorage.length).toBe(0)
+      expect(sessionStorage.length).toBe(0)
+
+      // 探针自检，避免假绿。
+      localStorage.setItem("probe", "1")
+      sessionStorage.setItem("probe", "1")
+      expect(本地.写.mock.calls.length).toBe(1)
+      expect(会话存储.写.mock.calls.length).toBe(1)
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针自检
+      ;(globalThis.indexedDB as unknown as { open: (name: string) => unknown }).open("probe")
+      expect(idb.调用).toEqual(["open:probe"])
+      await globalThis.fetch("/probe").catch(() => {})
+      expect(fetchCalls).toBe(1)
+    } finally {
+      idb.还原()
+      本地.还原()
+      会话存储.还原()
+      globalThis.fetch = 原fetch
+      localStorage.clear()
+      sessionStorage.clear()
+    }
+  })
+
+  test("[FR-024][FR-025][FR-029] 降级矩阵：分离/聚类/校对/整理/口述失败均保留可用结果、提示明确、不伪造且不自动重试", async () => {
+    // 1) 分离接口失败：保留实时文本、明确提示、不伪造、不调后续接口、不重试。
+    {
+      清空全部语音草稿()
+      let 分离次数 = 0
+      const 校对 = 建自动校对接口(() => ({ kind: "ok", text: "不应调用", corrected: true }))
+      const 段落 = 建假段落接口()
+      const env = 建环境({
+        mode: "dialogue",
+        diarizationApi: {
+          async session() {
+            分离次数++
+            return { kind: "failed" as const }
+          },
+        },
+        proofreadApi: 校对.api,
+        currentModel: () => 测试模型,
+        structureApi: 段落.api,
+        onSessionChange: () => {},
+      })
+      开始录音(env)
+      env.voice.final("保留实时文本")
+      await 自然收尾(env)
+      const 会话 = 取语音会话(路径)!
+      expect(会话.rawStatus).toBe("failed")
+      expect(会话.rawError).toBe("说话人分离不可用，已保留原始转写")
+      expect(会话.speakers).toEqual([])
+      expect(会话.turns).toEqual([])
+      expect(会话.silences).toEqual([])
+      expect(取语音草稿(路径)?.text).toBe("保留实时文本")
+      expect(校对.requests).toEqual([])
+      expect(段落.requests).toEqual([])
+      const 回调数 = env.会话回调.length
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(分离次数).toBe(1)
+      expect(env.会话回调.length).toBe(回调数)
+    }
+
+    // 2) 聚类降级（缺特征）：保留段与原文，不伪造说话人/轮次，不校对、不重试。
+    {
+      清空全部语音草稿()
+      const 段们: VoiceSegmentRecord[] = [
+        { id: "seg-1", startMs: 0, endMs: 1000, text: "甲" },
+        { id: "seg-2", startMs: 1000, endMs: 2000, text: "乙" },
+      ]
+      const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 段们 }))
+      let 分离调用 = 0
+      const 计数分离: DiarizationApi = {
+        async session(id) {
+          分离调用++
+          return 分离.api.session(id)
+        },
+      }
+      const 校对 = 建自动校对接口(() => ({ kind: "ok", text: "不应调用", corrected: true }))
+      const env = 建环境({
+        mode: "dialogue",
+        diarizationApi: 计数分离,
+        proofreadApi: 校对.api,
+        currentModel: () => 测试模型,
+        onSessionChange: () => {},
+      })
+      开始录音(env)
+      env.voice.final("保留实时文本")
+      await 自然收尾(env)
+      const 会话 = 取语音会话(路径)!
+      expect(会话.rawStatus).toBe("failed")
+      expect(会话.rawError ?? "").toContain("缺少说话人特征")
+      expect(会话.segments.map((段) => 段.id)).toEqual(["seg-1", "seg-2"])
+      expect(会话.speakers).toEqual([])
+      expect(会话.turns).toEqual([])
+      expect(取语音草稿(路径)?.text).toBe("保留实时文本")
+      expect(校对.requests).toEqual([])
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(分离调用).toBe(1)
+    }
+
+    // 3) 校对失败：逐轮保留原文标 failed，rawStatus 仍 ready，不伪造文本、不调整理、不重试。
+    {
+      清空全部语音草稿()
+      const 分离 = 建返回分离接口((id) => ({ kind: "ok", sessionId: id, segments: 造交替段(["失败一", "失败二"]) }))
+      let 校对次数 = 0
+      const 校对: ProofreadApi = {
+        async proofread() {
+          校对次数++
+          return { kind: "failed" }
+        },
+      }
+      const 记录 = 建假段落接口()
+      const env = 建环境({
+        mode: "dialogue",
+        diarizationApi: 分离.api,
+        proofreadApi: 校对,
+        currentModel: () => 测试模型,
+        structureApi: 记录.api,
+        onSessionChange: () => {},
+      })
+      开始录音(env)
+      env.voice.final("保留实时文本")
+      await 自然收尾(env)
+      const 会话 = 取语音会话(路径)!
+      expect(会话.rawStatus).toBe("ready")
+      expect(会话.turns.map((轮) => 轮.text)).toEqual(["失败一", "失败二"])
+      expect(会话.turns.every((轮) => 轮.proofreadStatus === "failed")).toBe(true)
+      expect(会话.turns.every((轮) => !Object.hasOwn(轮, "correctedText"))).toBe(true)
+      expect(取语音草稿(路径)?.text).toBe("保留实时文本")
+      expect(记录.requests).toEqual([])
+      expect(记录.recordRequests).toEqual([])
+      const 当时次数 = 校对次数
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(校对次数).toBe(当时次数)
+    }
+
+    // 4) 整理失败：原始层完整保留，整理标 failed 提示，不自动重试（显式 generateRecord 才再请求）。
+    {
+      清空全部语音草稿()
+      const 记录 = 建可控记录接口()
+      const env = 建整理环境({ recordApi: 记录.api, session: 造审讯整理会话(), onSessionChange: () => {} })
+      expect(env.controller.applyRoleMapping(审讯角色映射).ok).toBe(true)
+      const 映射后 = env.controller.session()!
+      expect(记录.requests).toHaveLength(1)
+      记录.resolve(0, { kind: "failed" })
+      await 冲刷微任务()
+      const 失败后 = env.controller.session()!
+      expect(失败后.rawStatus).toBe("ready")
+      expect(失败后.recordStatus).toBe("failed")
+      expect(失败后.recordError).toBe("整理未完成，已保留原始转写")
+      expect(失败后.record).toBe(undefined)
+      expect(失败后.turns).toEqual(造审讯整理会话().turns)
+      expect(失败后.speakers).toEqual(映射后.speakers)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(记录.requests).toHaveLength(1)
+      expect(env.controller.generateRecord().ok).toBe(true)
+      expect(记录.requests).toHaveLength(2)
+      记录.resolve(1, { kind: "failed" })
+      await 冲刷微任务()
+      expect(env.controller.session()?.recordStatus).toBe("failed")
+    }
+
+    // 5) 单人口述校对失败：保持 030 行为，保留原文、不触发段落排版、不重试。
+    {
+      清空全部语音草稿()
+      let 校对次数 = 0
+      const 校对: ProofreadApi = {
+        async proofread() {
+          校对次数++
+          return { kind: "failed" }
+        },
+      }
+      const 段落 = 建假段落接口()
+      const env = 建环境({
+        proofreadApi: 校对,
+        currentModel: () => 测试模型,
+        structureApi: 段落.api,
+      })
+      开始录音(env)
+      env.voice.final("口述原文")
+      await 自然收尾(env)
+      expect(取语音草稿(路径)).toEqual({ text: "口述原文", proofread: { status: "failed" } })
+      expect(段落.requests).toEqual([])
+      expect(取语音会话(路径)).toBe(undefined)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(校对次数).toBe(1)
     }
   })
 })

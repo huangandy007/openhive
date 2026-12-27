@@ -798,3 +798,70 @@ describe("[FR-002][FR-020][FR-029] 单人口述回归与右栏隔离", () => {
     expect(右栏文本.includes(中文词典["voice.mode.label"])).toBe(false)
   })
 })
+
+describe("[FR-021][FR-026][FR-029] T017 隐私与保存链路", () => {
+  test("[FR-026][FR-029] 口述编辑、原始层编辑/改名均不写正文保存；仅用户点插入才进入正文保存链路", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 10 })
+    const 路径 = "/p/隐私保存.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "开头" })
+    await 视图.进入编辑()
+
+    // 1) 单人口述：在语音文本框人工编辑只改语音草稿，不触碰正文草稿/自动保存。
+    设语音草稿文本(路径, "口述识别")
+    await 歇两拍()
+    await 展开语音面板(视图.宿主)
+    const 语音框 = 查文本域(视图.宿主, "[data-slot='document-voice-text']")
+    语音框.value = "口述识别人工改"
+    语音框.dispatchEvent(new Event("input", { bubbles: true }))
+    await 歇两拍()
+    expect(取语音草稿(路径)?.text).toBe("口述识别人工改")
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(视图.交出去的).toEqual([])
+    expect(取草稿(路径)?.content).toBe("开头")
+
+    // 2) 审讯会话：改名 + 原始轮次编辑只改会话草稿，不写正文保存。
+    清空全部语音草稿()
+    const 会话 = 造审讯会话()
+    装载会话(路径, 会话, "实时转写")
+    await 歇两拍()
+    expect(有槽(视图.宿主, "document-voice-panel")).toBe(true)
+    expect(有槽(视图.宿主, "document-voice-raw-view")).toBe(true)
+
+    填输入(视图.宿主, "input[data-slot='voice-speaker-rename-input'][data-speaker-id='s1']", "张警官")
+    查按钮(视图.宿主, "button[data-slot='voice-speaker-rename'][data-speaker-id='s1']").click()
+    await 歇两拍()
+    查按钮(视图.宿主, "[data-slot='voice-turn-edit'][data-turn-id='t1']").click()
+    await 歇两拍()
+    const 编辑输入 = 查文本域(视图.宿主, "[data-slot='voice-turn-edit-input'][data-turn-id='t1']")
+    编辑输入.value = "甲人工改"
+    编辑输入.dispatchEvent(new Event("input", { bubbles: true }))
+    查按钮(视图.宿主, "[data-slot='voice-turn-edit-save'][data-turn-id='t1']").click()
+    await 歇两拍()
+
+    const 编辑后会话 = 取语音会话(路径)!
+    expect(编辑后会话.speakers.find((说话人) => 说话人.id === "s1")?.label).toBe("张警官")
+    expect(编辑后会话.turns.find((轮次) => 轮次.id === "t1")?.correctedText).toBe("甲人工改")
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(视图.交出去的).toEqual([])
+    expect(取草稿(路径)?.content).toBe("开头")
+
+    // 3) 只有用户点插入原始转写，才进入正文写入/自动保存链路。
+    查按钮(视图.宿主, "[data-slot='document-voice-insert-raw']").click()
+    await 歇两拍()
+    expect(有槽(视图.宿主, "voice-turn-edit-input")).toBe(false)
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(有槽(视图.宿主, "document-voice-panel")).toBe(false)
+
+    await 等到(() => 视图.交出去的.length === 1)
+    const 交出 = 视图.交出去的[0]
+    expect(视图.交出去的).toHaveLength(1)
+    expect(交出.path).toBe(路径)
+    expect(交出.base).toBe("开头")
+    expect(交出.content.startsWith("开头")).toBe(true)
+    expect(交出.content).toContain("张警官")
+    expect(交出.content).toContain("甲人工改")
+    expect(取草稿(路径)?.content).toBe(交出.content)
+  })
+})
