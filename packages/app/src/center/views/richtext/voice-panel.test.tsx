@@ -194,6 +194,13 @@ function 建假控制器(选项: { 插入结果?: boolean } = {}): 假控制器 
     beginSessionTask: () => undefined,
     isSessionTaskCurrent: () => false,
     commitSession: () => false,
+    // 031 T014 新增方法的最小替身（会话视图/角色映射/说话人修正在 voice031-session-view 测）。
+    applyRoleMapping: () => ({ ok: false, reason: "测试替身" }),
+    renameSpeaker: () => ({ ok: false, reason: "测试替身" }),
+    mergeSpeakers: () => ({ ok: false, reason: "测试替身" }),
+    splitSpeaker: () => ({ ok: false, reason: "测试替身" }),
+    highlightedTurnId: () => undefined,
+    highlightTurn: () => false,
     cancelForLifecycle() {
       calls.cancelForLifecycle++
       写状态({ phase: "idle" })

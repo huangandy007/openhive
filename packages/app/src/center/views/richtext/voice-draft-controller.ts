@@ -29,9 +29,19 @@ import {
   type VoiceDraft,
   type VoiceProofreadProgress,
 } from "./voice-draft-store"
-import { 解析预设人数, 聚类说话人 } from "./voice-speaker-cluster"
+import {
+  解析预设人数,
+  合并说话人 as 纯函数合并说话人,
+  拆分说话人 as 纯函数拆分说话人,
+  聚类说话人,
+  type 拆分说话人选项,
+} from "./voice-speaker-cluster"
 import type {
   SpeakerClusterResult,
+  SpeakerLabel,
+  SpeakerLabelId,
+  SpeakerRole,
+  TurnId,
   VoiceMode,
   VoiceParagraphState,
   VoiceSegmentRecord,
@@ -121,6 +131,22 @@ export interface 模式切换结果 {
 export interface 会话任务令牌 {
   readonly token: number
   readonly sessionId: string
+}
+
+/** 031 T014：单个说话人的手动角色映射项（审讯问答校验用 `role`，展示用 `roleLabel`）。 */
+export interface 角色指派 {
+  readonly role: SpeakerRole
+  readonly roleLabel: string
+}
+
+/** 031 T014：按说话人 id 的完整角色映射（必须覆盖会话内全部说话人）。 */
+export type 角色映射输入 = Readonly<Record<SpeakerLabelId, 角色指派>>
+
+/** 031 T014：角色映射/说话人修正命令结果；失败时携带中文短原因，会话保持不变。 */
+export interface 会话修正结果 {
+  readonly ok: boolean
+  readonly reason?: string
+  readonly session?: VoiceSessionDraft
 }
 
 export interface 文档语音控制器依赖 {
@@ -221,6 +247,28 @@ export interface 文档语音控制器 {
    * 有效时可用同一令牌多次提交阶段更新（separating → proofreading → ready）。
    */
   commitSession(token: 会话任务令牌, session: VoiceSessionDraft | undefined): boolean
+  /**
+   * 031 T014：手动角色映射（仅 interrogation 就绪会话）。更新 speakers 的 `role`/`roleLabel`
+   * 并置 `roleMappingConfirmed=true`；不调用 `/record`（整理由 T015 在确认后触发）。
+   * 映射不完整/空角色名/非就绪/非审讯一律拒绝，会话不变。
+   */
+  applyRoleMapping(mapping: 角色映射输入): 会话修正结果
+  /** 031 T014：说话人改名（仅改显示名 label/roleLabel，不改文本/时间/轮次）；空名拒绝。 */
+  renameSpeaker(speakerId: SpeakerLabelId, label: string): 会话修正结果
+  /**
+   * 031 T014：合并说话人（复用 T006 纯函数）；重算 speakers/turns/silences，标记整理过期，
+   * 审讯模式按最新说话人重算 `roleMappingConfirmed`。
+   */
+  mergeSpeakers(fromSpeakerId: SpeakerLabelId, intoSpeakerId: SpeakerLabelId): 会话修正结果
+  /**
+   * 031 T014：拆分某轮次到新/已有说话人（复用 T006 纯函数）；重算 speakers/turns/silences，
+   * 新说话人无角色时 `roleMappingConfirmed` 归 false，标记整理过期。
+   */
+  splitSpeaker(turnId: TurnId, options?: 拆分说话人选项): 会话修正结果
+  /** 031 T014/T016：当前高亮来源轮次 id（仅内存 UI 状态，不写入草稿/session）。 */
+  highlightedTurnId(): string | undefined
+  /** 031 T014/T016：高亮来源轮次；undefined 清空；轮次不存在时忽略并返回 false。 */
+  highlightTurn(turnId: TurnId | undefined): boolean
 }
 
 let 会话ID序号 = 0
@@ -299,6 +347,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   //   只读守卫与停止分支仍按本次录音模式判定。
   const [活动会话ID, 设活动会话ID] = createSignal<string | undefined>(undefined)
   const [本次录音模式, 设本次录音模式] = createSignal<VoiceMode | undefined>(undefined)
+  const [高亮轮次, 设高亮轮次] = createSignal<TurnId | undefined>(undefined)
   let 待处理会话ID: string | undefined
 
   const 读存储模式 = (): VoiceMode => (store.getMode ? store.getMode(path) : 取语音模式(path))
@@ -375,6 +424,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
 
   function 清会话运行态(): void {
     设活动会话ID(undefined)
+    设高亮轮次(undefined)
     待处理会话ID = undefined
   }
 
@@ -450,6 +500,156 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     if (!会话任务仍有效(token)) return false
     写存储会话(session)
     通知会话(session)
+    return true
+  }
+
+  /** 031 T014：角色映射/说话人修正失败结果（会话保持不变）。 */
+  function 修正失败(reason: string): 会话修正结果 {
+    return { ok: false, reason }
+  }
+
+  function 全部已角色映射(speakers: readonly SpeakerLabel[]): boolean {
+    return (
+      speakers.length > 0 &&
+      speakers.every(
+        (说话人) =>
+          (说话人.role === "investigator" ||
+            说话人.role === "suspect" ||
+            说话人.role === "other") &&
+          typeof 说话人.roleLabel === "string" &&
+          说话人.roleLabel.trim() !== "",
+      )
+    )
+  }
+
+  function 有整理结果(当前: VoiceSessionDraft): boolean {
+    return (
+      当前.record !== undefined ||
+      当前.recordStatus !== undefined ||
+      当前.recordError !== undefined
+    )
+  }
+
+  /** 原始文字/说话人变化后标记整理稿过期（MVP：recordStatus=idle），避免旧块引用错说话人。 */
+  function 标记整理过期(当前: VoiceSessionDraft): VoiceSessionDraft {
+    const { record: _记录, recordError: _记录错误, recordStatus: _记录状态, ...余 } = 当前
+    return { ...余, recordStatus: "idle" }
+  }
+
+  /**
+   * 031 T014：仅允许就绪会话（rawStatus=ready）的同步修正；写入前读取当前 store 会话，
+   * 写入时作废在途会话任务（防止在途整理回包覆盖修正），复用既有 store/通知机制。
+   */
+  function 修改就绪会话(改: (当前: VoiceSessionDraft) => 会话修正结果): 会话修正结果 {
+    const 当前 = 读存储会话()
+    if (当前 === undefined) return 修正失败("会话不存在")
+    if (当前.rawStatus !== "ready") return 修正失败("会话尚未就绪")
+    const 结果 = 改(当前)
+    if (!结果.ok || 结果.session === undefined) return 结果
+    const 下一 = 结果.session
+    if (下一 === 当前) return 结果
+    作废会话任务()
+    写存储会话(下一)
+    通知会话(下一)
+    const 高亮 = 高亮轮次()
+    if (高亮 !== undefined && !下一.turns.some((轮次) => 轮次.id === 高亮)) 设高亮轮次(undefined)
+    return { ok: true, session: 下一 }
+  }
+
+  function 应用角色映射(mapping: 角色映射输入): 会话修正结果 {
+    return 修改就绪会话((当前) => {
+      if (当前.mode !== "interrogation") return 修正失败("仅多人审讯模式需要角色映射")
+      if (当前.speakers.length === 0) return 修正失败("没有可映射的说话人")
+      const 新说话人: SpeakerLabel[] = []
+      for (const 说话人 of 当前.speakers) {
+        const 项 = mapping[说话人.id]
+        if (项 === undefined) return 修正失败(`请为${说话人.label}选择角色`)
+        const 角色名 = typeof 项.roleLabel === "string" ? 项.roleLabel.trim() : ""
+        if (角色名 === "") return 修正失败("角色名称不能为空")
+        if (项.role !== "investigator" && 项.role !== "suspect" && 项.role !== "other") {
+          return 修正失败("角色类型非法")
+        }
+        新说话人.push({ ...说话人, role: 项.role, roleLabel: 角色名 })
+      }
+      const 映射变化 = 新说话人.some((说话人, 索引) => {
+        const 旧 = 当前.speakers[索引]
+        return 旧 === undefined || 说话人.role !== 旧.role || 说话人.roleLabel !== 旧.roleLabel
+      })
+      const 基线 = 映射变化 && 有整理结果(当前) ? 标记整理过期(当前) : 当前
+      return {
+        ok: true,
+        session: { ...基线, speakers: 新说话人, roleMappingConfirmed: true },
+      }
+    })
+  }
+
+  function 重命名说话人(speakerId: SpeakerLabelId, label: string): 会话修正结果 {
+    return 修改就绪会话((当前) => {
+      const 新名 = typeof label === "string" ? label.trim() : ""
+      if (新名 === "") return 修正失败("说话人名称不能为空")
+      const 目标 = 当前.speakers.find((说话人) => 说话人.id === speakerId)
+      if (目标 === undefined) return 修正失败("说话人不存在")
+      const 说话人们 = 当前.speakers.map((说话人) => {
+        if (说话人.id !== speakerId) return 说话人
+        if (说话人.roleLabel !== undefined && 说话人.roleLabel.trim() !== "") {
+          return { ...说话人, label: 新名, roleLabel: 新名 }
+        }
+        return { ...说话人, label: 新名 }
+      })
+      return { ok: true, session: { ...当前, speakers: 说话人们 } }
+    })
+  }
+
+  function 合并说话人命令(
+    fromSpeakerId: SpeakerLabelId,
+    intoSpeakerId: SpeakerLabelId,
+  ): 会话修正结果 {
+    return 修改就绪会话((当前) => {
+      const 结果 = 纯函数合并说话人(当前, fromSpeakerId, intoSpeakerId)
+      if (!结果.ok) return 修正失败(结果.reason ?? "无法合并说话人")
+      设高亮轮次(undefined)
+      const 基线 = 有整理结果(当前) ? 标记整理过期(当前) : 当前
+      const 会话: VoiceSessionDraft = {
+        ...基线,
+        speakers: 结果.speakers,
+        turns: 结果.turns,
+        silences: 结果.silences,
+      }
+      if (当前.mode === "interrogation") {
+        return { ok: true, session: { ...会话, roleMappingConfirmed: 全部已角色映射(结果.speakers) } }
+      }
+      return { ok: true, session: 会话 }
+    })
+  }
+
+  function 拆分说话人命令(turnId: TurnId, options?: 拆分说话人选项): 会话修正结果 {
+    return 修改就绪会话((当前) => {
+      const 结果 = 纯函数拆分说话人(当前, turnId, options)
+      if (!结果.ok) return 修正失败(结果.reason ?? "无法拆分说话人")
+      设高亮轮次(undefined)
+      const 基线 = 有整理结果(当前) ? 标记整理过期(当前) : 当前
+      const 会话: VoiceSessionDraft = {
+        ...基线,
+        speakers: 结果.speakers,
+        turns: 结果.turns,
+        silences: 结果.silences,
+      }
+      if (当前.mode === "interrogation") {
+        return { ok: true, session: { ...会话, roleMappingConfirmed: 全部已角色映射(结果.speakers) } }
+      }
+      return { ok: true, session: 会话 }
+    })
+  }
+
+  function 高亮来源轮次(turnId: TurnId | undefined): boolean {
+    if (turnId === undefined || turnId === "") {
+      设高亮轮次(undefined)
+      return true
+    }
+    const 当前 = 读存储会话()
+    if (当前 === undefined) return false
+    if (!当前.turns.some((轮次) => 轮次.id === turnId)) return false
+    设高亮轮次(turnId)
     return true
   }
 
@@ -1318,5 +1518,11 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     beginSessionTask: 开始会话任务,
     isSessionTaskCurrent: 会话任务仍有效,
     commitSession: 提交会话,
+    applyRoleMapping: 应用角色映射,
+    renameSpeaker: 重命名说话人,
+    mergeSpeakers: 合并说话人命令,
+    splitSpeaker: 拆分说话人命令,
+    highlightedTurnId: () => 高亮轮次(),
+    highlightTurn: 高亮来源轮次,
   }
 }

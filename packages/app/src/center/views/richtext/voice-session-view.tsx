@@ -1,0 +1,664 @@
+import { createEffect, createMemo, createSignal, For, Show, type JSX } from "solid-js"
+import { useLanguage } from "@/context/language"
+import type { 拆分说话人选项 } from "./voice-speaker-cluster"
+import type { 会话修正结果, 角色指派, 角色映射输入 } from "./voice-draft-controller"
+import type {
+  SpeakerLabel,
+  SpeakerLabelId,
+  SpeakerRole,
+  TurnId,
+  VoiceSessionDraft,
+  VoiceTurn,
+} from "./voice-session-types"
+
+/**
+ * 031 T014 · 原始转写层 / 手动角色映射 / 说话人修正（FR-010 / FR-013 / FR-014 / FR-015 /
+ * FR-016 / FR-018 / FR-024）。
+ *
+ * 纯展示 + 命令回调：会话读写与过期保护全部由控制器负责（`applyRoleMapping` /
+ * `renameSpeaker` / `mergeSpeakers` / `splitSpeaker` / `highlightTurn`），本组件不碰网络、
+ * 不调用 `/record`、不写本地存储，也不渲染整理层（T015 在此之上扩展）。
+ *
+ * 稳定槽位：
+ * - `document-voice-raw-view`：轮次（`data-turn-id` / `data-highlighted` / 说话人 / 时间 /
+ *   校对文本回退 / 校对失败标记 / 低置信提示）与沉默缺口（仅时间，不生成文字）；
+ * - `document-voice-role-mapping`：仅审讯就绪会话；匿名说话人手动映射角色（默认选项 +
+ *   自定义输入）。未映射时只展示提示与原始层，不自动推断/不自动实名；
+ * - `document-voice-speaker-actions`：说话人改名、合并、拆分与错误提示。
+ */
+
+export interface VoiceSessionViewProps {
+  /** 当前会话草稿（响应式传入；本组件不直接读写 store）。 */
+  session: VoiceSessionDraft
+  /** 受控的来源轮次高亮 id；省略时内部自管本地高亮。 */
+  highlightedTurnId?: TurnId
+  /** 点击轮次切换高亮（父层可接到控制器 `highlightTurn`）。 */
+  onHighlightTurn?: (turnId: TurnId | undefined) => void
+  /** 手动角色映射确认（控制器 `applyRoleMapping`；T014 不触发整理）。 */
+  onApplyRoleMapping: (mapping: 角色映射输入) => 会话修正结果
+  /** 说话人改名（控制器 `renameSpeaker`）。 */
+  onRenameSpeaker: (speakerId: SpeakerLabelId, label: string) => 会话修正结果
+  /** 合并说话人（控制器 `mergeSpeakers`）。 */
+  onMergeSpeakers: (fromSpeakerId: SpeakerLabelId, intoSpeakerId: SpeakerLabelId) => 会话修正结果
+  /** 拆分轮次到新/已有说话人（控制器 `splitSpeaker`）。 */
+  onSplitSpeaker: (turnId: TurnId, options?: 拆分说话人选项) => 会话修正结果
+}
+
+type 默认角色选择 = "" | "investigator_a" | "investigator_b" | "suspect" | "custom"
+
+interface 映射草稿项 {
+  readonly choice: 默认角色选择
+  readonly custom: string
+  /** 自定义名称对应的语义角色（同步自会话时保留原 role，避免重名/改名后语义漂移）。 */
+  readonly role: SpeakerRole
+}
+
+interface 角色文案 {
+  readonly investigatorA: string
+  readonly investigatorB: string
+  readonly suspect: string
+  readonly customPlaceholder: string
+}
+
+const 空草稿项: 映射草稿项 = { choice: "", custom: "", role: "other" }
+
+const 钮类 =
+  "flex h-7 cursor-pointer items-center rounded px-2 text-[13px] text-v2-text-text-base transition-colors hover:bg-v2-overlay-simple-overlay-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
+
+const 输入类 =
+  "h-7 w-40 rounded border border-v2-border-border-strong bg-v2-background-bg-base px-2 text-[12px] text-v2-text-text-base"
+
+const 选择类 =
+  "h-7 rounded border border-v2-border-border-strong bg-v2-background-bg-base px-1 text-[12px] text-v2-text-text-base"
+
+/** 毫秒 → `mm:ss`（≥1h 时 `h:mm:ss`）；非法/负值按 0。 */
+function 格式化时间(ms: number): string {
+  const 总秒 = Math.max(0, Math.floor((Number.isFinite(ms) ? ms : 0) / 1000))
+  const 时 = Math.floor(总秒 / 3600)
+  const 分 = Math.floor((总秒 % 3600) / 60)
+  const 秒 = 总秒 % 60
+  const 补 = (值: number) => String(值).padStart(2, "0")
+  return 时 > 0 ? `${时}:${补(分)}:${补(秒)}` : `${补(分)}:${补(秒)}`
+}
+
+/** 原始层展示名：已映射显示 `roleLabel`，否则匿名 `label`；缺失回退说话人 id（不伪造）。 */
+function 说话人显示名(说话人: SpeakerLabel | undefined, 回退id: string): string {
+  if (说话人 === undefined) return 回退id
+  const 角色名 = 说话人.roleLabel?.trim() ?? ""
+  if (角色名 !== "") return 角色名
+  return 说话人.label !== "" ? 说话人.label : 回退id
+}
+
+function 解析选择值(值: string): 默认角色选择 {
+  if (值 === "investigator_a" || 值 === "investigator_b" || 值 === "suspect" || 值 === "custom") {
+    return 值
+  }
+  return ""
+}
+
+function 自定义指派(文本: string, 文案: 角色文案): 角色指派 | undefined {
+  const 名 = 文本.trim()
+  if (名 === "") return undefined
+  if (名 === 文案.investigatorA || 名 === 文案.investigatorB) {
+    return { role: "investigator", roleLabel: 名 }
+  }
+  if (名 === 文案.suspect) return { role: "suspect", roleLabel: 名 }
+  return { role: "other", roleLabel: 名 }
+}
+
+function 从会话生成映射草稿(
+  说话人们: readonly SpeakerLabel[],
+  文案: 角色文案,
+): Record<string, 映射草稿项> {
+  const 表: Record<string, 映射草稿项> = {}
+  for (const 说话人 of 说话人们) {
+    const 角色名 = 说话人.roleLabel?.trim() ?? ""
+    if (角色名 === "") {
+      表[说话人.id] = { choice: "", custom: "", role: 说话人.role ?? "other" }
+      continue
+    }
+    if (角色名 === 文案.investigatorA && 说话人.role !== "suspect") {
+      表[说话人.id] = { choice: "investigator_a", custom: "", role: "investigator" }
+    } else if (角色名 === 文案.investigatorB && 说话人.role !== "suspect") {
+      表[说话人.id] = { choice: "investigator_b", custom: "", role: "investigator" }
+    } else if (角色名 === 文案.suspect && 说话人.role !== "investigator") {
+      表[说话人.id] = { choice: "suspect", custom: "", role: "suspect" }
+    } else {
+      表[说话人.id] = { choice: "custom", custom: 角色名, role: 说话人.role ?? "other" }
+    }
+  }
+  return 表
+}
+
+function 有效指派(项: 映射草稿项 | undefined, 文案: 角色文案): 角色指派 | undefined {
+  if (项 === undefined) return undefined
+  if (项.choice === "investigator_a") {
+    return { role: "investigator", roleLabel: 文案.investigatorA }
+  }
+  if (项.choice === "investigator_b") {
+    return { role: "investigator", roleLabel: 文案.investigatorB }
+  }
+  if (项.choice === "suspect") return { role: "suspect", roleLabel: 文案.suspect }
+  const 名 = 项.custom.trim()
+  if (项.choice !== "custom" || 名 === "") return undefined
+  const 默认 = 自定义指派(名, 文案)
+  if (默认 !== undefined && (默认.role === "investigator" || 默认.role === "suspect")) return 默认
+  return { role: 项.role, roleLabel: 名 }
+}
+
+interface 时间线轮次 {
+  readonly kind: "turn"
+  readonly startMs: number
+  readonly order: number
+  readonly turn: VoiceTurn
+}
+
+interface 时间线沉默 {
+  readonly kind: "silence"
+  readonly startMs: number
+  readonly order: number
+  readonly gap: { readonly startMs: number; readonly endMs: number }
+}
+
+type 时间线条目 = 时间线轮次 | 时间线沉默
+
+export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
+  const language = useLanguage()
+
+  const 角色文案 = (): 角色文案 => ({
+    investigatorA: language.t("voice.document.roleInvestigatorA"),
+    investigatorB: language.t("voice.document.roleInvestigatorB"),
+    suspect: language.t("voice.document.roleSuspect"),
+    customPlaceholder: language.t("voice.document.roleCustomPlaceholder"),
+  })
+
+  const 说话人表 = createMemo(
+    () => new Map(props.session.speakers.map((说话人) => [说话人.id, 说话人] as const)),
+  )
+
+  // 高亮（来源轮次）：受控 prop 优先；点击时同时更新本地与回调。
+  const [本地高亮, 设本地高亮] = createSignal<TurnId | undefined>(undefined)
+  createEffect(() => {
+    设本地高亮(props.highlightedTurnId)
+  })
+  const 当前高亮 = () => props.highlightedTurnId ?? 本地高亮()
+  function 切换高亮(turnId: TurnId) {
+    const 下一个 = 当前高亮() === turnId ? undefined : turnId
+    设本地高亮(下一个)
+    props.onHighlightTurn?.(下一个)
+  }
+
+  // 角色映射草稿：随会话说话人（id/label/role/roleLabel）变化同步；用户输入不回写会话。
+  const [映射草稿, 设映射草稿] = createSignal<Record<string, 映射草稿项>>({})
+  const 说话人签名 = () =>
+    props.session.speakers
+      .map((说话人) => `${说话人.id}\u0000${说话人.label}\u0000${说话人.role ?? ""}\u0000${说话人.roleLabel ?? ""}`)
+      .join("\u0001")
+  createEffect(() => {
+    void 说话人签名()
+    设映射草稿(从会话生成映射草稿(props.session.speakers, 角色文案()))
+  })
+
+  // 改名草稿：随会话说话人显示名同步。
+  const [改名草稿, 设改名草稿] = createSignal<Record<string, string>>({})
+  createEffect(() => {
+    const 下: Record<string, string> = {}
+    for (const 说话人 of props.session.speakers) {
+      下[说话人.id] = 说话人显示名(说话人, 说话人.id)
+    }
+    设改名草稿(下)
+  })
+
+  // 合并/拆分选择：说话人/轮次变化后丢弃已失效的选项。
+  const [合并来源, 设合并来源] = createSignal("")
+  const [合并目标, 设合并目标] = createSignal("")
+  createEffect(() => {
+    const ids = new Set(props.session.speakers.map((说话人) => 说话人.id))
+    if (!ids.has(合并来源())) 设合并来源("")
+    if (!ids.has(合并目标())) 设合并目标("")
+  })
+  const [拆分轮次, 设拆分轮次] = createSignal("")
+  const [拆分新标签, 设拆分新标签] = createSignal("")
+  createEffect(() => {
+    const ids = new Set(props.session.turns.map((轮次) => 轮次.id))
+    if (!ids.has(拆分轮次())) 设拆分轮次("")
+  })
+
+  const [映射错误, 设映射错误] = createSignal<string | undefined>(undefined)
+  const [说话人错误, 设说话人错误] = createSignal<string | undefined>(undefined)
+
+  const 显示角色映射 = () =>
+    props.session.mode === "interrogation" &&
+    props.session.rawStatus === "ready" &&
+    props.session.speakers.length > 0
+  const 显示说话人操作 = () =>
+    props.session.rawStatus === "ready" && props.session.speakers.length > 0
+
+  const 映射可提交 = () => {
+    if (props.session.speakers.length === 0) return false
+    const 草稿表 = 映射草稿()
+    const 文案 = 角色文案()
+    return props.session.speakers.every(
+      (说话人) => 有效指派(草稿表[说话人.id], 文案) !== undefined,
+    )
+  }
+
+  function 设选择(speakerId: string, 原始值: string) {
+    const 值 = 解析选择值(原始值)
+    设映射草稿((旧) => {
+      const 当前 = 旧[speakerId] ?? 空草稿项
+      if (值 === "custom") {
+        return { ...旧, [speakerId]: { choice: "custom", custom: 当前.custom, role: 当前.role } }
+      }
+      const role: SpeakerRole =
+        值 === "suspect" ? "suspect" : 值 === "" ? "other" : "investigator"
+      return { ...旧, [speakerId]: { choice: 值, custom: "", role } }
+    })
+  }
+
+  function 设自定义(speakerId: string, 值: string) {
+    设映射草稿((旧) => {
+      const 当前 = 旧[speakerId] ?? 空草稿项
+      if (值.trim() === "") {
+        return {
+          ...旧,
+          [speakerId]: {
+            choice: 当前.choice === "custom" ? "" : 当前.choice,
+            custom: "",
+            role: 当前.role,
+          },
+        }
+      }
+      const 角色 = 自定义指派(值, 角色文案())
+      return {
+        ...旧,
+        [speakerId]: { choice: "custom", custom: 值, role: 角色?.role ?? "other" },
+      }
+    })
+  }
+
+  function 确认映射() {
+    const 文案 = 角色文案()
+    const 草稿表 = 映射草稿()
+    const 映射: Record<string, 角色指派> = {}
+    for (const 说话人 of props.session.speakers) {
+      const 指派 = 有效指派(草稿表[说话人.id], 文案)
+      if (指派 === undefined) {
+        设映射错误(language.t("voice.document.roleMappingPending"))
+        return
+      }
+      映射[说话人.id] = 指派
+    }
+    const 结果 = props.onApplyRoleMapping(映射)
+    if (!结果.ok) {
+      设映射错误(结果.reason ?? language.t("voice.document.roleMappingPending"))
+      return
+    }
+    设映射错误(undefined)
+  }
+
+  function 执行改名(speakerId: string) {
+    const 结果 = props.onRenameSpeaker(speakerId, 改名草稿()[speakerId] ?? "")
+    if (!结果.ok) {
+      设说话人错误(结果.reason ?? "说话人名称不能为空")
+      return
+    }
+    设说话人错误(undefined)
+  }
+
+  function 执行合并() {
+    const 结果 = props.onMergeSpeakers(合并来源(), 合并目标())
+    if (!结果.ok) {
+      设说话人错误(结果.reason ?? "无法合并说话人")
+      return
+    }
+    设说话人错误(undefined)
+  }
+
+  function 执行拆分() {
+    const 标签 = 拆分新标签().trim()
+    const 结果 = props.onSplitSpeaker(拆分轮次(), 标签 === "" ? undefined : { label: 标签 })
+    if (!结果.ok) {
+      设说话人错误(结果.reason ?? "无法拆分说话人")
+      return
+    }
+    设说话人错误(undefined)
+    设拆分新标签("")
+  }
+
+  const 时间线 = createMemo<readonly 时间线条目[]>(() => {
+    const 轮次事件: 时间线轮次[] = props.session.turns.map((turn, 索引) => ({
+      kind: "turn",
+      startMs: turn.startMs,
+      order: 索引,
+      turn,
+    }))
+    const 沉默事件: 时间线沉默[] = props.session.silences.map((缺口, 索引) => ({
+      kind: "silence",
+      startMs: 缺口.startMs,
+      order: props.session.turns.length + 索引,
+      gap: 缺口,
+    }))
+    return [...轮次事件, ...沉默事件].sort(
+      (甲, 乙) => 甲.startMs - 乙.startMs || 甲.order - 乙.order,
+    )
+  })
+
+  return (
+    <div class="flex flex-col gap-2">
+      <div data-slot="document-voice-raw-view" class="flex flex-col gap-2">
+        <Show when={props.session.rawStatus === "failed"}>
+          <div
+            data-slot="document-voice-raw-error"
+            role="status"
+            aria-live="polite"
+            class="text-[12px] text-v2-state-fg-danger"
+          >
+            {props.session.rawError !== undefined && props.session.rawError.trim() !== ""
+              ? props.session.rawError
+              : language.t("voice.document.separateUnavailable")}
+          </div>
+        </Show>
+        <For each={时间线()}>
+          {(项) => {
+            if (项.kind === "silence") {
+              return (
+                <div
+                  data-slot="voice-silence-gap"
+                  data-start-ms={项.gap.startMs}
+                  data-end-ms={项.gap.endMs}
+                  class="px-2 py-1 text-[12px] text-v2-text-text-muted"
+                >
+                  {language.t("voice.document.silenceGap", {
+                    duration: 格式化时间(项.gap.endMs - 项.gap.startMs),
+                  })}
+                </div>
+              )
+            }
+            const 轮次 = 项.turn
+            const 高亮 = () => 当前高亮() === 轮次.id
+            const 说话人 = () => 说话人表().get(轮次.speakerId)
+            const 低置信 = () =>
+              轮次.confidence === "low" || 说话人()?.confidence === "low"
+            return (
+              <article
+                data-slot="voice-turn"
+                data-turn-id={轮次.id}
+                data-speaker-id={轮次.speakerId}
+                data-confidence={轮次.confidence ?? "high"}
+                data-proofread-status={轮次.proofreadStatus ?? "idle"}
+                data-highlighted={高亮() ? "true" : "false"}
+                onClick={() => 切换高亮(轮次.id)}
+                class={`flex cursor-pointer flex-col gap-1 rounded-md border border-v2-border-border-strong p-2 ${
+                  高亮() ? "bg-v2-overlay-simple-overlay-hover" : ""
+                }`}
+              >
+                <div class="flex flex-wrap items-center gap-2 text-[12px] text-v2-text-text-muted">
+                  <span
+                    data-slot="voice-turn-speaker"
+                    data-role={说话人()?.role ?? ""}
+                    class="font-medium text-v2-text-text-base"
+                  >
+                    {说话人显示名(说话人(), 轮次.speakerId)}
+                  </span>
+                  <span data-slot="voice-turn-time">
+                    {格式化时间(轮次.startMs)}–{格式化时间(轮次.endMs)}
+                  </span>
+                </div>
+                <p
+                  data-slot="voice-turn-text"
+                  class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                >
+                  {轮次.correctedText ?? 轮次.text}
+                </p>
+                <Show when={轮次.proofreadStatus === "failed"}>
+                  <span data-slot="voice-turn-proofread-failed" class="text-[12px] text-v2-state-fg-danger">
+                    {language.t("voice.document.turnProofreadFailed")}
+                  </span>
+                </Show>
+                <Show when={低置信()}>
+                  <span data-slot="voice-turn-low-confidence" class="text-[12px] text-v2-state-fg-danger">
+                    {language.t("voice.document.lowConfidence")}
+                  </span>
+                </Show>
+              </article>
+            )
+          }}
+        </For>
+      </div>
+
+      <Show when={显示角色映射()}>
+        <section
+          data-slot="document-voice-role-mapping"
+          role="group"
+          aria-label={language.t("voice.document.roleMapping")}
+          class="flex flex-col gap-2 rounded-md border border-v2-border-border-strong p-2"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[13px] text-v2-text-text-base">
+              {language.t("voice.document.roleMapping")}
+            </span>
+            <span class="text-[12px] text-v2-text-text-muted">
+              {language.t("voice.document.roleMappingHint")}
+            </span>
+          </div>
+          <Show when={!props.session.roleMappingConfirmed}>
+            <span
+              data-slot="document-voice-role-mapping-pending"
+              role="status"
+              aria-live="polite"
+              class="text-[12px] text-v2-state-fg-danger"
+            >
+              {language.t("voice.document.roleMappingPending")}
+            </span>
+          </Show>
+          <div class="flex flex-col gap-2">
+            <For each={props.session.speakers}>
+              {(说话人) => (
+                <div
+                  data-slot="voice-role-mapping-row"
+                  data-speaker-id={说话人.id}
+                  class="flex flex-wrap items-center gap-2"
+                >
+                  <span data-slot="voice-role-mapping-speaker" class="text-[12px] text-v2-text-text-base">
+                    {说话人.label}
+                  </span>
+                  <select
+                    data-slot="voice-role-mapping-select"
+                    data-speaker-id={说话人.id}
+                    aria-label={`${说话人.label} ${language.t("voice.document.roleMapping")}`}
+                    value={映射草稿()[说话人.id]?.choice ?? ""}
+                    onChange={(事件) => 设选择(说话人.id, 事件.currentTarget.value)}
+                    class={选择类}
+                  >
+                    <option value="">—</option>
+                    <option value="investigator_a">{角色文案().investigatorA}</option>
+                    <option value="investigator_b">{角色文案().investigatorB}</option>
+                    <option value="suspect">{角色文案().suspect}</option>
+                    <option value="custom">{角色文案().customPlaceholder}</option>
+                  </select>
+                  <input
+                    type="text"
+                    data-slot="voice-role-mapping-custom"
+                    data-speaker-id={说话人.id}
+                    value={映射草稿()[说话人.id]?.custom ?? ""}
+                    placeholder={角色文案().customPlaceholder}
+                    aria-label={`${说话人.label} ${角色文案().customPlaceholder}`}
+                    onInput={(事件) => 设自定义(说话人.id, 事件.currentTarget.value)}
+                    class={输入类}
+                  />
+                </div>
+              )}
+            </For>
+          </div>
+          <Show when={映射错误()}>
+            {(错误) => (
+              <span
+                data-slot="document-voice-role-mapping-error"
+                role="alert"
+                class="text-[12px] text-v2-state-fg-danger"
+              >
+                {错误()}
+              </span>
+            )}
+          </Show>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              data-slot="document-voice-role-mapping-confirm"
+              disabled={!映射可提交()}
+              onMouseDown={(事件) => 事件.preventDefault()}
+              onClick={确认映射}
+              class={钮类}
+            >
+              {language.t("voice.document.roleMappingConfirm")}
+            </button>
+          </div>
+        </section>
+      </Show>
+
+      <Show when={显示说话人操作()}>
+        <section
+          data-slot="document-voice-speaker-actions"
+          class="flex flex-col gap-2 rounded-md border border-v2-border-border-strong p-2"
+        >
+          <div class="flex flex-col gap-2">
+            <For each={props.session.speakers}>
+              {(说话人) => (
+                <div
+                  data-slot="voice-speaker-row"
+                  data-speaker-id={说话人.id}
+                  class="flex flex-wrap items-center gap-2"
+                >
+                  <span data-slot="voice-speaker-current" class="text-[12px] text-v2-text-text-base">
+                    {说话人显示名(说话人, 说话人.id)}
+                  </span>
+                  <Show when={说话人.confidence === "low"}>
+                    <span
+                      data-slot="voice-speaker-low-confidence"
+                      data-speaker-id={说话人.id}
+                      class="text-[12px] text-v2-state-fg-danger"
+                    >
+                      {language.t("voice.document.lowConfidence")}
+                    </span>
+                  </Show>
+                  <input
+                    type="text"
+                    data-slot="voice-speaker-rename-input"
+                    data-speaker-id={说话人.id}
+                    value={改名草稿()[说话人.id] ?? 说话人显示名(说话人, 说话人.id)}
+                    placeholder={language.t("voice.document.speakerRenamePlaceholder")}
+                    aria-label={`${language.t("voice.document.speakerRename")} ${说话人显示名(说话人, 说话人.id)}`}
+                    onInput={(事件) =>
+                      设改名草稿((旧) => ({ ...旧, [说话人.id]: 事件.currentTarget.value }))
+                    }
+                    class={输入类}
+                  />
+                  <button
+                    type="button"
+                    data-slot="voice-speaker-rename"
+                    data-speaker-id={说话人.id}
+                    onMouseDown={(事件) => 事件.preventDefault()}
+                    onClick={() => 执行改名(说话人.id)}
+                    class={钮类}
+                  >
+                    {language.t("voice.document.speakerRename")}
+                  </button>
+                </div>
+              )}
+            </For>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <select
+              data-slot="voice-speaker-merge-from"
+              aria-label={language.t("voice.document.speakerMerge")}
+              value={合并来源()}
+              onChange={(事件) => 设合并来源(事件.currentTarget.value)}
+              class={选择类}
+            >
+              <option value="">{language.t("voice.document.speakerMerge")}</option>
+              <For each={props.session.speakers}>
+                {(说话人) => (
+                  <option value={说话人.id}>{说话人显示名(说话人, 说话人.id)}</option>
+                )}
+              </For>
+            </select>
+            <select
+              data-slot="voice-speaker-merge-target"
+              aria-label={language.t("voice.document.speakerMergeTarget")}
+              value={合并目标()}
+              onChange={(事件) => 设合并目标(事件.currentTarget.value)}
+              class={选择类}
+            >
+              <option value="">{language.t("voice.document.speakerMergeTarget")}</option>
+              <For each={props.session.speakers}>
+                {(说话人) => (
+                  <option value={说话人.id}>{说话人显示名(说话人, 说话人.id)}</option>
+                )}
+              </For>
+            </select>
+            <button
+              type="button"
+              data-slot="voice-speaker-merge"
+              onMouseDown={(事件) => 事件.preventDefault()}
+              onClick={执行合并}
+              class={钮类}
+            >
+              {language.t("voice.document.speakerMerge")}
+            </button>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <select
+              data-slot="voice-speaker-split-turn"
+              aria-label={language.t("voice.document.speakerSplit")}
+              value={拆分轮次()}
+              onChange={(事件) => 设拆分轮次(事件.currentTarget.value)}
+              class={选择类}
+            >
+              <option value="">{language.t("voice.document.speakerSplit")}</option>
+              <For each={props.session.turns}>
+                {(轮次) => (
+                  <option value={轮次.id}>
+                    {`${轮次.id} · ${说话人显示名(说话人表().get(轮次.speakerId), 轮次.speakerId)} · ${格式化时间(轮次.startMs)}`}
+                  </option>
+                )}
+              </For>
+            </select>
+            <input
+              type="text"
+              data-slot="voice-speaker-split-label"
+              value={拆分新标签()}
+              placeholder={language.t("voice.document.speakerRenamePlaceholder")}
+              aria-label={language.t("voice.document.speakerSplit")}
+              onInput={(事件) => 设拆分新标签(事件.currentTarget.value)}
+              class={输入类}
+            />
+            <button
+              type="button"
+              data-slot="voice-speaker-split"
+              onMouseDown={(事件) => 事件.preventDefault()}
+              onClick={执行拆分}
+              class={钮类}
+            >
+              {language.t("voice.document.speakerSplit")}
+            </button>
+          </div>
+
+          <Show when={说话人错误()}>
+            {(错误) => (
+              <span
+                data-slot="document-voice-speaker-error"
+                role="alert"
+                class="text-[12px] text-v2-state-fg-danger"
+              >
+                {错误()}
+              </span>
+            )}
+          </Show>
+        </section>
+      </Show>
+    </div>
+  )
+}

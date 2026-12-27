@@ -18,6 +18,7 @@ import {
   type 文档语音草稿存储,
 } from "./voice-draft-controller"
 import { 取语音草稿, 语音草稿字数, type VoiceMode, type VoiceParagraphState } from "./voice-draft-store"
+import { VoiceSessionView } from "./voice-session-view"
 import {
   语音框最大字号,
   语音框最大高度比例,
@@ -394,6 +395,30 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   /** 状态槽互斥：段落阶段优先于校对完成态，均复用同一个校对状态条槽位。 */
   const 状态条显示 = () => 段落显示() ?? 校对显示()
 
+  /** 031 T014：多模式会话视图（dictation/无会话不显示；右栏无此组件）。 */
+  const 会话视图 = () => {
+    const 当前会话 = 控制器().session()
+    if (当前会话 === undefined || 当前会话.mode === "dictation") return undefined
+    return 当前会话
+  }
+
+  /** 031 T014：分离/校对阶段状态（既有 i18n key；整理阶段由 T015 接入）。 */
+  const 会话阶段文案 = () => {
+    const 当前会话 = 会话视图()
+    if (当前会话 === undefined) return undefined
+    if (当前会话.rawStatus === "separating") return language.t("voice.document.separating")
+    if (当前会话.rawStatus === "proofreading") {
+      const 总数 = 当前会话.turns.length
+      const 完成 = 当前会话.turns.filter(
+        (轮次) => 轮次.proofreadStatus === "done" || 轮次.proofreadStatus === "failed",
+      ).length
+      return 总数 > 0
+        ? language.t("voice.document.proofreadProgress", { done: 完成, total: 总数 })
+        : language.t("voice.document.proofreadChecking")
+    }
+    return undefined
+  }
+
   return (
     <>
       <Show when={!展开()}>
@@ -475,6 +500,18 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
           </Show>
           <Show when={!录音阶段() && 状态条显示()}>
             {(信息) => <VoiceProofreadStrip phase={信息().phase} text={信息().text} />}
+          </Show>
+          <Show when={!录音阶段() && 会话阶段文案()}>
+            {(文案) => (
+              <span
+                data-slot="document-voice-session-status"
+                role="status"
+                aria-live="polite"
+                class="text-[12px] text-v2-text-text-muted"
+              >
+                {文案()}
+              </span>
+            )}
           </Show>
 
           <textarea
@@ -581,6 +618,19 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
               </span>
             </Show>
           </div>
+          <Show when={会话视图()}>
+            {(当前会话) => (
+              <VoiceSessionView
+                session={当前会话()}
+                highlightedTurnId={控制器().highlightedTurnId()}
+                onHighlightTurn={(turnId) => 控制器().highlightTurn(turnId)}
+                onApplyRoleMapping={(mapping) => 控制器().applyRoleMapping(mapping)}
+                onRenameSpeaker={(speakerId, label) => 控制器().renameSpeaker(speakerId, label)}
+                onMergeSpeakers={(fromId, intoId) => 控制器().mergeSpeakers(fromId, intoId)}
+                onSplitSpeaker={(turnId, options) => 控制器().splitSpeaker(turnId, options)}
+              />
+            )}
+          </Show>
         </div>
       </Show>
     </>
