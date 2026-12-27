@@ -1,0 +1,590 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { toaster } from "@opencode-ai/ui/toast"
+import type { JSX } from "solid-js"
+import { render } from "solid-js/web"
+import { LanguageProvider, loadLocaleDict } from "@/context/language"
+import { PlatformProvider, type Platform } from "@/context/platform"
+import { dict as 中文词典 } from "@/i18n/zh"
+import { createVoiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
+import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
+import type { VoicePhase, VoiceState } from "@/voice/types"
+import { VoiceButton } from "@/voice/voice-button"
+import { 创建文档语音控制器, type 文档语音控制器 } from "./voice-draft-controller"
+import {
+  取语音模式,
+  取语音草稿,
+  清空全部语音草稿,
+  设语音草稿校对,
+  设语音草稿文本,
+  type VoiceMode,
+} from "./voice-draft-store"
+import { 重置语音面板偏好仅测试 } from "./voice-panel-prefs"
+import { DocumentVoice, type DocumentVoiceProps } from "./voice-panel"
+
+/**
+ * 031 T011 · 文档语音三模式选择与录音中只读 UI（FR-001 / FR-002 / FR-003 / FR-004 / FR-013 / FR-014 / FR-023 / FR-026 / FR-030）。
+ *
+ * 用真实 `创建文档语音控制器` + 假底层 `VoiceController` + 真实内存草稿 store 驱动
+ * `DocumentVoice`；不碰真实麦克风 / 网络 / 模型。右栏隔离用真实 `VoiceButton` 证明
+ * 025 入口不出现任何模式选择。DOM「不存在」一律布尔比较（`LEARNINGS #013-12`）。
+ */
+
+const 路径 = "docs/note.md"
+
+/** 挂过的卸载函数，`afterEach` 统一收（`LEARNINGS #005-03`：先 dispose、再摘节点）。 */
+const 挂过的: Array<() => void> = []
+
+beforeEach(() => {
+  清空全部语音草稿()
+  重置语音面板偏好仅测试()
+})
+
+afterEach(() => {
+  while (挂过的.length) 挂过的.pop()!()
+  document.body.innerHTML = ""
+  toaster.clear()
+  清空全部语音草稿()
+  重置语音面板偏好仅测试()
+})
+
+/** `LanguageProvider` 的 `init` 会取 platform；本文件不测平台行为，只要一个 web 壳。 */
+// oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- `Platform` 是巨型联合类型，本文件只用到 `platform` 字段。
+const 假平台 = { platform: "web" } as unknown as Platform
+
+/** 渲染进 body，统一套 Platform + Language 两层 provider。 */
+function 挂到(内容: () => JSX.Element, locale: "zh" | "en" = "zh") {
+  const 宿主 = document.createElement("div")
+  document.body.appendChild(宿主)
+  let 已卸 = false
+  const 停 = render(
+    () => (
+      <PlatformProvider value={假平台}>
+        <LanguageProvider locale={locale}>{内容()}</LanguageProvider>
+      </PlatformProvider>
+    ),
+    宿主,
+  )
+  const 卸载 = () => {
+    if (已卸) return
+    已卸 = true
+    停()
+    宿主.remove()
+  }
+  挂过的.push(卸载)
+  return { 宿主, 卸载 }
+}
+
+/** 让 Solid 的渲染队列跑完（同 `voice-panel.test.tsx` 的等法）。 */
+const 歇两拍 = async () => {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+async function 准备中文() {
+  await loadLocaleDict("zh")
+}
+
+interface 假底层语音 extends VoiceController {
+  deps: VoiceControllerDeps
+  enterPhase(phase: VoicePhase): void
+  final(text: string): void
+  preview(stable: string, volatile: string): void
+}
+
+/** 最小假底层 VoiceController：只驱动相位、final 与预览事件，不碰音频/网络。 */
+function 建假底层语音(deps: VoiceControllerDeps): 假底层语音 {
+  let phase: VoicePhase = "idle"
+  const 状态 = (): VoiceState => ({ phase })
+  const 写相位 = (next: VoicePhase) => {
+    phase = next
+    deps.onStateChange?.(状态())
+  }
+  return {
+    deps,
+    state: 状态,
+    elapsedMs: () => 0,
+    droppedFrames: () => 0,
+    toggle() {
+      if (phase === "idle" || phase === "error") 写相位("requesting_permission")
+      else if (phase === "recording") 写相位("finalizing")
+    },
+    cancel() {
+      if (phase !== "idle") 写相位("idle")
+    },
+    dispose() {
+      写相位("idle")
+    },
+    enterPhase(next) {
+      写相位(next)
+    },
+    final(text) {
+      deps.onFinal(text)
+    },
+    preview(stable, volatile) {
+      deps.onPreview(stable, volatile)
+    },
+  }
+}
+
+let 控制器序号 = 0
+
+interface 真环境 {
+  controller: 文档语音控制器
+  coordinator: VoiceCaptureCoordinator
+  voice: () => 假底层语音 | undefined
+}
+
+/** 真实文档语音控制器 + 假底层语音；草稿走真实模块级内存 store。 */
+function 建真环境(选项: { mode?: VoiceMode; path?: string } = {}): 真环境 {
+  const 路径值 = 选项.path ?? 路径
+  let voice: 假底层语音 | undefined
+  const coordinator = createVoiceCaptureCoordinator()
+  const controller = 创建文档语音控制器({
+    path: 路径值,
+    ownerId: `document:${路径值}#panel031-${++控制器序号}`,
+    coordinator,
+    createVoiceController: (deps) => {
+      voice = 建假底层语音(deps)
+      return voice
+    },
+    proofreadApi: {
+      async proofread() {
+        return { kind: "failed" }
+      },
+    },
+    currentModel: () => undefined,
+    toast: () => {},
+    applyInsert: () => true,
+    ...(选项.mode === undefined ? {} : { mode: 选项.mode }),
+  })
+  return { controller, coordinator, voice: () => voice }
+}
+
+function 挂面板(env: 真环境) {
+  const props: DocumentVoiceProps = { path: 路径, controller: env.controller }
+  const { 宿主, 卸载 } = 挂到(() => <DocumentVoice {...props} />, "zh")
+  return { 宿主, 卸载 }
+}
+
+const 槽 = (宿主: HTMLElement, 名: string) => 宿主.querySelector<HTMLElement>(`[data-slot='${名}']`)
+const 有槽 = (宿主: HTMLElement, 名: string) => 槽(宿主, 名) !== null
+
+function 取槽(宿主: HTMLElement, 名: string): HTMLElement {
+  expect(有槽(宿主, 名)).toBe(true)
+  const 元素 = 槽(宿主, 名)
+  if (元素 === null) throw new Error(`缺少 [data-slot='${名}']`)
+  return 元素
+}
+
+function 取按钮(宿主: HTMLElement, 名: string): HTMLButtonElement {
+  const 钮 = 宿主.querySelector<HTMLButtonElement>(`button[data-slot='${名}']`)
+  expect(钮 !== null).toBe(true)
+  if (钮 === null) throw new Error(`缺少 button[data-slot='${名}']`)
+  return 钮
+}
+
+function 取语音框(宿主: HTMLElement): HTMLTextAreaElement {
+  const 框 = 宿主.querySelector<HTMLTextAreaElement>("[data-slot='document-voice-text']")
+  expect(框 !== null).toBe(true)
+  if (框 === null) throw new Error("缺少 textarea[data-slot='document-voice-text']")
+  return 框
+}
+
+/** 模式选择里指定模式的按钮（`data-mode`）。 */
+function 取模式按钮(宿主: HTMLElement, 模式: VoiceMode): HTMLButtonElement {
+  const 钮 = 宿主.querySelector<HTMLButtonElement>(
+    `[data-slot='document-voice-mode-select'] [data-mode='${模式}']`,
+  )
+  expect(钮 !== null).toBe(true)
+  if (钮 === null) throw new Error(`缺少 [data-mode='${模式}']`)
+  return 钮
+}
+
+/** 点击入口展开面板；无草稿时入口会自动开始录音，这里立即取消回到 idle 便于观察/切换模式。 */
+async function 展开面板(宿主: HTMLElement, env: 真环境) {
+  const 入口 = 取按钮(宿主, "document-voice-entry")
+  入口.click()
+  await 歇两拍()
+  if (env.controller.state().phase !== "idle") {
+    env.controller.cancelRecording()
+    await 歇两拍()
+  }
+  expect(有槽(宿主, "document-voice-panel")).toBe(true)
+}
+
+function 点(元素: HTMLElement) {
+  元素.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }))
+}
+
+/** 给 Storage 挂写入探针（happy-dom 的 Storage Proxy 不能靠原型 spy）。 */
+function 挂存储探针(存储: Storage) {
+  const 原写 = 存储.setItem.bind(存储)
+  const 原删 = 存储.removeItem.bind(存储)
+  const 原清 = 存储.clear.bind(存储)
+  const 写 = mock((name: string, value: string) => 原写(name, value))
+  const 删 = mock((name: string) => 原删(name))
+  const 清 = mock(() => 原清())
+  const 定义 = (键: "setItem" | "removeItem" | "clear", 值: unknown) =>
+    Object.defineProperty(存储, 键, { value: 值, configurable: true, writable: true })
+  定义("setItem", 写)
+  定义("removeItem", 删)
+  定义("clear", 清)
+  return {
+    写,
+    删,
+    清,
+    还原() {
+      定义("setItem", 原写)
+      定义("removeItem", 原删)
+      定义("clear", 原清)
+    },
+  }
+}
+
+describe("[FR-001] 文档语音模式选择与默认值", () => {
+  test("[FR-001][FR-013][FR-014] 面板展开出现三模式选择：单人口述/双人对话/多人审讯，默认单人口述，仅位于文档语音面板内", async () => {
+    await 准备中文()
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+
+    // 收起态（只有入口）不出现模式选择。
+    expect(有槽(宿主, "document-voice-mode-select")).toBe(false)
+    expect(宿主.querySelectorAll("[data-mode]").length).toBe(0)
+
+    await 展开面板(宿主, env)
+
+    const 面板 = 取槽(宿主, "document-voice-panel")
+    const 模式组 = 取槽(宿主, "document-voice-mode-select")
+    expect(面板.contains(模式组)).toBe(true)
+    expect(模式组.getAttribute("role")).toBe("group")
+    expect(模式组.getAttribute("aria-label")).toBe(中文词典["voice.mode.label"])
+
+    const 按钮们 = [...模式组.querySelectorAll<HTMLButtonElement>("[data-mode]")]
+    expect(按钮们.map((钮) => 钮.getAttribute("data-mode"))).toEqual([
+      "dictation",
+      "dialogue",
+      "interrogation",
+    ])
+    expect(按钮们.map((钮) => 钮.textContent)).toEqual([
+      中文词典["voice.mode.dictation"],
+      中文词典["voice.mode.dialogue"],
+      中文词典["voice.mode.interrogation"],
+    ])
+    expect(按钮们.map((钮) => 钮.textContent)).toEqual(["单人口述", "双人对话", "多人审讯"])
+    for (const 钮 of 按钮们) {
+      expect(钮.tagName).toBe("BUTTON")
+      expect(钮.type).toBe("button")
+    }
+
+    // 默认单人口述：仅 dictation aria-pressed=true。
+    expect(取模式按钮(宿主, "dictation").getAttribute("aria-pressed")).toBe("true")
+    expect(取模式按钮(宿主, "dialogue").getAttribute("aria-pressed")).toBe("false")
+    expect(取模式按钮(宿主, "interrogation").getAttribute("aria-pressed")).toBe("false")
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(env.controller.mode()).toBe("dictation")
+  })
+
+  test("[FR-002] 右栏语音按钮不出现模式选择/模式入口（右栏维持 025 单人口述）", async () => {
+    await 准备中文()
+    let 切换 = 0
+    const { 宿主 } = 挂到(
+      () => <VoiceButton state={{ phase: "idle" }} available onToggle={() => 切换++} />,
+      "zh",
+    )
+
+    expect(宿主.querySelector("[data-slot='document-voice-mode-select']") === null).toBe(true)
+    expect(宿主.querySelectorAll("[data-mode]").length).toBe(0)
+    expect(宿主.querySelector("[data-slot='document-voice-panel']") === null).toBe(true)
+    const 文案 = 宿主.textContent ?? ""
+    for (const 键 of ["voice.mode.label", "voice.mode.dictation", "voice.mode.dialogue", "voice.mode.interrogation"] as const) {
+      expect(文案.includes(中文词典[键])).toBe(false)
+    }
+    expect(切换).toBe(0)
+  })
+})
+
+describe("[FR-003] 模式切换与未插入草稿保护", () => {
+  test("[FR-003] 无草稿切换模式成功：选中态与 store 更新，下一次录音按新模式生成会话", async () => {
+    await 准备中文()
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+    await 展开面板(宿主, env)
+
+    expect(取语音模式(路径)).toBe("dictation")
+    点(取模式按钮(宿主, "dialogue"))
+    await 歇两拍()
+
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(env.controller.mode()).toBe("dialogue")
+    expect(取模式按钮(宿主, "dictation").getAttribute("aria-pressed")).toBe("false")
+    expect(取模式按钮(宿主, "dialogue").getAttribute("aria-pressed")).toBe("true")
+    expect(取模式按钮(宿主, "interrogation").getAttribute("aria-pressed")).toBe("false")
+    expect(宿主.querySelector("[data-slot='document-voice-mode-hint']") === null).toBe(true)
+
+    // 切换只影响下一次录音：开始录音后多模式会话 ID 生效（单人口述不生成）。
+    取按钮(宿主, "document-voice-mic").click()
+    await 歇两拍()
+    expect(env.controller.state().phase).toBe("requesting_permission")
+    const 会话ID = env.controller.sessionId()
+    expect(typeof 会话ID === "string" && 会话ID !== "").toBe(true)
+    expect(env.voice()?.deps.diarizationSessionId?.()).toBe(会话ID)
+  })
+
+  test("[FR-003] 存在未插入草稿切换被拒：提示 modeSwitchBlocked，模式和草稿均不变；清空后可切换", async () => {
+    await 准备中文()
+    设语音草稿文本(路径, "已识别草稿")
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+    await 展开面板(宿主, env)
+
+    expect(取语音框(宿主).value).toBe("已识别草稿")
+    expect(取语音模式(路径)).toBe("dictation")
+
+    点(取模式按钮(宿主, "dialogue"))
+    await 歇两拍()
+
+    // 保持当前草稿模式与内容，不静默覆盖/混用。
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(取模式按钮(宿主, "dictation").getAttribute("aria-pressed")).toBe("true")
+    expect(取模式按钮(宿主, "dialogue").getAttribute("aria-pressed")).toBe("false")
+    expect(取语音草稿(路径)?.text).toBe("已识别草稿")
+    expect(取语音框(宿主).value).toBe("已识别草稿")
+    const 提示 = 取槽(宿主, "document-voice-mode-hint")
+    expect(提示.textContent).toBe(中文词典["voice.document.modeSwitchBlocked"])
+    expect(提示.getAttribute("role")).toBe("status")
+
+    // 用户先清空草稿后即可切换，提示随之消失。
+    取按钮(宿主, "document-voice-clear").click()
+    await 歇两拍()
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(宿主.querySelector("[data-slot='document-voice-mode-hint']") === null).toBe(true)
+
+    点(取模式按钮(宿主, "dialogue"))
+    await 歇两拍()
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(取模式按钮(宿主, "dialogue").getAttribute("aria-pressed")).toBe("true")
+    expect(宿主.querySelector("[data-slot='document-voice-mode-hint']") === null).toBe(true)
+  })
+
+  test("[FR-003][FR-004] 录音忙碌阶段模式选择禁用并提示先停止；绕过 disabled 也不改变模式", async () => {
+    await 准备中文()
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    // 入口无草稿自动开始录音：requesting_permission 已属采集忙碌。
+    expect(env.controller.state().phase).toBe("requesting_permission")
+    for (const 相位 of ["requesting_permission", "connecting", "recording", "finalizing"] as const) {
+      env.voice()!.enterPhase(相位)
+      await 歇两拍()
+      for (const 模式 of ["dictation", "dialogue", "interrogation"] as const) {
+        expect(取模式按钮(宿主, 模式).disabled, `${相位} 时 ${模式} 应禁用`).toBe(true)
+      }
+      expect(取槽(宿主, "document-voice-mode-hint").textContent).toBe(
+        中文词典["voice.document.modeRecordingLocked"],
+      )
+    }
+
+    // 程序化绕过 disabled 点击模式按钮：不得切换模式或改写草稿。
+    点(取模式按钮(宿主, "dialogue"))
+    await 歇两拍()
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(取模式按钮(宿主, "dictation").getAttribute("aria-pressed")).toBe("true")
+    expect(取语音草稿(路径)).toBe(undefined)
+
+    // 停止后恢复可选，提示消失。
+    env.controller.cancelRecording()
+    await 歇两拍()
+    expect(取模式按钮(宿主, "dialogue").disabled).toBe(false)
+    expect(宿主.querySelector("[data-slot='document-voice-mode-hint']") === null).toBe(true)
+  })
+})
+
+describe("[FR-023] 录音中文本框只读规则", () => {
+  test("[FR-023] 双人/审讯录音中文本框只读 + 明确提示 + 人工输入不生效；停止后解除只读", async () => {
+    await 准备中文()
+    for (const 模式 of ["dialogue", "interrogation"] as const) {
+      清空全部语音草稿()
+      const env = 建真环境()
+      const { 宿主, 卸载 } = 挂面板(env)
+      await 展开面板(宿主, env)
+
+      点(取模式按钮(宿主, 模式))
+      await 歇两拍()
+      expect(取语音模式(路径)).toBe(模式)
+
+      取按钮(宿主, "document-voice-mic").click()
+      await 歇两拍()
+      env.voice()!.enterPhase("recording")
+      await 歇两拍()
+      env.voice()!.final("实时转写")
+      await 歇两拍()
+
+      const 框 = 取语音框(宿主)
+      expect(框.value).toBe("实时转写")
+      expect(框.readOnly, `${模式} 录音中应只读`).toBe(true)
+      expect(框.getAttribute("aria-readonly")).toBe("true")
+      const 提示 = 取槽(宿主, "document-voice-readonly-hint")
+      expect(提示.textContent).toBe(中文词典["voice.document.recordingReadonly"])
+      expect(框.getAttribute("aria-describedby") === 提示.id).toBe(true)
+
+      // 人工编辑被拒绝：草稿保持实时转写，不静默覆盖。
+      框.value = "人工篡改"
+      框.dispatchEvent(new Event("input", { bubbles: true }))
+      await 歇两拍()
+      expect(取语音草稿(路径)?.text).toBe("实时转写")
+
+      // 停止（recording → finalizing → idle）后解除只读并恢复可编辑提示位。
+      取按钮(宿主, "document-voice-mic").click()
+      await 歇两拍()
+      expect(env.controller.state().phase).toBe("finalizing")
+      expect(框.readOnly).toBe(true)
+      env.voice()!.enterPhase("idle")
+      await 歇两拍()
+      expect(env.controller.state().phase).toBe("idle")
+      expect(框.readOnly).toBe(false)
+      expect(框.getAttribute("aria-readonly") === null).toBe(true)
+      expect(有槽(宿主, "document-voice-readonly-hint")).toBe(false)
+
+      卸载()
+      await 歇两拍()
+    }
+  })
+
+  test("[FR-023][FR-030] 单人口述录音中文本框保持可编辑（既有 030 行为不回归）", async () => {
+    await 准备中文()
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+
+    // 无草稿入口点击：展开 + 开始单人口述录音。
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    env.voice()!.enterPhase("recording")
+    await 歇两拍()
+    expect(env.controller.state().phase).toBe("recording")
+    expect(取语音模式(路径)).toBe("dictation")
+
+    env.voice()!.final("实时")
+    await 歇两拍()
+
+    const 框 = 取语音框(宿主)
+    expect(框.value).toBe("实时")
+    expect(框.readOnly).toBe(false)
+    expect(框.getAttribute("aria-readonly") === null).toBe(true)
+    expect(有槽(宿主, "document-voice-readonly-hint")).toBe(false)
+
+    框.value = "人工修改"
+    框.dispatchEvent(new Event("input", { bubbles: true }))
+    await 歇两拍()
+    expect(取语音草稿(路径)?.text).toBe("人工修改")
+  })
+})
+
+describe("[FR-004][FR-030] 既有 030 槽位/状态条保留", () => {
+  test("[FR-004][FR-030] 展开面板保留既有全部槽位、字号按钮、预览条/校对条互斥与占用提示", async () => {
+    await 准备中文()
+    设语音草稿文本(路径, "保留草稿")
+    设语音草稿校对(路径, "corrected")
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+    await 展开面板(宿主, env)
+
+    for (const 名 of [
+      "document-voice-panel",
+      "document-voice-mode-select",
+      "document-voice-text",
+      "document-voice-actions",
+      "document-voice-mic",
+      "document-voice-clear",
+      "document-voice-insert",
+    ]) {
+      expect(有槽(宿主, 名), `缺少 ${名}`).toBe(true)
+    }
+    expect(宿主.querySelector("[data-action='voice-font-smaller']") !== null).toBe(true)
+    expect(宿主.querySelector("[data-action='voice-font-larger']") !== null).toBe(true)
+    expect(取语音框(宿主).value).toBe("保留草稿")
+
+    // 非录音 + corrected ⇒ 校对条显示，预览条隐藏。
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(true)
+    expect(有槽(宿主, "voice-preview-strip")).toBe(false)
+
+    // 被其他入口占用 ⇒ 操作栏内出现既有 voice-capture-busy 且话筒禁用。
+    expect(env.coordinator.tryAcquire("other-owner")).toBe(true)
+    await 歇两拍()
+    expect(有槽(宿主, "voice-capture-busy")).toBe(true)
+    expect(取按钮(宿主, "document-voice-mic").disabled).toBe(true)
+    env.coordinator.release("other-owner")
+    await 歇两拍()
+    expect(有槽(宿主, "voice-capture-busy")).toBe(false)
+
+    // 录音阶段 ⇒ 预览条占槽、校对条让位；模式选择仍在面板内（禁用）。
+    取按钮(宿主, "document-voice-mic").click()
+    await 歇两拍()
+    env.voice()!.enterPhase("recording")
+    env.voice()!.preview("稳定句", "波动句")
+    await 歇两拍()
+    expect(有槽(宿主, "voice-preview-strip")).toBe(true)
+    expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
+    expect(有槽(宿主, "document-voice-mode-select")).toBe(true)
+    expect(取模式按钮(宿主, "dictation").disabled).toBe(true)
+  })
+})
+
+describe("[FR-026] 无存储/网络副作用", () => {
+  test("[FR-026] 模式选择、草稿保护与只读交互全程不写本地存储、不发网络请求", async () => {
+    await 准备中文()
+    localStorage.clear()
+    sessionStorage.clear()
+    const 本地 = 挂存储探针(localStorage)
+    const 会话 = 挂存储探针(sessionStorage)
+    const 原fetch = globalThis.fetch
+    let fetchCalls = 0
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针替身
+    globalThis.fetch = (async () => {
+      fetchCalls++
+      throw new Error("模式面板不应发起网络请求")
+    }) as unknown as typeof fetch
+
+    try {
+      const env = 建真环境()
+      const { 宿主 } = 挂面板(env)
+      await 展开面板(宿主, env)
+      点(取模式按钮(宿主, "dialogue"))
+      await 歇两拍()
+      点(取模式按钮(宿主, "interrogation"))
+      await 歇两拍()
+      设语音草稿文本(路径, "保护草稿")
+      await 歇两拍()
+      点(取模式按钮(宿主, "dictation"))
+      await 歇两拍()
+      expect(取槽(宿主, "document-voice-mode-hint").textContent).toBe(
+        中文词典["voice.document.modeSwitchBlocked"],
+      )
+      取按钮(宿主, "document-voice-clear").click()
+      await 歇两拍()
+
+      expect(fetchCalls).toBe(0)
+      expect(本地.写.mock.calls).toEqual([])
+      expect(本地.删.mock.calls).toEqual([])
+      expect(本地.清.mock.calls).toEqual([])
+      expect(会话.写.mock.calls).toEqual([])
+      expect(会话.删.mock.calls).toEqual([])
+      expect(会话.清.mock.calls).toEqual([])
+      expect(localStorage.length).toBe(0)
+      expect(sessionStorage.length).toBe(0)
+
+      // 探针自检：确认包装确实接在真实 Storage 上（避免假绿）。
+      localStorage.setItem("probe", "1")
+      sessionStorage.setItem("probe", "1")
+      expect(本地.写.mock.calls.length).toBe(1)
+      expect(会话.写.mock.calls.length).toBe(1)
+    } finally {
+      本地.还原()
+      会话.还原()
+      globalThis.fetch = 原fetch
+      localStorage.clear()
+      sessionStorage.clear()
+    }
+  })
+})

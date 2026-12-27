@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, type JSX } from "solid-js"
 import { useLanguage } from "@/context/language"
 import type { dict as en } from "@/i18n/en"
 import { showToast } from "@/utils/toast"
@@ -12,10 +12,11 @@ import { VoicePreviewStrip } from "@/voice/voice-preview-strip"
 import { VoiceProofreadStrip } from "@/voice/voice-proofread-strip"
 import {
   创建文档语音控制器,
+  type 模式切换原因,
   type 文档语音控制器,
   type 文档语音草稿存储,
 } from "./voice-draft-controller"
-import { 取语音草稿, 语音草稿字数 } from "./voice-draft-store"
+import { 取语音草稿, 语音草稿字数, type VoiceMode } from "./voice-draft-store"
 import {
   语音框最大字号,
   语音框最大高度比例,
@@ -93,6 +94,13 @@ const 钮类 =
 /** 操作栏按钮：单行不折行（FR-004 同一行）。 */
 const 动作钮类 = `${钮类} shrink-0 whitespace-nowrap`
 
+/** 031 三模式选择项（仅文档编辑态语音面板；文案取既有 i18n key）。 */
+const 语音模式项 = [
+  { mode: "dictation", 文案键: "voice.mode.dictation" },
+  { mode: "dialogue", 文案键: "voice.mode.dialogue" },
+  { mode: "interrogation", 文案键: "voice.mode.interrogation" },
+] as const satisfies ReadonlyArray<{ mode: VoiceMode; 文案键: keyof typeof en }>
+
 /** 每实例唯一的采集 owner 序号（data-model §4；同路径分屏也不可同时持有）。 */
 let 实例序号 = 0
 const 取ownerId = (path: string) => `document:${path}#${++实例序号}`
@@ -100,6 +108,7 @@ const 取ownerId = (path: string) => `document:${path}#${++实例序号}`
 export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   const language = useLanguage()
   const [展开, 设展开] = createSignal(false)
+  const [模式提示, 设模式提示] = createSignal<模式切换原因 | undefined>(undefined)
 
   let 语音框: HTMLTextAreaElement | undefined
 
@@ -215,11 +224,14 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     ),
   )
 
-  // 切换文档：面板收起（本地展开状态不跨文档保留）。
+  // 切换文档：面板收起（本地展开状态不跨文档保留），清掉上一文档的模式提示。
   createEffect(
     on(
       () => props.path,
-      () => 设展开(false),
+      () => {
+        设展开(false)
+        设模式提示(undefined)
+      },
       { defer: true },
     ),
   )
@@ -248,6 +260,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
 
   const 入口提示id = `document-voice-entry-busy-${createUniqueId()}`
   const 面板提示id = `document-voice-panel-busy-${createUniqueId()}`
+  const 只读提示id = `document-voice-readonly-${createUniqueId()}`
 
   const 草稿 = () => (props.store ? props.store.get(props.path) : 取语音草稿(props.path))
   const 草稿文本 = () => 草稿()?.text ?? ""
@@ -299,6 +312,37 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     )
   }
 
+  // 031 模式选择（FR-001/FR-003）：读 controller().mode()；切换结果拒绝时保持原模式与草稿。
+  const 当前模式 = () => 控制器().mode()
+  const 转写只读 = () => 控制器().transcriptReadOnly()
+  const 有未插入草稿 = () => 草稿文本() !== "" || 控制器().session() !== undefined
+
+  const 点模式 = (next: VoiceMode) => {
+    if (采集忙碌()) return
+    const 结果 = 控制器().setMode(next)
+    if (结果.ok) {
+      设模式提示(undefined)
+      return
+    }
+    设模式提示(结果.reason)
+  }
+
+  const 模式提示文案 = () => {
+    if (采集忙碌()) return language.t("voice.document.modeRecordingLocked")
+    const 原因 = 模式提示()
+    if (原因 === "draft_pending") return language.t("voice.document.modeSwitchBlocked")
+    if (原因 === "recording") return language.t("voice.document.modeRecordingLocked")
+    return undefined
+  }
+
+  // 提示只在原因仍成立时保留：草稿被清空/插入或离开录音态后自动清除，避免残留假提示。
+  createEffect(() => {
+    const 原因 = 模式提示()
+    if (原因 === undefined) return
+    if (原因 === "draft_pending" && !有未插入草稿()) 设模式提示(undefined)
+    if (原因 === "recording" && !采集忙碌()) 设模式提示(undefined)
+  })
+
   // 组合中 / 待定稿未冲刷时不允许插入（控制器 `canInsert()` 的同一判据；不丢已识别 final）。
   const 插入禁用 = () => 草稿文本() === "" || 采集忙碌() || !控制器().canInsert()
   const 点插入 = () => {
@@ -349,6 +393,46 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
           data-slot="document-voice-panel"
           class="flex w-full flex-col gap-2 rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-2"
         >
+          {/* 031 模式选择：仅文档编辑态语音面板；录音忙碌阶段禁用并提示先停止。 */}
+          <div
+            data-slot="document-voice-mode-select"
+            role="group"
+            aria-label={language.t("voice.mode.label")}
+            class="flex flex-nowrap items-center gap-1 overflow-x-auto"
+          >
+            <For each={语音模式项}>
+              {(项) => (
+                <button
+                  type="button"
+                  data-mode={项.mode}
+                  aria-pressed={当前模式() === 项.mode}
+                  disabled={采集忙碌()}
+                  onMouseDown={(事件) => 事件.preventDefault()}
+                  onClick={() => 点模式(项.mode)}
+                  class={`${动作钮类} ${
+                    当前模式() === 项.mode
+                      ? "bg-v2-overlay-simple-overlay-hover text-v2-text-text-base"
+                      : ""
+                  }`}
+                >
+                  {language.t(项.文案键)}
+                </button>
+              )}
+            </For>
+          </div>
+          <Show when={模式提示文案()}>
+            {(文案) => (
+              <span
+                data-slot="document-voice-mode-hint"
+                role="status"
+                aria-live="polite"
+                class="text-[12px] text-v2-state-fg-danger"
+              >
+                {文案()}
+              </span>
+            )}
+          </Show>
+
           {/* 状态槽互斥：录音/定稿只显示预览条；其余阶段才按校对态显示校对条。 */}
           <Show when={录音阶段()}>
             <VoicePreviewStrip
@@ -371,9 +455,16 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
             }}
             value={草稿文本()}
             placeholder={language.t("voice.document.placeholder")}
+            readOnly={转写只读()}
+            aria-readonly={转写只读() ? "true" : undefined}
+            aria-describedby={转写只读() ? 只读提示id : undefined}
             style={{ height: `${语音框高度()}px`, "font-size": `${语音框字号()}px` }}
             class="w-full resize-y min-h-16 max-h-[50vh] rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-3 font-sans text-v2-text-text-base outline-none"
-            onInput={(事件) => 控制器().userEditedText(事件.currentTarget.value)}
+            onInput={(事件) => {
+              // 031 FR-023：双人/审讯录音中只读；控制器同样有守卫，这里不把人工输入送进去。
+              if (转写只读()) return
+              控制器().userEditedText(事件.currentTarget.value)
+            }}
             onCompositionStart={() => 控制器().setComposing(true)}
             onCompositionEnd={(事件) => {
               // Chromium 在 compositionend 时 DOM 已是提交后的文本（组合中间态留在了 store 里
@@ -384,6 +475,15 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
               控制器().setComposing(false)
             }}
           />
+          <Show when={转写只读()}>
+            <span
+              id={只读提示id}
+              data-slot="document-voice-readonly-hint"
+              class="text-[12px] text-v2-text-text-muted"
+            >
+              {language.t("voice.document.recordingReadonly")}
+            </span>
+          </Show>
 
           <div data-slot="document-voice-actions" class="flex flex-nowrap items-center gap-2 overflow-x-auto">
             <button
