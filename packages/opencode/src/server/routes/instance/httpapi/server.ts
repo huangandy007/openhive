@@ -141,6 +141,7 @@ import { OpenhiveModelConfig } from "@/server/openhive/model-config-routes"
 import { OpenhiveBrowserAutomation } from "@/server/openhive/browser-automation"
 import { OpenhiveBrowserRelay } from "@/server/openhive/browser-relay-http"
 import { OpenhiveVoiceProofread } from "@/server/openhive/voice-proofread"
+import { OpenhiveVoiceStructure } from "@/server/openhive/voice-structure"
 import { OpenhiveGovernanceAccounts } from "@/server/openhive/governance-accounts"
 import { OpenhiveGovernanceAssets } from "@/server/openhive/governance-assets"
 import { OpenhiveGovernanceAssetGroups } from "@/server/openhive/governance-asset-groups"
@@ -496,6 +497,12 @@ export function createRoutes(
     // `InstanceStore.provide` 补 `InstanceRef`。
     // 【保留的定制 · 同步上游时不要丢】—— openhive 语音转写（025）。
     OpenhiveVoiceProofread.routes,
+    // openhive 语音结构出口（031 T008）：`POST /openhive/voice/paragraph`。
+    // 单人口述校对后只插段落换行，后端严格校验只新增 `\n`；模型不可用/解析失败/校验失败
+    // 一律 200 `{status:"failed", text:原文}`（fail-open）。模型调用/词表/超时复用
+    // `voice-proofread.ts`；Provider 与 InstanceStore 同样在层构造期捕获。
+    // 【保留的定制 · 同步上游时不要丢】—— openhive 语音转写（031）。
+    OpenhiveVoiceStructure.routes,
     // openhive 账号管理出口（010 T005）：列表 / 详情 / 录入 / 重置 / 停用 / 启用 / 批量停用（FR-004）。
     // 沙箱根与项目出口共用同一个 `AnchorWorkspace.Config`（`provisionUser` 要在这里建目录——
     // 两处漂了就是「账号建在 A、文件树去 B 找」）；业务 PG 与上面几项共用同一个实例
