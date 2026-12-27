@@ -8,8 +8,8 @@
 // 断言覆盖 5 类：
 //   1. docker-compose.yaml：stt-server 段存在且无 ports:，secrets: 挂载存在；
 //   2. stt/openhive.yaml：逐键存在且值等于 data-model.md §7.3；
-//   3. nginx 模板：必需指令齐全（Origin 403 先于 auth、cookie 限流键、内部头开关、
-//      审计格式），且不配置 location /metrics；
+//   3. nginx 模板：必需指令齐全（/stt/ WS 的 Origin 403 先于 auth、cookie 限流键、
+//      内部头开关、审计格式；/stt/diarization/ 只读 GET 不设 Origin 403），且不配置 location /metrics；
 //   4. models.sha256.example：sha256sum 文本格式；真实 models.sha256 不入仓；
 //   5. 两个 entrypoint .sh：LF 行尾 + `sh -n` 语法检查（sh 不可用则明确失败）。
 //
@@ -382,10 +382,12 @@ if (conf) {
     "/stt/diarization/ 位于 /stt/ 之前（最长前缀匹配同时明确顺序）",
   )
   if (diar !== null) {
+    // 浏览器同源 GET（fetch credentials:"same-origin"）不发送 Origin 头；若在此套 Origin 403，
+    // 生产环境所有说话人分离查询都会 403。只读且已鉴权的 GET 不设 Origin 门；WS /stt/ 仍需 Origin。
     expect(
-      /if\s*\(\$voice_origin_ok\s*=\s*0\)\s*\{\s*return\s+403;\s*\}/.test(diar),
+      !/\$voice_origin_ok/.test(diar) && !/return\s+403;/.test(diar),
       CONF,
-      "[FR-019] /stt/diarization/ 先判 Origin：if ($voice_origin_ok = 0) return 403",
+      "[031] /stt/diarization/ 不设 Origin 403 门（浏览器同源 GET 不带 Origin；保留 auth_request/Bearer/限流/审计）",
     )
     expect(
       !/limit_conn\s+voice_conn\s+1;/.test(diar),
@@ -764,6 +766,16 @@ if (readmeMd) {
   )
   expect(readmeMd.includes("cam++"), README_MD, "[FR-013] 记录 cam++ 说话人模型与长会话验收")
   expect(readmeMd.includes("10800"), README_MD, "[FR-024] 记录长会话上限 10800（≥2h 验收）")
+  expect(
+    readmeMd.includes("同源 GET") && /不发送 Origin|不带 Origin/.test(readmeMd),
+    README_MD,
+    "[031] 说明浏览器同源 GET 不发送 Origin、/stt/diarization/ 不做 Origin 403",
+  )
+  expect(
+    readmeMd.includes("nginx -t") && readmeMd.includes("/stt/diarization/sessions/"),
+    README_MD,
+    "[031] 记录目标机 nginx -t 与 /stt/diarization/ GET 检查命令",
+  )
 }
 
 // ─────────────────────────── 汇总 ───────────────────────────

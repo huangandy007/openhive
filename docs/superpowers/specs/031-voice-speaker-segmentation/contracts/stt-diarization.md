@@ -53,8 +53,12 @@ WS /stt/ws/transcribe?model=paraformer-zh-streaming[&diarizationSession=<session
 
 ```http
 GET /stt/diarization/sessions/{sessionId}
-Authorization: Bearer <nginx 注入的内部 token>   # 独立限流桶 + 同套 Origin/auth_request/Bearer 保护
+Authorization: Bearer <nginx 注入的内部 token>   # 独立限流桶 + auth_request/Bearer/审计保护；不设 Origin 403
 ```
+
+- 浏览器以同源 `fetch(GET, { credentials: "same-origin" })` 调用时**不发送 `Origin` 头**（仅 `Referer`），
+  因此该只读查询入口不得套用 `/stt/` WS 握手的 Origin 403 门；身份由 `auth_request /_auth` +
+  内部 Bearer 保护。`/stt/` 的 WebSocket 握手仍要求 Origin 精确匹配 `${OPENHIVE_ORIGIN}`。
 
 响应 200（合法会话）：
 
@@ -78,9 +82,9 @@ Authorization: Bearer <nginx 注入的内部 token>   # 独立限流桶 + 同套
 - 若某段无 embedding：`embedding` 字段省略（不是 `null` 数组）；前端标记低置信。
 - 响应只含段元数据与文本；不返回音频、不返回 speaker 标签（聚类在前端完成）。
 - 运行期边界：生产经 nginx `location /stt/`（WS：Origin/auth_request/限流/Bearer）与
-  `location /stt/diarization/`（查询：同套 Origin/auth_request/Bearer/审计，独立限流桶，不套
-  `limit_conn voice_conn 1`，避免 WS 关闭握手期间查询撞 429），不能额外暴露公网端口；开发真栈经既有
-  Vite `/stt` 代理；测试用假响应/本地进程。
+  `location /stt/diarization/`（查询：auth_request/Bearer/审计；只读同源 GET 不设 Origin 403，
+  独立限流桶，不套 `limit_conn voice_conn 1`，避免 WS 关闭握手期间查询撞 429），不能额外暴露公网端口；
+  开发真栈经既有 Vite `/stt` 代理；测试用假响应/本地进程。
 
 ## 5. 配置与部署
 

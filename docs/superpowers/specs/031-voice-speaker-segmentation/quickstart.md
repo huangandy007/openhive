@@ -64,7 +64,7 @@ sh -n deploy/voice/entrypoint.sh
 sh -n deploy/voice/nginx/entrypoint.sh
 ```
 
-必须保持既有安全断言（stt-server 无宿主端口、nginx Origin/auth_request/限流/`/metrics` 不暴露）并新增：2pass 代码/配置挂载、cam++ 模型清单/示例路径、长会话限制 ≥10800、入口执行 2pass 启动层。
+必须保持既有安全断言（stt-server 无宿主端口、`/stt/` WS 的 nginx Origin/auth_request/限流/`/metrics` 不暴露）并新增：2pass 代码/配置挂载、cam++ 模型清单/示例路径、长会话限制 ≥10800、入口执行 2pass 启动层；`/stt/diarization/` 只读 GET 不得设 Origin 403（浏览器同源 GET 不发送 Origin），保留 auth_request/内部 Bearer/独立限流/审计与置于 `/stt/` 之前的顺序。
 
 ## 3. 真浏览器 e2e（假 STT / 假 diarization / 假 structure）
 
@@ -88,7 +88,7 @@ e2e 夹具通过 `page.routeWebSocket` 假 STT（含保留 `diarizationSession` 
 ## 4. 真实 2pass / 真栈手动验收（按环境执行）
 
 1. 启动自定义 2pass STT（仓库 `deploy/voice/stt/2pass`；配置 `spk_model: cam++`、`limits.max_session_seconds: 10800`；模型目录含 paraformer/fsmn-vad/ct-punc/cam++），确认 `/healthz` 及 WS 连接；先跑单人口述回归确认不传 `diarizationSession` 时行为不变且 cam++ 未懒加载（日志元数据）。
-2. 在多模式录音中确认 WS query 带 `diarizationSession`；停止后调用 `GET /stt/diarization/sessions/{id}` 能返回段与 embedding；`404`/失败时 UI 降级提示。
+2. 在多模式录音中确认 WS query 带 `diarizationSession`；停止后调用 `GET /stt/diarization/sessions/{id}` 能返回段与 embedding；`404`/失败时 UI 降级提示。经 nginx 前门验证时用**不带 Origin 的同源 GET**（浏览器同源 GET 不发送 Origin）：合法 Cookie 应为 `200`/`404`（不能是 `403`），无 Cookie 应为 `401`；并执行 `docker compose exec nginx nginx -t` 确认模板渲染后语法有效。
 3. 用 2–3 人轮流发言的中文样本核对说话人归属（记录真实样本准确率/混淆；不承诺重叠分离）。
 4. 审讯手动映射→整理稿核对：确认说明保留、口癖精简、关键数字/专名/否定/存疑 `〔?原词〕` 保留；故意注入校验失败样本确认 fallback/提示；来源跳转可定位。
 5. 2 小时连续录音 CPU 长时验收（合成音频或真实/回放样本，按环境选）：记录 embedding/ASR/校对/整理耗时、内存峰值、停止后等待；不得整场重跑 ASR、不得音频落盘/内存无界增长。本机无法完成的目标机容器/nginx 运行期项按 025 口径记「未跑（目标机）」。

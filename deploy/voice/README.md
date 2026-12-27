@@ -20,7 +20,7 @@
 | `docker-compose.yaml` | stt-server（无宿主端口）+ nginx（80/443）；挂载 2pass 启动层 | 目标机 |
 | `entrypoint.sh` | stt-server 入口：token 非空 + `models.sha256` 逐文件校验（配置 `spk_model` 时额外校验 cam++）→ exec 2pass 启动层 | 容器内 |
 | `nginx/entrypoint.sh` | 包装 entrypoint：先导出 `STT_INTERNAL_TOKEN` 再 exec 官方入口 | 容器内 |
-| `nginx/templates/voice.conf.template` | 同源前门：Origin → 限流 → auth_request → WS 升级；`/stt/diarization/` 查询使用独立限流桶（不套 `/stt/` 单连接限流） | 容器内 |
+| `nginx/templates/voice.conf.template` | 同源前门：`/stt/` WS 握手 Origin 403 → 限流 → auth_request → WS 升级；`/stt/diarization/` 只读 GET 不设 Origin 403（浏览器同源 GET 不带 Origin），使用独立限流桶（不套 `/stt/` 单连接限流） | 容器内 |
 | `stt/openhive.yaml` | 参考配置（025/030 静态断言保留；长会话已同步 10800；运行时以 `stt/2pass/configs/2pass.yaml` 为准） | 容器内 |
 | `stt/2pass/` | 自定义两遍 STT 启动层（`stt_2pass.py` / `diarization.py` / `zh_numbers.py` / `configs/2pass.yaml`）与 Python 回归；含 cam++ 说话人分离 | 本机 / 容器内 |
 | `models.sha256.example` | 哈希清单格式样例（含 cam++ 相对路径；真实文件目标机生成） | 目标机 |
@@ -57,11 +57,22 @@
 - 长会话与说话人分离的真实验收（2 小时连续录音 CPU 长时、真实样本归属）只能在目标机执行，
   按 `docs/superpowers/specs/031-voice-speaker-segmentation/quickstart.md §4` 记录；本机记「未跑（目标机）」。
 - **nginx 说话人分离查询入口（031）**：`voice.conf.template` 在 `/stt/` 之前新增
-  `location /stt/diarization/`，保留 Origin 403 / `auth_request /_auth` / 内部 Bearer / `stt_meta`
-  审计，但使用独立限流桶（`voice_diarization_conn` / `voice_diarization_req`）且**不套**
+  `location /stt/diarization/`，保留 `auth_request /_auth` / 内部 Bearer / `stt_meta` 审计，
+  **不设 Origin 403**：浏览器同源 GET（`fetch(GET, { credentials: "same-origin" })`）**不发送 Origin**
+  （只带 Referer），若套 Origin 门会导致生产所有查询恒 403；只读且已鉴权的查询不依赖 Origin。
+  `/stt/` 的 WS 握手仍保留 Origin 403/auth_request/内部 Bearer/单连接限流。`/stt/diarization/`
+  使用独立限流桶（`voice_diarization_conn` / `voice_diarization_req`）且**不套**
   `limit_conn voice_conn 1`：浏览器在 `session.closed` 后 WS 关闭握手可能尚未完成，查询不能因此
-  与 WS 连接合并计数触发 429。`/stt/` 的 WS 单连接限流与 Origin/auth_request/Bearer 保持原样。
-  本机仅静态断言；真实 nginx 运行期（`nginx -t` / `check.sh` / 连接上限实测）记「未跑（目标机）」。
+  与 WS 连接合并计数触发 429。
+  本机仅静态断言；真实 nginx 运行期（`nginx -t` / 同源 GET 查询 / `check.sh` / 连接上限实测）
+  记「未跑（目标机）」。目标机验证命令：
+
+  ```bash
+  docker compose exec nginx nginx -t          # 模板渲染后配置语法校验
+  # 浏览器同源 GET 不带 Origin；合法 Cookie 期望 200/404（不是 403），无 Cookie 期望 401
+  curl -sS -o /dev/null -w '%{http_code}\n' -H "Cookie: <会话>"
+    https://<域>/stt/diarization/sessions/<sessionId>
+  ```
 
 ---
 
@@ -173,7 +184,7 @@ bun deploy/voice/smoke.ts --dry
 | `smoke.ts` 真实 5–10 路 | 需目标机与多账号 |
 | 真机听写 / 20/40 路压测 / CER | 见 `quickstart.md §5` |
 | 2pass 容器内启动 / cam++ 模型校验 / 2 小时长会话（10800s） | 本机无 docker；需目标机模型与音频 |
-| `/stt/diarization/sessions/{id}` 经 nginx 前门查询 | 本机无 nginx/docker；见 031 quickstart §4 |
+| `/stt/diarization/sessions/{id}` 经 nginx 前门查询（同源 GET 无 Origin 不 403；`nginx -t`） | 本机无 nginx/docker；见 031 quickstart §4；静态断言与模板已改，运行期待目标机 |
 
 ---
 

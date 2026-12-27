@@ -8,6 +8,9 @@
 # 不用 $openhive_user：limit_conn / limit_req 在 preaccess 阶段执行，而 auth_request_set
 # 在 access 阶段之后才赋值，届时为空串 ⇒ nginx 对空 key 不计入 ⇒ 限流静默失效。
 map $cookie_openhive_uid $voice_user { default $cookie_openhive_uid; "" ""; }
+# Origin 白名单：只用于 /stt/ 的 WebSocket 握手（浏览器 WS 一定带 Origin）。
+# 浏览器同源 GET（fetch credentials:"same-origin"）不发送 Origin 头，HTTP 头只有 Referer；
+# 因此 /stt/diarization/ 只读查询不得套用该 403 门（否则生产所有查询恒 403）。
 map $http_origin $voice_origin_ok {
     default 0;
     "${OPENHIVE_ORIGIN}" 1;   # 由模板变量渲染；精确匹配，含端口
@@ -57,12 +60,12 @@ server {
         proxy_set_header Connection "";
     }
 
-    # 031 说话人分离会话查询（GET /stt/diarization/sessions/{id}）：与 WS 同套
-    # Origin 403/auth_request/Bearer/审计保护，但使用独立限流桶且不套 /stt/ 的
+    # 031 说话人分离会话查询（GET /stt/diarization/sessions/{id}）：只读、已鉴权的同源 GET。
+    # 与 WS 同套 auth_request/Bearer/审计保护，但**不设 Origin 403**：浏览器同源
+    # fetch(credentials:"same-origin") 不发送 Origin 头（仅 Referer），套 Origin 门会让
+    # 生产查询恒 403（仅 /stt/ WS 握手需要 Origin）。使用独立限流桶且不套 /stt/ 的
     # limit_conn voice_conn 1 —— 停止录音后浏览器 WS 关闭握手尚未完成时即可查询。
     location /stt/diarization/ {
-        if ($voice_origin_ok = 0) { return 403; }
-
         limit_conn voice_diarization_conn 4;
         limit_req zone=voice_diarization_req burst=10 nodelay;
 
