@@ -5,7 +5,14 @@ import { Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { InstanceStore } from "@/project/instance-store"
 import { Provider } from "@/provider/provider"
-import { MAX_INPUT_CHARS, 建模型调用, 整理专名词表, 词表环境变量, type ModelCall } from "./voice-proofread"
+import {
+  MAX_INPUT_CHARS,
+  建模型调用,
+  整理专名词表,
+  词表环境变量,
+  type ModelCall,
+  type 文本生成器,
+} from "./voice-proofread"
 
 /**
  * 语音结构能力（031）：单人口述段落排版（`POST /openhive/voice/paragraph`）。
@@ -34,6 +41,7 @@ import { MAX_INPUT_CHARS, 建模型调用, 整理专名词表, 词表环境变�
 /** 客户端契约（前端 `structure-api.ts` 另写一份字面量，刻意不共享）。 */
 export const PATH = {
   paragraph: "/openhive/voice/paragraph",
+  record: "/openhive/voice/record",
 } as const
 
 export type ParagraphStatus = "formatted" | "unchanged" | "failed"
@@ -186,6 +194,619 @@ export async function paragraph(input: {
 }
 
 // ---------------------------------------------------------------------------
+// 语音整理（031 / T009）：`POST /openhive/voice/record`
+// ---------------------------------------------------------------------------
+
+export type RecordMode = "dialogue" | "interrogation"
+export type SpeakerRole = "investigator" | "suspect" | "other"
+
+export interface RecordSpeaker {
+  readonly id: string
+  readonly label: string
+  readonly role?: SpeakerRole
+  readonly roleLabel?: string
+}
+
+export interface RecordTurn {
+  readonly id: string
+  readonly speakerId: string
+  readonly startMs: number
+  readonly endMs: number
+  readonly text: string
+}
+
+export interface QaRecordBlock {
+  readonly kind: "qa"
+  readonly sourceTurnIds: readonly string[]
+  readonly question: string
+  readonly answer: string
+  readonly confirmations?: readonly string[]
+}
+
+export interface DialogueRecordBlock {
+  readonly kind: "dialogue"
+  readonly sourceTurnIds: readonly string[]
+  readonly text: string
+}
+
+export interface NoteRecordBlock {
+  readonly kind: "note"
+  readonly sourceTurnIds: readonly string[]
+  readonly text: string
+}
+
+export interface FallbackRecordBlock {
+  readonly kind: "fallback"
+  readonly sourceTurnIds: readonly string[]
+  readonly reasons: readonly string[]
+}
+
+export type VoiceRecordBlock = QaRecordBlock | DialogueRecordBlock | NoteRecordBlock | FallbackRecordBlock
+export type RecordStatus = "ok" | "partial" | "failed"
+
+export interface RecordResult {
+  readonly status: RecordStatus
+  readonly blocks: readonly VoiceRecordBlock[]
+}
+
+/** 请求长度上限：超限按 400 拒绝，绝不静默截断事实。 */
+export const MAX_RECORD_SPEAKERS = 16
+export const MAX_RECORD_TURNS = 400
+export const MAX_RECORD_TURN_CHARS = 4_000
+export const MAX_RECORD_TOTAL_CHARS = 60_000
+
+function 是整理模式(值: unknown): 值 is RecordMode {
+  return 值 === "dialogue" || 值 === "interrogation"
+}
+
+function 是角色(值: unknown): 值 is SpeakerRole {
+  return 值 === "investigator" || 值 === "suspect" || 值 === "other"
+}
+
+export interface 整理请求 {
+  readonly mode: RecordMode
+  readonly speakers: readonly RecordSpeaker[]
+  readonly turns: readonly RecordTurn[]
+  readonly providerID: string
+  readonly modelID: string
+  readonly glossary?: readonly string[]
+}
+
+export type 校验结果<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string }
+
+/**
+ * 请求 schema 校验：坏字段/空数组/重复 id/未知 speaker/非有限时间/空文本/超限一律 400 语义。
+ * 审讯角色缺失不在请求层拒绝（qa 块在后端角色校验中会被拒为 fallback）。
+ */
+export function 校验整理请求(body: unknown): 校验结果<整理请求> {
+  if (!isRecord(body)) return { ok: false, error: "请求体不是 JSON 对象" }
+
+  const mode = body["mode"]
+  if (!是整理模式(mode)) return { ok: false, error: "mode 必须是 dialogue 或 interrogation" }
+
+  const providerID = body["providerID"]
+  const modelID = body["modelID"]
+  if (typeof providerID !== "string" || providerID === "") return { ok: false, error: "缺少 providerID" }
+  if (typeof modelID !== "string" || modelID === "") return { ok: false, error: "缺少 modelID" }
+
+  const 请求词表 = body["glossary"]
+  if (请求词表 !== undefined && !是字符串数组(请求词表)) {
+    return { ok: false, error: "glossary 必须是字符串数组" }
+  }
+
+  const rawSpeakers = body["speakers"]
+  if (!Array.isArray(rawSpeakers) || rawSpeakers.length === 0) {
+    return { ok: false, error: "speakers 必须是非空数组" }
+  }
+  if (rawSpeakers.length > MAX_RECORD_SPEAKERS) {
+    return { ok: false, error: `speakers 不能超过 ${MAX_RECORD_SPEAKERS} 个` }
+  }
+  const speakers: RecordSpeaker[] = []
+  const speakerIds = new Set<string>()
+  for (let i = 0; i < rawSpeakers.length; i++) {
+    const item: unknown = rawSpeakers[i]
+    if (!isRecord(item)) return { ok: false, error: `speakers[${i}] 必须是对象` }
+    const id = item["id"]
+    if (typeof id !== "string" || id.trim() === "") {
+      return { ok: false, error: `speakers[${i}].id 必须是非空字符串` }
+    }
+    if (speakerIds.has(id)) return { ok: false, error: `speakers id 重复：${id}` }
+    speakerIds.add(id)
+    const label = item["label"]
+    if (typeof label !== "string" || label.trim() === "") {
+      return { ok: false, error: `speakers[${i}].label 必须是非空字符串` }
+    }
+    const role = item["role"]
+    if (role !== undefined && !是角色(role)) {
+      return { ok: false, error: `speakers[${i}].role 必须是 investigator/suspect/other` }
+    }
+    const roleLabel = item["roleLabel"]
+    if (roleLabel !== undefined && typeof roleLabel !== "string") {
+      return { ok: false, error: `speakers[${i}].roleLabel 必须是字符串` }
+    }
+    speakers.push({
+      id,
+      label,
+      ...(role === undefined ? {} : { role }),
+      ...(roleLabel === undefined ? {} : { roleLabel }),
+    })
+  }
+
+  const rawTurns = body["turns"]
+  if (!Array.isArray(rawTurns) || rawTurns.length === 0) {
+    return { ok: false, error: "turns 必须是非空数组" }
+  }
+  if (rawTurns.length > MAX_RECORD_TURNS) {
+    return { ok: false, error: `turns 不能超过 ${MAX_RECORD_TURNS} 条` }
+  }
+  const turns: RecordTurn[] = []
+  const turnIds = new Set<string>()
+  let totalChars = 0
+  for (let i = 0; i < rawTurns.length; i++) {
+    const item: unknown = rawTurns[i]
+    if (!isRecord(item)) return { ok: false, error: `turns[${i}] 必须是对象` }
+    const id = item["id"]
+    if (typeof id !== "string" || id.trim() === "") {
+      return { ok: false, error: `turns[${i}].id 必须是非空字符串` }
+    }
+    if (turnIds.has(id)) return { ok: false, error: `turns id 重复：${id}` }
+    turnIds.add(id)
+    const speakerId = item["speakerId"]
+    if (typeof speakerId !== "string" || speakerId === "" || !speakerIds.has(speakerId)) {
+      return { ok: false, error: `turns[${i}].speakerId 不存在` }
+    }
+    const startMs = item["startMs"]
+    const endMs = item["endMs"]
+    if (typeof startMs !== "number" || !Number.isFinite(startMs)) {
+      return { ok: false, error: `turns[${i}].startMs 必须是有限数字` }
+    }
+    if (typeof endMs !== "number" || !Number.isFinite(endMs)) {
+      return { ok: false, error: `turns[${i}].endMs 必须是有限数字` }
+    }
+    if (endMs < startMs) return { ok: false, error: `turns[${i}].endMs 不能小于 startMs` }
+    const text = item["text"]
+    if (typeof text !== "string" || text.trim() === "") {
+      return { ok: false, error: `turns[${i}].text 必须是非空字符串` }
+    }
+    if (text.length > MAX_RECORD_TURN_CHARS) {
+      return { ok: false, error: `turns[${i}].text 超过 ${MAX_RECORD_TURN_CHARS} 字符上限` }
+    }
+    totalChars += text.length
+    if (totalChars > MAX_RECORD_TOTAL_CHARS) {
+      return { ok: false, error: `turns 总文本超过 ${MAX_RECORD_TOTAL_CHARS} 字符上限` }
+    }
+    turns.push({ id, speakerId, startMs, endMs, text })
+  }
+
+  return {
+    ok: true,
+    value: { mode, speakers, turns, providerID, modelID, ...(请求词表 === undefined ? {} : { glossary: 请求词表 }) },
+  }
+}
+
+// --- 提示词 -----------------------------------------------------------------
+
+/** 公共规则：事实/数字/专名/否定/存疑保护、来源引用与输出 JSON 形状（FR-019 / FR-027）。 */
+export const 整理公共规则 = `你是中文语音转写的整理助手。你要根据给定的说话人与轮次，按当前模式模板输出结构化整理块。
+
+一、共同事实约束
+1. 只依据给出的轮次整理，不得增加来源中没有的事实、人物、地点、时间、金额、关系或结论；不得删掉关键事实，不得改变意思，不得下结论。
+2. 数字、日期、金额、账号、电话号码、证件号、编号、数量必须原样保留，不得改写、换算、四舍五入或省略；人名、地名、单位名必须原样保留。
+3. 否定与确定性表达（如「没有」「不是」「未曾」「并非」「不能」「不确定」「可能」「也许」「应该」等）必须原样保留，不得删除、增加或反转。
+4. 〔?原词〕 存疑标注必须原样保留，不得删除或猜改；拿不准的词不要猜改，保留原样与存疑标注。
+5. 若消息里提供了【专名词表】，词表中的词必须原样保留；不得使用来源没有的词表词项。
+
+二、来源引用
+6. 每个块必须填写 sourceTurnIds，逐字使用轮次 id，去重、不得编造、不得引用不存在的轮次。
+7. sourceTurnIds 只列该块实际依据的轮次；块里的受保护事实必须都能在它引用的来源轮次中找到。
+
+三、输出格式
+8. 只输出一个 JSON 对象 {"blocks":[...]}，不要输出 markdown 代码围栏、解释、注释或任何其他字段。
+9. 块类型只能是 qa / dialogue / note：
+   - {"kind":"qa","sourceTurnIds":[...],"question":"...","answer":"...","confirmations":["..."]}（confirmations 可选）
+   - {"kind":"dialogue","sourceTurnIds":[...],"text":"..."}
+   - {"kind":"note","sourceTurnIds":[...],"text":"..."}
+10. 空块不输出；不要输出 fallback 块（后端校验失败时自行生成）。
+11. 输出前自检：每块 sourceTurnIds 非空且真实存在；受保护数字/专名/否定/〔?原词〕均来自并保留自来源；不增事实、不下结论。`
+
+/** 对话模式专属规则（FR-011 / FR-012）。 */
+export const 对话整理规则 = `【对话模式（dialogue）专属规则】
+1. 生成精简的对话纪要：按话题归并为 dialogue 块（必要时用 note 补必要说明）；不强制问答结构，不得输出 qa 块。
+2. 合并重复确认、口语重复、口癖与语气词；可缩略重复表述，但必须保留说话人（label/roleLabel）、说话人归属与关键事实，不得改变说话人归属。
+3. 简洁但完整：不得删掉关键事实，不得生成来源没有的内容，不得增加来源中没有的事实，不得下结论。
+4. 不确定词语必须保留 〔?原词〕 标注，不得猜改。
+5. 每个块必须保留真实、非空的 sourceTurnIds（对话允许跨多个相关轮次合并）。`
+
+/** 审讯模式专属规则（FR-014 / FR-016 / FR-017 / FR-018 / FR-019）。 */
+export const 审讯整理规则 = `【审讯模式（interrogation）专属规则】
+1. 按手动映射的角色生成结构化问答笔录：以 qa 块为主，必要时用 note 写必要备注；问题来自侦查员（investigator），回答来自嫌疑人（suspect）。
+2. 每个 qa 块的 sourceTurnIds 至少包含一个 investigator 轮次，并且至少包含一个 suspect 轮次；不得自动推断角色、不得自动实名，角色只认消息里给出的映射。
+3. 合并侦查员反复确认、换说法复述与嫌疑人确认到同一 qa 块：在 confirmations 数组中保留「已复述确认」事实与确认关系（例如「侦查员复述后，嫌疑人确认……」），不重复堆叠原话；精简嫌疑人重复回答、语气词与口癖。
+4. 不要求逐字原文，但必须保留关键事实、不得改变意思、不下结论、不判断有罪或无罪、不得增加未说内容。
+5. 沉默、空档或没有发言不是回答：不得把沉默整理成回答或 note，不得把沉默写成 confirmations 或补写内容；只有轮次里有文字才可整理。
+6. 不确定词语必须保留 〔?原词〕 存疑标注，不得猜改。
+7. 每个块必须保留真实、非空的 sourceTurnIds。`
+
+/** 按模式拼系统提示：公共规则 + 对话/审讯专属规则（互不混入）。 */
+export function 建整理系统提示(mode: RecordMode): string {
+  return [整理公共规则, mode === "dialogue" ? 对话整理规则 : 审讯整理规则].join("\n\n")
+}
+
+/** 用户提示：模式 + 说话人（含手动角色映射）+ 可选专名词表 + 待整理轮次。 */
+export function 建整理提示(input: {
+  readonly mode: RecordMode
+  readonly speakers: readonly RecordSpeaker[]
+  readonly turns: readonly RecordTurn[]
+  readonly glossary?: readonly string[]
+}): string {
+  const 词表 = 整理专名词表(input.glossary)
+  const 说话人表 = new Map(input.speakers.map((项) => [项.id, 项]))
+  const 说话人行 = input.speakers.map((项) => {
+    const 段 = [`${项.id}：${项.label}`]
+    if (项.role !== undefined) 段.push(`role=${项.role}`)
+    if (项.roleLabel !== undefined) 段.push(`roleLabel=${项.roleLabel}`)
+    return 段.join("｜")
+  })
+  const 轮次行 = input.turns.map((项) => {
+    const 说话人 = 说话人表.get(项.speakerId)
+    const 标签 =
+      说话人 === undefined
+        ? 项.speakerId
+        : `${项.speakerId}（${说话人.label}${说话人.role === undefined ? "" : `/${说话人.role}`}）`
+    return `[${项.id}] ${标签}｜${项.startMs}-${项.endMs}ms｜${项.text}`
+  })
+  const 块: string[] = [
+    `【整理模式】${input.mode === "dialogue" ? "对话整理（dialogue）" : "审讯笔录（interrogation）"}`,
+    "【说话人】",
+    ...说话人行,
+  ]
+  if (词表.length > 0) {
+    块.push("【专名词表（原样保留；不得使用来源没有的词表词项）】", 词表.join("、"))
+  }
+  块.push("【待整理轮次】（sourceTurnIds 必须逐字取自行首方括号内的轮次 id）", ...轮次行)
+  return 块.join("\n")
+}
+
+// --- 受保护事实校验 ---------------------------------------------------------
+
+/** 否定/确定性固定短语表（须在块中保留；不检查新增，避免误拒正常表述）。 */
+export const 受保护否定确定性短语: readonly string[] = [
+  "没有",
+  "不是",
+  "未曾",
+  "并非",
+  "不能",
+  "不会",
+  "不要",
+  "不得",
+  "不敢",
+  "不知道",
+  "不认识",
+  "没见过",
+  "不确定",
+  "从未",
+  "绝不",
+  "绝非",
+  "不存在",
+  "肯定",
+  "确定",
+  "一定",
+  "必须",
+  "确实",
+  "可能",
+  "也许",
+  "大概",
+  "或许",
+  "应该",
+  "似乎",
+  "好像",
+]
+
+function 去重<T>(项: readonly T[]): T[] {
+  return [...new Set(项)]
+}
+
+function 列举(项: readonly string[], 上限 = 5): string {
+  const 前 = 项.slice(0, 上限).join("、")
+  return 项.length > 上限 ? `${前} 等 ${项.length} 项` : 前
+}
+
+/**
+ * 抽取数字/日期/金额/账号/电话/证件号/编号/数量 token（用于确定性比较）。
+ *
+ * 比较归一不改变语义：日期 `2024年3月5日` 与 `2024-03-05` 等价；千分位
+ * `1,234.56` 与 `1234.56` 等价；电话 `138-0013-8000` 与 `13800138000` 等价；
+ * 小数位、数字值、中文金额/数量（五万元、两次）不同则不等价。
+ */
+export function 抽取数字令牌(文本: string): string[] {
+  const 令牌: string[] = []
+  let 工作 = 文本.normalize("NFKC")
+
+  工作 = 工作.replace(/(\d{4})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?/g, (_整, 年, 月, 日) => {
+    令牌.push(`D:${Number(年)}-${Number(月)}-${Number(日)}`)
+    return " "
+  })
+  工作 = 工作.replace(/(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)/g, (_整, 时, 分, 秒) => {
+    令牌.push(`T:${Number(时)}:${Number(分)}${秒 === undefined ? "" : `:${Number(秒)}`}`)
+    return " "
+  })
+  工作 = 工作.replace(/(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{2,}(?![A-Za-z0-9])/g, (整) => {
+    令牌.push(`A:${整}`)
+    return " "
+  })
+  工作 = 工作.replace(
+    /百分之[零〇一二两三四五六七八九十百千万亿]+|[零〇一二两三四五六七八九十百千万亿]+(?:个月|小时|分钟|公里|公斤|毫升|万元|亿元|元|块|角|年|月|日|号|岁|次|个|人|件|笔|条|张|份|台|辆|套|天|周|秒|米|克|吨|升)/g,
+    (整) => {
+      令牌.push(`C:${整}`)
+      return " "
+    },
+  )
+  for (const 匹配 of 工作.matchAll(
+    /\d+(?:[,\- ]\d+)*(?:\.\d+)?(?:\s*(?:个月|小时|分钟|公里|公斤|毫升|万元|亿元|元|块|角|年|月|日|号|岁|次|个|人|件|笔|条|张|份|台|辆|套|天|周|秒|米|克|吨|升|%))?|\.\d+/g,
+  )) {
+    let 整 = 匹配[0]
+    if (整.startsWith(".")) 整 = `0${整}`
+    令牌.push(`N:${整.replace(/[,\- ]/g, "")}`)
+  }
+  return 去重(令牌)
+}
+
+/** 抽取并存疑标注归一为 `〔?原词〕`（支持全角问号与空白）。 */
+export function 抽取存疑标记(文本: string): string[] {
+  const 归一 = 文本.normalize("NFKC")
+  const 结果: string[] = []
+  for (const 匹配 of 归一.matchAll(/〔\s*[?？]\s*([^〕]+?)\s*〕/g)) {
+    const 内 = 匹配[1].trim()
+    if (内 !== "") 结果.push(`〔?${内}〕`)
+  }
+  return 去重(结果)
+}
+
+/** 比较归一：全半角/空白/标点归一，仅用于字面包含比较，不用于数字令牌。 */
+function 比较归一(文本: string): string {
+  return 文本.normalize("NFKC").replace(/[\s\p{P}\p{S}]/gu, "")
+}
+
+function 校验受保护事实(源文本: string, 块文本: string, 词表: readonly string[]): string[] {
+  const 原因: string[] = []
+
+  const 源数 = new Set(抽取数字令牌(源文本))
+  const 块数 = new Set(抽取数字令牌(块文本))
+  const 缺数 = [...源数].filter((项) => !块数.has(项))
+  const 多数 = [...块数].filter((项) => !源数.has(项))
+  if (缺数.length > 0) 原因.push(`关键数字/日期/金额/数量未保留：${列举(缺数)}`)
+  if (多数.length > 0) 原因.push(`出现来源中不存在的数字/日期/金额/数量：${列举(多数)}`)
+
+  const 源标 = new Set(抽取存疑标记(源文本))
+  const 块标 = new Set(抽取存疑标记(块文本))
+  const 缺标 = [...源标].filter((项) => !块标.has(项))
+  if (缺标.length > 0) 原因.push(`存疑标注未保留：${列举(缺标)}`)
+
+  const 源归 = 比较归一(源文本)
+  const 块归 = 比较归一(块文本)
+  const 缺词 = 词表.filter((词) => {
+    const 归一词 = 比较归一(词)
+    return 归一词 !== "" && 源归.includes(归一词) && !块归.includes(归一词)
+  })
+  if (缺词.length > 0) 原因.push(`专名词表词项未保留：${列举(缺词)}`)
+  const 新词 = 词表.filter((词) => {
+    const 归一词 = 比较归一(词)
+    return 归一词 !== "" && !源归.includes(归一词) && 块归.includes(归一词)
+  })
+  if (新词.length > 0) 原因.push(`出现来源中不存在的专名词表词项：${列举(新词)}`)
+
+  const 缺否定 = 受保护否定确定性短语.filter((短语) => 源归.includes(短语) && !块归.includes(短语))
+  if (缺否定.length > 0) 原因.push(`否定/确定性表达未保留：${列举(缺否定)}`)
+
+  return 原因
+}
+
+// --- 模型输出解析 / 块校验 / 整体状态 ---------------------------------------
+
+/** 解析模型输出里的 `{"blocks":[...]}`；形状不对一律 undefined，不做猜测修补。 */
+export function parseRecordOutput(输出: string): readonly unknown[] | undefined {
+  const 对象 = 取第一个对象(输出)
+  if (!isRecord(对象)) return undefined
+  const blocks = 对象["blocks"]
+  if (!Array.isArray(blocks)) return undefined
+  return blocks
+}
+
+export interface 校验上下文 {
+  readonly mode: RecordMode
+  readonly speakers: readonly RecordSpeaker[]
+  readonly turns: readonly RecordTurn[]
+  readonly glossary?: readonly string[]
+}
+
+function 原始来源ids(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const 结果: string[] = []
+  const 见过 = new Set<string>()
+  for (const 项 of raw) {
+    if (typeof 项 !== "string" || 项 === "" || 见过.has(项)) continue
+    见过.add(项)
+    结果.push(项)
+  }
+  return 结果
+}
+
+/**
+ * 校验单个模型块：schema + sourceTurnIds 存在/去重/非空 + 审讯 qa 角色 +
+ * 受保护事实。任何不通过都转为 `fallback`（保留原 sourceTurnIds + 中文原因），
+ * 不返回未校验的模型块。
+ */
+export function 校验模型块(原始: unknown, 上下文: 校验上下文): VoiceRecordBlock {
+  if (!isRecord(原始)) {
+    return { kind: "fallback", sourceTurnIds: [], reasons: ["模型块不是对象"] }
+  }
+  const 原ids = 原始["sourceTurnIds"]
+  const 兜底ids = 原始来源ids(原ids)
+  const 拒 = (原因: readonly string[]): VoiceRecordBlock => ({
+    kind: "fallback",
+    sourceTurnIds: 兜底ids,
+    reasons: 原因.length > 0 ? [...原因] : ["块校验失败"],
+  })
+
+  const 形状原因: string[] = []
+  let ids: string[] = []
+  if (!Array.isArray(原ids)) {
+    形状原因.push("sourceTurnIds 缺失或不是数组")
+  } else if (原ids.length === 0) {
+    形状原因.push("sourceTurnIds 为空")
+  } else {
+    const 见过 = new Set<string>()
+    let 合法 = true
+    for (const 项 of 原ids) {
+      if (typeof 项 !== "string" || 项 === "") {
+        形状原因.push("sourceTurnIds 含非法项")
+        合法 = false
+        break
+      }
+      if (见过.has(项)) {
+        形状原因.push("sourceTurnIds 重复")
+        合法 = false
+        break
+      }
+      见过.add(项)
+      ids.push(项)
+    }
+    if (!合法) ids = []
+  }
+  const 轮次表 = new Map(上下文.turns.map((项) => [项.id, 项]))
+  if (ids.length > 0) {
+    const 缺失 = ids.filter((id) => !轮次表.has(id))
+    if (缺失.length > 0) 形状原因.push(`sourceTurnIds 引用了不存在的轮次：${列举(缺失)}`)
+  }
+
+  type 候选块 =
+    | { kind: "qa"; question: string; answer: string; confirmations?: string[] }
+    | { kind: "dialogue"; text: string }
+    | { kind: "note"; text: string }
+  let 模型块: 候选块 | undefined
+  const kind = 原始["kind"]
+  if (kind === "qa") {
+    if (上下文.mode !== "interrogation") 形状原因.push("对话模式不允许 qa 块")
+    const question = 原始["question"]
+    const answer = 原始["answer"]
+    if (typeof question !== "string" || question.trim() === "") 形状原因.push("qa 块缺少 question")
+    if (typeof answer !== "string" || answer.trim() === "") 形状原因.push("qa 块缺少 answer")
+    let confirmations: string[] | undefined
+    const rawConf = 原始["confirmations"]
+    if (rawConf !== undefined) {
+      if (!Array.isArray(rawConf) || rawConf.some((项) => typeof 项 !== "string" || 项.trim() === "")) {
+        形状原因.push("confirmations 必须是字符串数组")
+      } else {
+        confirmations = rawConf.filter((项): 项 is string => typeof 项 === "string")
+      }
+    }
+    if (
+      typeof question === "string" &&
+      typeof answer === "string" &&
+      question.trim() !== "" &&
+      answer.trim() !== ""
+    ) {
+      模型块 = { kind: "qa", question, answer, ...(confirmations === undefined ? {} : { confirmations }) }
+    }
+  } else if (kind === "dialogue") {
+    if (上下文.mode !== "dialogue") 形状原因.push("审讯模式不允许 dialogue 块")
+    const text = 原始["text"]
+    if (typeof text !== "string" || text.trim() === "") 形状原因.push("dialogue 块缺少 text")
+    if (typeof text === "string" && text.trim() !== "") 模型块 = { kind: "dialogue", text }
+  } else if (kind === "note") {
+    const text = 原始["text"]
+    if (typeof text !== "string" || text.trim() === "") 形状原因.push("note 块缺少 text")
+    if (typeof text === "string" && text.trim() !== "") 模型块 = { kind: "note", text }
+  } else {
+    形状原因.push("块类型非法：只能是 qa / dialogue / note")
+  }
+
+  if (形状原因.length > 0) return 拒(去重(形状原因))
+  if (模型块 === undefined || ids.length === 0) return 拒(["模型块结构非法"])
+
+  const 理由: string[] = []
+  if (模型块.kind === "qa") {
+    const 说话人表 = new Map(上下文.speakers.map((项) => [项.id, 项]))
+    const 角色 = new Set<SpeakerRole>()
+    for (const id of ids) {
+      const 轮次 = 轮次表.get(id)
+      const 说话人 = 轮次 === undefined ? undefined : 说话人表.get(轮次.speakerId)
+      if (说话人?.role !== undefined) 角色.add(说话人.role)
+    }
+    if (!角色.has("investigator") || !角色.has("suspect")) {
+      理由.push("qa 块来源缺少侦查员或嫌疑人角色")
+    }
+  }
+
+  const 源文本 = ids
+    .map((id) => 轮次表.get(id)?.text ?? "")
+    .filter((文本) => 文本 !== "")
+    .join("\n")
+  const 块文本 =
+    模型块.kind === "qa"
+      ? [模型块.question, 模型块.answer, ...(模型块.confirmations ?? [])].join("\n")
+      : 模型块.text
+  理由.push(...校验受保护事实(源文本, 块文本, 上下文.glossary ?? []))
+  if (理由.length > 0) return 拒(去重(理由))
+
+  if (模型块.kind === "qa") {
+    return {
+      kind: "qa",
+      sourceTurnIds: ids,
+      question: 模型块.question,
+      answer: 模型块.answer,
+      ...(模型块.confirmations === undefined ? {} : { confirmations: 模型块.confirmations }),
+    }
+  }
+  if (模型块.kind === "dialogue") {
+    return { kind: "dialogue", sourceTurnIds: ids, text: 模型块.text }
+  }
+  return { kind: "note", sourceTurnIds: ids, text: 模型块.text }
+}
+
+/**
+ * 解析 + 逐块校验整体模型输出：
+ * - 非 JSON / 无 blocks / 空 blocks → failed + 空 blocks；
+ * - 全部合法 → ok；部分合法 → partial（被拒块为 fallback）；无合法块 → failed（保留 fallback）。
+ */
+export function 校验模型输出(输出: string, 上下文: 校验上下文): RecordResult {
+  const 原始块 = parseRecordOutput(输出)
+  if (原始块 === undefined || 原始块.length === 0) return { status: "failed", blocks: [] }
+  const blocks = 原始块.map((项) => 校验模型块(项, 上下文))
+  const 合法数 = blocks.filter((项) => 项.kind !== "fallback").length
+  if (合法数 === 0) return { status: "failed", blocks }
+  if (合法数 === blocks.length) return { status: "ok", blocks }
+  return { status: "partial", blocks }
+}
+
+/**
+ * 纯函数：调一次模型并解析 + 校验整理块。模型抛错/超时/输出非法一律 fail-open
+ * 返回 `{status:"failed",blocks:[]}`；只调用一次，不自动重试。
+ */
+export async function record(input: {
+  readonly mode: RecordMode
+  readonly speakers: readonly RecordSpeaker[]
+  readonly turns: readonly RecordTurn[]
+  readonly glossary?: readonly string[]
+  readonly call: ModelCall
+}): Promise<RecordResult> {
+  const { mode, speakers, turns, call } = input
+  if (speakers.length === 0 || turns.length === 0) return { status: "failed", blocks: [] }
+  const 词表 = 整理专名词表(input.glossary)
+
+  let 输出: string
+  try {
+    输出 = await call({
+      system: 建整理系统提示(mode),
+      prompt: 建整理提示({ mode, speakers, turns, glossary: 词表 }),
+    })
+  } catch {
+    return { status: "failed", blocks: [] }
+  }
+  return 校验模型输出(输出, { mode, speakers, turns, glossary: 词表 })
+}
+
+// ---------------------------------------------------------------------------
 // HTTP 出口：`POST /openhive/voice/paragraph`
 // ---------------------------------------------------------------------------
 
@@ -243,10 +864,13 @@ interface 出口依赖 {
 function 建依赖(
   provider: Option.Option<Provider.Interface>,
   store: Option.Option<InstanceStore.Interface>,
+  生成?: 文本生成器,
 ): 出口依赖 {
   return {
     解析模型: (providerID, modelID) =>
-      Option.isNone(provider) ? Effect.succeed(undefined) : 建模型调用(provider.value, providerID, modelID),
+      Option.isNone(provider)
+        ? Effect.succeed(undefined)
+        : 建模型调用(provider.value, providerID, modelID, 生成),
     在实例内: (directory, effect) =>
       Option.isNone(store) ? effect : store.value.provide({ directory }, effect),
   }
@@ -293,12 +917,47 @@ function handle(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖
   })
 }
 
-export const routes = HttpRouter.use((router) =>
-  Effect.gen(function* () {
-    // 构造期捕获（请求期取不到，见 `出口依赖` 的注释）。
-    const provider = yield* Effect.serviceOption(Provider.Service)
-    const store = yield* Effect.serviceOption(InstanceStore.Service)
-    const deps = 建依赖(provider, store)
-    yield* router.add("POST", PATH.paragraph, (request) => handle(request, deps))
-  }),
-)
+function 处理整理(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖) {
+  return Effect.gen(function* () {
+    const user = yield* 身份
+    if (Option.isNone(user)) return unauthorized()
+
+    const body = yield* 读取体(request)
+    const 校验 = 校验整理请求(body)
+    if (!校验.ok) return fail(BAD_REQUEST, 校验.error)
+    const 请求 = 校验.value
+    const 词表 = 整理专名词表(请求.glossary, process.env[词表环境变量])
+
+    const call = yield* deps
+      .在实例内(目录(request), deps.解析模型(请求.providerID, 请求.modelID))
+      .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
+    if (call === undefined) return ok({ status: "failed", blocks: [] })
+
+    const 结果 = yield* Effect.promise(() =>
+      record({
+        mode: 请求.mode,
+        speakers: 请求.speakers,
+        turns: 请求.turns,
+        call,
+        ...(词表.length === 0 ? {} : { glossary: 词表 }),
+      }),
+    )
+    return ok(结果)
+  })
+}
+
+/** 可注入假 `生成` 接缝的路由构造（生产用默认 `routes`；测试验成功路径不触网）。 */
+export function 建路由(生成?: 文本生成器) {
+  return HttpRouter.use((router) =>
+    Effect.gen(function* () {
+      // 构造期捕获（请求期取不到，见 `出口依赖` 的注释）。
+      const provider = yield* Effect.serviceOption(Provider.Service)
+      const store = yield* Effect.serviceOption(InstanceStore.Service)
+      const deps = 建依赖(provider, store, 生成)
+      yield* router.add("POST", PATH.paragraph, (request) => handle(request, deps))
+      yield* router.add("POST", PATH.record, (request) => 处理整理(request, deps))
+    }),
+  )
+}
+
+export const routes = 建路由()

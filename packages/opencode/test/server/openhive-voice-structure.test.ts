@@ -21,11 +21,25 @@ import { InstanceStore } from "../../src/project/instance-store"
 import { ModelNotFoundError, Provider } from "../../src/provider/provider"
 import { MAX_INPUT_CHARS } from "../../src/server/openhive/voice-proofread"
 import {
+  MAX_RECORD_SPEAKERS,
+  MAX_RECORD_TOTAL_CHARS,
+  MAX_RECORD_TURNS,
+  MAX_RECORD_TURN_CHARS,
   OpenhiveVoiceStructure,
   parseParagraph,
+  parseRecordOutput,
   paragraph,
+  record,
+  受保护否定确定性短语,
+  抽取存疑标记,
+  抽取数字令牌,
+  校验整理请求,
+  校验模型块,
+  校验模型输出,
   校验段落排版,
   段落系统提示,
+  type RecordSpeaker,
+  type RecordTurn,
 } from "../../src/server/openhive/voice-structure"
 
 const 原句 = "今天上午我们开了会。会上决定下午去现场。现场情况比较复杂。"
@@ -484,5 +498,662 @@ describe("段落出口：鉴权 / 校验 / 上下文 / fail-open [FR-007][FR-025
     expect(status).toBe(200)
     expect(body).toEqual({ status: "failed", text: 原句 })
     expect(记录.getModel).toEqual([["deepseek", "deepseek-flash"]])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 语音整理（031 / T009）：请求校验 / 提示前解析 / 块 schema / 角色 / 事实校验 / fallback / 状态
+// ---------------------------------------------------------------------------
+
+const 审讯说话人: readonly RecordSpeaker[] = [
+  { id: "s1", label: "侦查员甲", role: "investigator", roleLabel: "侦查员甲" },
+  { id: "s2", label: "犯罪嫌疑人", role: "suspect", roleLabel: "犯罪嫌疑人" },
+  { id: "s3", label: "记录员", role: "other", roleLabel: "记录员" },
+]
+
+const 审讯轮次: readonly RecordTurn[] = [
+  { id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "你叫什么名字？" },
+  { id: "t2", speakerId: "s2", startMs: 1100, endMs: 2000, text: "我叫张三。" },
+  { id: "t3", speakerId: "s1", startMs: 2100, endMs: 3000, text: "2024年3月5日你在哪里？" },
+  { id: "t4", speakerId: "s2", startMs: 3100, endMs: 4000, text: "没有去过上海。" },
+]
+
+const 对话说话人: readonly RecordSpeaker[] = [
+  { id: "s1", label: "说话人1" },
+  { id: "s2", label: "说话人2" },
+]
+
+const 对话轮次: readonly RecordTurn[] = [
+  { id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: "今天下午3点去现场。" },
+  { id: "t2", speakerId: "s2", startMs: 1100, endMs: 2000, text: "好的，3点见。" },
+]
+
+const 审讯上下文 = {
+  mode: "interrogation" as const,
+  speakers: 审讯说话人,
+  turns: 审讯轮次,
+  glossary: ["张三", "欧文分校"] as readonly string[],
+}
+
+const 对话上下文 = {
+  mode: "dialogue" as const,
+  speakers: 对话说话人,
+  turns: 对话轮次,
+  glossary: [] as readonly string[],
+}
+
+function 合法整理体(额外: Record<string, unknown> = {}) {
+  return {
+    mode: "interrogation",
+    speakers: 审讯说话人,
+    turns: 审讯轮次,
+    providerID: "deepseek",
+    modelID: "deepseek-flash",
+    ...额外,
+  }
+}
+
+describe("校验整理请求：schema 与长度上限 [FR-016][FR-018][FR-019][FR-027][FR-028]", () => {
+  test("[FR-016][FR-019] 合法对话 / 审讯请求通过，保留字段并可选词表", () => {
+    const 审讯 = 校验整理请求(合法整理体({ glossary: ["张三", "欧文分校"] }))
+    expect(审讯.ok).toBe(true)
+    if (审讯.ok) {
+      expect(审讯.value.mode).toBe("interrogation")
+      expect(审讯.value.speakers).toEqual(审讯说话人)
+      expect(审讯.value.turns).toEqual(审讯轮次)
+      expect(审讯.value.glossary).toEqual(["张三", "欧文分校"])
+    }
+
+    const 对话 = 校验整理请求({
+      mode: "dialogue",
+      speakers: 对话说话人,
+      turns: 对话轮次,
+      providerID: "deepseek",
+      modelID: "deepseek-flash",
+    })
+    expect(对话.ok).toBe(true)
+    if (对话.ok) {
+      expect(对话.value.mode).toBe("dialogue")
+      expect(对话.value.glossary).toBeUndefined()
+    }
+  })
+
+  test("[FR-016][FR-019] 空/缺字段、非法模式、重复 id、未知 speaker、时间/文本非法 ⇒ 拒绝", () => {
+    const 非法体: unknown[] = [
+      null,
+      [],
+      {},
+      { ...合法整理体(), mode: "meeting" },
+      { ...合法整理体(), speakers: [] },
+      { ...合法整理体(), speakers: "s1" },
+      { ...合法整理体(), speakers: [{ id: "s1", label: "甲" }, { id: "s1", label: "乙" }] },
+      { ...合法整理体(), speakers: [{ id: "", label: "甲" }] },
+      { ...合法整理体(), speakers: [{ id: "s1", label: "" }] },
+      { ...合法整理体(), speakers: [{ id: "s1", label: "甲", role: "judge" }] },
+      { ...合法整理体(), speakers: [{ id: "s1", label: "甲", roleLabel: 1 }] },
+      { ...合法整理体(), turns: [] },
+      { ...合法整理体(), turns: "t1" },
+      { ...合法整理体(), turns: [{ ...审讯轮次[0], id: "t1" }, { ...审讯轮次[1], id: "t1" }] },
+      { ...合法整理体(), turns: [{ ...审讯轮次[0], id: "" }] },
+      { ...合法整理体(), turns: [{ ...审讯轮次[0], speakerId: "不存在" }] },
+      { ...合法整理体(), turns: [{ ...审讯轮次[0], startMs: Number.NaN }] },
+      { ...合法整理体(), turns: [{ ...审讯轮次[0], endMs: Number.POSITIVE_INFINITY }] },
+      { ...合法整理体(), turns: [{ ...审讯轮次[0], startMs: 10, endMs: 9 }] },
+      { ...合法整理体(), turns: [{ ...审讯轮次[0], text: "" }] },
+      { ...合法整理体(), turns: [{ ...审讯轮次[0], text: "   \n\t" }] },
+      { ...合法整理体(), turns: [{ ...审讯轮次[0], text: 123 }] },
+      { ...合法整理体(), providerID: "" },
+      { ...合法整理体(), providerID: undefined },
+      { ...合法整理体(), modelID: "" },
+      { ...合法整理体(), modelID: undefined },
+      { ...合法整理体(), glossary: "张三" },
+      { ...合法整理体(), glossary: ["张三", 1] },
+    ]
+    for (const 体 of 非法体) {
+      expect(校验整理请求(体).ok).toBe(false)
+    }
+  })
+
+  test("[FR-018] 空白/空文本轮次被拒（沉默不能被当成有文字的轮次）", () => {
+    const 结果 = 校验整理请求({
+      ...合法整理体(),
+      turns: [{ id: "t1", speakerId: "s1", startMs: 0, endMs: 10_000, text: "   " }],
+    })
+    expect(结果.ok).toBe(false)
+    if (!结果.ok) expect(结果.error).toContain("text")
+  })
+
+  test("[FR-019][FR-027] 长度上限：speakers / turns / 单轮文本 / 总文本超限 ⇒ 400 语义拒绝（不截断）", () => {
+    const 多人 = Array.from({ length: MAX_RECORD_SPEAKERS + 1 }, (_, i) => ({ id: `s${i}`, label: `说话人${i}` }))
+    expect(校验整理请求({ ...合法整理体(), speakers: 多人, turns: [{ ...审讯轮次[0], speakerId: "s0" }] }).ok).toBe(false)
+
+    const 多轮 = Array.from({ length: MAX_RECORD_TURNS + 1 }, (_, i) => ({
+      id: `t${i}`,
+      speakerId: "s1",
+      startMs: i,
+      endMs: i + 1,
+      text: "字",
+    }))
+    expect(校验整理请求({ ...合法整理体(), turns: 多轮 }).ok).toBe(false)
+
+    const 长轮 = 校验整理请求({
+      ...合法整理体(),
+      turns: [{ ...审讯轮次[0], text: "字".repeat(MAX_RECORD_TURN_CHARS + 1) }],
+    })
+    expect(长轮.ok).toBe(false)
+    if (!长轮.ok) expect(长轮.error).toContain("超过")
+
+    const 每轮 = Math.floor(MAX_RECORD_TOTAL_CHARS / MAX_RECORD_TURN_CHARS) + 1
+    const 总超 = Array.from({ length: 每轮 }, (_, i) => ({
+      id: `t${i}`,
+      speakerId: "s1",
+      startMs: i,
+      endMs: i + 1,
+      text: "字".repeat(MAX_RECORD_TURN_CHARS),
+    }))
+    const 总结果 = 校验整理请求({ ...合法整理体(), turns: 总超 })
+    expect(总结果.ok).toBe(false)
+    if (!总结果.ok) expect(总结果.error).toContain("总文本")
+  })
+})
+
+describe("parseRecordOutput：只认 {\"blocks\":[...]} [FR-016][FR-027]", () => {
+  test("[FR-016][FR-027] 干净 JSON / 围栏与解释里的 JSON 都能取出 blocks", () => {
+    expect(parseRecordOutput('{"blocks":[]}')).toEqual([])
+    expect(parseRecordOutput('结果如下：\n```json\n{"blocks":[{"kind":"note","sourceTurnIds":["t1"],"text":"x"}]}\n```')).toEqual([
+      { kind: "note", sourceTurnIds: ["t1"], text: "x" },
+    ])
+  })
+
+  test("[FR-027][FR-025] 非 JSON / 缺 blocks / blocks 非数组 ⇒ undefined", () => {
+    expect(parseRecordOutput("整理好了")).toBeUndefined()
+    expect(parseRecordOutput("{}")).toBeUndefined()
+    expect(parseRecordOutput('{"blocks":"x"}')).toBeUndefined()
+    expect(parseRecordOutput('{"blocks":{}}')).toBeUndefined()
+    expect(parseRecordOutput('[{"kind":"note"}]')).toBeUndefined()
+    expect(parseRecordOutput('{"blocks":[')).toBeUndefined()
+  })
+})
+
+describe("校验模型块：schema / 来源引用 / 角色 [FR-016][FR-019][FR-027]", () => {
+  test("[FR-016][FR-019] 合法 qa 块（含 confirmations）原样通过", () => {
+    const 块 = {
+      kind: "qa",
+      sourceTurnIds: ["t1", "t2"],
+      question: "你叫什么名字？",
+      answer: "我叫张三。",
+      confirmations: ["侦查员复述后，嫌疑人确认姓名张三"],
+    } as const
+    expect(校验模型块(块, 审讯上下文)).toEqual(块)
+  })
+
+  test("[FR-011][FR-027] dialogue 块仅对话模式可用；qa 块仅审讯模式可用；跨模式 ⇒ fallback", () => {
+    const 对话块 = { kind: "dialogue", sourceTurnIds: ["t1", "t2"], text: "今天下午3点去现场，3点见。" } as const
+    expect(校验模型块(对话块, 对话上下文)).toEqual(对话块)
+
+    const 对话里的Qa = 校验模型块(
+      { kind: "qa", sourceTurnIds: ["t1", "t2"], question: "几点去现场？", answer: "3点。" },
+      对话上下文,
+    )
+    expect(对话里的Qa.kind).toBe("fallback")
+    if (对话里的Qa.kind === "fallback") {
+      expect(对话里的Qa.sourceTurnIds).toEqual(["t1", "t2"])
+      expect(对话里的Qa.reasons.some((r) => r.includes("qa"))).toBe(true)
+    }
+
+    const 审讯里的对话 = 校验模型块(
+      { kind: "dialogue", sourceTurnIds: ["t1", "t2"], text: "我叫张三。" },
+      审讯上下文,
+    )
+    expect(审讯里的对话.kind).toBe("fallback")
+    if (审讯里的对话.kind === "fallback") {
+      expect(审讯里的对话.reasons.some((r) => r.includes("dialogue"))).toBe(true)
+    }
+
+    const note审讯 = { kind: "note", sourceTurnIds: ["t1"], text: "备注：需要补充核实。" } as const
+    expect(校验模型块(note审讯, 审讯上下文)).toEqual(note审讯)
+    const note对话 = { kind: "note", sourceTurnIds: ["t1"], text: "今天下午3点去现场。" } as const
+    expect(校验模型块(note对话, 对话上下文)).toEqual(note对话)
+  })
+
+  test("[FR-019][FR-027] 空 question/answer/text、confirmations 非法、非对象、非法 kind ⇒ fallback 且不泄露原块", () => {
+    const 坏块: unknown[] = [
+      "一段文字",
+      null,
+      { kind: "unknown", sourceTurnIds: ["t1"], text: "x" },
+      { kind: "qa", sourceTurnIds: ["t1", "t2"], question: "", answer: "我叫张三。" },
+      { kind: "qa", sourceTurnIds: ["t1", "t2"], question: "你叫什么名字？", answer: "  " },
+      { kind: "qa", sourceTurnIds: ["t1", "t2"], question: "你叫什么名字？", answer: "我叫张三。", confirmations: "确认" },
+      { kind: "qa", sourceTurnIds: ["t1", "t2"], question: "你叫什么名字？", answer: "我叫张三。", confirmations: ["ok", ""] },
+      { kind: "dialogue", sourceTurnIds: ["t1"], text: "" },
+      { kind: "note", sourceTurnIds: ["t1"], text: "   " },
+    ]
+    for (const 原始 of 坏块) {
+      const 结果 = 校验模型块(原始, 审讯上下文)
+      expect(结果.kind).toBe("fallback")
+      if (结果.kind === "fallback") {
+        expect(结果.reasons.length).toBeGreaterThan(0)
+        expect("question" in 结果).toBe(false)
+        expect("answer" in 结果).toBe(false)
+      }
+    }
+  })
+
+  test("[FR-016][FR-019] sourceTurnIds：缺失/空/重复/不存在/非字符串 ⇒ fallback，原来源尽量保留", () => {
+    const 基准 = { kind: "note", text: "备注", sourceTurnIds: ["t1"] } as const
+    const 非法 = [
+      { kind: "note", text: "备注" },
+      { kind: "note", text: "备注", sourceTurnIds: [] },
+      { kind: "note", text: "备注", sourceTurnIds: "t1" },
+      { kind: "note", text: "备注", sourceTurnIds: ["t1", "t1"] },
+      { kind: "note", text: "备注", sourceTurnIds: ["t1", 1] },
+      { kind: "note", text: "备注", sourceTurnIds: ["t1", "t404"] },
+    ]
+    for (const 原始 of 非法) {
+      const 结果 = 校验模型块(原始, 审讯上下文)
+      expect(结果.kind).toBe("fallback")
+      if (结果.kind === "fallback") expect(结果.reasons.length).toBeGreaterThan(0)
+    }
+    const 缺 = 校验模型块({ kind: "note", text: "备注", sourceTurnIds: ["t404"] }, 审讯上下文)
+    expect(缺.kind).toBe("fallback")
+    if (缺.kind === "fallback") {
+      expect(缺.sourceTurnIds).toEqual(["t404"])
+      expect(缺.reasons.some((r) => r.includes("不存在的轮次"))).toBe(true)
+    }
+    expect(校验模型块(基准, 审讯上下文)).toEqual(基准)
+  })
+
+  test("[FR-014][FR-016][FR-019] 审讯 qa 块来源必须同时覆盖 investigator 与 suspect 角色；匿名/other 不够", () => {
+    const 角色上下文 = {
+      mode: "interrogation" as const,
+      speakers: 审讯说话人,
+      turns: 审讯轮次.slice(0, 2),
+      glossary: [],
+    }
+    const 缺嫌疑人 = 校验模型块(
+      { kind: "qa", sourceTurnIds: ["t1"], question: "你叫什么名字？", answer: "我叫张三。" },
+      角色上下文,
+    )
+    expect(缺嫌疑人.kind).toBe("fallback")
+    if (缺嫌疑人.kind === "fallback") {
+      expect(缺嫌疑人.reasons.some((r) => r.includes("角色"))).toBe(true)
+    }
+
+    const 缺侦查员 = 校验模型块(
+      { kind: "qa", sourceTurnIds: ["t2"], question: "你叫什么名字？", answer: "我叫张三。" },
+      角色上下文,
+    )
+    expect(缺侦查员.kind).toBe("fallback")
+    if (缺侦查员.kind === "fallback") {
+      expect(缺侦查员.reasons.some((r) => r.includes("角色"))).toBe(true)
+    }
+
+    const 仅other上下文 = {
+      mode: "interrogation" as const,
+      speakers: 审讯说话人,
+      turns: [{ id: "o1", speakerId: "s3", startMs: 0, endMs: 1000, text: "嗯。" }],
+      glossary: [],
+    }
+    const 只有other = 校验模型块(
+      { kind: "qa", sourceTurnIds: ["o1"], question: "你叫什么名字？", answer: "我叫张三。" },
+      仅other上下文,
+    )
+    expect(只有other.kind).toBe("fallback")
+
+    const 匿名上下文 = {
+      mode: "interrogation" as const,
+      speakers: [
+        { id: "s1", label: "说话人1" },
+        { id: "s2", label: "说话人2" },
+      ],
+      turns: 审讯轮次.slice(0, 2),
+      glossary: [],
+    }
+    const 匿名 = 校验模型块(
+      { kind: "qa", sourceTurnIds: ["t1", "t2"], question: "你叫什么名字？", answer: "我叫张三。" },
+      匿名上下文,
+    )
+    expect(匿名.kind).toBe("fallback")
+  })
+
+  test("[FR-011][FR-016] 对话块不做问答角色硬校验（无角色也可通过）", () => {
+    const 匿名对话 = {
+      mode: "dialogue" as const,
+      speakers: [{ id: "s1", label: "说话人1" }, { id: "s2", label: "说话人2" }],
+      turns: 对话轮次,
+      glossary: [],
+    }
+    const 块 = { kind: "dialogue", sourceTurnIds: ["t1", "t2"], text: "今天下午3点去现场，3点见。" } as const
+    expect(校验模型块(块, 匿名对话)).toEqual(块)
+  })
+})
+
+describe("受保护事实校验：数字/日期/金额/账号/电话/证件号/编号/数量/词表/存疑/否定 [FR-019][FR-028]", () => {
+  const 事实说话人: readonly RecordSpeaker[] = [
+    { id: "p", label: "侦查员甲", role: "investigator" },
+    { id: "d", label: "犯罪嫌疑人", role: "suspect" },
+  ]
+  const 事实轮次: readonly RecordTurn[] = [
+    {
+      id: "a",
+      speakerId: "p",
+      startMs: 0,
+      endMs: 1000,
+      text: "2024年3月5日，你的账户6222021234567890收到1,234.56元吗？",
+    },
+    {
+      id: "b",
+      speakerId: "d",
+      startMs: 1100,
+      endMs: 2000,
+      text: "没有收到，我的电话138-0013-8000，身份证110101199001011234X，编号A12345，去过3次，不确定是不是张三，〔?治安线〕。",
+    },
+  ]
+  const 事实上下文 = {
+    mode: "interrogation" as const,
+    speakers: 事实说话人,
+    turns: 事实轮次,
+    glossary: ["张三", "欧文分校"] as readonly string[],
+  }
+  const 合法问题 = "2024-03-05，你的账户6222021234567890收到1234.56元吗？"
+  const 合法回答 =
+    "没有收到。电话13800138000，身份证110101199001011234X，编号A12345，去过3次，不确定是不是张三，〔?治安线〕。"
+
+  function 试块(问题 = 合法问题, 回答 = 合法回答) {
+    return 校验模型块(
+      { kind: "qa", sourceTurnIds: ["a", "b"], question: 问题, answer: 回答 },
+      事实上下文,
+    )
+  }
+
+  test("[FR-019] 数字/日期/金额/账号/电话/证件号/编号/数量、词表、存疑标记、否定表达都保留 ⇒ 放行（标点空白归一不改变语义）", () => {
+    const 放行 = 试块()
+    expect(放行.kind).toBe("qa")
+    if (放行.kind === "qa") {
+      expect(放行.question).toBe(合法问题)
+      expect(放行.answer).toBe(合法回答)
+    }
+  })
+
+  test("[FR-019] 数字/日期/金额/账号/电话/证件号/编号/数量被改写或删除 ⇒ 拒绝", () => {
+    const 坏回答 = [
+      合法回答.replace("13800138000", "13800138001"), // 电话
+      合法回答.replace("110101199001011234X", "110101199001011235X"), // 证件号
+      合法回答.replace("A12345", "A12346"), // 编号
+      合法回答.replace("去过3次", "去过4次"), // 数量
+      合法回答.replace("去过3次", "去过"), // 删除数量
+    ]
+    const 坏问题 = [
+      合法问题.replace("2024-03-05", "2024-04-05"), // 日期
+      合法问题.replace("6222021234567890", "6222021234567891"), // 账号
+      合法问题.replace("1234.56元", "1234.50元"), // 金额
+      合法问题.replace("1234.56元", "元"), // 删除金额
+    ]
+    for (const 回答 of 坏回答) {
+      const 结果 = 试块(合法问题, 回答)
+      expect(结果.kind).toBe("fallback")
+      if (结果.kind === "fallback") expect(结果.reasons.some((r) => r.includes("数字/日期/金额/数量"))).toBe(true)
+    }
+    for (const 问题 of 坏问题) {
+      const 结果 = 试块(问题, 合法回答)
+      expect(结果.kind).toBe("fallback")
+      if (结果.kind === "fallback") expect(结果.reasons.some((r) => r.includes("数字/日期/金额/数量"))).toBe(true)
+    }
+  })
+
+  test("[FR-019] 块中新增来源不存在的数字 token ⇒ 拒绝", () => {
+    const 结果 = 试块(合法问题, `${合法回答}另外收了5000元。`)
+    expect(结果.kind).toBe("fallback")
+    if (结果.kind === "fallback") {
+      expect(结果.reasons.some((r) => r.includes("来源中不存在的数字"))).toBe(true)
+    }
+  })
+
+  test("[FR-019] 中文金额/数量（五万元/两次）被改写或增删 ⇒ 拒绝", () => {
+    const 上下文 = {
+      mode: "interrogation" as const,
+      speakers: 事实说话人,
+      turns: [
+        { id: "x", speakerId: "d", startMs: 0, endMs: 1000, text: "他收了五万元，来过两次。" },
+        { id: "y", speakerId: "p", startMs: 1000, endMs: 2000, text: "还有别的吗？" },
+      ],
+      glossary: [],
+    }
+    const 放行 = 校验模型块({ kind: "note", sourceTurnIds: ["x"], text: "他收了五万元，来过两次。" }, 上下文)
+    expect(放行.kind).toBe("note")
+    for (const 文本 of ["他收了5万元，来过两次。", "他收了五万元，来过三次。", "他收了五万元。"]) {
+      const 结果 = 校验模型块({ kind: "note", sourceTurnIds: ["x"], text: 文本 }, 上下文)
+      expect(结果.kind).toBe("fallback")
+    }
+  })
+
+  test("[FR-028] 专名词表：来源出现的词项必须保留；出现来源没有的词表词项 ⇒ 拒绝", () => {
+    const 丢词 = 试块(合法问题, 合法回答.replace("张三", "李四"))
+    expect(丢词.kind).toBe("fallback")
+    if (丢词.kind === "fallback") {
+      expect(丢词.reasons.some((r) => r.includes("专名词表词项未保留"))).toBe(true)
+    }
+
+    const 新词 = 试块(合法问题, `${合法回答}在欧文分校。`)
+    expect(新词.kind).toBe("fallback")
+    if (新词.kind === "fallback") {
+      expect(新词.reasons.some((r) => r.includes("来源中不存在的专名词表词项"))).toBe(true)
+    }
+
+    // 标点/空白归一仅用于比较：来源含「张三」，块中「张 三」仍视为保留
+    const 空白归一词 = 试块(合法问题, 合法回答.replace("张三", "张 三"))
+    expect(空白归一词.kind).toBe("qa")
+  })
+
+  test("[FR-017][FR-019] 〔?原词〕 标记必须保留：删除或改词 ⇒ 拒绝", () => {
+    const 删标记 = 试块(合法问题, 合法回答.replace("〔?治安线〕", "治安线"))
+    expect(删标记.kind).toBe("fallback")
+    if (删标记.kind === "fallback") {
+      expect(删标记.reasons.some((r) => r.includes("存疑标注未保留"))).toBe(true)
+    }
+
+    const 改原词 = 试块(合法问题, 合法回答.replace("〔?治安线〕", "〔?治安路〕"))
+    expect(改原词.kind).toBe("fallback")
+    if (改原词.kind === "fallback") {
+      expect(改原词.reasons.some((r) => r.includes("存疑标注未保留"))).toBe(true)
+    }
+  })
+
+  test("[FR-017][FR-019] 否定/确定性短语被删除或反转 ⇒ 拒绝（固定短语表）", () => {
+    const 删否定 = 试块(合法问题, 合法回答.replace("没有收到", "收到"))
+    expect(删否定.kind).toBe("fallback")
+    if (删否定.kind === "fallback") {
+      expect(删否定.reasons.some((r) => r.includes("否定/确定性表达未保留"))).toBe(true)
+    }
+
+    const 反转不确定 = 试块(合法问题, 合法回答.replace("不确定是不是张三", "确定是张三"))
+    expect(反转不确定.kind).toBe("fallback")
+    if (反转不确定.kind === "fallback") {
+      expect(反转不确定.reasons.some((r) => r.includes("否定/确定性表达未保留"))).toBe(true)
+    }
+
+    expect(受保护否定确定性短语).toContain("没有")
+    expect(受保护否定确定性短语).toContain("不确定")
+    expect(受保护否定确定性短语).toContain("可能")
+  })
+
+  test("[FR-019] 事实校验只针对块引用的来源轮次：引用缺了含事实的轮次 ⇒ 拒绝", () => {
+    const 结果 = 校验模型块(
+      { kind: "qa", sourceTurnIds: ["b"], question: 合法问题, answer: 合法回答 },
+      事实上下文,
+    )
+    expect(结果.kind).toBe("fallback")
+    if (结果.kind === "fallback") {
+      expect(结果.reasons.some((r) => r.includes("来源中不存在的数字"))).toBe(true)
+    }
+  })
+
+  test("[FR-019] 抽取数字令牌归一：日期格式/千分位/电话分隔符等价，数字值不同不等价", () => {
+    expect(new Set(抽取数字令牌("2024年3月5日"))).toEqual(new Set(抽取数字令牌("2024-03-05")))
+    expect(new Set(抽取数字令牌("1,234.56元"))).toEqual(new Set(抽取数字令牌("1234.56元")))
+    expect(new Set(抽取数字令牌("138-0013-8000"))).toEqual(new Set(抽取数字令牌("13800138000")))
+    expect(new Set(抽取数字令牌("138-0013-8000"))).not.toEqual(new Set(抽取数字令牌("13800138001")))
+    expect(new Set(抽取数字令牌("超过3亿元"))).not.toEqual(new Set(抽取数字令牌("超过4亿元")))
+    expect(new Set(抽取数字令牌("第二天，三次"))).toEqual(new Set(抽取数字令牌("第二天，三次")))
+  })
+
+  test("[FR-017] 抽取存疑标记：只认 〔?原词〕 / 〔？原词〕 并归一", () => {
+    expect(抽取存疑标记("这是〔?治安线〕和〔？另一个词〕。")).toEqual(["〔?治安线〕", "〔?另一个词〕"])
+    expect(抽取存疑标记("没有标记")).toEqual([])
+  })
+})
+
+describe("校验模型输出 / record：状态 ok/partial/failed 与 fallback [FR-011][FR-012][FR-019][FR-025]", () => {
+  const 合法Qa = {
+    kind: "qa",
+    sourceTurnIds: ["t1", "t2"],
+    question: "你叫什么名字？",
+    answer: "我叫张三。",
+    confirmations: ["侦查员复述后，嫌疑人确认姓名张三"],
+  } as const
+
+  test("[FR-011] 对话模式：全部合法 dialogue 块 ⇒ ok", async () => {
+    const 输出 = JSON.stringify({
+      blocks: [{ kind: "dialogue", sourceTurnIds: ["t1", "t2"], text: "今天下午3点去现场，3点见。" }],
+    })
+    const 结果 = await record({
+      mode: "dialogue",
+      speakers: 对话说话人,
+      turns: 对话轮次,
+      call: async () => 输出,
+    })
+    expect(结果).toEqual({
+      status: "ok",
+      blocks: [{ kind: "dialogue", sourceTurnIds: ["t1", "t2"], text: "今天下午3点去现场，3点见。" }],
+    })
+  })
+
+  test("[FR-016][FR-017] 审讯模式：全部合法 qa/note 块 ⇒ ok，保留 confirmations 与来源", async () => {
+    const 结果 = await record({
+      mode: "interrogation",
+      speakers: 审讯说话人,
+      turns: 审讯轮次,
+      glossary: ["张三"],
+      call: async () =>
+        JSON.stringify({
+          blocks: [合法Qa, { kind: "note", sourceTurnIds: ["t3"], text: "待核实2024年3月5日行程。" }],
+        }),
+    })
+    expect(结果.status).toBe("ok")
+    expect(结果.blocks).toEqual([
+      合法Qa,
+      { kind: "note", sourceTurnIds: ["t3"], text: "待核实2024年3月5日行程。" },
+    ])
+  })
+
+  test("[FR-012][FR-019] 至少一个合法块、另有块被拒 ⇒ partial，被拒块转 fallback 保留来源与中文原因", () => {
+    const 结果 = 校验模型输出(
+      JSON.stringify({
+        blocks: [
+          合法Qa,
+          { kind: "qa", sourceTurnIds: ["t1"], question: "你叫什么名字？", answer: "我叫张三。" },
+        ],
+      }),
+      审讯上下文,
+    )
+    expect(结果.status).toBe("partial")
+    expect(结果.blocks.length).toBe(2)
+    expect(结果.blocks[0]).toEqual(合法Qa)
+    const 兜底 = 结果.blocks[1]
+    expect(兜底.kind).toBe("fallback")
+    if (兜底.kind === "fallback") {
+      expect(兜底.sourceTurnIds).toEqual(["t1"])
+      expect(兜底.reasons.length).toBeGreaterThan(0)
+      expect(兜底.reasons.every((r) => /[\u4e00-\u9fff]/.test(r))).toBe(true)
+      expect("question" in 兜底).toBe(false)
+    }
+  })
+
+  test("[FR-019][FR-027] 模型输出非 JSON / 无 blocks / 空 blocks / blocks 非数组 ⇒ failed + 空 blocks", () => {
+    for (const 输出 of ["整理好了", "{}", '{"blocks":[]}', '{"blocks":"x"}', '{"blocks":[1,2]}']) {
+      const 结果 = 校验模型输出(输出, 审讯上下文)
+      if (输出 === '{"blocks":[1,2]}') {
+        // 非对象块逐块被拒为 fallback，但没有合法块 ⇒ failed，仍不泄露原块
+        expect(结果.status).toBe("failed")
+        expect(结果.blocks.every((b) => b.kind === "fallback")).toBe(true)
+      } else {
+        expect(结果).toEqual({ status: "failed", blocks: [] })
+      }
+    }
+  })
+
+  test("[FR-019] 所有块都被拒（无合法块）⇒ failed，保留 fallback 块", () => {
+    const 结果 = 校验模型输出(
+      JSON.stringify({
+        blocks: [
+          { kind: "qa", sourceTurnIds: ["t1"], question: "你叫什么名字？", answer: "我叫张三。" },
+          { kind: "dialogue", sourceTurnIds: ["t1"], text: "x" },
+        ],
+      }),
+      审讯上下文,
+    )
+    expect(结果.status).toBe("failed")
+    expect(结果.blocks.length).toBe(2)
+    expect(结果.blocks.every((b) => b.kind === "fallback")).toBe(true)
+  })
+
+  test("[FR-025] record：模型抛错 / 超时中止 ⇒ failed + 空 blocks，只调用一次不重试", async () => {
+    for (const 错误 of [
+      new Error("ECONNRESET"),
+      new DOMException("The operation was aborted.", "AbortError"),
+    ]) {
+      let 调用次数 = 0
+      const 结果 = await record({
+        mode: "interrogation",
+        speakers: 审讯说话人,
+        turns: 审讯轮次,
+        call: async () => {
+          调用次数++
+          throw 错误
+        },
+      })
+      expect(结果).toEqual({ status: "failed", blocks: [] })
+      expect(调用次数).toBe(1)
+    }
+  })
+
+  test("[FR-011][FR-017][FR-027][FR-028] record：按模式选提示词，用户提示含说话人/轮次/词表并合并去重", async () => {
+    let 收到 = { system: "", prompt: "" }
+    const 结果 = await record({
+      mode: "interrogation",
+      speakers: 审讯说话人,
+      turns: 审讯轮次,
+      glossary: [" 张三 ", "", "张三", "欧文分校"],
+      call: async (input) => {
+        收到 = input
+        return JSON.stringify({ blocks: [合法Qa] })
+      },
+    })
+    expect(结果.status).toBe("ok")
+    expect(收到.system).toContain("审讯")
+    expect(收到.prompt).toContain("interrogation")
+    expect(收到.prompt).toContain("s1")
+    expect(收到.prompt).toContain("侦查员甲")
+    expect(收到.prompt).toContain("[t1]")
+    expect(收到.prompt).toContain("你叫什么名字？")
+    expect(收到.prompt).toContain("张三")
+    expect(收到.prompt).toContain("欧文分校")
+    expect(收到.prompt).toContain("专名词表")
+    expect(收到.prompt.match(/张三/g)?.length).toBe(2) // 词表一次 + t2 文本一次
+  })
+
+  test("[FR-025] record：空 speakers/turns 直接 failed，不调模型", async () => {
+    let 调用次数 = 0
+    const 结果 = await record({
+      mode: "interrogation",
+      speakers: 审讯说话人,
+      turns: [],
+      call: async () => {
+        调用次数++
+        return '{"blocks":[]}'
+      },
+    })
+    expect(结果).toEqual({ status: "failed", blocks: [] })
+    expect(调用次数).toBe(0)
   })
 })
