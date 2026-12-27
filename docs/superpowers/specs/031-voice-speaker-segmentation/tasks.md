@@ -124,7 +124,7 @@ description: "Task list for 语音转写说话人分离与分段（031）"
 
 - [x] T022 真浏览器 e2e（假 STT/diarization/structure）：新增 `packages/app/e2e/voice/voice031-three-modes.spec.ts`（复用 `chromium-voice` 假麦克风/`routeWebSocket` 假 STT 保留 diarizationSession query、`page.route` 假 `/stt/diarization/sessions/**` 与 `/openhive/voice/{paragraph,record}`）：验证单人口述模式/pass/失败保留、双人原始层+可选整理、审讯未映射只出原文/手动映射/问答/确认/来源/fallback/双层切换、录音只读、模式切换保护、降级、右栏无模式/无整理、无 localStorage/IndexedDB 写入；保留 `e2e/voice/document-voice.spec.ts` 全量回归；必要时更新 `e2e/tsconfig.json`。**入参**：T021 全绿产物、Playwright Chromium；**出参**：新 e2e spec + 运行结果/未跑缺口。验证：`cd packages/app && E2E_BROWSER="<本机 chromium>" timeout 540 bunx playwright test --project=chromium-voice e2e/voice/voice031-three-modes.spec.ts e2e/voice/document-voice.spec.ts`。
 
-- [ ] T023 真实 2h/部署/人工验收与报告：按 `quickstart.md` §4–§6 执行并记录：本机 Python pytest + 2pass 配置/静态部署检查（可跑项）；在目标/具备环境时执行 Docker/nginx 新断言与 2pass/cam++ 模型部署；2 小时连续录音合成/真实样本 CPU 耗时与内存验收；真实单麦审讯样本说话人归属/重叠发言失败/关键事实人工抽查；将未执行项（真实模型/真实 2h/目标机容器/nginx/人工）写入缺口表/运行报告（`docs/superpowers/specs/031-voice-speaker-segmentation/run-report.md` 或交付记录），不得以单测/假夹具冒充。**入参**：T021/T022 结果、2h/样本/部署环境；**出参**：验收记录、缺口表、部署/回滚证据（可跑项）。验证：按 quickstart 人工清单逐项勾选并保存命令/输出摘要。
+- [x] T023 真实 2h/部署/人工验收与报告：按 `quickstart.md` §4–§6 执行并记录：本机 Python pytest + 2pass 配置/静态部署检查（可跑项）；在目标/具备环境时执行 Docker/nginx 新断言与 2pass/cam++ 模型部署；2 小时连续录音合成/真实样本 CPU 耗时与内存验收；真实单麦审讯样本说话人归属/重叠发言失败/关键事实人工抽查；将未执行项（真实模型/真实 2h/目标机容器/nginx/人工）写入缺口表/运行报告（`docs/superpowers/specs/031-voice-speaker-segmentation/run-report.md` 或交付记录），不得以单测/假夹具冒充。**入参**：T021/T022 结果、2h/样本/部署环境；**出参**：验收记录、缺口表、部署/回滚证据（可跑项）。验证：按 quickstart 人工清单逐项勾选并保存命令/输出摘要。
 
 ---
 

@@ -185,7 +185,7 @@
 - **RED**：
   - `B voice031-panel.test.tsx`（T017 新用例）→ `3 pass / 2 fail`（`DocumentVoice` 未透传 `diarizationApi`，停止后直接 failed，等 `separating/ready` 超时）；
   - 其余新增用例在现有实现上先行通过（controller `4 pass / 1 fail` 属用例自身期望写法已修正；richtext/workspace 全绿，作为既有清理/降级锁）。
-- **GREEN**：`B`（4 文件：controller/panel/richtext/workspace? 报告 110 pass）→ `110 pass / 0 fail`；`workspace-entry.test.tsx` → `278 pass / 0 fail`；typecheck 0。
+- **GREEN**：`B`（`voice031-session-controller` / `voice031-panel` / `voice031-richtext` / `voice-draft-store`）→ `110 pass / 0 fail`；`workspace-entry.test.tsx` → `278 pass / 0 fail`；typecheck 0。
 - **MUTATION**：M1 去掉 `diarizationApi` 透传 → `1 pass / 14 filtered out / 2 failed`（透传用例 + 在途取消用例超时）；M2 去掉过期任务守卫模式/代次双重校验 → `4 pass / 59 filtered out / 1 failed`（清空全部后迟到回包写回 ready）；均还原复跑 GREEN。
 - **文件/测试**：`voice-panel.tsx`（+4 行接线）、`voice031-panel.test.tsx`、`voice031-session-controller.test.tsx`、`voice031-richtext.test.tsx`、`workspace/workspace-entry.test.tsx`。
 - **缺口/备注**：只跑合成的 7200s/240 段夹具（低于 3000 上限；另钉 3001 段降级 `too_many_segments`），**真实 2 小时 CPU/内存未跑**；IndexedDB 探针注入假实现，真实浏览器零写入归 T022；**Important 延后（ruling）**：录音中 `clear()` 仍把 store mode 归位 dictation 而本次录音快照保持 dialogue/interrogation，停止后不走任何流水线（T010 遗留契约边角）；根 lint 既有 1 错误与本任务无关。
