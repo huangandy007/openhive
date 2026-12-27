@@ -191,11 +191,12 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     (props.session.mode === "interrogation" || props.session.mode === "dialogue") &&
     props.session.rawStatus === "ready" &&
     (props.session.mode !== "interrogation" || props.session.roleMappingConfirmed === true) &&
-    props.session.recordStatus === "ready" &&
+    (props.session.recordStatus === "ready" || props.session.recordStatus === "failed") &&
     props.session.record !== undefined
   const 当前层 = (): "raw" | "record" => {
     if (!整理层可显示()) return "raw"
     if (props.session.mode === "dialogue") return 用户层() ?? "raw"
+    if (props.session.recordStatus !== "ready") return 用户层() ?? "raw"
     return 用户层() ?? "record"
   }
   const 显示层切换 = () =>

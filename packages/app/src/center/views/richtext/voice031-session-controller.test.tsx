@@ -2866,7 +2866,12 @@ describe("[FR-011][FR-012][FR-014][FR-016][FR-017][FR-018][FR-019][FR-025][FR-02
   })
 
   test("[FR-012][FR-019][FR-025] failed 状态/客户端 failed/超时抛错：标 failed 与提示、保留原始层、不自动重试", async () => {
-    const 情形们: Array<{ 名称: string; 结果: RecordOutcome; 抛错?: boolean }> = [
+    const 情形们: Array<{
+      名称: string
+      结果: RecordOutcome
+      抛错?: boolean
+      期望块?: readonly VoiceRecordBlock[]
+    }> = [
       {
         名称: "status=failed 且带 fallback 块",
         结果: {
@@ -2874,6 +2879,7 @@ describe("[FR-011][FR-012][FR-014][FR-016][FR-017][FR-018][FR-019][FR-025][FR-02
           status: "failed",
           blocks: [{ kind: "fallback", sourceTurnIds: ["t1"], reasons: ["校验失败"] }],
         },
+        期望块: [{ kind: "fallback", sourceTurnIds: ["t1"], reasons: ["校验失败"] }],
       },
       { 名称: "kind=failed", 结果: { kind: "failed" } },
       { 名称: "超时抛错", 结果: { kind: "failed" }, 抛错: true },
@@ -2891,7 +2897,8 @@ describe("[FR-011][FR-012][FR-014][FR-016][FR-017][FR-018][FR-019][FR-025][FR-02
       const 会话 = env.controller.session()!
       expect(会话.recordStatus, 情形.名称).toBe("failed")
       expect((会话.recordError ?? "").trim() !== "", 情形.名称).toBe(true)
-      expect(会话.record, 情形.名称).toBe(undefined)
+      if (情形.期望块 === undefined) expect(会话.record, 情形.名称).toBe(undefined)
+      else expect(会话.record, 情形.名称).toEqual(情形.期望块)
       expect(会话.rawStatus, 情形.名称).toBe("ready")
       expect(会话.turns, 情形.名称).toEqual(初始.turns)
       expect(会话.silences, 情形.名称).toEqual(初始.silences)
@@ -2904,6 +2911,42 @@ describe("[FR-011][FR-012][FR-014][FR-016][FR-017][FR-018][FR-019][FR-025][FR-02
       await 冲刷微任务()
       expect(记录.requests.length, 情形.名称).toBe(1)
     }
+  })
+
+  test("[FR-012][FR-019][FR-025] 全部块被拒（status=failed 带 fallback 块）：保留 fallback 块/原因/来源、recordStatus failed、原始层保留、禁止插入整理稿、不重试", async () => {
+    const 记录 = 建可控记录接口()
+    const 初始 = 造审讯整理会话()
+    const env = 建整理环境({ recordApi: 记录.api, session: 初始 })
+    expect(env.controller.applyRoleMapping(审讯角色映射).ok).toBe(true)
+    const 回退块们: readonly VoiceRecordBlock[] = [
+      { kind: "fallback", sourceTurnIds: ["t1", "t2"], reasons: ["数字被改写", "否定词被删除"] },
+      { kind: "fallback", sourceTurnIds: ["t3"], reasons: ["引入来源中不存在的事实"] },
+    ]
+    记录.resolve(0, { kind: "ok", status: "failed", blocks: 回退块们 })
+    await 冲刷微任务()
+
+    const 会话 = env.controller.session()!
+    expect(会话.recordStatus).toBe("failed")
+    expect((会话.recordError ?? "").trim() !== "").toBe(true)
+    expect(会话.record).toEqual(回退块们)
+    expect(会话.rawStatus).toBe("ready")
+    expect(会话.turns).toEqual(初始.turns)
+    expect(会话.silences).toEqual(初始.silences)
+    expect(会话.segments).toEqual(初始.segments)
+    expect(会话.speakers.every((说话人) => 说话人.role !== undefined)).toBe(true)
+    expect(会话.record?.every((块) => 块.kind === "fallback")).toBe(true)
+
+    // 失败态整理稿不可插入（raw 仍可插入），且无副作用。
+    expect(env.controller.insertLayer("record")).toEqual({
+      ok: false,
+      reason: "整理稿尚未就绪或为空",
+    })
+    expect(env.inserted).toEqual([])
+    expect(env.controller.session()).toEqual(会话)
+
+    // 不自动重试。
+    await 冲刷微任务()
+    expect(记录.requests).toHaveLength(1)
   })
 
   test("[FR-011][FR-012][FR-014][FR-025] 未映射/未就绪/无模型均不调用 record（双人对话显式整理见 T020）", async () => {
@@ -4972,7 +5015,12 @@ describe("[FR-011][FR-012][FR-020][FR-025][FR-027][FR-028] T020 双人对话可�
     expect(部分.roleMappingConfirmed).toBe(undefined)
     expect(部分记录.requests).toHaveLength(1)
 
-    const 情形们: Array<{ 名称: string; 结果: RecordOutcome; 抛错?: boolean }> = [
+    const 情形们: Array<{
+      名称: string
+      结果: RecordOutcome
+      抛错?: boolean
+      期望块?: readonly VoiceRecordBlock[]
+    }> = [
       {
         名称: "status=failed 带 fallback 块",
         结果: {
@@ -4980,6 +5028,7 @@ describe("[FR-011][FR-012][FR-020][FR-025][FR-027][FR-028] T020 双人对话可�
           status: "failed",
           blocks: [{ kind: "fallback", sourceTurnIds: ["t1"], reasons: ["校验失败"] }],
         },
+        期望块: [{ kind: "fallback", sourceTurnIds: ["t1"], reasons: ["校验失败"] }],
       },
       { 名称: "kind=failed", 结果: { kind: "failed" } },
       { 名称: "ok 但空 blocks", 结果: { kind: "ok", status: "ok", blocks: [] } },
@@ -4998,7 +5047,8 @@ describe("[FR-011][FR-012][FR-020][FR-025][FR-027][FR-028] T020 双人对话可�
       const 会话 = env.controller.session()!
       expect(会话.recordStatus, 情形.名称).toBe("failed")
       expect((会话.recordError ?? "").trim() !== "", 情形.名称).toBe(true)
-      expect(会话.record, 情形.名称).toBe(undefined)
+      if (情形.期望块 === undefined) expect(会话.record, 情形.名称).toBe(undefined)
+      else expect(会话.record, 情形.名称).toEqual(情形.期望块)
       expect(会话.rawStatus, 情形.名称).toBe("ready")
       expect(会话.turns, 情形.名称).toEqual(初始.turns)
       expect(会话.speakers, 情形.名称).toEqual(初始.speakers)

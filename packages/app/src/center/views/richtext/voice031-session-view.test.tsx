@@ -2063,6 +2063,70 @@ describe("[FR-011][FR-012][FR-016][FR-017][FR-018][FR-019][FR-025][FR-027][FR-02
     expect(有(第二次.宿主, "[data-slot='document-voice-raw-view']")).toBe(false)
   })
 
+  test("[FR-012][FR-019][FR-025] 整理失败但带 fallback 块：默认原始层显示失败提示，可切换查看每个 fallback 原因/来源，插入整理稿禁用", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    const 回退块们: readonly VoiceRecordBlock[] = [
+      { kind: "fallback", sourceTurnIds: ["t1", "t2"], reasons: ["数字被改写", "否定词被删除"] },
+      { kind: "fallback", sourceTurnIds: ["t3"], reasons: ["引入来源中不存在的事实"] },
+    ]
+    装载会话(
+      造整理就绪会话({
+        record: 回退块们,
+        recordStatus: "failed",
+        recordError: "整理未完成，已保留原始转写",
+      }),
+    )
+    const { 宿主 } = 挂到(
+      () => <DocumentVoice path={路径} controller={env.controller} />,
+      "zh",
+    )
+    await 展开面板(宿主)
+    await 歇两拍()
+
+    // 失败态默认仍为原始层，失败提示保留；整理稿带 fallback 块故允许切换查看。
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    const 状态 = 查元素(宿主, "[data-slot='document-voice-record-status']")
+    expect(状态.textContent).toBe("整理未完成，已保留原始转写")
+    expect(状态.getAttribute("data-status")).toBe("failed")
+    expect(查按钮(宿主, "[data-slot='document-voice-insert-record']").disabled).toBe(true)
+    const 整理按钮 = 查按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='record']")
+    expect(整理按钮.disabled).toBe(false)
+
+    点按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='record']")
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(false)
+
+    const 块节点们 = [...宿主.querySelectorAll<HTMLElement>("[data-slot='voice-record-block']")]
+    expect(块节点们.map((块) => 块.getAttribute("data-kind"))).toEqual(["fallback", "fallback"])
+    expect(
+      块节点们.map((块) =>
+        [...块.querySelectorAll<HTMLElement>("[data-slot='voice-record-fallback-reason']")].map(
+          (原因) => 原因.textContent,
+        ),
+      ),
+    ).toEqual([["数字被改写", "否定词被删除"], ["引入来源中不存在的事实"]])
+    expect(
+      块节点们.map((块) =>
+        [...块.querySelectorAll<HTMLElement>("[data-slot='voice-record-source']")].map(
+          (源) => 源.getAttribute("data-turn-id"),
+        ),
+      ),
+    ).toEqual([
+      ["t1", "t2"],
+      ["t3"],
+    ])
+    expect(查元素(宿主, "[data-slot='document-voice-record-status']").textContent).toBe(
+      "整理未完成，已保留原始转写",
+    )
+    expect(查按钮(宿主, "[data-slot='document-voice-insert-record']").disabled).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-add-note']")).toBe(false)
+    // fallback 块只读，无编辑入口。
+    expect(有(宿主, "[data-slot='voice-record-edit']")).toBe(false)
+  })
+
   test("[FR-012][FR-021][FR-025] 整理失败显示提示与重试入口，点击重新整理后进入整理层", async () => {
     await 准备中文()
     const env = 建控制器环境({

@@ -658,8 +658,17 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     return { ...去除整理字段(当前), recordStatus: "ready", record: 块们 }
   }
 
-  function 整理失败会话(当前: VoiceSessionDraft, 提示: string): VoiceSessionDraft {
-    return { ...去除整理字段(当前), recordStatus: "failed", recordError: 提示 }
+  function 整理失败会话(
+    当前: VoiceSessionDraft,
+    提示: string,
+    块们?: readonly VoiceRecordBlock[],
+  ): VoiceSessionDraft {
+    return {
+      ...去除整理字段(当前),
+      recordStatus: "failed",
+      recordError: 提示,
+      ...(块们 !== undefined && 块们.length > 0 ? { record: 块们 } : {}),
+    }
   }
 
   function 整理显示标签(说话人: SpeakerLabel): string {
@@ -794,6 +803,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     if (接口 === undefined) return
     const 合并块们: VoiceRecordBlock[] = []
     let 批次失败 = false
+    /** status=failed 但后端仍返回合法块（全部块被拒时是 fallback 块）：保留供审阅，不当作就绪。 */
+    let 失败带块: readonly VoiceRecordBlock[] | undefined
     for (const 请求 of 批次们) {
       // 过期（重映射/编辑/合并/拆分/清空/生命周期/新录音/新整理）：停止后续批次，不落地。
       if (代 !== 记录代) return
@@ -805,11 +816,16 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       }
       if (代 !== 记录代) return
       if (!整理仍可落地(读存储会话())) return
-      if (
-        结果.kind !== "ok" ||
-        (结果.status !== "ok" && 结果.status !== "partial") ||
-        结果.blocks.length === 0
-      ) {
+      if (结果.kind !== "ok") {
+        批次失败 = true
+        break
+      }
+      if (结果.status === "failed") {
+        批次失败 = true
+        if (结果.blocks.length > 0) 失败带块 = [...合并块们, ...结果.blocks]
+        break
+      }
+      if (结果.blocks.length === 0) {
         批次失败 = true
         break
       }
@@ -820,7 +836,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     if (!整理仍可落地(当前)) return
 
     const 下一: VoiceSessionDraft = 批次失败
-      ? 整理失败会话(当前, 整理失败提示)
+      ? 整理失败会话(当前, 整理失败提示, 失败带块)
       : 整理完成会话(当前, 合并块们)
     写存储会话(下一)
     通知会话(下一)
