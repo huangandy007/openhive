@@ -246,14 +246,8 @@ if (sttYaml) {
 
 // ─────────────── 2b. 2pass 启动层与 cam++ / 长会话配置（031） ───────────────
 const TWOPASS_DIR = "deploy/voice/stt/2pass"
-const TWOPASS_FILES = [
-  `${TWOPASS_DIR}/stt_2pass.py`,
-  `${TWOPASS_DIR}/diarization.py`,
-  `${TWOPASS_DIR}/zh_numbers.py`,
-  `${TWOPASS_DIR}/configs/2pass.yaml`,
-]
-for (const rel of TWOPASS_FILES) read(rel)
 const twopassLaunch = read(`${TWOPASS_DIR}/stt_2pass.py`)
+for (const rel of [`${TWOPASS_DIR}/diarization.py`, `${TWOPASS_DIR}/zh_numbers.py`]) read(rel)
 if (twopassLaunch) {
   expect(
     /DiarizationMiddleware/.test(twopassLaunch),
@@ -461,11 +455,24 @@ for (const rel of SCRIPTS) {
       rel,
       "[FR-013] 模型校验后 exec 2pass 启动层（/app/2pass/stt_2pass.py + 2pass.yaml + 0.0.0.0）",
     )
+    // cam++ 硬闸门：必须完整保留守卫表达式，且在 sys.exit(1) 与 exec 之前
+    // （防止「if spk_model and False ...」这类文本仍在、逻辑被短路却假绿）。
+    const camppGate =
+      /if spk_model and spk_model\.lower\(\) not in \("null", "~", "none", "false"\):[\s\S]*?if not any\(rel == campp or rel\.endswith\("\/" \+ campp\) for rel in checked\):[\s\S]*?bad\.append\(/.test(
+        text,
+      ) && /speech_campplus_sv_zh-cn_16k-common\/campplus_cn_common\.bin/.test(text)
+    const camppGateAt = text.search(/if spk_model and spk_model\.lower\(\) not in/)
+    const exitAt = text.indexOf("sys.exit(1)")
+    const execAt = text.indexOf("exec python3 /app/2pass/stt_2pass.py")
     expect(
-      /if\s+spk_model\b/.test(text) &&
-        /speech_campplus_sv_zh-cn_16k-common\/campplus_cn_common\.bin/.test(text),
+      camppGate,
       rel,
-      "[FR-013] 配置了 spk_model 时额外校验 cam++ 模型（speech_campplus_sv_zh-cn_16k-common）",
+      "[FR-013] spk_model 非空时完整校验表达式要求 models.sha256 含 cam++ 并加入 bad（拒绝启动）",
+    )
+    expect(
+      camppGateAt >= 0 && exitAt > camppGateAt && execAt > exitAt,
+      rel,
+      `[FR-013] cam++ 校验闸门先于 sys.exit(1) 且先于 exec 2pass 启动层（gate@${camppGateAt}, exit@${exitAt}, exec@${execAt}）`,
     )
   } else {
     expect(/export STT_INTERNAL_TOKEN="\$TOKEN"/.test(text), rel, "导出 STT_INTERNAL_TOKEN 供 envsubst 渲染")

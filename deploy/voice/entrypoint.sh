@@ -38,7 +38,7 @@ if cfg.is_file():
             break
 if spk_model and spk_model.lower() not in ("null", "~", "none", "false"):
     campp = "speech_campplus_sv_zh-cn_16k-common/campplus_cn_common.bin"
-    if not any(rel.endswith(campp) for rel in checked):
+    if not any(rel == campp or rel.endswith("/" + campp) for rel in checked):
         bad.append(
             f"spk_model: {spk_model} 已配置，但 /app/models.sha256 缺少 cam++ 校验项（{campp}）"
         )

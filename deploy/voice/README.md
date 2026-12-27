@@ -43,9 +43,13 @@
   `spk_model: cam++` 时，还要求 cam++ 权重 `models/iic/speech_campplus_sv_zh-cn_16k-common/campplus_cn_common.bin`
   已列入 `models.sha256` 且校验通过，随后 exec：
   `python3 /app/2pass/stt_2pass.py --config /app/2pass/configs/2pass.yaml --host 0.0.0.0`。
-- cam++（`speech_campplus_sv_zh-cn_16k-common`，约 27MB，Apache-2.0，CPU）按需懒加载：
-  仅带 `diarizationSession` 的会话提取 192 维 embedding；模型缺失/加载失败时 fail-open（段保留、无 embedding），
-  不影响 ASR final。来源/许可/路径见 [`MODELS.md`](./MODELS.md)。
+- **cam++ 启动校验（硬闸门）**：默认 `2pass.yaml` 已配置 `spk_model: cam++`；若 cam++ 未列入
+  `models.sha256`、模型文件缺失或哈希不符，入口直接拒绝启动（exit 非 0，ASR 整体不可用；
+  容器 restart loop 是期望信号）。这是启动前校验失败，**不是**运行时 fail-open。
+- **cam++ 运行时降级（校验通过之后）**：cam++（`speech_campplus_sv_zh-cn_16k-common`，约 27MB，
+  Apache-2.0，CPU）按需懒加载，仅带 `diarizationSession` 的会话提取 192 维 embedding；只有运行时
+  模型加载失败或单段提取失败才 fail-open（段保留、无 embedding），不影响 ASR final。
+  来源/许可/路径见 [`MODELS.md`](./MODELS.md)；目标机容器内启动与 cam++ 实机校验仍记「未跑（目标机）」。
 - 长会话与说话人分离的真实验收（2 小时连续录音 CPU 长时、真实样本归属）只能在目标机执行，
   按 `docs/superpowers/specs/031-voice-speaker-segmentation/quickstart.md §4` 记录；本机记「未跑（目标机）」。
 
