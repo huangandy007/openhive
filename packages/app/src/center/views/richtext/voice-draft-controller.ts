@@ -297,8 +297,10 @@ export interface 文档语音控制器 {
    */
   editTurn(turnId: TurnId, text: string): 会话修正结果
   /**
-   * 031 T015/T016：显式生成/重试整理稿（仅审讯就绪且已完成角色映射；未映射/对话/未就绪拒绝且不调用）。
-   * 同步置 `recordStatus="processing"`（或立即标 failed 提示），异步结果经 `session()`/`onSessionChange` 反映。
+   * 031 T015/T020：显式生成/重试整理稿。
+   * 审讯需就绪且已完成角色映射；对话需就绪（无需角色映射，由用户显式触发）。
+   * 未就绪/审讯未映射均拒绝且不调用；同步置 `recordStatus="processing"`（或立即标 failed 提示），
+   * 异步结果经 `session()`/`onSessionChange` 反映。
    */
   generateRecord(): 会话修正结果
   /** 031 T014/T016：当前高亮来源轮次 id（仅内存 UI 状态，不写入草稿/session）。 */
@@ -617,7 +619,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   /**
-   * 031 T015：构造 `/record` 请求。展示名取 `roleLabel ?? label`、`role` 原样透传；
+   * 031 T015/T020：构造 `/record` 请求。mode 取会话模式（dialogue/interrogation）；
+   * 展示名取 `roleLabel ?? label`、`role`/`roleLabel` 仅在存在时透传（对话匿名标签可省略）；
    * 轮次文本取 `correctedText ?? text`（T007 只转发 `text`）；空白/沉默轮次不送后端（避免伪造/400）。
    * `glossary` 不在此处附（后端仍合并环境词表 `OPENHIVE_VOICE_GLOSSARY`）。
    */
@@ -641,7 +644,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
         : {}),
     }))
     return {
-      mode: "interrogation",
+      mode: 会话.mode === "dialogue" ? "dialogue" : "interrogation",
       speakers: 说话人们,
       turns: 轮次们,
       providerID: 模型.providerID,
@@ -650,17 +653,23 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   /**
-   * 031 T015：发起一次整理（手动映射确认后自动调用 / `generateRecord` 重试）。
-   * 仅审讯就绪且全部说话人已角色映射；先作废旧整理回包与旧会话令牌，写 processing（或立即 failed 提示），
-   * 再异步调用 `/record`。不自动重试；失败/超时保留原始层。
+   * 031 T015/T020：发起一次整理（审讯：手动映射确认后自动调用 / 显式 `generateRecord`；
+   * 对话：仅用户显式 `generateRecord`，不自动触发）。先作废旧整理回包与旧会话令牌，
+   * 写 processing（或立即 failed 提示），再异步调用 `/record`。不自动重试；失败/超时保留原始层。
    */
   function 启动整理记录(当前: VoiceSessionDraft): 会话修正结果 {
-    if (当前.mode !== "interrogation") return 修正失败("仅多人审讯模式支持生成整理稿")
-    if (当前.rawStatus !== "ready") return 修正失败("会话尚未就绪")
-    if (当前.roleMappingConfirmed !== true || !全部已角色映射(当前.speakers)) {
-      return 修正失败("请先完成角色映射")
+    if (当前.mode !== "interrogation" && 当前.mode !== "dialogue") {
+      return 修正失败("当前模式不支持生成整理稿")
     }
-    if (当前.speakers.length === 0) return 修正失败("没有可映射的说话人")
+    if (当前.rawStatus !== "ready") return 修正失败("会话尚未就绪")
+    if (当前.mode === "interrogation") {
+      if (当前.roleMappingConfirmed !== true || !全部已角色映射(当前.speakers)) {
+        return 修正失败("请先完成角色映射")
+      }
+      if (当前.speakers.length === 0) return 修正失败("没有可映射的说话人")
+    } else if (当前.speakers.length === 0) {
+      return 修正失败("没有可整理的说话人")
+    }
 
     const 本次代 = ++记录代
     作废会话任务()
@@ -706,9 +715,14 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     if (代 !== 记录代) return
     const 当前 = 读存储会话()
     if (当前 === undefined) return
-    if (当前.mode !== "interrogation" || 当前.rawStatus !== "ready") return
+    if (
+      (当前.mode !== "interrogation" && 当前.mode !== "dialogue") ||
+      当前.rawStatus !== "ready"
+    ) {
+      return
+    }
     if (当前.recordStatus !== "processing") return
-    if (当前.roleMappingConfirmed !== true) return
+    if (当前.mode === "interrogation" && 当前.roleMappingConfirmed !== true) return
 
     let 下一: VoiceSessionDraft
     if (
@@ -1296,7 +1310,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
    * 031 T013：双人/审讯自然收尾后的原始转写流水线（仅 dialogue/interrogation）。
    * separating → diarization 会话查询 → 聚类 → 轮次/沉默 → 逐轮 proofreading → ready。
    * 失败降级保留实时文本、不伪造说话人/轮次；所有阶段写入经令牌校验，过期直接丢弃。
-   * 本轮只做原始层；整理层（structureApi.record）由 T015 在角色映射确认后调用。
+   * 本轮只做原始层；整理层（structureApi.record）由 T015（审讯映射确认）或 T020（对话显式整理）调用。
    */
   async function 运行会话流水线(mode: VoiceMode): Promise<void> {
     if (mode === "dictation") return

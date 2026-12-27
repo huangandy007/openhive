@@ -20,7 +20,7 @@ import type {
 } from "./voice-session-types"
 
 /**
- * 031 T014/T015/T016 · 原始转写层 / 整理层 / 手动角色映射 / 说话人修正 / 原始轮次编辑 / 插入出口
+ * 031 T014/T015/T016/T020 · 原始转写层 / 整理层 / 手动角色映射 / 说话人修正 / 原始轮次编辑 / 插入出口
  * （FR-010 / FR-011 / FR-012 / FR-013 / FR-014 / FR-015 / FR-016 / FR-017 / FR-018 /
  * FR-019 / FR-020 / FR-024 / FR-025 / FR-027 / FR-028）。
  *
@@ -33,8 +33,10 @@ import type {
  *   校对文本回退 / 校对失败标记 / 低置信提示 / 行内编辑）与沉默缺口（仅时间，不生成文字）；
  * - `document-voice-insert-record` / `document-voice-insert-raw`：按层插入整理稿/原始转写
  *   （未就绪禁用；错误显示在 `document-voice-insert-error`）；
- * - `document-voice-record-view`：审讯整理层（`voice-record-block`：`qa` 问/答/确认说明、
- *   `note` 备注、`fallback` 拒绝原因与来源；每块来源 `voice-record-source` 可点击跳原始层）；
+ * - `document-voice-record-view`：整理层（`voice-record-block`：审讯 `qa` 问/答/确认说明、
+ *   对话 `dialogue` 纪要正文 `voice-record-dialogue-text`、`note` 备注、`fallback` 拒绝原因与来源；
+ *   每块来源 `voice-record-source` 可点击跳原始层）；
+ * - `document-voice-organize-dialogue`：对话就绪后的显式「整理对话」入口（不自动调用 `/record`）；
  * - `document-voice-view-switch`：原始/整理双层切换（`data-view="raw"|"record"`）；
  * - `document-voice-record-status`：整理失败/过期提示与 `document-voice-record-retry`；
  * - `document-voice-role-mapping`：仅审讯就绪会话；匿名说话人手动映射角色（默认选项 +
@@ -57,7 +59,7 @@ export interface VoiceSessionViewProps {
   onMergeSpeakers: (fromSpeakerId: SpeakerLabelId, intoSpeakerId: SpeakerLabelId) => 会话修正结果
   /** 拆分轮次到新/已有说话人（控制器 `splitSpeaker`）。 */
   onSplitSpeaker: (turnId: TurnId, options?: 拆分说话人选项) => 会话修正结果
-  /** 031 T015：重新生成整理稿（控制器 `generateRecord`）。 */
+  /** 031 T015/T020：显式生成/重试整理稿（控制器 `generateRecord`；对话「整理对话」也走此回调）。 */
   onGenerateRecord?: () => 会话修正结果
   /** 031 T016：编辑原始轮次文本（控制器 `editTurn`）。 */
   onEditTurn: (turnId: TurnId, text: string) => 会话修正结果
@@ -184,23 +186,25 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     () => new Map(props.session.turns.map((轮次) => [轮次.id, 轮次] as const)),
   )
 
-  // 031 T015：双层视图状态。整理层就绪且角色映射已确认时默认整理层；否则强制原始层。
+  // 031 T015/T020：双层视图状态。审讯整理层就绪且角色映射已确认时默认整理层；对话整理
+  // 就绪后仍默认原始层（用户可切换）。整理层不可显示时强制原始层。
   // 用户手动切层后保持其选择（除非当前不可用而被迫落回原始层）。
   const [用户层, 设用户层] = createSignal<"raw" | "record" | undefined>(undefined)
   const 整理层可显示 = () =>
-    props.session.mode === "interrogation" &&
+    (props.session.mode === "interrogation" || props.session.mode === "dialogue") &&
     props.session.rawStatus === "ready" &&
-    props.session.roleMappingConfirmed === true &&
+    (props.session.mode !== "interrogation" || props.session.roleMappingConfirmed === true) &&
     props.session.recordStatus === "ready" &&
     props.session.record !== undefined
   const 当前层 = (): "raw" | "record" => {
     if (!整理层可显示()) return "raw"
+    if (props.session.mode === "dialogue") return 用户层() ?? "raw"
     return 用户层() ?? "record"
   }
   const 显示层切换 = () =>
-    props.session.mode === "interrogation" &&
     props.session.rawStatus === "ready" &&
-    props.session.speakers.length > 0
+    props.session.speakers.length > 0 &&
+    (props.session.mode === "interrogation" || 整理层可显示())
   const 切层 = (view: "raw" | "record") => {
     if (view === "record" && !整理层可显示()) return
     设用户层(view)
@@ -330,9 +334,12 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
   const [说话人错误, 设说话人错误] = createSignal<string | undefined>(undefined)
   const [整理命令错误, 设整理命令错误] = createSignal<string | undefined>(undefined)
 
-  /** 031 T015：整理失败 / 过期 / 未映射提示（使用既有 i18n key 或控制器中文提示）。 */
+  /** 031 T015/T020：整理失败 / 过期 / 未映射提示（使用既有 i18n key 或控制器中文提示）。 */
   const 整理状态 = (): { kind: "failed" | "idle" | "unavailable"; text: string } | undefined => {
-    if (props.session.mode !== "interrogation" || props.session.rawStatus !== "ready") {
+    if (
+      (props.session.mode !== "interrogation" && props.session.mode !== "dialogue") ||
+      props.session.rawStatus !== "ready"
+    ) {
       return undefined
     }
     const 状态 = props.session.recordStatus
@@ -344,16 +351,23 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
       }
     }
     if (状态 === "idle") return { kind: "idle", text: language.t("voice.document.recordExpired") }
-    if (状态 === "unavailable") {
+    if (状态 === "unavailable" && props.session.mode === "interrogation") {
       return { kind: "unavailable", text: language.t("voice.document.recordUnavailable") }
     }
     return undefined
   }
 
   const 整理可重试 = () =>
-    props.session.mode === "interrogation" &&
     props.session.rawStatus === "ready" &&
-    props.session.roleMappingConfirmed === true
+    props.session.speakers.length > 0 &&
+    (props.session.mode === "interrogation"
+      ? props.session.roleMappingConfirmed === true
+      : props.session.mode === "dialogue")
+
+  const 显示整理对话 = () =>
+    props.session.mode === "dialogue" &&
+    props.session.rawStatus === "ready" &&
+    props.session.speakers.length > 0
 
   function 执行重试() {
     if (props.onGenerateRecord === undefined) return
@@ -530,6 +544,23 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
 
   return (
     <div class="flex flex-col gap-2">
+      <Show when={显示整理对话()}>
+        <div class="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            data-slot="document-voice-organize-dialogue"
+            disabled={
+              props.session.recordStatus === "processing" || props.onGenerateRecord === undefined
+            }
+            onMouseDown={(事件) => 事件.preventDefault()}
+            onClick={执行重试}
+            class={钮类}
+          >
+            {language.t("voice.document.organizeDialogue")}
+          </button>
+        </div>
+      </Show>
+
       <Show when={显示层切换()}>
         <div
           data-slot="document-voice-view-switch"
@@ -882,6 +913,19 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                         </ul>
                       </div>
                     </Show>
+                  </div>
+                </Show>
+                <Show when={块.kind === "dialogue"}>
+                  <div class="flex flex-col gap-0.5">
+                    <span class="text-[12px] text-v2-text-text-muted">
+                      {language.t("voice.document.dialogueSummary")}
+                    </span>
+                    <p
+                      data-slot="voice-record-dialogue-text"
+                      class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                    >
+                      {块.text}
+                    </p>
                   </div>
                 </Show>
                 <Show when={块.kind === "note"}>

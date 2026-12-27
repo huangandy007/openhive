@@ -2628,7 +2628,7 @@ describe("[FR-011][FR-012][FR-014][FR-016][FR-017][FR-018][FR-019][FR-025][FR-02
     }
   })
 
-  test("[FR-011][FR-012][FR-014][FR-025] 未映射/双人对话/未就绪/无模型均不调用 record", async () => {
+  test("[FR-011][FR-012][FR-014][FR-025] 未映射/未就绪/无模型均不调用 record（双人对话显式整理见 T020）", async () => {
     // 未映射（即使显式 generateRecord 也拒绝）
     const 记录1 = 建自动记录接口({ kind: "ok", status: "ok", blocks: 整理块们 })
     const env1 = 建整理环境({ recordApi: 记录1.api, session: 造审讯整理会话() })
@@ -2640,28 +2640,6 @@ describe("[FR-011][FR-012][FR-014][FR-016][FR-017][FR-018][FR-019][FR-025][FR-02
     await 冲刷微任务()
     expect(记录1.requests).toEqual([])
     expect(取语音会话(路径)?.recordStatus).toBe(undefined)
-
-    // 双人对话
-    清空全部语音草稿()
-    const 记录2 = 建自动记录接口({ kind: "ok", status: "ok", blocks: 整理块们 })
-    const 对话会话: VoiceSessionDraft = {
-      ...造审讯整理会话(),
-      mode: "dialogue",
-      speakers: [
-        { id: "s1", label: "说话人1", confidence: "high" },
-        { id: "s2", label: "说话人2", confidence: "high" },
-      ],
-      turns: [
-        { id: "t1", speakerId: "s1", startMs: 0, endMs: 2000, text: "甲原话", proofreadStatus: "done" },
-        { id: "t2", speakerId: "s2", startMs: 2000, endMs: 4000, text: "乙原话", proofreadStatus: "done" },
-      ],
-      silences: [],
-    }
-    const env2 = 建整理环境({ recordApi: 记录2.api, session: 对话会话 })
-    expect(env2.controller.applyRoleMapping(审讯角色映射).ok).toBe(false)
-    expect(env2.controller.generateRecord().ok).toBe(false)
-    await 冲刷微任务()
-    expect(记录2.requests).toEqual([])
 
     // 未就绪（separating）
     清空全部语音草稿()
@@ -3866,16 +3844,25 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
       expect(env.会话回调.some((项) => 项?.rawStatus === "proofreading")).toBe(true)
       expect(env.会话回调.at(-1)?.rawStatus).toBe("ready")
 
-      // generateRecord 仍拒绝对话（T020 才开放），不改会话、不调用 /record。
+      // 显式整理前不自动调用 /record；generateRecord 仅用户显式触发（T020）。
       const 快照 = 取语音会话(路径)!
+      expect(结构.recordRequests).toEqual([])
+      expect(快照.recordStatus).toBe(undefined)
+      expect(快照.roleMappingConfirmed).toBe(undefined)
       const 整理结果 = env.controller.generateRecord()
-      expect(整理结果.ok).toBe(false)
-      expect((整理结果.reason ?? "").includes("仅多人审讯")).toBe(true)
+      expect(整理结果.ok).toBe(true)
+      expect(整理结果.session?.recordStatus).toBe("processing")
+      expect(结构.recordRequests).toHaveLength(1)
+      expect(结构.recordRequests[0]?.mode).toBe("dialogue")
+      expect(结构.requests).toEqual([])
       expect(env.controller.applyRoleMapping({ s1: { role: "other", roleLabel: "甲" } }).ok).toBe(false)
       await new Promise((resolve) => setTimeout(resolve, 20))
-      expect(结构.recordRequests).toEqual([])
-      expect(结构.requests).toEqual([])
-      expect(取语音会话(路径)).toEqual(快照)
+      expect(结构.recordRequests).toHaveLength(1)
+      expect(取语音会话(路径)?.recordStatus).toBe("failed")
+      expect(取语音会话(路径)?.rawStatus).toBe("ready")
+      expect(取语音会话(路径)?.turns).toEqual(快照.turns)
+      expect(取语音会话(路径)?.silences).toEqual(快照.silences)
+      expect(取语音会话(路径)?.roleMappingConfirmed).toBe(undefined)
 
       // 无本地存储写入，且探针自检避免假绿。
       expect(本地.写.mock.calls).toEqual([])
@@ -4172,6 +4159,466 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
       expect(结构.recordRequests.length, 情形.名称).toBe(0)
       expect(env.会话回调.length, 情形.名称).toBe(当时回调)
       expect(取语音会话(路径), 情形.名称).toEqual(会话)
+    }
+  })
+})
+
+/* -------------------------------------------------------------------------- */
+/* T020 · 双人对话可选整理与插入                                               */
+/* -------------------------------------------------------------------------- */
+
+const 对话整理块们: readonly VoiceRecordBlock[] = [
+  {
+    kind: "dialogue",
+    sourceTurnIds: ["t1", "t2"],
+    text: "说话人1：甲一甲二校对\n说话人2：乙一乙二校对",
+  },
+  { kind: "note", sourceTurnIds: ["t1"], text: "约定上午九点交材料" },
+]
+
+const 对话部分整理块们: readonly VoiceRecordBlock[] = [
+  { kind: "dialogue", sourceTurnIds: ["t1"], text: "说话人1：甲一甲二校对" },
+  { kind: "fallback", sourceTurnIds: ["t2"], reasons: ["关键事实未保留"] },
+]
+
+const 对话部分整理插入期望 = [
+  "说话人1：甲一甲二校对",
+  "",
+  "【该整理块未通过校验，已回退原始转写】",
+  "原因：关键事实未保留",
+  "来源原始转写：",
+  "[00:14–00:20] 说话人2：乙一乙二校对",
+].join("\n")
+
+describe("[FR-011][FR-012][FR-020][FR-025][FR-027][FR-028] T020 双人对话可选整理与插入", () => {
+  test("[FR-011][FR-012][FR-025][FR-027][FR-028] 双人对话显式整理：未点击不调用 record；点击后发 mode=dialogue 请求，processing→ready 保留原始层且无角色映射", async () => {
+    const 记录 = 建可控记录接口()
+    const 初始 = 造对话修正会话()
+    const env = 建整理环境({
+      mode: "dialogue",
+      recordApi: 记录.api,
+      session: 初始,
+      onSessionChange: () => {},
+    })
+    await 冲刷微任务()
+    expect(记录.requests).toEqual([])
+    expect(env.controller.session()?.recordStatus).toBe(undefined)
+    expect(env.recordCalls).toEqual([])
+
+    // 改名不触发自动整理；显式整理请求使用最新说话人标签。
+    expect(env.controller.renameSpeaker("s1", "医生").ok).toBe(true)
+    expect(env.controller.renameSpeaker("s2", "患者").ok).toBe(true)
+    await 冲刷微任务()
+    expect(记录.requests).toEqual([])
+    expect(env.controller.session()?.recordStatus).toBe(undefined)
+
+    const 结果 = env.controller.generateRecord()
+    expect(结果.ok).toBe(true)
+    expect(记录.requests).toHaveLength(1)
+    const 请求 = 记录.requests[0]
+    expect(请求).toEqual({
+      mode: "dialogue",
+      speakers: [
+        { id: "s1", label: "医生" },
+        { id: "s2", label: "患者" },
+      ],
+      turns: [
+        { id: "t1", speakerId: "s1", startMs: 0, endMs: 4000, text: "甲一甲二校对" },
+        { id: "t2", speakerId: "s2", startMs: 14000, endMs: 20000, text: "乙一乙二校对" },
+      ],
+      providerID: "provider-a",
+      modelID: "model-a",
+    })
+    expect("glossary" in 请求).toBe(false)
+    for (const 说话人 of 请求.speakers) {
+      expect("role" in 说话人).toBe(false)
+      expect("roleLabel" in 说话人).toBe(false)
+    }
+
+    const 处理中 = env.controller.session()!
+    expect(处理中.recordStatus).toBe("processing")
+    expect(处理中.record).toBe(undefined)
+    expect(处理中.recordError).toBe(undefined)
+    expect(处理中.rawStatus).toBe("ready")
+    expect(处理中.roleMappingConfirmed).toBe(undefined)
+    expect(处理中.turns).toEqual(初始.turns)
+    expect(处理中.silences).toEqual(初始.silences)
+    expect(处理中.speakers.map((人) => [人.id, 人.label])).toEqual([
+      ["s1", "医生"],
+      ["s2", "患者"],
+    ])
+
+    记录.resolve(0, { kind: "ok", status: "ok", blocks: 对话整理块们 })
+    await 冲刷微任务()
+    const 完成 = env.controller.session()!
+    expect(完成.recordStatus).toBe("ready")
+    expect(完成.record).toEqual(对话整理块们)
+    expect(完成.recordError).toBe(undefined)
+    expect(完成.rawStatus).toBe("ready")
+    expect(完成.turns).toEqual(处理中.turns)
+    expect(完成.silences).toEqual(处理中.silences)
+    expect(完成.speakers).toEqual(处理中.speakers)
+    expect(完成.roleMappingConfirmed).toBe(undefined)
+    expect(完成.record?.some((块) => 块.kind === "qa")).toBe(false)
+    expect(记录.requests).toHaveLength(1)
+  })
+
+  test("[FR-011][FR-012][FR-025][FR-027] 双人对话 partial 保留对话/备注与 fallback；failed/超时/抛错保留原始层与提示、不自动无限重试、重试可成功", async () => {
+    const 部分记录 = 建自动记录接口({ kind: "ok", status: "partial", blocks: 对话部分整理块们 })
+    const 初始部分 = 造对话修正会话()
+    const env部分 = 建整理环境({ mode: "dialogue", recordApi: 部分记录.api, session: 初始部分 })
+    expect(env部分.controller.generateRecord().ok).toBe(true)
+    await 冲刷微任务()
+    const 部分 = env部分.controller.session()!
+    expect(部分.recordStatus).toBe("ready")
+    expect(部分.record).toEqual(对话部分整理块们)
+    expect(部分.record?.map((块) => 块.kind)).toEqual(["dialogue", "fallback"])
+    expect(部分.recordError).toBe(undefined)
+    expect(部分.rawStatus).toBe("ready")
+    expect(部分.turns).toEqual(初始部分.turns)
+    expect(部分.silences).toEqual(初始部分.silences)
+    expect(部分.roleMappingConfirmed).toBe(undefined)
+    expect(部分记录.requests).toHaveLength(1)
+
+    const 情形们: Array<{ 名称: string; 结果: RecordOutcome; 抛错?: boolean }> = [
+      {
+        名称: "status=failed 带 fallback 块",
+        结果: {
+          kind: "ok",
+          status: "failed",
+          blocks: [{ kind: "fallback", sourceTurnIds: ["t1"], reasons: ["校验失败"] }],
+        },
+      },
+      { 名称: "kind=failed", 结果: { kind: "failed" } },
+      { 名称: "ok 但空 blocks", 结果: { kind: "ok", status: "ok", blocks: [] } },
+      { 名称: "超时抛错", 结果: { kind: "failed" }, 抛错: true },
+    ]
+    for (const 情形 of 情形们) {
+      清空全部语音草稿()
+      const 记录 = 建可控记录接口()
+      const 初始 = 造对话修正会话()
+      const env = 建整理环境({ mode: "dialogue", recordApi: 记录.api, session: 初始 })
+      expect(env.controller.generateRecord().ok, 情形.名称).toBe(true)
+      if (情形.抛错) 记录.reject(0, new Error("record timeout"))
+      else 记录.resolve(0, 情形.结果)
+      await 冲刷微任务()
+
+      const 会话 = env.controller.session()!
+      expect(会话.recordStatus, 情形.名称).toBe("failed")
+      expect((会话.recordError ?? "").trim() !== "", 情形.名称).toBe(true)
+      expect(会话.record, 情形.名称).toBe(undefined)
+      expect(会话.rawStatus, 情形.名称).toBe("ready")
+      expect(会话.turns, 情形.名称).toEqual(初始.turns)
+      expect(会话.speakers, 情形.名称).toEqual(初始.speakers)
+      expect(会话.silences, 情形.名称).toEqual(初始.silences)
+      expect(会话.roleMappingConfirmed, 情形.名称).toBe(undefined)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(记录.requests.length, 情形.名称).toBe(1)
+    }
+
+    // 失败后显式重试：使用最新校对文本与改名标签，成功落地。
+    清空全部语音草稿()
+    const 重试记录 = 建可控记录接口()
+    const 重试初始 = 造对话修正会话()
+    const env重试 = 建整理环境({ mode: "dialogue", recordApi: 重试记录.api, session: 重试初始 })
+    expect(env重试.controller.generateRecord().ok).toBe(true)
+    重试记录.reject(0, new Error("record boom"))
+    await 冲刷微任务()
+    expect(env重试.controller.session()?.recordStatus).toBe("failed")
+    expect(env重试.controller.renameSpeaker("s1", "张医生").ok).toBe(true)
+    expect(env重试.controller.editTurn("t2", "人工校对后的乙").ok).toBe(true)
+    expect(env重试.controller.session()?.recordStatus).toBe("idle")
+    expect(env重试.controller.generateRecord().ok).toBe(true)
+    expect(重试记录.requests).toHaveLength(2)
+    expect(重试记录.requests[1]?.speakers[0]).toEqual({ id: "s1", label: "张医生" })
+    expect(重试记录.requests[1]?.turns.find((轮) => 轮.id === "t2")?.text).toBe("人工校对后的乙")
+    重试记录.resolve(1, { kind: "ok", status: "ok", blocks: 对话整理块们 })
+    await 冲刷微任务()
+    expect(env重试.controller.session()?.recordStatus).toBe("ready")
+    expect(env重试.controller.session()?.record).toEqual(对话整理块们)
+  })
+
+  test("[FR-011][FR-012][FR-020][FR-021][FR-025][FR-028] 双人对话编辑/合并/拆分使整理稿过期并丢弃迟到回包；改名保留整理稿与最新标签", async () => {
+    const 动作们: Array<{
+      名称: string
+      执行: (controller: ReturnType<typeof 建整理环境>["controller"]) => void
+      验证: (会话: VoiceSessionDraft) => void
+    }> = [
+      {
+        名称: "editTurn",
+        执行: (controller) => {
+          expect(controller.editTurn("t1", "甲改").ok).toBe(true)
+        },
+        验证: (会话) => {
+          expect(会话.turns.find((轮次) => 轮次.id === "t1")?.correctedText).toBe("甲改")
+        },
+      },
+      {
+        名称: "mergeSpeakers",
+        执行: (controller) => {
+          expect(controller.mergeSpeakers("s2", "s1").ok).toBe(true)
+        },
+        验证: (会话) => {
+          expect(会话.turns).toHaveLength(1)
+          expect(会话.speakers).toHaveLength(1)
+        },
+      },
+      {
+        名称: "splitSpeaker",
+        执行: (controller) => {
+          expect(controller.splitSpeaker("t2", { label: "患者" }).ok).toBe(true)
+        },
+        验证: (会话) => {
+          expect(会话.speakers.some((说话人) => 说话人.label === "患者")).toBe(true)
+        },
+      },
+    ]
+
+    for (const 动作 of 动作们) {
+      清空全部语音草稿()
+      const 记录 = 建自动记录接口({ kind: "ok", status: "partial", blocks: 对话部分整理块们 })
+      const env = 建整理环境({ mode: "dialogue", recordApi: 记录.api, session: 造对话修正会话() })
+      expect(env.controller.generateRecord().ok, 动作.名称).toBe(true)
+      await 冲刷微任务()
+      expect(env.controller.session()?.recordStatus, 动作.名称).toBe("ready")
+
+      动作.执行(env.controller)
+      const 过期 = env.controller.session()!
+      expect(过期.recordStatus, 动作.名称).toBe("idle")
+      expect(过期.record, 动作.名称).toBe(undefined)
+      expect(过期.recordError, 动作.名称).toBe(undefined)
+      expect(过期.roleMappingConfirmed, 动作.名称).toBe(undefined)
+      动作.验证(过期)
+      await 冲刷微任务()
+      expect(记录.requests, 动作.名称).toHaveLength(1)
+    }
+
+    // 处理中编辑：迟到整理回包丢弃，维持 idle 过期态。
+    清空全部语音草稿()
+    const 迟到记录 = 建可控记录接口()
+    const 迟到环境 = 建整理环境({ mode: "dialogue", recordApi: 迟到记录.api, session: 造对话修正会话() })
+    expect(迟到环境.controller.generateRecord().ok).toBe(true)
+    expect(迟到环境.controller.session()?.recordStatus).toBe("processing")
+    expect(迟到环境.controller.editTurn("t1", "甲人工改").ok).toBe(true)
+    expect(迟到环境.controller.session()?.recordStatus).toBe("idle")
+    迟到记录.resolve(0, { kind: "ok", status: "ok", blocks: 对话整理块们 })
+    await 冲刷微任务()
+    const 迟到后 = 迟到环境.controller.session()!
+    expect(迟到后.recordStatus).toBe("idle")
+    expect(迟到后.record).toBe(undefined)
+    expect(迟到后.turns.find((轮次) => 轮次.id === "t1")?.correctedText).toBe("甲人工改")
+
+    // 改名：整理稿保留但不重发 /record；后续插入来源使用最新标签。
+    清空全部语音草稿()
+    const 改名记录 = 建自动记录接口({ kind: "ok", status: "partial", blocks: 对话部分整理块们 })
+    const 改名环境 = 建整理环境({ mode: "dialogue", recordApi: 改名记录.api, session: 造对话修正会话() })
+    expect(改名环境.controller.generateRecord().ok).toBe(true)
+    await 冲刷微任务()
+    expect(改名环境.controller.renameSpeaker("s2", "患者").ok).toBe(true)
+    const 改名后 = 改名环境.controller.session()!
+    expect(改名后.recordStatus).toBe("ready")
+    expect(改名后.record).toEqual(对话部分整理块们)
+    expect(改名后.speakers.find((说话人) => 说话人.id === "s2")?.label).toBe("患者")
+    expect(改名后.roleMappingConfirmed).toBe(undefined)
+    expect(改名记录.requests).toHaveLength(1)
+    expect(改名环境.controller.insertLayer("record")).toEqual({ ok: true })
+    expect(改名环境.inserted).toEqual([对话部分整理插入期望.replace("说话人2", "患者")])
+  })
+
+  test("[FR-011][FR-012][FR-021][FR-025] 双人对话整理在途作废：清空/取消/生命周期/新录音/插入/重试旧回包全部丢弃", async () => {
+    // 清空
+    const 清空记录 = 建可控记录接口()
+    const 清空环境 = 建整理环境({ mode: "dialogue", recordApi: 清空记录.api, session: 造对话修正会话() })
+    expect(清空环境.controller.generateRecord().ok).toBe(true)
+    清空环境.controller.clear()
+    清空记录.resolve(0, { kind: "ok", status: "ok", blocks: 对话整理块们 })
+    await 冲刷微任务()
+    expect(清空环境.controller.session()).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+
+    // 取消录音
+    清空全部语音草稿()
+    const 取消记录 = 建可控记录接口()
+    const 取消环境 = 建整理环境({ mode: "dialogue", recordApi: 取消记录.api, session: 造对话修正会话() })
+    expect(取消环境.controller.generateRecord().ok).toBe(true)
+    取消环境.controller.cancelRecording()
+    取消记录.resolve(0, { kind: "ok", status: "ok", blocks: 对话整理块们 })
+    await 冲刷微任务()
+    expect(取消环境.controller.session()).toBe(undefined)
+
+    // 生命周期：在途整理收口为 failed + 取消提示，保留原始层；迟到回包丢弃。
+    清空全部语音草稿()
+    const 生命周期初始 = 造对话修正会话()
+    const 生命周期记录 = 建可控记录接口()
+    const 生命周期环境 = 建整理环境({
+      mode: "dialogue",
+      recordApi: 生命周期记录.api,
+      session: 生命周期初始,
+    })
+    expect(生命周期环境.controller.generateRecord().ok).toBe(true)
+    生命周期环境.controller.cancelForLifecycle()
+    const 收口 = 生命周期环境.controller.session()!
+    expect(收口.recordStatus).toBe("failed")
+    expect(收口.recordError).toBe("处理已取消，已保留原始转写")
+    expect(收口.rawStatus).toBe("ready")
+    expect(收口.turns).toEqual(生命周期初始.turns)
+    生命周期记录.resolve(0, { kind: "ok", status: "ok", blocks: 对话整理块们 })
+    await 冲刷微任务()
+    expect(生命周期环境.controller.session()).toEqual(收口)
+
+    // 新录音
+    清空全部语音草稿()
+    const 新录记录 = 建可控记录接口()
+    const 新录环境 = 建整理环境({ mode: "dialogue", recordApi: 新录记录.api, session: 造对话修正会话() })
+    expect(新录环境.controller.generateRecord().ok).toBe(true)
+    开始录音(新录环境)
+    新录记录.resolve(0, { kind: "ok", status: "ok", blocks: 对话整理块们 })
+    await 冲刷微任务()
+    expect(新录环境.controller.session()).toBe(undefined)
+    新录环境.controller.cancelRecording()
+
+    // 插入
+    清空全部语音草稿()
+    const 插入记录 = 建可控记录接口()
+    const 插入环境 = 建整理环境({ mode: "dialogue", recordApi: 插入记录.api, session: 造对话修正会话() })
+    expect(插入环境.controller.generateRecord().ok).toBe(true)
+    expect(插入环境.controller.insertLayer("raw")).toEqual({ ok: true })
+    插入记录.resolve(0, { kind: "ok", status: "ok", blocks: 对话整理块们 })
+    await 冲刷微任务()
+    expect(插入环境.controller.session()).toBe(undefined)
+    expect(插入环境.inserted).toHaveLength(1)
+
+    // 重试：旧请求回包丢弃，新请求回包落地。
+    清空全部语音草稿()
+    const 重试记录 = 建可控记录接口()
+    const 重试环境 = 建整理环境({ mode: "dialogue", recordApi: 重试记录.api, session: 造对话修正会话() })
+    expect(重试环境.controller.generateRecord().ok).toBe(true)
+    expect(重试环境.controller.generateRecord().ok).toBe(true)
+    expect(重试记录.requests).toHaveLength(2)
+    重试记录.resolve(0, {
+      kind: "ok",
+      status: "ok",
+      blocks: [{ kind: "dialogue", sourceTurnIds: ["t1"], text: "旧纪要" }],
+    })
+    await 冲刷微任务()
+    expect(重试环境.controller.session()?.recordStatus).toBe("processing")
+    expect(重试环境.controller.session()?.record).toBe(undefined)
+    重试记录.resolve(1, { kind: "ok", status: "ok", blocks: 对话整理块们 })
+    await 冲刷微任务()
+    expect(重试环境.controller.session()?.recordStatus).toBe("ready")
+    expect(重试环境.controller.session()?.record).toEqual(对话整理块们)
+  })
+
+  test("[FR-011][FR-018][FR-020][FR-027][FR-028] 双人对话空白/沉默轮次不成整理请求、不强制问答；整理稿按对话/备注/来源插入", async () => {
+    const 基础 = 造对话修正会话()
+    const 初始: VoiceSessionDraft = {
+      ...基础,
+      turns: [
+        ...基础.turns,
+        {
+          id: "t3",
+          speakerId: "s1",
+          startMs: 26000,
+          endMs: 27000,
+          text: "   ",
+          proofreadStatus: "done",
+          confidence: "high",
+        },
+      ],
+    }
+    const 记录 = 建自动记录接口({ kind: "ok", status: "partial", blocks: 对话部分整理块们 })
+    const env = 建整理环境({ mode: "dialogue", recordApi: 记录.api, session: 初始 })
+    expect(env.controller.generateRecord().ok).toBe(true)
+    await 冲刷微任务()
+
+    expect(记录.requests).toHaveLength(1)
+    const 请求 = 记录.requests[0]
+    expect(请求.mode).toBe("dialogue")
+    expect(请求.turns.map((轮次) => 轮次.id)).toEqual(["t1", "t2"])
+    expect(请求.turns.every((轮次) => 轮次.text.trim() !== "")).toBe(true)
+    expect("silences" in 请求).toBe(false)
+    expect(请求.speakers.every((说话人) => !("role" in 说话人) && !("roleLabel" in 说话人))).toBe(true)
+    expect(JSON.stringify(请求)).not.toContain("沉默")
+
+    const 会话 = env.controller.session()!
+    expect(会话.recordStatus).toBe("ready")
+    expect(会话.record?.map((块) => 块.kind)).toEqual(["dialogue", "fallback"])
+    expect(会话.record?.some((块) => 块.kind === "qa")).toBe(false)
+    expect(会话.turns).toHaveLength(3)
+    expect(会话.silences).toEqual(基础.silences)
+
+    expect(env.controller.insertLayer("record")).toEqual({ ok: true })
+    expect(env.inserted).toEqual([对话部分整理插入期望])
+    expect(env.inserted[0]?.includes("沉默")).toBe(false)
+    expect(env.inserted[0]?.includes("00:04–00:14")).toBe(false)
+    expect(env.inserted[0]?.includes("问：")).toBe(false)
+    expect(env.inserted[0]?.includes("答：")).toBe(false)
+  })
+
+  test("[FR-011][FR-020][FR-026][FR-028] 双人对话整理/改名/插入不写 localStorage/sessionStorage/IndexedDB、无额外网络/音频", async () => {
+    localStorage.clear()
+    sessionStorage.clear()
+    const 本地 = 挂存储探针(localStorage)
+    const 会话存储 = 挂存储探针(sessionStorage)
+    const idb = 挂IndexedDB探针()
+    const 原fetch = globalThis.fetch
+    let fetchCalls = 0
+    // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针替身
+    globalThis.fetch = (async () => {
+      fetchCalls++
+      throw new Error("注入替身流程不应发起额外网络请求")
+    }) as unknown as typeof fetch
+
+    try {
+      const 记录 = 建自动记录接口({ kind: "ok", status: "partial", blocks: 对话部分整理块们 })
+      const env = 建整理环境({
+        mode: "dialogue",
+        recordApi: 记录.api,
+        session: 造对话修正会话(),
+        onSessionChange: () => {},
+      })
+      expect(env.controller.generateRecord().ok).toBe(true)
+      await 冲刷微任务()
+      expect(env.controller.session()?.recordStatus).toBe("ready")
+      expect(env.controller.renameSpeaker("s1", "医生").ok).toBe(true)
+      expect(env.controller.insertLayer("record")).toEqual({ ok: true })
+      expect(env.inserted).toHaveLength(1)
+      expect(env.toast).toEqual([])
+
+      expect(记录.requests).toHaveLength(1)
+      const 请求 = 记录.requests[0]
+      expect(Object.keys(请求).sort()).toEqual(["mode", "modelID", "providerID", "speakers", "turns"])
+      expect(JSON.stringify(请求)).not.toContain("embedding")
+      expect(扫描音频痕迹(请求)).toEqual([])
+
+      expect(本地.写.mock.calls).toEqual([])
+      expect(本地.删.mock.calls).toEqual([])
+      expect(本地.清.mock.calls).toEqual([])
+      expect(会话存储.写.mock.calls).toEqual([])
+      expect(会话存储.删.mock.calls).toEqual([])
+      expect(会话存储.清.mock.calls).toEqual([])
+      expect(idb.调用).toEqual([])
+      expect(fetchCalls).toBe(0)
+      expect(localStorage.length).toBe(0)
+      expect(sessionStorage.length).toBe(0)
+
+      // 探针自检，避免假绿。
+      localStorage.setItem("probe", "1")
+      sessionStorage.setItem("probe", "1")
+      expect(本地.写.mock.calls.length).toBe(1)
+      expect(会话存储.写.mock.calls.length).toBe(1)
+      // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试探针自检
+      ;(globalThis.indexedDB as unknown as { open: (name: string) => unknown }).open("probe")
+      expect(idb.调用).toEqual(["open:probe"])
+      await globalThis.fetch("/probe").catch(() => {})
+      expect(fetchCalls).toBe(1)
+    } finally {
+      idb.还原()
+      本地.还原()
+      会话存储.还原()
+      globalThis.fetch = 原fetch
+      localStorage.clear()
+      sessionStorage.clear()
     }
   })
 })

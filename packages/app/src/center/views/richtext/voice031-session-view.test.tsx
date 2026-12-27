@@ -2107,14 +2107,16 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
     expect(查文本域(宿主, "[data-slot='document-voice-text']").value).toBe("对话实时文本")
     expect(查文本域(宿主, "[data-slot='document-voice-text']").readOnly).toBe(false)
 
-    // 点击禁用的整理插入与显式 generateRecord 均不触发 /record，不产生整理/角色映射。
+    // 默认不做整理：禁用按钮点击无副作用；显式「整理对话」入口可见（点击行为见 T020）。
     插整理.click()
     await 等微任务()
     expect(env.recordRequests).toEqual([])
     expect(取语音会话(路径)?.recordStatus).toBe(undefined)
     expect(取语音会话(路径)?.record).toBe(undefined)
     expect(取语音会话(路径)?.roleMappingConfirmed).toBe(undefined)
-    expect(env.controller.generateRecord().ok).toBe(false)
+    const 整理对话 = 查按钮(宿主, "[data-slot='document-voice-organize-dialogue']")
+    expect(整理对话.textContent).toBe(中文词典["voice.document.organizeDialogue"])
+    expect(整理对话.disabled).toBe(false)
     await 等微任务()
     expect(env.recordRequests).toEqual([])
 
@@ -2282,5 +2284,297 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
     expect(env.recordRequests).toEqual([])
     expect(取语音会话(路径)?.speakers).toEqual([])
     expect(取语音会话(路径)?.turns).toEqual([])
+  })
+})
+
+/* -------------------------------------------------------------------------- */
+/* T020 · 双人对话可选整理与插入视图                                           */
+/* -------------------------------------------------------------------------- */
+
+function 造对话纪要块(): readonly VoiceRecordBlock[] {
+  return [
+    {
+      kind: "dialogue",
+      sourceTurnIds: ["t1", "t2"],
+      text: "说话人1：明天上午九点复查。\n说话人2：好的。",
+    },
+    { kind: "note", sourceTurnIds: ["t2"], text: "约定上午九点复查" },
+    { kind: "fallback", sourceTurnIds: ["t2"], reasons: ["关键事实未保留"] },
+  ]
+}
+
+function 造对话整理就绪会话(覆盖: Partial<VoiceSessionDraft> = {}): VoiceSessionDraft {
+  return {
+    ...建对话就绪会话(),
+    recordStatus: "ready",
+    record: 造对话纪要块(),
+    ...覆盖,
+  }
+}
+
+describe("[FR-011][FR-012][FR-016][FR-018][FR-020][FR-025][FR-027][FR-028] T020 双人对话可选整理与插入视图", () => {
+  test("[FR-011][FR-012][FR-020][FR-025][FR-027][FR-028] 双人对话显式整理：默认原始层且不自动调用 record，点击「整理对话」→处理中→失败保留原始层并可重试，成功后原始层仍默认", async () => {
+    await 准备中文()
+    const 决议们: Array<(结果: RecordOutcome) => void> = []
+    const env = 建控制器环境({
+      currentModel: () => 视图模型,
+      recordHandler: () =>
+        new Promise<RecordOutcome>((resolve) => {
+          决议们.push(resolve)
+        }),
+    })
+    装载会话(建对话就绪会话(), "对话实时文本")
+    const { 宿主, 卸载 } = 挂到(
+      () => <DocumentVoice path={路径} controller={env.controller} />,
+      "zh",
+    )
+    await 展开面板(宿主)
+
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-view-switch']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-role-mapping']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-record-status']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-record-retry']")).toBe(false)
+    const 整理按钮 = 查按钮(宿主, "[data-slot='document-voice-organize-dialogue']")
+    expect(整理按钮.textContent).toBe(中文词典["voice.document.organizeDialogue"])
+    expect(整理按钮.disabled).toBe(false)
+    expect(查按钮(宿主, "[data-slot='document-voice-insert-raw']").disabled).toBe(false)
+    expect(查按钮(宿主, "[data-slot='document-voice-insert-record']").disabled).toBe(true)
+    expect(env.recordRequests).toEqual([])
+
+    整理按钮.click()
+    await 歇两拍()
+    expect(env.recordRequests).toHaveLength(1)
+    const 请求 = env.recordRequests[0]
+    expect(请求.mode).toBe("dialogue")
+    expect(请求.speakers).toEqual([
+      { id: "s1", label: "说话人1" },
+      { id: "s2", label: "说话人2" },
+    ])
+    expect(请求.turns).toEqual([
+      { id: "t1", speakerId: "s1", startMs: 0, endMs: 4000, text: "医生校对" },
+      { id: "t2", speakerId: "s2", startMs: 14000, endMs: 18000, text: "患者校对" },
+    ])
+    expect(请求.providerID).toBe("provider-a")
+    expect(请求.modelID).toBe("model-a")
+    expect(查元素(宿主, "[data-slot='document-voice-session-status']").textContent).toBe(
+      中文词典["voice.document.structuringDialogue"],
+    )
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(查按钮(宿主, "[data-slot='document-voice-organize-dialogue']").disabled).toBe(true)
+    expect(查文本域(宿主, "[data-slot='document-voice-text']").value).toBe("对话实时文本")
+
+    // 失败：保留原始层与实时文本，明确提示 + 重试，不自动重试。
+    决议们[0]?.({ kind: "failed" })
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(宿主.querySelectorAll("[data-slot='voice-turn']").length).toBe(2)
+    const 失败状态 = 查元素(宿主, "[data-slot='document-voice-record-status']")
+    expect(失败状态.textContent).toBe(中文词典["voice.document.recordFailed"])
+    expect(失败状态.getAttribute("data-status")).toBe("failed")
+    const 重试 = 查按钮(宿主, "[data-slot='document-voice-record-retry']")
+    expect(重试.textContent).toBe(中文词典["voice.document.recordRetry"])
+    expect(查文本域(宿主, "[data-slot='document-voice-text']").value).toBe("对话实时文本")
+    expect(取语音会话(路径)?.rawStatus).toBe("ready")
+    expect(取语音会话(路径)?.turns).toHaveLength(2)
+    expect(取语音会话(路径)?.roleMappingConfirmed).toBe(undefined)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(env.recordRequests).toHaveLength(1)
+    expect(查按钮(宿主, "[data-slot='document-voice-organize-dialogue']").disabled).toBe(false)
+
+    重试.click()
+    await 歇两拍()
+    expect(env.recordRequests).toHaveLength(2)
+    expect(env.recordRequests[1]?.mode).toBe("dialogue")
+    expect(查元素(宿主, "[data-slot='document-voice-session-status']").textContent).toBe(
+      中文词典["voice.document.structuringDialogue"],
+    )
+    决议们[1]?.({ kind: "ok", status: "ok", blocks: 造对话纪要块().filter((块) => 块.kind !== "fallback") })
+    await 歇两拍()
+
+    expect(取语音会话(路径)?.recordStatus).toBe("ready")
+    expect(有(宿主, "[data-slot='document-voice-record-status']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-session-status']")).toBe(false)
+    // 对话整理成功后仍默认原始层；切换后可查看整理层。
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-view-switch']")).toBe(true)
+    expect(查按钮(宿主, "[data-slot='document-voice-insert-record']").disabled).toBe(false)
+    expect(查按钮(宿主, "[data-slot='document-voice-insert-raw']").disabled).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-role-mapping']")).toBe(false)
+    卸载()
+    await 歇两拍()
+  })
+
+  test("[FR-011][FR-016][FR-018][FR-020][FR-027][FR-028] 双人对话整理层：默认原始层可切换，对话/备注/fallback 块不强制问答，来源点击高亮原始轮次且改名同步最新标签", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    装载会话(造对话整理就绪会话(), "实时转写")
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    // 对话整理就绪仍默认原始层；对话无角色映射。
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-organize-dialogue']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-role-mapping']")).toBe(false)
+    const 切换 = 查元素(宿主, "[data-slot='document-voice-view-switch']")
+    const 原始钮 = 查按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+    const 整理钮 = 查按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='record']")
+    expect(切换.contains(原始钮)).toBe(true)
+    expect(原始钮.getAttribute("aria-pressed")).toBe("true")
+    expect(整理钮.getAttribute("aria-pressed")).toBe("false")
+    expect(整理钮.disabled).toBe(false)
+
+    点按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='record']")
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(false)
+    const 整理层 = 查元素(宿主, "[data-slot='document-voice-record-view']")
+    expect(查元素(整理层, "[data-slot='document-voice-record-partial']").textContent).toBe(
+      中文词典["voice.document.recordPartial"],
+    )
+    const 块们 = [...整理层.querySelectorAll<HTMLElement>("[data-slot='voice-record-block']")]
+    expect(块们.map((块) => 块.getAttribute("data-kind"))).toEqual(["dialogue", "note", "fallback"])
+    expect(查元素(块们[0], "[data-slot='voice-record-dialogue-text']").textContent).toBe(
+      "说话人1：明天上午九点复查。\n说话人2：好的。",
+    )
+    expect(块们[0].querySelector("[data-slot='voice-record-question']") === null).toBe(true)
+    expect(块们[0].querySelector("[data-slot='voice-record-answer']") === null).toBe(true)
+    expect(块们[0].querySelector("[data-slot='voice-record-confirmations']") === null).toBe(true)
+    expect(查元素(块们[1], "[data-slot='voice-record-note-text']").textContent).toBe("约定上午九点复查")
+    expect(块们[2].classList.contains("bg-v2-overlay-simple-overlay-hover")).toBe(true)
+    expect(查元素(块们[2], "[data-slot='voice-record-fallback-reason']").textContent).toBe("关键事实未保留")
+    expect(
+      整理层.querySelectorAll(
+        "[data-slot='voice-record-question'], [data-slot='voice-record-answer'], [data-slot='voice-record-confirmations']",
+      ).length,
+    ).toBe(0)
+    expect(整理层.querySelectorAll("[data-slot='voice-silence-gap']").length).toBe(0)
+    expect((整理层.textContent ?? "").includes("问")).toBe(false)
+    expect((整理层.textContent ?? "").includes("答")).toBe(false)
+    expect((整理层.textContent ?? "").includes("沉默")).toBe(false)
+
+    // 来源点击：切回原始层并高亮对应轮次。
+    const 来源 = 查按钮(
+      整理层,
+      "[data-slot='voice-record-block'][data-kind='dialogue'] [data-slot='voice-record-source'][data-turn-id='t2']",
+    )
+    expect(来源.textContent ?? "").toContain("说话人2")
+    来源.click()
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(env.controller.highlightedTurnId()).toBe("t2")
+    expect(
+      查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t2']").getAttribute("data-highlighted"),
+    ).toBe("true")
+
+    // 改名：整理稿保留，来源标签与原始层同步最新名称，不重发 /record。
+    点按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='record']")
+    await 歇两拍()
+    填输入(宿主, 改名输入("s1"), "张医生")
+    await 歇两拍()
+    点按钮(宿主, 改名按钮("s1"))
+    await 歇两拍()
+    const 改名后 = 取语音会话(路径)!
+    expect(改名后.recordStatus).toBe("ready")
+    expect(改名后.record).toEqual(造对话纪要块())
+    expect(改名后.speakers[0]?.label).toBe("张医生")
+    expect(改名后.roleMappingConfirmed).toBe(undefined)
+    expect(env.recordRequests).toEqual([])
+    expect(
+      查元素(
+        宿主,
+        "[data-slot='voice-record-block'][data-kind='dialogue'] [data-slot='voice-record-source'][data-turn-id='t1']",
+      ).textContent ?? "",
+    ).toContain("张医生")
+    点按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+    await 歇两拍()
+    expect(
+      查元素(
+        宿主,
+        "[data-slot='voice-turn'][data-turn-id='t1'] [data-slot='voice-turn-speaker']",
+      ).textContent,
+    ).toBe("张医生")
+  })
+
+  test("[FR-011][FR-012][FR-021][FR-025] 双人对话整理过期与迟到回包：编辑原始轮次使处理中/已完成整理稿失效为 idle 并提示重试，迟到回包不覆盖", async () => {
+    await 准备中文()
+    const 决议们: Array<(结果: RecordOutcome) => void> = []
+    const env = 建控制器环境({
+      currentModel: () => 视图模型,
+      recordHandler: () =>
+        new Promise<RecordOutcome>((resolve) => {
+          决议们.push(resolve)
+        }),
+    })
+    装载会话(建对话就绪会话(), "实时转写")
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    点按钮(宿主, "[data-slot='document-voice-organize-dialogue']")
+    await 歇两拍()
+    expect(env.recordRequests).toHaveLength(1)
+    expect(取语音会话(路径)?.recordStatus).toBe("processing")
+
+    // 处理中编辑轮次：整理稿过期、记录代作废，迟到回包丢弃。
+    查按钮(宿主, "[data-slot='voice-turn-edit'][data-turn-id='t1']").click()
+    await 歇两拍()
+    const 输入 = 查文本域(宿主, "[data-slot='voice-turn-edit-input'][data-turn-id='t1']")
+    输入.value = "人工修订"
+    输入.dispatchEvent(new Event("input", { bubbles: true }))
+    查按钮(宿主, "[data-slot='voice-turn-edit-save'][data-turn-id='t1']").click()
+    await 歇两拍()
+
+    expect(取语音会话(路径)?.turns.find((轮次) => 轮次.id === "t1")?.correctedText).toBe("人工修订")
+    expect(取语音会话(路径)?.recordStatus).toBe("idle")
+    expect(取语音会话(路径)?.record).toBe(undefined)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(查元素(宿主, "[data-slot='document-voice-record-status']").textContent).toBe(
+      中文词典["voice.document.recordExpired"],
+    )
+    expect(有(宿主, "[data-slot='document-voice-record-retry']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-view-switch']")).toBe(false)
+
+    决议们[0]?.({ kind: "ok", status: "ok", blocks: 造对话纪要块() })
+    await 歇两拍()
+    expect(取语音会话(路径)?.recordStatus).toBe("idle")
+    expect(取语音会话(路径)?.record).toBe(undefined)
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-record-status']")).toBe(true)
+
+    // 重试：新请求带最新编辑文本，成功后仍默认原始层并可切换。
+    点按钮(宿主, "[data-slot='document-voice-record-retry']")
+    await 歇两拍()
+    expect(env.recordRequests).toHaveLength(2)
+    expect(env.recordRequests[1]?.turns.find((轮次) => 轮次.id === "t1")?.text).toBe("人工修订")
+    决议们[1]?.({ kind: "ok", status: "ok", blocks: 造对话纪要块() })
+    await 歇两拍()
+    expect(取语音会话(路径)?.recordStatus).toBe("ready")
+    expect(有(宿主, "[data-slot='document-voice-view-switch']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+
+    // 已完成整理稿后再次编辑：同样过期并提示重试。
+    点按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+    await 歇两拍()
+    查按钮(宿主, "[data-slot='voice-turn-edit'][data-turn-id='t2']").click()
+    await 歇两拍()
+    const 输入2 = 查文本域(宿主, "[data-slot='voice-turn-edit-input'][data-turn-id='t2']")
+    输入2.value = "第二次修订"
+    输入2.dispatchEvent(new Event("input", { bubbles: true }))
+    查按钮(宿主, "[data-slot='voice-turn-edit-save'][data-turn-id='t2']").click()
+    await 歇两拍()
+
+    expect(取语音会话(路径)?.recordStatus).toBe("idle")
+    expect(取语音会话(路径)?.record).toBe(undefined)
+    expect(查元素(宿主, "[data-slot='document-voice-record-status']").textContent).toBe(
+      中文词典["voice.document.recordExpired"],
+    )
+    expect(有(宿主, "[data-slot='document-voice-record-retry']")).toBe(true)
   })
 })

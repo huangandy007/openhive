@@ -1233,3 +1233,219 @@ describe("[FR-002][FR-004][FR-029][FR-030] T018 文档单人口述回归与控�
     }
   })
 })
+
+/* -------------------------------------------------------------------------- */
+/* T020 · 双人对话整理插入                                                     */
+/* -------------------------------------------------------------------------- */
+
+function 造对话会话(覆盖: Partial<VoiceSessionDraft> = {}): VoiceSessionDraft {
+  const turns: VoiceTurn[] = [
+    {
+      id: "t1",
+      speakerId: "s1",
+      startMs: 0,
+      endMs: 4000,
+      text: "医生原话",
+      correctedText: "明天上午九点来复查。",
+      proofreadStatus: "done",
+      confidence: "high",
+    },
+    {
+      id: "t2",
+      speakerId: "s2",
+      startMs: 14000,
+      endMs: 18000,
+      text: "患者原话",
+      correctedText: "好的。",
+      proofreadStatus: "done",
+      confidence: "high",
+    },
+  ]
+  return {
+    mode: "dialogue",
+    segments: [
+      { id: "seg1", startMs: 0, endMs: 4000, text: "医生原话" },
+      { id: "seg2", startMs: 14000, endMs: 18000, text: "患者原话" },
+    ],
+    speakers: [
+      { id: "s1", label: "医生", confidence: "high" },
+      { id: "s2", label: "患者", confidence: "high" },
+    ],
+    turns,
+    silences: [{ startMs: 4000, endMs: 14000 }],
+    rawStatus: "ready",
+    ...覆盖,
+  }
+}
+
+const 对话纪要块: readonly VoiceRecordBlock[] = [
+  {
+    kind: "dialogue",
+    sourceTurnIds: ["t1", "t2"],
+    text: "医生：明天上午九点来复查。\n患者：好的。",
+  },
+  { kind: "note", sourceTurnIds: ["t2"], text: "约定上午九点复查" },
+  { kind: "fallback", sourceTurnIds: ["t2"], reasons: ["关键事实未保留"] },
+]
+
+const 对话纪要插入期望 = [
+  "医生：明天上午九点来复查。",
+  "患者：好的。",
+  "",
+  "备注：约定上午九点复查",
+  "",
+  "【该整理块未通过校验，已回退原始转写】",
+  "原因：关键事实未保留",
+  "来源原始转写：",
+  "[00:14–00:18] 患者：好的。",
+].join("\n")
+
+describe("[FR-011][FR-020][FR-027][FR-028] 双人对话整理稿渲染与插入", () => {
+  test("[FR-011][FR-020][FR-027][FR-028] 双人对话默认原始层可切换对话纪要：dialogue/note/fallback 格式化插入正文，经自动保存、清草稿并收起，不强制问答/不编造沉默", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 10 })
+    const 路径 = "/p/对话纪要.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "开头" })
+    await 视图.进入编辑()
+    const 编辑框 = 取编辑框(视图.宿主)
+    选中正文(编辑框, 2, 2)
+    装载会话(路径, 造对话会话({ recordStatus: "ready", record: 对话纪要块 }))
+    await 歇两拍()
+    await 展开语音面板(视图.宿主)
+
+    // 对话：默认原始层，无角色映射；整理稿就绪后出现切换。
+    expect(有槽(视图.宿主, "document-voice-raw-view")).toBe(true)
+    expect(有槽(视图.宿主, "document-voice-record-view")).toBe(false)
+    expect(有槽(视图.宿主, "document-voice-role-mapping")).toBe(false)
+    expect(有槽(视图.宿主, "document-voice-organize-dialogue")).toBe(true)
+    const 原始切换 = 查按钮(视图.宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+    const 整理切换 = 查按钮(视图.宿主, "[data-slot='document-voice-view-switch'] [data-view='record']")
+    expect(原始切换.getAttribute("aria-pressed")).toBe("true")
+    expect(整理切换.getAttribute("aria-pressed")).toBe("false")
+    expect(整理切换.disabled).toBe(false)
+    整理切换.click()
+    await 歇两拍()
+
+    expect(有槽(视图.宿主, "document-voice-record-view")).toBe(true)
+    const 对话块 = 查元素(视图.宿主, "[data-slot='voice-record-block'][data-kind='dialogue']")
+    expect(查元素(对话块, "[data-slot='voice-record-dialogue-text']").textContent).toBe(
+      "医生：明天上午九点来复查。\n患者：好的。",
+    )
+    expect(
+      视图.宿主.querySelectorAll(
+        "[data-slot='voice-record-question'], [data-slot='voice-record-answer'], [data-slot='voice-record-confirmations']",
+      ).length,
+    ).toBe(0)
+    const 整理层 = 查元素(视图.宿主, "[data-slot='document-voice-record-view']")
+    expect((整理层.textContent ?? "").includes(中文词典["voice.document.blockQuestion"])).toBe(false)
+    expect((整理层.textContent ?? "").includes(中文词典["voice.document.blockAnswer"])).toBe(false)
+    expect(有槽(视图.宿主, "document-voice-record-partial")).toBe(true)
+    expect(有槽(视图.宿主, "voice-silence-gap")).toBe(false)
+
+    const 插整理 = 查按钮(视图.宿主, "[data-slot='document-voice-insert-record']")
+    expect(插整理.disabled).toBe(false)
+    expect(插整理.textContent).toBe(中文词典["voice.document.insertRecord"])
+    插整理.click()
+    await 歇两拍()
+
+    const 期望正文 = "开头" + 对话纪要插入期望
+    expect(编辑框.value).toBe(期望正文)
+    expect(编辑框.selectionStart).toBe(期望正文.length)
+    expect(编辑框.selectionEnd).toBe(期望正文.length)
+    expect(取草稿(路径)?.content).toBe(期望正文)
+    expect(期望正文.includes("沉默")).toBe(false)
+    expect(期望正文.includes("00:04–00:14")).toBe(false)
+    expect(期望正文.includes("问：")).toBe(false)
+    expect(期望正文.includes("答：")).toBe(false)
+
+    await 等到(() => 视图.交出去的.length === 1)
+    expect(视图.交出去的).toEqual([{ path: 路径, content: 期望正文, base: "开头" }])
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(有槽(视图.宿主, "document-voice-panel")).toBe(false)
+  })
+
+  test("[FR-011][FR-020][FR-025][FR-028] 双人对话插入原始转写：默认原始层可用，成功自动保存并清草稿/收起，不编造沉默", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 10 })
+    const 路径 = "/p/对话原始.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "开头" })
+    await 视图.进入编辑()
+    const 编辑框 = 取编辑框(视图.宿主)
+    选中正文(编辑框, 2, 2)
+    装载会话(路径, 造对话会话())
+    await 歇两拍()
+    await 展开语音面板(视图.宿主)
+
+    expect(有槽(视图.宿主, "document-voice-raw-view")).toBe(true)
+    const 插整理 = 查按钮(视图.宿主, "[data-slot='document-voice-insert-record']")
+    const 插原始 = 查按钮(视图.宿主, "[data-slot='document-voice-insert-raw']")
+    expect(插整理.disabled).toBe(true)
+    expect(插原始.disabled).toBe(false)
+    插原始.click()
+    await 歇两拍()
+
+    const 期望 = "[00:00–00:04] 医生：明天上午九点来复查。\n[00:14–00:18] 患者：好的。"
+    expect(编辑框.value).toBe("开头" + 期望)
+    expect(编辑框.value.includes("沉默")).toBe(false)
+    expect(编辑框.value.includes("00:04–00:14")).toBe(false)
+    expect(取草稿(路径)?.content).toBe("开头" + 期望)
+    await 等到(() => 视图.交出去的.length === 1)
+    expect(视图.交出去的).toEqual([{ path: 路径, content: "开头" + 期望, base: "开头" }])
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(有槽(视图.宿主, "document-voice-panel")).toBe(false)
+  })
+
+  test("[FR-011][FR-012][FR-020][FR-025] 双人对话插入整理稿/原始转写失败：保留语音草稿/会话/面板并 toast，原始层仍可访问", async () => {
+    await loadLocaleDict("zh")
+    const 路径 = "/p/对话失败.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "原文", 带提示: true })
+    await 视图.进入编辑()
+    const 编辑框 = 取编辑框(视图.宿主)
+    选中正文(编辑框, 1, 1)
+    const 会话 = 造对话会话({ recordStatus: "ready", record: 对话纪要块 })
+    装载会话(路径, 会话)
+    await 歇两拍()
+    await 展开语音面板(视图.宿主)
+    expect(有槽(视图.宿主, "document-voice-organize-dialogue")).toBe(true)
+    expect(有槽(视图.宿主, "document-voice-view-switch")).toBe(true)
+
+    const 回退 = spyOn(编辑框, "setRangeText").mockImplementation(() => {
+      throw new Error("写入失败")
+    })
+    try {
+      查按钮(视图.宿主, "[data-slot='document-voice-insert-record']").click()
+      await 等到(() =>
+        (document.body.textContent ?? "").includes(中文词典["voice.error.insertFailed"]),
+      )
+      expect(编辑框.value).toBe("原文")
+      expect(取草稿(路径)?.content).toBe("原文")
+      expect(取语音草稿(路径)?.text).toBe("实时转写")
+      expect(取语音会话(路径)).toEqual(会话)
+      expect(取语音模式(路径)).toBe("dialogue")
+      expect(有槽(视图.宿主, "document-voice-panel")).toBe(true)
+      expect(查元素(视图.宿主, "[data-slot='document-voice-insert-error']").textContent).toBe(
+        "插入失败",
+      )
+
+      // 原始层仍保留且仍可尝试插入（同样失败时保留草稿/会话/面板）。
+      查按钮(视图.宿主, "[data-slot='document-voice-insert-raw']").click()
+      await 歇两拍()
+      expect(编辑框.value).toBe("原文")
+      expect(取语音草稿(路径)?.text).toBe("实时转写")
+      expect(取语音会话(路径)).toEqual(会话)
+      expect(有槽(视图.宿主, "document-voice-panel")).toBe(true)
+
+      const 原始切换 = 查按钮(视图.宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+      原始切换.click()
+      await 歇两拍()
+      expect(有槽(视图.宿主, "document-voice-raw-view")).toBe(true)
+      expect(视图.宿主.querySelectorAll("[data-slot='voice-turn']").length).toBe(2)
+    } finally {
+      回退.mockRestore()
+    }
+  })
+})
