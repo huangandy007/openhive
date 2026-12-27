@@ -32,6 +32,9 @@ backends:
       vad_model: fsmn-vad
       punc_model: ct-punc
       max_offline_seconds: 120.0
+      # Speaker embedding model for diarization (CPU, lazy-loaded only when a
+      # WS session carries `diarizationSession`). Leave unset/null to disable.
+      spk_model: cam++
       # Optional bias terms for SeACo-Paraformer (`paraformer-zh`): names,
       # places, case jargon. One term per item, no spaces inside a term.
       # Leave empty to disable. Restart the server after editing.
@@ -42,3 +45,7 @@ backends:
 
 models:
   paraformer-zh-streaming: funasr
+
+limits:
+  # 3h session ceiling: covers the 2h acceptance recording (upstream default 3600).
+  max_session_seconds: 10800

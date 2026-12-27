@@ -23,6 +23,11 @@ Behaviour
   Chinese numerals ("四十七秒") become Arabic ("47秒"); idioms ("十分", "一起")
   are left alone. FunASR 1.3.1 has no ITN module, so this is a small
   purpose-built normalizer rather than a full ITN.
+- When a WS session carries `diarizationSession`, each VAD segment's PCM is
+  embedded with `cam++` (lazy-loaded once on CPU in the executor) and appended
+  to the in-process diarization registry BEFORE the final event. Load or
+  extraction failures are fail-open: the segment is kept without `embedding`.
+  Sessions without the query parameter never load `cam++` or extract.
 
 Nothing under D:/stt-server or the openhive repo is modified.
 """
@@ -31,11 +36,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
+import threading
+from collections.abc import Callable
 from typing import Any
 
 import structlog
 import uvicorn
 
+import diarization
 import stt_server.backends  # noqa: F401  (registers built-in backend types)
 from stt_server.api.app import create_app
 from stt_server.backends._audio import pcm16_bytes_to_float32
@@ -55,6 +64,135 @@ from zh_numbers import to_arabic
 logger = structlog.get_logger(__name__)
 
 SAMPLE_RATE = 16_000
+SPEAKER_EMBEDDING_DIM = 192
+
+
+def load_speaker_model(model_name: str) -> Any:
+    """Load the FunASR speaker embedding model on CPU (called lazily)."""
+    from funasr import AutoModel
+
+    return AutoModel(model=model_name, device="cpu", disable_update=True)
+
+
+def _normalize_embedding(raw: Any) -> list[float] | None:
+    """Coerce a FunASR spk_embedding result to a finite 192-dim float list."""
+    if raw is None:
+        return None
+    if hasattr(raw, "detach"):
+        raw = raw.detach()
+    if hasattr(raw, "cpu"):
+        raw = raw.cpu()
+    if hasattr(raw, "numpy"):
+        raw = raw.numpy()
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if (
+        isinstance(raw, (list, tuple))
+        and len(raw) == 1
+        and isinstance(raw[0], (list, tuple))
+    ):
+        raw = raw[0]
+    try:
+        values = [float(value) for value in raw]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if len(values) != SPEAKER_EMBEDDING_DIM:
+        return None
+    if any(not math.isfinite(value) for value in values):
+        return None
+    return values
+
+
+def extract_speaker_embedding(model: Any, pcm: bytes) -> list[float] | None:
+    """Run the cam++ model on one VAD segment's PCM16 bytes."""
+    if not pcm:
+        return None
+    samples = pcm16_bytes_to_float32(pcm)
+    results = model.generate(input=samples)
+    if not results or not isinstance(results[0], dict):
+        return None
+    return _normalize_embedding(results[0].get("spk_embedding"))
+
+
+def _segment_bounds(audio_time_ms: float, pcm_bytes: int) -> tuple[float, float]:
+    end_ms = float(audio_time_ms)
+    start_ms = max(0.0, end_ms - pcm_bytes / (SAMPLE_RATE * 2) * 1000.0)
+    return start_ms, end_ms
+
+
+class LazySpeakerEmbedder:
+    """Thread-safe lazy cam++ loader + per-segment embedding extractor.
+
+    The model is loaded only on the first ``extract`` call (the stream makes
+    that call only for sessions carrying ``diarizationSession``). Load and
+    extraction errors are fail-open: return None, never raise.
+    """
+
+    def __init__(
+        self,
+        model_name: str | None,
+        *,
+        loader: Callable[[str], Any] | None = None,
+    ) -> None:
+        cleaned = model_name.strip() if isinstance(model_name, str) else ""
+        self._model_name = cleaned or None
+        self._loader = loader
+        self._model: Any = None
+        self._load_attempted = False
+        self._lock = threading.Lock()
+
+    @property
+    def model_name(self) -> str | None:
+        return self._model_name
+
+    @property
+    def enabled(self) -> bool:
+        return self._model_name is not None
+
+    def _ensure_model(self) -> Any:
+        if self._model_name is None:
+            return None
+        with self._lock:
+            if self._load_attempted:
+                return self._model
+            self._load_attempted = True
+            loader = self._loader or load_speaker_model
+            try:
+                self._model = loader(self._model_name)
+            except Exception as exc:
+                self._model = None
+                logger.warning(
+                    "two_pass.spk_model_load_failed",
+                    model=self._model_name,
+                    error=type(exc).__name__,
+                )
+            else:
+                if self._model is None:
+                    logger.warning(
+                        "two_pass.spk_model_load_failed",
+                        model=self._model_name,
+                        error="no_model",
+                    )
+                else:
+                    logger.info("two_pass.spk_model_ready", model=self._model_name)
+        return self._model
+
+    def extract(self, pcm: bytes) -> list[float] | None:
+        model = self._ensure_model()
+        if model is None or not pcm:
+            return None
+        try:
+            embedding = extract_speaker_embedding(model, pcm)
+        except Exception as exc:
+            logger.warning(
+                "two_pass.spk_embedding_failed",
+                audio_bytes=len(pcm),
+                error=type(exc).__name__,
+            )
+            return None
+        if embedding is None:
+            logger.warning("two_pass.spk_embedding_invalid", audio_bytes=len(pcm))
+        return embedding
 
 
 def _normalize_hotwords(value: str | list[str] | None) -> str:
@@ -82,11 +220,14 @@ class TwoPassStream(FunasrStream):
         offline_model: Any,
         max_offline_seconds: float,
         hotwords: str = "",
+        *,
+        speaker_embedder: LazySpeakerEmbedder | None = None,
     ) -> None:
         super().__init__(model, executor, chunk_size)
         self._offline_model = offline_model
         self._max_offline_samples = int(max_offline_seconds * SAMPLE_RATE)
         self._hotwords = hotwords
+        self._speaker_embedder = speaker_embedder
         self._pcm = bytearray()
 
     async def push_audio(self, chunk: Any) -> None:
@@ -116,6 +257,7 @@ class TwoPassStream(FunasrStream):
             pcm = bytes(self._pcm)
             self._pcm.clear()
             self._buffer.clear()
+            audio_ms = self._audio_ms
         text = self._hypothesis
         if pcm and len(pcm) // 2 <= self._max_offline_samples:
             try:
@@ -126,8 +268,40 @@ class TwoPassStream(FunasrStream):
                 if offline.strip():
                     text = offline
         text = to_arabic(text)
+        session_id = diarization.get_diarization_session_id()
+        if session_id:
+            start_ms, end_ms = _segment_bounds(audio_ms, len(pcm))
+            embedding = None
+            if (
+                pcm
+                and self._speaker_embedder is not None
+                and self._speaker_embedder.enabled
+            ):
+                try:
+                    embedding = await loop.run_in_executor(
+                        self._executor, self._speaker_embedder.extract, pcm
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "two_pass.spk_embedding_failed",
+                        audio_bytes=len(pcm),
+                        error=type(exc).__name__,
+                    )
+            try:
+                diarization.append_segment(
+                    session_id,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    text=text,
+                    embedding=embedding,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "two_pass.diarization_append_failed",
+                    error=type(exc).__name__,
+                )
         await self._queue.put(
-            BackendEvent(kind="final", text=text, audio_time_ms=self._audio_ms)
+            BackendEvent(kind="final", text=text, audio_time_ms=audio_ms)
         )
         await self._queue.put(_SENTINEL)
 
@@ -149,6 +323,7 @@ class TwoPassBackend(FunasrBackend):
         punc_model: str | None = "ct-punc",
         max_offline_seconds: float = 120.0,
         hotwords: str | list[str] | None = None,
+        spk_model: str | None = None,
     ) -> None:
         super().__init__(model=model, pool_workers=pool_workers, chunk_size=chunk_size)
         self._offline_model_name = offline_model
@@ -156,6 +331,9 @@ class TwoPassBackend(FunasrBackend):
         self._punc_model_name = punc_model
         self._max_offline_seconds = float(max_offline_seconds)
         self._hotwords = _normalize_hotwords(hotwords)
+        cleaned_spk_model = spk_model.strip() if isinstance(spk_model, str) else ""
+        self._spk_model_name = cleaned_spk_model or None
+        self._speaker_embedder = LazySpeakerEmbedder(self._spk_model_name)
         self._offline_instance: Any = None
 
     def _build_offline_model(self) -> Any:
@@ -196,6 +374,7 @@ class TwoPassBackend(FunasrBackend):
             self._offline_instance,
             self._max_offline_seconds,
             self._hotwords,
+            speaker_embedder=self._speaker_embedder,
         )
 
 
@@ -212,8 +391,11 @@ def main() -> None:
         settings.server.host = args.host
     if args.port is not None:
         settings.server.port = args.port
+    app = create_app(settings)
     uvicorn.run(
-        create_app(settings),
+        diarization.DiarizationMiddleware(
+            app, registry=diarization.session_registry
+        ),
         host=settings.server.host,
         port=settings.server.port,
         log_config=uvicorn_log_config(),
