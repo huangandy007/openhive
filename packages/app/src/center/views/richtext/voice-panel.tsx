@@ -21,6 +21,7 @@ import {
 } from "./voice-draft-controller"
 import { 取语音草稿, 语音草稿字数, type VoiceMode, type VoiceParagraphState } from "./voice-draft-store"
 import { VoiceSessionView } from "./voice-session-view"
+import { 层可插入 } from "./voice-insert-content"
 import {
   语音框最大字号,
   语音框最大高度比例,
@@ -411,6 +412,17 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     return 当前会话
   }
 
+  /**
+   * 031 T016 修复：通用插入槽在多模式会话下仅在两个按层出口均不可插时保留。
+   * 例：分离失败降级保留实时文本（rawStatus=failed、无 turns），按层出口全禁用，
+   * 仍有单人口述风格「插入」出口把降级实时文本写入正文（FR-019/FR-021）。
+   */
+  const 显示通用插入 = () => {
+    const 当前会话 = 会话视图()
+    if (当前会话 === undefined) return true
+    return !层可插入(当前会话, "raw") && !层可插入(当前会话, "record")
+  }
+
   /** 031 T014/T015：分离/校对/整理阶段状态（既有 i18n key）。 */
   const 会话阶段文案 = () => {
     const 当前会话 = 会话视图()
@@ -614,7 +626,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
             >
               {language.t("voice.document.clear")}
             </button>
-            <Show when={!会话视图()}>
+            <Show when={显示通用插入()}>
               <button
                 type="button"
                 data-slot="document-voice-insert"

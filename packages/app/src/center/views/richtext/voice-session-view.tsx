@@ -245,10 +245,20 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     设编辑草稿(轮次.correctedText ?? 轮次.text)
     设编辑错误(undefined)
   }
+  /** 控制器短原因（T013–T015 为中文）仅中文 locale 直接展示；其它 locale 统一走 i18n 兜底。 */
+  function 本地化错误(
+    原因: string | undefined,
+    兜底键: "common.requestFailed" | "voice.error.insertFailed",
+  ): string {
+    const 文案 = 原因?.trim() ?? ""
+    if (文案 === "") return language.t(兜底键)
+    if (language.locale().startsWith("zh")) return 文案
+    return /[\u4e00-\u9fff]/.test(文案) ? language.t(兜底键) : 文案
+  }
   function 保存编辑轮次(turnId: TurnId) {
     const 结果 = props.onEditTurn(turnId, 编辑草稿())
     if (!结果.ok) {
-      设编辑错误(结果.reason ?? "无法保存轮次")
+      设编辑错误(本地化错误(结果.reason, "common.requestFailed"))
       return
     }
     设编辑轮次id(undefined)
@@ -274,7 +284,7 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     if (回调 === undefined || !层可插入(props.session, 层)) return
     const 结果 = 回调()
     if (!结果.ok) {
-      设插入错误(结果.reason ?? "插入失败")
+      设插入错误(本地化错误(结果.reason, "voice.error.insertFailed"))
       return
     }
     设插入错误(undefined)
@@ -746,7 +756,7 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                           }}
                           class={钮类}
                         >
-                          保存
+                          {language.t("common.save")}
                         </button>
                         <button
                           type="button"
@@ -759,7 +769,7 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                           }}
                           class={钮类}
                         >
-                          取消
+                          {language.t("common.cancel")}
                         </button>
                       </div>
                     </div>
@@ -793,7 +803,7 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                         }}
                         class={钮类}
                       >
-                        编辑
+                        {language.t("common.edit")}
                       </button>
                     </div>
                   </Show>

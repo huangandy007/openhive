@@ -614,6 +614,7 @@ describe("[FR-020][FR-021] 插入失败与未就绪保护", () => {
       expect(取语音会话(路径)).toEqual(会话)
       expect(取语音模式(路径)).toBe("interrogation")
       expect(有槽(视图.宿主, "document-voice-panel")).toBe(true)
+      expect(查元素(视图.宿主, "[data-slot='document-voice-insert-error']").textContent).toBe("插入失败")
     } finally {
       回退.mockRestore()
     }
@@ -634,6 +635,7 @@ describe("[FR-020][FR-021] 插入失败与未就绪保护", () => {
     const 整理1 = 查按钮(视图1.宿主, "[data-slot='document-voice-insert-record']")
     expect(原始1.disabled).toBe(true)
     expect(整理1.disabled).toBe(true)
+    expect(有槽(视图1.宿主, "voice-turn-edit")).toBe(false)
     原始1.click()
     整理1.click()
     await 歇两拍()
@@ -665,6 +667,88 @@ describe("[FR-020][FR-021] 插入失败与未就绪保护", () => {
     expect(取语音草稿(路径2)?.text).toBe("实时转写")
     expect(取语音会话(路径2)).toEqual(无整理)
     expect(有槽(视图2.宿主, "document-voice-panel")).toBe(true)
+  })
+})
+
+function 造分离失败会话(): VoiceSessionDraft {
+  return {
+    mode: "interrogation",
+    segments: [],
+    speakers: [],
+    turns: [],
+    silences: [],
+    rawStatus: "failed",
+    rawError: "说话人分离不可用，已保留原始转写",
+  }
+}
+
+describe("[FR-019][FR-020][FR-021][FR-024] 分离失败降级插入出口", () => {
+  test("[FR-020][FR-021][FR-024] 分离失败保留实时文本：两层均不可插时保留通用插入槽，成功写入正文并清草稿/会话/收起面板", async () => {
+    await loadLocaleDict("zh")
+    设自动保存参数({ 延迟: 10 })
+    const 路径 = "/p/降级成功.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "开头" })
+    await 视图.进入编辑()
+    const 编辑框 = 取编辑框(视图.宿主)
+    选中正文(编辑框, 2, 2)
+    装载会话(路径, 造分离失败会话(), "实时降级文本")
+    await 歇两拍()
+    await 展开语音面板(视图.宿主)
+
+    const 原始 = 查按钮(视图.宿主, "[data-slot='document-voice-insert-raw']")
+    const 整理 = 查按钮(视图.宿主, "[data-slot='document-voice-insert-record']")
+    expect(原始.disabled).toBe(true)
+    expect(整理.disabled).toBe(true)
+
+    const 通用 = 查按钮(视图.宿主, "[data-slot='document-voice-insert']")
+    expect(通用.disabled).toBe(false)
+    expect(通用.textContent).toBe(中文词典["voice.document.insert"])
+    通用.click()
+    await 歇两拍()
+
+    expect(编辑框.value).toBe("开头实时降级文本")
+    expect(取草稿(路径)?.content).toBe("开头实时降级文本")
+    expect(取语音草稿(路径)).toBe(undefined)
+    expect(取语音会话(路径)).toBe(undefined)
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(有槽(视图.宿主, "document-voice-panel")).toBe(false)
+    await 等到(() => 视图.交出去的.length === 1)
+    expect(视图.交出去的).toEqual([
+      { path: 路径, content: "开头实时降级文本", base: "开头" },
+    ])
+  })
+
+  test("[FR-019][FR-020][FR-021][FR-024] 分离失败降级通用插入失败：保留草稿/会话/面板并 toast，不修改正文", async () => {
+    await loadLocaleDict("zh")
+    const 路径 = "/p/降级失败.md"
+    const 视图 = 挂可编辑文档({ 路径, 正文: "原文", 带提示: true })
+    await 视图.进入编辑()
+    const 编辑框 = 取编辑框(视图.宿主)
+    选中正文(编辑框, 1, 1)
+    const 会话 = 造分离失败会话()
+    装载会话(路径, 会话, "实时降级文本")
+    await 歇两拍()
+    await 展开语音面板(视图.宿主)
+    expect(typeof document.execCommand).toBe("undefined")
+
+    const 回退 = spyOn(编辑框, "setRangeText").mockImplementation(() => {
+      throw new Error("写入失败")
+    })
+    try {
+      查按钮(视图.宿主, "[data-slot='document-voice-insert']").click()
+      await 等到(() =>
+        (document.body.textContent ?? "").includes(中文词典["voice.error.insertFailed"]),
+      )
+
+      expect(编辑框.value).toBe("原文")
+      expect(取草稿(路径)?.content).toBe("原文")
+      expect(取语音草稿(路径)?.text).toBe("实时降级文本")
+      expect(取语音会话(路径)).toEqual(会话)
+      expect(取语音模式(路径)).toBe("interrogation")
+      expect(有槽(视图.宿主, "document-voice-panel")).toBe(true)
+    } finally {
+      回退.mockRestore()
+    }
   })
 })
 

@@ -4,6 +4,7 @@ import { Show, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { LanguageProvider, loadLocaleDict } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
+import { dict as 英文词典 } from "@/i18n/en"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { createVoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
@@ -1907,5 +1908,54 @@ describe("[FR-011][FR-012][FR-016][FR-017][FR-018][FR-019][FR-025][FR-027][FR-02
     )
     expect(有(第二次.宿主, "[data-slot='document-voice-record-retry']")).toBe(true)
     expect(查文本域(第二次.宿主, "[data-slot='document-voice-text']").value).toBe("保留原文")
+  })
+})
+
+describe("[FR-016][FR-020][FR-028] 英文 locale 文案走 i18n", () => {
+  test("[FR-016][FR-020][FR-028] 编辑/保存/取消按钮与编辑/插入错误兜底在英文 locale 不显示中文", async () => {
+    const 会话 = 造整理就绪会话()
+    const { 宿主 } = 挂到(
+      () => (
+        <VoiceSessionView
+          session={会话}
+          onApplyRoleMapping={() => ({ ok: false })}
+          onRenameSpeaker={() => ({ ok: false })}
+          onMergeSpeakers={() => ({ ok: false })}
+          onSplitSpeaker={() => ({ ok: false })}
+          onEditTurn={() => ({ ok: false, reason: "轮次文本不能为空" })}
+          onInsertRaw={() => ({ ok: false, reason: "插入失败" })}
+          onInsertRecord={() => ({ ok: false })}
+        />
+      ),
+      "en",
+    )
+    await 歇两拍()
+    点按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+    await 歇两拍()
+
+    const 编辑 = 查按钮(宿主, "[data-slot='voice-turn-edit'][data-turn-id='t1']")
+    expect(编辑.textContent).toBe(英文词典["common.edit"])
+    编辑.click()
+    await 歇两拍()
+    expect(
+      查按钮(宿主, "[data-slot='voice-turn-edit-save'][data-turn-id='t1']").textContent,
+    ).toBe(英文词典["common.save"])
+    expect(
+      查按钮(宿主, "[data-slot='voice-turn-edit-cancel'][data-turn-id='t1']").textContent,
+    ).toBe(英文词典["common.cancel"])
+
+    查按钮(宿主, "[data-slot='voice-turn-edit-save'][data-turn-id='t1']").click()
+    await 歇两拍()
+    const 编辑错误 = 查元素(宿主, "[data-slot='voice-turn-edit-error']")
+    expect(编辑错误.textContent).toBe(英文词典["common.requestFailed"])
+    expect((编辑错误.textContent ?? "").match(/[\u4e00-\u9fff]/) === null).toBe(true)
+
+    查按钮(宿主, "[data-slot='voice-turn-edit-cancel'][data-turn-id='t1']").click()
+    await 歇两拍()
+    点按钮(宿主, "[data-slot='document-voice-insert-raw']")
+    await 歇两拍()
+    const 插入错误 = 查元素(宿主, "[data-slot='document-voice-insert-error']")
+    expect(插入错误.textContent).toBe(英文词典["voice.error.insertFailed"])
+    expect((插入错误.textContent ?? "").match(/[\u4e00-\u9fff]/) === null).toBe(true)
   })
 })
