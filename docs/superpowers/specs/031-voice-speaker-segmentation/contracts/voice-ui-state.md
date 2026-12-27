@@ -1,0 +1,121 @@
+# Contract: 文档语音三模式 UI / Store / Controller
+
+**Feature**: `031-voice-speaker-segmentation`
+
+## 1. 适用范围与不变项
+
+- 仅 `.md` / `.txt` 文档编辑态、语音可用时，在现有 `DocumentVoice` 中扩展三模式；
+- 右栏 `SessionPanel` / `ai-session` 保持 025 单人口述：不加模式选择、不传 `diarizationSession`、不显示说话人/整理界面；
+- 复用现有共享模块：`voice/controller.ts`、`voice/support.ts`、`voice/capture-coordinator.ts`、`voice/model-source.ts`、`voice/proofread-api.ts`、`voice/voice-preview-strip.tsx`、`voice/voice-proofread-strip.tsx`、`richtext/voice-proofread-chunks.ts`、`voice-insert-target.ts`、`voice-panel-prefs.ts`。
+
+## 2. DocumentVoice 结构与槽位
+
+保留 030 既有槽位与行为（默认单人口述）：
+
+- `document-voice-entry`、`document-voice-panel`、`document-voice-text`、`document-voice-actions`、`document-voice-mic`、`document-voice-clear`、`document-voice-insert`、`voice-preview-strip`、`voice-proofread-strip`、`voice-capture-busy`。
+
+新增语义槽位（实现可补充 details，但必须稳定可测）：
+
+- `document-voice-mode-select`（或一组 `data-mode` 按钮）：仅在 `DocumentVoice` 展开态/入口区出现，选项值与文案：`dictation`「单人口述」、`dialogue`「双人对话」、`interrogation`「多人审讯」；默认 `dictation`。
+  - 右栏不得出现该槽位/该组按钮。
+- `document-voice-session-status`：停止后的阶段/进度（分离说话人 / 校对 / 整理）；复用既有状态条样式与无障碍属性；单人口述原有校对条保留。
+- `document-voice-raw-view`：原始转写层（说话人轮次、时间、角色/标签、可编辑文本、沉默缺口、低置信提示、来源高亮）。
+- `document-voice-record-view`：整理层（对话纪要/审讯问答块/fallback 块）。
+- `document-voice-role-mapping`：审讯手动角色映射区域（说话人1/2/3 → 角色输入/选择；未确认前不能生成问答整理）。
+- `document-voice-speaker-actions`：说话人改名、合并/拆分操作入口。
+- `document-voice-insert-raw` / `document-voice-insert-record`（或等价选择）：审讯/对话两个插入出口；单人口述保持原 `document-voice-insert`。
+
+### 2.1 模式选择规则
+
+- 默认 `dictation`；切换模式只影响下一次录音/停止后的流程；
+- 若当前存在未插入草稿：显示提示并保持当前草稿模式；不允许静默切换/覆盖（FR-003）；用户可先插入/清空；
+- 录音中模式选择禁用或提示先停止；
+- 模式选择不可用/隐藏：右栏、预览态、非 `.md/.txt`、语音能力不可用/身份未开放。
+
+### 2.2 录音中文本框
+
+- `dictation`：现有可编辑行为不变（`onInput`/IME/选区/滚动等）；
+- `dialogue` / `interrogation`：`data-slot="document-voice-text"` 为只读展示（`readOnly`），不可人工输入；不承诺/不保留录音中编辑；停止后由原始层/整理层编辑；
+- 界面明确只读状态（无光标编辑交互；文案/属性可测）。
+
+## 3. Store / Controller 契约
+
+### 3.1 `voice-draft-store.ts` 扩展（保持旧契约）
+
+保留现有函数与 `VoiceDraft` 必填字段 `{text, proofread}`（旧测试深相等不变）；新增可选字段/函数：
+
+```ts
+export type VoiceMode = "dictation" | "dialogue" | "interrogation"
+
+export function 取语音模式(path: string): VoiceMode            // 无记录默认 dictation
+export function 设语音模式(path: string, mode: VoiceMode): void
+export function 取语音会话(path: string): VoiceSessionDraft | undefined
+export function 设语音会话(path: string, session: VoiceSessionDraft | undefined): void
+export function 取语音段落状态(path: string): VoiceParagraphState | undefined
+export function 设语音段落状态(path: string, state: VoiceParagraphState | undefined): void
+```
+
+- `清空语音草稿(path)` / `清空全部语音草稿()` 同时清 mode/session/paragraph；
+- 所有数据仅内存；不写 localStorage/IndexedDB/项目文件；
+- 按路径代次 `proofreadToken` 继续用于作废过期回包（会话任务可增加独立 token/任务身份，但不得回写过期结果）。
+
+### 3.2 `voice-draft-controller.ts` 扩展
+
+新增可选依赖（不传时行为与 030 完全一致）：
+
+```ts
+export interface 文档语音控制器依赖 {
+  // 既有字段全部保留
+  mode?: VoiceMode
+  sessionId?: () => string | undefined        // 仅 dialogue/interrogation 传给底层 VoiceController
+  diarizationApi?: DiarizationApi             // 取会话 segments
+  structureApi?: StructureApi                 // 段落 + 整理
+  cluster?: (segments, presetSpeakers) => SpeakerClusterResult
+  onSessionChange?: (session: VoiceSessionDraft | undefined) => void // 可选
+}
+```
+
+控制器新增行为：
+
+- **单人口述**：不改既有 `toggleRecording`/`onFinal`/校对/插入流程；校对结束后（corrected/skipped 且未被取消）调用 `structureApi.paragraph`，成功则更新 text/paragraph 状态，失败/校验失败保留校对文本并标记 failed；用户编辑/清空/重录/取消/切换/卸载/插入沿用既有 token 作废段落回包。
+- **双人/审讯**：
+  - 录音中 `onFinal` 保持实时文本展示；不自动触发校对；
+  - 自然收尾（`finalizing→idle`，未抑制、未出错）启动会话流水线：
+    1. 取当前会话 `sessionId`；调用 `diarizationApi.session(sessionId)`；失败/缺失 → 降级：保留实时文本为原始文本、设置失败状态并提示，不伪造说话人；
+    2. 成功 → 调用聚类纯函数（dialogue=2；interrogation=3/2–4）→ 合并轮次/沉默；
+    3. 原始层轮次校对（复用 `ProofreadApi` + `voice-proofread-chunks`；每轮/组校对，保护结构化字段；单轮失败保留该轮原文）；完成后 `rawStatus=ready`、生成 speakers/turns/silences；
+    4. `dialogue`：完成即 ready，默认原始层；整理由显式 `整理对话` 触发 `structureApi.record({mode:"dialogue",...})`；
+    5. `interrogation`：完成即原始层 ready；**未完成手动角色映射不调用 `/record`、不生成问答整理**；角色映射完成动作由 UI 调用控制器 `applyRoleMapping(...)` 后触发 `structureApi.record({mode:"interrogation",...})`；模型失败/部分校验失败按返回状态展示（fallback 块）；
+  - 说话人改名/合并/拆分、原始 turn 编辑：更新 session；整理稿按规则标记过期/失效（参见 data-model §4.3）；清空/重录/取消/切换/卸载作废在途 diarization/校对/整理任务；
+  - `canInsert`/`insert`：返回/插入目标由 UI 选择（raw 或 record）；单人口述保持原签名；多模式插入文本按选中的层（raw 按轮次格式/record 按块格式）生成；成功清草稿并收起面板，失败保留并提示；原有保存/冲突/撤销走 `applyInsert`→`RichtextView` `改草稿`。
+- 生命周期：路径切换/分屏/隐藏/卸载继续 `cancelForLifecycle()`；会话任务需按任务身份/代次丢弃返回，不得写回新会话或已清空路径。
+
+### 3.3 `voice/controller.ts` 最小扩展
+
+```ts
+export interface VoiceControllerDeps {
+  // 既有字段不变
+  /** 仅多模式录音提供；返回 undefined 时 WS URL 与现状逐字一致 */
+  diarizationSessionId?: () => string | undefined
+}
+```
+
+- `buildWsUrl(sessionId?)` 仅当 `sessionId` 非空时追加 `&diarizationSession=<encodeURIComponent(id)>`；
+- 既有测试 URL 断言不受影响（未传该依赖时无新 query）；
+- 不改变 `toggle/cancel/dispose/state/elapsedMs/droppedFrames` 语义。
+
+## 4. 存储、降级与隐私 UI 规则
+
+- 未插入前：不写项目文件/localStorage/IndexedDB；无音频落盘/上传；
+- 失败文案明确（不伪造）：说话人分离不可用/未分离、低置信提示、校对失败、整理失败/部分退回原文、角色映射未完成；
+- 长时录音面板可滚动、不阻塞；阶段进度显式；错误可从状态重置/重试，不自动无限重试；
+- 模式切换/清空/重录/切换文档/卸载/刷新行为与 030/025 既有生命周期一致，无残留旧结果。
+
+## 5. 测试可断言锚点
+
+- 模式选择：`data-slot`/`data-mode`、默认值、右栏不出现、未插入草稿切换提示、录音中只读；
+- 会话视图：`document-voice-raw-view` / `document-voice-record-view` 内说话人标签/角色/时间/沉默/块/来源定位/fallback 提示；
+- 角色映射：未映射只出 raw、不调用 record API（替身计数 0）；映射后调用且 speakers/roles 入参正确；
+- Store/controller：结构化数据、状态迁移、过期回包丢弃、插入文本、清理；
+- 隐私：Storage 探针/网络路由断言无写入/无音频上传；
+- 既有 030/025 `data-slot` 与行为回归全绿。
