@@ -238,6 +238,8 @@ describe("整理出口：鉴权 / 400 / 上下文 / fail-open [FR-016][FR-018][F
       { ...合法体(), turns: [{ ...合法轮次[0], startMs: 2, endMs: 1 }] },
       { ...合法体(), turns: [{ ...合法轮次[0], text: "  " }] },
       { ...合法体(), providerID: "" },
+      { ...合法体(), providerID: "   " },
+      { ...合法体(), modelID: " \t " },
       { ...合法体(), modelID: undefined },
       { ...合法体(), glossary: "张三" },
       { ...合法体(), glossary: ["张三", 1] },
@@ -442,6 +444,33 @@ describe("整理出口：模型成功 / partial / 失败 [FR-011][FR-016][FR-017
         { kind: "fallback", sourceTurnIds: ["t1"], reasons: [expect.stringContaining("角色")] },
       ],
     })
+  })
+
+  test("[FR-012][FR-025] 非法/缺失源码不产空来源 fallback：混合合法块 ⇒ 200 partial 仅合法块；全无效 ⇒ 200 failed 空 blocks", async () => {
+    const 记录 = 新记录()
+    const 合法Qa = { kind: "qa", sourceTurnIds: ["t1", "t2"], question: "你叫什么名字？", answer: "我叫张三。" }
+    const 部分Handler = 应用(记录, {
+      成功: true,
+      生成: async () => ({
+        text: JSON.stringify({
+          blocks: [合法Qa, { kind: "note", sourceTurnIds: ["t404"], text: "x" }],
+        }),
+      }),
+    })
+    expect(await 回包(部分Handler, 合法体())).toEqual({ status: 200, body: { status: "partial", blocks: [合法Qa] } })
+
+    const 全无效Handler = 应用(记录, {
+      成功: true,
+      生成: async () => ({
+        text: JSON.stringify({
+          blocks: [
+            { kind: "note", sourceTurnIds: ["t404"], text: "x" },
+            { kind: "note", sourceTurnIds: [], text: "y" },
+          ],
+        }),
+      }),
+    })
+    expect(await 回包(全无效Handler, 合法体())).toEqual({ status: 200, body: { status: "failed", blocks: [] } })
   })
 
   test("[FR-012][FR-019][FR-025] 整批被拒 / 非 JSON / 生成器抛错 ⇒ 200 failed，不返回未校验块", async () => {

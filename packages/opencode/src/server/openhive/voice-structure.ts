@@ -241,7 +241,14 @@ export interface FallbackRecordBlock {
   readonly reasons: readonly string[]
 }
 
+/** 内部哨兵：无任何存在来源轮次的模型块直接丢弃，不进入响应（不进 VoiceRecordBlock）。 */
+export interface RejectedRecordBlock {
+  readonly kind: "rejected"
+  readonly reasons: readonly string[]
+}
+
 export type VoiceRecordBlock = QaRecordBlock | DialogueRecordBlock | NoteRecordBlock | FallbackRecordBlock
+export type 校验模型块结果 = VoiceRecordBlock | RejectedRecordBlock
 export type RecordStatus = "ok" | "partial" | "failed"
 
 export interface RecordResult {
@@ -286,8 +293,8 @@ export function 校验整理请求(body: unknown): 校验结果<整理请求> {
 
   const providerID = body["providerID"]
   const modelID = body["modelID"]
-  if (typeof providerID !== "string" || providerID === "") return { ok: false, error: "缺少 providerID" }
-  if (typeof modelID !== "string" || modelID === "") return { ok: false, error: "缺少 modelID" }
+  if (typeof providerID !== "string" || providerID.trim() === "") return { ok: false, error: "缺少 providerID" }
+  if (typeof modelID !== "string" || modelID.trim() === "") return { ok: false, error: "缺少 modelID" }
 
   const 请求词表 = body["glossary"]
   if (请求词表 !== undefined && !是字符串数组(请求词表)) {
@@ -380,7 +387,14 @@ export function 校验整理请求(body: unknown): 校验结果<整理请求> {
 
   return {
     ok: true,
-    value: { mode, speakers, turns, providerID, modelID, ...(请求词表 === undefined ? {} : { glossary: 请求词表 }) },
+    value: {
+      mode,
+      speakers,
+      turns,
+      providerID: providerID.trim(),
+      modelID: modelID.trim(),
+      ...(请求词表 === undefined ? {} : { glossary: 请求词表 }),
+    },
   }
 }
 
@@ -484,6 +498,14 @@ export const 受保护否定确定性短语: readonly string[] = [
   "不认识",
   "没见过",
   "不确定",
+  "不一定",
+  "不太可能",
+  "不太会",
+  "不可能",
+  "未必",
+  "未经",
+  "未能",
+  "无法",
   "从未",
   "绝不",
   "绝非",
@@ -511,12 +533,18 @@ function 列举(项: readonly string[], 上限 = 5): string {
   return 项.length > 上限 ? `${前} 等 ${项.length} 项` : 前
 }
 
+const 中文数字字 = "零〇一二两三四五六七八九十百千万亿"
+const 数量单位 = "个月|小时|分钟|公里|公斤|毫升|万元|亿元|元|块|角|年|月|日|号|岁|次|个|人|件|笔|条|张|份|台|辆|套|天|周|秒|米|克|吨|升|%"
+
 /**
  * 抽取数字/日期/金额/账号/电话/证件号/编号/数量 token（用于确定性比较）。
  *
- * 比较归一不改变语义：日期 `2024年3月5日` 与 `2024-03-05` 等价；千分位
- * `1,234.56` 与 `1234.56` 等价；电话 `138-0013-8000` 与 `13800138000` 等价；
- * 小数位、数字值、中文金额/数量（五万元、两次）不同则不等价。
+ * 只做不改变语义的归一：日期格式（`2024年3月5日` ↔ `2024-03-05`）、
+ * 千分位（`1,234.56` ↔ `1234.56`）、已知电话/账号分组（3–4 位数字成组
+ * 的 `138-0013-8000` / `6222 0212 3456 7890` ↔ 连续数字）等价。
+ * 负号/正号保留；`3-5` 不与 `35` 折叠，`12 34` 不与 `1234` 折叠；
+ * 无单位中文金额/数量（五万、十万、三千等含十百千万亿的 ≥2 字组合）也抽取；
+ * 单个「一/两/…」不抽，避免误伤「一起/一样」等常见词。
  */
 export function 抽取数字令牌(文本: string): string[] {
   const 令牌: string[] = []
@@ -535,18 +563,53 @@ export function 抽取数字令牌(文本: string): string[] {
     return " "
   })
   工作 = 工作.replace(
-    /百分之[零〇一二两三四五六七八九十百千万亿]+|[零〇一二两三四五六七八九十百千万亿]+(?:个月|小时|分钟|公里|公斤|毫升|万元|亿元|元|块|角|年|月|日|号|岁|次|个|人|件|笔|条|张|份|台|辆|套|天|周|秒|米|克|吨|升)/g,
+    new RegExp(`百分之[${中文数字字}]+|负?[${中文数字字}]+(?:${数量单位})`, "g"),
     (整) => {
       令牌.push(`C:${整}`)
       return " "
     },
   )
-  for (const 匹配 of 工作.matchAll(
-    /\d+(?:[,\- ]\d+)*(?:\.\d+)?(?:\s*(?:个月|小时|分钟|公里|公斤|毫升|万元|亿元|元|块|角|年|月|日|号|岁|次|个|人|件|笔|条|张|份|台|辆|套|天|周|秒|米|克|吨|升|%))?|\.\d+/g,
-  )) {
+
+  // 已知电话/账号分组：仅 3–4 位数字成组、总位数 ≥7 时合并；普通区间/空格不折叠。
+  const 电话账号分组正则 = new RegExp(
+    `(?<!\\d)(\\d{3,4}(?:[ -]\\d{3,4}){1,})(?!\\d)(?:\\s*(${数量单位}))?`,
+    "g",
+  )
+  工作 = 工作.replace(电话账号分组正则, (整: string, 数字组: string, 单位: string | undefined) => {
+    const 数字 = 数字组.replace(/[ -]/g, "")
+    if (数字.length >= 7) {
+      令牌.push(`N:${数字}${单位 ?? ""}`)
+      return " "
+    }
+    return 整
+  })
+
+  // 无单位中文数字组合（含十百千万亿的 ≥2 字组合）；先遮蔽常见非数量词。
+  const 无单位工作 = 工作
+    .replace(/(?<![零〇一二两三四五六七八九十百千万亿])千万(?:别|不要|不能|要|记得)/g, " ")
+    .replace(/(?<![零〇一二两三四五六七八九十百千万亿])万一(?![零〇一二两三四五六七八九十百千万亿])/g, " ")
+  for (const 匹配 of 无单位工作.matchAll(new RegExp(`负?[${中文数字字}]{2,}`, "g"))) {
+    令牌.push(`C:${匹配[0]}`)
+  }
+
+  // 普通数字：保留正负号；千分位逗号归一；不把 -/空格当千分位。
+  const 有符号数字正则 = new RegExp(
+    `(?:(?<!\\d)(?<!\\d\\s)[+\\-−]\\s*|(?<![${中文数字字}\\d])负\\s*)?(?:(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?|\\.\\d+)(?:\\s*(?:${数量单位}))?`,
+    "g",
+  )
+  for (const 匹配 of 工作.matchAll(有符号数字正则)) {
     let 整 = 匹配[0]
+    let 符号 = ""
+    if (整.startsWith("负")) {
+      符号 = "-"
+      整 = 整.slice(1).trimStart()
+    } else if (整.startsWith("+") || 整.startsWith("-") || 整.startsWith("−")) {
+      符号 = 整.startsWith("+") ? "+" : "-"
+      整 = 整.slice(1).trimStart()
+    }
     if (整.startsWith(".")) 整 = `0${整}`
-    令牌.push(`N:${整.replace(/[,\- ]/g, "")}`)
+    整 = 整.replace(/\s+/g, "").replace(/,/g, "")
+    令牌.push(`N:${符号}${整}`)
   }
   return 去重(令牌)
 }
@@ -565,6 +628,33 @@ export function 抽取存疑标记(文本: string): string[] {
 /** 比较归一：全半角/空白/标点归一，仅用于字面包含比较，不用于数字令牌。 */
 function 比较归一(文本: string): string {
   return 文本.normalize("NFKC").replace(/[\s\p{P}\p{S}]/gu, "")
+}
+
+/** 分词比较归一：空白/标点变空格，避免跨句拼接造成误判。 */
+function 比较分隔归一(文本: string): string {
+  return 文本.normalize("NFKC").replace(/[\s\p{P}\p{S}]/gu, " ")
+}
+
+/** 遮蔽 A-not-A 问句（是不是/有没有/能不能…）与「未来」，避免当成否定反转。 */
+function 掩码A不A与未来(文本: string): string {
+  return 文本.replace(/([\u4e00-\u9fff])[没不]\1/g, " ").replace(/未来/g, " ")
+}
+
+/**
+ * 抽取否定/确定性表达：固定短语表 + `没/未 + 常见动词` 前缀（如「没去过」「未见过」）。
+ * A-not-A 问句（是不是/有没有）不当作否定陈述，避免误判。
+ */
+function 抽取否定确定性表达(文本: string): string[] {
+  const 掩码 = 掩码A不A与未来(比较分隔归一(文本))
+  const 结果: string[] = []
+  for (const 短语 of 受保护否定确定性短语) {
+    if (掩码.includes(短语)) 结果.push(`短:${短语}`)
+  }
+  const 动词 =
+    "去过|到过|见过|看见|看到|听过|听到|说过|做过|收到|拿过|取过|给过|知道|记得|认识|想到|同意|承认|签字|签过|参加|参与|联系|联系过|拨打|拨打过|打过电话|打过|转账|支付|还过|归还|买过|卖过|使用|离开|离开过|碰过|摸过|动过|吃过|喝过|看过|读过|写过|讲过|提过|问过|回答|回答过|确认过|交代|交代过|供述|供述过|举报|报过|报警|通话|通过话|来过|去|来|到|上班|工作|结婚|离婚|回家|开门|关门|开车|坐车|骑车|喝酒|抽烟|吸毒|打架"
+  const 正则 = new RegExp(`(?:没有|没|未曾|未)(?:${动词})`, "g")
+  for (const 匹配 of 掩码.matchAll(正则)) 结果.push(`否:${匹配[0]}`)
+  return 去重(结果)
 }
 
 function 校验受保护事实(源文本: string, 块文本: string, 词表: readonly string[]): string[] {
@@ -595,7 +685,9 @@ function 校验受保护事实(源文本: string, 块文本: string, 词表: rea
   })
   if (新词.length > 0) 原因.push(`出现来源中不存在的专名词表词项：${列举(新词)}`)
 
-  const 缺否定 = 受保护否定确定性短语.filter((短语) => 源归.includes(短语) && !块归.includes(短语))
+  const 源否 = 抽取否定确定性表达(源文本)
+  const 块否 = new Set(抽取否定确定性表达(块文本))
+  const 缺否定 = 源否.filter((项) => !块否.has(项))
   if (缺否定.length > 0) 原因.push(`否定/确定性表达未保留：${列举(缺否定)}`)
 
   return 原因
@@ -633,20 +725,22 @@ function 原始来源ids(raw: unknown): string[] {
 
 /**
  * 校验单个模型块：schema + sourceTurnIds 存在/去重/非空 + 审讯 qa 角色 +
- * 受保护事实。任何不通过都转为 `fallback`（保留原 sourceTurnIds + 中文原因），
- * 不返回未校验的模型块。
+ * 受保护事实。不通过时：若仍有 ≥1 个存在于请求 turns 的来源 id ⇒ `fallback`
+ * （保留过滤后的来源 + 中文原因）；否则返回 `rejected`（由整体状态层丢弃，
+ * 绝不产出空/不存在来源的 fallback）。不返回未校验的模型块。
  */
-export function 校验模型块(原始: unknown, 上下文: 校验上下文): VoiceRecordBlock {
+export function 校验模型块(原始: unknown, 上下文: 校验上下文): 校验模型块结果 {
   if (!isRecord(原始)) {
-    return { kind: "fallback", sourceTurnIds: [], reasons: ["模型块不是对象"] }
+    return { kind: "rejected", reasons: ["模型块不是对象"] }
   }
   const 原ids = 原始["sourceTurnIds"]
-  const 兜底ids = 原始来源ids(原ids)
-  const 拒 = (原因: readonly string[]): VoiceRecordBlock => ({
-    kind: "fallback",
-    sourceTurnIds: 兜底ids,
-    reasons: 原因.length > 0 ? [...原因] : ["块校验失败"],
-  })
+  const 轮次表 = new Map(上下文.turns.map((项) => [项.id, 项]))
+  const 候选ids = 原始来源ids(原ids).filter((id) => 轮次表.has(id))
+  const 拒 = (原因: readonly string[]): 校验模型块结果 => {
+    const 最终原因 = 原因.length > 0 ? 去重(原因) : ["块校验失败"]
+    if (候选ids.length === 0) return { kind: "rejected", reasons: 最终原因 }
+    return { kind: "fallback", sourceTurnIds: 候选ids, reasons: 最终原因 }
+  }
 
   const 形状原因: string[] = []
   let ids: string[] = []
@@ -673,7 +767,6 @@ export function 校验模型块(原始: unknown, 上下文: 校验上下文): Vo
     }
     if (!合法) ids = []
   }
-  const 轮次表 = new Map(上下文.turns.map((项) => [项.id, 项]))
   if (ids.length > 0) {
     const 缺失 = ids.filter((id) => !轮次表.has(id))
     if (缺失.length > 0) 形状原因.push(`sourceTurnIds 引用了不存在的轮次：${列举(缺失)}`)
@@ -691,6 +784,7 @@ export function 校验模型块(原始: unknown, 上下文: 校验上下文): Vo
     const answer = 原始["answer"]
     if (typeof question !== "string" || question.trim() === "") 形状原因.push("qa 块缺少 question")
     if (typeof answer !== "string" || answer.trim() === "") 形状原因.push("qa 块缺少 answer")
+    // confirmations 可选；若提供必须是非空字符串数组（空串/空白项视为非法块）。
     let confirmations: string[] | undefined
     const rawConf = 原始["confirmations"]
     if (rawConf !== undefined) {
@@ -772,10 +866,12 @@ export function 校验模型块(原始: unknown, 上下文: 校验上下文): Vo
 export function 校验模型输出(输出: string, 上下文: 校验上下文): RecordResult {
   const 原始块 = parseRecordOutput(输出)
   if (原始块 === undefined || 原始块.length === 0) return { status: "failed", blocks: [] }
-  const blocks = 原始块.map((项) => 校验模型块(项, 上下文))
+  const blocks = 原始块
+    .map((项) => 校验模型块(项, 上下文))
+    .filter((项): 项 is VoiceRecordBlock => 项.kind !== "rejected")
   const 合法数 = blocks.filter((项) => 项.kind !== "fallback").length
   if (合法数 === 0) return { status: "failed", blocks }
-  if (合法数 === blocks.length) return { status: "ok", blocks }
+  if (合法数 === 原始块.length) return { status: "ok", blocks }
   return { status: "partial", blocks }
 }
 

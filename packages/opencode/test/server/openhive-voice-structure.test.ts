@@ -603,8 +603,10 @@ describe("校验整理请求：schema 与长度上限 [FR-016][FR-018][FR-019][F
       { ...合法整理体(), turns: [{ ...审讯轮次[0], text: "   \n\t" }] },
       { ...合法整理体(), turns: [{ ...审讯轮次[0], text: 123 }] },
       { ...合法整理体(), providerID: "" },
+      { ...合法整理体(), providerID: "   " },
       { ...合法整理体(), providerID: undefined },
       { ...合法整理体(), modelID: "" },
+      { ...合法整理体(), modelID: " \t " },
       { ...合法整理体(), modelID: undefined },
       { ...合法整理体(), glossary: "张三" },
       { ...合法整理体(), glossary: ["张三", 1] },
@@ -716,10 +718,12 @@ describe("校验模型块：schema / 来源引用 / 角色 [FR-016][FR-019][FR-0
     expect(校验模型块(note对话, 对话上下文)).toEqual(note对话)
   })
 
-  test("[FR-019][FR-027] 空 question/answer/text、confirmations 非法、非对象、非法 kind ⇒ fallback 且不泄露原块", () => {
+  test("[FR-019][FR-027] 空 question/answer/text、confirmations 非法、非法 kind ⇒ fallback 且不泄露原块；非对象无来源 ⇒ rejected", () => {
+    for (const 原始 of ["一段文字", null] as unknown[]) {
+      const 结果 = 校验模型块(原始, 审讯上下文)
+      expect(结果.kind).toBe("rejected")
+    }
     const 坏块: unknown[] = [
-      "一段文字",
-      null,
       { kind: "unknown", sourceTurnIds: ["t1"], text: "x" },
       { kind: "qa", sourceTurnIds: ["t1", "t2"], question: "", answer: "我叫张三。" },
       { kind: "qa", sourceTurnIds: ["t1", "t2"], question: "你叫什么名字？", answer: "  " },
@@ -739,27 +743,33 @@ describe("校验模型块：schema / 来源引用 / 角色 [FR-016][FR-019][FR-0
     }
   })
 
-  test("[FR-016][FR-019] sourceTurnIds：缺失/空/重复/不存在/非字符串 ⇒ fallback，原来源尽量保留", () => {
+  test("[FR-016][FR-019][FR-025] sourceTurnIds：无合法来源 ⇒ rejected（不产空来源 fallback）；混合来源只保留存在 id", () => {
     const 基准 = { kind: "note", text: "备注", sourceTurnIds: ["t1"] } as const
-    const 非法 = [
+    const 无来源 = [
       { kind: "note", text: "备注" },
       { kind: "note", text: "备注", sourceTurnIds: [] },
       { kind: "note", text: "备注", sourceTurnIds: "t1" },
-      { kind: "note", text: "备注", sourceTurnIds: ["t1", "t1"] },
-      { kind: "note", text: "备注", sourceTurnIds: ["t1", 1] },
-      { kind: "note", text: "备注", sourceTurnIds: ["t1", "t404"] },
+      { kind: "note", text: "备注", sourceTurnIds: ["t404"] },
+      { kind: "note", text: "备注", sourceTurnIds: [1] },
+      null,
     ]
-    for (const 原始 of 非法) {
-      const 结果 = 校验模型块(原始, 审讯上下文)
-      expect(结果.kind).toBe("fallback")
-      if (结果.kind === "fallback") expect(结果.reasons.length).toBeGreaterThan(0)
+    for (const 原始 of 无来源) {
+      expect(校验模型块(原始, 审讯上下文).kind).toBe("rejected")
     }
-    const 缺 = 校验模型块({ kind: "note", text: "备注", sourceTurnIds: ["t404"] }, 审讯上下文)
-    expect(缺.kind).toBe("fallback")
-    if (缺.kind === "fallback") {
-      expect(缺.sourceTurnIds).toEqual(["t404"])
-      expect(缺.reasons.some((r) => r.includes("不存在的轮次"))).toBe(true)
-    }
+    const 重复 = 校验模型块({ kind: "note", text: "备注", sourceTurnIds: ["t1", "t1"] }, 审讯上下文)
+    expect(重复).toEqual({ kind: "fallback", sourceTurnIds: ["t1"], reasons: [expect.stringContaining("重复")] })
+    const 混源 = 校验模型块({ kind: "note", text: "备注", sourceTurnIds: ["t1", "t404"] }, 审讯上下文)
+    expect(混源).toEqual({
+      kind: "fallback",
+      sourceTurnIds: ["t1"],
+      reasons: [expect.stringContaining("不存在的轮次")],
+    })
+    const 非法项 = 校验模型块({ kind: "note", text: "备注", sourceTurnIds: ["t1", 1] }, 审讯上下文)
+    expect(非法项).toEqual({
+      kind: "fallback",
+      sourceTurnIds: ["t1"],
+      reasons: [expect.stringContaining("非法项")],
+    })
     expect(校验模型块(基准, 审讯上下文)).toEqual(基准)
   })
 
@@ -977,6 +987,41 @@ describe("受保护事实校验：数字/日期/金额/账号/电话/证件号/�
     expect(受保护否定确定性短语).toContain("可能")
   })
 
+  test("[FR-017][FR-019] 否定/确定性高频反转（不一定/不太可能/不可能/没去过/未见过）⇒ 拒绝；A-not-A 问句不误判", () => {
+    expect(受保护否定确定性短语).toContain("不一定")
+    expect(受保护否定确定性短语).toContain("不太可能")
+    expect(受保护否定确定性短语).toContain("不可能")
+
+    function 试否定(源: string, 块: string) {
+      const 上下文 = {
+        mode: "interrogation" as const,
+        speakers: 事实说话人,
+        turns: [{ id: "z", speakerId: "d", startMs: 0, endMs: 1000, text: 源 }],
+        glossary: [],
+      }
+      return 校验模型块({ kind: "note", sourceTurnIds: ["z"], text: 块 }, 上下文)
+    }
+
+    for (const [源, 块] of [
+      ["不一定", "一定"],
+      ["不太可能", "可能"],
+      ["不可能", "可能"],
+      ["没去过", "去过"],
+      ["未见过", "见过"],
+    ] as const) {
+      const 结果 = 试否定(源, 块)
+      expect(结果.kind).toBe("fallback")
+      if (结果.kind === "fallback") {
+        expect(结果.reasons.some((r) => r.includes("否定/确定性表达未保留"))).toBe(true)
+      }
+    }
+    expect(试否定("不一定", "不一定").kind).toBe("note")
+    expect(试否定("没去过", "没去过").kind).toBe("note")
+    // A-not-A 问句不当作否定反转
+    expect(试否定("是不是张三？", "是张三。").kind).toBe("note")
+    expect(试否定("有没有去过？", "去过。").kind).toBe("note")
+  })
+
   test("[FR-019] 事实校验只针对块引用的来源轮次：引用缺了含事实的轮次 ⇒ 拒绝", () => {
     const 结果 = 校验模型块(
       { kind: "qa", sourceTurnIds: ["b"], question: 合法问题, answer: 合法回答 },
@@ -995,6 +1040,54 @@ describe("受保护事实校验：数字/日期/金额/账号/电话/证件号/�
     expect(new Set(抽取数字令牌("138-0013-8000"))).not.toEqual(new Set(抽取数字令牌("13800138001")))
     expect(new Set(抽取数字令牌("超过3亿元"))).not.toEqual(new Set(抽取数字令牌("超过4亿元")))
     expect(new Set(抽取数字令牌("第二天，三次"))).toEqual(new Set(抽取数字令牌("第二天，三次")))
+  })
+
+  test("[FR-019] 抽取数字令牌保留语义：负号/区间/空格不折叠，无单位中文金额可识别，不误伤一起/一样", () => {
+    expect(抽取数字令牌("余额-500元")).not.toEqual(抽取数字令牌("余额500元"))
+    expect(抽取数字令牌("余额-500元").some((t) => t.includes("-500"))).toBe(true)
+    expect(抽取数字令牌("3-5次")).not.toEqual(抽取数字令牌("35次"))
+    expect(抽取数字令牌("12 34")).not.toEqual(抽取数字令牌("1234"))
+    expect(抽取数字令牌("他给了五万")).not.toEqual(抽取数字令牌("他给了十万"))
+    expect(抽取数字令牌("他给了五万").some((t) => t.includes("五万"))).toBe(true)
+    expect(抽取数字令牌("一起去，一样的")).toEqual([])
+    expect(new Set(抽取数字令牌("6222 0212 3456 7890"))).toEqual(new Set(抽取数字令牌("6222021234567890")))
+  })
+
+  test("[FR-019] 受保护数字语义被篡改（负号/区间/空格/无单位中文金额）⇒ 拒绝，合法保留放行", () => {
+    const 上下文 = {
+      mode: "interrogation" as const,
+      speakers: 事实说话人,
+      turns: [
+        {
+          id: "z",
+          speakerId: "d",
+          startMs: 0,
+          endMs: 1000,
+          text: "余额-500元，去过3-5次，他给了五万。",
+        },
+      ],
+      glossary: [],
+    }
+    const 放行 = 校验模型块(
+      { kind: "note", sourceTurnIds: ["z"], text: "余额-500元，去过3-5次，他给了五万。" },
+      上下文,
+    )
+    expect(放行.kind).toBe("note")
+    for (const 文本 of [
+      "余额500元，去过3-5次，他给了五万。",
+      "余额-500元，去过35次，他给了五万。",
+      "余额-500元，去过3-5次，他给了十万。",
+    ]) {
+      const 结果 = 校验模型块({ kind: "note", sourceTurnIds: ["z"], text: 文本 }, 上下文)
+      expect(结果.kind).toBe("fallback")
+    }
+    const 空格上下文 = {
+      ...上下文,
+      turns: [{ id: "z2", speakerId: "d", startMs: 0, endMs: 1000, text: "编号12 34。" }],
+    }
+    expect(
+      校验模型块({ kind: "note", sourceTurnIds: ["z2"], text: "编号1234。" }, 空格上下文).kind,
+    ).toBe("fallback")
   })
 
   test("[FR-017] 抽取存疑标记：只认 〔?原词〕 / 〔？原词〕 并归一", () => {
@@ -1073,16 +1166,15 @@ describe("校验模型输出 / record：状态 ok/partial/failed 与 fallback [F
     for (const 输出 of ["整理好了", "{}", '{"blocks":[]}', '{"blocks":"x"}', '{"blocks":[1,2]}']) {
       const 结果 = 校验模型输出(输出, 审讯上下文)
       if (输出 === '{"blocks":[1,2]}') {
-        // 非对象块逐块被拒为 fallback，但没有合法块 ⇒ failed，仍不泄露原块
-        expect(结果.status).toBe("failed")
-        expect(结果.blocks.every((b) => b.kind === "fallback")).toBe(true)
+        // 非对象块无来源 ⇒ rejected，不输出空来源 fallback
+        expect(结果).toEqual({ status: "failed", blocks: [] })
       } else {
         expect(结果).toEqual({ status: "failed", blocks: [] })
       }
     }
   })
 
-  test("[FR-019] 所有块都被拒（无合法块）⇒ failed，保留 fallback 块", () => {
+  test("[FR-019] 所有块都被拒（无合法块，但来源存在）⇒ failed，保留 fallback 块", () => {
     const 结果 = 校验模型输出(
       JSON.stringify({
         blocks: [
@@ -1095,6 +1187,46 @@ describe("校验模型输出 / record：状态 ok/partial/failed 与 fallback [F
     expect(结果.status).toBe("failed")
     expect(结果.blocks.length).toBe(2)
     expect(结果.blocks.every((b) => b.kind === "fallback")).toBe(true)
+  })
+
+  test("[FR-012][FR-025] 非法/缺失/空 sourceTurnIds 不产空来源 fallback：混合合法块 partial，全无效 failed", () => {
+    const 部分 = 校验模型输出(
+      JSON.stringify({
+        blocks: [合法Qa, { kind: "note", sourceTurnIds: ["t404"], text: "x" }],
+      }),
+      审讯上下文,
+    )
+    expect(部分).toEqual({ status: "partial", blocks: [合法Qa] })
+
+    const 混合拒 = 校验模型输出(
+      JSON.stringify({
+        blocks: [
+          合法Qa,
+          { kind: "note", sourceTurnIds: ["t404"], text: "x" },
+          { kind: "qa", sourceTurnIds: ["t1"], question: "你叫什么名字？", answer: "我叫李四。" },
+        ],
+      }),
+      审讯上下文,
+    )
+    expect(混合拒).toEqual({
+      status: "partial",
+      blocks: [
+        合法Qa,
+        { kind: "fallback", sourceTurnIds: ["t1"], reasons: [expect.stringContaining("角色")] },
+      ],
+    })
+
+    const 全无效源 = 校验模型输出(
+      JSON.stringify({
+        blocks: [
+          { kind: "note", sourceTurnIds: ["t404"], text: "x" },
+          { kind: "note", sourceTurnIds: [], text: "y" },
+          { kind: "note", text: "z" },
+        ],
+      }),
+      审讯上下文,
+    )
+    expect(全无效源).toEqual({ status: "failed", blocks: [] })
   })
 
   test("[FR-025] record：模型抛错 / 超时中止 ⇒ failed + 空 blocks，只调用一次不重试", async () => {
