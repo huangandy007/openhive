@@ -238,10 +238,10 @@
 以下来自 `progress.md` / 各任务报告，均非门禁失败，亦未在 T021 修复；影响最终验收时须知晓：
 
 - **T015 Important（ruling 延后）**：`status:"failed"` 且含 fallback 块时不渲染被拒原因，仅通用失败提示并保留原始层。
-- **T017 Important（ruling 延后）**：录音中 `clear()` 将 store mode 归位 dictation，而本次录音快照保持多模式，停止后不进入任何流水线（T010 契约边角）。
+- **T017 Important（Fix Wave 已修复，见 §5）**：录音中 `clear()` 将 store mode 归位 dictation，而本次录音快照保持多模式，停止后不进入任何流水线（T010 契约边角）。
 - **T019/T020 minor**：失败/过期时两个整理入口并存；英文 locale 部分控制器中文短原因在视图未全部兜底；T014/T015/T016 仍有中文回退文案。
 - **T002 minor（预存）**：`i18n/parity.test.ts` 的 `ar` 缺少既有 voice key（031 前已有缺口）。
-- **T006/T017**：3000 段聚类上限同步复杂度；真实 2h 段数若常态超限需 T023 评估（T017 已钉超限确定性降级、不 OOM）。
+- **T006/T017（Fix Wave 已修复，见 §5）**：3000 段聚类上限同步复杂度；真实 2h 段数若常态超限需 T023 评估（T017 已钉超限确定性降级、不 OOM）。
 - 其余各任务 deferred minor（如 T003 会话归属绑定、T004 `max_sessions: 24` 未加、T007 严格响应校验、T009 数字/否定边角、T012 未传 glossary 等）详见 `progress.md`。
 
 ## 3. T021 覆盖守卫与全量门禁（本次实际运行）
@@ -281,11 +281,78 @@
 
 | 项 | 状态 | 原因 / 计划 |
 |---|---|---|
-| 真实 2 小时连续录音 CPU/内存/停止耗时（合成或真实音频） | **未跑** | 本机仅合成夹具（7200s/240 段、3001 段降级单测）；真实 2h 与内存峰值归 T023 人工/目标机验收 |
+| 真实 2 小时连续录音 CPU/内存/停止耗时（合成或真实音频） | **未跑** | 本机仅合成夹具（Fix Wave 升级 7200s/1440×5s 段、3001 段降级、1500×192 聚类基准单测）；真实 2h 与内存峰值归 T023 人工/目标机验收 |
 | 真实单麦审讯样本说话人归属准确率、重叠发言失败矩阵 | **未跑** | 需真实音频与 cam++ 模型；归 T023；单测/假夹具不冒充 |
-| 真实 FunASR / cam++ 模型加载、离线 ModelScope 缓存路径、真实 LLM `/paragraph` `/record` 质量与提示词遵循度 | **未跑** | 单测全部假模型/假 call；归 T023 真栈/目标机 |
+| 真实 FunASR / cam++ 模型加载、离线 ModelScope 缓存路径、真实 LLM `/paragraph` `/record` 质量与提示词遵循度 | **未跑** | 单测全部假模型/假 call；Fix Wave 已改 cam++ 本地目录优先并用假 AutoModel 测本地优先/回退/fail-open；真实加载归 T023 真栈/目标机 |
 | 真浏览器 e2e（031 三模式 + 030 回归，假 STT/diarization/structure、真实 Chromium） | **未跑** | 属 T022，独立任务；T021 仅 happy-dom/单测 |
 | 真实浏览器 localStorage/IndexedDB 零写入 | **未跑** | 单测为注入假实现探针；由 T022 e2e 补真浏览器探针（TDD-009） |
-| 目标机 Docker/nginx/compose 启动、`check.sh` 11 项矩阵、回滚演练、容器内 cam++ 哈希校验 | **未跑（目标机）** | 本机 Windows 无 docker/nginx；`assert-assets.ts` 静态 149 项通过不等于运行期验证；归 T023 |
+| 目标机 Docker/nginx/compose 启动、`check.sh` 11 项矩阵、回滚演练、容器内 cam++ 哈希校验 | **未跑（目标机）** | 本机 Windows 无 docker/nginx；`assert-assets.ts` 静态 162 项通过不等于运行期验证；归 T023 |
 | 根 `bun run lint` 全绿 | **未通过（预存）** | 唯一 error 在 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179`，非 031 改动；未在 T021 修无关上游问题 |
 | 真实模型/长时/人工验收结论 | **未跑** | 归 T023 运行报告与缺口表 |
+
+## 5. 最终评审 Fix Wave（2026-12-27，同分支提交 07e7b2cf22）
+
+> 逐项修复 1 Critical + 6 Important（任务级完整报告见 `.superpowers/sdd/tasks/final-fix-report.md`，目录不入库）。
+> 所有命令带 `timeout`；根目录 `bun test` 未运行；未执行 `bun install`；`bun.lock` 未变。
+> 每条修复均先新增/更新 RED 用例看到功能缺失失败，再实现到 GREEN，再故意拆掉修复做变异验证并还原。
+
+### 5.1 RED / GREEN / MUTATION 记录
+
+- **Critical 1：nginx `/stt/diarization/` 独立限流 + 停止先释放 WS**
+  - RED：`assert-assets.ts` → `断言失败：4 项（通过 149 项）`（缺新 location/独立限流 zone）；`S controller.test.ts -t "先关闭 WS"` → `Expected: 1 / Received: 0`（idle 通知时 WebSocket 尚未 close）。
+  - GREEN：`assert-assets.ts` → `全部通过：162 项静态断言`（退出 0）；`S controller.test.ts` → `66 pass / 0 fail / 381 expect()`。
+  - MUTATION：`finish()` 改回先 `setPhase("idle")` 再 `release()` → 新用例 `0 pass / 1 fail`（`Expected: 1 Received: 0`）；nginx 把 `/stt/diarization/` 的 `limit_conn voice_diarization_conn 4;` 换回 `limit_conn voice_conn 1;` → `assert-assets` `断言失败：2 项（通过 160 项）`；均还原。
+  - 覆盖：controller `先关闭 WS` 顺序用例；nginx 静态断言校验新 location 顺序/Origin/auth_request/Bearer/审计/独立桶/不套 `voice_conn 1`，并保留原 `/stt/` 断言。
+  - 未跑：真实 nginx 运行期（`nginx -t`、WS 关闭期间 GET 不 429、11 项矩阵）目标机未验证（G-06）。
+- **Important 2：自定义角色保留语义角色**
+  - RED：`B voice031-session-view.test.tsx -t "自定义角色名保留已选语义角色"` → `0 pass / 1 fail`（张警官/王某落为 `other`）。
+  - GREEN：同文件 `-t "手动角色映射"` → `3 pass / 0 fail / 82 expect()`；后端新增自定义角色 qa/record 用例 → `98 pass`（structure/prompt/route 三文件）。
+  - MUTATION：`设自定义` 的 `role: 当前.role` 改回 `role: "other"`（等价旧行为）→ 新用例 `0 pass / 1 fail`（`suspect → other`）；还原。
+  - 语义：保留用户已选 investigator/suspect/other，不按姓名文本推断/自动实名；默认映射与现有去重测试保持通过。
+- **Important 3：录音中 clear/分屏模式竞态（D-02）**
+  - RED：新增 3 例（录音中 clear 后继续 final→停止进入流水线；分屏共享协调器 setMode 被拒；外部把 store mode 改为 dictation 仍按快照走流水线并恢复）→ `0 pass / 3 fail`（mode 被改成 dictation / B 切模式返回 ok）。
+  - GREEN：同组 `3 pass / 0 fail / 32 expect()`；完整 controller 文件 `83 pass / 0 fail / 6158 expect()`。
+  - MUTATION：① busy clear 模式恢复改回 `dictation` → clear 用例失败；② `设置模式` 去掉 `coordinator.isBlocked(ownerId)` → 分屏用例失败（`ok: true`）；③ `当前模式` 改回只读 store → 外部竞态用例失败（`Expected dialogue / Received dictation`）；均还原。
+- **Important 4：事实校验否定/确定性双向（T009）**
+  - RED：`O structure.test.ts -t "事实校验对称"` → `0 pass / 1 fail`（来源「他去了」+ 块「他没有去」被放行为 `note`）。
+  - GREEN：三文件 `98 pass / 0 fail / 569 expect()`（既有数字/否定/A-not-A/未来/高风险反转用例保持通过）。
+  - MUTATION：禁用 `多否定` 检查 → 对称用例 `0 pass / 1 fail`（`Expected fallback / Received note`）；还原。
+  - 语义：`没有+动词↔没+动词`、`未曾+动词↔未+动词` 归一；最长短语匹配避免「不确定」重复命中「确定」；删除来源否定仍拒绝；块新增否定/确定性拒绝。
+- **Important 5：长会话 2h 能力（D-03 + A/C）**
+  - RED：>1500 字段落分块（`-t "长文本段落"`）→ `0 pass / 2 fail`（单请求 1800 字/失败场景校验）；430 轮整理分批（`-t "长会话整理分批"`）→ `2 fail / 1 pass`（只发 1 个请求）；聚类 1500×192 基准旧实现实测 `970ms`（二次对比另算，总 1.94s）。
+  - GREEN：`-t "长文本段落"` `2 pass`；`-t "长会话整理分批"` `3 pass / 0 fail / 38 expect()`；聚类全部 `22 pass / 0 fail / 264 expect()`，实测 `[cluster-bench] 1500×192 耗时 299–327ms`、`3000×4 耗时 161–227ms`；2h 夹具升级 1440×5s → 单测 `1 pass / 4348 expect()`（约 1.0s）。
+  - 等价性：另用临时脚本对比旧全局贪心（归一化+Float32）与优化后实现：正交 4 簇 k=2/3/4 与 30 组随机连续夹具分簇全部一致（`ortho k 2/3/4 true`、`random allok true`）。
+  - MUTATION：① `段落排版分段上限=1500` 改为 `1_000_000` → 分块用例失败（请求 1 < 2）；② `整理批次最大轮次数=350` 改为 `1000` → 分批用例失败（请求 1 ≠ 2）；③ 堆比较 `sa > sb` 翻为 `sa < sb` → 聚类 3 人夹具失败（`Expected 1 / Received 3`）；均还原。
+  - 设计：段落每块 ≤1500（与后端 `MAX_INPUT_CHARS` 对齐），并发上限复用 `分段并发上限=3`；任一块失败/校验失败整体 failed 保留校对文本；全部 `unchanged` 才 skipped，任一 `formatted` 即 done（保留 030 旧语义）。整理按 ≤350 轮/≤50000 字连续分批，任一批 failed/throw → 整体 failed 保留原始层，记录代/令牌变化即停止后续批次；单批请求行为不变。聚类为与旧算法逐位等价的「每簇最近邻 + 索引堆」精确平均连接（保留 3000 段安全上限：2h@5s=1440 段、2.5s=2880 段；矩阵约 36MB；超限仍 `too_many_segments`）。
+- **Important 6：同说话人长沉默拆轮次**
+  - RED：`S voice031-turns.test.ts` → `14 pass / 2 fail`（长间隔仍合并 `0–17000`）；view DOM 顺序用例 `0 pass / 1 fail`（只渲染 1 个 turn）。
+  - GREEN：turns+cluster `36 pass / 0 fail`；会话/视图/面板相关既有测试按新语义更新后全绿（controller `83 pass`、view `34 pass`、panel+richtext `40 pass`）。
+  - MUTATION：`合并为轮次` 去掉 `seg.startMs - 当前.endMs < 有效阈值` 守卫（恢复无条件合并）→ turns `14 pass / 2 fail`（拆分与构建轮次用例红）；还原。
+  - 语义：间隔 `< SILENCE_GAP_MIN_MS` 合并；`>=` 拆分，时间线 DOM 顺序为 `voice-turn → voice-silence-gap → voice-turn`，并补充 `data-start-ms`/`data-end-ms`。
+- **Important 7：cam++ 离线只读缓存本地路径（G-07 / T005）**
+  - RED：新增 5 个 Python 用例（假 `AutoModel` + 临时目录）→ `3 failed / 2 passed`（`Path('cam++')` ≠ 本地目录）。
+  - GREEN：`P` 全量 → `65 passed in 0.82s`（退出 0，不加载真实模型）。
+  - MUTATION：`load_speaker_model` 改回直接 `AutoModel(model=model_name, ...)` → `3 failed / 2 passed`（本地优先/显式覆盖/失败场景）；还原。
+  - 语义：`OPENHIVE_SPK_MODEL_DIR` → `<MODELSCOPE_CACHE>/models/iic/speech_campplus_sv_zh-cn_16k-common`（兼容 `<cache>/iic/...` 与直接目录路径）优先；本地缺失回退 `cam++`；加载失败 fail-open 只尝试一次。目标机真实只读缓存运行期仍**未跑**（G-07）。
+
+### 5.2 Fix Wave 最终门禁（2026-12-27 实跑，提交 07e7b2cf22 后）
+
+| 命令（worktree 内，均带 timeout） | 实际输出 | 退出码 |
+|---|---|---|
+| `S proofread-api.test.ts voice031-turns.test.ts voice031-speaker-cluster.test.ts` | `47 pass / 0 fail / 336 expect()`（含 3000×4 与 1500×192 基准） | 0 |
+| `S diarization-api.test.ts structure-api.test.ts controller.test.ts i18n/voice.test.ts` | `105 pass / 0 fail / 965 expect()` | 0 |
+| `B voice-draft-store.test.tsx voice-draft-controller.test.tsx voice031-mode-store.test.tsx voice031-panel.test.tsx voice031-session-controller.test.tsx voice031-session-view.test.tsx voice031-richtext.test.tsx` | `262 pass / 0 fail / 8777 expect()` | 0 |
+| `B voice031-fr-coverage.test.ts voice-fr-coverage.test.ts` | `12 pass / 0 fail / 23 expect()`（031 7 + 030 5） | 0 |
+| `B session-panel.test.tsx voice-panel.test.tsx voice-richtext.test.tsx voice-fr-coverage.test.ts` | `244 pass / 0 fail / 1835 expect()` | 0 |
+| `B workspace-entry.test.tsx` | `278 pass / 0 fail / 856 expect()` | 0 |
+| `O openhive-voice-structure.test.ts openhive-voice-structure-prompt.test.ts openhive-voice-structure-route.test.ts` | `98 pass / 0 fail / 569 expect()` | 0 |
+| `O proofread 5 文件` | `49 pass / 0 fail / 163 expect()` | 0 |
+| `cd packages/app && bun run typecheck` | `$ tsgo -b`，无报错 | 0 |
+| `cd packages/opencode && bun run typecheck` | `$ tsgo --noEmit`，无报错 | 0 |
+| `P`（Python 2pass 全量） | `65 passed in 0.82s` | 0 |
+| `bun deploy/voice/assert-assets.ts` | `全部通过：162 项静态断言` | 0 |
+| `sh -n` entrypoint / nginx entrypoint / check.sh | 均无输出 | 0 / 0 / 0 |
+| `B` e2e：`chromium-voice` `voice031-three-modes.spec.ts` + `document-voice.spec.ts`（假 STT/LLM） | `36 passed (1.4m)`（首次运行暴露段落 `formatted+同文` 语义回归，修复后重跑通过） | 0 |
+| 根 `bun run lint` | `Found 8548 warnings and 1 error.`（约 39.5s/4753 files）；唯一 error 仍为预存 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179` 的 `'\200B'` 八进制转义（自基线未改、非 031 范围）；Fix Wave 改动的 8 个生产文件 scoped lint：`61 warnings / 0 errors` | 1（预存） |
+
+**仍未跑（TDD-009 登记）**：目标机真实 nginx `/stt/diarization/` 运行期与限流/保护矩阵（G-06）、真实只读缓存 cam++ 加载（G-07）、真实 2h 音频 CPU/内存/停止耗时（G-01）、真实中文审讯样本归属/事实人工抽查（G-02/G-03）、真实 LLM 质量（G-04）、目标机 Docker/compose/11 项矩阵/回滚（G-05）。
