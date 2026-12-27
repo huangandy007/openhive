@@ -51,6 +51,12 @@ interface 校对请求 {
   modelID: string
 }
 
+interface 段请求 {
+  text: string
+  providerID: string
+  modelID: string
+}
+
 interface 假环境 {
   files: Map<string, string>
   /** 成功的写请求（盘已更新）。 */
@@ -58,6 +64,8 @@ interface 假环境 {
   /** 所有到达写口的请求（含被 STALE 拒绝的），用于断言冲突时确实尝试过保存。 */
   attempts: 写请求[]
   proofreads: 校对请求[]
+  /** 031 T012：单人口述校对完成后的段落排版请求（只插换行）。 */
+  paragraphs: 段请求[]
   ws: WebSocketRoute[]
   wsClosed: number[]
   /** 收到 `input_done` 时按顺序发回的下行帧；由测试在开始前/停止前设置。 */
@@ -96,6 +104,7 @@ async function 准备页面(
     writes: [],
     attempts: [],
     proofreads: [],
+    paragraphs: [],
     ws: [],
     wsClosed: [],
   }
@@ -212,6 +221,14 @@ async function 准备页面(
     const body = route.request().postDataJSON() as 校对请求
     环境.proofreads.push(body)
     return 拼JSON(route, { text: `已校对：${body.text}`, corrected: true })
+  })
+
+  // 031 T012：单人口述校对成功/跳过后必走段落排版；夹具原样返回（合法「不改写」）。
+  await page.route("**/openhive/voice/paragraph", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback()
+    const body = route.request().postDataJSON() as 段请求
+    环境.paragraphs.push(body)
+    return 拼JSON(route, { status: "formatted", text: body.text })
   })
 
   await page.routeWebSocket(/stt\/ws\/transcribe/, (ws) => {
@@ -456,7 +473,12 @@ test.describe("030 文档语音 · 真 Chromium 假后端", () => {
     expect(环境.proofreads[0]!.modelID).toBe("test")
 
     await 语音文本为(page, "已校对：今天天气很好，去公园。谢谢")
-    await expect(校对条(page).locator("[data-slot='voice-proofread-status']")).toHaveText("已校对")
+    // 031 T012：校对完成后段落排版接管同一状态条（夹具原样返回 ⇒ 已整理段落）。
+    await expect.poll(() => 环境.paragraphs.length, { timeout: 15_000 }).toBe(1)
+    expect(环境.paragraphs[0]!.text).toBe("已校对：今天天气很好，去公园。谢谢")
+    await expect(校对条(page).locator("[data-slot='voice-proofread-status']")).toHaveText(
+      zh["voice.document.paragraphDone"],
+    )
     // 校对只作用于语音文本框：正文一个字都没动。
     await expect(编辑器(page)).toHaveValue(正文原值)
   })
@@ -1233,9 +1255,11 @@ test.describe("030 文档语音 · 真 Chromium 假后端", () => {
     await expect(状态()).toHaveText("正在校对…（1/2 段）")
     await 语音文本为(page, `已校对：${段0}${段1}`)
 
-    // 第二段回：整篇完成，两段都替换。
+    // 第二段回：整篇完成，两段都替换；随后段落排版（夹具原样返回）接管状态条。
     放行.shift()?.()
-    await expect(状态()).toHaveText("已校对")
+    await expect.poll(() => 环境.paragraphs.length, { timeout: 15_000 }).toBe(1)
+    expect(环境.paragraphs[0]!.text).toBe(`已校对：${段0}已校对：${段1}`)
+    await expect(状态()).toHaveText(zh["voice.document.paragraphDone"])
     await 语音文本为(page, `已校对：${段0}已校对：${段1}`)
   })
 
