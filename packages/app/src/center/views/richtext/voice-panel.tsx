@@ -402,7 +402,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     return 当前会话
   }
 
-  /** 031 T014：分离/校对阶段状态（既有 i18n key；整理阶段由 T015 接入）。 */
+  /** 031 T014/T015：分离/校对/整理阶段状态（既有 i18n key）。 */
   const 会话阶段文案 = () => {
     const 当前会话 = 会话视图()
     if (当前会话 === undefined) return undefined
@@ -415,6 +415,13 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
       return 总数 > 0
         ? language.t("voice.document.proofreadProgress", { done: 完成, total: 总数 })
         : language.t("voice.document.proofreadChecking")
+    }
+    if (当前会话.recordStatus === "processing") {
+      return language.t(
+        当前会话.mode === "interrogation"
+          ? "voice.document.structuringInterrogation"
+          : "voice.document.structuringDialogue",
+      )
     }
     return undefined
   }
@@ -628,6 +635,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
                 onRenameSpeaker={(speakerId, label) => 控制器().renameSpeaker(speakerId, label)}
                 onMergeSpeakers={(fromId, intoId) => 控制器().mergeSpeakers(fromId, intoId)}
                 onSplitSpeaker={(turnId, options) => 控制器().splitSpeaker(turnId, options)}
+                onGenerateRecord={() => 控制器().generateRecord()}
               />
             )}
           </Show>

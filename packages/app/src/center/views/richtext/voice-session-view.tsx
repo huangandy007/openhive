@@ -7,21 +7,27 @@ import type {
   SpeakerLabelId,
   SpeakerRole,
   TurnId,
+  VoiceRecordBlock,
   VoiceSessionDraft,
   VoiceTurn,
 } from "./voice-session-types"
 
 /**
- * 031 T014 · 原始转写层 / 手动角色映射 / 说话人修正（FR-010 / FR-013 / FR-014 / FR-015 /
- * FR-016 / FR-018 / FR-024）。
+ * 031 T014/T015 · 原始转写层 / 整理层 / 手动角色映射 / 说话人修正
+ * （FR-010 / FR-011 / FR-012 / FR-013 / FR-014 / FR-015 / FR-016 / FR-017 / FR-018 /
+ * FR-019 / FR-024 / FR-025 / FR-027 / FR-028）。
  *
  * 纯展示 + 命令回调：会话读写与过期保护全部由控制器负责（`applyRoleMapping` /
- * `renameSpeaker` / `mergeSpeakers` / `splitSpeaker` / `highlightTurn`），本组件不碰网络、
- * 不调用 `/record`、不写本地存储，也不渲染整理层（T015 在此之上扩展）。
+ * `renameSpeaker` / `mergeSpeakers` / `splitSpeaker` / `editTurn` / `generateRecord` /
+ * `highlightTurn`），本组件不碰网络、不调用 `/record`、不写本地存储。
  *
  * 稳定槽位：
  * - `document-voice-raw-view`：轮次（`data-turn-id` / `data-highlighted` / 说话人 / 时间 /
  *   校对文本回退 / 校对失败标记 / 低置信提示）与沉默缺口（仅时间，不生成文字）；
+ * - `document-voice-record-view`：审讯整理层（`voice-record-block`：`qa` 问/答/确认说明、
+ *   `note` 备注、`fallback` 拒绝原因与来源；每块来源 `voice-record-source` 可点击跳原始层）；
+ * - `document-voice-view-switch`：原始/整理双层切换（`data-view="raw"|"record"`）；
+ * - `document-voice-record-status`：整理失败/过期提示与 `document-voice-record-retry`；
  * - `document-voice-role-mapping`：仅审讯就绪会话；匿名说话人手动映射角色（默认选项 +
  *   自定义输入）。未映射时只展示提示与原始层，不自动推断/不自动实名；
  * - `document-voice-speaker-actions`：说话人改名、合并、拆分与错误提示。
@@ -34,7 +40,7 @@ export interface VoiceSessionViewProps {
   highlightedTurnId?: TurnId
   /** 点击轮次切换高亮（父层可接到控制器 `highlightTurn`）。 */
   onHighlightTurn?: (turnId: TurnId | undefined) => void
-  /** 手动角色映射确认（控制器 `applyRoleMapping`；T014 不触发整理）。 */
+  /** 手动角色映射确认（控制器 `applyRoleMapping`；T015 确认成功会自动触发整理）。 */
   onApplyRoleMapping: (mapping: 角色映射输入) => 会话修正结果
   /** 说话人改名（控制器 `renameSpeaker`）。 */
   onRenameSpeaker: (speakerId: SpeakerLabelId, label: string) => 会话修正结果
@@ -42,6 +48,8 @@ export interface VoiceSessionViewProps {
   onMergeSpeakers: (fromSpeakerId: SpeakerLabelId, intoSpeakerId: SpeakerLabelId) => 会话修正结果
   /** 拆分轮次到新/已有说话人（控制器 `splitSpeaker`）。 */
   onSplitSpeaker: (turnId: TurnId, options?: 拆分说话人选项) => 会话修正结果
+  /** 031 T015：重新生成整理稿（控制器 `generateRecord`）。 */
+  onGenerateRecord?: () => 会话修正结果
 }
 
 type 默认角色选择 = "" | "investigator_a" | "investigator_b" | "suspect" | "custom"
@@ -175,6 +183,31 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
   const 说话人表 = createMemo(
     () => new Map(props.session.speakers.map((说话人) => [说话人.id, 说话人] as const)),
   )
+  const 轮次表 = createMemo(
+    () => new Map(props.session.turns.map((轮次) => [轮次.id, 轮次] as const)),
+  )
+
+  // 031 T015：双层视图状态。整理层就绪且角色映射已确认时默认整理层；否则强制原始层。
+  // 用户手动切层后保持其选择（除非当前不可用而被迫落回原始层）。
+  const [用户层, 设用户层] = createSignal<"raw" | "record" | undefined>(undefined)
+  const 整理层可显示 = () =>
+    props.session.mode === "interrogation" &&
+    props.session.rawStatus === "ready" &&
+    props.session.roleMappingConfirmed === true &&
+    props.session.recordStatus === "ready" &&
+    props.session.record !== undefined
+  const 当前层 = (): "raw" | "record" => {
+    if (!整理层可显示()) return "raw"
+    return 用户层() ?? "record"
+  }
+  const 显示层切换 = () =>
+    props.session.mode === "interrogation" &&
+    props.session.rawStatus === "ready" &&
+    props.session.speakers.length > 0
+  const 切层 = (view: "raw" | "record") => {
+    if (view === "record" && !整理层可显示()) return
+    设用户层(view)
+  }
 
   // 高亮（来源轮次）：受控 prop 优先；点击时同时更新本地与回调。
   const [本地高亮, 设本地高亮] = createSignal<TurnId | undefined>(undefined)
@@ -186,6 +219,14 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     const 下一个 = 当前高亮() === turnId ? undefined : turnId
     设本地高亮(下一个)
     props.onHighlightTurn?.(下一个)
+  }
+
+  /** 从整理块来源跳回原始层并高亮对应轮次；失效来源不跳转。 */
+  function 跳到来源(turnId: TurnId) {
+    if (!轮次表().has(turnId)) return
+    设用户层("raw")
+    设本地高亮(turnId)
+    props.onHighlightTurn?.(turnId)
   }
 
   // 角色映射草稿：随会话说话人（id/label/role/roleLabel）变化同步；用户输入不回写会话。
@@ -226,6 +267,42 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
 
   const [映射错误, 设映射错误] = createSignal<string | undefined>(undefined)
   const [说话人错误, 设说话人错误] = createSignal<string | undefined>(undefined)
+  const [整理命令错误, 设整理命令错误] = createSignal<string | undefined>(undefined)
+
+  /** 031 T015：整理失败 / 过期 / 未映射提示（使用既有 i18n key 或控制器中文提示）。 */
+  const 整理状态 = (): { kind: "failed" | "idle" | "unavailable"; text: string } | undefined => {
+    if (props.session.mode !== "interrogation" || props.session.rawStatus !== "ready") {
+      return undefined
+    }
+    const 状态 = props.session.recordStatus
+    if (状态 === "failed") {
+      const 错误 = props.session.recordError?.trim() ?? ""
+      return {
+        kind: "failed",
+        text: 错误 !== "" ? 错误 : language.t("voice.document.recordFailed"),
+      }
+    }
+    if (状态 === "idle") return { kind: "idle", text: language.t("voice.document.recordExpired") }
+    if (状态 === "unavailable") {
+      return { kind: "unavailable", text: language.t("voice.document.recordUnavailable") }
+    }
+    return undefined
+  }
+
+  const 整理可重试 = () =>
+    props.session.mode === "interrogation" &&
+    props.session.rawStatus === "ready" &&
+    props.session.roleMappingConfirmed === true
+
+  function 执行重试() {
+    if (props.onGenerateRecord === undefined) return
+    const 结果 = props.onGenerateRecord()
+    if (!结果.ok) {
+      设整理命令错误(结果.reason ?? language.t("voice.document.recordFailed"))
+      return
+    }
+    设整理命令错误(undefined)
+  }
 
   const 显示角色映射 = () =>
     props.session.mode === "interrogation" &&
@@ -344,88 +421,342 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     )
   })
 
-  return (
-    <div class="flex flex-col gap-2">
-      <div data-slot="document-voice-raw-view" class="flex flex-col gap-2">
-        <Show when={props.session.rawStatus === "failed"}>
-          <div
-            data-slot="document-voice-raw-error"
-            role="status"
-            aria-live="polite"
-            class="text-[12px] text-v2-state-fg-danger"
-          >
-            {props.session.rawError !== undefined && props.session.rawError.trim() !== ""
-              ? props.session.rawError
-              : language.t("voice.document.separateUnavailable")}
-          </div>
-        </Show>
-        <For each={时间线()}>
-          {(项) => {
-            if (项.kind === "silence") {
-              return (
-                <div
-                  data-slot="voice-silence-gap"
-                  data-start-ms={项.gap.startMs}
-                  data-end-ms={项.gap.endMs}
-                  class="px-2 py-1 text-[12px] text-v2-text-text-muted"
+  /** 整理块来源轮次列表：展示最新说话人显示名，可点击跳原始层；失效来源降级提示。 */
+  function 来源轮次列表(块: VoiceRecordBlock): JSX.Element {
+    return (
+      <div
+        data-slot="voice-record-sources"
+        class="flex flex-wrap items-center gap-1 text-[12px]"
+      >
+        <span class="text-v2-text-text-muted">
+          {language.t("voice.document.sourceTurns")}
+        </span>
+        <For each={块.sourceTurnIds}>
+          {(turnId) => (
+            <Show
+              when={轮次表().get(turnId)}
+              fallback={
+                <span
+                  data-slot="voice-record-source-stale"
+                  data-turn-id={turnId}
+                  class="text-v2-text-text-muted"
                 >
-                  {language.t("voice.document.silenceGap", {
-                    duration: 格式化时间(项.gap.endMs - 项.gap.startMs),
-                  })}
-                </div>
-              )
-            }
-            const 轮次 = 项.turn
-            const 高亮 = () => 当前高亮() === 轮次.id
-            const 说话人 = () => 说话人表().get(轮次.speakerId)
-            const 低置信 = () =>
-              轮次.confidence === "low" || 说话人()?.confidence === "low"
-            return (
-              <article
-                data-slot="voice-turn"
-                data-turn-id={轮次.id}
-                data-speaker-id={轮次.speakerId}
-                data-confidence={轮次.confidence ?? "high"}
-                data-proofread-status={轮次.proofreadStatus ?? "idle"}
-                data-highlighted={高亮() ? "true" : "false"}
-                onClick={() => 切换高亮(轮次.id)}
-                class={`flex cursor-pointer flex-col gap-1 rounded-md border border-v2-border-border-strong p-2 ${
-                  高亮() ? "bg-v2-overlay-simple-overlay-hover" : ""
-                }`}
-              >
-                <div class="flex flex-wrap items-center gap-2 text-[12px] text-v2-text-text-muted">
-                  <span
-                    data-slot="voice-turn-speaker"
-                    data-role={说话人()?.role ?? ""}
-                    class="font-medium text-v2-text-text-base"
+                  {language.t("voice.document.sourceStale")}
+                </span>
+              }
+            >
+              {(轮次) => {
+                const 说话人 = () => 说话人表().get(轮次().speakerId)
+                return (
+                  <button
+                    type="button"
+                    data-slot="voice-record-source"
+                    data-turn-id={turnId}
+                    onMouseDown={(事件) => 事件.preventDefault()}
+                    onClick={() => 跳到来源(turnId)}
+                    class="cursor-pointer rounded border border-v2-border-border-strong px-1 text-[12px] text-v2-text-text-base transition-colors hover:bg-v2-overlay-simple-overlay-hover"
                   >
-                    {说话人显示名(说话人(), 轮次.speakerId)}
-                  </span>
-                  <span data-slot="voice-turn-time">
-                    {格式化时间(轮次.startMs)}–{格式化时间(轮次.endMs)}
-                  </span>
-                </div>
-                <p
-                  data-slot="voice-turn-text"
-                  class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
-                >
-                  {轮次.correctedText ?? 轮次.text}
-                </p>
-                <Show when={轮次.proofreadStatus === "failed"}>
-                  <span data-slot="voice-turn-proofread-failed" class="text-[12px] text-v2-state-fg-danger">
-                    {language.t("voice.document.turnProofreadFailed")}
-                  </span>
-                </Show>
-                <Show when={低置信()}>
-                  <span data-slot="voice-turn-low-confidence" class="text-[12px] text-v2-state-fg-danger">
-                    {language.t("voice.document.lowConfidence")}
-                  </span>
-                </Show>
-              </article>
-            )
-          }}
+                    {`${说话人显示名(说话人(), 轮次().speakerId)} · ${格式化时间(轮次().startMs)}`}
+                  </button>
+                )
+              }}
+            </Show>
+          )}
         </For>
       </div>
+    )
+  }
+
+  return (
+    <div class="flex flex-col gap-2">
+      <Show when={显示层切换()}>
+        <div
+          data-slot="document-voice-view-switch"
+          role="group"
+          aria-label={`${language.t("voice.document.rawView")} / ${language.t("voice.document.recordView")}`}
+          class="flex flex-wrap items-center gap-1"
+        >
+          <button
+            type="button"
+            data-view="raw"
+            aria-pressed={当前层() === "raw"}
+            onMouseDown={(事件) => 事件.preventDefault()}
+            onClick={() => 切层("raw")}
+            class={`${钮类} ${
+              当前层() === "raw" ? "bg-v2-overlay-simple-overlay-hover text-v2-text-text-base" : ""
+            }`}
+          >
+            {language.t("voice.document.rawView")}
+          </button>
+          <button
+            type="button"
+            data-view="record"
+            aria-pressed={当前层() === "record"}
+            disabled={!整理层可显示()}
+            onMouseDown={(事件) => 事件.preventDefault()}
+            onClick={() => 切层("record")}
+            class={`${钮类} ${
+              当前层() === "record"
+                ? "bg-v2-overlay-simple-overlay-hover text-v2-text-text-base"
+                : ""
+            }`}
+          >
+            {language.t("voice.document.recordView")}
+          </button>
+        </div>
+      </Show>
+
+      <Show when={整理状态()}>
+        {(状态) => (
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              data-slot="document-voice-record-status"
+              data-status={状态().kind}
+              role={状态().kind === "failed" ? "alert" : "status"}
+              aria-live="polite"
+              class={`text-[12px] ${
+                状态().kind === "failed"
+                  ? "text-v2-state-fg-danger"
+                  : "text-v2-text-text-muted"
+              }`}
+            >
+              {状态().text}
+            </span>
+            <Show
+              when={
+                (状态().kind === "failed" || 状态().kind === "idle") &&
+                整理可重试() &&
+                props.onGenerateRecord !== undefined
+              }
+            >
+              <button
+                type="button"
+                data-slot="document-voice-record-retry"
+                onMouseDown={(事件) => 事件.preventDefault()}
+                onClick={执行重试}
+                class={钮类}
+              >
+                {language.t("voice.document.recordRetry")}
+              </button>
+            </Show>
+          </div>
+        )}
+      </Show>
+      <Show when={整理命令错误()}>
+        {(错误) => (
+          <span
+            data-slot="document-voice-record-command-error"
+            role="alert"
+            class="text-[12px] text-v2-state-fg-danger"
+          >
+            {错误()}
+          </span>
+        )}
+      </Show>
+
+      <Show when={当前层() === "raw"}>
+        <div data-slot="document-voice-raw-view" class="flex flex-col gap-2">
+          <Show when={props.session.rawStatus === "failed"}>
+            <div
+              data-slot="document-voice-raw-error"
+              role="status"
+              aria-live="polite"
+              class="text-[12px] text-v2-state-fg-danger"
+            >
+              {props.session.rawError !== undefined && props.session.rawError.trim() !== ""
+                ? props.session.rawError
+                : language.t("voice.document.separateUnavailable")}
+            </div>
+          </Show>
+          <For each={时间线()}>
+            {(项) => {
+              if (项.kind === "silence") {
+                return (
+                  <div
+                    data-slot="voice-silence-gap"
+                    data-start-ms={项.gap.startMs}
+                    data-end-ms={项.gap.endMs}
+                    class="px-2 py-1 text-[12px] text-v2-text-text-muted"
+                  >
+                    {language.t("voice.document.silenceGap", {
+                      duration: 格式化时间(项.gap.endMs - 项.gap.startMs),
+                    })}
+                  </div>
+                )
+              }
+              const 轮次 = 项.turn
+              const 高亮 = () => 当前高亮() === 轮次.id
+              const 说话人 = () => 说话人表().get(轮次.speakerId)
+              const 低置信 = () =>
+                轮次.confidence === "low" || 说话人()?.confidence === "low"
+              return (
+                <article
+                  data-slot="voice-turn"
+                  data-turn-id={轮次.id}
+                  data-speaker-id={轮次.speakerId}
+                  data-confidence={轮次.confidence ?? "high"}
+                  data-proofread-status={轮次.proofreadStatus ?? "idle"}
+                  data-highlighted={高亮() ? "true" : "false"}
+                  onClick={() => 切换高亮(轮次.id)}
+                  class={`flex cursor-pointer flex-col gap-1 rounded-md border border-v2-border-border-strong p-2 ${
+                    高亮() ? "bg-v2-overlay-simple-overlay-hover" : ""
+                  }`}
+                >
+                  <div class="flex flex-wrap items-center gap-2 text-[12px] text-v2-text-text-muted">
+                    <span
+                      data-slot="voice-turn-speaker"
+                      data-role={说话人()?.role ?? ""}
+                      class="font-medium text-v2-text-text-base"
+                    >
+                      {说话人显示名(说话人(), 轮次.speakerId)}
+                    </span>
+                    <span data-slot="voice-turn-time">
+                      {格式化时间(轮次.startMs)}–{格式化时间(轮次.endMs)}
+                    </span>
+                  </div>
+                  <p
+                    data-slot="voice-turn-text"
+                    class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                  >
+                    {轮次.correctedText ?? 轮次.text}
+                  </p>
+                  <Show when={轮次.proofreadStatus === "failed"}>
+                    <span
+                      data-slot="voice-turn-proofread-failed"
+                      class="text-[12px] text-v2-state-fg-danger"
+                    >
+                      {language.t("voice.document.turnProofreadFailed")}
+                    </span>
+                  </Show>
+                  <Show when={低置信()}>
+                    <span
+                      data-slot="voice-turn-low-confidence"
+                      class="text-[12px] text-v2-state-fg-danger"
+                    >
+                      {language.t("voice.document.lowConfidence")}
+                    </span>
+                  </Show>
+                </article>
+              )
+            }}
+          </For>
+        </div>
+      </Show>
+
+      <Show when={当前层() === "record"}>
+        <div data-slot="document-voice-record-view" class="flex flex-col gap-2">
+          <Show when={(props.session.record ?? []).some((块) => 块.kind === "fallback")}>
+            <div
+              data-slot="document-voice-record-partial"
+              role="status"
+              aria-live="polite"
+              class="text-[12px] text-v2-state-fg-danger"
+            >
+              {language.t("voice.document.recordPartial")}
+            </div>
+          </Show>
+          <For each={props.session.record ?? []}>
+            {(块) => (
+              <article
+                data-slot="voice-record-block"
+                data-kind={块.kind}
+                data-source-turn-ids={块.sourceTurnIds.join(",")}
+                class={`flex flex-col gap-2 rounded-md border border-v2-border-border-strong p-2 ${
+                  块.kind === "fallback" ? "bg-v2-overlay-simple-overlay-hover" : ""
+                }`}
+              >
+                <Show when={块.kind === "qa"}>
+                  <div class="flex flex-col gap-1">
+                    <div class="flex flex-col gap-0.5">
+                      <span class="text-[12px] text-v2-text-text-muted">
+                        {language.t("voice.document.blockQuestion")}
+                      </span>
+                      <p
+                        data-slot="voice-record-question"
+                        class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                      >
+                        {块.question}
+                      </p>
+                    </div>
+                    <div class="flex flex-col gap-0.5">
+                      <span class="text-[12px] text-v2-text-text-muted">
+                        {language.t("voice.document.blockAnswer")}
+                      </span>
+                      <p
+                        data-slot="voice-record-answer"
+                        class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                      >
+                        {块.answer}
+                      </p>
+                    </div>
+                    <Show when={(块.confirmations?.length ?? 0) > 0}>
+                      <div
+                        data-slot="voice-record-confirmations"
+                        class="flex flex-col gap-0.5"
+                      >
+                        <span class="text-[12px] text-v2-text-text-muted">
+                          {language.t("voice.document.blockConfirmation")}
+                        </span>
+                        <ul class="list-disc pl-4">
+                          <For each={块.confirmations ?? []}>
+                            {(确认) => (
+                              <li
+                                data-slot="voice-record-confirmation"
+                                class="text-[13px] text-v2-text-text-base"
+                              >
+                                {确认}
+                              </li>
+                            )}
+                          </For>
+                        </ul>
+                      </div>
+                    </Show>
+                  </div>
+                </Show>
+                <Show when={块.kind === "note"}>
+                  <div class="flex flex-col gap-0.5">
+                    <span class="text-[12px] text-v2-text-text-muted">
+                      {language.t("voice.document.blockNote")}
+                    </span>
+                    <p
+                      data-slot="voice-record-note-text"
+                      class="whitespace-pre-wrap text-[13px] text-v2-text-text-base"
+                    >
+                      {块.text}
+                    </p>
+                  </div>
+                </Show>
+                <Show when={块.kind === "fallback"}>
+                  <div data-slot="voice-record-fallback" class="flex flex-col gap-0.5">
+                    <span
+                      data-slot="voice-record-fallback-label"
+                      class="text-[12px] text-v2-state-fg-danger"
+                    >
+                      {language.t("voice.document.recordFallback")}
+                    </span>
+                    <ul
+                      data-slot="voice-record-fallback-reasons"
+                      class="list-disc pl-4"
+                    >
+                      <For each={块.reasons ?? []}>
+                        {(原因) => (
+                          <li
+                            data-slot="voice-record-fallback-reason"
+                            class="text-[13px] text-v2-state-fg-danger"
+                          >
+                            {原因}
+                          </li>
+                        )}
+                      </For>
+                    </ul>
+                  </div>
+                </Show>
+                {来源轮次列表(块)}
+              </article>
+            )}
+          </For>
+        </div>
+      </Show>
 
       <Show when={显示角色映射()}>
         <section

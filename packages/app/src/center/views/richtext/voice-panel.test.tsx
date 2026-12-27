@@ -199,6 +199,8 @@ function 建假控制器(选项: { 插入结果?: boolean } = {}): 假控制器 
     renameSpeaker: () => ({ ok: false, reason: "测试替身" }),
     mergeSpeakers: () => ({ ok: false, reason: "测试替身" }),
     splitSpeaker: () => ({ ok: false, reason: "测试替身" }),
+    editTurn: () => ({ ok: false, reason: "测试替身" }),
+    generateRecord: () => ({ ok: false, reason: "测试替身" }),
     highlightedTurnId: () => undefined,
     highlightTurn: () => false,
     cancelForLifecycle() {

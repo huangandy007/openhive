@@ -10,7 +10,7 @@ import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
 import type { DiarizationApi } from "@/voice/diarization-api"
 import type { VoiceModelRef } from "@/voice/model-source"
 import type { ProofreadApi } from "@/voice/proofread-api"
-import type { RecordRequest, StructureApi } from "@/voice/structure-api"
+import type { RecordOutcome, RecordRequest, StructureApi } from "@/voice/structure-api"
 import type { VoicePhase, VoiceState } from "@/voice/types"
 import { VoiceButton } from "@/voice/voice-button"
 import { 创建文档语音控制器, type 文档语音控制器 } from "./voice-draft-controller"
@@ -27,6 +27,7 @@ import { VoiceSessionView } from "./voice-session-view"
 import type {
   SpeakerClusterResult,
   SpeakerLabel,
+  VoiceRecordBlock,
   VoiceSegmentRecord,
   VoiceSessionDraft,
   VoiceTurn,
@@ -205,6 +206,7 @@ interface 控制器环境选项 {
   currentModel?: () => VoiceModelRef | undefined
   cluster?: (segments: readonly VoiceSegmentRecord[], presetSpeakers: number) => SpeakerClusterResult
   onVoice?: (voice: 假底层语音) => void
+  recordHandler?: (input: RecordRequest) => RecordOutcome | Promise<RecordOutcome>
 }
 
 function 建控制器环境(选项: 控制器环境选项 = {}): 控制器环境 {
@@ -215,6 +217,7 @@ function 建控制器环境(选项: 控制器环境选项 = {}): 控制器环境
     },
     async record(input) {
       recordRequests.push(input)
+      if (选项.recordHandler !== undefined) return await 选项.recordHandler(input)
       return { kind: "failed" }
     },
   }
@@ -472,6 +475,31 @@ function 建修正会话(): VoiceSessionDraft {
   }
 }
 
+const 视图模型: VoiceModelRef = { providerID: "provider-a", modelID: "model-a" }
+
+function 造完整整理块(): readonly VoiceRecordBlock[] {
+  return [
+    {
+      kind: "qa",
+      sourceTurnIds: ["t1", "t3"],
+      question: "你叫什么？",
+      answer: "我叫张三。",
+      confirmations: ["侦查员复述后，嫌疑人确认姓名"],
+    },
+    { kind: "note", sourceTurnIds: ["t2"], text: "侦查员提醒如实回答" },
+    { kind: "fallback", sourceTurnIds: ["t2", "t3"], reasons: ["关键事实未保留"] },
+  ]
+}
+
+function 造整理就绪会话(覆盖: Partial<VoiceSessionDraft> = {}): VoiceSessionDraft {
+  return {
+    ...建审讯就绪会话(),
+    recordStatus: "ready",
+    record: 造完整整理块(),
+    ...覆盖,
+  }
+}
+
 function 挂会话视图(控制器: 文档语音控制器) {
   return 挂到(
     () => (
@@ -485,6 +513,7 @@ function 挂会话视图(控制器: 文档语音控制器) {
             onRenameSpeaker={(speakerId, label) => 控制器.renameSpeaker(speakerId, label)}
             onMergeSpeakers={(fromId, intoId) => 控制器.mergeSpeakers(fromId, intoId)}
             onSplitSpeaker={(turnId, options) => 控制器.splitSpeaker(turnId, options)}
+            onGenerateRecord={() => 控制器.generateRecord()}
           />
         )}
       </Show>
@@ -656,9 +685,9 @@ describe("[FR-013][FR-014][FR-024] 未映射审讯只出原始层", () => {
 })
 
 describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
-  test("[FR-010][FR-013][FR-014] 默认选项+自定义+显式确认：更新 role/roleLabel 与原始层标签、自定义/重名容错、不调用 record", async () => {
+  test("[FR-010][FR-013][FR-014] 默认选项+自定义+显式确认：更新 role/roleLabel 与原始层标签、触发整理请求、改名不重发、重名重确认重新生成", async () => {
     await 准备中文()
-    const env = 建控制器环境()
+    const env = 建控制器环境({ currentModel: () => 视图模型 })
     装载会话(建审讯就绪会话({ anonymous: true }))
     const { 宿主 } = 挂会话视图(env.controller)
     await 歇两拍()
@@ -690,7 +719,25 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
     ])
     expect(映射后.roleMappingConfirmed).toBe(true)
     expect(映射后.turns).toEqual(建审讯就绪会话({ anonymous: true }).turns)
-    expect(env.recordRequests).toEqual([])
+    expect(env.recordRequests).toHaveLength(1)
+    const 首次请求 = env.recordRequests[0]
+    expect(首次请求.mode).toBe("interrogation")
+    expect(
+      首次请求.speakers.map((说话人) => ({
+        id: 说话人.id,
+        label: 说话人.label,
+        role: 说话人.role,
+        roleLabel: 说话人.roleLabel,
+      })),
+    ).toEqual([
+      { id: "s1", label: "侦查员甲", role: "investigator", roleLabel: "侦查员甲" },
+      { id: "s2", label: "侦查员乙", role: "investigator", roleLabel: "侦查员乙" },
+      { id: "s3", label: "记录员", role: "other", roleLabel: "记录员" },
+    ])
+    expect(首次请求.turns.map((轮次) => 轮次.text)).toEqual(["甲校对", "乙原话", "丙校对"])
+    expect(首次请求.providerID).toBe("provider-a")
+    expect(首次请求.modelID).toBe("model-a")
+    expect(映射后.recordStatus).toBe("failed")
     expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
 
     const 轮次们 = [...宿主.querySelectorAll<HTMLElement>("[data-slot='voice-turn']")]
@@ -719,7 +766,9 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
       查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t1'] [data-slot='voice-turn-speaker']")
         .textContent,
     ).toBe("张警官")
-    expect(env.recordRequests).toEqual([])
+    // 改名保留整理状态、不重发整理请求。
+    expect(改名后.recordStatus).toBe("failed")
+    expect(env.recordRequests).toHaveLength(1)
 
     // 重名自定义角色允许并保持可读；未改动的映射语义不被覆盖（s1 仍是 investigator）。
     填输入(宿主, 映射自定义("s3"), "张警官")
@@ -744,7 +793,13 @@ describe("[FR-010][FR-013][FR-014] 手动角色映射", () => {
       查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t3'] [data-slot='voice-turn-speaker']")
         .textContent,
     ).toBe("张警官")
-    expect(env.recordRequests).toEqual([])
+    // 重新确认映射会再次调用整理接口。
+    expect(env.recordRequests).toHaveLength(2)
+    expect(env.recordRequests[1]?.speakers.map((说话人) => [说话人.label, 说话人.role])).toEqual([
+      ["张警官", "investigator"],
+      ["侦查员乙", "investigator"],
+      ["张警官", "other"],
+    ])
   })
 
   test("[FR-014] 映射不完整时确认按钮禁用且缺失角色不落库；重复点击不会部分写入", async () => {
@@ -1127,7 +1182,8 @@ describe("[FR-014][FR-021][FR-025] 在途令牌作废与重挂持久化", () => 
     expect(拆分后.speakers.some((说话人) => 说话人.label === "记录员")).toBe(true)
     expect(env.controller.commitSession(token4!, 覆盖(拆分后))).toBe(false)
     expect(取语音会话(路径)).toEqual(拆分后)
-    expect(env.recordRequests).toEqual([])
+    // 仅首次角色映射确认触发一次整理请求；改名/合并/拆分不自动重发。
+    expect(env.recordRequests).toHaveLength(1)
   })
 
   test("[FR-014][FR-021] 角色映射跨视图重挂持久化：卸载后重挂仍显示已确认映射、原始层角色标签与选择", async () => {
@@ -1420,8 +1476,8 @@ describe("[FR-002][FR-010][FR-013][FR-014] 面板接入与槽位稳定", () => {
   })
 })
 
-describe("[FR-014][FR-024][FR-026] 无存储/网络副作用", () => {
-  test("[FR-014][FR-024][FR-026] 角色映射、改名、合并拆分全程不调用 record、不写本地存储、不发网络请求", async () => {
+describe("[FR-014][FR-025][FR-026] 无存储/网络副作用", () => {
+  test("[FR-014][FR-025][FR-026] 改名/合并不触发整理请求，角色映射确认仅经注入结构接口调用一次；不写本地存储、不发 fetch", async () => {
     await 准备中文()
     localStorage.clear()
     sessionStorage.clear()
@@ -1436,28 +1492,33 @@ describe("[FR-014][FR-024][FR-026] 无存储/网络副作用", () => {
     }) as unknown as typeof fetch
 
     try {
-      const env = 建控制器环境()
+      const env = 建控制器环境({ currentModel: () => 视图模型 })
       装载会话(建修正会话())
       const { 宿主 } = 挂会话视图(env.controller)
       await 歇两拍()
 
-      // 改名 + 合并 + 角色映射（已是已映射会话，重赋值同样走 applyRoleMapping）。
+      // 改名 + 合并：不触发整理请求（原整理稿过期）。
       填输入(宿主, 改名输入("s1"), "张警官")
       await 歇两拍()
       点按钮(宿主, 改名按钮("s1"))
       await 歇两拍()
+      expect(env.recordRequests).toEqual([])
 
       选下拉(宿主, "select[data-slot='voice-speaker-merge-from']", "s2")
       选下拉(宿主, "select[data-slot='voice-speaker-merge-target']", "s1")
       await 歇两拍()
       点按钮(宿主, "button[data-slot='voice-speaker-merge']")
       await 歇两拍()
+      expect(env.recordRequests).toEqual([])
+      expect(取语音会话(路径)?.recordStatus).toBe("idle")
 
+      // 角色映射确认：经注入的 structureApi 替身调用一次 record（不走真实 fetch）。
       点按钮(宿主, "[data-slot='document-voice-role-mapping-confirm']")
       await 歇两拍()
 
       expect(取语音会话(路径)?.turns.length).toBe(3)
-      expect(env.recordRequests).toEqual([])
+      expect(env.recordRequests).toHaveLength(1)
+      expect(env.recordRequests[0]?.mode).toBe("interrogation")
       expect(fetchCalls).toBe(0)
       expect(本地.写.mock.calls).toEqual([])
       expect(本地.删.mock.calls).toEqual([])
@@ -1480,5 +1541,368 @@ describe("[FR-014][FR-024][FR-026] 无存储/网络副作用", () => {
       localStorage.clear()
       sessionStorage.clear()
     }
+  })
+})
+
+/* -------------------------------------------------------------------------- */
+/* T015 · 审讯整理层视图、双层切换与来源跳转                                   */
+/* -------------------------------------------------------------------------- */
+
+describe("[FR-011][FR-012][FR-016][FR-017][FR-018][FR-019][FR-025][FR-027][FR-028] 审讯整理层视图（T015）", () => {
+  test("[FR-011][FR-016][FR-017][FR-018][FR-019][FR-027] 整理层默认主视图渲染问答/确认说明/备注/fallback 来源，沉默不编造", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    装载会话(造整理就绪会话())
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(false)
+
+    const 切换 = 查元素(宿主, "[data-slot='document-voice-view-switch']")
+    const 原始按钮 = 查按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+    const 整理按钮 = 查按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='record']")
+    expect(切换.contains(原始按钮)).toBe(true)
+    expect(切换.contains(整理按钮)).toBe(true)
+    expect(原始按钮.getAttribute("aria-pressed")).toBe("false")
+    expect(整理按钮.getAttribute("aria-pressed")).toBe("true")
+    expect(整理按钮.disabled).toBe(false)
+
+    const 整理层 = 查元素(宿主, "[data-slot='document-voice-record-view']")
+    expect(查元素(整理层, "[data-slot='document-voice-record-partial']").textContent).toBe(
+      中文词典["voice.document.recordPartial"],
+    )
+
+    const 块们 = [...整理层.querySelectorAll<HTMLElement>("[data-slot='voice-record-block']")]
+    expect(块们.map((块) => 块.getAttribute("data-kind"))).toEqual(["qa", "note", "fallback"])
+    expect(块们.map((块) => 块.getAttribute("data-source-turn-ids"))).toEqual([
+      "t1,t3",
+      "t2",
+      "t2,t3",
+    ])
+
+    const qa = 块们[0]
+    expect(qa.textContent).toContain(中文词典["voice.document.blockQuestion"])
+    expect(qa.textContent).toContain(中文词典["voice.document.blockAnswer"])
+    expect(查元素(qa, "[data-slot='voice-record-question']").textContent).toBe("你叫什么？")
+    expect(查元素(qa, "[data-slot='voice-record-answer']").textContent).toBe("我叫张三。")
+    expect(查元素(qa, "[data-slot='voice-record-confirmations']").textContent).toContain(
+      中文词典["voice.document.blockConfirmation"],
+    )
+    expect(查元素(qa, "[data-slot='voice-record-confirmation']").textContent).toBe(
+      "侦查员复述后，嫌疑人确认姓名",
+    )
+
+    const note = 块们[1]
+    expect(note.textContent).toContain(中文词典["voice.document.blockNote"])
+    expect(查元素(note, "[data-slot='voice-record-note-text']").textContent).toBe(
+      "侦查员提醒如实回答",
+    )
+
+    const fallback = 块们[2]
+    expect(fallback.textContent).toContain(中文词典["voice.document.recordFallback"])
+    expect(查元素(fallback, "[data-slot='voice-record-fallback-reason']").textContent).toBe(
+      "关键事实未保留",
+    )
+    expect(fallback.querySelector("[data-slot='voice-record-question']") === null).toBe(true)
+    expect(fallback.querySelector("[data-slot='voice-record-answer']") === null).toBe(true)
+    expect(fallback.querySelector("[data-slot='voice-record-note-text']") === null).toBe(true)
+    expect(fallback.classList.contains("bg-v2-overlay-simple-overlay-hover")).toBe(true)
+
+    const qa来源 = [...qa.querySelectorAll<HTMLElement>("[data-slot='voice-record-source']")]
+    expect(qa来源.map((源) => 源.getAttribute("data-turn-id"))).toEqual(["t1", "t3"])
+    expect(qa来源[0]?.textContent ?? "").toContain("侦查员甲")
+    expect(qa来源[1]?.textContent ?? "").toContain("犯罪嫌疑人")
+
+    // 沉默缺口只在原始层展示，整理层不生成沉默文字或块。
+    const 沉默文案 = 中文词典["voice.document.silenceGap"].replace("{{duration}}", "00:11")
+    expect((整理层.textContent ?? "").includes(沉默文案)).toBe(false)
+    expect(整理层.querySelectorAll("[data-slot='voice-silence-gap']").length).toBe(0)
+  })
+
+  test("[FR-012][FR-019][FR-025] 全部合法块不显示 partial 提示；部分块包含 fallback 才显示", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    const 全部合法 = 造完整整理块().filter((块) => 块.kind !== "fallback")
+    装载会话(造整理就绪会话({ record: 全部合法 }))
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-record-partial']")).toBe(false)
+    expect(宿主.querySelectorAll("[data-slot='voice-record-block']").length).toBe(2)
+  })
+
+  test("[FR-011][FR-016][FR-018][FR-019][FR-025] 点击整理块来源轮次切回原始层并高亮；失效来源降级提示", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    const 会话 = 造整理就绪会话({
+      record: [...造完整整理块(), { kind: "note", sourceTurnIds: ["t99"], text: "失效来源备注" }],
+    })
+    装载会话(会话)
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    const 来源 = 查按钮(
+      宿主,
+      "[data-slot='voice-record-block'][data-kind='qa'] [data-slot='voice-record-source'][data-turn-id='t3']",
+    )
+    来源.click()
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(env.controller.highlightedTurnId()).toBe("t3")
+    expect(
+      查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t3']").getAttribute("data-highlighted"),
+    ).toBe("true")
+    expect(
+      查按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']").getAttribute(
+        "aria-pressed",
+      ),
+    ).toBe("true")
+
+    // 切回整理层，失效来源不可点击并显示降级文案。
+    点按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='record']")
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    const 失效源 = 查元素(
+      宿主,
+      "[data-slot='voice-record-block'][data-source-turn-ids='t99'] [data-slot='voice-record-source-stale']",
+    )
+    expect(失效源.textContent).toBe(中文词典["voice.document.sourceStale"])
+    expect(失效源.getAttribute("data-turn-id")).toBe("t99")
+    点(失效源)
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    expect(env.controller.highlightedTurnId()).toBe("t3")
+  })
+
+  test("[FR-010][FR-011][FR-014][FR-028] 整理完成后改名：原始层与整理层来源标签同步更新且整理稿保留", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    const 会话 = 造整理就绪会话()
+    装载会话(会话)
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    expect(
+      查元素(
+        宿主,
+        "[data-slot='voice-record-block'][data-kind='qa'] [data-slot='voice-record-source'][data-turn-id='t1']",
+      ).textContent ?? "",
+    ).toContain("侦查员甲")
+
+    填输入(宿主, 改名输入("s1"), "张警官")
+    await 歇两拍()
+    点按钮(宿主, 改名按钮("s1"))
+    await 歇两拍()
+
+    const 改名后 = 取语音会话(路径)!
+    expect(改名后.recordStatus).toBe("ready")
+    expect(改名后.record).toEqual(会话.record)
+    expect(改名后.speakers[0]?.label).toBe("张警官")
+    expect(改名后.speakers[0]?.roleLabel).toBe("张警官")
+
+    // 整理层来源标签同步为最新名称，且整理稿仍然 ready。
+    const 整理层 = 查元素(宿主, "[data-slot='document-voice-record-view']")
+    expect(
+      查元素(
+        宿主,
+        "[data-slot='voice-record-block'][data-kind='qa'] [data-slot='voice-record-source'][data-turn-id='t1']",
+      ).textContent ?? "",
+    ).toContain("张警官")
+    expect((整理层.textContent ?? "").includes("侦查员甲")).toBe(false)
+
+    点按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+    await 歇两拍()
+    expect(
+      查元素(宿主, "[data-slot='voice-turn'][data-turn-id='t1'] [data-slot='voice-turn-speaker']")
+        .textContent,
+    ).toBe("张警官")
+    expect(env.recordRequests).toEqual([])
+  })
+
+  test("[FR-011][FR-013][FR-014][FR-021] 双层默认与切换：未映射默认原始层且整理层不可用，整理就绪默认整理层并保留用户切换", async () => {
+    await 准备中文()
+    // 未映射：默认原始层，整理层按钮禁用。
+    const env1 = 建控制器环境()
+    装载会话(建审讯就绪会话({ anonymous: true }))
+    const 第一次 = 挂会话视图(env1.controller)
+    await 歇两拍()
+    expect(有(第一次.宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(有(第一次.宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(
+      查按钮(第一次.宿主, "[data-slot='document-voice-view-switch'] [data-view='record']").disabled,
+    ).toBe(true)
+    第一次.卸载()
+    await 歇两拍()
+    清空全部语音草稿()
+
+    // 整理就绪：默认整理层；用户切到原始层后保持，不被重命名等会话更新拉回。
+    const env2 = 建控制器环境()
+    装载会话(造整理就绪会话())
+    const 第二次 = 挂会话视图(env2.controller)
+    await 歇两拍()
+    expect(有(第二次.宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    expect(有(第二次.宿主, "[data-slot='document-voice-raw-view']")).toBe(false)
+
+    点按钮(第二次.宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+    await 歇两拍()
+    expect(有(第二次.宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(有(第二次.宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+
+    expect(env2.controller.renameSpeaker("s2", "李警官").ok).toBe(true)
+    await 歇两拍()
+    expect(有(第二次.宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(
+      查元素(第二次.宿主, "[data-slot='voice-turn'][data-turn-id='t2'] [data-slot='voice-turn-speaker']")
+        .textContent,
+    ).toBe("李警官")
+
+    点按钮(第二次.宿主, "[data-slot='document-voice-view-switch'] [data-view='record']")
+    await 歇两拍()
+    expect(有(第二次.宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    expect(有(第二次.宿主, "[data-slot='document-voice-raw-view']")).toBe(false)
+  })
+
+  test("[FR-012][FR-021][FR-025] 整理失败显示提示与重试入口，点击重新整理后进入整理层", async () => {
+    await 准备中文()
+    const env = 建控制器环境({
+      currentModel: () => 视图模型,
+      recordHandler: async () => ({
+        kind: "ok",
+        status: "ok",
+        blocks: 造完整整理块().filter((块) => 块.kind !== "fallback"),
+      }),
+    })
+    装载会话(
+      造整理就绪会话({
+        record: undefined,
+        recordStatus: "failed",
+        recordError: "整理超时，已保留原始转写",
+      }),
+    )
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    const 状态 = 查元素(宿主, "[data-slot='document-voice-record-status']")
+    expect(状态.textContent).toBe("整理超时，已保留原始转写")
+    expect(状态.getAttribute("data-status")).toBe("failed")
+    expect(有(宿主, "[data-slot='document-voice-record-retry']")).toBe(true)
+
+    点按钮(宿主, "[data-slot='document-voice-record-retry']")
+    await 歇两拍()
+    expect(env.recordRequests).toHaveLength(1)
+    expect(env.recordRequests[0]?.mode).toBe("interrogation")
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-record-status']")).toBe(false)
+  })
+
+  test("[FR-014][FR-021][FR-025] 整理稿过期提示：已确认映射可重试，新说话人未确认映射不显示重试", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    装载会话(造整理就绪会话({ record: undefined, recordStatus: "idle" }))
+    const 第一次 = 挂会话视图(env.controller)
+    await 歇两拍()
+    expect(查元素(第一次.宿主, "[data-slot='document-voice-record-status']").textContent).toBe(
+      中文词典["voice.document.recordExpired"],
+    )
+    expect(有(第一次.宿主, "[data-slot='document-voice-record-retry']")).toBe(true)
+    expect(有(第一次.宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(第一次.宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    第一次.卸载()
+    await 歇两拍()
+    清空全部语音草稿()
+
+    const env2 = 建控制器环境()
+    装载会话(
+      造整理就绪会话({ record: undefined, recordStatus: "idle", roleMappingConfirmed: false }),
+    )
+    const 第二次 = 挂会话视图(env2.controller)
+    await 歇两拍()
+    expect(有(第二次.宿主, "[data-slot='document-voice-role-mapping-pending']")).toBe(true)
+    expect(有(第二次.宿主, "[data-slot='document-voice-record-retry']")).toBe(false)
+    expect(有(第二次.宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+  })
+
+  test("[FR-011][FR-014][FR-016][FR-021][FR-025] DocumentVoice 串联：角色映射确认→处理中状态→整理层就绪/失败保留原始层", async () => {
+    await 准备中文()
+    let 解决记录: ((结果: RecordOutcome) => void) | undefined
+    const env = 建控制器环境({
+      currentModel: () => 视图模型,
+      recordHandler: () =>
+        new Promise<RecordOutcome>((resolve) => {
+          解决记录 = resolve
+        }),
+    })
+    装载会话(建审讯就绪会话({ anonymous: true }), "实时转写")
+    const { 宿主, 卸载 } = 挂到(
+      () => <DocumentVoice path={路径} controller={env.controller} />,
+      "zh",
+    )
+    await 展开面板(宿主)
+
+    选下拉(宿主, 映射选择("s1"), "investigator_a")
+    选下拉(宿主, 映射选择("s2"), "investigator_b")
+    选下拉(宿主, 映射选择("s3"), "suspect")
+    await 歇两拍()
+    点按钮(宿主, "[data-slot='document-voice-role-mapping-confirm']")
+    await 歇两拍()
+
+    expect(env.recordRequests).toHaveLength(1)
+    expect(取语音会话(路径)?.recordStatus).toBe("processing")
+    expect(查元素(宿主, "[data-slot='document-voice-session-status']").textContent).toBe(
+      中文词典["voice.document.structuringInterrogation"],
+    )
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(查文本域(宿主, "[data-slot='document-voice-text']").value).toBe("实时转写")
+
+    解决记录?.({ kind: "ok", status: "ok", blocks: 造完整整理块().filter((块) => 块.kind !== "fallback") })
+    await 歇两拍()
+    expect(有(宿主, "[data-slot='document-voice-session-status']")).toBe(false)
+    expect(有(宿主, "[data-slot='document-voice-record-view']")).toBe(true)
+    expect(有(宿主, "[data-slot='document-voice-record-partial']")).toBe(false)
+    expect(查文本域(宿主, "[data-slot='document-voice-text']").value).toBe("实时转写")
+
+    卸载()
+    await 歇两拍()
+    清空全部语音草稿()
+
+    // 失败路径：保留原始层、显示提示、可重试，不伪造整理层。
+    let 解决失败: ((结果: RecordOutcome) => void) | undefined
+    const env2 = 建控制器环境({
+      currentModel: () => 视图模型,
+      recordHandler: () =>
+        new Promise<RecordOutcome>((resolve) => {
+          解决失败 = resolve
+        }),
+    })
+    装载会话(建审讯就绪会话({ anonymous: true }), "保留原文")
+    const 第二次 = 挂到(
+      () => <DocumentVoice path={路径} controller={env2.controller} />,
+      "zh",
+    )
+    await 展开面板(第二次.宿主)
+    选下拉(第二次.宿主, 映射选择("s1"), "investigator_a")
+    选下拉(第二次.宿主, 映射选择("s2"), "investigator_b")
+    选下拉(第二次.宿主, 映射选择("s3"), "suspect")
+    await 歇两拍()
+    点按钮(第二次.宿主, "[data-slot='document-voice-role-mapping-confirm']")
+    await 歇两拍()
+    解决失败?.({ kind: "failed" })
+    await 歇两拍()
+
+    expect(env2.recordRequests).toHaveLength(1)
+    expect(取语音会话(路径)?.recordStatus).toBe("failed")
+    expect(有(第二次.宿主, "[data-slot='document-voice-record-view']")).toBe(false)
+    expect(有(第二次.宿主, "[data-slot='document-voice-raw-view']")).toBe(true)
+    expect(第二次.宿主.querySelectorAll("[data-slot='voice-turn']").length).toBe(3)
+    expect(查元素(第二次.宿主, "[data-slot='document-voice-record-status']").textContent).toBe(
+      中文词典["voice.document.recordFailed"],
+    )
+    expect(有(第二次.宿主, "[data-slot='document-voice-record-retry']")).toBe(true)
+    expect(查文本域(第二次.宿主, "[data-slot='document-voice-text']").value).toBe("保留原文")
   })
 })

@@ -8,7 +8,13 @@ import {
 import type { DiarizationApi, DiarizationOutcome } from "@/voice/diarization-api"
 import type { VoiceModelRef } from "@/voice/model-source"
 import type { ProofreadApi, ProofreadOutcome } from "@/voice/proofread-api"
-import type { ParagraphOutcome, StructureApi } from "@/voice/structure-api"
+import type {
+  ParagraphOutcome,
+  RecordOutcome,
+  RecordRequest,
+  RecordSpeakerInput,
+  StructureApi,
+} from "@/voice/structure-api"
 import { 浏览器语音依赖, type VoiceRuntimeDeps } from "@/voice/support"
 import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
 import {
@@ -44,6 +50,7 @@ import type {
   TurnId,
   VoiceMode,
   VoiceParagraphState,
+  VoiceRecordBlock,
   VoiceSegmentRecord,
   VoiceSessionDraft,
   VoiceTurn,
@@ -248,8 +255,8 @@ export interface 文档语音控制器 {
    */
   commitSession(token: 会话任务令牌, session: VoiceSessionDraft | undefined): boolean
   /**
-   * 031 T014：手动角色映射（仅 interrogation 就绪会话）。更新 speakers 的 `role`/`roleLabel`
-   * 并置 `roleMappingConfirmed=true`；不调用 `/record`（整理由 T015 在确认后触发）。
+   * 031 T014/T015：手动角色映射（仅 interrogation 就绪会话）。更新 speakers 的 `role`/`roleLabel`
+   * 并置 `roleMappingConfirmed=true`；确认成功后自动触发一次 `structureApi.record`（T015）。
    * 映射不完整/空角色名/非就绪/非审讯一律拒绝，会话不变。
    */
   applyRoleMapping(mapping: 角色映射输入): 会话修正结果
@@ -265,6 +272,16 @@ export interface 文档语音控制器 {
    * 新说话人无角色时 `roleMappingConfirmed` 归 false，标记整理过期。
    */
   splitSpeaker(turnId: TurnId, options?: 拆分说话人选项): 会话修正结果
+  /**
+   * 031 T015/T016：编辑原始轮次文本（写入 `correctedText`，并标 `proofreadStatus="done"`）。
+   * 仅就绪会话；轮次不存在/空文本拒绝；已有整理稿清空并置 `recordStatus="idle"`，作废在途整理回包。
+   */
+  editTurn(turnId: TurnId, text: string): 会话修正结果
+  /**
+   * 031 T015/T016：显式生成/重试整理稿（仅审讯就绪且已完成角色映射；未映射/对话/未就绪拒绝且不调用）。
+   * 同步置 `recordStatus="processing"`（或立即标 failed 提示），异步结果经 `session()`/`onSessionChange` 反映。
+   */
+  generateRecord(): 会话修正结果
   /** 031 T014/T016：当前高亮来源轮次 id（仅内存 UI 状态，不写入草稿/session）。 */
   highlightedTurnId(): string | undefined
   /** 031 T014/T016：高亮来源轮次；undefined 清空；轮次不存在时忽略并返回 false。 */
@@ -281,6 +298,10 @@ const 会话聚类失败提示 = "说话人分离不可用（聚类失败），�
 const 会话合并失败提示 = "说话人分离结果无法合并为轮次，已保留原始转写"
 const 会话取消提示 = "处理已取消，已保留原始转写"
 const 会话编辑取消提示 = "原文已编辑，处理已取消，已保留原始转写"
+const 整理失败提示 = "整理未完成，已保留原始转写"
+const 整理无模型提示 = "未选择模型，整理未完成，已保留原始转写"
+const 整理接口缺失提示 = "整理接口不可用，已保留原始转写"
+const 整理空内容提示 = "没有可整理的转写内容，已保留原始转写"
 
 type 轮次校对结果 =
   | { readonly kind: "stale" }
@@ -349,6 +370,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   const [本次录音模式, 设本次录音模式] = createSignal<VoiceMode | undefined>(undefined)
   const [高亮轮次, 设高亮轮次] = createSignal<TurnId | undefined>(undefined)
   let 待处理会话ID: string | undefined
+  /** 031 T015：整理请求代次；每次显式/自动生成递增，过期（编辑/合并/拆分/重映射/生命周期）递增作废旧回包。 */
+  let 记录代 = 0
 
   const 读存储模式 = (): VoiceMode => (store.getMode ? store.getMode(path) : 取语音模式(path))
   const 写存储模式 = (mode: VoiceMode): void => {
@@ -405,14 +428,21 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   function 收口在途会话(rawError: string): void {
     const 当前 = 读存储会话()
     if (当前 === undefined) return
-    if (当前.rawStatus !== "separating" && 当前.rawStatus !== "proofreading") return
+    const 原始在途 = 当前.rawStatus === "separating" || 当前.rawStatus === "proofreading"
+    const 整理在途 = 当前.recordStatus === "processing"
+    if (!原始在途 && !整理在途) return
     const 收口: VoiceSessionDraft = {
       ...当前,
-      rawStatus: "failed",
-      rawError,
-      turns: 当前.turns.map((轮次) =>
-        轮次.proofreadStatus === "checking" ? { ...轮次, proofreadStatus: "idle" } : 轮次,
-      ),
+      ...(原始在途
+        ? {
+            rawStatus: "failed" as const,
+            rawError,
+            turns: 当前.turns.map((轮次) =>
+              轮次.proofreadStatus === "checking" ? { ...轮次, proofreadStatus: "idle" as const } : 轮次,
+            ),
+          }
+        : {}),
+      ...(整理在途 ? { recordStatus: "failed" as const, recordError: rawError } : {}),
     }
     写存储会话(收口)
     通知会话(收口)
@@ -422,10 +452,15 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     推进存储会话代次()
   }
 
+  function 作废记录任务(): void {
+    记录代++
+  }
+
   function 清会话运行态(): void {
     设活动会话ID(undefined)
     设高亮轮次(undefined)
     待处理会话ID = undefined
+    作废记录任务()
   }
 
   function 丢弃会话运行态(): void {
@@ -536,6 +571,140 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     return { ...余, recordStatus: "idle" }
   }
 
+  /** 031 T015：去掉既有整理块/错误字段，作为写入 processing/ready/failed 的基线。 */
+  function 去除整理字段(当前: VoiceSessionDraft): VoiceSessionDraft {
+    const { record: _记录, recordError: _记录错误, ...余 } = 当前
+    return 余
+  }
+
+  function 整理处理中会话(当前: VoiceSessionDraft): VoiceSessionDraft {
+    return { ...去除整理字段(当前), recordStatus: "processing" }
+  }
+
+  function 整理完成会话(
+    当前: VoiceSessionDraft,
+    块们: readonly VoiceRecordBlock[],
+  ): VoiceSessionDraft {
+    return { ...去除整理字段(当前), recordStatus: "ready", record: 块们 }
+  }
+
+  function 整理失败会话(当前: VoiceSessionDraft, 提示: string): VoiceSessionDraft {
+    return { ...去除整理字段(当前), recordStatus: "failed", recordError: 提示 }
+  }
+
+  function 整理显示标签(说话人: SpeakerLabel): string {
+    const 角色名 = 说话人.roleLabel?.trim() ?? ""
+    return 角色名 !== "" ? 角色名 : 说话人.label
+  }
+
+  /**
+   * 031 T015：构造 `/record` 请求。展示名取 `roleLabel ?? label`、`role` 原样透传；
+   * 轮次文本取 `correctedText ?? text`（T007 只转发 `text`）；空白/沉默轮次不送后端（避免伪造/400）。
+   * `glossary` 不在此处附（后端仍合并环境词表 `OPENHIVE_VOICE_GLOSSARY`）。
+   */
+  function 构造整理请求(会话: VoiceSessionDraft, 模型: VoiceModelRef): RecordRequest | undefined {
+    const 轮次们 = 会话.turns
+      .map((轮次) => ({
+        id: 轮次.id,
+        speakerId: 轮次.speakerId,
+        startMs: 轮次.startMs,
+        endMs: 轮次.endMs,
+        text: 轮次.correctedText ?? 轮次.text,
+      }))
+      .filter((轮次) => 轮次.text.trim() !== "")
+    if (轮次们.length === 0) return undefined
+    const 说话人们: RecordSpeakerInput[] = 会话.speakers.map((说话人) => ({
+      id: 说话人.id,
+      label: 整理显示标签(说话人),
+      ...(说话人.role === undefined ? {} : { role: 说话人.role }),
+      ...(说话人.roleLabel !== undefined && 说话人.roleLabel.trim() !== ""
+        ? { roleLabel: 说话人.roleLabel }
+        : {}),
+    }))
+    return {
+      mode: "interrogation",
+      speakers: 说话人们,
+      turns: 轮次们,
+      providerID: 模型.providerID,
+      modelID: 模型.modelID,
+    }
+  }
+
+  /**
+   * 031 T015：发起一次整理（手动映射确认后自动调用 / `generateRecord` 重试）。
+   * 仅审讯就绪且全部说话人已角色映射；先作废旧整理回包与旧会话令牌，写 processing（或立即 failed 提示），
+   * 再异步调用 `/record`。不自动重试；失败/超时保留原始层。
+   */
+  function 启动整理记录(当前: VoiceSessionDraft): 会话修正结果 {
+    if (当前.mode !== "interrogation") return 修正失败("仅多人审讯模式支持生成整理稿")
+    if (当前.rawStatus !== "ready") return 修正失败("会话尚未就绪")
+    if (当前.roleMappingConfirmed !== true || !全部已角色映射(当前.speakers)) {
+      return 修正失败("请先完成角色映射")
+    }
+    if (当前.speakers.length === 0) return 修正失败("没有可映射的说话人")
+
+    const 本次代 = ++记录代
+    作废会话任务()
+
+    let 模型: VoiceModelRef | undefined
+    try {
+      模型 = deps.currentModel()
+    } catch {
+      模型 = undefined
+    }
+    const 接口 = deps.structureApi
+    const 请求 = 模型 === undefined ? undefined : 构造整理请求(当前, 模型)
+    if (模型 === undefined || 接口 === undefined || 请求 === undefined) {
+      const 提示 =
+        模型 === undefined
+          ? 整理无模型提示
+          : 接口 === undefined
+            ? 整理接口缺失提示
+            : 整理空内容提示
+      const 失败 = 整理失败会话(当前, 提示)
+      写存储会话(失败)
+      通知会话(失败)
+      return { ok: true, session: 失败 }
+    }
+
+    const 处理中 = 整理处理中会话(当前)
+    写存储会话(处理中)
+    通知会话(处理中)
+    void 运行整理请求(请求, 本次代)
+    return { ok: true, session: 处理中 }
+  }
+
+  async function 运行整理请求(请求: RecordRequest, 代: number): Promise<void> {
+    const 接口 = deps.structureApi
+    if (接口 === undefined) return
+    let 结果: RecordOutcome
+    try {
+      结果 = await 接口.record(请求)
+    } catch {
+      结果 = { kind: "failed" }
+    }
+    // 过期（重映射/编辑/合并/拆分/清空/生命周期/新录音/新整理）丢弃，绝不覆盖新状态。
+    if (代 !== 记录代) return
+    const 当前 = 读存储会话()
+    if (当前 === undefined) return
+    if (当前.mode !== "interrogation" || 当前.rawStatus !== "ready") return
+    if (当前.recordStatus !== "processing") return
+    if (当前.roleMappingConfirmed !== true) return
+
+    let 下一: VoiceSessionDraft
+    if (
+      结果.kind === "ok" &&
+      (结果.status === "ok" || 结果.status === "partial") &&
+      结果.blocks.length > 0
+    ) {
+      下一 = 整理完成会话(当前, 结果.blocks)
+    } else {
+      下一 = 整理失败会话(当前, 整理失败提示)
+    }
+    写存储会话(下一)
+    通知会话(下一)
+  }
+
   /**
    * 031 T014：仅允许就绪会话（rawStatus=ready）的同步修正；写入前读取当前 store 会话，
    * 写入时作废在途会话任务（防止在途整理回包覆盖修正），复用既有 store/通知机制。
@@ -557,7 +726,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   function 应用角色映射(mapping: 角色映射输入): 会话修正结果 {
-    return 修改就绪会话((当前) => {
+    const 结果 = 修改就绪会话((当前) => {
       if (当前.mode !== "interrogation") return 修正失败("仅多人审讯模式需要角色映射")
       if (当前.speakers.length === 0) return 修正失败("没有可映射的说话人")
       const 新说话人: SpeakerLabel[] = []
@@ -581,6 +750,41 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
         session: { ...基线, speakers: 新说话人, roleMappingConfirmed: true },
       }
     })
+    if (!结果.ok || 结果.session === undefined) return 结果
+    if (结果.session.mode !== "interrogation") return 结果
+
+    // 031 T015：手动映射确认成功后自动触发整理（再次确认同样重新生成）。
+    const 整理结果 = 启动整理记录(结果.session)
+    if (整理结果.ok && 整理结果.session !== undefined) {
+      return { ok: true, session: 整理结果.session }
+    }
+    return 结果
+  }
+
+  function 编辑轮次(turnId: TurnId, text: string): 会话修正结果 {
+    return 修改就绪会话((当前) => {
+      const 新文本 = typeof text === "string" ? text : ""
+      if (新文本.trim() === "") return 修正失败("轮次文本不能为空")
+      const 目标 = 当前.turns.find((轮次) => 轮次.id === turnId)
+      if (目标 === undefined) return 修正失败("轮次不存在")
+      if (目标.correctedText === 新文本 && 目标.proofreadStatus === "done") {
+        return { ok: true, session: 当前 }
+      }
+      const 新轮次 = 当前.turns.map((轮次) =>
+        轮次.id === turnId
+          ? { ...轮次, correctedText: 新文本, proofreadStatus: "done" as const }
+          : 轮次,
+      )
+      const 基线 = 有整理结果(当前) ? 标记整理过期(当前) : 当前
+      作废记录任务()
+      return { ok: true, session: { ...基线, turns: 新轮次 } }
+    })
+  }
+
+  function 生成整理稿(): 会话修正结果 {
+    const 当前 = 读存储会话()
+    if (当前 === undefined) return 修正失败("会话不存在")
+    return 启动整理记录(当前)
   }
 
   function 重命名说话人(speakerId: SpeakerLabelId, label: string): 会话修正结果 {
@@ -608,6 +812,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       const 结果 = 纯函数合并说话人(当前, fromSpeakerId, intoSpeakerId)
       if (!结果.ok) return 修正失败(结果.reason ?? "无法合并说话人")
       设高亮轮次(undefined)
+      作废记录任务()
       const 基线 = 有整理结果(当前) ? 标记整理过期(当前) : 当前
       const 会话: VoiceSessionDraft = {
         ...基线,
@@ -629,6 +834,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       const 结果 = 纯函数拆分说话人(当前, turnId, 规范选项)
       if (!结果.ok) return 修正失败(结果.reason ?? "无法拆分说话人")
       设高亮轮次(undefined)
+      作废记录任务()
       const 基线 = 有整理结果(当前) ? 标记整理过期(当前) : 当前
       const 会话: VoiceSessionDraft = {
         ...基线,
@@ -1468,6 +1674,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     作废在途校对()
     // 031：插入尝试使在途会话任务作废；成功则连会话/段落状态一起清掉。
     作废会话任务()
+    作废记录任务()
 
     let 成功 = false
     try {
@@ -1524,6 +1731,8 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     renameSpeaker: 重命名说话人,
     mergeSpeakers: 合并说话人命令,
     splitSpeaker: 拆分说话人命令,
+    editTurn: 编辑轮次,
+    generateRecord: 生成整理稿,
     highlightedTurnId: () => 高亮轮次(),
     highlightTurn: 高亮来源轮次,
   }
