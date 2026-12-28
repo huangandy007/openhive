@@ -341,7 +341,7 @@ describe("SettingsGlossaryV2 加载/编辑/保存（FR-006/FR-008）", () => {
     expect(文本域("settings-glossary-terms").value).toBe("")
   })
 
-  test("[FR-006][FR-008] 服务端权威：前端不预检 100 条上限，超限失败保留输入并显示 saveFailed", async () => {
+  test("[FR-006][FR-008] 服务端权威：前端不预检 100 条上限，超限失败保留输入并显示 tooManyTerms（带上限）", async () => {
     const 已有百条 = Array.from({ length: 100 }, (_, 序号) => `词条${String(序号).padStart(3, "0")}`)
     const 假 = 建假API({
       global: () =>
@@ -350,7 +350,7 @@ describe("SettingsGlossaryV2 加载/编辑/保存（FR-006/FR-008）", () => {
           value: 快照({ global: 已有百条, counts: { global: 100 }, limits: { global: 100, termMin: 2, termMax: 30 } }),
         }),
       saveGlobal: () =>
-        Promise.resolve({ kind: "failed", status: 409, error: "全局专有名词表最多 100 条", code: "too_many_terms" }),
+        Promise.resolve({ kind: "failed", status: 409, error: "全局专有名词表最多 100 条：超限新词条", code: "too_many_terms" }),
     })
     挂设置(假.api)
     await 等加载完()
@@ -364,18 +364,19 @@ describe("SettingsGlossaryV2 加载/编辑/保存（FR-006/FR-008）", () => {
     expect(假.调用.saveGlobal).toHaveLength(1)
     expect(假.调用.saveGlobal[0]?.length).toBe(101)
     const 错误 = 取槽("settings-glossary-error")
-    expect(错误.textContent).toContain(中文词典["settings.glossary.saveFailed"])
+    expect(错误.textContent).toContain(中文词典["settings.glossary.tooManyTerms"].replace("{{limit}}", "100"))
     expect(错误.textContent?.includes("超限新词条")).toBe(false)
     expect(错误.textContent?.includes("词条000")).toBe(false)
+    expect(错误.textContent?.includes("全局专有名词表最多 100 条")).toBe(false)
     expect(错误.getAttribute("role")).toBe("alert")
     expect(文本域("settings-glossary-terms").value).toBe(新文本)
     expect(按钮("settings-glossary-save").disabled).toBe(false)
   })
 
-  test("[FR-006][FR-008] 保存失败：保留输入、显示 saveFailed、不回显词条原文且页面仍在", async () => {
+  test("[FR-006][FR-008] 保存返回 invalid_term：显示具体安全错误、保留输入、不回显词条原文且页面仍在", async () => {
     const 假 = 建假API({
       saveGlobal: () =>
-        Promise.resolve({ kind: "failed", status: 400, error: "词条不合法", code: "invalid_term" }),
+        Promise.resolve({ kind: "failed", status: 400, error: "词条 坏 词条 不合法", code: "invalid_term" }),
     })
     挂设置(假.api)
     await 等加载完()
@@ -385,7 +386,8 @@ describe("SettingsGlossaryV2 加载/编辑/保存（FR-006/FR-008）", () => {
 
     await 等到(() => 槽("settings-glossary-error") !== null)
     const 错误 = 取槽("settings-glossary-error")
-    expect(错误.textContent).toContain(中文词典["settings.glossary.saveFailed"])
+    expect(错误.textContent).toContain(中文词典["settings.glossary.invalidTerm"])
+    expect(错误.textContent?.includes("词条 坏 词条 不合法")).toBe(false)
     expect(错误.textContent?.includes("坏 词条")).toBe(false)
     expect(错误.textContent?.includes("有效词条")).toBe(false)
     expect(错误.getAttribute("role")).toBe("alert")
@@ -393,6 +395,41 @@ describe("SettingsGlossaryV2 加载/编辑/保存（FR-006/FR-008）", () => {
     expect(槽("settings-glossary") !== null).toBe(true)
     expect(按钮("settings-glossary-save").disabled).toBe(false)
     expect((document.body.textContent ?? "").includes(中文词典["settings.glossary.saved"])).toBe(false)
+  })
+
+  test("[FR-006][FR-008] 保存返回 constraint_conflict：显示冲突提示并保留输入", async () => {
+    const 假 = 建假API({
+      saveGlobal: () =>
+        Promise.resolve({ kind: "failed", status: 409, error: "冲突详情XYZ", code: "constraint_conflict" }),
+    })
+    挂设置(假.api)
+    await 等加载完()
+
+    输入(文本域("settings-glossary-terms"), "新词条")
+    按钮("settings-glossary-save").click()
+
+    await 等到(() => 槽("settings-glossary-error") !== null)
+    const 错误 = 取槽("settings-glossary-error")
+    expect(错误.textContent).toContain(中文词典["settings.glossary.conflict"])
+    expect(错误.textContent?.includes("XYZ")).toBe(false)
+    expect(文本域("settings-glossary-terms").value).toBe("新词条")
+  })
+
+  test("[FR-006][FR-008] 保存返回未知 code：回退 saveFailed 且不回显原始错误正文", async () => {
+    const 假 = 建假API({
+      saveGlobal: () =>
+        Promise.resolve({ kind: "failed", status: 500, error: "原始内部错误XYZ", code: "internal_error" }),
+    })
+    挂设置(假.api)
+    await 等加载完()
+
+    输入(文本域("settings-glossary-terms"), "新词条")
+    按钮("settings-glossary-save").click()
+
+    await 等到(() => 槽("settings-glossary-error") !== null)
+    const 错误 = 取槽("settings-glossary-error")
+    expect(错误.textContent).toContain(中文词典["settings.glossary.saveFailed"])
+    expect(错误.textContent?.includes("XYZ")).toBe(false)
   })
 
   test("[FR-006][FR-008] 保存中禁用保存按钮，快速重复点击只提交一次；完成后 toast 并恢复", async () => {
@@ -416,6 +453,176 @@ describe("SettingsGlossaryV2 加载/编辑/保存（FR-006/FR-008）", () => {
     expect(按钮("settings-glossary-save").textContent?.trim()).toBe(中文词典["settings.glossary.save"])
     expect(假.调用.saveGlobal).toEqual([["新词条"]])
     expect((document.body.textContent ?? "").includes(中文词典["settings.glossary.saved"])).toBe(true)
+  })
+})
+
+describe("SettingsGlossaryV2 保存前重拉与覆盖确认（FR-011）", () => {
+  test("[FR-011] 保存前先重新拉取全局词表，预取中禁用保存且不提前提交，无漂移时直接保存", async () => {
+    const 预取 = 延迟<GlossaryResult<GlobalGlossarySnapshot>>()
+    let 次数 = 0
+    const 假 = 建假API({
+      global: () => (次数++ === 0 ? Promise.resolve({ kind: "ok", value: 快照() }) : 预取.promise),
+      saveGlobal: (terms) =>
+        Promise.resolve({ kind: "ok", value: 快照({ global: [...terms], counts: { global: terms.length } }) }),
+    })
+    挂设置(假.api)
+    await 等加载完()
+
+    输入(文本域("settings-glossary-terms"), "新词条")
+    const 保存 = 按钮("settings-glossary-save")
+    保存.click()
+
+    await 等到(() => 假.调用.global === 2)
+    expect(保存.disabled).toBe(true)
+    expect(假.调用.saveGlobal).toEqual([])
+
+    预取.兑现({ kind: "ok", value: 快照() })
+    await 等到(() => 假.调用.saveGlobal.length === 1)
+    await 等到(() => 文本域("settings-glossary-terms").value === "新词条")
+    expect(假.调用.global).toBe(2)
+    expect(假.调用.saveGlobal).toEqual([["新词条"]])
+    expect(槽("settings-glossary-overwrite-confirm") === null).toBe(true)
+    expect(按钮("settings-glossary-save").disabled).toBe(false)
+  })
+
+  test("[FR-011] 预取发现漂移：先显示覆盖确认且不保存；确认后提交当前待保存词条", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      global: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照() }
+            : { kind: "ok", value: 快照({ global: ["最新词条"], counts: { global: 1 } }) },
+        ),
+      saveGlobal: (terms) =>
+        Promise.resolve({ kind: "ok", value: 快照({ global: [...terms], counts: { global: terms.length } }) }),
+    })
+    挂设置(假.api)
+    await 等加载完()
+
+    输入(文本域("settings-glossary-terms"), "我的词条")
+    按钮("settings-glossary-save").click()
+
+    await 等到(() => 槽("settings-glossary-overwrite-confirm") !== null)
+    expect(取槽("settings-glossary-overwrite-confirm").textContent).toContain(
+      中文词典["settings.glossary.overwriteConfirm"],
+    )
+    expect(假.调用.saveGlobal).toEqual([])
+    expect(假.调用.global).toBe(2)
+
+    const 确认钮 = 按钮("settings-glossary-overwrite-confirm-button")
+    const 取消钮 = 按钮("settings-glossary-overwrite-cancel")
+    expect(确认钮.type).toBe("button")
+    expect(取消钮.type).toBe("button")
+    expect(确认钮.textContent?.trim()).toBe(中文词典["settings.glossary.overwriteConfirmAction"])
+    expect(取消钮.textContent?.trim()).toBe(中文词典["settings.glossary.overwriteCancel"])
+
+    确认钮.click()
+    await 等到(() => 假.调用.saveGlobal.length === 1)
+    await 等到(() => 文本域("settings-glossary-terms").value === "我的词条")
+    expect(假.调用.saveGlobal).toEqual([["我的词条"]])
+    expect(槽("settings-glossary-overwrite-confirm") === null).toBe(true)
+  })
+
+  test("[FR-011] 漂移确认取消：不保存、保留输入、清除确认且恢复保存", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      global: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照() }
+            : { kind: "ok", value: 快照({ global: ["最新词条"], counts: { global: 1 } }) },
+        ),
+    })
+    挂设置(假.api)
+    await 等加载完()
+
+    const 框 = 文本域("settings-glossary-terms")
+    输入(框, "我的词条")
+    按钮("settings-glossary-save").click()
+
+    await 等到(() => 槽("settings-glossary-overwrite-confirm") !== null)
+    按钮("settings-glossary-overwrite-cancel").click()
+    await 等到(() => 槽("settings-glossary-overwrite-confirm") === null)
+
+    expect(假.调用.saveGlobal).toEqual([])
+    expect(框.value).toBe("我的词条")
+    expect(框.readOnly).toBe(false)
+    expect(按钮("settings-glossary-save").disabled).toBe(false)
+  })
+
+  test("[FR-011] 漂移但提交词与最新词一致：不提示覆盖，直接保存", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      global: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照({ global: ["旧词条"], counts: { global: 1 } }) }
+            : { kind: "ok", value: 快照({ global: ["新词条"], counts: { global: 1 } }) },
+        ),
+      saveGlobal: (terms) =>
+        Promise.resolve({ kind: "ok", value: 快照({ global: [...terms], counts: { global: terms.length } }) }),
+    })
+    挂设置(假.api)
+    await 等到(() => 文本域("settings-glossary-terms").value === "旧词条")
+
+    输入(文本域("settings-glossary-terms"), "新词条")
+    按钮("settings-glossary-save").click()
+
+    await 等到(() => 假.调用.saveGlobal.length === 1)
+    await 等到(() => 文本域("settings-glossary-terms").value === "新词条")
+    expect(槽("settings-glossary-overwrite-confirm") === null).toBe(true)
+    expect(假.调用.saveGlobal).toEqual([["新词条"]])
+  })
+
+  test("[FR-006][FR-011] 预取返回 403：转只读并显示只读提示，不调用保存接口", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      global: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照() }
+            : { kind: "failed", status: 403, error: "forbidden", code: "forbidden" },
+        ),
+    })
+    挂设置(假.api)
+    await 等加载完()
+
+    输入(文本域("settings-glossary-terms"), "新词条")
+    按钮("settings-glossary-save").click()
+
+    await 等到(() => 槽("settings-glossary-error") !== null)
+    const 框 = 文本域("settings-glossary-terms")
+    expect(框.value).toBe("新词条")
+    expect(框.readOnly).toBe(true)
+    expect(按钮("settings-glossary-save").disabled).toBe(true)
+    expect(取槽("settings-glossary-error").textContent).toBe(中文词典["settings.glossary.readonly"])
+    expect(假.调用.saveGlobal).toEqual([])
+  })
+
+  test("[FR-011] 预取失败（非 403）：不保存、保留输入、显示 saveFailed", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      global: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照() }
+            : { kind: "failed", status: 500, error: "internal_error" },
+        ),
+    })
+    挂设置(假.api)
+    await 等加载完()
+
+    输入(文本域("settings-glossary-terms"), "新词条")
+    按钮("settings-glossary-save").click()
+
+    await 等到(() => 槽("settings-glossary-error") !== null)
+    const 框 = 文本域("settings-glossary-terms")
+    expect(取槽("settings-glossary-error").textContent).toContain(中文词典["settings.glossary.saveFailed"])
+    expect(框.value).toBe("新词条")
+    expect(框.readOnly).toBe(false)
+    expect(假.调用.saveGlobal).toEqual([])
+    expect(按钮("settings-glossary-save").disabled).toBe(false)
   })
 })
 

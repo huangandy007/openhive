@@ -176,5 +176,6 @@ DROP TABLE IF EXISTS auth.voice_glossary;
 
 - 迁移只建空表；**不**预置任何词条（尤其不含 `循证行动/无淡季/帕克兰/弗雷德·塞里斯/梅赫兰·阿萨迪` 等验证文章词）。
 - **不自动导入** `OPENHIVE_VOICE_GLOSSARY` 环境变量（spec 澄清⑤）；旧 env 仅作兼容读取。
-- 词表行无清理 TTL（项目/全局长期保存）；删除全部词条是合法状态；项目删除后的孤儿行因 `project_id` 匹配不到而不可见（与 `project_asset_enablement` 同约定；不在本 MVP 增加额外清理任务）。
+- 词表行无清理 TTL（项目/全局长期保存）；删除全部词条是合法状态。
+- 项目删除后的 `auth.voice_glossary` 项目级孤儿行（`project_id` 匹配不到项目）是 **MVP 已接受并刻意留在范围外的缺口**：现有项目删除流程已清理 `project_asset_enablement`（先例已不再适用），但本次 plan/tasks 不含 `archive.ts` 清理改动，故不在此处追加删除逻辑；`project_id` 不再解析，正常读取不可见，**风险为项目标识被复用后旧词条可能重新关联**。后续变更应补充项目删除时按 `project_id` 清理 `auth.voice_glossary` 行（与 `project_asset_enablement` 对齐），详见 `tdd-evidence.md §7` 缺口表。
 - STT 热词（Phase 2）不存本表字段、本 MVP 不改 STT 配置默认值（`deploy/voice/stt/2pass/configs/2pass.yaml` 保持 `hotwords: []`）。

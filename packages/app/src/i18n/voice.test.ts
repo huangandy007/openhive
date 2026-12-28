@@ -24,7 +24,8 @@ import { dict as zh } from "./zh"
  * 拆分位置/整轮、添加备注，80 → 86）。
  * 2026-12-27 追加 1 个 `voice.document.newRecordingBlocked`（031 评审 I6 多模式新录音守卫，86 → 87）。
  * 2026-12-28 追加 15 个 `voice.glossary.*`（032 语音专有名词弹窗固定文案，87 → 102）。
- * 前 31 个不动；下限由 31 提到 102。
+ * 2026-12-28 追加 6 个 `voice.glossary.*`（032 最终评审：保存前重拉覆盖确认与错误分级，102 → 108）。
+ * 前 31 个不动；下限由 31 提到 108。
  */
 const VOICE_ZH: Record<string, string> = {
   "voice.button.label": "语音输入",
@@ -131,6 +132,13 @@ const VOICE_ZH: Record<string, string> = {
   "voice.glossary.saveFailed": "保存专有名词表失败，已保留当前输入",
   "voice.glossary.readonlyProject": "仅项目属主可以维护专有名词表，当前为只读",
   "voice.glossary.projectUnavailable": "无法定位当前项目，暂不能维护专有名词表",
+  // 032 最终评审：保存前重拉覆盖确认与错误分级（6 个）
+  "voice.glossary.overwriteConfirm": "词表已被其他人修改，继续保存将覆盖最新词表，是否覆盖？",
+  "voice.glossary.overwriteConfirmAction": "覆盖保存",
+  "voice.glossary.overwriteCancel": "取消覆盖",
+  "voice.glossary.invalidTerm": "词条不合法：每条 2–30 个字符，不能包含空格、逗号、顿号或换行",
+  "voice.glossary.tooManyTerms": "词条数量超出上限（最多 {{limit}} 条）",
+  "voice.glossary.conflict": "词表已被其他人修改，请重试",
 }
 
 const enDict: Record<string, string> = en
@@ -141,8 +149,8 @@ describe("025 语音 i18n key", () => {
     expect(Object.keys(enDict).sort()).toEqual(Object.keys(zhDict).sort())
   })
 
-  test("102 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
-    expect(Object.keys(VOICE_ZH)).toHaveLength(102)
+  test("108 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
+    expect(Object.keys(VOICE_ZH)).toHaveLength(108)
 
     for (const [key, 文案] of Object.entries(VOICE_ZH)) {
       expect(typeof enDict[key]).toBe("string")
@@ -151,7 +159,7 @@ describe("025 语音 i18n key", () => {
     }
   })
 
-  test("voice.* 只有这 102 个 key（不多建）", () => {
+  test("voice.* 只有这 108 个 key（不多建）", () => {
     const 已有 = (dict: Record<string, string>) =>
       Object.keys(dict)
         .filter((key) => key.startsWith("voice."))
@@ -176,6 +184,22 @@ describe("025 语音 i18n key", () => {
     for (const key of ["{{done}}", "{{total}}"]) {
       expect(zhDict["voice.document.proofreadProgress"]).toContain(key)
       expect(enDict["voice.document.proofreadProgress"]).toContain(key)
+    }
+  })
+
+  test("[FR-010][FR-011][FR-016] 词表保存错误分级与覆盖确认文案齐全，limit 占位 en/zh 同形", () => {
+    expect(zhDict["voice.glossary.tooManyTerms"]).toContain("{{limit}}")
+    expect(enDict["voice.glossary.tooManyTerms"]).toContain("{{limit}}")
+    for (const key of [
+      "voice.glossary.overwriteConfirm",
+      "voice.glossary.overwriteConfirmAction",
+      "voice.glossary.overwriteCancel",
+      "voice.glossary.invalidTerm",
+      "voice.glossary.tooManyTerms",
+      "voice.glossary.conflict",
+    ]) {
+      expect(enDict[key].length).toBeGreaterThan(0)
+      expect(zhDict[key].length).toBeGreaterThan(0)
     }
   })
 

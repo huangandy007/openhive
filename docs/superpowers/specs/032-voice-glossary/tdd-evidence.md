@@ -240,8 +240,8 @@
 | FR-007 | T003 `[FR-007]` 行内元数据/无 audit_event/无原文；T004/T006/T007/T011 日志探针；T015 M9a/M9b/M12 日志/不写库探针 | T015 M9a → 1 fail；M9b → 2 fail；M12 → 1 fail | 部分日志断言为负向（T011） |
 | FR-008 | T011 全局 API；T012 设置页 13 条（管理员页签/批量保存/上限/403） | T012 页签/只读/toast/清空 4 处变异 → 1/4/3/2 fail；T011 3 处 → 2/2/1 fail | 完整 `DialogSettings` 弹窗接线未单测 |
 | FR-009 | T009 弹窗 11 条（项目/全局/计数/只读/无 projectId）；T010 面板入口 + richtext 透传 | T009 只读/保留/清空（4 处）各 1 fail；T010 M1 → 6 fail、M2 → 1 fail | 无真实浏览器 |
-| FR-010 | T009 批量保存/失败保留输入/不前端校验；T007 批量 trim/去重/非法拒绝 | T009 失败清空输入 → 1 fail；T012 失败清空 → 2 fail；T007 上限/非法变异 | — |
-| FR-011 | T003 整表替换/保留行/新行/锁；T007 顺序保存/清空/回滚；T013 FR-018 即时生效 | T003 锁 → 1 fail；T007 拆事务 → 1 fail；T013 陈旧缓存 → 1 fail | 并发锁未真并发验证 |
+| FR-010 | T009 批量保存/失败保留输入/不前端校验；T007 批量 trim/去重/非法拒绝；最终评审：T009/T012 保存错误分级（`invalid_term` / `too_many_terms` 带上限 / `constraint_conflict` / 未知 code 回退 `saveFailed`），不回显服务端原文或词条、保留输入 | T009 失败清空输入 → 1 fail；T012 失败清空 → 2 fail；T007 上限/非法变异；最终评审折叠错误分级映射 → 6 fail（dialog 3 + settings 3：`invalid_term`、`too_many_terms`、`constraint_conflict`） | 强覆盖；旧泛化错误断言已改为具体安全文案（未知 code 仍测 `saveFailed` 回退） |
+| FR-011 | T003 整表替换/保留行/新行/锁；T007 顺序保存/清空/回滚；T013 FR-018 即时生效；最终评审：T009/T012 保存前重拉最新词表、无漂移直存、漂移覆盖确认（确认/取消、提交词==最新直存）、预取失败/403 不保存 | T003 锁 → 1 fail；T007 拆事务 → 1 fail；T013 陈旧缓存 → 1 fail；最终评审改用缓存快照跳过预取 → dialog 5 fail / settings 5 fail（预取、漂移确认/取消、预取 403/非 403）；禁用漂移确认判定 → 4 fail（dialog 2 + settings 2：漂移确认与取消） | 并发锁未真并发验证；UI 预取/覆盖确认仅组件级，未做真栈双写并发验收 |
 | FR-012 | T006 项目隔离；T007 隔离/非属主；T004 非成员不触项目词 | T004 成员分支 → 2 fail；T006 B → 3 fail；T007 A → 3 fail | — |
 | FR-013 | T006 `[FR-013][FR-015]` 空表；T007 清空；T005 空合并；T015 M10 空表兜底 | T015 M10 → 2 fail | — |
 | FR-014 | T005 快照/运行合并；T004 成员读两层；T011 继承；T013/T014 prompt | T005/T013/T014 对调 → 4/4/8 fail | — |
@@ -330,8 +330,9 @@
 | 真实浏览器/真栈人工验收（权限/弹窗/保存即生效/空表清理） | **未跑** | 运行中 3010/4711 启动于 08:42，早于 032 实现；按要求不重启、不改状态根；无真实浏览器截图/操作记录。自动化组件/路由覆盖不能替代真栈人工验收（TDD-009）。 |
 | 真实模型/真实文章语音质量（专名与 `〔?原词〕` 表现） | **未跑** | 无真实模型调用/真实录音验收；只做了假模型 prompt 捕获。 |
 | 多 STT 节点/nginx/STT 按会话热词/80 条截取 | **未跑 / 不适用 MVP** | 属 Phase 2 / Out of Scope；本 MVP 未改 STT 启动层/WS/队列；031 diarization 多节点部署约束亦在 Phase 2。 |
+| 项目删除后的 `auth.voice_glossary` 孤儿行清理 | **MVP 接受缺口（未实现）** | 最终评审裁定：MVP `data-model.md §7` 明确不追加额外清理任务，且 plan/tasks 未含 `archive.ts` 改动，故本修复波不改 `archive.ts`。现有项目删除流程会清理 `project_asset_enablement`；`auth.voice_glossary` 的项目级行在项目删除后成为孤儿行：`project_id` 不再解析、正常读取不可见，但存在项目 ID 复用后旧词条重新关联的风险。后续变更需在项目删除路径补按 `project_id` 清理 `auth.voice_glossary` 行（与 `project_asset_enablement` 对齐）。 |
 | STT 运行期矩阵（docker compose/容器/状态矩阵） | **未跑** | 本机无 docker/nginx；`assert-assets.ts` 静态 164 项通过，运行期项未跑。 |
-| `packages/app/src/i18n/parity.test.ts` | 预存基线失败（非 032） | 4 pass / 1 fail；基线缺 88 个 key（87 个既有 voice.*），032 新增 23 个 en/zh key 后 `ar` 缺 111；按契约只落 en/zh，回退英文。 |
+| `packages/app/src/i18n/parity.test.ts` | 预存基线失败（非 032） | 4 pass / 1 fail；基线缺 88 个 key（87 个既有 voice.*），032 新增 35 个 en/zh key（初版 23 + 最终评审 12）后 `ar` 缺 123；按契约只落 en/zh，回退英文。 |
 | 根全量 oxlint | 预存无关 error | `packages/session-ui/src/v2/components/prompt-input/index.tsx:179`；032 目标文件 oxlint 0 errors。 |
 | T001 迁移约束变异 | 部分 | 仅变异的全局唯一索引过滤；scope 闭集/长度 CHECK 未单独变异。 |
 | T003/T007 真实并发/真 PG 错误分支 | 部分 | 仅断言 `pg_advisory_xact_lock` 语句顺序与锁键，PGlite 单会话不能证明真实并发；真 PG 23505/40001 分支未跑。 |

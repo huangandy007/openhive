@@ -342,9 +342,10 @@ describe("VoiceGlossaryDialog", () => {
     ])
   })
 
-  test("[FR-010][FR-016] 保存失败：保留输入并显示 saveFailed，不关闭、不丢输入", async () => {
+  test("[FR-010][FR-016] 保存返回 invalid_term：显示具体安全错误、不回显原始正文/词条、保留输入且不关闭", async () => {
     const 假 = 建假API({
-      saveProject: () => Promise.resolve({ kind: "failed", status: 400, error: "词条不合法", code: "invalid_term" }),
+      saveProject: () =>
+        Promise.resolve({ kind: "failed", status: 400, error: "词条 坏词条 不合法", code: "invalid_term" }),
     })
     const 应用 = 挂应用()
     let 已关闭 = 0
@@ -361,9 +362,264 @@ describe("VoiceGlossaryDialog", () => {
     expect(槽("voice-glossary-dialog") !== null).toBe(true)
     expect(已关闭).toBe(0)
     const 错误 = 取槽("voice-glossary-error")
-    expect(错误.textContent).toContain(中文词典["voice.glossary.saveFailed"])
+    expect(错误.textContent).toContain(中文词典["voice.glossary.invalidTerm"])
+    expect(错误.textContent?.includes("词条 坏词条 不合法")).toBe(false)
+    expect(错误.textContent?.includes("坏词条")).toBe(false)
     expect(错误.getAttribute("role")).toBe("alert")
     expect(按钮("voice-glossary-save").disabled).toBe(false)
+  })
+
+  test("[FR-010][FR-016] 保存返回 too_many_terms：显示带快照上限的翻译文案、不回显原文/词条", async () => {
+    const 限快照 = () =>
+      快照({ limits: { global: 100, project: 180, effective: 200, termMin: 2, termMax: 30 } })
+    const 假 = 建假API({
+      project: () => Promise.resolve({ kind: "ok", value: 限快照() }),
+      saveProject: () =>
+        Promise.resolve({ kind: "failed", status: 409, error: "最多 180 条：敏感词条", code: "too_many_terms" }),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等加载完()
+    const 框 = 文本域("voice-glossary-project-terms")
+    输入(框, "有效词条\n敏感词条")
+    按钮("voice-glossary-save").click()
+
+    await 等到(() => 槽("voice-glossary-error") !== null)
+    const 错误 = 取槽("voice-glossary-error")
+    expect(错误.textContent).toContain(中文词典["voice.glossary.tooManyTerms"].replace("{{limit}}", "180"))
+    expect(错误.textContent?.includes("敏感词条")).toBe(false)
+    expect(错误.textContent?.includes("最多 180 条：敏感词条")).toBe(false)
+    expect(框.value).toBe("有效词条\n敏感词条")
+    expect(槽("voice-glossary-dialog") !== null).toBe(true)
+  })
+
+  test("[FR-010][FR-016] 保存返回 constraint_conflict：显示冲突提示并保留输入", async () => {
+    const 假 = 建假API({
+      saveProject: () =>
+        Promise.resolve({ kind: "failed", status: 409, error: "服务端冲突详情XYZ", code: "constraint_conflict" }),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等加载完()
+    const 框 = 文本域("voice-glossary-project-terms")
+    输入(框, "新词条")
+    按钮("voice-glossary-save").click()
+
+    await 等到(() => 槽("voice-glossary-error") !== null)
+    const 错误 = 取槽("voice-glossary-error")
+    expect(错误.textContent).toContain(中文词典["voice.glossary.conflict"])
+    expect(错误.textContent?.includes("XYZ")).toBe(false)
+    expect(框.value).toBe("新词条")
+  })
+
+  test("[FR-010][FR-016] 保存返回未知 code：回退 saveFailed 且不回显原始错误正文", async () => {
+    const 假 = 建假API({
+      saveProject: () =>
+        Promise.resolve({ kind: "failed", status: 500, error: "原始内部错误XYZ", code: "internal_error" }),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等加载完()
+    输入(文本域("voice-glossary-project-terms"), "新词条")
+    按钮("voice-glossary-save").click()
+
+    await 等到(() => 槽("voice-glossary-error") !== null)
+    const 错误 = 取槽("voice-glossary-error")
+    expect(错误.textContent).toContain(中文词典["voice.glossary.saveFailed"])
+    expect(错误.textContent?.includes("XYZ")).toBe(false)
+  })
+
+  test("[FR-006][FR-011] 保存返回 403 forbidden：转只读、保留输入、显示只读提示且不关闭", async () => {
+    const 假 = 建假API({
+      saveProject: () => Promise.resolve({ kind: "failed", status: 403, error: "forbidden", code: "forbidden" }),
+    })
+    const 应用 = 挂应用()
+    let 已关闭 = 0
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1", onClose: () => (已关闭++) })
+    await 等加载完()
+    const 框 = 文本域("voice-glossary-project-terms")
+    输入(框, "新词条")
+    按钮("voice-glossary-save").click()
+
+    await 等到(() => 槽("voice-glossary-error") !== null)
+    expect(框.value).toBe("新词条")
+    expect(框.readOnly).toBe(true)
+    expect(按钮("voice-glossary-save").disabled).toBe(true)
+    expect(取槽("voice-glossary-error").textContent).toBe(中文词典["voice.glossary.readonlyProject"])
+    expect(假.调用.saveProject).toEqual([{ projectId: "proj-1", terms: ["新词条"] }])
+    expect(已关闭).toBe(0)
+  })
+
+  test("[FR-011] 保存前重新拉取最新词表：预取中禁用保存且不提前提交；无漂移时直接保存", async () => {
+    const 预取 = 延迟<GlossaryResult<GlossarySnapshot>>()
+    let 次数 = 0
+    const 假 = 建假API({
+      project: () => (次数++ === 0 ? Promise.resolve({ kind: "ok", value: 快照() }) : 预取.promise),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等加载完()
+    输入(文本域("voice-glossary-project-terms"), "新词条")
+    const 保存 = 按钮("voice-glossary-save")
+    保存.click()
+
+    await 等到(() => 假.调用.project.length === 2)
+    expect(保存.disabled).toBe(true)
+    expect(假.调用.saveProject).toEqual([])
+
+    预取.兑现({ kind: "ok", value: 快照() })
+    await 等到(() => 槽("voice-glossary-dialog") === null)
+    expect(假.调用.project.length).toBe(2)
+    expect(假.调用.saveProject).toEqual([{ projectId: "proj-1", terms: ["新词条"] }])
+    expect(槽("voice-glossary-overwrite-confirm") === null).toBe(true)
+  })
+
+  test("[FR-011] 预取发现漂移：先显示覆盖确认且不保存；确认后提交当前待保存词条", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      project: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照() }
+            : { kind: "ok", value: 快照({ project: ["最新词条"] }) },
+        ),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等加载完()
+    输入(文本域("voice-glossary-project-terms"), "我的词条")
+    按钮("voice-glossary-save").click()
+
+    await 等到(() => 槽("voice-glossary-overwrite-confirm") !== null)
+    expect(取槽("voice-glossary-overwrite-confirm").textContent).toContain(
+      中文词典["voice.glossary.overwriteConfirm"],
+    )
+    expect(假.调用.saveProject).toEqual([])
+    expect(假.调用.project.length).toBe(2)
+
+    const 确认钮 = 按钮("voice-glossary-overwrite-confirm-button")
+    const 取消钮 = 按钮("voice-glossary-overwrite-cancel")
+    expect(确认钮.type).toBe("button")
+    expect(取消钮.type).toBe("button")
+    expect(确认钮.textContent?.trim()).toBe(中文词典["voice.glossary.overwriteConfirmAction"])
+    expect(取消钮.textContent?.trim()).toBe(中文词典["voice.glossary.overwriteCancel"])
+
+    确认钮.click()
+    await 等到(() => 槽("voice-glossary-dialog") === null)
+    expect(假.调用.saveProject).toEqual([{ projectId: "proj-1", terms: ["我的词条"] }])
+  })
+
+  test("[FR-011] 漂移确认取消：不保存、保留输入、清除确认且恢复保存", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      project: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照() }
+            : { kind: "ok", value: 快照({ project: ["最新词条"] }) },
+        ),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等加载完()
+    const 框 = 文本域("voice-glossary-project-terms")
+    输入(框, "我的词条")
+    按钮("voice-glossary-save").click()
+
+    await 等到(() => 槽("voice-glossary-overwrite-confirm") !== null)
+    按钮("voice-glossary-overwrite-cancel").click()
+    await 等到(() => 槽("voice-glossary-overwrite-confirm") === null)
+
+    expect(假.调用.saveProject).toEqual([])
+    expect(框.value).toBe("我的词条")
+    expect(框.readOnly).toBe(false)
+    expect(按钮("voice-glossary-save").disabled).toBe(false)
+    expect(槽("voice-glossary-dialog") !== null).toBe(true)
+  })
+
+  test("[FR-011] 漂移但提交词与最新词一致：不提示覆盖，直接保存", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      project: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照({ project: ["旧词条"] }) }
+            : { kind: "ok", value: 快照({ project: ["新词条"] }) },
+        ),
+      saveProject: () =>
+        Promise.resolve({ kind: "ok", value: 快照({ project: ["新词条"], effective: ["新词条", "证据行动组织", "帕克兰"] }) }),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等到(() => 文本域("voice-glossary-project-terms").value === "旧词条")
+    输入(文本域("voice-glossary-project-terms"), "新词条")
+    按钮("voice-glossary-save").click()
+
+    await 等到(() => 槽("voice-glossary-dialog") === null)
+    expect(槽("voice-glossary-overwrite-confirm") === null).toBe(true)
+    expect(假.调用.saveProject).toEqual([{ projectId: "proj-1", terms: ["新词条"] }])
+  })
+
+  test("[FR-011] 预取返回 403：转只读并显示只读提示，不调用保存接口", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      project: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照() }
+            : { kind: "failed", status: 403, error: "forbidden", code: "forbidden" },
+        ),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等加载完()
+    const 框 = 文本域("voice-glossary-project-terms")
+    输入(框, "新词条")
+    按钮("voice-glossary-save").click()
+
+    await 等到(() => 槽("voice-glossary-error") !== null)
+    expect(取槽("voice-glossary-error").textContent).toBe(中文词典["voice.glossary.readonlyProject"])
+    expect(框.value).toBe("新词条")
+    expect(框.readOnly).toBe(true)
+    expect(按钮("voice-glossary-save").disabled).toBe(true)
+    expect(假.调用.saveProject).toEqual([])
+    expect(槽("voice-glossary-dialog") !== null).toBe(true)
+  })
+
+  test("[FR-011] 预取失败（非 403）：不保存、保留输入、显示 saveFailed", async () => {
+    let 次数 = 0
+    const 假 = 建假API({
+      project: () =>
+        Promise.resolve(
+          次数++ === 0
+            ? { kind: "ok", value: 快照() }
+            : { kind: "failed", status: 500, error: "internal_error" },
+        ),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等加载完()
+    const 框 = 文本域("voice-glossary-project-terms")
+    输入(框, "新词条")
+    按钮("voice-glossary-save").click()
+
+    await 等到(() => 槽("voice-glossary-error") !== null)
+    expect(取槽("voice-glossary-error").textContent).toContain(中文词典["voice.glossary.saveFailed"])
+    expect(框.value).toBe("新词条")
+    expect(框.readOnly).toBe(false)
+    expect(假.调用.saveProject).toEqual([])
+    expect(按钮("voice-glossary-save").disabled).toBe(false)
+    expect(槽("voice-glossary-dialog") !== null).toBe(true)
   })
 
   test("[FR-009] canManageProject=false：文本域只读、保存禁用、显示只读提示，不能越权提交", async () => {

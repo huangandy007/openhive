@@ -906,6 +906,12 @@ export const dict = {
   "settings.glossary.saveFailed": "保存专有名词表失败，已保留当前输入",
   "settings.glossary.readonly": "仅系统管理员可以维护全局专有名词表，当前为只读",
   "settings.glossary.counts": "已用 {{count}}/{{limit}}",
+  "settings.glossary.overwriteConfirm": "全局词表已被其他人修改，继续保存将覆盖最新词表，是否覆盖？",
+  "settings.glossary.overwriteConfirmAction": "覆盖保存",
+  "settings.glossary.overwriteCancel": "取消覆盖",
+  "settings.glossary.invalidTerm": "词条不合法：每条 2–30 个字符，不能包含空格、逗号、顿号或换行",
+  "settings.glossary.tooManyTerms": "全局词条数量超出上限（最多 {{limit}} 条）",
+  "settings.glossary.conflict": "词表已被其他人修改，请重试",
 
   "settings.desktop.section.wsl": "WSL",
   "settings.desktop.wsl.title": "WSL 集成",
@@ -1351,4 +1357,10 @@ export const dict = {
   "voice.glossary.saveFailed": "保存专有名词表失败，已保留当前输入",
   "voice.glossary.readonlyProject": "仅项目属主可以维护专有名词表，当前为只读",
   "voice.glossary.projectUnavailable": "无法定位当前项目，暂不能维护专有名词表",
+  "voice.glossary.overwriteConfirm": "词表已被其他人修改，继续保存将覆盖最新词表，是否覆盖？",
+  "voice.glossary.overwriteConfirmAction": "覆盖保存",
+  "voice.glossary.overwriteCancel": "取消覆盖",
+  "voice.glossary.invalidTerm": "词条不合法：每条 2–30 个字符，不能包含空格、逗号、顿号或换行",
+  "voice.glossary.tooManyTerms": "词条数量超出上限（最多 {{limit}} 条）",
+  "voice.glossary.conflict": "词表已被其他人修改，请重试",
 } satisfies Partial<Record<Keys, string>>

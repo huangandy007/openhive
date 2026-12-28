@@ -11,7 +11,9 @@
  * - `canManageProject === false` 时文本域只读、保存禁用并显示只读提示；前端禁用不作为授权，
  *   写接口仍由服务端 403 兜底。
  * - 保存只做「换行 / 中英文逗号 / 顿号切分 → trim → 丢弃空项」，**不在前端复制**长度 / 字符 /
- *   数量规则（服务端权威）；保存失败保留输入并显示通用错误，不泄露服务端内部细节或词条原文。
+ *   数量规则（服务端权威）；保存前先重新拉取最新词表（FR-011），若他处已改动且待提交词与最新不同，
+ *   先显示覆盖确认，确认后才提交当前输入；保存失败保留输入并按安全 code 分级显示错误，
+ *   不泄露服务端内部细节或词条原文；403 转只读。
  * - 不写 localStorage / IndexedDB；不请求 STT/WS；不触碰语音草稿状态。
  */
 
@@ -39,6 +41,19 @@ type 提示键 =
   | "voice.glossary.loadFailed"
   | "voice.glossary.saveFailed"
   | "voice.glossary.readonlyProject"
+  | "voice.glossary.invalidTerm"
+  | "voice.glossary.tooManyTerms"
+  | "voice.glossary.conflict"
+
+interface 错误提示 {
+  键: 提示键
+  数量?: number
+}
+
+interface 待确认状态 {
+  词: string[]
+  最新快照: GlossarySnapshot
+}
 
 /** 批量粘贴切分：换行 / 中英文逗号 / 顿号；逐项 trim，丢弃空项（不在此处校验或去重，服务端权威）。 */
 export function 解析词条(文本: string): string[] {
@@ -46,6 +61,10 @@ export function 解析词条(文本: string): string[] {
     .split(/[,\n\r，、]+/)
     .map((词) => 词.trim())
     .filter((词) => 词.length > 0)
+}
+
+function 词表相等(左: readonly string[], 右: readonly string[]): boolean {
+  return 左.length === 右.length && 左.every((词, 索引) => 词 === 右[索引])
 }
 
 export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Element {
@@ -57,7 +76,10 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
   const [快照, 设快照] = createSignal<GlossarySnapshot>()
   const [文本, 设文本] = createSignal("")
   const [保存中, 设保存中] = createSignal(false)
-  const [错误键, 设错误键] = createSignal<提示键>()
+  const [错误, 设错误] = createSignal<错误提示>()
+  const [基线, 设基线] = createSignal<string[]>([])
+  const [强制只读, 设强制只读] = createSignal(false)
+  const [待确认, 设待确认] = createSignal<待确认状态>()
 
   let 已释放 = false
   let 已通知关闭 = false
@@ -78,16 +100,19 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
 
   const 载入 = async (projectId: string) => {
     设状态("loading")
-    设错误键(undefined)
+    设错误(undefined)
     const 结果 = await 接口.project(projectId)
     if (已释放 || 已通知关闭) return
     if (结果.kind !== "ok") {
       设状态("failed")
-      设错误键("voice.glossary.loadFailed")
+      设错误({ 键: "voice.glossary.loadFailed" })
       return
     }
     设快照(结果.value)
+    设基线(结果.value.project)
     设文本(结果.value.project.join("\n"))
+    设强制只读(false)
+    设待确认(undefined)
     设状态("ready")
   }
 
@@ -95,20 +120,25 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
     const 项目 = props.projectId
     if (!项目 || 项目.trim().length === 0) {
       设状态("unavailable")
-      设错误键("voice.glossary.projectUnavailable")
+      设错误({ 键: "voice.glossary.projectUnavailable" })
       return
     }
     void 载入(项目)
   })
 
-  const 只读 = () => 快照()?.canManageProject !== true
-  const 可编辑 = () => 状态() === "ready" && !只读() && !保存中()
+  const 只读 = () => 强制只读() || 快照()?.canManageProject !== true
+  const 可编辑 = () => 状态() === "ready" && !只读() && !保存中() && 待确认() === undefined
   const 可保存 = () => 可编辑()
 
   const 提示文案 = () => {
+    const 当前 = 错误()
     const 键: 提示键 | undefined =
-      错误键() ?? (状态() === "ready" && 只读() ? "voice.glossary.readonlyProject" : undefined)
-    return 键 ? 语言.t(键) : undefined
+      当前?.键 ?? (状态() === "ready" && 只读() ? "voice.glossary.readonlyProject" : undefined)
+    if (!键) return undefined
+    if (键 === "voice.glossary.tooManyTerms") {
+      return 语言.t(键, { limit: 当前?.数量 ?? 快照()?.limits.project ?? 200 })
+    }
+    return 语言.t(键)
   }
 
   const 计数文案 = () => {
@@ -124,20 +154,86 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
     })
   }
 
-  const 保存 = async () => {
-    const 项目 = props.projectId
-    if (!项目 || !可保存()) return
+  const 分类保存错误 = (结果: { status?: number; code?: string }, 限制来源?: GlossarySnapshot) => {
+    if (结果.status === 403 || 结果.code === "forbidden") {
+      设强制只读(true)
+      设错误(undefined)
+      return
+    }
+    switch (结果.code) {
+      case "invalid_term":
+        设错误({ 键: "voice.glossary.invalidTerm" })
+        return
+      case "too_many_terms":
+        设错误({
+          键: "voice.glossary.tooManyTerms",
+          数量: 限制来源?.limits.project ?? 快照()?.limits.project ?? 200,
+        })
+        return
+      case "constraint_conflict":
+        设错误({ 键: "voice.glossary.conflict" })
+        return
+      default:
+        设错误({ 键: "voice.glossary.saveFailed" })
+    }
+  }
+
+  const 执行保存 = async (项目: string, 词: readonly string[], 限制来源?: GlossarySnapshot) => {
+    设待确认(undefined)
+    设错误(undefined)
     设保存中(true)
-    设错误键(undefined)
-    const 结果 = await 接口.saveProject(项目, 解析词条(文本()))
+    const 结果 = await 接口.saveProject(项目, 词)
     if (已释放 || 已通知关闭) return
     设保存中(false)
     if (结果.kind !== "ok") {
-      设错误键("voice.glossary.saveFailed")
+      分类保存错误(结果, 限制来源)
       return
     }
+    设快照(结果.value)
+    设基线(结果.value.project)
     showToast(语言.t("voice.glossary.saved"))
     关()
+  }
+
+  const 保存 = async () => {
+    const 项目 = props.projectId
+    if (!项目 || !可保存()) return
+    const 提交词 = 解析词条(文本())
+    const 当前基线 = 基线()
+    设保存中(true)
+    设错误(undefined)
+    设待确认(undefined)
+    const 最新 = await 接口.project(项目)
+    if (已释放 || 已通知关闭) return
+    if (最新.kind !== "ok") {
+      设保存中(false)
+      if (最新.status === 403 || 最新.code === "forbidden") {
+        设强制只读(true)
+        设错误(undefined)
+        return
+      }
+      设错误({ 键: "voice.glossary.saveFailed" })
+      return
+    }
+    const 最新词 = 最新.value.project
+    if (!词表相等(最新词, 当前基线) && !词表相等(提交词, 最新词)) {
+      设保存中(false)
+      设待确认({ 词: 提交词, 最新快照: 最新.value })
+      return
+    }
+    await 执行保存(项目, 提交词, 最新.value)
+  }
+
+  const 确认覆盖 = () => {
+    const 待 = 待确认()
+    const 项目 = props.projectId
+    if (!待 || !项目 || 保存中()) return
+    void 执行保存(项目, 待.词, 待.最新快照)
+  }
+
+  const 取消覆盖 = () => {
+    if (保存中()) return
+    设待确认(undefined)
   }
 
   return (
@@ -174,8 +270,8 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
               rows={8}
               value={文本()}
               disabled={状态() !== "ready"}
-              readOnly={只读() || 保存中()}
-              aria-readonly={只读() || 保存中() ? "true" : undefined}
+              readOnly={只读() || 保存中() || 待确认() !== undefined}
+              aria-readonly={只读() || 保存中() || 待确认() !== undefined ? "true" : undefined}
               placeholder={语言.t("voice.glossary.placeholder")}
               onInput={(事件) => {
                 if (!可编辑()) return
@@ -184,6 +280,33 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
               class="min-h-40 w-full resize-y rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-3 text-[13px] text-v2-text-text-base outline-none disabled:opacity-60"
             />
           </label>
+
+          <Show when={待确认()}>
+            <div
+              data-slot="voice-glossary-overwrite-confirm"
+              class="flex flex-col gap-2 rounded-md border border-v2-border-border-strong p-2"
+            >
+              <p class="text-[12px] text-v2-text-text-base">{语言.t("voice.glossary.overwriteConfirm")}</p>
+              <div class="flex justify-end gap-2">
+                <button
+                  type="button"
+                  data-slot="voice-glossary-overwrite-cancel"
+                  class="flex h-7 cursor-pointer items-center rounded border border-v2-border-border-strong px-2 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-base"
+                  onClick={取消覆盖}
+                >
+                  {语言.t("voice.glossary.overwriteCancel")}
+                </button>
+                <button
+                  type="button"
+                  data-slot="voice-glossary-overwrite-confirm-button"
+                  class="flex h-7 cursor-pointer items-center rounded border border-v2-border-border-strong bg-v2-overlay-simple-overlay-hover px-2 text-[12px] text-v2-text-text-base"
+                  onClick={确认覆盖}
+                >
+                  {语言.t("voice.glossary.overwriteConfirmAction")}
+                </button>
+              </div>
+            </div>
+          </Show>
 
           <div class="flex flex-col gap-1">
             <span class="text-[12px] font-semibold text-v2-text-text-base">
