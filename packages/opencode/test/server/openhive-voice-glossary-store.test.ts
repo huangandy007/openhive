@@ -33,14 +33,20 @@ import type { InstanceContext } from "../../src/project/instance-context"
 import { InstanceStore } from "../../src/project/instance-store"
 import type { OpenhivePg } from "../../src/server/openhive/pg"
 import {
+  MAX_GLOSSARY_TERMS,
+  合并快照词表,
+  合并运行词表,
   建词表读取依赖,
+  整理专名词表,
   解析项目词表,
   目录,
+  词表环境变量,
   type 角色判定,
   type 词表PG句柄,
   type 词表读取依赖,
   type 词表读取结果,
 } from "../../src/server/openhive/voice-glossary-store"
+import { 整理专名词表 as 校对模块整理专名词表 } from "../../src/server/openhive/voice-proofread"
 
 const 属主 = "u-gl-owner"
 const 普通成员 = "u-gl-member"
@@ -445,5 +451,109 @@ describe("032-voice-glossary T004 · 共享词表 resolver", () => {
 
       expect(日志.filter((行) => 行.includes(敏感词甲) || 行.includes(敏感词乙))).toEqual([])
     })
+  })
+})
+
+describe("032-voice-glossary T005 · 词表合并与快照规则", () => {
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表按 项目→全局→请求→环境 排序、trim 去空并跨层去重", () => {
+    const result = 合并运行词表({
+      project: [" 项目词甲 ", "共享词", ""],
+      global: ["全局词乙", "共享词"],
+      request: ["请求词", " 项目词甲 ", "请求重词"],
+      env: "环境词丁， 请求词 \n环境词戊、",
+    })
+
+    expect(result).toEqual([
+      "项目词甲",
+      "共享词",
+      "全局词乙",
+      "请求词",
+      "请求重词",
+      "环境词丁",
+      "环境词戊",
+    ])
+  })
+
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表 200 截断时项目词全部优先保留、全局词补足", () => {
+    const 项目词 = Array.from({ length: 150 }, (_, i) => `项目词${i}`)
+    const 全局词 = Array.from({ length: 100 }, (_, i) => `全局词${i}`)
+
+    const result = 合并运行词表({ project: 项目词, global: 全局词, request: [], env: "" })
+
+    expect(result).toHaveLength(200)
+    expect(result.slice(0, 150)).toEqual(项目词)
+    expect(result.slice(150)).toEqual(全局词.slice(0, 50))
+    expect(result).not.toContain("全局词50")
+  })
+
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表项目词已满 200 条时全局词不挤入", () => {
+    const 项目词 = Array.from({ length: 200 }, (_, i) => `项目词${i}`)
+
+    const result = 合并运行词表({ project: 项目词, global: ["全局词甲", "全局词乙"], env: "环境词丙" })
+
+    expect(result).toEqual(项目词)
+  })
+
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表空数组/缺省请求与环境 ⇒ 空或仅可用层", () => {
+    expect(合并运行词表({ project: [], global: [] })).toEqual([])
+    expect(合并运行词表({ project: [], global: [], request: [], env: "" })).toEqual([])
+    expect(合并运行词表({ project: [], global: [], env: " ,，、\n\r" })).toEqual([])
+    expect(合并运行词表({ project: ["项目一"], global: [] })).toEqual(["项目一"])
+    expect(合并运行词表({ project: [], global: ["全局一"], request: ["请求一"] })).toEqual(["全局一", "请求一"])
+    expect(合并运行词表({ project: [], global: ["全局一"], env: "环境一" })).toEqual(["全局一", "环境一"])
+  })
+
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表保留旧请求 glossary + 环境变量兼容", () => {
+    const 旧方式 = 校对模块整理专名词表(["旧请求词"], "旧环境词，旧请求词")
+    const result = 合并运行词表({
+      project: [],
+      global: [],
+      request: ["旧请求词"],
+      env: "旧环境词，旧请求词",
+    })
+
+    expect(result).toEqual(["旧请求词", "旧环境词"])
+    expect(result).toEqual(旧方式)
+  })
+
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 快照词表项目优先、去重、≤200，且不读环境变量/请求词表", () => {
+    expect(合并快照词表({ project: [" 项目甲 ", "共享"], global: ["共享", "全局乙", ""] })).toEqual([
+      "项目甲",
+      "共享",
+      "全局乙",
+    ])
+    expect(合并快照词表({ project: [], global: [] })).toEqual([])
+
+    const 项目词 = Array.from({ length: 150 }, (_, i) => `项目词${i}`)
+    const 全局词 = Array.from({ length: 100 }, (_, i) => `全局词${i}`)
+    const 截断 = 合并快照词表({ project: 项目词, global: 全局词 })
+    expect(截断).toHaveLength(200)
+    expect(截断.slice(0, 150)).toEqual(项目词)
+    expect(截断.slice(150)).toEqual(全局词.slice(0, 50))
+    const 满项目词 = Array.from({ length: 200 }, (_, i) => `满项目词${i}`)
+    expect(合并快照词表({ project: 满项目词, global: 全局词 })).toEqual(满项目词)
+
+    const 原环境 = process.env[词表环境变量]
+    try {
+      process.env[词表环境变量] = "快照不应包含的环境词"
+      expect(合并快照词表({ project: ["项目甲"], global: ["全局乙"] })).toEqual(["项目甲", "全局乙"])
+    } finally {
+      if (原环境 === undefined) delete process.env[词表环境变量]
+      else process.env[词表环境变量] = 原环境
+    }
+  })
+
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 复用既有 整理专名词表（无第二套规范化实现）", () => {
+    expect(校对模块整理专名词表).toBe(整理专名词表)
+    expect(MAX_GLOSSARY_TERMS).toBe(200)
+
+    const 项目 = ["项一", "项二"]
+    const 全局 = ["全一"]
+    const 请求 = ["请一"]
+    const 环境 = "环一"
+    expect(合并运行词表({ project: 项目, global: 全局, request: 请求, env: 环境 })).toEqual(
+      整理专名词表([...项目, ...全局, ...请求], 环境),
+    )
+    expect(合并快照词表({ project: 项目, global: 全局 })).toEqual(整理专名词表([...项目, ...全局]))
   })
 })

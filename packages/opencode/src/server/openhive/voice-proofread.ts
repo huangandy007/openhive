@@ -9,6 +9,7 @@ import { Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { InstanceStore } from "@/project/instance-store"
 import { Provider } from "@/provider/provider"
+import { MAX_GLOSSARY_TERMS, 整理专名词表, 词表环境变量 } from "./voice-glossary-store"
 
 /**
  * 语音定稿的 LLM 校对（025 扩展，2026-12-13）。
@@ -56,24 +57,8 @@ export const MAX_EDITS = 60
 /** 结果相对原文的长度变化上限（20%）：重写、扩写、缩写都会撞到这条。 */
 const MAX_LENGTH_DELTA = 0.2
 
-/** 专名词表环境变量：逗号/顿号/换行分隔，内核启动后每次请求读取；也可由请求体 `glossary` 传入。 */
-export const 词表环境变量 = "OPENHIVE_VOICE_GLOSSARY"
-const MAX_GLOSSARY_TERMS = 200
-
-/** 合并请求词表与环境词表：trim、去空、去重、限量（保护提示词长度）。 */
-export function 整理专名词表(请求词表?: readonly string[], 环境词表?: string): string[] {
-  const 原始 = [...(请求词表 ?? []), ...(环境词表 ?? "").split(/[,，、\n\r]+/)]
-  const 见过 = new Set<string>()
-  const 结果: string[] = []
-  for (const 项 of 原始) {
-    const 词 = 项.trim()
-    if (词 === "" || 见过.has(词)) continue
-    见过.add(词)
-    结果.push(词)
-    if (结果.length >= MAX_GLOSSARY_TERMS) break
-  }
-  return 结果
-}
+/** 词表常量与 `整理专名词表` 的实现已收进 `voice-glossary-store.ts`（T005），此处仅重导出以保持既有导入不变。 */
+export { MAX_GLOSSARY_TERMS, 整理专名词表, 词表环境变量 }
 
 function 是字符串数组(值: unknown): 值 is readonly string[] {
   return Array.isArray(值) && 值.every((项) => typeof 项 === "string")

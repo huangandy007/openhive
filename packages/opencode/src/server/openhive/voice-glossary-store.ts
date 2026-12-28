@@ -1,5 +1,5 @@
 /**
- * 032-voice-glossary · 内核共享词表 resolver（T004，FR-006 / FR-019 / FR-021）。
+ * 032-voice-glossary · 内核共享词表 resolver（T004/T005，FR-005 / FR-006 / FR-014 / FR-017 / FR-018 / FR-019 / FR-021）。
  *
  * 把「当前请求目录 → 项目 ID → 成员角色 → PG 词表」收成**唯一一份**，供校对/段落/整理与后续
  * 路由复用（`voice-proofread.ts`/`voice-structure.ts` 不再各抄一份 `目录`/`InstanceRef` 解析；
@@ -175,4 +175,56 @@ export function 建词表读取依赖(deps: 词表读取依赖): 词表读取器
   return {
     read: (request, userId) => 解析项目词表(目录(request), userId, deps),
   }
+}
+
+// ---------------------------------------------------------------------------
+// 词表合并与快照规则（T005）：复用既有 `整理专名词表`，不复制第二套规范化逻辑。
+// ---------------------------------------------------------------------------
+
+/** 专名词表环境变量：逗号/顿号/换行分隔，内核启动后每次请求读取；也可由请求体 `glossary` 传入。 */
+export const 词表环境变量 = "OPENHIVE_VOICE_GLOSSARY"
+
+/** 合并后词表条数上限（保护提示词长度）。 */
+export const MAX_GLOSSARY_TERMS = 200
+
+/** 合并请求词表与环境词表：trim、去空、去重、限量（保护提示词长度）。 */
+export function 整理专名词表(请求词表?: readonly string[], 环境词表?: string): string[] {
+  const 原始 = [...(请求词表 ?? []), ...(环境词表 ?? "").split(/[,，、\n\r]+/)]
+  const 见过 = new Set<string>()
+  const 结果: string[] = []
+  for (const 项 of 原始) {
+    const 词 = 项.trim()
+    if (词 === "" || 见过.has(词)) continue
+    见过.add(词)
+    结果.push(词)
+    if (结果.length >= MAX_GLOSSARY_TERMS) break
+  }
+  return 结果
+}
+
+/** 运行词表（校对/段落/整理）的四层来源；顺序即优先级：项目 → 全局 → 请求 → 环境。 */
+export interface 运行词表输入 {
+  readonly project: readonly string[]
+  readonly global: readonly string[]
+  readonly request?: readonly string[]
+  readonly env?: string
+}
+
+/** 管理快照 effective 的两层来源（不含请求词表与环境变量）。 */
+export interface 快照词表输入 {
+  readonly project: readonly string[]
+  readonly global: readonly string[]
+}
+
+/**
+ * 合并运行词表：项目 → 全局 → 旧请求 `glossary` → 环境变量 `OPENHIVE_VOICE_GLOSSARY`，
+ * 复用 `整理专名词表` 完成 trim/去空/去重/≤200；超过上限时项目词先占位、全局词补足。
+ */
+export function 合并运行词表({ project, global, request, env }: 运行词表输入): string[] {
+  return 整理专名词表([...project, ...global, ...(request ?? [])], env)
+}
+
+/** 合并管理快照 effective：项目 → 全局（项目优先、去重、≤200），不含请求/环境词表。 */
+export function 合并快照词表({ project, global }: 快照词表输入): string[] {
+  return 整理专名词表([...project, ...global])
 }
