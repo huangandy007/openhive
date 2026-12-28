@@ -7,6 +7,7 @@ import { usePaneVisibility } from "@/center/pane-visibility"
 import { extensionOf, type ViewComponent, type ViewProps } from "@/center/view-registry"
 import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import { currentVoiceModel, type VoiceModelRef } from "@/voice/model-source"
+import type { GlossaryApi } from "@/voice/glossary-api"
 import { createProofreadApi, type ProofreadApi } from "@/voice/proofread-api"
 import { 浏览器语音依赖, isVoiceSupported, type VoiceRuntimeDeps } from "@/voice/support"
 import { BinaryView, type BytesRenderer } from "./binary-view"
@@ -182,6 +183,10 @@ interface 语音接入 {
   readonly coordinator: VoiceCaptureCoordinator
   /** 031 I1 后续 / FR-028：显式专名词表，透传文档语音控制器。 */
   readonly glossary?: readonly string[]
+  /** 032：专有名词表客户端注入（测试）；透传文档语音面板弹窗。 */
+  readonly glossaryApi?: GlossaryApi
+  /** 032：当前项目 ID 注入（测试）；省略时由面板默认读取 `currentProject()?.id`。 */
+  readonly projectId?: string
 }
 
 /**
@@ -516,6 +521,8 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
               currentModel={语音.currentModel}
               coordinator={语音.coordinator}
               glossary={语音.glossary}
+              glossaryApi={语音.glossaryApi}
+              projectId={语音.projectId}
               split={栏可见性?.split()}
               paneVisible={栏可见性?.visible()}
               applyInsert={插入语音文本}
@@ -597,6 +604,10 @@ export interface RichtextVoiceOptions {
   coordinator?: VoiceCaptureCoordinator
   /** 031 I1 后续 / FR-028：显式专名词表（人名/地名/单位名等）；缺省/空数组不发送。 */
   glossary?: readonly string[]
+  /** 032：专有名词表客户端注入（测试）；透传文档语音面板弹窗。 */
+  glossaryApi?: GlossaryApi
+  /** 032：当前项目 ID 注入（测试）；省略时由面板默认读取 `currentProject()?.id`。 */
+  projectId?: string
 }
 
 /**
@@ -613,6 +624,8 @@ export function 创建RichtextView(voice?: RichtextVoiceOptions): ViewComponent 
     currentModel: voice?.currentModel ?? currentVoiceModel,
     coordinator: voice?.coordinator ?? voiceCaptureCoordinator,
     ...(voice?.glossary === undefined ? {} : { glossary: voice.glossary }),
+    ...(voice?.glossaryApi === undefined ? {} : { glossaryApi: voice.glossaryApi }),
+    ...(voice?.projectId === undefined ? {} : { projectId: voice.projectId }),
   }
   return (props) => 图文视图(props, 接入)
 }

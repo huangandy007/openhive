@@ -1,11 +1,14 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, type JSX } from "solid-js"
+import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { useLanguage } from "@/context/language"
 import type { dict as en } from "@/i18n/en"
+import { currentProject } from "@/project/current-project"
 import { showToast } from "@/utils/toast"
 import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
 import { currentVoiceModel, type VoiceModelRef } from "@/voice/model-source"
 import { createDiarizationApi, type DiarizationApi } from "@/voice/diarization-api"
+import type { GlossaryApi } from "@/voice/glossary-api"
 import { createProofreadApi, type ProofreadApi } from "@/voice/proofread-api"
 import { createStructureApi, type StructureApi } from "@/voice/structure-api"
 import type { VoiceRuntimeDeps } from "@/voice/support"
@@ -21,6 +24,7 @@ import {
   type 插入层,
 } from "./voice-draft-controller"
 import { 取语音草稿, 语音草稿字数, type VoiceMode, type VoiceParagraphState } from "./voice-draft-store"
+import { VoiceGlossaryDialog } from "./voice-glossary-dialog"
 import { VoiceSessionView } from "./voice-session-view"
 import { 层可插入 } from "./voice-insert-content"
 import {
@@ -84,6 +88,10 @@ export interface DocumentVoiceProps {
    * 缺省或空数组不发送，内核仍合并环境词表 `OPENHIVE_VOICE_GLOSSARY`。
    */
   glossary?: readonly string[]
+  /** 032：专有名词表客户端（测试/集成注入）；省略时弹窗按默认 `createGlossaryApi()` 创建。 */
+  glossaryApi?: GlossaryApi
+  /** 032：当前项目 ID（测试/集成注入）；省略时读取既有 `currentProject()?.id`。 */
+  projectId?: string
   currentModel?: () => VoiceModelRef | undefined
   coordinator?: VoiceCaptureCoordinator
   /** 转发给控制器 `applyInsert`（T010/T014 接正文插入）。 */
@@ -137,6 +145,23 @@ const 取ownerId = (path: string) => `document:${path}#${++实例序号}`
 
 export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   const language = useLanguage()
+  /**
+   * 032 T010：专有名词弹窗走既有 `useDialog()`（生产根节点 `app.tsx` 始终有 `DialogProvider`）。
+   * 旧 030/031 组件测试只挂 Platform + Language，裸挂时 `useDialog()` 会抛错；这里可选捕获，
+   * 无 provider 时入口降级为空操作，避免既有测试因新增依赖整批崩掉。
+   */
+  let 词表对话框: ReturnType<typeof useDialog> | undefined
+  try {
+    词表对话框 = useDialog()
+  } catch {
+    词表对话框 = undefined
+  }
+  const 项目ID = () => props.projectId ?? currentProject()?.id
+  const 点专有名词 = () => {
+    const 对话框 = 词表对话框
+    if (!对话框) return
+    void 对话框.show(() => <VoiceGlossaryDialog api={props.glossaryApi} projectId={项目ID()} />)
+  }
   const [展开, 设展开] = createSignal(false)
   const [模式提示, 设模式提示] = createSignal<模式切换原因 | undefined>(undefined)
   const [录音提示, 设录音提示] = createSignal<"draft_pending" | undefined>(undefined)
@@ -674,6 +699,15 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
                 {language.t("voice.document.insert")}
               </button>
             </Show>
+            <button
+              type="button"
+              data-slot="document-voice-glossary-open"
+              onMouseDown={(事件) => 事件.preventDefault()}
+              onClick={点专有名词}
+              class={动作钮类}
+            >
+              {language.t("voice.glossary.open")}
+            </button>
             <Show when={占用()}>
               <span
                 id={面板提示id}

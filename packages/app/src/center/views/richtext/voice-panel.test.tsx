@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { DialogProvider } from "@opencode-ai/ui/context/dialog"
 import { toaster } from "@opencode-ai/ui/toast"
 import { createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
@@ -6,8 +7,10 @@ import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/languag
 import { PlatformProvider, type Platform } from "@/context/platform"
 import { dict as 英文词典 } from "@/i18n/en"
 import { dict as 中文词典 } from "@/i18n/zh"
+import { setCurrentProject } from "@/project/current-project"
 import { ToastRegion } from "@/utils/toast"
 import { createVoiceCaptureCoordinator } from "@/voice/capture-coordinator"
+import type { GlossaryApi, GlossaryResult, GlossarySnapshot } from "@/voice/glossary-api"
 import type { VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
 import type { VoiceController, VoiceControllerDeps } from "@/voice/controller"
 import type { VoicePhase, VoiceProofreadStatus, VoiceState } from "@/voice/types"
@@ -60,6 +63,7 @@ afterEach(() => {
   toaster.clear()
   清空全部语音草稿()
   重置语音面板偏好仅测试()
+  setCurrentProject(undefined)
 })
 
 /** `LanguageProvider` 的 `init` 会取 platform；本文件不测平台行为，只要一个 web 壳。 */
@@ -75,10 +79,12 @@ function 挂到(内容: () => JSX.Element, locale: Locale = "zh", 带提示 = fa
     () => (
       <PlatformProvider value={假平台}>
         <LanguageProvider locale={locale}>
-          <>
-            {带提示 ? <ToastRegion v2={false} /> : null}
-            {内容()}
-          </>
+          <DialogProvider>
+            <>
+              {带提示 ? <ToastRegion v2={false} /> : null}
+              {内容()}
+            </>
+          </DialogProvider>
         </LanguageProvider>
       </PlatformProvider>
     ),
@@ -1274,5 +1280,252 @@ describe("[FR-022] 固定中文文案", () => {
     取按钮(宿主, "document-voice-entry").click()
     await 歇两拍()
     expect(有槽(宿主, "voice-proofread-strip")).toBe(false)
+  })
+})
+
+describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
+  const 词表快照 = (projectId: string): GlossarySnapshot => ({
+    projectId,
+    project: ["循证行动"],
+    global: ["证据行动组织"],
+    effective: ["循证行动", "证据行动组织"],
+    limits: { global: 100, project: 200, effective: 200, termMin: 2, termMax: 30 },
+    counts: { project: 1, global: 1, effective: 2 },
+    canManageProject: true,
+    canManageGlobal: false,
+  })
+
+  function 建假词表接口(项目快照: GlossarySnapshot = 词表快照("proj-injected")) {
+    const 调用 = {
+      project: [] as string[],
+      saveProject: [] as Array<{ projectId: string; terms: string[] }>,
+    }
+    const api: GlossaryApi = {
+      project(projectId) {
+        调用.project.push(projectId)
+        return Promise.resolve<GlossaryResult<GlossarySnapshot>>({
+          kind: "ok",
+          value: { ...项目快照, projectId },
+        })
+      },
+      saveProject(projectId, terms) {
+        调用.saveProject.push({ projectId, terms: [...terms] })
+        return Promise.resolve<GlossaryResult<GlossarySnapshot>>({
+          kind: "ok",
+          value: { ...项目快照, projectId },
+        })
+      },
+      global() {
+        return Promise.resolve({ kind: "failed" as const })
+      },
+      saveGlobal() {
+        return Promise.resolve({ kind: "failed" as const })
+      },
+    }
+    return { api, 调用 }
+  }
+
+  const 文档槽 = (名: string) => document.querySelector<HTMLElement>(`[data-slot='${名}']`)
+  function 取文档槽(名: string): HTMLElement {
+    const 元素 = 文档槽(名)
+    expect(元素 !== null).toBe(true)
+    if (元素 === null) throw new Error(`缺少 document [data-slot='${名}']`)
+    return 元素
+  }
+
+  function 取文档文本域(名: string): HTMLTextAreaElement {
+    const 元素 = 文档槽(名)
+    expect(元素 instanceof HTMLTextAreaElement).toBe(true)
+    if (!(元素 instanceof HTMLTextAreaElement)) throw new Error(`缺少 document textarea[data-slot='${名}']`)
+    return 元素
+  }
+
+  function 取文档按钮(名: string): HTMLButtonElement {
+    const 元素 = 文档槽(名)
+    expect(元素 instanceof HTMLButtonElement).toBe(true)
+    if (!(元素 instanceof HTMLButtonElement)) throw new Error(`缺少 document button[data-slot='${名}']`)
+    return 元素
+  }
+
+  async function 点开词表(宿主: HTMLElement) {
+    const 钮 = 取按钮(宿主, "document-voice-glossary-open")
+    钮.click()
+    await 等到(() => 文档槽("voice-glossary-dialog") !== null)
+  }
+
+  async function 等词表加载完() {
+    await 等到(() => {
+      const 框 = 文档槽("voice-glossary-project-terms")
+      return 框 instanceof HTMLTextAreaElement && 框.value.length > 0
+    })
+  }
+
+  test("[FR-009][FR-024] 展开态操作栏末尾出现专有名词按钮：原生 button、动作钮类、mousedown preventDefault，既有按钮顺序不变", async () => {
+    await 准备中文()
+    准备草稿("草稿")
+    const { 宿主 } = 挂面板()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    const 操作栏 = 取槽(宿主, "document-voice-actions")
+    const 控件顺序 = [...操作栏.querySelectorAll<HTMLButtonElement>("button")].map(
+      (钮) => 钮.getAttribute("data-slot") ?? 钮.getAttribute("data-action"),
+    )
+    expect(控件顺序).toEqual([
+      "document-voice-mic",
+      "voice-font-smaller",
+      "voice-font-larger",
+      "document-voice-clear",
+      "document-voice-insert",
+      "document-voice-glossary-open",
+    ])
+
+    const 钮 = 取按钮(宿主, "document-voice-glossary-open")
+    expect(钮.tagName).toBe("BUTTON")
+    expect(钮.type).toBe("button")
+    expect(钮.textContent).toBe(中文词典["voice.glossary.open"])
+    const 钮类们 = 钮.className.split(/\s+/)
+    expect(钮类们.includes("shrink-0")).toBe(true)
+    expect(钮类们.includes("whitespace-nowrap")).toBe(true)
+    const 按下 = new MouseEvent("mousedown", { bubbles: true, cancelable: true })
+    钮.dispatchEvent(按下)
+    expect(按下.defaultPrevented).toBe(true)
+
+    清空全部语音草稿()
+  })
+
+  test("[FR-009][FR-012] 点击入口用注入的 glossaryApi 与 projectId 打开弹窗，渲染项目/全局词表与计数", async () => {
+    await 准备中文()
+    setCurrentProject({ id: "proj-current", name: "当前项目" })
+    准备草稿("草稿")
+    const 词表 = 建假词表接口()
+    const { 宿主 } = 挂面板({ 覆盖: { glossaryApi: 词表.api, projectId: "proj-injected" } })
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    await 点开词表(宿主)
+    await 等词表加载完()
+
+    expect(词表.调用.project).toEqual(["proj-injected"])
+    expect(取文档文本域("voice-glossary-project-terms").value).toBe("循证行动")
+    const 全局 = 取文档槽("voice-glossary-global-terms")
+    expect(全局.textContent?.includes("证据行动组织")).toBe(true)
+    const 计数 = 取文档槽("voice-glossary-counts").textContent ?? ""
+    expect(计数).toContain("1/200")
+    expect(计数).toContain("1/100")
+    expect(计数).toContain("2/200")
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+
+    取文档按钮("voice-glossary-cancel").click()
+    await 等到(() => 文档槽("voice-glossary-dialog") === null)
+    清空全部语音草稿()
+  })
+
+  test("[FR-009][FR-012] 未注入 projectId 时默认解析 currentProject()?.id 打开弹窗", async () => {
+    await 准备中文()
+    setCurrentProject({ id: "proj-current", name: "当前项目" })
+    准备草稿("草稿")
+    const 词表 = 建假词表接口()
+    const { 宿主 } = 挂面板({ 覆盖: { glossaryApi: 词表.api } })
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    await 点开词表(宿主)
+    await 等词表加载完()
+
+    expect(词表.调用.project).toEqual(["proj-current"])
+    取文档按钮("voice-glossary-cancel").click()
+    await 等到(() => 文档槽("voice-glossary-dialog") === null)
+    清空全部语音草稿()
+  })
+
+  test("[FR-009][FR-024] 无 projectId（缺省或空串）且当前无项目：仍打开弹窗显示定位失败、不调用项目 API", async () => {
+    await 准备中文()
+    for (const 注入 of [undefined, ""] as const) {
+      setCurrentProject(undefined)
+      清空全部语音草稿()
+      准备草稿("草稿")
+      const 词表 = 建假词表接口()
+      const 面板 = 挂面板({
+        覆盖: { glossaryApi: 词表.api, ...(注入 === undefined ? {} : { projectId: 注入 }) },
+      })
+      取按钮(面板.宿主, "document-voice-entry").click()
+      await 歇两拍()
+
+      await 点开词表(面板.宿主)
+      await 等到(() => 文档槽("voice-glossary-error") !== null)
+
+      expect(取文档槽("voice-glossary-error").textContent).toBe(
+        中文词典["voice.glossary.projectUnavailable"],
+      )
+      expect(词表.调用.project).toEqual([])
+      expect(词表.调用.saveProject).toEqual([])
+      expect(文档槽("voice-glossary-dialog") !== null).toBe(true)
+
+      取文档按钮("voice-glossary-cancel").click()
+      await 等到(() => 文档槽("voice-glossary-dialog") === null)
+      面板.卸载()
+      await 歇两拍()
+    }
+  })
+
+  test("[FR-009][FR-024] 录音/草稿/校对中打开并关闭弹窗：不改变语音状态、不取消录音、不触发校对或额外调用", async () => {
+    await 准备中文()
+    setCurrentProject(undefined)
+    准备草稿("录音草稿", "corrected")
+    const 假 = 建假控制器()
+    const 词表 = 建假词表接口()
+    const { 宿主 } = 挂面板({ 假, 覆盖: { glossaryApi: 词表.api, projectId: "proj-injected" } })
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    假.setPhase("recording")
+    假.setPreview("稳定", "波动")
+    await 歇两拍()
+
+    const 前 = {
+      toggleRecording: 假.calls.toggleRecording,
+      cancelRecording: 假.calls.cancelRecording,
+      userEditedText: [...假.calls.userEditedText],
+      setComposing: [...假.calls.setComposing],
+      clear: 假.calls.clear,
+      insert: 假.calls.insert,
+      cancelForLifecycle: 假.calls.cancelForLifecycle,
+      dispose: 假.calls.dispose,
+      草稿: 取语音草稿(路径),
+      预览: 假.controller.preview(),
+    }
+    expect(有槽(宿主, "voice-preview-strip")).toBe(true)
+    expect(取按钮(宿主, "document-voice-glossary-open").disabled).toBe(false)
+
+    await 点开词表(宿主)
+    await 等词表加载完()
+
+    // 弹窗打开期间语音状态不被影响。
+    expect(假.controller.state().phase).toBe("recording")
+    expect(假.controller.preview()).toEqual(前.预览)
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(有槽(宿主, "voice-preview-strip")).toBe(true)
+    expect(取语音草稿(路径)).toEqual(前.草稿)
+
+    取文档按钮("voice-glossary-cancel").click()
+    await 等到(() => 文档槽("voice-glossary-dialog") === null)
+
+    expect(假.controller.state().phase).toBe("recording")
+    expect(假.controller.preview()).toEqual(前.预览)
+    expect(有槽(宿主, "document-voice-panel")).toBe(true)
+    expect(有槽(宿主, "voice-preview-strip")).toBe(true)
+    expect(取语音草稿(路径)).toEqual(前.草稿)
+    expect(假.calls.toggleRecording).toBe(前.toggleRecording)
+    expect(假.calls.cancelRecording).toBe(前.cancelRecording)
+    expect(假.calls.userEditedText).toEqual(前.userEditedText)
+    expect(假.calls.setComposing).toEqual(前.setComposing)
+    expect(假.calls.clear).toBe(前.clear)
+    expect(假.calls.insert).toBe(前.insert)
+    expect(假.calls.cancelForLifecycle).toBe(前.cancelForLifecycle)
+    expect(假.calls.dispose).toBe(前.dispose)
+    expect(假.calls.cancelRecording).toBe(0)
+    expect(词表.调用.saveProject).toEqual([])
+
+    清空全部语音草稿()
   })
 })
