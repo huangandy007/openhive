@@ -4,6 +4,11 @@ import { sql } from "drizzle-orm"
 import { drizzle } from "drizzle-orm/pglite"
 import { migrate, migrationVersions, rollback, rowsOf } from "./migrate"
 import { pgErrorCode } from "./pg-errors"
+import {
+  VOICE_GLOSSARY_LIMITS,
+  normalizeVoiceGlossaryTerms,
+  sortVoiceGlossaryEntries,
+} from "./voice-glossary"
 
 /**
  * 032-voice-glossary · T001 迁移与约束（[FR-002] / [FR-023]）。
@@ -226,5 +231,207 @@ describe("0054_voice_glossary 迁移（[FR-002][FR-023]）", () => {
 
     const rows = rowsOf(await db.execute(sql`select term from auth.voice_glossary order by term`))
     expect(rows).toEqual([])
+  })
+})
+
+/**
+ * T002 词条规则与限额纯函数（[FR-001][FR-003][FR-004]）。
+ *
+ * 这些用例是服务端唯一权威规则的钉子：
+ * ① 常量值与作用域上限；
+ * ② trim / 去空 / 同层精确去重保留首现顺序；
+ * ③ 长度 2–30 按 Unicode 码点（`Array.from`）计，与 PG `char_length` 一致；
+ * ④ 禁用字符（空白/逗号/顿号/换行）整项拒绝；
+ * ⑤ 去重后超限整次拒绝；
+ * ⑥ 错误对象不回显词条原文（仅 `ok` / `code` / 安全 `index`）；
+ * ⑦ 稳定排序 `time_created asc, term asc`。
+ */
+
+describe("词条规则与限额纯函数（[FR-001][FR-003][FR-004]）", () => {
+  test("[FR-001][FR-004] VOICE_GLOSSARY_LIMITS 常量：global 100 / project 200 / effective 200 / termMin 2 / termMax 30", () => {
+    expect(VOICE_GLOSSARY_LIMITS).toEqual({
+      global: 100,
+      project: 200,
+      effective: 200,
+      termMin: 2,
+      termMax: 30,
+    })
+  })
+
+  test("[FR-003] 合法词条：trim、剔除空串、保持首次出现顺序并同层精确去重", () => {
+    const result = normalizeVoiceGlossaryTerms([
+      " 循证行动 ",
+      "",
+      "   ",
+      "\t",
+      "　无淡季　",
+      "循证行动",
+      "帕克兰\t",
+      "Alpha",
+      "alpha",
+      " Alpha ",
+    ])
+    expect(result).toEqual({
+      ok: true,
+      terms: ["循证行动", "无淡季", "帕克兰", "Alpha", "alpha"],
+    })
+  })
+
+  test("[FR-003][FR-004] 长度边界：2/30 接受，1/31 拒绝；按 Array.from 码点计数（中文/组合字符/星面字符）", () => {
+    expect(normalizeVoiceGlossaryTerms(["两字"])).toEqual({ ok: true, terms: ["两字"] })
+    expect(normalizeVoiceGlossaryTerms(["名".repeat(30)])).toEqual({
+      ok: true,
+      terms: ["名".repeat(30)],
+    })
+    // 组合字符：e + U+0301 是 2 个码点（PG char_length 同计 2，不是 1 个字形）。
+    expect(normalizeVoiceGlossaryTerms(["e\u0301"])).toEqual({ ok: true, terms: ["e\u0301"] })
+    // 星面字符：UTF-16 码元 2 个、Unicode 码点 1 个；按码点计应判 1 字非法、2 字合法。
+    const astral = "𠀀"
+    expect(astral.length).toBe(2)
+    expect(normalizeVoiceGlossaryTerms([astral])).toEqual({
+      ok: false,
+      code: "invalid_term",
+      index: 0,
+    })
+    expect(normalizeVoiceGlossaryTerms([astral + astral])).toEqual({
+      ok: true,
+      terms: [astral + astral],
+    })
+    expect(normalizeVoiceGlossaryTerms(["名".repeat(31)])).toEqual({
+      ok: false,
+      code: "invalid_term",
+      index: 0,
+    })
+    // index 指向原始入参下标（前面被剔除的空串也占位）。
+    expect(normalizeVoiceGlossaryTerms(["", "合法词条", "一"])).toEqual({
+      ok: false,
+      code: "invalid_term",
+      index: 2,
+    })
+  })
+
+  const FORBIDDEN_CASES = [
+    ["半角空格", "无 淡季"],
+    ["制表符", "无\t淡季"],
+    ["全角空格", "无　淡季"],
+    ["英文逗号", "无,淡季"],
+    ["中文逗号", "无，淡季"],
+    ["顿号", "无、淡季"],
+    ["换行", "无\n淡季"],
+    ["回车", "无\r淡季"],
+  ] as const
+
+  for (const [label, term] of FORBIDDEN_CASES) {
+    test(`[FR-003][FR-004] 禁用字符·${label}：返回 invalid_term（≤ 30 字符也不放行）`, () => {
+      expect(normalizeVoiceGlossaryTerms([term])).toEqual({
+        ok: false,
+        code: "invalid_term",
+        index: 0,
+      })
+    })
+  }
+
+  test("[FR-003][FR-004] 非字符串数组项与非法入参返回 bad_request", () => {
+    expect(normalizeVoiceGlossaryTerms(["合法词条", 42])).toEqual({
+      ok: false,
+      code: "bad_request",
+      index: 1,
+    })
+    expect(normalizeVoiceGlossaryTerms(["合法词条", null])).toEqual({
+      ok: false,
+      code: "bad_request",
+      index: 1,
+    })
+    expect(normalizeVoiceGlossaryTerms(null)).toEqual({ ok: false, code: "bad_request" })
+    expect(normalizeVoiceGlossaryTerms("合法词条")).toEqual({ ok: false, code: "bad_request" })
+    expect(normalizeVoiceGlossaryTerms({ terms: ["合法词条"] })).toEqual({
+      ok: false,
+      code: "bad_request",
+    })
+  })
+
+  test("[FR-003][FR-013] 空数组与全空白/全空串数组合法，返回空词表", () => {
+    expect(normalizeVoiceGlossaryTerms([])).toEqual({ ok: true, terms: [] })
+    expect(normalizeVoiceGlossaryTerms(["", "   ", "\t\n"])).toEqual({ ok: true, terms: [] })
+  })
+
+  test("[FR-004] 作用域上限：global 100、project 200、默认生效 200；去重后超限返回 too_many_terms", () => {
+    const make = (n: number) =>
+      Array.from({ length: n }, (_, i) => `术语${String(i).padStart(3, "0")}`)
+
+    expect(normalizeVoiceGlossaryTerms(make(100), VOICE_GLOSSARY_LIMITS.global)).toEqual({
+      ok: true,
+      terms: make(100),
+    })
+    expect(normalizeVoiceGlossaryTerms(make(101), VOICE_GLOSSARY_LIMITS.global)).toEqual({
+      ok: false,
+      code: "too_many_terms",
+    })
+    expect(normalizeVoiceGlossaryTerms(make(200), VOICE_GLOSSARY_LIMITS.project)).toEqual({
+      ok: true,
+      terms: make(200),
+    })
+    expect(normalizeVoiceGlossaryTerms(make(201), VOICE_GLOSSARY_LIMITS.project)).toEqual({
+      ok: false,
+      code: "too_many_terms",
+    })
+    // 默认按生效上限 200。
+    expect(normalizeVoiceGlossaryTerms(make(200))).toEqual({ ok: true, terms: make(200) })
+    expect(normalizeVoiceGlossaryTerms(make(201))).toEqual({
+      ok: false,
+      code: "too_many_terms",
+    })
+    // 上限按去重后的条数计：201 项含 1 个重复 → 200 条合法。
+    expect(
+      normalizeVoiceGlossaryTerms([...make(200), make(1)[0]], VOICE_GLOSSARY_LIMITS.project),
+    ).toEqual({ ok: true, terms: make(200) })
+  })
+
+  test("[FR-004][FR-007] 错误对象不泄漏词条原文：只有 ok/code/可选 index，且超限整次拒绝", () => {
+    const secret = "绝密专名甲乙"
+    const invalid = normalizeVoiceGlossaryTerms([`${secret} 空格`])
+    expect(invalid).toEqual({ ok: false, code: "invalid_term", index: 0 })
+    expect(Object.keys(invalid).sort()).toEqual(["code", "index", "ok"])
+    expect(JSON.stringify(invalid)).not.toContain("绝密")
+
+    const tooMany = normalizeVoiceGlossaryTerms(
+      Array.from({ length: 101 }, (_, i) => `全局词条${String(i).padStart(3, "0")}`),
+      VOICE_GLOSSARY_LIMITS.global,
+    )
+    expect(tooMany).toEqual({ ok: false, code: "too_many_terms" })
+    expect(Object.keys(tooMany).sort()).toEqual(["code", "ok"])
+    expect(JSON.stringify(tooMany)).not.toContain("全局词条")
+  })
+
+  test("[FR-003] 稳定排序辅助：time_created 升序、同秒按 term 码元序，返回新数组不改入参", () => {
+    const input = [
+      { timeCreated: 10, term: "阿" },
+      { timeCreated: 10, term: "中" },
+      { timeCreated: 5, term: "甲" },
+      { timeCreated: 5, term: "乙" },
+    ]
+    const sorted = sortVoiceGlossaryEntries(input)
+    // 码元序固定：中(U+4E2D) < 阿(U+963F)、乙(U+4E59) < 甲(U+7532)，不随中文 locale 变。
+    expect(sorted).toEqual([
+      { timeCreated: 5, term: "乙" },
+      { timeCreated: 5, term: "甲" },
+      { timeCreated: 10, term: "中" },
+      { timeCreated: 10, term: "阿" },
+    ])
+    expect(sorted).not.toBe(input)
+    expect(input).toEqual([
+      { timeCreated: 10, term: "阿" },
+      { timeCreated: 10, term: "中" },
+      { timeCreated: 5, term: "甲" },
+      { timeCreated: 5, term: "乙" },
+    ])
+  })
+
+  test("[FR-003] 稳定排序辅助：完全同键的项保持原相对顺序", () => {
+    const input = [
+      { timeCreated: 7, term: "同名词", tag: "first" },
+      { timeCreated: 7, term: "同名词", tag: "second" },
+    ]
+    expect(sortVoiceGlossaryEntries(input).map((item) => item.tag)).toEqual(["first", "second"])
   })
 })
