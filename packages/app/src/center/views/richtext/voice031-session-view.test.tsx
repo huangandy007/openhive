@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { DialogProvider } from "@opencode-ai/ui/context/dialog"
 import { toaster } from "@opencode-ai/ui/toast"
 import { Show, type JSX } from "solid-js"
 import { render } from "solid-js/web"
@@ -71,7 +72,9 @@ function 挂到(内容: () => JSX.Element, locale: "zh" | "en" = "zh") {
   const 停 = render(
     () => (
       <PlatformProvider value={假平台}>
-        <LanguageProvider locale={locale}>{内容()}</LanguageProvider>
+        <LanguageProvider locale={locale}>
+          <DialogProvider>{内容()}</DialogProvider>
+        </LanguageProvider>
       </PlatformProvider>
     ),
     宿主,

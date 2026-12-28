@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { DialogProvider } from "@opencode-ai/ui/context/dialog"
 import { toaster } from "@opencode-ai/ui/toast"
 import { createSignal, type JSX } from "solid-js"
 import { render } from "solid-js/web"
@@ -60,7 +61,7 @@ afterEach(() => {
 // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- `Platform` 是巨型联合类型，本文件只用到 `platform` 字段。
 const 假平台 = { platform: "web" } as unknown as Platform
 
-/** 渲染进 body，统一套 Platform + Language 两层 provider。 */
+/** 渲染进 body，统一套 Platform + Language 两层 provider（DialogProvider 供语音面板弹窗入口）。 */
 function 挂到(内容: () => JSX.Element, locale: "zh" | "en" = "zh") {
   const 宿主 = document.createElement("div")
   document.body.appendChild(宿主)
@@ -68,7 +69,9 @@ function 挂到(内容: () => JSX.Element, locale: "zh" | "en" = "zh") {
   const 停 = render(
     () => (
       <PlatformProvider value={假平台}>
-        <LanguageProvider locale={locale}>{内容()}</LanguageProvider>
+        <LanguageProvider locale={locale}>
+          <DialogProvider>{内容()}</DialogProvider>
+        </LanguageProvider>
       </PlatformProvider>
     ),
     宿主,

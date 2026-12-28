@@ -145,22 +145,12 @@ const 取ownerId = (path: string) => `document:${path}#${++实例序号}`
 
 export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   const language = useLanguage()
-  /**
-   * 032 T010：专有名词弹窗走既有 `useDialog()`（生产根节点 `app.tsx` 始终有 `DialogProvider`）。
-   * 旧 030/031 组件测试只挂 Platform + Language，裸挂时 `useDialog()` 会抛错；这里可选捕获，
-   * 无 provider 时入口降级为空操作，避免既有测试因新增依赖整批崩掉。
-   */
-  let 词表对话框: ReturnType<typeof useDialog> | undefined
-  try {
-    词表对话框 = useDialog()
-  } catch {
-    词表对话框 = undefined
-  }
+  // 032 T010：专有名词弹窗走既有 `useDialog()`（生产根节点 `app.tsx` 有 `DialogProvider`；
+  // 缺 provider 时与仓库其余弹窗一致当场抛错，不静默降级）。
+  const 词表对话框 = useDialog()
   const 项目ID = () => props.projectId ?? currentProject()?.id
   const 点专有名词 = () => {
-    const 对话框 = 词表对话框
-    if (!对话框) return
-    void 对话框.show(() => <VoiceGlossaryDialog api={props.glossaryApi} projectId={项目ID()} />)
+    void 词表对话框.show(() => <VoiceGlossaryDialog api={props.glossaryApi} projectId={项目ID()} />)
   }
   const [展开, 设展开] = createSignal(false)
   const [模式提示, 设模式提示] = createSignal<模式切换原因 | undefined>(undefined)
