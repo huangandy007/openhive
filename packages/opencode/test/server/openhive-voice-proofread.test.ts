@@ -211,6 +211,7 @@ describe("proofread：任何异常都 fail-open", () => {
     expect(提示).toContain("专名词表")
     expect(提示).toContain("欧文分校")
     expect(提示).toContain("格洛丽亚")
+    expect(提示).toContain("最接近的词表写法")
     expect(提示).not.toContain("、、")
   })
 
@@ -242,5 +243,44 @@ describe("proofread：任何异常都 fail-open", () => {
     const 超长 = "字".repeat(MAX_INPUT_CHARS + 1)
     expect(await proofread({ text: 超长, call })).toEqual({ text: 超长, corrected: false })
     expect(调用次数).toBe(0)
+  })
+})
+
+describe("数字 1 后接量词：确定性兜底为汉字一", () => {
+  test("模型漏改时也把常见量词前的 1 规范成一（含示例与第1次/1天）", async () => {
+    const 原文 = "更进1步，在与麦肯锡的1次对话中，我们讨论了1个方案、第1次尝试、1位专家、1天的工作、1小时和1公里。"
+    const 结果 = await proofread({ text: 原文, call: async () => '{"edits":[]}' })
+    expect(结果).toEqual({
+      text: "更进一步，在与麦肯锡的一次对话中，我们讨论了一个方案、第一次尝试、一位专家、一天的工作、一小时和一公里。",
+      corrected: true,
+    })
+  })
+
+  test("日期/时间点/金额/编号、多位数字与小数保持原样", async () => {
+    const 原文 = "1月1日1点，金额1元、1角、1分，编号1号，10次、11次、21次、1.5次，都不能改。"
+    const 结果 = await proofread({ text: 原文, call: async () => '{"edits":[]}' })
+    expect(结果).toEqual({ text: 原文, corrected: false })
+  })
+
+  test("模型已有编辑与确定性兜底叠加，二者都落地", async () => {
+    const 结果 = await proofread({
+      text: "肌肤问题上更进1步。",
+      call: async () => '{"edits":[{"old":"肌肤","new":"几乎"}]}',
+    })
+    expect(结果).toEqual({ text: "几乎问题上更进一步。", corrected: true })
+  })
+
+  test("模型返回无效内容时仍 fail-open，不在失败路径改字", async () => {
+    const 原文 = "更进1步。"
+    const 结果 = await proofread({ text: 原文, call: async () => "这句话我改好了：更进一步。" })
+    expect(结果).toEqual({ text: 原文, corrected: false })
+  })
+
+  test("模型已自行改为汉字一时幂等", async () => {
+    const 结果 = await proofread({
+      text: "更进1步。",
+      call: async () => '{"edits":[{"old":"1步","new":"一步"}]}',
+    })
+    expect(结果).toEqual({ text: "更进一步。", corrected: true })
   })
 })
