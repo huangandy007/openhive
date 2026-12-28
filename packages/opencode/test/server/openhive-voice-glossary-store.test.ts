@@ -390,6 +390,26 @@ describe("032-voice-glossary T004 · 共享词表 resolver", () => {
       expect(假.查询).toHaveLength(0)
     })
 
+    test("[FR-019] 无项目目录（project.id 为空串）⇒ fail-open 空词表且不判成员/不读 DB", async () => {
+      const 假 = 假pg(() => [{ term: 全局词1 }])
+      let 判定次数 = 0
+      const 判定: 角色判定 = () => {
+        判定次数++
+        return Effect.succeed("owner")
+      }
+
+      const result = await 读取(请求(encodeURIComponent("/沙箱/无项目")), 属主, {
+        pg: 假.pg,
+        database: 不可访问的每用户库,
+        store: Option.some(假实例库({ 项目: "" })),
+        判角色: 判定,
+      })
+
+      expect(result).toEqual({ project: [], global: [] })
+      expect(判定次数).toBe(0)
+      expect(假.查询).toHaveLength(0)
+    })
+
     test("[FR-007] 词条原文不写入日志（成功读取与 DB 抛错均不出现）", async () => {
       const 敏感词甲 = "敏感词甲"
       const 敏感词乙 = "敏感词乙"

@@ -623,6 +623,47 @@ async function 在环境词表(值: string | undefined, 跑: () => Promise<void>
   }
 }
 
+function 捕获控制台() {
+  const 原 = {
+    log: console.log,
+    warn: console.warn,
+    error: console.error,
+    info: console.info,
+    debug: console.debug,
+  }
+  const 日志: string[] = []
+  const 记 = (...args: unknown[]) => {
+    日志.push(
+      args
+        .map((arg) => {
+          if (typeof arg === "string") return arg
+          if (arg instanceof Error) return `${arg.name}: ${arg.message}`
+          try {
+            return JSON.stringify(arg) ?? String(arg)
+          } catch {
+            return String(arg)
+          }
+        })
+        .join(" "),
+    )
+  }
+  console.log = 记
+  console.warn = 记
+  console.error = 记
+  console.info = 记
+  console.debug = 记
+  return {
+    日志,
+    恢复: () => {
+      console.log = 原.log
+      console.warn = 原.warn
+      console.error = 原.error
+      console.info = 原.info
+      console.debug = 原.debug
+    },
+  }
+}
+
 const 成功块 = {
   kind: "qa",
   sourceTurnIds: ["t1", "t2"],
@@ -843,6 +884,32 @@ describe("整理出口：自动使用数据库词表（032 T014）", () => {
     const handler = 应用(记录, { 读取词表 })
     expect((await 回包(handler, { ...合法体(), mode: "meeting" })).status).toBe(400)
     expect(调用).toBe(0)
+  })
+
+  test("[FR-007][FR-021] 整理词表（数据库/请求/环境）原文不写入日志", async () => {
+    const [项目词, 全局词, 请求词, 环境词] = ["整理项目敏感甲", "整理全局敏感乙", "整理请求敏感丙", "整理环境敏感丁"]
+    const 记录 = 新记录()
+    const { 提示词, 生成 } = 捕获整理生成()
+    const handler = 应用(记录, {
+      成功: true,
+      生成,
+      读取词表: { read: () => Effect.succeed({ project: [项目词], global: [全局词] }) },
+    })
+
+    const 探针 = 捕获控制台()
+    try {
+      await 在环境词表(环境词, async () => {
+        const { status, body } = await 回包(handler, 合法体({ glossary: [请求词] }))
+        expect(status).toBe(200)
+        expect(body).toEqual({ status: "ok", blocks: [成功块] })
+      })
+    } finally {
+      探针.恢复()
+    }
+
+    const 敏感词 = [项目词, 全局词, 请求词, 环境词]
+    expect(提示词表(提示词[0])).toEqual(敏感词)
+    expect(探针.日志.filter((行) => 敏感词.some((词) => 行.includes(词)))).toEqual([])
   })
 })
 

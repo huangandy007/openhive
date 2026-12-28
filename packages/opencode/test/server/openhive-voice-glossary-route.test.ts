@@ -1577,6 +1577,14 @@ describe("[FR-006][FR-008][FR-014][FR-015][FR-016][FR-021] 032 T011 全局词表
         expect(项目.global).toEqual([])
         expect(项目.effective).toEqual([])
         expect(项目.effective).not.toContain("环境独有词")
+        const 项目行 = rowsOf(
+          yield* Effect.promise(() =>
+            pg!.db.execute(
+              sql`select count(*)::int as n from auth.voice_glossary where scope = 'project' and project_id = ${项目空}`,
+            ),
+          ),
+        )
+        expect(Number(项目行[0]?.n ?? 0)).toBe(0)
       } finally {
         if (原env === undefined) delete process.env.OPENHIVE_VOICE_GLOSSARY
         else process.env.OPENHIVE_VOICE_GLOSSARY = 原env

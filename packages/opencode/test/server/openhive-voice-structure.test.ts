@@ -585,6 +585,47 @@ async function 在环境词表(值: string | undefined, 跑: () => Promise<void>
   }
 }
 
+function 捕获控制台() {
+  const 原 = {
+    log: console.log,
+    warn: console.warn,
+    error: console.error,
+    info: console.info,
+    debug: console.debug,
+  }
+  const 日志: string[] = []
+  const 记 = (...args: unknown[]) => {
+    日志.push(
+      args
+        .map((arg) => {
+          if (typeof arg === "string") return arg
+          if (arg instanceof Error) return `${arg.name}: ${arg.message}`
+          try {
+            return JSON.stringify(arg) ?? String(arg)
+          } catch {
+            return String(arg)
+          }
+        })
+        .join(" "),
+    )
+  }
+  console.log = 记
+  console.warn = 记
+  console.error = 记
+  console.info = 记
+  console.debug = 记
+  return {
+    日志,
+    恢复: () => {
+      console.log = 原.log
+      console.warn = 原.warn
+      console.error = 原.error
+      console.info = 原.info
+      console.debug = 原.debug
+    },
+  }
+}
+
 describe("段落出口：自动使用数据库词表（032 T014）", () => {
   test("[FR-017][FR-021][FR-022] 合并顺序为项目→全局→请求→环境并去重；读取器收到登录用户与请求", async () => {
     const { 提示词, 生成 } = 捕获段落生成()
@@ -763,6 +804,30 @@ describe("段落出口：自动使用数据库词表（032 T014）", () => {
     ).handler
     expect((await 回包(无身份handler, 合法体(原句))).status).toBe(401)
     expect(调用).toBe(0)
+  })
+
+  test("[FR-007][FR-021] 段落词表（数据库/请求/环境）原文不写入日志", async () => {
+    const [项目词, 全局词, 请求词, 环境词] = ["段落项目敏感甲", "段落全局敏感乙", "段落请求敏感丙", "段落环境敏感丁"]
+    const { 提示词, 生成 } = 捕获段落生成()
+    const handler = 词表应用({
+      生成,
+      读取词表: { read: () => Effect.succeed({ project: [项目词], global: [全局词] }) },
+    })
+
+    const 探针 = 捕获控制台()
+    try {
+      await 在环境词表(环境词, async () => {
+        const { status, body } = await 回包(handler, { ...合法体(原句), glossary: [请求词] })
+        expect(status).toBe(200)
+        expect(body).toEqual({ status: "unchanged", text: 原句 })
+      })
+    } finally {
+      探针.恢复()
+    }
+
+    const 敏感词 = [项目词, 全局词, 请求词, 环境词]
+    expect(提示词表(提示词[0])).toEqual(敏感词)
+    expect(探针.日志.filter((行) => 敏感词.some((词) => 行.includes(词)))).toEqual([])
   })
 })
 

@@ -38,10 +38,7 @@ backends:
       # Optional bias terms for SeACo-Paraformer (`paraformer-zh`): names,
       # places, case jargon. One term per item, no spaces inside a term.
       # Leave empty to disable. Restart the server after editing.
-      hotwords:
-        - 欧文分校
-        - 格洛丽亚
-        - 化合物筛选
+      hotwords: []
 
 models:
   paraformer-zh-streaming: funasr
