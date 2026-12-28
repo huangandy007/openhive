@@ -1,5 +1,5 @@
 /**
- * 032-voice-glossary · 语音专有名词表 HTTP 出口（T006；后续 T007/T011 在此扩展）。
+ * 032-voice-glossary · 语音专有名词表 HTTP 出口（T006 读取快照；T007 项目保存；T011 全局待扩展）。
  *
  * 契约见 `docs/superpowers/specs/032-voice-glossary/contracts/glossary-http.md`。
  * 本文件只做「身份 → 项目权限门 → 读库 → 组快照」：
@@ -13,11 +13,20 @@
 
 export * as OpenhiveVoiceGlossary from "./voice-glossary"
 
-import { VOICE_GLOSSARY_LIMITS, listGlobalVoiceGlossary, listVoiceGlossary } from "@opencode-ai/auth/voice-glossary"
+import {
+  VOICE_GLOSSARY_LIMITS,
+  listGlobalVoiceGlossary,
+  listVoiceGlossary,
+  normalizeVoiceGlossaryTerms,
+  replaceVoiceGlossaryTerms,
+} from "@opencode-ai/auth/voice-glossary"
+import { pgErrorCode } from "@opencode-ai/auth/pg-errors"
+import { nowSeconds } from "@opencode-ai/auth/time"
 import { Database } from "@opencode-ai/core/database/database"
 import { User } from "@opencode-ai/core/user"
 import { Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
+import { inTransaction } from "./case-store"
 import { 过门, type Deps } from "./case-ui-routes"
 import { OpenhivePg } from "./pg"
 import { 成员角色 } from "./project-actor"
@@ -62,6 +71,7 @@ export const routes = HttpRouter.use((router) =>
     const database = yield* Database.Service
     const deps: Deps = { pg: openhivePg.pg, database }
     yield* router.add("GET", PATH.projectGlossary, (request) => handleProjectGlossary(request, deps))
+    yield* router.add("PUT", PATH.projectWrite, (request) => handleProjectWrite(request, deps))
   }),
 )
 
@@ -79,6 +89,26 @@ function unauthorized() {
 }
 
 const 身份 = Effect.serviceOption(User.Service)
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/** 体不是 JSON 对象 ⇒ `undefined`（同 `case-ui-routes.ts` 的 `读体`；私有小工具各留一份）。 */
+function 读体(request: HttpServerRequest.HttpServerRequest) {
+  return request.json.pipe(
+    Effect.match({ onFailure: () => undefined, onSuccess: (value: unknown) => (isRecord(value) ? value : undefined) }),
+  )
+}
+
+/**
+ * 事务/约束类 SQLSTATE 映射 409 `constraint_conflict`：
+ * 23xxx 完整性约束（唯一/外键/CHECK/NOT NULL）、40001 序列化失败、40P01 死锁、55P03 锁不可用。
+ */
+function 是约束冲突(sqlState: string | undefined): boolean {
+  if (sqlState === undefined) return false
+  return sqlState.startsWith("23") || sqlState === "40001" || sqlState === "40P01" || sqlState === "55P03"
+}
 
 /** 由两层词条与角色/管理员标记组装严格 `GlossarySnapshot`（不添加未约定字段）。 */
 function 建项目快照(input: {
@@ -151,6 +181,119 @@ function handleProjectGlossary(request: HttpServerRequest.HttpServerRequest, dep
       Effect.sync(() => {
         console.warn("[openhive-voice-glossary] 读取项目词表失败", { operation: "get_snapshot" })
         return fail(500, "读取专有名词表失败", "internal_error")
+      }),
+    ),
+  )
+}
+
+type 保存项目词表结果 =
+  | { readonly ok: true; readonly project: string[]; readonly global: string[] }
+  | { readonly ok: false; readonly conflict: boolean; readonly sqlState: string | undefined }
+
+/**
+ * `PUT /openhive/voice/glossary/project`：整表替换项目词表（T007）。
+ *
+ * 次序（`contracts/glossary-http.md` §3.2，`#004-09`）：身份 401 → 读体/形状 400 →
+ * `过门(...,{要属主:true})` 400/403（**先于**词条规范化）→ T002 normalize（400/409）→
+ * `inTransaction` + T003 原子替换（409 约束冲突 / 500 内部错误，失败整事务回滚）→ 读最新快照。
+ * 错误与日志不带词条原文/SQL（FR-007）。
+ */
+function handleProjectWrite(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const 用户 = yield* 身份
+    if (Option.isNone(用户)) return unauthorized()
+
+    const body = yield* 读体(request)
+    if (body === undefined) return fail(400, "请求体不是 JSON 对象", "bad_request")
+    const projectId = body["projectId"]
+    if (typeof projectId !== "string") return fail(400, "projectId 必填", "bad_request")
+    const terms = body["terms"]
+    if (!Array.isArray(terms) || !terms.every((项: unknown) => typeof 项 === "string")) {
+      return fail(400, "terms 必须是字符串数组", "bad_request")
+    }
+
+    const 门 = yield* 过门(deps, projectId, {
+      已知身份: 用户.value,
+      要属主: true,
+      属主拒绝文案: "只有项目属主能维护专有名词表",
+    })
+    if (HttpServerResponse.isHttpServerResponse(门)) return 门
+
+    // 显式传项目上限（不依赖 normalize 默认的 effective 上限）。
+    const 规范化 = normalizeVoiceGlossaryTerms(terms, VOICE_GLOSSARY_LIMITS.project)
+    if (!规范化.ok) {
+      if (规范化.code === "invalid_term") {
+        return HttpServerResponse.jsonUnsafe(
+          {
+            error: "词条不合法",
+            code: "invalid_term",
+            ...(规范化.index === undefined ? {} : { index: 规范化.index }),
+          },
+          { status: 400 },
+        )
+      }
+      if (规范化.code === "too_many_terms") {
+        return fail(409, `项目专有名词表最多 ${VOICE_GLOSSARY_LIMITS.project} 条`, "too_many_terms")
+      }
+      return fail(400, "词条列表格式非法", "bad_request")
+    }
+
+    const pid = projectId
+    const 结果 = yield* Effect.promise(async (): Promise<保存项目词表结果> => {
+      try {
+        await inTransaction(deps.pg(), (tx) =>
+          replaceVoiceGlossaryTerms(tx, {
+            scope: "project",
+            projectId: pid,
+            terms: 规范化.terms,
+            userId: 门.user.id,
+            now: nowSeconds(),
+          }),
+        )
+      } catch (错误) {
+        const sqlState = pgErrorCode(错误)
+        return { ok: false, conflict: 是约束冲突(sqlState), sqlState }
+      }
+      const [project, global] = await Promise.all([
+        listVoiceGlossary(deps.pg(), pid),
+        listGlobalVoiceGlossary(deps.pg()),
+      ])
+      return { ok: true, project, global }
+    })
+
+    if (!结果.ok) {
+      if (结果.conflict) {
+        console.warn("[openhive-voice-glossary] 保存项目词表冲突", {
+          operation: "put_project_glossary",
+          projectId: pid,
+          sqlState: 结果.sqlState,
+        })
+        return fail(409, "词表保存冲突，请重新读取后重试", "constraint_conflict")
+      }
+      console.warn("[openhive-voice-glossary] 保存项目词表失败", {
+        operation: "put_project_glossary",
+        projectId: pid,
+        sqlState: 结果.sqlState,
+      })
+      return fail(500, "保存专有名词表失败", "internal_error")
+    }
+
+    return ok(
+      建项目快照({
+        projectId: pid,
+        project: 结果.project,
+        global: 结果.global,
+        // `过门` 的 `要属主: true` 分支只在 role === "owner" 时放行（含老项目属主 fallback）。
+        role: "owner",
+        isAdmin: 门.user.isAdmin,
+      }),
+    )
+  }).pipe(
+    // 过门/读回等未预期异常 ⇒ 统一 500 `internal_error`，日志只记 operation。
+    Effect.catchCause(() =>
+      Effect.sync(() => {
+        console.warn("[openhive-voice-glossary] 保存项目词表失败", { operation: "put_project_glossary" })
+        return fail(500, "保存专有名词表失败", "internal_error")
       }),
     ),
   )

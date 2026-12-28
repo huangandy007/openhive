@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { sql } from "drizzle-orm"
 import { ConfigProvider, Effect, Layer } from "effect"
 import { HttpRouter } from "effect/unstable/http"
-import { migrate } from "@opencode-ai/auth/migrate"
+import { migrate, rowsOf } from "@opencode-ai/auth/migrate"
 import { DEFAULT_PASSWORD_ENV } from "@opencode-ai/auth/policy"
 import { DEPLOYED_DEFAULT_PASSWORD, restorePoint, startProductionDb } from "@opencode-ai/auth/test-support"
 import { signToken, type TokenSubject } from "@opencode-ai/auth/token"
@@ -45,6 +45,8 @@ const 管理员: TokenSubject = { id: "u-gl-route-admin", policeNo: "980004", na
 const 项目甲 = "p-gl-route-a"
 const 项目乙 = "p-gl-route-b"
 const 项目空 = "p-gl-route-empty"
+const 项目写 = "p-gl-route-write"
+const 项目写二 = "p-gl-route-write-b"
 
 const 全局词甲 = "全局词甲"
 const 全局词乙 = "全局词乙"
@@ -56,6 +58,7 @@ const 上限 = { global: 100, project: 200, effective: 200, termMin: 2, termMax:
 /** 客户端契约：字面量路径，不 import 生产常量（`#003-05`）。 */
 const 词表URL = (projectId: string) => `/openhive/voice/glossary?projectId=${encodeURIComponent(projectId)}`
 const 词表无参 = "/openhive/voice/glossary"
+const 词表写URL = "/openhive/voice/glossary/project"
 
 const 沙箱根 = mkdtempSync(join(tmpdir(), "openhive-voice-glossary-route-ws-"))
 const 数据根 = mkdtempSync(join(tmpdir(), "openhive-voice-glossary-route-data-"))
@@ -112,7 +115,11 @@ beforeAll(async () => {
       (${项目甲}, ${成员.id}, 'member', 0),
       (${项目甲}, ${管理员.id}, 'member', 0),
       (${项目乙}, ${成员.id}, 'owner', 0),
-      (${项目空}, ${属主.id}, 'owner', 0)
+      (${项目空}, ${属主.id}, 'owner', 0),
+      (${项目写}, ${属主.id}, 'owner', 0),
+      (${项目写}, ${成员.id}, 'member', 0),
+      (${项目写}, ${管理员.id}, 'member', 0),
+      (${项目写二}, ${属主.id}, 'owner', 0)
   `)
   await 种全局(pg.db)
   // 项目甲：故意乱序插入并把同秒词条放在一起，钉 `time_created ASC, term ASC` 稳定排序；
@@ -183,6 +190,70 @@ interface GlossarySnapshot {
 const 甲项目有序 = ["aaa", "bbb", 全局词乙, 甲项目词]
 const 全局有序 = [全局词甲, 全局词乙]
 const 甲生效有序 = ["aaa", "bbb", 全局词乙, 甲项目词, 全局词甲]
+
+/** T007 写口请求：Cookie 身份 + JSON 体；`关门` 时用无门 app 让未登录请求进入 handler。 */
+function 发保存(
+  subject: TokenSubject | null,
+  body: unknown,
+  options: { readonly 关门?: boolean; readonly 原文?: string } = {},
+) {
+  return Effect.gen(function* () {
+    const headers = new Headers({ "content-type": "application/json" })
+    if (subject) headers.set("Cookie", `${UserIdentity.COOKIE_NAME}=${yield* token(subject)}`)
+    const app = options.关门 === true ? 无门App : openApp
+    return yield* app(词表写URL, {
+      method: "PUT",
+      headers,
+      body: options.原文 !== undefined ? options.原文 : JSON.stringify(body),
+    })
+  })
+}
+
+const 清空词表 = (projectId: string) =>
+  Effect.promise(() =>
+    pg!.db.execute(sql`delete from auth.voice_glossary where scope = 'project' and project_id = ${projectId}`),
+  )
+
+const 读快照 = (subject: TokenSubject, projectId: string) =>
+  Effect.gen(function* () {
+    const 响应 = yield* 发(subject, 词表URL(projectId))
+    expect(响应.status).toBe(200)
+    return yield* 读回<GlossarySnapshot>(响应)
+  })
+
+const 造超限词条 = (count: number) =>
+  Array.from({ length: count }, (_, index) => `词条${String(index).padStart(3, "0")}`)
+
+const 装写失败触发器 = () =>
+  Effect.promise(async () => {
+    await pg!.db.execute(sql.raw(`
+      create or replace function openhive_test_glossary_write_fail() returns trigger language plpgsql as $fn$
+      begin
+        if new.scope = 'project' and new.project_id = '${项目写}' then
+          if new.term = 'conflict-new' then
+            raise exception 'simulated unique violation' using errcode = '23505';
+          end if;
+          if new.term = 'internal-new' then
+            raise exception 'simulated internal failure';
+          end if;
+        end if;
+        return new;
+      end
+      $fn$
+    `))
+    await pg!.db.execute(sql`drop trigger if exists openhive_test_glossary_write_fail on auth.voice_glossary`)
+    await pg!.db.execute(sql.raw(`
+      create trigger openhive_test_glossary_write_fail
+        before insert on auth.voice_glossary
+        for each row execute function openhive_test_glossary_write_fail()
+    `))
+  })
+
+const 拆写失败触发器 = () =>
+  Effect.promise(async () => {
+    await pg!.db.execute(sql`drop trigger if exists openhive_test_glossary_write_fail on auth.voice_glossary`)
+    await pg!.db.execute(sql`drop function if exists openhive_test_glossary_write_fail()`)
+  })
 
 describe("[FR-006][FR-012][FR-013][FR-015][FR-016] 032 T006 项目词表读取快照出口", () => {
   it("[FR-006][FR-015][FR-016] 未登录 ⇒ 401 JSON unauthorized（身份先于门与 projectId 校验）", () =>
@@ -433,6 +504,461 @@ describe("[FR-006][FR-012][FR-013][FR-015][FR-016] 032 T006 项目词表读取�
       expect(文本).not.toContain(甲项目词)
       expect(文本.toLowerCase()).not.toContain("select")
       expect(文本.toLowerCase()).not.toContain("voice_glossary")
+    }),
+  )
+})
+
+describe("[FR-004][FR-006][FR-007][FR-010][FR-011][FR-012][FR-016] 032 T007 项目词表保存接口", () => {
+  it("[FR-004][FR-006][FR-010][FR-011][FR-016] 属主批量保存：trim/去重/整表替换并返回最新 GlossarySnapshot", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const 响应 = yield* 发保存(属主, {
+        projectId: 项目写,
+        terms: [" 循证行动 ", "无淡季", "循证行动", "", "   ", "帕克兰"],
+      })
+      expect(响应.status).toBe(200)
+      expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+      const 体 = yield* 读回<GlossarySnapshot>(响应)
+      const 期望: GlossarySnapshot = {
+        projectId: 项目写,
+        project: ["帕克兰", "循证行动", "无淡季"],
+        global: 全局有序,
+        effective: ["帕克兰", "循证行动", "无淡季", ...全局有序],
+        limits: 上限,
+        counts: { project: 3, global: 2, effective: 5 },
+        canManageProject: true,
+        canManageGlobal: false,
+      }
+      expect(体).toEqual(期望)
+      expect(Object.keys(体).sort()).toEqual([
+        "canManageGlobal",
+        "canManageProject",
+        "counts",
+        "effective",
+        "global",
+        "limits",
+        "project",
+        "projectId",
+      ])
+      // 读回同形状：保存后的最新值立即可见，不残留未提交状态。
+      expect(yield* 读快照(属主, 项目写)).toEqual(期望)
+    }),
+  )
+
+  it("[FR-004][FR-010][FR-011] 两次顺序保存以最后提交为准且无半截写入", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const 第一次 = yield* 发保存(属主, { projectId: 项目写, terms: ["旧词一", "保留词"] })
+      expect(第一次.status).toBe(200)
+      expect((yield* 读回<GlossarySnapshot>(第一次)).project).toEqual(["保留词", "旧词一"])
+
+      const 第二次 = yield* 发保存(属主, { projectId: 项目写, terms: ["保留词", "新词甲"] })
+      expect(第二次.status).toBe(200)
+      const 体 = yield* 读回<GlossarySnapshot>(第二次)
+      expect(体).toEqual({
+        projectId: 项目写,
+        project: ["保留词", "新词甲"],
+        global: 全局有序,
+        effective: ["保留词", "新词甲", ...全局有序],
+        limits: 上限,
+        counts: { project: 2, global: 2, effective: 4 },
+        canManageProject: true,
+        canManageGlobal: false,
+      })
+      expect(体.project).not.toContain("旧词一")
+      // 后一次 GET 读到的是最后一次提交，不是第一次的旧值。
+      expect(yield* 读快照(属主, 项目写)).toEqual(体)
+    }),
+  )
+
+  it("[FR-004][FR-007][FR-010][FR-016] 非法词条 ⇒ 400 invalid_term 带 index、不回显原文、原词表不变", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const 基线 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一", "基线词二"] })
+      expect(基线.status).toBe(200)
+
+      const 响应 = yield* 发保存(属主, {
+        projectId: 项目写,
+        terms: [" 合法词条 ", "重复合法词条", "有无 空格"],
+      })
+      expect(响应.status).toBe(400)
+      expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+      const 体 = yield* 读回<{ error: string; code: string; index?: number }>(响应)
+      expect(体).toEqual({ error: "词条不合法", code: "invalid_term", index: 2 })
+      const 响应文本 = JSON.stringify(体)
+      expect(响应文本).not.toContain("有无 空格")
+      expect(响应文本).not.toContain("合法词条")
+      expect(响应文本).not.toContain("基线词")
+      expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一", "基线词二"])
+
+      const 各类非法: readonly { readonly term: string; readonly 原文?: string }[] = [
+        { term: "a" },
+        { term: "超".repeat(31), 原文: "超超" },
+        { term: "含,逗号", 原文: "含,逗号" },
+        { term: "含、顿号", 原文: "含、顿号" },
+        { term: "含\n换行", 原文: "含\n换行" },
+        { term: "含\t制表", 原文: "含\t制表" },
+        { term: "含　全角", 原文: "含　全角" },
+      ]
+      for (const 项 of 各类非法) {
+        const 非法响应 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一", 项.term] })
+        expect(非法响应.status).toBe(400)
+        const 非法体 = yield* 读回<{ error: string; code: string; index?: number }>(非法响应)
+        expect(非法体).toEqual({ error: "词条不合法", code: "invalid_term", index: 1 })
+        const 文本 = JSON.stringify(非法体)
+        expect(文本).not.toContain("基线词")
+        if (项.原文 !== undefined) expect(文本).not.toContain(项.原文)
+      }
+      // 任一非法项被拒后原词表仍完整（整次拒绝，无部分写入）。
+      const 终态 = yield* 读快照(属主, 项目写)
+      expect(终态.project).toEqual(["基线词一", "基线词二"])
+      expect(终态.counts.project).toBe(2)
+    }),
+  )
+
+  it("[FR-004][FR-011][FR-016] 超过 200 条 ⇒ 409 too_many_terms 整次拒绝，原词表不变", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const 基线 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一"] })
+      expect(基线.status).toBe(200)
+
+      const 超限 = yield* 发保存(属主, { projectId: 项目写, terms: 造超限词条(201) })
+      expect(超限.status).toBe(409)
+      expect(超限.headers.get("content-type") ?? "").toContain("application/json")
+      const 超限体 = yield* 读回<{ error: string; code: string }>(超限)
+      expect(超限体).toEqual({ error: "项目专有名词表最多 200 条", code: "too_many_terms" })
+      const 超限文本 = JSON.stringify(超限体)
+      expect(超限文本).not.toContain("词条000")
+      expect(超限文本).not.toContain("基线词")
+      expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一"])
+
+      // 边界对照：恰好 200 条可保存（上限不是 off-by-one）。
+      const 两项百 = yield* 发保存(属主, { projectId: 项目写, terms: 造超限词条(200) })
+      expect(两项百.status).toBe(200)
+      const 体 = yield* 读回<GlossarySnapshot>(两项百)
+      expect(体.project).toHaveLength(200)
+      expect(new Set(体.project).size).toBe(200)
+      expect(体.counts).toEqual({ project: 200, global: 2, effective: 200 })
+      expect(体.effective).toEqual(体.project)
+    }),
+  )
+
+  it("[FR-006][FR-012][FR-016] 非属主（成员/非成员/平台管理员非 owner）⇒ 403 forbidden 且不改词表", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const 基线 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一"] })
+      expect(基线.status).toBe(200)
+
+      const 拒绝矩阵 = [
+        { subject: 成员, projectId: 项目写, error: "只有项目属主能维护专有名词表" },
+        { subject: 管理员, projectId: 项目写, error: "只有项目属主能维护专有名词表" },
+        { subject: 非成员, projectId: 项目写, error: "不是该项目成员" },
+        // 平台管理员在项目乙连成员都不是：同样 403，不自动获得项目词表写权。
+        { subject: 管理员, projectId: 项目乙, error: "不是该项目成员" },
+      ] as const
+      for (const 项 of 拒绝矩阵) {
+        const 响应 = yield* 发保存(项.subject, { projectId: 项.projectId, terms: ["越权词条"] })
+        expect(响应.status).toBe(403)
+        expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+        const 体 = yield* 读回<{ error: string; code: string }>(响应)
+        expect(体).toEqual({ error: 项.error, code: "forbidden" })
+        const 文本 = JSON.stringify(体)
+        expect(文本).not.toContain("越权词条")
+        expect(文本).not.toContain("基线词")
+      }
+      expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一"])
+      expect((yield* 读快照(成员, 项目乙)).project).toEqual([乙项目词])
+    }),
+  )
+
+  it("[FR-006][FR-016] 权限判定先于规范化：非属主提交非法/超限词条仍为 403", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const 基线 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一"] })
+      expect(基线.status).toBe(200)
+
+      const 成员非法 = yield* 发保存(成员, { projectId: 项目写, terms: ["有 空格"] })
+      expect(成员非法.status).toBe(403)
+      const 成员体 = yield* 读回<{ error: string; code: string }>(成员非法)
+      expect(成员体).toEqual({ error: "只有项目属主能维护专有名词表", code: "forbidden" })
+      expect(JSON.stringify(成员体)).not.toContain("有 空格")
+
+      const 非成员非法 = yield* 发保存(非成员, { projectId: 项目写, terms: ["有 空格"] })
+      expect(非成员非法.status).toBe(403)
+      expect((yield* 读回<{ code: string }>(非成员非法)).code).toBe("forbidden")
+
+      const 管理员超限 = yield* 发保存(管理员, { projectId: 项目写, terms: 造超限词条(201) })
+      expect(管理员超限.status).toBe(403)
+      const 管理员体 = yield* 读回<{ error: string; code: string }>(管理员超限)
+      expect(管理员体).toEqual({ error: "只有项目属主能维护专有名词表", code: "forbidden" })
+      expect(JSON.stringify(管理员体)).not.toContain("词条000")
+
+      expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一"])
+    }),
+  )
+
+  it("[FR-004][FR-011][FR-016] 空词表保存清空项目词条，全局继承仍生效", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const 有词 = yield* 发保存(属主, { projectId: 项目写, terms: ["待清空词一", "  ", ""] })
+      expect(有词.status).toBe(200)
+      const 有词体 = yield* 读回<GlossarySnapshot>(有词)
+      expect(有词体.project).toEqual(["待清空词一"])
+      expect(有词体.counts).toEqual({ project: 1, global: 2, effective: 3 })
+      expect(有词体.effective).toEqual(["待清空词一", ...全局有序])
+
+      const 清空 = yield* 发保存(属主, { projectId: 项目写, terms: [] })
+      expect(清空.status).toBe(200)
+      const 清空体 = yield* 读回<GlossarySnapshot>(清空)
+      expect(清空体).toEqual({
+        projectId: 项目写,
+        project: [],
+        global: 全局有序,
+        effective: 全局有序,
+        limits: 上限,
+        counts: { project: 0, global: 2, effective: 2 },
+        canManageProject: true,
+        canManageGlobal: false,
+      })
+      expect(yield* 读快照(属主, 项目写)).toEqual(清空体)
+      const 行列表 = rowsOf(
+        yield* Effect.promise(() =>
+          pg!.db.execute(sql`
+            select count(*)::int as n
+            from auth.voice_glossary
+            where scope = 'project' and project_id = ${项目写}
+          `),
+        ),
+      )
+      expect(Number(行列表[0]?.n ?? 0)).toBe(0)
+    }),
+  )
+
+  it("[FR-011][FR-012] 项目隔离：保存只影响目标项目，互不串词", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      yield* 清空词表(项目写二)
+
+      const 一 = yield* 发保存(属主, { projectId: 项目写, terms: ["写项独有词甲"] })
+      expect(一.status).toBe(200)
+      expect((yield* 读回<GlossarySnapshot>(一)).project).toEqual(["写项独有词甲"])
+
+      const 写二空 = yield* 读快照(属主, 项目写二)
+      expect(写二空.project).toEqual([])
+      expect(写二空.effective).toEqual(全局有序)
+      expect(写二空.project).not.toContain("写项独有词甲")
+
+      const 二 = yield* 发保存(属主, { projectId: 项目写二, terms: ["写二独有词乙"] })
+      expect(二.status).toBe(200)
+      expect((yield* 读回<GlossarySnapshot>(二)).project).toEqual(["写二独有词乙"])
+
+      const 写一 = yield* 读快照(属主, 项目写)
+      expect(写一.project).toEqual(["写项独有词甲"])
+      expect(写一.project).not.toContain("写二独有词乙")
+      expect(写一.effective).not.toContain("写二独有词乙")
+
+      // 既有项目甲/乙种子不受写口影响。
+      const 甲 = yield* 读快照(属主, 项目甲)
+      expect(甲.project).toEqual(甲项目有序)
+      expect(甲.project).not.toContain("写项独有词甲")
+      expect(甲.project).not.toContain("写二独有词乙")
+      expect((yield* 读快照(成员, 项目乙)).project).toEqual([乙项目词])
+    }),
+  )
+
+  it("[FR-004][FR-007][FR-011][FR-016] DB 约束/内部错误 ⇒ 409/500、事务回滚原词表不变、日志只记元数据", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const 基线 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一", "基线词二"] })
+      expect(基线.status).toBe(200)
+
+      const 原 = {
+        log: console.log,
+        warn: console.warn,
+        error: console.error,
+        info: console.info,
+        debug: console.debug,
+      }
+      const 日志: string[] = []
+      const 记 = (...args: unknown[]) => {
+        日志.push(
+          args
+            .map((arg) => {
+              if (typeof arg === "string") return arg
+              if (arg instanceof Error) return `${arg.name}: ${arg.message}`
+              try {
+                return JSON.stringify(arg) ?? String(arg)
+              } catch {
+                return String(arg)
+              }
+            })
+            .join(" "),
+        )
+      }
+      console.log = 记
+      console.warn = 记
+      console.error = 记
+      console.info = 记
+      console.debug = 记
+      try {
+        yield* 装写失败触发器()
+
+        // 23505 约束冲突：删除旧行/更新保留行之后才在 INSERT 触发 ⇒ 必须整事务回滚。
+        const 冲突响应 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一", "conflict-new"] })
+        expect(冲突响应.status).toBe(409)
+        const 冲突体 = yield* 读回<{ error: string; code: string }>(冲突响应)
+        expect(冲突体.code).toBe("constraint_conflict")
+        expect(Object.keys(冲突体).sort()).toEqual(["code", "error"])
+        const 冲突文本 = JSON.stringify(冲突体)
+        expect(冲突文本).not.toContain("基线词")
+        expect(冲突文本).not.toContain("conflict-new")
+        expect(冲突文本).not.toContain("23505")
+        expect(冲突文本.toLowerCase()).not.toContain("insert")
+        expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一", "基线词二"])
+
+        // 非约束 DB 错误 ⇒ 500 internal_error，同样回滚且不泄露原文/SQL。
+        const 内部响应 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一", "internal-new"] })
+        expect(内部响应.status).toBe(500)
+        const 内部体 = yield* 读回<{ error: string; code: string }>(内部响应)
+        expect(内部体.code).toBe("internal_error")
+        expect(Object.keys(内部体).sort()).toEqual(["code", "error"])
+        const 内部文本 = JSON.stringify(内部体)
+        expect(内部文本).not.toContain("基线词")
+        expect(内部文本).not.toContain("internal-new")
+        expect(内部文本.toLowerCase()).not.toContain("simulated")
+        expect(内部文本.toLowerCase()).not.toContain("insert")
+        expect(内部文本.toLowerCase()).not.toContain("voice_glossary")
+        expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一", "基线词二"])
+      } finally {
+        console.log = 原.log
+        console.warn = 原.warn
+        console.error = 原.error
+        console.info = 原.info
+        console.debug = 原.debug
+      }
+
+      const 全文 = 日志.join("\n").toLowerCase()
+      for (const 敏感 of ["基线词", "conflict-new", "internal-new", "simulated"]) {
+        expect(日志.filter((行) => 行.toLowerCase().includes(敏感))).toEqual([])
+      }
+      for (const 关键字 of ["insert", "delete", "update", "select", "voice_glossary"]) {
+        expect(全文).not.toContain(关键字)
+      }
+    }).pipe(Effect.ensuring(拆写失败触发器())),
+  )
+
+  it("[FR-006][FR-010][FR-016] 未登录 401 JSON，坏体/缺字段/类型错 400 bad_request", () =>
+    Effect.gen(function* () {
+      // 未登录：关门 app 让请求进入 handler，返回统一 JSON 401；坏体也仍是 401（身份最先）。
+      const 未登录 = yield* 发保存(null, { projectId: 项目写, terms: ["合法词条"] }, { 关门: true })
+      expect(未登录.status).toBe(401)
+      expect(未登录.headers.get("content-type") ?? "").toContain("application/json")
+      expect(yield* 读回<{ error: string; code: string }>(未登录)).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
+      const 未登录坏体 = yield* 发保存(null, undefined, { 关门: true, 原文: "{" })
+      expect(未登录坏体.status).toBe(401)
+      expect(yield* 读回<{ error: string; code: string }>(未登录坏体)).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
+      // 开着全局身份门时由中间件先回 401（状态码一致）。
+      expect((yield* 发保存(null, { projectId: 项目写, terms: [] })).status).toBe(401)
+
+      yield* 清空词表(项目写)
+      const 基线 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一"] })
+      expect(基线.status).toBe(200)
+
+      const 坏请求: readonly { readonly body?: unknown; readonly 原文?: string; readonly 标记?: string }[] = [
+        { 原文: "{" },
+        { body: [] },
+        { body: null },
+        { body: "文本" },
+        { body: {} },
+        { body: { terms: ["合法词条"] } },
+        { body: { projectId: 123, terms: [] } },
+        { body: { projectId: 项目写 } },
+        { body: { projectId: 项目写, terms: "合法词条" } },
+        { body: { projectId: 项目写, terms: ["秘密词条", 123] }, 标记: "秘密词条" },
+        { body: { projectId: "", terms: [] } },
+        { body: { projectId: "../x", terms: [] } },
+        { body: { projectId: "a/b", terms: [] } },
+      ]
+      for (const 项 of 坏请求) {
+        const 选项 = 项.原文 !== undefined ? { 原文: 项.原文 } : {}
+        const 响应 = yield* 发保存(属主, 项.body, 选项)
+        expect(响应.status).toBe(400)
+        expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+        const 体 = yield* 读回<{ error: string; code: string }>(响应)
+        expect(体.code).toBe("bad_request")
+        expect(typeof 体.error).toBe("string")
+        if (项.标记 !== undefined) expect(JSON.stringify(体)).not.toContain(项.标记)
+      }
+      expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一"])
+    }),
+  )
+
+  it("[FR-007] 保存成功/非法/超限/越权路径均不把词条原文写入日志", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const 原 = {
+        log: console.log,
+        warn: console.warn,
+        error: console.error,
+        info: console.info,
+        debug: console.debug,
+      }
+      const 日志: string[] = []
+      const 记 = (...args: unknown[]) => {
+        日志.push(
+          args
+            .map((arg) => {
+              if (typeof arg === "string") return arg
+              if (arg instanceof Error) return `${arg.name}: ${arg.message}`
+              try {
+                return JSON.stringify(arg) ?? String(arg)
+              } catch {
+                return String(arg)
+              }
+            })
+            .join(" "),
+        )
+      }
+      console.log = 记
+      console.warn = 记
+      console.error = 记
+      console.info = 记
+      console.debug = 记
+      try {
+        const 成功 = yield* 发保存(属主, { projectId: 项目写, terms: ["日志探测词甲"] })
+        expect(成功.status).toBe(200)
+        expect((yield* 读回<GlossarySnapshot>(成功)).project).toEqual(["日志探测词甲"])
+
+        const 非法 = yield* 发保存(属主, { projectId: 项目写, terms: ["日志探测词甲", "日志探测 词乙"] })
+        expect(非法.status).toBe(400)
+        const 非法文本 = JSON.stringify(yield* 读回<{ error: string; code: string }>(非法))
+        expect(非法文本).not.toContain("日志探测")
+
+        const 超限词 = Array.from({ length: 201 }, (_, index) => `日志超限词${String(index).padStart(3, "0")}`)
+        const 超限 = yield* 发保存(属主, { projectId: 项目写, terms: 超限词 })
+        expect(超限.status).toBe(409)
+        const 超限文本 = JSON.stringify(yield* 读回<{ error: string; code: string }>(超限))
+        expect(超限文本).not.toContain("日志超限")
+
+        const 越权 = yield* 发保存(成员, { projectId: 项目写, terms: ["越权日志词"] })
+        expect(越权.status).toBe(403)
+        expect(JSON.stringify(yield* 读回<{ error: string; code: string }>(越权))).not.toContain("越权日志词")
+
+        expect((yield* 读快照(属主, 项目写)).project).toEqual(["日志探测词甲"])
+      } finally {
+        console.log = 原.log
+        console.warn = 原.warn
+        console.error = 原.error
+        console.info = 原.info
+        console.debug = 原.debug
+      }
+      expect(日志.filter((行) => /日志探测|日志超限|越权日志/.test(行))).toEqual([])
     }),
   )
 })
