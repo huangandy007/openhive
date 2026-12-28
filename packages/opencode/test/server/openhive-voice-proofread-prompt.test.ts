@@ -108,3 +108,13 @@ describe("系统提示：用户 10 条校对规则", () => {
     expect(系统提示).not.toContain("若无法满足唯一性则放弃该处修改")
   })
 })
+
+describe("系统提示：纠错执行要求（2026-12-28 真实转写漏改）", () => {
+  test("必须逐词检查并实际修改明显听写错误，禁止 old/new 相同的无变化 edit 占位", () => {
+    expect(系统提示).toContain("逐词检查")
+    expect(系统提示).toContain("每条 edit 的 new 必须与 old 不同")
+    expect(系统提示).toContain("禁止用无变化 edit 占位")
+    expect(系统提示).toContain("确实无需修改才输出")
+    expect(系统提示.indexOf("逐词检查")).toBeLessThan(系统提示.indexOf("一、断句与标点"))
+  })
+})
