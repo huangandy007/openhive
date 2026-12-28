@@ -1,11 +1,13 @@
-import { Component, createMemo, createSignal, startTransition } from "solid-js"
+import { Component, createMemo, createSignal, Show, startTransition, type ParentProps } from "solid-js"
 import { Dialog } from "@opencode-ai/ui/v2/dialog-v2"
 import { TabsV2 } from "@opencode-ai/ui/v2/tabs-v2"
 import { Icon } from "@opencode-ai/ui/icon"
+import { useAuthSession } from "@/auth/session-context"
 import { useLanguage } from "@/context/language"
 import { usePlatform } from "@/context/platform"
 import { SettingsGeneralV2 } from "./general"
 import { SettingsKeybinds } from "../settings-keybinds"
+import { SettingsGlossaryV2 } from "./glossary"
 import { SettingsProvidersV2 } from "./providers"
 import { SettingsModelsV2 } from "./models"
 import "./settings-v2.css"
@@ -14,6 +16,35 @@ import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { useLayout } from "@/context/layout"
 import { useTabs } from "@/context/tabs"
 import { useServerSync } from "@/context/server-sync"
+import type { GlossaryApi } from "@/voice/glossary-api"
+
+/** 仅平台管理员可见：读会话身份，非管理员（或网关不在）不渲染子树。 */
+const AdminOnly: Component<ParentProps> = (props) => {
+  const auth = useAuthSession()
+  return <Show when={auth?.identity?.isAdmin === true}>{props.children}</Show>
+}
+
+export const SettingsGlossaryTabTrigger: Component = () => {
+  const language = useLanguage()
+  return (
+    <AdminOnly>
+      <TabsV2.Trigger value="glossary">
+        <Icon name="bullet-list" />
+        {language.t("settings.glossary.title")}
+      </TabsV2.Trigger>
+    </AdminOnly>
+  )
+}
+
+export const SettingsGlossaryTabContent: Component<{ api?: GlossaryApi }> = (props) => {
+  return (
+    <AdminOnly>
+      <TabsV2.Content value="glossary" class="settings-v2-panel">
+        <SettingsGlossaryV2 api={props.api} />
+      </TabsV2.Content>
+    </AdminOnly>
+  )
+}
 
 export const DialogSettings: Component<{
   sessionID?: string
@@ -83,6 +114,7 @@ export const DialogSettings: Component<{
                       <Icon name="models" />
                       {language.t("settings.models.title")}
                     </TabsV2.Trigger>
+                    <SettingsGlossaryTabTrigger />
                   </div>
                 </div>
               </div>
@@ -108,6 +140,7 @@ export const DialogSettings: Component<{
         <TabsV2.Content value="models" class="settings-v2-panel">
           <SettingsModelsV2 />
         </TabsV2.Content>
+        <SettingsGlossaryTabContent />
       </TabsV2>
     </Dialog>
   )

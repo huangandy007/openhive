@@ -27,7 +27,8 @@ import { Context, Effect, Layer, Option } from "effect"
 import { HttpRouter } from "effect/unstable/http"
 import { InstanceStore } from "../../src/project/instance-store"
 import { ModelNotFoundError, Provider } from "../../src/provider/provider"
-import { OpenhiveVoiceProofread } from "../../src/server/openhive/voice-proofread"
+import { OpenhiveVoiceProofread, type 生成请求 } from "../../src/server/openhive/voice-proofread"
+import type { 词表读取器 } from "../../src/server/openhive/voice-glossary-store"
 
 /** 客户端契约：**写字面量，不 import 生产常量**（`#003-05`）。 */
 const PROOFREAD = "/openhive/voice/proofread"
@@ -220,5 +221,281 @@ describe("语音校对出口：实例上下文", () => {
     expect(status).toBe(401)
     expect(记录.getModel).toEqual([])
     expect(记录.目录).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 032 T013 · 校对自动使用数据库词表（项目 → 全局 → 请求 → 环境）
+// ---------------------------------------------------------------------------
+
+/** 能解析到语言模型的假 Provider：真正返回的文本由注入的假 `生成` 接缝接管，不触网。 */
+function 成功模型服务(): Provider.Interface {
+  const 未用 = () => Effect.die(new Error("假 Provider：这个方法的调用不在本用例覆盖范围"))
+  const 服务 = {
+    list: 未用,
+    getProvider: 未用,
+    getModel: () => Effect.succeed({}),
+    getLanguage: () => Effect.succeed({}),
+    closest: 未用,
+    getSmallModel: 未用,
+    defaultModel: 未用,
+  }
+  // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 只实现本用例用到的方法；其余是 die 桩。
+  return 服务 as unknown as Provider.Interface
+}
+
+interface 词表应用选项 {
+  readonly 读取词表?: 词表读取器
+  readonly 生成: (请求: 生成请求) => Promise<{ text: string }>
+}
+
+/** 带可注入 `读取词表` 与假 `生成` 的路由（层里只有 Provider / InstanceStore / 身份，没有 DB）。 */
+function 词表应用(选项: 词表应用选项) {
+  const 记录 = 新记录()
+  return HttpRouter.toWebHandler(
+    OpenhiveVoiceProofread.建路由({
+      ...(选项.读取词表 === undefined ? {} : { 读取词表: 选项.读取词表 }),
+      生成: 选项.生成,
+    }).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(Provider.Service, 成功模型服务()),
+          Layer.succeed(InstanceStore.Service, 假实例库(记录)),
+          假身份层,
+        ),
+      ),
+    ),
+    { disableLogger: true },
+  ).handler
+}
+
+function 捕获生成() {
+  const 提示词: string[] = []
+  const 生成 = async (请求: 生成请求) => {
+    提示词.push(请求.prompt)
+    return { text: '{"edits":[]}' }
+  }
+  return { 提示词, 生成 }
+}
+
+function 校对请求(体: Record<string, unknown>, 目录 = "/沙箱/属主/项目") {
+  return new Request(new URL(PROOFREAD, "http://localhost"), {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-opencode-directory": encodeURIComponent(目录),
+    },
+    body: JSON.stringify({ providerID: "deepseek", modelID: "deepseek-flash", ...体 }),
+  })
+}
+
+async function 发校对(
+  handler: Awaited<ReturnType<typeof 词表应用>>,
+  体: Record<string, unknown>,
+) {
+  const response = await handler(校对请求(体), Context.empty())
+  const text = await response.text()
+  return { status: response.status, body: text === "" ? undefined : (JSON.parse(text) as unknown) }
+}
+
+async function 在环境词表(值: string | undefined, 跑: () => Promise<void>) {
+  const 键 = "OPENHIVE_VOICE_GLOSSARY"
+  const 原 = process.env[键]
+  if (值 === undefined) delete process.env[键]
+  else process.env[键] = 值
+  try {
+    await 跑()
+  } finally {
+    if (原 === undefined) delete process.env[键]
+    else process.env[键] = 原
+  }
+}
+
+/** 从捕获的提示词里取出【专名词表】那一行的词条（空表时提示词里没有该块）。 */
+function 提示词表(提示词: string): string[] {
+  const 行 = 提示词.split("\n")
+  const 位置 = 行.findIndex((项) => 项.startsWith("【专名词表"))
+  if (位置 === -1) return []
+  const 词行 = 行[位置 + 1] ?? ""
+  return 词行 === "" ? [] : 词行.split("、")
+}
+
+describe("语音校对出口：自动使用数据库词表（032 T013）", () => {
+  test("[032][FR-017][FR-021] 合并顺序为项目→全局→请求→环境并去重；读取器收到登录用户与请求", async () => {
+    const { 提示词, 生成 } = 捕获生成()
+    const 收到: Array<{ userId: string; 目录: string | undefined }> = []
+    const handler = 词表应用({
+      生成,
+      读取词表: {
+        read: (request, userId) => {
+          收到.push({ userId, 目录: request.headers["x-opencode-directory"] })
+          return Effect.succeed({ project: ["甲项目词", "共享词"], global: ["共享词", "乙全局词"] })
+        },
+      },
+    })
+
+    await 在环境词表("丙请求词，丁环境词", async () => {
+      const { status, body } = await 发校对(handler, { text: 原句, glossary: ["乙全局词", "丙请求词"] })
+      expect(status).toBe(200)
+      expect(body).toEqual({ text: 原句, corrected: false })
+    })
+
+    expect(提示词).toHaveLength(1)
+    expect(提示词表(提示词[0])).toEqual(["甲项目词", "共享词", "乙全局词", "丙请求词", "丁环境词"])
+    expect(收到).toEqual([{ userId: 假用户.id, 目录: encodeURIComponent("/沙箱/属主/项目") }])
+  })
+
+  test("[032][FR-017] 前端不传 glossary 时仍自动用项目词与全局词", async () => {
+    const { 提示词, 生成 } = 捕获生成()
+    const handler = 词表应用({
+      生成,
+      读取词表: {
+        read: () => Effect.succeed({ project: ["项目专名"], global: ["全局专名"] }),
+      },
+    })
+
+    await 在环境词表(undefined, async () => {
+      const { status, body } = await 发校对(handler, { text: 原句 })
+      expect(status).toBe(200)
+      expect(body).toEqual({ text: 原句, corrected: false })
+    })
+
+    expect(提示词表(提示词[0])).toEqual(["项目专名", "全局专名"])
+  })
+
+  test("[032][FR-018] 词表变化后下一次请求立即使用最新词表（无缓存陈旧值）", async () => {
+    const { 提示词, 生成 } = 捕获生成()
+    let 当前 = { project: ["旧项目词"], global: ["旧全局词"] }
+    const handler = 词表应用({
+      生成,
+      读取词表: { read: () => Effect.succeed(当前) },
+    })
+
+    await 在环境词表(undefined, async () => {
+      const 第1次 = await 发校对(handler, { text: 原句 })
+      expect(第1次.status).toBe(200)
+      当前 = { project: ["新项目词"], global: ["新全局词"] }
+      const 第2次 = await 发校对(handler, { text: 原句 })
+      expect(第2次.status).toBe(200)
+    })
+
+    expect(提示词).toHaveLength(2)
+    expect(提示词表(提示词[0])).toEqual(["旧项目词", "旧全局词"])
+    expect(提示词表(提示词[1])).toEqual(["新项目词", "新全局词"])
+  })
+
+  test("[032][FR-017] 项目词优先，合并超过 200 条按上限截断（全局补足）", async () => {
+    const 项目词 = Array.from({ length: 199 }, (_, i) => `项目词${String(i).padStart(3, "0")}`)
+    const 全局词 = ["全局补位词", "全局被截词"]
+    const { 提示词, 生成 } = 捕获生成()
+    const handler = 词表应用({
+      生成,
+      读取词表: { read: () => Effect.succeed({ project: 项目词, global: 全局词 }) },
+    })
+
+    await 在环境词表("环境被截词", async () => {
+      const { status } = await 发校对(handler, { text: 原句, glossary: ["请求被截词"] })
+      expect(status).toBe(200)
+    })
+
+    const 表 = 提示词表(提示词[0])
+    expect(表).toHaveLength(200)
+    expect(表.slice(0, 199)).toEqual(项目词)
+    expect(表[199]).toBe("全局补位词")
+    expect(表).not.toContain("全局被截词")
+    expect(表).not.toContain("请求被截词")
+    expect(表).not.toContain("环境被截词")
+  })
+
+  test("[032][FR-019][FR-021] 词表读取异常 ⇒ 200 原文且旧请求/环境词表照常生效（不 500）", async () => {
+    const { 提示词, 生成 } = 捕获生成()
+    let 调用 = 0
+    const handler = 词表应用({
+      生成,
+      读取词表: {
+        read: () => {
+          调用++
+          return Effect.die(new Error("voice_glossary 读取故障"))
+        },
+      },
+    })
+
+    await 在环境词表("环境词甲，环境词乙", async () => {
+      const { status, body } = await 发校对(handler, { text: 原句, glossary: ["请求词甲", "环境词甲"] })
+      expect(status).toBe(200)
+      expect(body).toEqual({ text: 原句, corrected: false })
+    })
+
+    expect(调用).toBe(1)
+    expect(提示词表(提示词[0])).toEqual(["请求词甲", "环境词甲", "环境词乙"])
+  })
+
+  test("[032][FR-006] 读取器只给全局词（非成员语义）⇒ 提示词仅含全局词，不含项目词", async () => {
+    const { 提示词, 生成 } = 捕获生成()
+    const handler = 词表应用({
+      生成,
+      读取词表: {
+        read: () => Effect.succeed({ project: [], global: ["全局可读词"] }),
+      },
+    })
+
+    await 在环境词表(undefined, async () => {
+      const { status } = await 发校对(handler, { text: 原句 })
+      expect(status).toBe(200)
+    })
+
+    expect(提示词表(提示词[0])).toEqual(["全局可读词"])
+  })
+
+  test("[032][FR-019][FR-021] 无数据库/实例层且未注入读取器 ⇒ 空词表与既有基线一致", async () => {
+    const { 提示词, 生成 } = 捕获生成()
+    const handler = 词表应用({ 生成 })
+
+    await 在环境词表(undefined, async () => {
+      const { status, body } = await 发校对(handler, { text: 原句 })
+      expect(status).toBe(200)
+      expect(body).toEqual({ text: 原句, corrected: false })
+    })
+
+    expect(提示词).toEqual([原句])
+  })
+
+  test("[032][FR-020] 数据库词表沿用既有校对提示词护栏（专名词表保护说明与待校对文本分隔）", async () => {
+    const { 提示词, 生成 } = 捕获生成()
+    const handler = 词表应用({
+      生成,
+      读取词表: {
+        read: () => Effect.succeed({ project: ["项目专名"], global: [] }),
+      },
+    })
+
+    await 在环境词表(undefined, async () => {
+      const { status, body } = await 发校对(handler, { text: 原句 })
+      expect(status).toBe(200)
+      expect(body).toEqual({ text: 原句, corrected: false })
+    })
+
+    const 提示 = 提示词[0]
+    expect(提示).toContain(
+      "【专名词表（与词表音近的听写词应改为最接近的词表写法：优先选与听写词长度最接近的词表项，不无故扩写或加字；原文已逐字出现的词表词必须原样保留，不替换成其他词表项，也不要标〔?原词〕）】",
+    )
+    expect(提示).toContain("【待校对文本】")
+    expect(提示).toContain("项目专名")
+    expect(提示).toContain(原句)
+  })
+
+  test("[032][FR-021] 旧请求 glossary 与环境变量兼容（无数据库词表时行为不变）", async () => {
+    const { 提示词, 生成 } = 捕获生成()
+    const handler = 词表应用({ 生成 })
+
+    await 在环境词表("环境词甲，环境词乙", async () => {
+      const { status } = await 发校对(handler, {
+        text: 原句,
+        glossary: [" 请求词甲 ", "环境词甲", "请求词甲"],
+      })
+      expect(status).toBe(200)
+    })
+
+    expect(提示词表(提示词[0])).toEqual(["请求词甲", "环境词甲", "环境词乙"])
   })
 })

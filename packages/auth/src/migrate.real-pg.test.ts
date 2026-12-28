@@ -91,6 +91,7 @@ describe.skipIf(!enabled)("真 PG · 迁移落库", () => {
         "user",
         "user_preference",
         "user_role",
+        "voice_glossary",
       ])
 
       const applied = rowsOf(await db.execute(sql`select version from auth._migration order by version`)).map((row) =>

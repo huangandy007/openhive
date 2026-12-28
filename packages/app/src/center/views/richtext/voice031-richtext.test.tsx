@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { DialogProvider } from "@opencode-ai/ui/context/dialog"
 import { toaster } from "@opencode-ai/ui/toast"
 import type { JSX } from "solid-js"
 import { render } from "solid-js/web"
@@ -74,10 +75,12 @@ function 挂(
   const 主体 = () => (
     <PlatformProvider value={假平台}>
       <LanguageProvider locale={locale}>
-        <>
-          {带提示 ? <ToastRegion v2={false} /> : null}
-          {内容()}
-        </>
+        <DialogProvider>
+          <>
+            {带提示 ? <ToastRegion v2={false} /> : null}
+            {内容()}
+          </>
+        </DialogProvider>
       </LanguageProvider>
     </PlatformProvider>
   )

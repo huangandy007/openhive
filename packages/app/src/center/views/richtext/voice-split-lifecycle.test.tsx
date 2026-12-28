@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { DialogProvider } from "@opencode-ai/ui/context/dialog"
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import { LanguageProvider, loadLocaleDict } from "@/context/language"
@@ -188,14 +189,16 @@ function 挂分屏(
     () => (
       <PlatformProvider value={假平台}>
         <LanguageProvider locale="zh">
-          <CenterTabsProvider initialModule="project">
-            <探针 />
-            <CenterSplit
-              registry={registry}
-              load={async (path) => ({ type: "text", content: 文本表[path] ?? "" })}
-              save={async (_path, content) => ({ ok: true, base: content })}
-            />
-          </CenterTabsProvider>
+          <DialogProvider>
+            <CenterTabsProvider initialModule="project">
+              <探针 />
+              <CenterSplit
+                registry={registry}
+                load={async (path) => ({ type: "text", content: 文本表[path] ?? "" })}
+                save={async (_path, content) => ({ ok: true, base: content })}
+              />
+            </CenterTabsProvider>
+          </DialogProvider>
         </LanguageProvider>
       </PlatformProvider>
     ),
@@ -313,15 +316,17 @@ describe("[FR-016] 分屏变化与栏隐藏取消文档语音", () => {
       () => (
         <PlatformProvider value={假平台}>
           <LanguageProvider locale="zh">
-            <PaneVisibilityContext.Provider
-              value={{ pane: () => 1, split: () => false, visible: 可见 }}
-            >
-              <View
-                path={路径1}
-                load={async () => ({ type: "text", content: 文本表[路径1] ?? "" })}
-                save={async (_path, content) => ({ ok: true, base: content })}
-              />
-            </PaneVisibilityContext.Provider>
+            <DialogProvider>
+              <PaneVisibilityContext.Provider
+                value={{ pane: () => 1, split: () => false, visible: 可见 }}
+              >
+                <View
+                  path={路径1}
+                  load={async () => ({ type: "text", content: 文本表[路径1] ?? "" })}
+                  save={async (_path, content) => ({ ok: true, base: content })}
+                />
+              </PaneVisibilityContext.Provider>
+            </DialogProvider>
           </LanguageProvider>
         </PlatformProvider>
       ),

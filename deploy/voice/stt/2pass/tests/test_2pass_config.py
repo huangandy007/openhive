@@ -37,6 +37,8 @@ def test_t004_config_declares_spk_model_and_long_session_limit():
     assert options["max_offline_seconds"] == 120.0
     # No demo hotwords ship by default; case-specific terms are configured explicitly.
     assert options["hotwords"] == []
+    # 默认空词表 ⇒ 后台实际传给 SeACo 的热词串为空（hotword_count=0）。
+    assert stt_2pass._normalize_hotwords(options["hotwords"]) == ""
     assert settings.models["paraformer-zh-streaming"] == "funasr"
 
     # 2h recordings require >= 7200s; contract fixes 3h = 10800s.
