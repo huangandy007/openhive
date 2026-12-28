@@ -1733,7 +1733,7 @@ describe("[FR-009][FR-012][FR-024] RichtextView 专有名词入口接线", () =>
     })
   }
 
-  test("[FR-009][FR-012][FR-024] 透传 glossaryApi/projectId：点击入口打开弹窗加载词表，正文与语音草稿/面板状态不变", async () => {
+  test("[032][FR-009][FR-012][FR-024] 透传 glossaryApi/projectId：点击入口打开弹窗加载词表，正文与语音草稿/面板状态不变", async () => {
     await loadLocaleDict("zh")
     设自动保存参数({ 延迟: 100000 })
     setCurrentProject(undefined)
@@ -1771,7 +1771,7 @@ describe("[FR-009][FR-012][FR-024] RichtextView 专有名词入口接线", () =>
     expect(有(视图.宿主, "document-voice-panel")).toBe(true)
   })
 
-  test("[FR-009][FR-024] 旧 glossary prop 仍被接受但不作为词表来源；无 projectId 打开弹窗显示定位失败且不调 API", async () => {
+  test("[032][FR-009][FR-024] 旧 glossary prop 仍被接受但不作为词表来源；无 projectId 打开弹窗显示定位失败且不调 API", async () => {
     await loadLocaleDict("zh")
     设自动保存参数({ 延迟: 100000 })
     setCurrentProject(undefined)

@@ -289,7 +289,7 @@ function 生产正线路由(选项: {
 }
 
 describe("[FR-017][FR-019] 032 T013 校对路由正线读取数据库词表", () => {
-  it.live("OpenhivePg + Database + InstanceStore 层齐备且不注入读取器 ⇒ 真实读取词表进入提示词", () =>
+  it.live("[032] OpenhivePg + Database + InstanceStore 层齐备且不注入读取器 ⇒ 真实读取词表进入提示词", () =>
     Effect.gen(function* () {
       const DB = pg?.db
       if (DB === undefined) throw new Error("PGlite 夹具尚未启动")
@@ -364,7 +364,7 @@ describe("[FR-017][FR-019] 032 T013 校对路由正线读取数据库词表", ()
     }),
   )
 
-  it.live("[FR-019][FR-021] DB 故障 fail-open：正线读取异常仍 200 原文，旧请求/环境词表照常生效", () =>
+  it.live("[032][FR-019][FR-021] DB 故障 fail-open：正线读取异常仍 200 原文，旧请求/环境词表照常生效", () =>
     Effect.gen(function* () {
       const 提示词: string[] = []
       const 生成: 文本生成器 = async (请求) => {
@@ -419,7 +419,7 @@ describe("[FR-017][FR-019] 032 T013 校对路由正线读取数据库词表", ()
     }),
   )
 
-  it.live("[FR-007][FR-021] 旧请求 glossary/环境词表只读兼容且不写库，词条原文不进日志", () =>
+  it.live("[032][FR-007][FR-021] 旧请求 glossary/环境词表只读兼容且不写库，词条原文不进日志", () =>
     Effect.gen(function* () {
       const DB = pg?.db
       if (DB === undefined) throw new Error("PGlite 夹具尚未启动")

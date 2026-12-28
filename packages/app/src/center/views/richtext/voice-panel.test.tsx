@@ -1360,7 +1360,7 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
     })
   }
 
-  test("[FR-009][FR-024] 展开态操作栏末尾出现专有名词按钮：原生 button、动作钮类、mousedown preventDefault，既有按钮顺序不变", async () => {
+  test("[032][FR-009][FR-024] 展开态操作栏末尾出现专有名词按钮：原生 button、动作钮类、mousedown preventDefault，既有按钮顺序不变", async () => {
     await 准备中文()
     准备草稿("草稿")
     const { 宿主 } = 挂面板()
@@ -1394,7 +1394,7 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
     清空全部语音草稿()
   })
 
-  test("[FR-009][FR-012] 点击入口用注入的 glossaryApi 与 projectId 打开弹窗，渲染项目/全局词表与计数", async () => {
+  test("[032][FR-009][FR-012] 点击入口用注入的 glossaryApi 与 projectId 打开弹窗，渲染项目/全局词表与计数", async () => {
     await 准备中文()
     setCurrentProject({ id: "proj-current", name: "当前项目" })
     准备草稿("草稿")
@@ -1421,7 +1421,7 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
     清空全部语音草稿()
   })
 
-  test("[FR-009][FR-012] 未注入 projectId 时默认解析 currentProject()?.id 打开弹窗", async () => {
+  test("[032][FR-009][FR-012] 未注入 projectId 时默认解析 currentProject()?.id 打开弹窗", async () => {
     await 准备中文()
     setCurrentProject({ id: "proj-current", name: "当前项目" })
     准备草稿("草稿")
@@ -1439,7 +1439,7 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
     清空全部语音草稿()
   })
 
-  test("[FR-009][FR-024] 无 projectId（缺省或空串）且当前无项目：仍打开弹窗显示定位失败、不调用项目 API", async () => {
+  test("[032][FR-009][FR-024] 无 projectId（缺省或空串）且当前无项目：仍打开弹窗显示定位失败、不调用项目 API", async () => {
     await 准备中文()
     for (const 注入 of [undefined, ""] as const) {
       setCurrentProject(undefined)
@@ -1469,7 +1469,7 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
     }
   })
 
-  test("[FR-009][FR-024] 录音/草稿/校对中打开并关闭弹窗：不改变语音状态、不取消录音、不触发校对或额外调用", async () => {
+  test("[032][FR-009][FR-024] 录音/草稿/校对中打开并关闭弹窗：不改变语音状态、不取消录音、不触发校对或额外调用", async () => {
     await 准备中文()
     setCurrentProject(undefined)
     准备草稿("录音草稿", "corrected")

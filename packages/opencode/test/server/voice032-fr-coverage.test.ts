@@ -6,26 +6,41 @@ import { resolve } from "node:path"
  * 032 T016 / TDD-001 FR 覆盖守卫（voice-glossary）。
  *
  * 覆盖方法（有意从源码文本抽取，而不是反射 bun 运行时，以便静态检查且不执行其它用例）：
- * 1. 只扫描本 feature 自有/修改的测试文件，使用固定显式清单 `FEATURE_TEST_FILES`；
+ * 1. 扫描分两类固定显式清单：
+ *    - `NEW_FEATURE_TEST_FILES`：032 新增的测试文件，全部测试标题直接计入；
+ *    - `SHARED_FEATURE_TEST_FILES`：030/031 起的共享测试文件（本 feature 在其中追加过用例），
+ *      **只计标题含 `[032]` 标记的测试**；这些文件里的旧 feature 同号 `FR-NNN` 标题（如旧 FR-001/
+ *      FR-022）不得冒充 032 自有覆盖，否则 032 自己的用例被删也会假绿（TDD-001 要求本 feature 自有测试）；
+ *    - 本守卫文件自身不计入；`packages/app/src/i18n/voice.test.ts` 虽被 032 改过键但不含 FR 标签，
+ *      也不是 glossary 行为用例，明确排除在扫描清单之外。
  * 2. 只解析 `test(...)` / `it(...)` 的标题字符串，**不解析 `describe(...)` 标题本身**，
  *    并跳过注释与字符串，因此注释里的 `FR-NNN` 或仅写在 describe 标题里的编号都不算「用例直接覆盖」；
  * 3. 禁用/条件/仅运行/预期失败的定义不计直接覆盖：`.skip` / `.todo` / `.only` / `.skipIf` / `.todoIf` /
  *    `.if` / `.onlyIf` / `.failing` / `.failingIf`，以及 `xdescribe` / `xtest` / `xit` / `fdescribe` / `fit`；
  *    describe 上的禁用/仅运行修饰会传播给其回调体内的全部测试（含嵌套套件）；
  * 4. 额外守卫断言扫描范围内不应出现上述禁用定义，避免 `.todo("[FR-001]")` / `.if(false)` 之类的假绿；
- * 5. 标题里出现 `FR-NNN`（有无方括号均按编号识别）即计为该 FR 的直接覆盖；
+ * 5. 计入标题里出现 `FR-NNN`（有无方括号均按编号识别）即计为该 FR 的直接覆盖；
  * 6. FR-001..FR-024 任一缺失即红，失败值列出缺失编号；
- * 7. 分母守卫（#013-03）：固定清单非空、每个文件可读且至少贡献一条用例标题、解析到的用例标题总数
- *    不小于 FR 总数，防止扫描为空/文件清单漂移时「一个都没有所以没缺」的假绿。
+ * 7. 分母守卫（#013-03）：固定清单非空、每个文件可读且解析到至少一条用例标题、7 个新增文件各有计入标题、
+ *    计入标题总数不小于 FR 总数、期望 FR 数为 24 且唯一，防止扫描为空/过滤过严时「一个都没有所以没缺」的假绿；
+ * 8. 自测证明共享文件里旧同号 FR 标题会被 `[032]` 过滤掉，不计入覆盖。
  */
 
 const REPO_ROOT = resolve(import.meta.dir, "../../../..")
 
-/** 本 feature 自有/修改的测试文件（相对仓库根，固定显式清单，不含本守卫文件）。 */
-export const FEATURE_TEST_FILES = [
+/** 032 新增的测试文件（相对仓库根；全部测试标题直接计入，不含本守卫文件）。 */
+export const NEW_FEATURE_TEST_FILES = [
   "packages/auth/src/voice-glossary.test.ts",
   "packages/opencode/test/server/openhive-voice-glossary-store.test.ts",
   "packages/opencode/test/server/openhive-voice-glossary-route.test.ts",
+  "packages/opencode/test/server/voice032-defaults.test.ts",
+  "packages/app/src/voice/glossary-api.test.ts",
+  "packages/app/src/center/views/richtext/voice-glossary-dialog.test.tsx",
+  "packages/app/src/components/settings-v2/glossary.test.tsx",
+] as const
+
+/** 030/031 起的共享测试文件（相对仓库根；只计标题含 `[032]` 的 032 自有测试）。 */
+export const SHARED_FEATURE_TEST_FILES = [
   "packages/opencode/test/server/openhive-voice-proofread.test.ts",
   "packages/opencode/test/server/openhive-voice-proofread-prompt.test.ts",
   "packages/opencode/test/server/openhive-voice-proofread-route.test.ts",
@@ -34,13 +49,14 @@ export const FEATURE_TEST_FILES = [
   "packages/opencode/test/server/openhive-voice-structure.test.ts",
   "packages/opencode/test/server/openhive-voice-structure-prompt.test.ts",
   "packages/opencode/test/server/openhive-voice-structure-route.test.ts",
-  "packages/opencode/test/server/voice032-defaults.test.ts",
-  "packages/app/src/voice/glossary-api.test.ts",
-  "packages/app/src/center/views/richtext/voice-glossary-dialog.test.tsx",
   "packages/app/src/center/views/richtext/voice-panel.test.tsx",
   "packages/app/src/center/views/richtext/voice-richtext.test.tsx",
-  "packages/app/src/components/settings-v2/glossary.test.tsx",
 ] as const
+
+/** 固定显式扫描清单（7 个新增文件 + 10 个共享文件；不含本守卫与无 FR 标签的 i18n/voice.test.ts）。 */
+export const FEATURE_TEST_FILES = [...NEW_FEATURE_TEST_FILES, ...SHARED_FEATURE_TEST_FILES] as const
+
+const 共享文件集合 = new Set<string>(SHARED_FEATURE_TEST_FILES)
 
 export const FR总数 = 24
 export const 期望FR = Array.from({ length: FR总数 }, (_, 序号) => `FR-${String(序号 + 1).padStart(3, "0")}`)
@@ -332,14 +348,26 @@ interface 覆盖来源 {
 }
 
 export interface 覆盖统计 {
-  每文件标题数: Map<string, number>
+  每文件解析数: Map<string, number>
+  每文件计入数: Map<string, number>
   覆盖: Map<string, 覆盖来源[]>
   禁用定义: string[]
   缺失文件: string[]
 }
 
+/**
+ * 按文件归属筛选可计入 FR 覆盖的测试标题：
+ * - 新增文件：全部非禁用测试标题；
+ * - 共享文件：只保留标题含 `[032]` 的 032 自有测试，旧 feature 同号 FR 标题不计入。
+ */
+export function 筛选计入标题(source: string, 共享文件: boolean): string[] {
+  const 标题列表 = 提取测试标题(source)
+  return 共享文件 ? 标题列表.filter((标题) => 标题.includes("[032]")) : 标题列表
+}
+
 export function 收集覆盖(root: string = REPO_ROOT): 覆盖统计 {
-  const 每文件标题数 = new Map<string, number>()
+  const 每文件解析数 = new Map<string, number>()
+  const 每文件计入数 = new Map<string, number>()
   const 覆盖 = new Map<string, 覆盖来源[]>()
   const 禁用定义: string[] = []
   const 缺失文件: string[] = []
@@ -348,16 +376,20 @@ export function 收集覆盖(root: string = REPO_ROOT): 覆盖统计 {
     const 绝对路径 = resolve(root, 相对路径)
     if (!existsSync(绝对路径) || !statSync(绝对路径).isFile()) {
       缺失文件.push(相对路径)
-      每文件标题数.set(相对路径, 0)
+      每文件解析数.set(相对路径, 0)
+      每文件计入数.set(相对路径, 0)
       continue
     }
     const source = readFileSync(绝对路径, "utf8")
-    const 标题列表 = 提取测试标题(source)
-    每文件标题数.set(相对路径, 标题列表.length)
+    const 共享文件 = 共享文件集合.has(相对路径)
+    const 解析标题 = 提取测试标题(source)
+    const 计入标题 = 筛选计入标题(source, 共享文件)
+    每文件解析数.set(相对路径, 解析标题.length)
+    每文件计入数.set(相对路径, 计入标题.length)
     for (const 项 of 提取被禁用测试定义(source)) {
       禁用定义.push(`${相对路径} :: ${项.种类}.${项.修饰.join(".")}("${项.标题}")`)
     }
-    for (const 标题 of 标题列表) {
+    for (const 标题 of 计入标题) {
       for (const fr of 提取FR编号(标题)) {
         const 列表 = 覆盖.get(fr) ?? []
         列表.push({ 文件: 相对路径, 标题 })
@@ -366,7 +398,7 @@ export function 收集覆盖(root: string = REPO_ROOT): 覆盖统计 {
     }
   }
 
-  return { 每文件标题数, 覆盖, 禁用定义, 缺失文件 }
+  return { 每文件解析数, 每文件计入数, 覆盖, 禁用定义, 缺失文件 }
 }
 
 describe("TDD-001 覆盖守卫（032 语音专有名词表）", () => {
@@ -468,21 +500,53 @@ describe("TDD-001 覆盖守卫（032 语音专有名词表）", () => {
     ])
   })
 
-  test("分母守卫：固定清单非空、每个文件可读且至少贡献一条用例标题、标题总数不少于 FR 总数", () => {
-    const { 每文件标题数, 缺失文件, 禁用定义 } = 收集覆盖()
+  test("共享文件只计 [032] 标记的测试标题；旧 feature 同号 FR 标题不冒充 032 覆盖", () => {
+    const 样例 = [
+      'describe("[FR-001] 旧 feature 套件", () => {',
+      '  test("[FR-001] 旧 feature 同名 FR 用例", () => {})',
+      '  test("[032][FR-001] 032 新增用例", () => {})',
+      '  test("[032] 仅 032 标记无 FR 用例", () => {})',
+      '  test("[032][FR-022] 032 共享文件用例", () => {})',
+      "})",
+    ].join("\n")
+    expect(筛选计入标题(样例, true)).toEqual([
+      "[032][FR-001] 032 新增用例",
+      "[032] 仅 032 标记无 FR 用例",
+      "[032][FR-022] 032 共享文件用例",
+    ])
+    expect(筛选计入标题(样例, false)).toEqual([
+      "[FR-001] 旧 feature 同名 FR 用例",
+      "[032][FR-001] 032 新增用例",
+      "[032] 仅 032 标记无 FR 用例",
+      "[032][FR-022] 032 共享文件用例",
+    ])
+    const 旧单号源码 = 'test("[FR-001] 旧 feature 同名 FR 用例", () => {})'
+    const 共享计入 = 筛选计入标题(旧单号源码, true)
+    expect(共享计入).toEqual([])
+    expect(共享计入.flatMap(提取FR编号)).toEqual([])
+  })
+
+  test("分母守卫：固定清单非空、每个文件可读且解析到用例、新增文件各有计入标题、计入总数不少于 FR 总数", () => {
+    const { 每文件解析数, 每文件计入数, 缺失文件, 禁用定义 } = 收集覆盖()
     expect(缺失文件).toEqual([])
+    expect(NEW_FEATURE_TEST_FILES.length).toBe(7)
+    expect(SHARED_FEATURE_TEST_FILES.length).toBe(10)
     expect(FEATURE_TEST_FILES.length).toBe(17)
+    expect(FEATURE_TEST_FILES).not.toContain("packages/app/src/i18n/voice.test.ts")
     expect(禁用定义).toEqual([])
     for (const 文件 of FEATURE_TEST_FILES) {
-      expect(每文件标题数.get(文件) ?? 0).toBeGreaterThan(0)
+      expect(每文件解析数.get(文件) ?? 0).toBeGreaterThan(0)
     }
-    const 标题总数 = [...每文件标题数.values()].reduce((合计, 数) => 合计 + 数, 0)
-    expect(标题总数).toBeGreaterThanOrEqual(FR总数)
+    for (const 文件 of NEW_FEATURE_TEST_FILES) {
+      expect(每文件计入数.get(文件) ?? 0).toBeGreaterThan(0)
+    }
+    const 计入标题总数 = [...每文件计入数.values()].reduce((合计, 数) => 合计 + 数, 0)
+    expect(计入标题总数).toBeGreaterThanOrEqual(FR总数)
     expect(期望FR.length).toBe(24)
     expect(new Set(期望FR).size).toBe(24)
   })
 
-  test("FR-001..FR-024 在本 feature 测试定义名中均有直接覆盖（缺任一即红）", () => {
+  test("FR-001..FR-024 在 032 自有测试定义名中均有直接覆盖（缺任一即红）", () => {
     const { 覆盖 } = 收集覆盖()
     const 缺失 = 期望FR.filter((fr) => (覆盖.get(fr)?.length ?? 0) === 0)
     expect(缺失).toEqual([])
