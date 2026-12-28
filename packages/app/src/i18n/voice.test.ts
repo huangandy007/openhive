@@ -23,7 +23,8 @@ import { dict as zh } from "./zh"
  * 2026-12-27 追加 6 个 `voice.document.*`（031 评审 I2/I4/I5：自定义语义角色、必填角色提示、
  * 拆分位置/整轮、添加备注，80 → 86）。
  * 2026-12-27 追加 1 个 `voice.document.newRecordingBlocked`（031 评审 I6 多模式新录音守卫，86 → 87）。
- * 前 31 个不动；下限由 31 提到 87。
+ * 2026-12-28 追加 15 个 `voice.glossary.*`（032 语音专有名词弹窗固定文案，87 → 102）。
+ * 前 31 个不动；下限由 31 提到 102。
  */
 const VOICE_ZH: Record<string, string> = {
   "voice.button.label": "语音输入",
@@ -114,6 +115,22 @@ const VOICE_ZH: Record<string, string> = {
   "voice.document.silenceGap": "沉默 {{duration}}",
   "voice.document.insertRaw": "插入原始转写",
   "voice.document.insertRecord": "插入整理稿",
+  // 032 语音专有名词弹窗固定文案（15 个）
+  "voice.glossary.open": "专有名词",
+  "voice.glossary.title": "专有名词表",
+  "voice.glossary.projectSection": "本项目专有名词",
+  "voice.glossary.globalSection": "全局默认表（只读继承）",
+  "voice.glossary.placeholder": "每行一个；支持逗号/顿号分隔批量粘贴",
+  "voice.glossary.counts": "已用 {{project}}/{{projectLimit}} · 全局 {{global}}/{{globalLimit}} · 生效 {{effective}}/{{effectiveLimit}}",
+  "voice.glossary.save": "保存",
+  "voice.glossary.saving": "正在保存…",
+  "voice.glossary.saved": "专有名词表已保存",
+  "voice.glossary.cancel": "取消",
+  "voice.glossary.loading": "正在加载专有名词表…",
+  "voice.glossary.loadFailed": "加载专有名词表失败，请关闭后重试",
+  "voice.glossary.saveFailed": "保存专有名词表失败，已保留当前输入",
+  "voice.glossary.readonlyProject": "仅项目属主可以维护专有名词表，当前为只读",
+  "voice.glossary.projectUnavailable": "无法定位当前项目，暂不能维护专有名词表",
 }
 
 const enDict: Record<string, string> = en
@@ -124,8 +141,8 @@ describe("025 语音 i18n key", () => {
     expect(Object.keys(enDict).sort()).toEqual(Object.keys(zhDict).sort())
   })
 
-  test("87 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
-    expect(Object.keys(VOICE_ZH)).toHaveLength(87)
+  test("102 个 voice key 一次建齐，中文文案逐字对应 brief", () => {
+    expect(Object.keys(VOICE_ZH)).toHaveLength(102)
 
     for (const [key, 文案] of Object.entries(VOICE_ZH)) {
       expect(typeof enDict[key]).toBe("string")
@@ -134,7 +151,7 @@ describe("025 语音 i18n key", () => {
     }
   })
 
-  test("voice.* 只有这 87 个 key（不多建）", () => {
+  test("voice.* 只有这 102 个 key（不多建）", () => {
     const 已有 = (dict: Record<string, string>) =>
       Object.keys(dict)
         .filter((key) => key.startsWith("voice."))
