@@ -1,7 +1,5 @@
 /**
- * 032-voice-glossary · 语音专有名词表的词条规则与限额（**唯一权威**，T002）。
- *
- * 本文件只放纯函数/常量；PG 模型、读写与原子整表替换由 T003 追加在本文件。
+ * 032-voice-glossary · 语音专有名词表的词条规则与限额（**唯一权威**，T002）＋ PG 模型/读写（T003）。
  *
  * 规则与 `data-model.md` §3 一一对应：
  * ① 入参必须是字符串数组（数组项非字符串 → `bad_request`）；
@@ -14,6 +12,12 @@
  *
  * 错误码对应 HTTP 状态由路由层映射（400 `bad_request`/`invalid_term`、409 `too_many_terms`）。
  */
+
+import { sql, type SQL } from "drizzle-orm"
+import { integer, text } from "drizzle-orm/pg-core"
+import { rowsOf } from "./migrate"
+import { pgErrorCode } from "./pg-errors"
+import { authSchema } from "./user"
 
 /** 词表限额（唯一权威；迁移不写死条数上限，由服务层校验）。 */
 export const VOICE_GLOSSARY_LIMITS = {
@@ -111,4 +115,235 @@ export function sortVoiceGlossaryEntries<T extends VoiceGlossarySortable>(entrie
     if (a.term === b.term) return 0
     return a.term < b.term ? -1 : 1
   })
+}
+
+/* ─────────────────────────── T003 · PG 模型/读写/原子整表替换 ─────────────────────────── */
+
+/**
+ * 语音专有名词表行模型（`auth.voice_glossary`，0054）。
+ *
+ * ⚠️ 表的真相来源是 `migrations/0054_voice_glossary.sql`；主键、scope 闭集、长度 CHECK、
+ * 部分唯一索引、`created_by` 外键（ON DELETE SET NULL）与 scope/project 一致性约束都在迁移里，
+ * 模型侧不复述（同 `project-member.ts` 的取向）。
+ */
+export const voiceGlossary = authSchema.table("voice_glossary", {
+  id: text("id").primaryKey(),
+  /** `global` / `project`；闭集由迁移 CHECK 钉住。 */
+  scope: text("scope").notNull(),
+  /** `scope='global'` 时为 NULL；`scope='project'` 时为项目 id（跨库无外键）。 */
+  projectId: text("project_id"),
+  term: text("term").notNull(),
+  /** 创建者 `auth.user.id`；用户注销时由外键置 NULL（共享词条不消失）。 */
+  createdBy: text("created_by"),
+  /** Unix **秒**（`src/time.ts` 的 `nowSeconds()`，不是毫秒）。 */
+  timeCreated: integer("time_created").notNull(),
+  /** Unix **秒**；整表替换时更新。 */
+  timeUpdated: integer("time_updated").notNull(),
+})
+
+export type VoiceGlossaryRow = typeof voiceGlossary.$inferSelect
+
+export const VOICE_GLOSSARY_SCOPES = ["global", "project"] as const
+export type VoiceGlossaryScope = (typeof VOICE_GLOSSARY_SCOPES)[number]
+
+/** 能跑 SQL 的最小句柄：PGlite 与生产 bun-sql 的 drizzle 实例/事务句柄都满足。 */
+export interface VoiceGlossaryTarget {
+  execute(query: SQL): PromiseLike<unknown>
+}
+
+/**
+ * 替换参数校验失败（scope/projectId 组合非法、词条非法或超限）。
+ *
+ * 与 T002 的纯函数错误同构：只带 `code` 与可选安全 `index`，**绝不携带词条原文**（FR-007）。
+ */
+export class VoiceGlossaryInputError extends Error {
+  readonly code: VoiceGlossaryNormalizeErrorCode
+  readonly index?: number
+
+  constructor(code: VoiceGlossaryNormalizeErrorCode, index?: number) {
+    super(`语音词表输入非法：${code}`)
+    this.name = "VoiceGlossaryInputError"
+    this.code = code
+    if (index !== undefined) this.index = index
+  }
+}
+
+/**
+ * 写库失败（非输入校验错误）。**刻意不携带原始 drizzle 错误**：它的 message 内联了 SQL 参数
+ * （含词条原文），原样抛出会把词条带进日志/响应（`pg-errors.ts` 的 `AccountWriteError` 同因）。
+ * 只保留 SQLSTATE，并以纯数据 `cause: { code }` 让 `pgErrorCode()` 可继续识别。
+ */
+export class VoiceGlossaryWriteError extends Error {
+  readonly sqlState: string | undefined
+
+  constructor(sqlState: string | undefined) {
+    super(
+      sqlState ? `语音词表写入失败（SQLSTATE ${sqlState}）` : "语音词表写入失败",
+      sqlState ? { cause: { code: sqlState } } : undefined,
+    )
+    this.name = "VoiceGlossaryWriteError"
+    this.sqlState = sqlState
+  }
+}
+
+/**
+ * 读全局默认词表（`scope='global'`），只返回 `term` 字符串数组。
+ * 排序 `time_created ASC, term ASC`：同秒写入的新行用 term 作确定性次级键（data-model §4.1）。
+ */
+export async function listGlobalVoiceGlossary(db: VoiceGlossaryTarget): Promise<string[]> {
+  const result = await db.execute(sql`
+    select term
+    from auth.voice_glossary
+    where scope = 'global'
+    order by time_created asc, term asc
+  `)
+  return rowsOf(result).map((row) => String(row.term))
+}
+
+/**
+ * 读一个项目的词表（`scope='project' AND project_id = projectId`），只返回 `term` 字符串数组。
+ * 项目间完全隔离；未匹配任何行返回空数组。
+ */
+export async function listVoiceGlossary(db: VoiceGlossaryTarget, projectId: string): Promise<string[]> {
+  const result = await db.execute(sql`
+    select term
+    from auth.voice_glossary
+    where scope = 'project' and project_id = ${projectId}
+    order by time_created asc, term asc
+  `)
+  return rowsOf(result).map((row) => String(row.term))
+}
+
+export interface ReplaceVoiceGlossaryTermsInput {
+  readonly scope: VoiceGlossaryScope
+  /** `scope='global'` 时必须省略或为 `null`；`scope='project'` 时必须是非空字符串。 */
+  readonly projectId?: string | null
+  /** 原始/已规范化词条；函数内按作用域上限（global 100 / project 200）再校验一次。 */
+  readonly terms: readonly string[]
+  /** 新行的 `created_by`；保留行的 `created_by` 不改。 */
+  readonly userId: string
+  /** Unix **秒**（`nowSeconds()`）；调用方注入，同一批写入共用一个时刻。 */
+  readonly now: number
+}
+
+/** 校验 scope/projectId 组合；非法时抛不含任何数据的输入错误。 */
+function resolveScope(input: ReplaceVoiceGlossaryTermsInput): {
+  scope: VoiceGlossaryScope
+  projectId: string | null
+} {
+  if (input.scope !== "global" && input.scope !== "project") {
+    throw new VoiceGlossaryInputError("bad_request")
+  }
+  if (input.scope === "global") {
+    if (input.projectId !== undefined && input.projectId !== null) {
+      throw new VoiceGlossaryInputError("bad_request")
+    }
+    return { scope: "global", projectId: null }
+  }
+  if (typeof input.projectId !== "string" || input.projectId.trim() === "") {
+    throw new VoiceGlossaryInputError("bad_request")
+  }
+  return { scope: "project", projectId: input.projectId }
+}
+
+/** 写库语句统一包一层：只把 SQLSTATE 带出去，避免 drizzle 错误 message 里的词条参数泄漏。 */
+async function executeWrite(tx: VoiceGlossaryTarget, query: SQL): Promise<unknown> {
+  try {
+    return await tx.execute(query)
+  } catch (error) {
+    throw new VoiceGlossaryWriteError(pgErrorCode(error))
+  }
+}
+
+/**
+ * 整表替换一个作用域的词表（**必须在调用方事务句柄 `tx` 内执行**）。
+ *
+ * 语义（data-model §4.2，FR-011）：
+ * ① 先用 `normalizeVoiceGlossaryTerms` 按作用域上限（显式 global 100 / project 200）校验规范化；
+ *    非法/超限在取锁与任何写入**之前**抛 `VoiceGlossaryInputError`，原词表不动；
+ * ② `pg_advisory_xact_lock(hashtext(lockKey))` 串行化同一作用域并发保存：
+ *    `lockKey = 'voice_glossary:global'` 或 `'voice_glossary:project:' + projectId`；
+ * ③ 差异更新：删除不在新列表的行；保留行只更新 `time_updated`（`created_by/time_created/id` 不动）；
+ *    新词插入 `id=crypto.randomUUID()`、`created_by=userId`、`time_created=time_updated=now`；
+ * ④ 任何 SQL/约束错误抛 `VoiceGlossaryWriteError`，由调用方事务回滚（无半截写入）。
+ *
+ * 返回本次落库后的规范化词条数组（提交顺序）；读取顺序仍以 `list*` 的 `time_created, term` 为准。
+ */
+export async function replaceVoiceGlossaryTerms(
+  tx: VoiceGlossaryTarget,
+  input: ReplaceVoiceGlossaryTermsInput,
+): Promise<string[]> {
+  const { scope, projectId } = resolveScope(input)
+  const limit = scope === "global" ? VOICE_GLOSSARY_LIMITS.global : VOICE_GLOSSARY_LIMITS.project
+  const normalized = normalizeVoiceGlossaryTerms(input.terms, limit)
+  if (!normalized.ok) throw new VoiceGlossaryInputError(normalized.code, normalized.index)
+  const terms = normalized.terms
+
+  const lockKey = scope === "global" ? "voice_glossary:global" : `voice_glossary:project:${projectId}`
+  await executeWrite(tx, sql`select pg_advisory_xact_lock(hashtext(${lockKey}))`)
+
+  const existingRows = rowsOf(
+    await executeWrite(
+      tx,
+      scope === "global"
+        ? sql`
+            select id, term
+            from auth.voice_glossary
+            where scope = 'global'
+          `
+        : sql`
+            select id, term
+            from auth.voice_glossary
+            where scope = 'project' and project_id = ${projectId}
+          `,
+    ),
+  )
+  const existingByTerm = new Map(existingRows.map((row) => [String(row.term), String(row.id)]))
+  const nextTermSet = new Set(terms)
+
+  const idsToDelete = [...existingByTerm.entries()]
+    .filter(([term]) => !nextTermSet.has(term))
+    .map(([, id]) => id)
+  const idsToKeep = terms
+    .map((term) => existingByTerm.get(term))
+    .filter((id): id is string => id !== undefined)
+  const termsToInsert = terms.filter((term) => !existingByTerm.has(term))
+
+  if (idsToDelete.length > 0) {
+    await executeWrite(
+      tx,
+      sql`
+        delete from auth.voice_glossary
+        where id in (${sql.join(idsToDelete.map((id) => sql`${id}`), sql`, `)})
+      `,
+    )
+  }
+
+  if (idsToKeep.length > 0) {
+    await executeWrite(
+      tx,
+      sql`
+        update auth.voice_glossary
+        set time_updated = ${input.now}
+        where id in (${sql.join(idsToKeep.map((id) => sql`${id}`), sql`, `)})
+      `,
+    )
+  }
+
+  if (termsToInsert.length > 0) {
+    const values = termsToInsert.map(
+      (term) =>
+        sql`(${crypto.randomUUID()}, ${scope}, ${projectId}, ${term}, ${input.userId}, ${input.now}, ${input.now})`,
+    )
+    await executeWrite(
+      tx,
+      sql`
+        insert into auth.voice_glossary
+          (id, scope, project_id, term, created_by, time_created, time_updated)
+        values ${sql.join(values, sql`, `)}
+      `,
+    )
+  }
+
+  return [...terms]
 }

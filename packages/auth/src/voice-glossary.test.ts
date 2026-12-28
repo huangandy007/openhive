@@ -1,13 +1,20 @@
-import { describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { PGlite } from "@electric-sql/pglite"
-import { sql } from "drizzle-orm"
+import { getTableColumns, sql, type SQL } from "drizzle-orm"
 import { drizzle } from "drizzle-orm/pglite"
 import { migrate, migrationVersions, rollback, rowsOf } from "./migrate"
 import { pgErrorCode } from "./pg-errors"
+import { startProductionDb, type ProductionDb } from "./test-support"
 import {
   VOICE_GLOSSARY_LIMITS,
+  VoiceGlossaryInputError,
+  VoiceGlossaryWriteError,
+  listGlobalVoiceGlossary,
+  listVoiceGlossary,
   normalizeVoiceGlossaryTerms,
+  replaceVoiceGlossaryTerms,
   sortVoiceGlossaryEntries,
+  voiceGlossary,
 } from "./voice-glossary"
 
 /**
@@ -434,4 +441,501 @@ describe("词条规则与限额纯函数（[FR-001][FR-003][FR-004]）", () => {
     ]
     expect(sortVoiceGlossaryEntries(input).map((item) => item.tag)).toEqual(["first", "second"])
   })
+})
+
+/**
+ * T003 词表 PG 读写与原子整表替换（[FR-002][FR-004][FR-007][FR-011][FR-023]）。
+ *
+ * 走 `startProductionDb()`（PGlite + socket，生产 `connect()` 驱动）＋ 全量迁移，
+ * 钉住「实现真的把词条落到 auth.voice_glossary，并且事务/锁/上限/外键都按契约工作」：
+ * ① Drizzle 模型与迁移列逐列一致；
+ * ② 空表/多条读取按 `time_created ASC, term ASC` 确定性排序；
+ * ③ 整表替换：删除多余、保留行只更新 `time_updated`（`created_by/time_created/id` 不动）、
+ *    新行 `crypto.randomUUID()` ＋ 当前用户 ＋ `time_created=time_updated=now`；
+ * ④ 项目按 projectId 隔离，且与全局表互不影响；
+ * ⑤ 非法词条/超限/非法 scope 组合整次拒绝，不产生半截写入；
+ * ⑥ DB 错误（悬空 `created_by`）回滚整个调用方事务；
+ * ⑦ `created_by` 外键 `ON DELETE SET NULL`；
+ * ⑧ 仅写行内元数据：不写 `auth.audit_event`，错误与日志不含词条原文；
+ * ⑨ 事务内先按 scope/projectId 取 `pg_advisory_xact_lock` 再读写。
+ */
+
+const T = 30_000
+const NOW = 1_700_000_000
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const GLOSSARY_USER_IDS = ["gl-u1", "gl-u2"] as const
+
+type ProductionDatabase = ProductionDb["db"]
+
+interface GlossaryDbRow {
+  readonly id: string
+  readonly scope: string
+  readonly projectId: string | null
+  readonly term: string
+  readonly createdBy: string | null
+  readonly timeCreated: number
+  readonly timeUpdated: number
+}
+
+async function seedGlossaryUser(db: ProductionDatabase, id: string, policeNo: string): Promise<void> {
+  await db.execute(sql`
+    insert into auth.user (id, police_no, name, id_card, phone, org, dept, section, status, password_hash, created_at)
+    values (${id}, ${policeNo}, '词表测试员', 'x', 'x', 'x', 'x', 'x', 0, 'h', 0)
+  `)
+}
+
+async function glossaryDbRows(db: ProductionDatabase): Promise<GlossaryDbRow[]> {
+  const result = await db.execute(sql`
+    select id, scope, project_id, term, created_by, time_created, time_updated
+    from auth.voice_glossary
+    order by scope, project_id nulls first, term
+  `)
+  return rowsOf(result).map((row) => ({
+    id: String(row.id),
+    scope: String(row.scope),
+    projectId: row.project_id === null ? null : String(row.project_id),
+    term: String(row.term),
+    createdBy: row.created_by === null ? null : String(row.created_by),
+    timeCreated: Number(row.time_created),
+    timeUpdated: Number(row.time_updated),
+  }))
+}
+
+/**
+ * 从 drizzle `SQL` 对象里抽出「SQL 文本片段」与「绑定参数」，仅用于断言事务内先取了
+ * advisory lock（不依赖 drizzle 的内部类型，换个封装版本也只影响这个测试辅助）。
+ */
+function inspectSql(query: unknown): { text: string; params: unknown[] } {
+  let text = ""
+  const params: unknown[] = []
+
+  const walk = (chunk: unknown): void => {
+    if (chunk === null || chunk === undefined) {
+      params.push(chunk)
+      return
+    }
+    if (typeof chunk === "string" || typeof chunk === "number" || typeof chunk === "boolean") {
+      params.push(chunk)
+      return
+    }
+    if (Array.isArray(chunk)) {
+      for (const item of chunk) walk(item)
+      return
+    }
+    if (typeof chunk === "object") {
+      const value = Reflect.get(chunk, "value")
+      if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+        text += value.join("")
+        return
+      }
+      const chunks = Reflect.get(chunk, "queryChunks")
+      if (Array.isArray(chunks)) {
+        for (const item of chunks) walk(item)
+        return
+      }
+    }
+    params.push(chunk)
+  }
+
+  walk(Reflect.get(Object(query), "queryChunks"))
+  return { text, params }
+}
+
+describe("T003 词表 PG 读写与原子整表替换（[FR-002][FR-004][FR-007][FR-011][FR-023]）", () => {
+  let pg: ProductionDb
+
+  beforeAll(async () => {
+    pg = await startProductionDb()
+    await migrate(pg.db)
+  }, { timeout: T })
+
+  afterAll(async () => {
+    await pg?.stop()
+  })
+
+  beforeEach(async () => {
+    await pg.db.execute(sql`truncate auth.voice_glossary, auth.audit_event`)
+    await pg.db.execute(sql`delete from auth.user where id in (${sql.join(GLOSSARY_USER_IDS.map((id) => sql`${id}`), sql`, `)})`)
+    await seedGlossaryUser(pg.db, "gl-u1", "090001")
+    await seedGlossaryUser(pg.db, "gl-u2", "090002")
+  })
+
+  const replace = (input: Parameters<typeof replaceVoiceGlossaryTerms>[1]) =>
+    pg.db.transaction((tx) => replaceVoiceGlossaryTerms(tx, input))
+
+  test("[FR-002][FR-023] voiceGlossary Drizzle 模型与迁移建出的列逐列一致（名字 + 可空性）", async () => {
+    const migrated = rowsOf(
+      await pg.db.execute(sql`
+        select column_name, is_nullable from information_schema.columns
+        where table_schema = 'auth' and table_name = 'voice_glossary'
+        order by column_name
+      `),
+    ).map((row) => ({ column_name: String(row.column_name), is_nullable: String(row.is_nullable) }))
+
+    const modeled = Object.values(getTableColumns(voiceGlossary))
+      .map((column) => ({ column_name: column.name, is_nullable: column.notNull ? "NO" : "YES" }))
+      .sort((a, b) => a.column_name.localeCompare(b.column_name))
+
+    expect(migrated).toEqual(modeled)
+  }, T)
+
+  test("[FR-002][FR-011] 空表读取返回空数组；多条读取按 time_created ASC, term ASC 确定性排序", async () => {
+    expect(await listGlobalVoiceGlossary(pg.db)).toEqual([])
+    expect(await listVoiceGlossary(pg.db, "p-order")).toEqual([])
+
+    // 同一秒写入：靠 term 次级键排序（Alpha < Zulu）。
+    await replace({ scope: "global", terms: ["Zulu", "Alpha"], userId: "gl-u1", now: NOW })
+    expect(await listGlobalVoiceGlossary(pg.db)).toEqual(["Alpha", "Zulu"])
+
+    // 后一批新增 Beta（更晚的 time_created）：主序是时间，所以 Beta 排在 Zulu 之后。
+    await replace({ scope: "global", terms: ["Zulu", "Alpha", "Beta"], userId: "gl-u2", now: NOW + 100 })
+    expect(await listGlobalVoiceGlossary(pg.db)).toEqual(["Alpha", "Zulu", "Beta"])
+
+    await replace({ scope: "project", projectId: "p-order", terms: ["Zulu", "Alpha"], userId: "gl-u1", now: NOW })
+    expect(await listVoiceGlossary(pg.db, "p-order")).toEqual(["Alpha", "Zulu"])
+
+    await replace({
+      scope: "project",
+      projectId: "p-order",
+      terms: ["Zulu", "Alpha", "Beta"],
+      userId: "gl-u2",
+      now: NOW + 100,
+    })
+    expect(await listVoiceGlossary(pg.db, "p-order")).toEqual(["Alpha", "Zulu", "Beta"])
+  }, T)
+
+  test("[FR-002][FR-007][FR-011] 整表替换：删除旧词、保留行只更新 time_updated、新行写新 UUID 与元数据", async () => {
+    await replace({ scope: "global", terms: ["Alpha", "Beta"], userId: "gl-u1", now: NOW })
+    const before = await glossaryDbRows(pg.db)
+    const alphaBefore = before.find((row) => row.term === "Alpha")
+    const betaBefore = before.find((row) => row.term === "Beta")
+    expect(alphaBefore).toBeDefined()
+    expect(betaBefore).toBeDefined()
+    expect(alphaBefore!.id).toMatch(UUID_PATTERN)
+    expect(betaBefore!.id).toMatch(UUID_PATTERN)
+    expect(alphaBefore!.id).not.toBe(betaBefore!.id)
+    expect(alphaBefore!.createdBy).toBe("gl-u1")
+    expect(alphaBefore!.timeCreated).toBe(NOW)
+    expect(alphaBefore!.timeUpdated).toBe(NOW)
+
+    const result = await replace({ scope: "global", terms: ["Beta", "Gamma"], userId: "gl-u2", now: NOW + 3600 })
+    expect(result).toEqual(["Beta", "Gamma"])
+
+    const after = await glossaryDbRows(pg.db)
+    expect(after.map((row) => row.term)).toEqual(["Beta", "Gamma"])
+
+    const betaAfter = after.find((row) => row.term === "Beta")!
+    expect(betaAfter.id).toBe(betaBefore!.id)
+    expect(betaAfter.createdBy).toBe("gl-u1")
+    expect(betaAfter.timeCreated).toBe(NOW)
+    expect(betaAfter.timeUpdated).toBe(NOW + 3600)
+
+    const gammaAfter = after.find((row) => row.term === "Gamma")!
+    expect(gammaAfter.id).toMatch(UUID_PATTERN)
+    expect(gammaAfter.id).not.toBe(betaAfter.id)
+    expect(gammaAfter.createdBy).toBe("gl-u2")
+    expect(gammaAfter.timeCreated).toBe(NOW + 3600)
+    expect(gammaAfter.timeUpdated).toBe(NOW + 3600)
+
+    // 全删也合法（整表替换为空）：读回空数组，库里不留残行。
+    expect(await replace({ scope: "global", terms: [], userId: "gl-u1", now: NOW + 7200 })).toEqual([])
+    expect(await listGlobalVoiceGlossary(pg.db)).toEqual([])
+    expect(await glossaryDbRows(pg.db)).toEqual([])
+  }, T)
+
+  test("[FR-002][FR-011] 项目词表按 projectId 隔离，且与全局词互不影响", async () => {
+    await replace({ scope: "project", projectId: "p1", terms: ["Alpha"], userId: "gl-u1", now: NOW })
+    await replace({ scope: "project", projectId: "p2", terms: ["Beta"], userId: "gl-u1", now: NOW })
+    await replace({ scope: "global", terms: ["Alpha"], userId: "gl-u1", now: NOW })
+
+    expect(await listVoiceGlossary(pg.db, "p1")).toEqual(["Alpha"])
+    expect(await listVoiceGlossary(pg.db, "p2")).toEqual(["Beta"])
+    expect(await listVoiceGlossary(pg.db, "p3")).toEqual([])
+    expect(await listGlobalVoiceGlossary(pg.db)).toEqual(["Alpha"])
+
+    await replace({ scope: "project", projectId: "p1", terms: ["Beta"], userId: "gl-u2", now: NOW + 10 })
+    expect(await listVoiceGlossary(pg.db, "p1")).toEqual(["Beta"])
+    expect(await listVoiceGlossary(pg.db, "p2")).toEqual(["Beta"])
+    expect(await listGlobalVoiceGlossary(pg.db)).toEqual(["Alpha"])
+  }, T)
+
+  test("[FR-004][FR-011] 非法词条整次拒绝：抛输入错误、原词表与元数据不变、错误不含词条原文", async () => {
+    await replace({ scope: "global", terms: ["Alpha", "Beta"], userId: "gl-u1", now: NOW })
+    const secret = "绝密专名甲乙"
+
+    const error = await failureOf(
+      pg.db.transaction((tx) =>
+        replaceVoiceGlossaryTerms(tx, {
+          scope: "global",
+          terms: ["Alpha", `${secret} 空格`],
+          userId: "gl-u2",
+          now: NOW + 50,
+        }),
+      ),
+    )
+
+    expect(error).toBeInstanceOf(VoiceGlossaryInputError)
+    const inputError = error as VoiceGlossaryInputError
+    expect(inputError.code).toBe("invalid_term")
+    expect(inputError.index).toBe(1)
+    expect(error.message).not.toContain("绝密")
+    expect(JSON.stringify(inputError)).not.toContain("绝密")
+
+    const rows = await glossaryDbRows(pg.db)
+    expect(rows.map((row) => row.term)).toEqual(["Alpha", "Beta"])
+    for (const row of rows) {
+      expect(row.createdBy).toBe("gl-u1")
+      expect(row.timeCreated).toBe(NOW)
+      expect(row.timeUpdated).toBe(NOW)
+    }
+  }, T)
+
+  test("[FR-004][FR-011] 非法 scope/projectId 组合被拒绝且不写入", async () => {
+    const globalWithProject = await failureOf(
+      pg.db.transaction((tx) =>
+        replaceVoiceGlossaryTerms(tx, {
+          scope: "global",
+          projectId: "p-bad",
+          terms: ["Alpha"],
+          userId: "gl-u1",
+          now: NOW,
+        }),
+      ),
+    )
+    expect(globalWithProject).toBeInstanceOf(VoiceGlossaryInputError)
+    expect((globalWithProject as VoiceGlossaryInputError).code).toBe("bad_request")
+
+    const projectWithoutProject = await failureOf(
+      pg.db.transaction((tx) =>
+        replaceVoiceGlossaryTerms(tx, {
+          scope: "project",
+          terms: ["Alpha"],
+          userId: "gl-u1",
+          now: NOW,
+        }),
+      ),
+    )
+    expect(projectWithoutProject).toBeInstanceOf(VoiceGlossaryInputError)
+    expect((projectWithoutProject as VoiceGlossaryInputError).code).toBe("bad_request")
+
+    const blankProject = await failureOf(
+      pg.db.transaction((tx) =>
+        replaceVoiceGlossaryTerms(tx, {
+          scope: "project",
+          projectId: "   ",
+          terms: ["Alpha"],
+          userId: "gl-u1",
+          now: NOW,
+        }),
+      ),
+    )
+    expect(blankProject).toBeInstanceOf(VoiceGlossaryInputError)
+
+    expect(await glossaryDbRows(pg.db)).toEqual([])
+  }, T)
+
+  test("[FR-004] 作用域上限：global 100 接受/101 拒绝，project 200 接受/201 拒绝；超限不部分写入", async () => {
+    const make = (prefix: string, n: number) =>
+      Array.from({ length: n }, (_, i) => `${prefix}${String(i).padStart(3, "0")}`)
+
+    const global100 = make("全", 100)
+    await replace({ scope: "global", terms: global100, userId: "gl-u1", now: NOW })
+    expect(await listGlobalVoiceGlossary(pg.db)).toHaveLength(100)
+
+    const global101 = make("全", 101)
+    const globalError = await failureOf(
+      pg.db.transaction((tx) =>
+        replaceVoiceGlossaryTerms(tx, {
+          scope: "global",
+          terms: global101,
+          userId: "gl-u2",
+          now: NOW + 10,
+        }),
+      ),
+    )
+    expect(globalError).toBeInstanceOf(VoiceGlossaryInputError)
+    expect((globalError as VoiceGlossaryInputError).code).toBe("too_many_terms")
+    expect(globalError.message).not.toContain(global101[100]!)
+    expect(await listGlobalVoiceGlossary(pg.db)).toHaveLength(100)
+    const afterGlobalReject = await glossaryDbRows(pg.db)
+    expect(afterGlobalReject.every((row) => row.timeUpdated === NOW)).toBe(true)
+
+    const project200 = make("项", 200)
+    await replace({ scope: "project", projectId: "p-limit", terms: project200, userId: "gl-u1", now: NOW + 20 })
+    expect(await listVoiceGlossary(pg.db, "p-limit")).toHaveLength(200)
+
+    const project201 = make("项", 201)
+    const projectError = await failureOf(
+      pg.db.transaction((tx) =>
+        replaceVoiceGlossaryTerms(tx, {
+          scope: "project",
+          projectId: "p-limit",
+          terms: project201,
+          userId: "gl-u2",
+          now: NOW + 30,
+        }),
+      ),
+    )
+    expect(projectError).toBeInstanceOf(VoiceGlossaryInputError)
+    expect((projectError as VoiceGlossaryInputError).code).toBe("too_many_terms")
+    expect(projectError.message).not.toContain(project201[200]!)
+    expect(await listVoiceGlossary(pg.db, "p-limit")).toHaveLength(200)
+    const afterProjectReject = (await glossaryDbRows(pg.db)).filter((row) => row.projectId === "p-limit")
+    expect(afterProjectReject.every((row) => row.timeUpdated === NOW + 20)).toBe(true)
+  }, T)
+
+  test("[FR-004][FR-011][FR-023] DB 错误使整个替换回滚：删除/更新/插入无半截，错误不含词条原文", async () => {
+    await replace({ scope: "global", terms: ["Alpha", "Beta"], userId: "gl-u1", now: NOW })
+    const before = await glossaryDbRows(pg.db)
+
+    // 不存在的 created_by 触发 FK 23503；若前序 delete/update 已执行，必须在事务回滚时一并撤销。
+    const error = await failureOf(
+      pg.db.transaction((tx) =>
+        replaceVoiceGlossaryTerms(tx, {
+          scope: "global",
+          terms: ["Alpha", "Gamma"],
+          userId: "gl-missing-user",
+          now: NOW + 50,
+        }),
+      ),
+    )
+
+    expect(error).toBeInstanceOf(VoiceGlossaryWriteError)
+    const writeError = error as VoiceGlossaryWriteError
+    expect(writeError.sqlState).toBe("23503")
+    expect(pgErrorCode(error)).toBe("23503")
+    expect(error.message).not.toContain("Gamma")
+
+    const after = await glossaryDbRows(pg.db)
+    expect(after).toEqual(before)
+    expect(after.map((row) => row.term)).toEqual(["Alpha", "Beta"])
+  }, T)
+
+  test("[FR-007][FR-023] created_by 外键 ON DELETE SET NULL：创建者账号删除后词条保留且 created_by 置空", async () => {
+    await replace({ scope: "global", terms: ["Alpha"], userId: "gl-u1", now: NOW })
+    const before = await glossaryDbRows(pg.db)
+    expect(before).toHaveLength(1)
+    expect(before[0]!.createdBy).toBe("gl-u1")
+
+    await pg.db.execute(sql`delete from auth.user where id = 'gl-u1'`)
+
+    const after = await glossaryDbRows(pg.db)
+    expect(after).toHaveLength(1)
+    expect(after[0]!.id).toBe(before[0]!.id)
+    expect(after[0]!.term).toBe("Alpha")
+    expect(after[0]!.createdBy).toBeNull()
+    expect(after[0]!.timeCreated).toBe(NOW)
+    expect(after[0]!.timeUpdated).toBe(NOW)
+    expect(await listGlobalVoiceGlossary(pg.db)).toEqual(["Alpha"])
+  }, T)
+
+  test("[FR-007][FR-023] 仅写行内元数据：不写 auth.audit_event，且替换/非法/DB 错误均不回显或打印词条原文", async () => {
+    const secretA = "SecretAlpha"
+    const secretB = "SecretBeta"
+    const consoleCalls: unknown[][] = []
+    const methods = ["log", "info", "warn", "error", "debug"] as const
+    const originals = methods.map((method) => [method, console[method]] as const)
+
+    for (const method of methods) {
+      ;(console as unknown as Record<string, (...args: unknown[]) => void>)[method] = (...args: unknown[]) => {
+        consoleCalls.push(args)
+      }
+    }
+
+    try {
+      await replace({ scope: "global", terms: [secretA, secretB], userId: "gl-u1", now: NOW })
+
+      const invalidError = await failureOf(
+        pg.db.transaction((tx) =>
+          replaceVoiceGlossaryTerms(tx, {
+            scope: "global",
+            terms: [`${secretA} 空格`],
+            userId: "gl-u1",
+            now: NOW + 10,
+          }),
+        ),
+      )
+      const dbError = await failureOf(
+        pg.db.transaction((tx) =>
+          replaceVoiceGlossaryTerms(tx, {
+            scope: "global",
+            // 保留 SecretBeta 之外新增一条，才会触发悬空 created_by 的 FK 错误。
+            terms: [secretB, "NewTerm"],
+            userId: "gl-missing-user",
+            now: NOW + 20,
+          }),
+        ),
+      )
+
+      expect(invalidError).toBeInstanceOf(VoiceGlossaryInputError)
+      expect(dbError).toBeInstanceOf(VoiceGlossaryWriteError)
+
+      const exposed = JSON.stringify({
+        invalid: invalidError.message,
+        db: dbError.message,
+        console: consoleCalls,
+      })
+      expect(exposed).not.toContain("Secret")
+      expect(exposed).not.toContain("NewTerm")
+      expect(exposed).not.toContain("绝密")
+    } finally {
+      for (const [method, original] of originals) {
+        ;(console as unknown as Record<string, unknown>)[method] = original
+      }
+    }
+
+    expect(await listGlobalVoiceGlossary(pg.db)).toEqual([secretA, secretB])
+    const auditCount = rowsOf(await pg.db.execute(sql`select count(*)::int as n from auth.audit_event`))[0]?.n
+    expect(Number(auditCount)).toBe(0)
+  }, T)
+
+  test("[FR-011] 事务内先取 pg_advisory_xact_lock（全局/项目锁键不同）再做差异读写", async () => {
+    const seen: { text: string; params: unknown[] }[] = []
+
+    await pg.db.transaction(async (tx) => {
+      const wrapped = {
+        execute: (query: SQL) => {
+          seen.push(inspectSql(query))
+          return tx.execute(query)
+        },
+      }
+      await replaceVoiceGlossaryTerms(wrapped, {
+        scope: "global",
+        terms: ["Alpha"],
+        userId: "gl-u1",
+        now: NOW,
+      })
+    })
+
+    expect(seen[0]?.text).toContain("pg_advisory_xact_lock(hashtext(")
+    expect(seen[0]?.params).toContain("voice_glossary:global")
+    expect(seen.filter((query) => query.text.includes("pg_advisory_xact_lock"))).toHaveLength(1)
+    const globalLockIndex = seen.findIndex((query) => query.text.includes("pg_advisory_xact_lock"))
+    const globalNextIndex = seen.findIndex(
+      (query, index) => index > globalLockIndex && /\b(select|update|delete|insert)\b/i.test(query.text),
+    )
+    expect(globalLockIndex).toBe(0)
+    expect(globalNextIndex).toBeGreaterThan(globalLockIndex)
+
+    seen.length = 0
+    await pg.db.transaction(async (tx) => {
+      const wrapped = {
+        execute: (query: SQL) => {
+          seen.push(inspectSql(query))
+          return tx.execute(query)
+        },
+      }
+      await replaceVoiceGlossaryTerms(wrapped, {
+        scope: "project",
+        projectId: "p-lock",
+        terms: ["Beta"],
+        userId: "gl-u1",
+        now: NOW,
+      })
+    })
+
+    expect(seen[0]?.text).toContain("pg_advisory_xact_lock(hashtext(")
+    expect(seen[0]?.params).toContain("voice_glossary:project:p-lock")
+    expect(seen.filter((query) => query.text.includes("pg_advisory_xact_lock"))).toHaveLength(1)
+  }, T)
 })
