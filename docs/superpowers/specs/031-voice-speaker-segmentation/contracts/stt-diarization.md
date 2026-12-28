@@ -103,6 +103,7 @@ limits:
 ```
 
 - `cam++` 模型：`speech_campplus_sv_zh-cn_16k-common`（约 27MB），CPU；`MODELSCOPE_CACHE` 指向本地模型目录；模型文件不进入 git；`deploy/voice/MODELS.md` + `models.sha256.example` 补充来源/许可/路径；`entrypoint.sh` 校验后执行自定义 2pass 启动层；`docker-compose.yaml` 挂载 `2pass` 代码与配置、更新 `STT__LIMITS__MAX_SESSION_SECONDS=10800`。
+- 运行时默认：`hotwords: []`（不再携带演示词，按案件显式配置）；`limits.audio_queue_chunks: 256`（约 10.2s 缓冲，避免 finalize 阻塞期间按上游 64 块默认值丢音频）；finalize 中离线二遍与 cam++ embedding 并行提交到执行器，减少阻塞时长。
 - 无 GPU 依赖；不在单人口述/右栏会话加载 cam++（懒加载）；加载失败只影响说话人分离并降级单人转写。
 - `deploy/voice/assert-assets.ts` 增加静态断言：长会话限制≥7200、spk_model 配置、2pass 挂载/入口、cam++ 模型示例路径、既有安全断言保持全过。
 

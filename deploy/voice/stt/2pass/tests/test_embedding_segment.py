@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -485,6 +486,62 @@ def test_t004_timeline_without_ingest_ts_falls_back_to_local_bounds():
     segment = diarization.get_session("sess-no-ingest")["segments"][0]
     assert segment["startMs"] == pytest.approx(0.0)
     assert segment["endMs"] == pytest.approx(1000.0)
+
+
+def test_t004_finalize_runs_offline_and_embedding_concurrently():
+    offline_started = threading.Event()
+    embed_started = threading.Event()
+    release = threading.Event()
+
+    class BlockingOffline:
+        def generate(self, input: Any, **kwargs: Any) -> list[dict[str, str]]:
+            offline_started.set()
+            assert release.wait(timeout=5)
+            return [{"text": "四十七秒"}]
+
+    class BlockingEmbedding:
+        def generate(self, input: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            embed_started.set()
+            assert release.wait(timeout=5)
+            return [{"spk_embedding": DEFAULT_EMBEDDING}]
+
+    loader = FakeLoader(BlockingEmbedding())
+    embedder = _make_provider(loader)
+    executor = ThreadPoolExecutor(max_workers=2)
+    try:
+        stream = stt_2pass.TwoPassStream(
+            FakeStreamingAsr(""),
+            executor,
+            (0, 10, 5),
+            BlockingOffline(),
+            120.0,
+            "",
+            speaker_embedder=embedder,
+        )
+
+        async def scenario() -> tuple[bool, list[Any]]:
+            with _session_context("sess-concurrent"):
+                await stream.push_audio(AudioChunk(data=SECOND_PCM, ingest_ts=0.0))
+                finalize = asyncio.create_task(stream.finalize())
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and not (
+                    offline_started.is_set() and embed_started.is_set()
+                ):
+                    await asyncio.sleep(0.01)
+                both_started = offline_started.is_set() and embed_started.is_set()
+                release.set()
+                await asyncio.wait_for(finalize, timeout=5)
+                return both_started, [event async for event in stream.events()]
+
+        both_started, events = asyncio.run(scenario())
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+    assert both_started is True
+    assert [event.text for event in _finals(events)] == ["47秒"]
+    segment = diarization.get_session("sess-concurrent")["segments"][0]
+    assert segment["embedding"] == DEFAULT_EMBEDDING
 
 
 def test_t004_extracts_192_dim_embedding_in_executor():

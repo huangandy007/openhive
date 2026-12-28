@@ -360,17 +360,32 @@ class TwoPassStream(FunasrStream):
             last_ingest_ts = self._last_ingest_ts
             self._first_ingest_ts = None
             self._last_ingest_ts = None
+        session_id = diarization.get_diarization_session_id()
         text = self._hypothesis
+        # Start the offline pass and speaker embedding in parallel so finalize
+        # blocks the session feeder for max(two passes), not their sum.
+        offline_future = None
         if pcm and len(pcm) // 2 <= self._max_offline_samples:
+            offline_future = loop.run_in_executor(self._executor, self._offline_text, pcm)
+        embed_future = None
+        if (
+            session_id
+            and pcm
+            and self._speaker_embedder is not None
+            and self._speaker_embedder.enabled
+        ):
+            embed_future = loop.run_in_executor(
+                self._executor, self._speaker_embedder.extract, pcm
+            )
+        if offline_future is not None:
             try:
-                offline = await loop.run_in_executor(self._executor, self._offline_text, pcm)
+                offline = await offline_future
             except Exception:
                 logger.exception("two_pass.offline_failed", audio_bytes=len(pcm))
             else:
                 if offline.strip():
                     text = offline
         text = to_arabic(text)
-        session_id = diarization.get_diarization_session_id()
         if session_id:
             start_ms, end_ms = _resolve_segment_bounds(
                 audio_ms=audio_ms,
@@ -379,15 +394,9 @@ class TwoPassStream(FunasrStream):
                 last_ingest_ts=last_ingest_ts,
             )
             embedding = None
-            if (
-                pcm
-                and self._speaker_embedder is not None
-                and self._speaker_embedder.enabled
-            ):
+            if embed_future is not None:
                 try:
-                    embedding = await loop.run_in_executor(
-                        self._executor, self._speaker_embedder.extract, pcm
-                    )
+                    embedding = await embed_future
                 except Exception as exc:
                     logger.warning(
                         "two_pass.spk_embedding_failed",

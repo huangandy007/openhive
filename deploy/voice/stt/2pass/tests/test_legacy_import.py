@@ -40,7 +40,7 @@ def test_legacy_config_loads():
     assert options["vad_model"] == "fsmn-vad"
     assert options["punc_model"] == "ct-punc"
     assert options["max_offline_seconds"] == 120.0
-    assert options["hotwords"] == ["欧文分校", "格洛丽亚", "化合物筛选"]
+    assert options["hotwords"] == []
     assert settings.models["paraformer-zh-streaming"] == "funasr"
 
 

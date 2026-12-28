@@ -35,12 +35,16 @@ def test_t004_config_declares_spk_model_and_long_session_limit():
     assert options["vad_model"] == "fsmn-vad"
     assert options["punc_model"] == "ct-punc"
     assert options["max_offline_seconds"] == 120.0
-    assert options["hotwords"] == ["欧文分校", "格洛丽亚", "化合物筛选"]
+    # No demo hotwords ship by default; case-specific terms are configured explicitly.
+    assert options["hotwords"] == []
     assert settings.models["paraformer-zh-streaming"] == "funasr"
 
     # 2h recordings require >= 7200s; contract fixes 3h = 10800s.
     assert settings.limits.max_session_seconds == 10800
     assert settings.limits.max_session_seconds >= 7200
+    # Runtime queue must absorb finalize stalls (offline pass + cam++ embedding)
+    # without shedding audio at the upstream 64-chunk (2.56s) default.
+    assert settings.limits.audio_queue_chunks == 256
 
     # Existing VAD/endpointing behavior stays at the tuned baseline.
     assert settings.vad.threshold_dbfs == -40.0

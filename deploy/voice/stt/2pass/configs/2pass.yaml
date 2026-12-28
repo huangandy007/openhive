@@ -37,11 +37,9 @@ backends:
       spk_model: cam++
       # Optional bias terms for SeACo-Paraformer (`paraformer-zh`): names,
       # places, case jargon. One term per item, no spaces inside a term.
-      # Leave empty to disable. Restart the server after editing.
-      hotwords:
-        - 欧文分校
-        - 格洛丽亚
-        - 化合物筛选
+      # Empty by default (no demo terms): configure case-specific terms
+      # explicitly. Restart the server after editing.
+      hotwords: []
 
 models:
   paraformer-zh-streaming: funasr
@@ -49,3 +47,7 @@ models:
 limits:
   # 3h session ceiling: covers the 2h acceptance recording (upstream default 3600).
   max_session_seconds: 10800
+  # Finalize (offline re-decode + cam++ embedding) blocks the session feeder
+  # for ~1-2s; the upstream 64-chunk default (2.56s at 40ms/frame) sheds audio
+  # during continuous short-utterance speech. 256 chunks = ~10.2s headroom.
+  audio_queue_chunks: 256
