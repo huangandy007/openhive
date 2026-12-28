@@ -32,9 +32,9 @@ curl -s --max-time 3 http://127.0.0.1:8765/healthz   # GoNavi
 规则：
 
 - **端口在听 ≠ 服务可用**：8002 看 `readyz`，8765 看 `healthz`，3010 看 `STACK_READY` 的 `db` 字段。
-- **要测语音**，真栈必须**从一开始**带 `OPENHIVE_VOICE_ENABLED=1` 与 `REAL_STACK_STT_PORT=8002` 起
-  （见下方「语音联调变体」）。栈已经在跑时这两个变量加不进去，只能重启栈，或临时开 3012 前门
-  （见 `../启动_stt-server.md` 第八节）。
+- **要测语音**，真栈的「本机唯一启动命令」已默认带 `OPENHIVE_VOICE_ENABLED=1` 与 `REAL_STACK_STT_PORT=8002`，
+  另需按 `../启动_stt-server.md` 起 8002 语音后端并确认 `readyz` 为 ready。栈已经在跑但没带这两个变量时
+  只能重启栈，或临时开 3012 前门（见 `../启动_stt-server.md` 第八节）。
 - **要测浏览器自动化（本机助手）**，真栈必须带 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 起（已含在「本机唯一启动命令」里）；
   漏了不会报错，只是 `/openhive/browser-automation/status` 返回 `enabled:false`、前端按设计隐藏入口。
 - **不要重复启动**：3010/4711 有残留先按「改代码怎么生效」里的端口检查杀掉；8765 由计划任务常驻，
@@ -64,10 +64,12 @@ REAL_STACK_STATE_DIR="D:/openhive-stack-state" \
 OPENHIVE_ASSETS_ROOT="D:/assets" \
 REAL_STACK_DB=remote \
 OPENHIVE_BROWSER_AUTOMATION_ENABLED=1 \
+OPENHIVE_VOICE_ENABLED=1 \
+REAL_STACK_STT_PORT=8002 \
 bun e2e/real-stack/stack.ts
 ```
 
-四个变量各自防一种「悄悄跑偏」，**漏一个都不会报错**，只是落到了别处或静默关掉功能：
+六个变量各自防一种「悄悄跑偏」，**漏一个都不会报错**，只是落到了别处或静默关掉功能：
 
 | 变量 | 漏了会怎样 | 取值理由 |
 |---|---|---|
@@ -75,31 +77,19 @@ bun e2e/real-stack/stack.ts
 | `REAL_STACK_STATE_DIR` | 用 `mkdtempSync` 临时目录，**一停栈沙箱/工作区全没** | 固定 `D:\openhive-stack-state`：`%TEMP%` 下那份曾被 C 盘清理删掉过一次 |
 | `OPENHIVE_ASSETS_ROOT` | 回落到 `/assets`，在 Windows 上解析成**当前盘符根**（现在恰好也是 `D:\assets`） | 显式钉死，免得哪天 cwd 换盘就指向别处、AI 资产「凭空消失」 |
 | `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` | 后端 `/openhive/browser-automation/status` 返回 `enabled:false`，前端**按设计隐藏**浏览器助手入口 / 引导卡（默认关闭，fail-closed），本机助手中继也不启动 | 本地验收浏览器自动化（028 本机助手）必须开；仅精确 `"1"` 生效，未设或其他值都等于关闭 |
+| `OPENHIVE_VOICE_ENABLED=1` | 内核身份 `features.voice=false`，麦克风按钮不出现（`packages/opencode/src/server/openhive/gateway.ts:274`） | 本地验收语音转文字必须开；从起栈起生效 |
+| `REAL_STACK_STT_PORT=8002` | 3010 前门不代理 `/stt`，点麦克风报「语音服务繁忙」、控制台 WS 握手建不起来 | 3010 前门把 `/stt` 转到 8002 语音后端（`stack.ts` 的 `sttProxy`）；需 8002 已 `readyz` |
 
-### 语音联调变体（要测语音转文字时用这一条）
+### 语音联调（语音转文字）
 
-基础命令上**只加两个变量**，其余不动：
+语音的两个变量已并入「本机唯一启动命令」默认带上；测语音时只需按 `../启动_stt-server.md` 确保
+8002 stt-server 已就绪（`curl :8002/readyz` → `{"status":"ready"}`），stt-server 与栈谁先起都行。
+浏览器开 3010 登录后进会话点麦克风即可。
 
-```bash
-cd packages/app
-REAL_STACK_STATE_DIR="D:/openhive-stack-state" \
-OPENHIVE_ASSETS_ROOT="D:/assets" \
-REAL_STACK_DB=remote \
-OPENHIVE_BROWSER_AUTOMATION_ENABLED=1 \
-OPENHIVE_VOICE_ENABLED=1 \
-REAL_STACK_STT_PORT=8002 \
-bun e2e/real-stack/stack.ts
-```
-
-| 变量 | 作用 | 漏了会怎样 |
-|---|---|---|
-| `OPENHIVE_VOICE_ENABLED=1` | 内核身份 `features.voice=true`（`packages/opencode/src/server/openhive/gateway.ts:274`） | 麦克风按钮不出现 |
-| `REAL_STACK_STT_PORT=8002` | 3010 前门把 `/stt` 转到语音后端（`stack.ts` 的 `sttProxy`） | 点麦克风报「语音服务繁忙」，控制台 WS 握手建不起来 |
-
-- 前提：8002 已 `readyz`（启动方法见 `../启动_stt-server.md`）；stt-server 与栈谁先起都行，但**栈必须带变量起**。
-- 不设 `REAL_STACK_STT_PORT` 时行为与原来完全一致，真栈不依赖 stt-server 是否在跑。
-- 栈已经在跑且没带变量 ⇒ 只能重启栈，或临时开 3012 前门（`../启动_stt-server.md` 第八节）。
-- 这组语音变量与 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 互不影响，可同时带。
+- 变量只对**本次启动**生效：栈已经在跑但漏了这两个变量 ⇒ 只能重启栈，或临时开 3012 前门（`../启动_stt-server.md` 第八节）。
+- 不设 `REAL_STACK_STT_PORT` 时 `/stt` 代理关闭，真栈本身不依赖 stt-server 是否在跑。
+- 语音变量与 `OPENHIVE_BROWSER_AUTOMATION_ENABLED=1` 互不影响，可同时带。
+- 起栈后核对（需先登录拿 cookie）：`/openhive/auth/me` 的 `features.voice` 应为 `true`，且经 3010 的 `/stt/healthz` 应返回 `{"status":"ok"}`（JSON，而不是 SPA 的 HTML）。
 
 ### 浏览器自动化（本机助手）开关
 
