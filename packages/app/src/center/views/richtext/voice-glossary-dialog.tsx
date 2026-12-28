@@ -24,6 +24,7 @@ import { createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { useLanguage } from "@/context/language"
 import { showToast } from "@/utils/toast"
 import { createGlossaryApi, type GlossaryApi, type GlossarySnapshot } from "@/voice/glossary-api"
+import { 解析词条, 词表相等, 需覆盖确认 } from "@/voice/glossary-terms"
 
 export interface VoiceGlossaryDialogProps {
   /** 注入客户端（测试替身）；省略时用真实 `createGlossaryApi()`。 */
@@ -34,7 +35,7 @@ export interface VoiceGlossaryDialogProps {
   onClose?: () => void
 }
 
-type 状态 = "loading" | "ready" | "failed" | "unavailable"
+type 状态 = "loading" | "ready" | "failed" | "unavailable" | "readonly"
 
 type 提示键 =
   | "voice.glossary.projectUnavailable"
@@ -55,17 +56,7 @@ interface 待确认状态 {
   最新快照: GlossarySnapshot
 }
 
-/** 批量粘贴切分：换行 / 中英文逗号 / 顿号；逐项 trim，丢弃空项（不在此处校验或去重，服务端权威）。 */
-export function 解析词条(文本: string): string[] {
-  return 文本
-    .split(/[,\n\r，、]+/)
-    .map((词) => 词.trim())
-    .filter((词) => 词.length > 0)
-}
-
-function 词表相等(左: readonly string[], 右: readonly string[]): boolean {
-  return 左.length === 右.length && 左.every((词, 索引) => 词 === 右[索引])
-}
+export { 解析词条 } from "@/voice/glossary-terms"
 
 export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Element {
   const 语言 = useLanguage()
@@ -104,6 +95,11 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
     const 结果 = await 接口.project(projectId)
     if (已释放 || 已通知关闭) return
     if (结果.kind !== "ok") {
+      if (结果.status === 403 || 结果.code === "forbidden") {
+        设状态("readonly")
+        设错误(undefined)
+        return
+      }
       设状态("failed")
       设错误({ 键: "voice.glossary.loadFailed" })
       return
@@ -126,14 +122,14 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
     void 载入(项目)
   })
 
-  const 只读 = () => 强制只读() || 快照()?.canManageProject !== true
+  const 只读 = () => 状态() === "readonly" || 强制只读() || 快照()?.canManageProject !== true
   const 可编辑 = () => 状态() === "ready" && !只读() && !保存中() && 待确认() === undefined
   const 可保存 = () => 可编辑()
 
   const 提示文案 = () => {
     const 当前 = 错误()
     const 键: 提示键 | undefined =
-      当前?.键 ?? (状态() === "ready" && 只读() ? "voice.glossary.readonlyProject" : undefined)
+      当前?.键 ?? ((状态() === "ready" || 状态() === "readonly") && 只读() ? "voice.glossary.readonlyProject" : undefined)
     if (!键) return undefined
     if (键 === "voice.glossary.tooManyTerms") {
       return 语言.t(键, { limit: 当前?.数量 ?? 快照()?.limits.project ?? 200 })
@@ -216,7 +212,7 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
       return
     }
     const 最新词 = 最新.value.project
-    if (!词表相等(最新词, 当前基线) && !词表相等(提交词, 最新词)) {
+    if (需覆盖确认(当前基线, 提交词, 最新词)) {
       设保存中(false)
       设待确认({ 词: 提交词, 最新快照: 最新.value })
       return
@@ -269,7 +265,7 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
               data-slot="voice-glossary-project-terms"
               rows={8}
               value={文本()}
-              disabled={状态() !== "ready"}
+              disabled={状态() !== "ready" && 状态() !== "readonly"}
               readOnly={只读() || 保存中() || 待确认() !== undefined}
               aria-readonly={只读() || 保存中() || 待确认() !== undefined ? "true" : undefined}
               placeholder={语言.t("voice.glossary.placeholder")}
@@ -321,7 +317,14 @@ export function VoiceGlossaryDialog(props: VoiceGlossaryDialogProps): JSX.Elemen
           </div>
         </DialogBody>
         <DialogFooter>
-          <ButtonV2 data-slot="voice-glossary-cancel" type="button" variant="neutral" autofocus onClick={关}>
+          <ButtonV2
+            data-slot="voice-glossary-cancel"
+            type="button"
+            variant="neutral"
+            autofocus
+            disabled={保存中()}
+            onClick={关}
+          >
             {语言.t("voice.glossary.cancel")}
           </ButtonV2>
           <ButtonV2

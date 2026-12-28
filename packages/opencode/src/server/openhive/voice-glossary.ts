@@ -29,7 +29,6 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstab
 import { inTransaction } from "./case-store"
 import { 过门, type Deps } from "./case-ui-routes"
 import { OpenhivePg } from "./pg"
-import { 成员角色 } from "./project-actor"
 import { 合并快照词表 } from "./voice-glossary-store"
 
 export const PREFIX = "/openhive/voice"
@@ -118,12 +117,14 @@ function 读体(request: HttpServerRequest.HttpServerRequest) {
 }
 
 /**
- * 事务/约束类 SQLSTATE 映射 409 `constraint_conflict`：
- * 23xxx 完整性约束（唯一/外键/CHECK/NOT NULL）、40001 序列化失败、40P01 死锁、55P03 锁不可用。
+ * 并发/约束类 SQLSTATE 映射 409 `constraint_conflict`：
+ * - 23505 唯一约束（并发写入撞唯一索引）、23514 CHECK 违例（约束兜底拒绝）；
+ * - 40001 序列化失败、40P01 死锁、55P03 锁不可用（可重试的事务冲突）。
+ * 其余 23xxx（如 23503 外键、23502 NOT NULL）属服务端内部数据/完整性问题 ⇒ 500 `internal_error`。
  */
 function 是约束冲突(sqlState: string | undefined): boolean {
   if (sqlState === undefined) return false
-  return sqlState.startsWith("23") || sqlState === "40001" || sqlState === "40P01" || sqlState === "55P03"
+  return sqlState === "23505" || sqlState === "23514" || sqlState === "40001" || sqlState === "40P01" || sqlState === "55P03"
 }
 
 type 词条规范化失败 = Extract<ReturnType<typeof normalizeVoiceGlossaryTerms>, { readonly ok: false }>
@@ -205,7 +206,7 @@ function handleProjectGlossary(request: HttpServerRequest.HttpServerRequest, dep
     if (HttpServerResponse.isHttpServerResponse(门)) return 门
 
     const pid = projectId!
-    const 角色 = yield* 成员角色({ pg: deps.pg(), database: deps.database }, 门.user.id, pid)
+    // `过门` 已做过成员判定并带回角色（不再重复查一次成员名册 / 每用户库）。
     const 读取 = yield* Effect.promise(async () => {
       const [project, global] = await Promise.all([
         listVoiceGlossary(deps.pg(), pid),
@@ -219,7 +220,7 @@ function handleProjectGlossary(request: HttpServerRequest.HttpServerRequest, dep
         projectId: pid,
         project: 读取.project,
         global: 读取.global,
-        role: 角色,
+        role: 门.角色,
         isAdmin: 门.user.isAdmin,
       }),
     )

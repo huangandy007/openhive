@@ -162,7 +162,7 @@ export function 过门(
   deps: Deps,
   projectId: string | null,
   选项: { readonly 要属主?: boolean; readonly 已知身份?: User.Info; readonly 属主拒绝文案?: string } = {},
-): Effect.Effect<{ readonly user: User.Info } | HttpServerResponse.HttpServerResponse> {
+): Effect.Effect<{ readonly user: User.Info; readonly 角色: string } | HttpServerResponse.HttpServerResponse> {
   return Effect.gen(function* () {
     const user = 选项.已知身份 !== undefined ? Option.some(选项.已知身份) : yield* 身份
     if (Option.isNone(user)) return HttpServerResponse.empty({ status: 401 })
@@ -171,7 +171,7 @@ export function 过门(
     if (角色 === undefined) return fail(403, "不是该项目成员", "forbidden")
     if (选项.要属主 === true && 角色 !== "owner")
       return fail(403, 选项.属主拒绝文案 ?? "只有项目属主能维护字段别名", "forbidden")
-    return { user: user.value }
+    return { user: user.value, 角色 }
   })
 }
 

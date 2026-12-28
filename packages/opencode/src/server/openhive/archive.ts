@@ -110,6 +110,8 @@ import {
 } from "@opencode-ai/auth/project-member"
 // 【保留的定制 · 同步上游时不要丢】项目级启用（2026-10-27）：删项目要清掉它的启用关系行。
 import { removeProjectEnablement } from "@opencode-ai/asset-service/enablement"
+// 【保留的定制 · 同步上游时不要丢】032 语音专有名词表：删项目要清掉该项目的词表行（无外键）。
+import { removeVoiceGlossaryForProject } from "@opencode-ai/auth/voice-glossary"
 import { nowSeconds } from "@opencode-ai/auth/time"
 import { Database } from "@opencode-ai/core/database/database"
 import { Global } from "@opencode-ai/core/global"
@@ -743,6 +745,9 @@ function handleDelete(request: HttpServerRequest.HttpServerRequest, deps: Deps) 
         //    ⚠️ `removeAll` 的入参是**带 brand 的** `ProjectSchema.ID`（`./directories.ts` 的
         //    `RemoveAllInput`）⇒ 这里必须 `.make(...)`，不能直接把裸串塞进去。
         yield* deps.directories.removeAll({ projectID: ProjectV2.ID.make(projectId) })
+        // ── 4b. 语音专有名词表（032）：在删成员关系**之前**清（幂等；中途失败时成员还在 ⇒
+        //    重试仍走完整分支，不会因成员已空落进早退分支留下永久孤儿）。无外键指向项目。
+        yield* Effect.promise(() => removeVoiceGlossaryForProject(pg, projectId))
         // ── 5. ① 成员关系（**全体**，不只是我这一行）＋ ② 归档标记 / 共享名字 ──
         //    这一步是「项目从所有人的清单里消失」那一下；前面的失败重试到这里都还是空转（可重入）。
         yield* Effect.promise(() => removeAllMembers(pg, { projectId }))

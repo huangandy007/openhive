@@ -74,7 +74,11 @@ export const userIdentityLayer = HttpRouter.middleware<{ requires: UserIdentity.
         if (OpenhiveBrowserAutomation.isBridgeWsPath(request.method, url.pathname)) return yield* effect
 
         const user = yield* authenticate(request, secret)
-        if (!user) return HttpServerResponse.empty({ status: UNAUTHORIZED })
+        if (!user)
+          return HttpServerResponse.jsonUnsafe(
+            { error: "unauthorized", code: "unauthorized" },
+            { status: UNAUTHORIZED },
+          )
 
         // 身份与取连接钩子**同源注入**：下游拿到 `User` 的每一处，必然同时拿到按该身份
         // 换库的能力；反过来，没有身份就不给钩子（否则钩子会去猜一个主体）。

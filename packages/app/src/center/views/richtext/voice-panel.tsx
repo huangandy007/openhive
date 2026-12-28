@@ -149,8 +149,18 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
   // 缺 provider 时与仓库其余弹窗一致当场抛错，不静默降级）。
   const 词表对话框 = useDialog()
   const 项目ID = () => props.projectId ?? currentProject()?.id
+  // 032 修复：弹窗挂在 DialogProvider 自己的 root 上，不随本组件 owner 自动销毁；
+  // 这里显式持有句柄，在卸载/切文档/隐藏/收起面板时关闭，避免残留弹窗误写旧项目词表。
+  const 词表弹窗: { 当前: { close: () => void } | undefined } = { 当前: undefined }
+  const 关词表弹窗 = () => {
+    const 句柄 = 词表弹窗.当前
+    词表弹窗.当前 = undefined
+    句柄?.close()
+  }
   const 点专有名词 = () => {
-    void 词表对话框.show(() => <VoiceGlossaryDialog api={props.glossaryApi} projectId={项目ID()} />)
+    关词表弹窗()
+    const 项目 = 项目ID()
+    词表弹窗.当前 = 词表对话框.show(() => <VoiceGlossaryDialog api={props.glossaryApi} projectId={项目} />)
   }
   const [展开, 设展开] = createSignal(false)
   const [模式提示, 设模式提示] = createSignal<模式切换原因 | undefined>(undefined)
@@ -278,6 +288,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
         if (!分屏变了 && !被隐藏) return
         控制器().cancelForLifecycle()
         设展开(false)
+        关词表弹窗()
       },
       { defer: true },
     ),
@@ -290,6 +301,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
       () => {
         设展开(false)
         设模式提示(undefined)
+        关词表弹窗()
       },
       { defer: true },
     ),
@@ -297,9 +309,13 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
 
   // 面板收起 / 组件卸载时断开高度观察器（重新展开会由 ref 重新绑定）。
   createEffect(() => {
-    if (!展开()) 断开高度观察器()
+    if (!展开()) {
+      断开高度观察器()
+      关词表弹窗()
+    }
   })
   onCleanup(断开高度观察器)
+  onCleanup(关词表弹窗)
 
   // T008 elapsedMs 非响应式：录音/定稿期间每 100ms 滴答一次驱动重读，离开阶段或卸载即清理。
   const [计时滴, 设计时滴] = createSignal(0)

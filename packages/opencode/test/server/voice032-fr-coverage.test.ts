@@ -21,7 +21,7 @@ import { resolve } from "node:path"
  * 4. 额外守卫断言扫描范围内不应出现上述禁用定义，避免 `.todo("[FR-001]")` / `.if(false)` 之类的假绿；
  * 5. 计入标题里出现 `FR-NNN`（有无方括号均按编号识别）即计为该 FR 的直接覆盖；
  * 6. FR-001..FR-024 任一缺失即红，失败值列出缺失编号；
- * 7. 分母守卫（#013-03）：固定清单非空、每个文件可读且解析到至少一条用例标题、7 个新增文件各有计入标题、
+ * 7. 分母守卫（#013-03）：固定清单非空、每个文件可读且解析到至少一条用例标题、9 个新增文件各有计入标题、
  *    计入标题总数不小于 FR 总数、期望 FR 数为 24 且唯一，防止扫描为空/过滤过严时「一个都没有所以没缺」的假绿；
  * 8. 自测证明共享文件里旧同号 FR 标题会被 `[032]` 过滤掉，不计入覆盖。
  */
@@ -33,10 +33,12 @@ export const NEW_FEATURE_TEST_FILES = [
   "packages/auth/src/voice-glossary.test.ts",
   "packages/opencode/test/server/openhive-voice-glossary-store.test.ts",
   "packages/opencode/test/server/openhive-voice-glossary-route.test.ts",
+  "packages/opencode/test/server/openhive-voice-glossary-e2e.test.ts",
   "packages/opencode/test/server/voice032-defaults.test.ts",
   "packages/app/src/voice/glossary-api.test.ts",
   "packages/app/src/center/views/richtext/voice-glossary-dialog.test.tsx",
   "packages/app/src/components/settings-v2/glossary.test.tsx",
+  "packages/app/src/components/settings-v2/dialog-settings-v2.test.tsx",
 ] as const
 
 /** 030/031 起的共享测试文件（相对仓库根；只计标题含 `[032]` 的 032 自有测试）。 */
@@ -53,7 +55,7 @@ export const SHARED_FEATURE_TEST_FILES = [
   "packages/app/src/center/views/richtext/voice-richtext.test.tsx",
 ] as const
 
-/** 固定显式扫描清单（7 个新增文件 + 10 个共享文件；不含本守卫与无 FR 标签的 i18n/voice.test.ts）。 */
+/** 固定显式扫描清单（9 个新增文件 + 10 个共享文件；不含本守卫与无 FR 标签的 i18n/voice.test.ts）。 */
 export const FEATURE_TEST_FILES = [...NEW_FEATURE_TEST_FILES, ...SHARED_FEATURE_TEST_FILES] as const
 
 const 共享文件集合 = new Set<string>(SHARED_FEATURE_TEST_FILES)
@@ -529,9 +531,9 @@ describe("TDD-001 覆盖守卫（032 语音专有名词表）", () => {
   test("分母守卫：固定清单非空、每个文件可读且解析到用例、新增文件各有计入标题、计入总数不少于 FR 总数", () => {
     const { 每文件解析数, 每文件计入数, 缺失文件, 禁用定义 } = 收集覆盖()
     expect(缺失文件).toEqual([])
-    expect(NEW_FEATURE_TEST_FILES.length).toBe(7)
+    expect(NEW_FEATURE_TEST_FILES.length).toBe(9)
     expect(SHARED_FEATURE_TEST_FILES.length).toBe(10)
-    expect(FEATURE_TEST_FILES.length).toBe(17)
+    expect(FEATURE_TEST_FILES.length).toBe(19)
     expect(FEATURE_TEST_FILES).not.toContain("packages/app/src/i18n/voice.test.ts")
     expect(禁用定义).toEqual([])
     for (const 文件 of FEATURE_TEST_FILES) {

@@ -22,6 +22,7 @@ import { createSignal, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { useLanguage } from "@/context/language"
 import { showToast } from "@/utils/toast"
 import { createGlossaryApi, type GlobalGlossarySnapshot, type GlossaryApi } from "@/voice/glossary-api"
+import { 解析词条, 词表相等, 需覆盖确认 } from "@/voice/glossary-terms"
 
 export interface SettingsGlossaryV2Props {
   /** 注入客户端（测试替身）；省略时用真实 `createGlossaryApi()`。 */
@@ -46,17 +47,7 @@ interface 待确认状态 {
   最新快照: GlobalGlossarySnapshot
 }
 
-/** 批量粘贴切分：换行 / 中英文逗号 / 顿号；逐项 trim，丢弃空项（不在此处校验或去重，服务端权威）。 */
-export function 解析词条(文本: string): string[] {
-  return 文本
-    .split(/[,\n\r，、]+/)
-    .map((词) => 词.trim())
-    .filter((词) => 词.length > 0)
-}
-
-function 词表相等(左: readonly string[], 右: readonly string[]): boolean {
-  return 左.length === 右.length && 左.every((词, 索引) => 词 === 右[索引])
-}
+export { 解析词条 } from "@/voice/glossary-terms"
 
 export function SettingsGlossaryV2(props: SettingsGlossaryV2Props): JSX.Element {
   const 语言 = useLanguage()
@@ -185,7 +176,7 @@ export function SettingsGlossaryV2(props: SettingsGlossaryV2Props): JSX.Element 
       return
     }
     const 最新词 = 最新.value.global
-    if (!词表相等(最新词, 当前基线) && !词表相等(提交词, 最新词)) {
+    if (需覆盖确认(当前基线, 提交词, 最新词)) {
       设保存中(false)
       设待确认({ 词: 提交词, 最新快照: 最新.value })
       return

@@ -16,6 +16,7 @@ import {
   type GlobalGlossarySnapshot,
 } from "./glossary-api"
 import type { ProofreadFetch } from "./proofread-api"
+import { 解析词条, 词表相等, 需覆盖确认 } from "./glossary-terms"
 
 function 替身(应答: (call: { input: string; init?: RequestInit }) => Response | Promise<Response>): {
   send: ProofreadFetch
@@ -369,6 +370,9 @@ describe("前端词表 API 客户端", () => {
       } finally {
         if (原indexedDB) Object.defineProperty(globalThis, "indexedDB", 原indexedDB)
         else Reflect.deleteProperty(globalThis, "indexedDB")
+        setItem.mockRestore()
+        removeItem.mockRestore()
+        clear.mockRestore()
       }
 
       expect(setItem.mock.calls.length).toBe(0)
@@ -376,5 +380,29 @@ describe("前端词表 API 客户端", () => {
       expect(clear.mock.calls.length).toBe(0)
       expect(idb访问).toEqual([])
     })
+  })
+})
+
+describe("032 共享词条工具（弹窗/设置页同源）", () => {
+  test("[032] 解析词条：按换行/中英文逗号/顿号切分、trim 去空项、保持原顺序", () => {
+    expect(解析词条("甲词、乙词，丙词,丁词\n戊词\r\n\n 己词 ")).toEqual([
+      "甲词",
+      "乙词",
+      "丙词",
+      "丁词",
+      "戊词",
+      "己词",
+    ])
+    expect(解析词条("  ,, 、\n ")).toEqual([])
+  })
+
+  test("[032] 词表相等：顺序敏感、内容敏感；需覆盖确认只在「他处已改且提交词也不等于最新」时为真", () => {
+    expect(词表相等(["甲", "乙"], ["甲", "乙"])).toBe(true)
+    expect(词表相等(["甲", "乙"], ["乙", "甲"])).toBe(false)
+    expect(词表相等(["甲"], ["甲", "乙"])).toBe(false)
+
+    expect(需覆盖确认(["甲"], ["乙"], ["甲"])).toBe(false) // 他处没改 ⇒ 不需要确认
+    expect(需覆盖确认(["甲"], ["乙"], ["乙"])).toBe(false) // 提交词已等于最新 ⇒ 幂等，不需要确认
+    expect(需覆盖确认(["甲"], ["乙"], ["丙"])).toBe(true) // 他处改了且提交词不同 ⇒ 必须确认
   })
 })

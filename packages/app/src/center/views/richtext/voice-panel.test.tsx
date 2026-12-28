@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { DialogProvider } from "@opencode-ai/ui/context/dialog"
 import { toaster } from "@opencode-ai/ui/toast"
-import { createSignal, type JSX } from "solid-js"
+import { createSignal, Show, type JSX } from "solid-js"
 import { render } from "solid-js/web"
 import { LanguageProvider, loadLocaleDict, type Locale } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
@@ -1525,6 +1525,104 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
     expect(假.calls.dispose).toBe(前.dispose)
     expect(假.calls.cancelRecording).toBe(0)
     expect(词表.调用.saveProject).toEqual([])
+
+    清空全部语音草稿()
+  })
+
+  test("[032][FR-024] DocumentVoice 卸载时关闭专有名词弹窗（DialogProvider 仍在），不残留旧项目弹窗", async () => {
+    await 准备中文()
+    准备草稿("草稿")
+    const 词表 = 建假词表接口()
+    const 假 = 建假控制器()
+    const [显示, 设显示] = createSignal(true)
+    const { 宿主 } = 挂到(() => (
+      <Show when={显示()}>
+        <DocumentVoice path={路径} controller={假.controller} glossaryApi={词表.api} projectId="proj-old" />
+      </Show>
+    ))
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    await 点开词表(宿主)
+    await 等词表加载完()
+    expect(文档槽("voice-glossary-dialog") !== null).toBe(true)
+
+    设显示(false)
+    await 歇两拍()
+    expect(文档槽("voice-glossary-dialog") === null).toBe(true)
+    expect(词表.调用.saveProject).toEqual([])
+
+    清空全部语音草稿()
+  })
+
+  test("[032][FR-024] 切换文档路径时关闭旧项目弹窗，重开后绑定新项目", async () => {
+    await 准备中文()
+    设语音草稿文本("docs/old.md", "旧草稿")
+    const 词表 = 建假词表接口()
+    const 假 = 建假控制器()
+    const [路径信号, 设路径] = createSignal("docs/old.md")
+    const [项目信号, 设项目] = createSignal("proj-old")
+    const { 宿主 } = 挂到(() => (
+      <DocumentVoice path={路径信号()} controller={假.controller} glossaryApi={词表.api} projectId={项目信号()} />
+    ))
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    await 点开词表(宿主)
+    await 等词表加载完()
+    expect(词表.调用.project).toEqual(["proj-old"])
+
+    设路径("docs/new.md")
+    设项目("proj-new")
+    await 歇两拍()
+    expect(文档槽("voice-glossary-dialog") === null).toBe(true)
+    expect(词表.调用.saveProject).toEqual([])
+
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    await 点开词表(宿主)
+    await 等词表加载完()
+    expect(词表.调用.project).toEqual(["proj-old", "proj-new"])
+    expect(文档槽("voice-glossary-dialog") !== null).toBe(true)
+
+    清空全部语音草稿()
+  })
+
+  test("[032][FR-024] 所在栏隐藏或分屏变化时关闭专有名词弹窗", async () => {
+    await 准备中文()
+    准备草稿("草稿")
+    const 词表 = 建假词表接口()
+    const 假 = 建假控制器()
+    const [分屏, 设分屏] = createSignal(false)
+    const [可见, 设可见] = createSignal(true)
+    const { 宿主 } = 挂到(() => (
+      <DocumentVoice
+        path={路径}
+        controller={假.controller}
+        split={分屏()}
+        paneVisible={可见()}
+        glossaryApi={词表.api}
+        projectId="proj-old"
+      />
+    ))
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    await 点开词表(宿主)
+    await 等词表加载完()
+
+    设可见(false)
+    await 歇两拍()
+    expect(文档槽("voice-glossary-dialog") === null).toBe(true)
+
+    设可见(true)
+    await 歇两拍()
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+    await 点开词表(宿主)
+    await 等词表加载完()
+    expect(文档槽("voice-glossary-dialog") !== null).toBe(true)
+
+    设分屏(true)
+    await 歇两拍()
+    expect(文档槽("voice-glossary-dialog") === null).toBe(true)
 
     清空全部语音草稿()
   })

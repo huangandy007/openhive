@@ -713,4 +713,26 @@ describe("SettingsGlossaryV2 失败与只读降级（FR-006/FR-008）", () => {
       会话探针.还原()
     }
   })
+
+  test("[FR-006][FR-008] 未注入 api 时默认使用 createGlossaryApi()（请求路径与 same-origin 凭证）", async () => {
+    const 原fetch = globalThis.fetch
+    const 调用: Array<{ url: string; init?: RequestInit }> = []
+    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      调用.push({ url: String(input), init })
+      return new Response(JSON.stringify(快照()), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }) as unknown as typeof fetch
+    try {
+      挂应用(() => <SettingsGlossaryV2 />)
+      await 等到(() => 文本域("settings-glossary-terms").value.length > 0)
+
+      expect(调用.length).toBe(1)
+      expect(调用[0]?.url).toBe("/openhive/voice/glossary/global")
+      expect(调用[0]?.init?.credentials).toBe("same-origin")
+    } finally {
+      globalThis.fetch = 原fetch
+    }
+  })
 })

@@ -112,6 +112,18 @@ describe("openhive 身份门（T003：验签后才认）", () => {
     }),
   )
 
+  it.live("开关开：拒绝返回统一 JSON {error:'unauthorized',code:'unauthorized'}（空体 401 违背 032 契约）", () =>
+    Effect.gen(function* () {
+      const response = yield* app(on())("/session")
+
+      expect(response.status).toBe(401)
+      expect(yield* Effect.promise(() => response.json())).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
+    }),
+  )
+
   it.live("开关开：合法令牌放行，且请求内读到的是**验签出来的** userId", () =>
     Effect.gen(function* () {
       const response = yield* app(on())("/session", { headers: cookie(yield* token()) })

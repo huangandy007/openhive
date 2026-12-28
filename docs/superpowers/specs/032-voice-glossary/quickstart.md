@@ -34,8 +34,9 @@ timeout 300 bun run typecheck
 
 ```bash
 cd packages/opencode
-timeout 300 bun test test/server/openhive-voice-glossary.test.ts
+timeout 300 bun test test/server/openhive-voice-glossary-store.test.ts
 timeout 300 bun test test/server/openhive-voice-glossary-route.test.ts
+timeout 300 bun test test/server/openhive-voice-glossary-e2e.test.ts
 timeout 300 bun test test/server/openhive-voice-proofread.test.ts test/server/openhive-voice-proofread-prompt.test.ts test/server/openhive-voice-proofread-route.test.ts test/server/openhive-voice-proofread-context.test.ts
 timeout 300 bun test test/server/openhive-voice-structure.test.ts test/server/openhive-voice-structure-prompt.test.ts test/server/openhive-voice-structure-route.test.ts
 timeout 300 bun run typecheck

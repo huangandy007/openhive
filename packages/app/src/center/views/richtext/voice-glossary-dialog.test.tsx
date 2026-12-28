@@ -674,6 +674,7 @@ describe("VoiceGlossaryDialog", () => {
 
     await 等到(() => 保存.disabled)
     expect(保存.disabled).toBe(true)
+    expect(按钮("voice-glossary-cancel").disabled).toBe(true)
     expect(保存.textContent).toContain(中文词典["voice.glossary.saving"])
     保存.click()
     await 歇一拍()
@@ -717,6 +718,46 @@ describe("VoiceGlossaryDialog", () => {
       Reflect.deleteProperty(globalThis, "indexedDB")
       本地探针.还原()
       会话探针.还原()
+    }
+  })
+
+  test("[FR-009][FR-016] 加载返回 403：转只读并显示只读提示（不是 loadFailed），文本域可读但不可编辑", async () => {
+    const 假 = 建假API({
+      project: () => Promise.resolve({ kind: "failed", status: 403, error: "forbidden", code: "forbidden" }),
+    })
+    const 应用 = 挂应用()
+
+    await 打开(应用, { api: 假.api, projectId: "proj-1" })
+    await 等到(() => 槽("voice-glossary-error") !== null)
+
+    expect(取槽("voice-glossary-error").textContent).toBe(中文词典["voice.glossary.readonlyProject"])
+    const 框 = 文本域("voice-glossary-project-terms")
+    expect(框.readOnly).toBe(true)
+    expect(框.disabled).toBe(false)
+    expect(按钮("voice-glossary-save").disabled).toBe(true)
+  })
+
+  test("[FR-009][FR-012] 未注入 api 时默认使用 createGlossaryApi()（请求路径与 same-origin 凭证）", async () => {
+    const 原fetch = globalThis.fetch
+    const 调用: Array<{ url: string; init?: RequestInit }> = []
+    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      调用.push({ url: String(input), init })
+      return new Response(JSON.stringify(快照()), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }) as unknown as typeof fetch
+    try {
+      const 应用 = 挂应用()
+      await 打开(应用, { projectId: "proj-default" })
+      await 等到(() => 文本域("voice-glossary-project-terms").value.length > 0)
+
+      expect(调用.length).toBe(1)
+      expect(调用[0]?.url).toBe("/openhive/voice/glossary?projectId=proj-default")
+      expect(调用[0]?.init?.credentials).toBe("same-origin")
+      expect(取槽("voice-glossary-dialog") !== null).toBe(true)
+    } finally {
+      globalThis.fetch = 原fetch
     }
   })
 })

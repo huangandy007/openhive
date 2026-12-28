@@ -365,6 +365,82 @@ describe("032-voice-glossary T004 · 共享词表 resolver", () => {
       expect(result).toEqual({ project: [], global: [] })
     })
 
+    test("[FR-019] 实例解析挂起 ⇒ 有界超时后 fail-open 空词表（不阻塞语音接口）", async () => {
+      const 假 = 假pg(() => [{ term: 全局词1 }])
+      const 挂起实例库 = {
+        ...假实例库({ 项目: 项目甲 }),
+        provide: () => Effect.never,
+        // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 只覆盖本用例的 provide。
+      } as unknown as InstanceStore.Interface
+      const 开始 = Date.now()
+      const result = await 读取(请求(), 属主, {
+        pg: 假.pg,
+        database: 不可访问的每用户库,
+        store: Option.some(挂起实例库),
+        超时毫秒: 25,
+      })
+
+      expect(result).toEqual({ project: [], global: [] })
+      expect(假.查询).toHaveLength(0)
+      expect(Date.now() - 开始).toBeLessThan(1000)
+    })
+
+    test("[FR-019] 成员角色判定挂起 ⇒ 有界超时后 fail-open 空词表（不读 DB）", async () => {
+      const 假 = 假pg(() => [{ term: 全局词1 }])
+      const 开始 = Date.now()
+      const result = await 读取(请求(), 属主, {
+        pg: 假.pg,
+        database: 不可访问的每用户库,
+        store: Option.some(假实例库({ 项目: 项目甲 })),
+        判角色: () => Effect.never,
+        超时毫秒: 25,
+      })
+
+      expect(result).toEqual({ project: [], global: [] })
+      expect(假.查询).toHaveLength(0)
+      expect(Date.now() - 开始).toBeLessThan(1000)
+    })
+
+    test("[FR-019] 词表 DB 查询挂起 ⇒ 有界超时后 fail-open 空词表（不阻塞语音接口）", async () => {
+      const 假 = 假pg(() => new Promise<readonly Record<string, unknown>[]>(() => {}))
+      const 开始 = Date.now()
+      const result = await 读取(请求(), 属主, {
+        pg: 假.pg,
+        database: 不可访问的每用户库,
+        store: Option.some(假实例库({ 项目: 项目甲 })),
+        判角色: 固定角色("owner"),
+        超时毫秒: 25,
+      })
+
+      expect(result).toEqual({ project: [], global: [] })
+      expect(Date.now() - 开始).toBeLessThan(1000)
+    })
+
+    test("[FR-019] 项目词与全局词并行读取（第一笔挂起时第二笔已发起，不是串行等待）", async () => {
+      let 已开始 = 0
+      let 放闸: (() => void) | undefined
+      const 闸门 = new Promise<void>((resolve) => {
+        放闸 = resolve
+      })
+      const 假 = 假pg(async (查询) => {
+        已开始++
+        if (已开始 === 2) 放闸?.()
+        await 闸门
+        return 查询.sql.includes("scope = 'project'") ? [{ term: 项目甲词1 }] : [{ term: 全局词1 }]
+      })
+
+      const result = await 读取(请求(), 属主, {
+        pg: 假.pg,
+        database: 不可访问的每用户库,
+        store: Option.some(假实例库({ 项目: 项目甲 })),
+        判角色: 固定角色("owner"),
+        超时毫秒: 300,
+      })
+
+      expect(result).toEqual({ project: [项目甲词1], global: [全局词1] })
+      expect(假.查询).toHaveLength(2)
+    })
+
     test("[FR-019] 实例不可用/加载失败/无 InstanceRef ⇒ fail-open 空词表（不读 DB）", async () => {
       const 假 = 假pg(() => [{ term: 全局词1 }])
 

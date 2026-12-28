@@ -162,7 +162,7 @@ function realApp(env: Record<string, string | undefined>) {
 const openApp = realApp(OPEN)
 /**
  * 关掉全局身份门（不设 `OPENHIVE_REQUIRE_USER_ID`）的同一个 app：未登录请求这时才真的进 handler。
- * 用它钉新路由自己的 401 JSON 形状——开着门时 401 由 `middleware/user-identity.ts` 先回（空体）。
+ * 用它钉新路由自己的 401 JSON 形状——开着门时 401 由 `middleware/user-identity.ts` 先回（同为统一 JSON）。
  */
 const 无门App = realApp({ AUTH_JWT_SECRET: SECRET, OPENHIVE_WORKSPACE_ROOT: 沙箱根, OPENHIVE_DATA_ROOT: 数据根 })
 
@@ -299,6 +299,9 @@ const 装写失败触发器 = () =>
           if new.term = 'internal-new' then
             raise exception 'simulated internal failure';
           end if;
+          if new.term = 'fk-new' then
+            raise exception 'simulated foreign key violation' using errcode = '23503';
+          end if;
         end if;
         if new.scope = 'global' then
           if new.term = 'conflict-global' then
@@ -338,8 +341,14 @@ describe("[FR-006][FR-012][FR-013][FR-015][FR-016] 032 T006 项目词表读取�
         code: "unauthorized",
       })
 
-      // 开着全局身份门时由中间件先回 401（既有空体兼容口径，状态码一致）。
-      expect((yield* 发(null, 词表URL(项目甲))).status).toBe(401)
+      // 开着全局身份门时由中间件先回 401，且同为统一 JSON（不是空体；032 契约 §4）。
+      const 门401 = yield* 发(null, 词表URL(项目甲))
+      expect(门401.status).toBe(401)
+      expect(门401.headers.get("content-type") ?? "").toContain("application/json")
+      expect(yield* 读回<{ error: string; code: string }>(门401)).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
     }),
   )
 
@@ -900,6 +909,14 @@ describe("[FR-004][FR-006][FR-007][FR-010][FR-011][FR-012][FR-016] 032 T007 项�
         expect(内部文本.toLowerCase()).not.toContain("insert")
         expect(内部文本.toLowerCase()).not.toContain("voice_glossary")
         expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一", "基线词二"])
+
+        // 23503 外键违例不是「并发改词表的约束冲突」⇒ 500 internal_error（不是 409）。
+        const 外键响应 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一", "fk-new"] })
+        expect(外键响应.status).toBe(500)
+        const 外键体 = yield* 读回<{ error: string; code: string }>(外键响应)
+        expect(外键体.code).toBe("internal_error")
+        expect(JSON.stringify(外键体)).not.toContain("fk-new")
+        expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一", "基线词二"])
       } finally {
         console.log = 原.log
         console.warn = 原.warn
@@ -934,8 +951,13 @@ describe("[FR-004][FR-006][FR-007][FR-010][FR-011][FR-012][FR-016] 032 T007 项�
         error: "unauthorized",
         code: "unauthorized",
       })
-      // 开着全局身份门时由中间件先回 401（状态码一致）。
-      expect((yield* 发保存(null, { projectId: 项目写, terms: [] })).status).toBe(401)
+      // 开着全局身份门时由中间件先回 401，且同为统一 JSON。
+      const 门401 = yield* 发保存(null, { projectId: 项目写, terms: [] })
+      expect(门401.status).toBe(401)
+      expect(yield* 读回<{ error: string; code: string }>(门401)).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
 
       yield* 清空词表(项目写)
       const 基线 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一"] })
@@ -1061,10 +1083,20 @@ describe("[FR-006][FR-008][FR-014][FR-015][FR-016][FR-021] 032 T011 全局词表
         code: "unauthorized",
       })
 
-      // 开着全局身份门时由中间件先回 401（状态码一致）。
+      // 开着全局身份门时由中间件先回 401，且同为统一 JSON。
+      for (const 门响应 of [
+        yield* 发全局请求(null),
+        yield* 发全局保存(null, { terms: [] }),
+        yield* 发保存(null, { projectId: 项目写, terms: [] }),
+      ]) {
+        expect(门响应.status).toBe(401)
+        expect(门响应.headers.get("content-type") ?? "").toContain("application/json")
+        expect(yield* 读回<{ error: string; code: string }>(门响应)).toEqual({
+          error: "unauthorized",
+          code: "unauthorized",
+        })
+      }
       expect((yield* 无门App(全局词表URL, { method: "PUT" })).status).toBe(401)
-      expect((yield* 发全局请求(null)).status).toBe(401)
-      expect((yield* 发全局保存(null, { terms: [] })).status).toBe(401)
     }),
   )
 

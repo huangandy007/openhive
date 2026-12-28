@@ -9,7 +9,7 @@
 
 - 分支/工作树：`032-voice-glossary` @ `D:\project\study\openhive\openhive\.claude\worktrees\032-voice-glossary`
 - 功能范围：T001–T017（US1–US4 + 交付证据）；T017 为 docs-only，无代码行为变更、无新增依赖、无 STT/WS/数据库变更。
-- **自动化覆盖**：T016 覆盖守卫 `packages/opencode/test/server/voice032-fr-coverage.test.ts` 通过（最终 5 pass / 0 fail / 68 expect），FR-001..FR-024 在 032 自有测试定义名中均有直接覆盖；受影响各 package 测试/typecheck 与定向 oxlint 通过（明细见 §3）。
+- **自动化覆盖**：T016 覆盖守卫 `packages/opencode/test/server/voice032-fr-coverage.test.ts` 通过（评审修复轮后 5 pass / 0 fail / 72 expect；19 文件清单），FR-001..FR-024 在 032 自有测试定义名中均有直接覆盖；受影响各 package 测试/typecheck 与定向 oxlint 通过（明细见 §3 与 §8）。
 - **预存问题（非 032 引入）**：`packages/app/src/i18n/parity.test.ts` 基线失败（4 pass / 1 fail）；仓库根全量 `bun run lint` 既有 1 个无关 error（`packages/session-ui/src/v2/components/prompt-input/index.tsx:179`）。定向 oxlint 0 errors。
 - **真栈/人工验收**：**未跑**。运行中的真栈内核进程启动于 2026-12-28 08:42，早于 032 分支/工作树实现；T017 未重启内核/真栈、未改动 `D:\openhive-stack-state`、未做真实浏览器/真实模型/真实文章验收；仅做只读端口/健康探针与配置清理（事实见 §5、§6）。
 - **清理**：主检出 `.env.local` 已无 `OPENHIVE_VOICE_GLOSSARY` 且保留 PG_* 配置；`%TEMP%/2pass-verify.yaml` 不存在；8002 指向仓库正式配置、`/readyz` HTTP 200、最新启动日志 `hotword_count=0`；工作树默认 `hotwords: []`；默认值守卫测试通过；陈旧临时启动脚本已删除（见 §6）。
@@ -90,7 +90,7 @@
 
 - **RED**：`cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts src/center/views/richtext/voice-glossary-dialog.test.tsx`
   - 实得：`0 pass / 1 fail / 1 error`；`Cannot find module './voice-glossary-dialog'`。属功能缺失。
-- **GREEN**：同命令 `11 pass / 0 fail / 110 expect`；`bun test --conditions=solid --preload ./happydom.ts src/i18n/voice.test.ts` `11 pass / 0 fail / 557 expect`；typecheck 退出 0；定向 oxlint 0/0。
+- **GREEN**：同命令 `11 pass / 0 fail / 110 expect`（评审修复轮后 `23 pass / 0 fail / 219 expect`）；`bun test --conditions=solid --preload ./happydom.ts src/i18n/voice.test.ts` `11 pass / 0 fail / 557 expect`（评审修复轮后 `12 pass / 0 fail / 595 expect`）；typecheck 退出 0；定向 oxlint 0/0。
 - **变异**（逐条 `-t` 单跑，均 0 pass / 1 fail）：
   1. `readOnly={只读() || 保存中()}` 去掉 `只读()` → 只读断言红；
   2. 保存失败分支追加 `设文本("")` → 保存失败保留输入红（diff `- "有效词条\n另一个"` / `+ ""`）；
@@ -186,7 +186,7 @@
 - **GREEN**：
   - 初版守卫 `4 pass / 0 fail / 54 expect`；修复轮最终 `5 pass / 0 fail / 68 expect`。
   - FR 新增/补标签：无（过滤旧标签后 24/24 FR 仍由 032 自有测试满足）；共给 6 个共享文件 40 条 032 新测试标题加 `[032]`。
-- **缺失/部分**：守卫只扫描固定 17 文件清单（防旧标签冒充）；FR-020/FR-024 的守卫变异为标签移除，不代表提示词/范围行为级变异（见 §4）。
+- **缺失/部分**：当时守卫只扫描固定 17 文件清单（评审修复轮后扩为 19 文件，见 §8）；FR-020/FR-024 的守卫变异为标签移除，不代表提示词/范围行为级变异（见 §4）。
 
 ### T017 真栈/人工验收与交付证据（docs-only，本文件所在提交）
 
@@ -209,18 +209,18 @@
 | app glossary API | `cd packages/app && timeout 300 bun test --conditions=solid --preload ./happydom.ts src/voice/glossary-api.test.ts` | 17 pass / 0 fail / 112 expect | 0 |
 | app 弹窗/面板/富文本 | `cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts src/center/views/richtext/voice-glossary-dialog.test.tsx src/center/views/richtext/voice-panel.test.tsx src/center/views/richtext/voice-richtext.test.tsx` | 84 pass / 0 fail / 1158 expect / 3 files | 0 |
 | app 031 面板/富文本/草稿控制器 | `cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts src/center/views/richtext/voice031-panel.test.tsx src/center/views/richtext/voice031-richtext.test.tsx src/center/views/richtext/voice-draft-controller.test.tsx` | 121 pass / 0 fail / 1591 expect / 3 files | 0 |
-| app 设置页词表 | `cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts src/components/settings-v2/glossary.test.tsx` | 13 pass / 0 fail / 148 expect | 0 |
+| app 设置页词表 | `cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts src/components/settings-v2/glossary.test.tsx` | 22 pass / 0 fail / 241 expect（评审修复轮后；初版 13） | 0 |
 | app 既有守卫 | `cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts src/center/views/richtext/voice-fr-coverage.test.ts src/center/views/richtext/voice031-fr-coverage.test.ts` | 12 pass / 0 fail / 23 expect / 2 files | 0 |
-| app 额外回归 | `voice.test.ts`；`voice031-session-view.test.tsx + voice-split-lifecycle.test.tsx` | 11 pass；45 pass / 1199 expect | 0 |
+| app 额外回归 | `voice.test.ts`；`voice031-session-view.test.tsx + voice-split-lifecycle.test.tsx` | 12 pass / 595 expect（评审修复轮后）；45 pass / 1199 expect | 0 |
 | app typecheck | `cd packages/app && timeout 300 bun run typecheck` | `$ tsgo -b` | 0 |
 | 定向 oxlint（032 变更文件） | `timeout 120 bunx oxlint <T016 变更 35 文件 + 新守卫>`；修复轮 7 文件 | 24 warnings / 0 errors（35 files）；修复轮 4 warnings / 0 errors | 0 |
-| STT Python 回归（§2.4 基线） | `cd deploy/voice/stt/2pass && PYTHONUTF8=1 PYTHONPATH="D:/stt-server/src;." timeout 120 python -m pytest tests -q` | 65 passed in 0.69s（quickstart 原示例 66 已按实际基线更新） | 0 |
+| STT Python 回归（§2.4 基线） | `cd deploy/voice/stt/2pass && PYTHONUTF8=1 PYTHONPATH="D:/stt-server/src;." timeout 120 python -m pytest tests -q` | 66 passed in 0.73s | 0 |
 | 静态资产断言（§2.4 基线） | `timeout 120 bun deploy/voice/assert-assets.ts` | 164 项静态断言全部通过；运行期 docker/nginx 项未跑（本机无 docker/nginx） | 0 |
 | 默认值守卫（T017 实跑） | `cd packages/opencode && timeout 300 bun test test/server/voice032-defaults.test.ts` | 2 pass / 0 fail / 7 expect / 1.67s | 0 |
 
 **预存失败 / 非 032 回归（如实记录）**：
 
-- `packages/app/src/i18n/parity.test.ts`：`4 pass / 1 fail`，退出码 1。基线 `d0fe1ca22e` 已因非英文 locale 缺 88 个英文 key（其中 87 个既有 `voice.*`）失败；032 仅在 en/zh 新增 23 个 glossary key，`ar` 当前缺 111 个（88 旧 + 23 新）。运行期按协议回落英文；不属 032 新增回归。
+- `packages/app/src/i18n/parity.test.ts`：`4 pass / 1 fail`，退出码 1。基线 `d0fe1ca22e` 已因非英文 locale 缺 88 个英文 key（1 个 `session.common.menu` + 87 个既有 `voice.*`）失败；032 最终在 en/zh 新增 35 个 glossary key（初版 23 + 最终评审 12：21 个 `voice.glossary.*` + 14 个 `settings.glossary.*`），当前全部 60 个非英文 locale 各缺 123 个（88 旧 + 35 新）。按 plan/contract 只落 en/zh、运行期回落英文；正式登记为已知例外，不为 60 个 locale 批量改上游字典文件（避免扩大同步冲突面）。
 - 仓库根全量 lint：`timeout 120 bun run lint` → `8571 warnings / 1 error`，退出码 1；唯一 error 在既有无关文件 `packages/session-ui/src/v2/components/prompt-input/index.tsx:179`（`'0'-prefixed octal literals...`）。032 目标文件 oxlint 0 errors。
 
 ## 4. FR-001..FR-024 覆盖映射与变异覆盖
@@ -231,10 +231,10 @@
 
 | FR | 主要自动化测试（文件 / 标题关键字） | 变异覆盖 | 缺口/说明 |
 |---|---|---|---|
-| FR-001 | auth `voice-glossary.test.ts`：迁移 `[FR-002][FR-023]`、纯函数 `[FR-001][FR-003][FR-004]`（scope 闭集/规则） | 迁移变异仅覆盖唯一索引过滤（T001）；无 FR-001 专属变异 | 部分：scope 闭集 CHECK 未单独变异 |
+| FR-001 | auth `voice-glossary.test.ts`：迁移 `[FR-002][FR-023]`、纯函数 `[FR-001][FR-003][FR-004]`（scope 闭集/规则）；评审修复轮新增 `[FR-001]` 闭集常量 = global/project 且写入 personal 被拒且不落库 | 迁移变异仅覆盖唯一索引过滤（T001）；无 FR-001 专属变异 | 行为级 scope 闭集已补测；`personal`/未知 scope DB CHECK 仍未单独变异 |
 | FR-002 | auth `voice-glossary.test.ts`：`[FR-002][FR-023]` 表/列/索引/注释、`[FR-002][FR-011]` 读写、`[FR-002][FR-007][FR-011]` 整表替换 | T001 唯一索引过滤 → 1 fail；T003 保留行 `created_by` 变异 → 1 fail | 真 PG 未跑（PGlite 驱动） |
 | FR-003 | auth `[FR-003][FR-004]` 长度/码点/字符边界、trim/去重/禁用字符（T002 17 条） | T002 `Array.from`→`term.length` → 1 fail | — |
-| FR-004 | auth T002 `[FR-004]` 上限/错误对象；T003 `[FR-004][FR-011]` 非法整拒、上限、事务回滚；T007 `[FR-004]` 超 200 拒绝/回滚；T011 全局 100/101 | T002 off-by-one → 2 fail；T007 上限绕过 → 2 fail；T007 拆事务 → 1 fail；T011 错上限 → 2 fail | 强覆盖 |
+| FR-004 | auth T002 `[FR-004]` 上限/错误对象；T003 `[FR-004][FR-011]` 非法整拒、上限、事务回滚；T007 `[FR-004]` 超 200 拒绝/回滚；T011 全局 100/101；评审修复轮 T007 23503 外键违例 → 500 非 409（§8.3 变异复验：拆窄映射 → 1 fail） | T002 off-by-one → 2 fail；T007 上限绕过 → 2 fail；T007 拆事务 → 1 fail；T011 错上限 → 2 fail | 强覆盖 |
 | FR-005 | opencode T005 合并顺序/去重/200/项目优先/满 200；T006 快照 effective；T013/T014 校准 prompt | T005 项目/全局对调 → 4 fail；T013 对调 → 4 fail；T014 对调 → 8 fail | 强覆盖；快照 helper 未独立变异 |
 | FR-006 | T004 成员/非成员；T006 owner/canManage；T007 非属主 403/权限先于规范化；T011 非管理员 403；T012 页签/只读；T015 M4a/M4b/M11 | T006 A/B → 2/3 fail；T007 A → 3 fail；T011 管理员校验 → 2 fail；T012 页签/只读 → 1/4 fail；T015 M4a/M4b/M11 → 3/4/3 fail | 强覆盖；`OPENHIVE_REQUIRE_USER_ID=1` 空体 401 边界仅说明 |
 | FR-007 | T003 `[FR-007]` 行内元数据/无 audit_event/无原文；T004/T006/T007/T011 日志探针；T015 M9a/M9b/M12 日志/不写库探针 | T015 M9a → 1 fail；M9b → 2 fail；M12 → 1 fail | 部分日志断言为负向（T011） |
@@ -248,13 +248,13 @@
 | FR-015 | T006 快照精确字段/计数/权限；T008 严格 API 形状；T011 全局快照 | T006 A → 2 fail；T008 无 FR-015 行为变异（有 credentials 变异） | T008 部分 |
 | FR-016 | T006/T007/T011 状态码与错误体（401/400/403/409/500）；T008 非 2xx 解析 | T007 A/B/C；T011 权限/上限；T012 403 只读 | — |
 | FR-017 | T013 校对顺序/无前端传参/200；T014 段落/整理顺序/200/正线；T005 纯合并 | T013 忽略读取器 → 5 fail；T014 忽略读取器 → 14 fail；T013/T014 对调 | 强覆盖（假模型捕获 prompt） |
-| FR-018 | T013 `[FR-018]` 下一次请求立即生效；T014 段落/整理即改即生效；T007 保存后 GET 读回 | T013 模块级陈旧缓存 → 1 fail | 真实 PUT→下一请求跨层未单测（路由/store 层分别覆盖；T014 可变闭包模拟） |
+| FR-018 | T013 `[FR-018]` 下一次请求立即生效；T014 段落/整理即改即生效；T007 保存后 GET 读回；评审修复轮真实 PUT→`/proofread`/`/paragraph`/`/record` 跨层 e2e（真实 HttpApiApp + PGlite + InstanceStore） | T013 模块级陈旧缓存 → 1 fail；e2e 移除 proofread `Layer.provide(OpenhivePg.layer)` → 1 fail（真实正线红） | 真实 PUT→下一请求跨层已由 e2e 钉住；真 PG/真模型仍未跑 |
 | FR-019 | T004 多组 DB/实例/成员判定 fail-open；T013 读取异常 200；T014 读取异常 200；T015 生产正线 DB 故障 + 空 project.id | T013 拆 `catchCause` → 1 fail（500）；T014 拆除 fail-open → 4 fail；T015 M7a/M7b/M8 → 1/3/1 fail | 强覆盖 |
 | FR-020 | T013 `[FR-020]` 提示词护栏/分隔；既有 proofread/structure prompt 回归 | 仅 T016 覆盖守卫移除 `[032]` FR-020 标签 → 守卫 1 fail；**无提示词护栏行为级变异** | 部分：行为断言在，缺独立行为变异 |
 | FR-021 | T005 旧 glossary/env；T011 env 不自动导入；T013 旧请求/env 兼容；T015 只读兼容不写库/日志 | T011 注入 env → 1 fail；T013 丢 request/env → 3 fail；T015 M5/M6/M12 → 2/5/1 fail | 强覆盖 |
 | FR-022 | T014 段落/整理共用合并/fail-open/事实校验；T015 结构日志探针 | T014 B/C/D → 14/8/4 fail | — |
 | FR-023 | T001 迁移 up/down/约束/空表；T015 T001 类默认守卫；T011 env 不导入 | T001 部分唯一索引 → 1 fail；T015 M1/M2/M3 → 2/1/1 fail | 部分：scope/长度 CHECK 未单独变异；真 PG 未跑 |
-| FR-024 | T016 覆盖守卫（24 FR 自有测试）；T015 默认守卫/回归；STT pytest 65 + assert-assets 164；T010 状态隔离；既有 030/031 回归 | T015 M1–M3 默认配置变异；T016 标签移除变异（FR-005/FR-020）；**无 FR-024 专属功能范围变异** | 部分：无未要求功能的行为级变异；范围由静态守卫与测试清单守护 |
+| FR-024 | T016 覆盖守卫（24 FR 自有测试）；T015 默认守卫/回归；STT pytest 66 + assert-assets 164；T010 状态隔离；既有 030/031 回归 | T015 M1–M3 默认配置变异；T016 标签移除变异（FR-005/FR-020）；**无 FR-024 专属功能范围变异** | 部分：无未要求功能的行为级变异；范围由静态守卫与测试清单守护 |
 
 ### 4.2 TDD-004 必需变异覆盖表
 
@@ -267,7 +267,7 @@
 | DB/接口失败 fail-open（FR-019） | T013 拆 `catchCause` → 1 fail（500）；T014 拆两处 fail-open → 4 fail；T015 M7a 拆 `catchCause` → 1 fail、M7b 失败分支泄露 → 3 fail、M8 空 id 守卫 → 1 fail | 已覆盖 |
 | 旧 glossary/env 兼容（FR-021） | T011 把 env 注入全局响应 → 1 fail；T013 丢 request/env → 3 fail；T015 M5 快照混 env → 2 fail、M6 丢 env → 5 fail、M12 读路径写库 → 1 fail | 已覆盖 |
 | 默认配置无验证文章词条与临时清理（FR-023） | T015 M1 `hotwords: [循证行动]` → 2 fail；M2 `.env.example` 加 `2pass-verify` → 1 fail；M3 源码加 `// 帕克兰` → 1 fail；T001 唯一索引过滤 → 1 fail | 已覆盖（默认守卫）；真 PG/scope-length CHECK 单列缺口 |
-| 范围守卫无未要求功能（FR-024） | T015 M1–M3 默认配置守卫变异；T016 覆盖守卫移除 `[FR-005]` / `[FR-020]` 标签 → 守卫各 1 fail；STT 回归 65 passed + assert-assets 164；既有 030/031 回归 161/121 passing | 部分覆盖：无「新增未要求功能」行为级变异，靠静态守卫/回归/审查守护 |
+| 范围守卫无未要求功能（FR-024） | T015 M1–M3 默认配置守卫变异；T016 覆盖守卫移除 `[FR-005]` / `[FR-020]` 标签 → 守卫各 1 fail；STT 回归 66 passed + assert-assets 164；既有 030/031 回归 161/121 passing | 部分覆盖：无「新增未要求功能」行为级变异，靠静态守卫/回归/审查守护 |
 
 ## 5. 真栈/人工验收记录（quickstart §3）
 
@@ -330,19 +330,79 @@
 | 真实浏览器/真栈人工验收（权限/弹窗/保存即生效/空表清理） | **未跑** | 运行中 3010/4711 启动于 08:42，早于 032 实现；按要求不重启、不改状态根；无真实浏览器截图/操作记录。自动化组件/路由覆盖不能替代真栈人工验收（TDD-009）。 |
 | 真实模型/真实文章语音质量（专名与 `〔?原词〕` 表现） | **未跑** | 无真实模型调用/真实录音验收；只做了假模型 prompt 捕获。 |
 | 多 STT 节点/nginx/STT 按会话热词/80 条截取 | **未跑 / 不适用 MVP** | 属 Phase 2 / Out of Scope；本 MVP 未改 STT 启动层/WS/队列；031 diarization 多节点部署约束亦在 Phase 2。 |
-| 项目删除后的 `auth.voice_glossary` 孤儿行清理 | **MVP 接受缺口（未实现）** | 最终评审裁定：MVP `data-model.md §7` 明确不追加额外清理任务，且 plan/tasks 未含 `archive.ts` 改动，故本修复波不改 `archive.ts`。现有项目删除流程会清理 `project_asset_enablement`；`auth.voice_glossary` 的项目级行在项目删除后成为孤儿行：`project_id` 不再解析、正常读取不可见，但存在项目 ID 复用后旧词条重新关联的风险。后续变更需在项目删除路径补按 `project_id` 清理 `auth.voice_glossary` 行（与 `project_asset_enablement` 对齐）。 |
+| 项目删除后的 `auth.voice_glossary` 孤儿行清理 | **已修复（评审修复轮）** | 评审前为已接受缺口；修复轮在 `archive.ts` 项目删除完整分支（删成员关系之前）调用 `removeVoiceGlossaryForProject(pg, projectId)`，只删目标项目 `scope='project'` 行，全局与其他项目不动；`openhive-voice-glossary 项目删除` 用例先红后绿（见 §8）。 |
 | STT 运行期矩阵（docker compose/容器/状态矩阵） | **未跑** | 本机无 docker/nginx；`assert-assets.ts` 静态 164 项通过，运行期项未跑。 |
 | `packages/app/src/i18n/parity.test.ts` | 预存基线失败（非 032） | 4 pass / 1 fail；基线缺 88 个 key（87 个既有 voice.*），032 新增 35 个 en/zh key（初版 23 + 最终评审 12）后 `ar` 缺 123；按契约只落 en/zh，回退英文。 |
 | 根全量 oxlint | 预存无关 error | `packages/session-ui/src/v2/components/prompt-input/index.tsx:179`；032 目标文件 oxlint 0 errors。 |
 | T001 迁移约束变异 | 部分 | 仅变异的全局唯一索引过滤；scope 闭集/长度 CHECK 未单独变异。 |
-| T003/T007 真实并发/真 PG 错误分支 | 部分 | 仅断言 `pg_advisory_xact_lock` 语句顺序与锁键，PGlite 单会话不能证明真实并发；真 PG 23505/40001 分支未跑。 |
+| T003/T007 真实并发/真 PG 错误分支 | 部分 | 锁已改为 64 位 `pg_advisory_xact_lock(hashtextextended(lockKey, 0))`（评审修复轮，PGlite 实测通过）；PGlite 单会话仍不能证明真实并发，真 PG 23505/40001 分支未跑。 |
 | FR-020 提示词护栏行为变异 | 部分 | 有 prompt 断言与既有 prompt 回归；无本 feature 新增的护栏行为级变异（仅 T016 标签覆盖变异）。 |
 | FR-024 未要求功能行为级变异 | 部分 | 由静态默认守卫、覆盖守卫、STT 回归与审查守护；无「新增 Out-of-Scope 功能」行为级变异。 |
-| T006/T007 身份门空体 401 | 说明 | `OPENHIVE_REQUIRE_USER_ID=1` 时共享中间件先回空体 401；路由 JSON 401 在无门 app 上验证。 |
-| T008 失败路径 FR 标签/存储探针清理 | 延迟 minor | 4 条失败路径测试标题未带 `[FR-015]/[FR-016]`；localStorage spies 有一条未在 `finally` 恢复（测试卫生，不影响断言）。 |
-| T009/T012 i18n 与前端小项 | 延迟 minor | 切词函数在 `settings-v2/glossary.tsx` 与 `voice-glossary-dialog.tsx` 重复；Escape/遮罩关闭未直接测；完整 `DialogSettings` 页签弹窗接线未单测；toast 测试用 v1 region；英文文案 "enumeration commas" 待润色。 |
+| T006/T007 身份门空体 401 | **已修复（评审修复轮）** | `OPENHIVE_REQUIRE_USER_ID=1` 时 `user-identity.ts` 中间件改为回 `{error:"unauthorized",code:"unauthorized"}` JSON（先红后绿，见 §8）；路由无门 401 JSON 既有验证保留。 |
+| T008 失败路径 FR 标签/存储探针清理 | 部分修复 | localStorage spies 已在 `finally` 恢复（评审修复轮）；4 条失败路径测试标题未带 `[FR-015]/[FR-016]` 仍保留（不影响覆盖守卫，因有其它带标签用例）。 |
+| T009/T012 i18n 与前端小项 | 部分修复 | 评审修复轮：切词/相等/覆盖判定抽到 `voice/glossary-terms.ts` 共用并有单测；新增真实 `DialogSettings` 页签接线测试（管理员/非管理员，go 见 §8）；弹窗加载 403 转只读、保存中禁用取消；默认 `createGlossaryApi()` 分支两组件均有测试；i18n parity 正式登记例外。仍保留：Escape/遮罩关闭未直接测；toast 测试用 v1 region；英文文案 "enumeration commas" 待润色；覆盖确认 GET→PUT 间仍有 TOCTOU 窗口（无服务端版本号，AX 级保护，服务端以 advisory lock 串行化最终写入）。 |
 | T010 真浏览器焦点/裸挂载 | 延迟 minor | 无 `DialogProvider` 会按仓库约定抛错（已移除静默降级）；真实浏览器焦点未验。 |
 | T011 日志断言负向 | 延迟 minor | 只断言「不含词条原文」，删 `console.warn` 仍绿；文档顺序已在 T017 对账。 |
-| T013/T014 注释/覆盖表述 | 延迟 minor | 少量注释仍提旧名字/「仅 proofread」；FR-018 真实 PUT→下一请求跨层由路由/store 分别覆盖。 |
-| T015 默认守卫范围/脚本 | 说明 | 守卫仅扫指定运行时配置与生产源码（不含 app src/其他 deploy）；`hotwords` 标量读取只看首个键；保留的 `start-openhive-stt-8002.cmd` 指向仓库配置。T017 已删除 verify/compat 两个陈旧脚本。 |
-| T016 覆盖守卫范围 | 说明 | 固定 17 文件显式清单（7 新增 + 10 共享 `[032]` 标题）；排除 `i18n/voice.test.ts` 与守卫自身；分母/旧标签污染自测防假绿。 |
+| T013/T014 注释/覆盖表述 | **已修复（评审修复轮）** | 新增 `openhive-voice-glossary-e2e.test.ts`：真实 `HttpApiApp.routes`（含 `server.ts` 的 `OpenhivePg.layer` 接线）＋ 真 PGlite ＋ 真 `POST /openhive/project` 建项目/目录 ＋ 真 `InstanceStore`/`Project.resolve` ＋ 真 PUT 词表 → `/proofread`、`/paragraph`、`/record` 模型提示词均带项目词与全局词，清空后项目词立即消失（并做过去接线变异：拆掉 proofread 的 `Layer.provide(OpenhivePg.layer)` ⇒ 该用例红）。 |
+| T015 默认守卫范围/脚本 | 部分修复 | 评审修复轮：守卫扩至 `packages/app/src`、`packages/auth/src` 与 `.env.local`（存在即扫、跳过 `*.test.*`）；提示词示例只按原文片段豁免不整行豁免；`hotwords` 标量读取只看首个键；保留的 `start-openhive-stt-8002.cmd` 指向仓库配置。T017 已删除 verify/compat 两个陈旧脚本。 |
+| T016 覆盖守卫范围 | 说明 | 评审修复轮后固定 19 文件显式清单（9 新增 + 10 共享 `[032]` 标题；新增 e2e 与 `dialog-settings-v2.test.tsx`）；排除 `i18n/voice.test.ts` 与守卫自身；分母/旧标签污染自测防假绿。 |
+
+## 8. 代码评审修复轮（2026-12-28，`multi-tenant` 合并后）
+
+> 评审对象：`git diff 14a96138ab..d0556b09bc`（032 全量）。本节记录按评审结论（1 Critical + 9 Important + 若干 Minor）完成修复后的实测事实；历史 T001–T017 摘要保留原貌，冲突处以本节为准。
+
+### 8.1 Critical · 弹窗生命周期
+
+- **修复**：`packages/ui/src/context/dialog.tsx` 的 `useDialog().show/push` 改为返回 `{close()}` 句柄（挂载前 close 取消挂载；`dismiss(id)` 只移除指定弹窗、不误关堆叠在上面的其他弹窗；仍保留原 100ms 关闭动画路径）；`DocumentVoice` 打开弹窗时捕获项目 ID 并持有句柄，在**卸载 / 切换 `props.path` / 分屏变化 / 所在栏隐藏 / 面板收起**时显式关闭。
+- **RED→GREEN**：`voice-panel.test.tsx` 新增 3 条（卸载后不残留、切路径关闭旧项目且重开绑定新项目、隐藏/分屏关闭）；修复前 `33 pass / 3 fail`，修复后 `36 pass / 0 fail`（现含后续测试共 36 条）。
+- 未改用全局 owner 自动销毁，避免误伤既有「菜单项打开弹窗后菜单卸载」类用法。
+
+### 8.2 Important 修复与验证
+
+| 评审项 | 修复/验证 | 证据 |
+|---|---|---|
+| `server.ts` 的 `Layer.provide(OpenhivePg.layer)` 生产接线无测试 | 新增真实 `HttpApiApp.routes` 端到端用例（真实 PGlite + 真实 `POST /openhive/project` 建项目/目录 + 真实 `InstanceStore`/`Project.resolve` + 真实 PUT 词表 → `/proofread`、`/paragraph`、`/record` 的模型提示词都带项目词＋全局词，清空后项目词立即消失） | 新增 `openhive-voice-glossary-e2e.test.ts`；做过去接线变异：把 `OpenhiveVoiceProofread.routes.pipe(Layer.provide(OpenhivePg.layer))` 拆成裸 `routes` ⇒ 该用例 `0 pass / 1 fail`（`Expected to contain: "端到端项目词"`），还原后通过 |
+| FR-018 缺真实 PUT → 下一请求跨层测试 | 同上 e2e；该用例还覆盖浏览器生产通道（`openhive_project` cookie → project-location 改写目录），而非显式项目头 | 同上 |
+| 自动词表读取无超时、串行查询 | `默认解析超时毫秒 = 2500`，整段 `解析项目词表` 用 `Effect.timeoutOrElse` 有界 fail-open；成员读路径项目词/全局词并行 `Effect.all`；测试注入 `超时毫秒: 25` 验证实例/成员/DB 挂起均返回空词表，另用闸门 Promise 证明两笔查询并行 | `openhive-voice-glossary-store.test.ts` 新增 4 条，先红（4 条超时失败）后绿，当前 `24 pass` |
+| `OPENHIVE_REQUIRE_USER_ID=1` 时空体 401 | `middleware/user-identity.ts` 改为 `{error:"unauthorized",code:"unauthorized"}` JSON；`user-identity.test.ts` 新增 JSON 断言；`openhive-voice-glossary-route.test.ts` 三处门开断言同步改为 JSON | `user-identity.test.ts` `19 pass`；route 测试 34 pass |
+| 默认值守卫范围窄、整行白名单 | `voice032-defaults.test.ts` 扩扫 `packages/app/src`、`packages/auth/src`、`.env.local`（存在即扫、跳过 `*.test.*`），分母守卫断言三类源码各有足够文件；提示词示例只抹掉原文片段 `前文「帕克兰健康中心」后文「怕柯南」应改为「帕克兰」`，同行其他位置出现词条仍命中 | 实跑 `2 pass / 0 fail / 10 expect` |
+| i18n parity 与证据口径 | 正式登记例外：032 新增 35 key 只落 en/zh，其他 60 locale 缺 88 旧 key + 35 新 key = 123，运行期合并英文基线；contracts/evidence 数字统一为 35/123 | 见 §3 预存失败与 §7；`parity.test.ts` 仍为预存 4 pass / 1 fail |
+| Resolver `InstanceRef.project.id` 与 `ProjectV2.resolve` 可能不一致 | 真实 e2e 已用 openhive 建项目流程（`.git/opencode` 缓存 UUID、无 remote）验证 `InstanceRef.project.id` 与 `project_member`/`project_ext` 一致；`voice-glossary-store.ts` 文件头写明该已验证边界与「未来接 remote 必须回改」的告警 | e2e 通过；remote-origin 场景本机未造夹具验证（已登记） |
+| 项目删除不清理 `auth.voice_glossary` 孤儿行 | auth 新增 `removeVoiceGlossaryForProject`；`archive.ts` 项目删除完整分支在删成员关系**之前**清理仅本项目 `scope='project'` 行（全局与其他项目不动）；新增删除测试 | `openhive-project-delete.test.ts` 新用例先红（删除后本项目仍 1 行）后绿；全套 `13 pass / 102 expect` |
+| TDD/证据缺口：默认 API 分支、DialogSettings 真实接线、FR-001 行为、FR-020/SC-006 | 弹窗/设置页新增未注入 `api` 时走默认 `createGlossaryApi()` 的 fetch 探针测试；新增 `dialog-settings-v2.test.tsx` 用真实 `DialogSettings` + 真实 `AuthSessionProvider`/`TabsV2`/`DialogProvider`（仅将无关设置标签页与 layout/tabs/server-sync 桩化），管理员可见并加载全局词、非管理员不出现页签/内容；auth 新增 FR-001 作用域闭集行为测试；SC-006 按实际把 FR-020/FR-024 仍标部分 | dialog `23 pass / 219 expect`；settings `22 pass / 241 expect`；dialog-settings `2 pass / 7 expect`；coverage 守卫清单扩为 9 新增 + 10 共享 = 19 文件，`5 pass / 72 expect` |
+
+### 8.3 一并修复的 Minor
+
+- 词条校验拒绝 Unicode 控制字符（`\p{Cc}`：NUL/BEL/DEL/C1）与未配对代理项，返回 400 `invalid_term` 而非落 PG 500；合法配对代理项（星面字）仍接受（auth 测试 `37 pass / 171 expect`）。
+- 弹窗保存中禁用「取消」按钮（RED 后绿，dialog 测试断言 `voice-glossary-cancel.disabled === true`）。
+- 加载 403 转只读（`VoiceGlossaryDialog` 新增 `readonly` 状态，文本域只读可读、显示 `voice.glossary.readonlyProject` 而非 `loadFailed`）；settings 原有 403 只读保留。
+- 409 映射收窄：仅 `23505/23514/40001/40P01/55P03` → `409 constraint_conflict`，`23503` 外键等 → `500 internal_error`；路由测试新增 `fk-new` 触发器分支；变异复验：把映射改回 `startsWith("23")` ⇒ 该用例 `Expected 500 Received 409`，还原通过。
+- 并发锁从 32 位 `hashtext(lockKey)` 改为 64 位 `hashtextextended(lockKey, 0)`（PGlite 实测支持；测试断言同步更新并先红后绿）。
+- `MAX_GLOSSARY_TERMS` 改由 `VOICE_GLOSSARY_LIMITS.effective` 派生，消除双常量。
+- GET 项目词表不再二次调用 `成员角色`：`过门` 返回值增加 `角色` 字段供 voice-glossary 复用；`openhive-case-ui-routes.test.ts` 回归 `24 pass`。
+- 前端切分/相等/覆盖判定从弹窗与设置页重复实现抽到 `packages/app/src/voice/glossary-terms.ts`，新增 2 条单测（`glossary-api.test.ts` 现 `19 pass / 120 expect`）。
+- `glossary-api.test.ts` 的 localStorage spies 在 `finally` 恢复；`quickstart.md` 修正不存在的 `openhive-voice-glossary.test.ts` 引用为 store/route/e2e 三条；contracts 更新 401 统一 JSON、非成员全局可读、超时/并行、弹窗生命周期/覆盖确认/403 只读/i18n 例外。
+
+### 8.4 未修/接受的残余（如实登记）
+
+- 覆盖确认的 GET→PUT 窗口仍是 TOCTOU：服务端无版本号/条件写协议；MVP 以服务端 advisory lock 串行化最终写入 + UI 二次确认缓解，未改 API 契约。
+- 老项目 `project_ext` 属主经 voice-glossary HTTP 路由未新增专用用例（复用 `成员角色` 与既有项目成员/资产测试；store 层已有非成员/成员/每用户库路径）。
+- 旧 `glossary` prop 经 `RichtextView` 传至控制器的链路仍由既有的 `voice031-panel`/`voice031-session-controller` 单测覆盖，未在 `voice-richtext` 重新断言；`DocumentVoice` 层保持不变。
+- 真 PG（`migrate.real-pg.test.ts` 仍 0 pass / 3 skip）、真栈/真实模型/真实浏览器人工验收仍未跑；本节所有 PGlite/e2e 结果不得冒充真 PG/真栈。
+- FR-020 仍为提示词契约/提示词回归级验证，无新增行为级变异；FR-024 无「新增 Out-of-Scope 功能」行为级变异；Escape/遮罩打开弹窗关闭仍未直接测。
+- `DialogSettings` 测试对无关 tabs 子组件使用 `mock.module` 桩（`mock.restore()` 于 `afterAll`），真实被测对象是 `DialogSettings` 的电连接线 + `SettingsGlossaryTabTrigger/Content` + `SettingsGlossaryV2` + 默认 `createGlossaryApi()`。
+
+### 8.5 本轮实跑门禁
+
+| 范围 | 命令 | 结果 |
+|---|---|---|
+| auth 词表 | `cd packages/auth && timeout 240 bun test src/voice-glossary.test.ts` | `37 pass / 0 fail / 171 expect`（含新增控制字符与 FR-001 行为用例）；`project-member.test.ts` 联跑 `64 pass` |
+| opencode 相关（含 e2e） | `cd packages/opencode && timeout 360 bun test --timeout 90000 test/server/openhive-voice-glossary-store.test.ts test/server/openhive-voice-glossary-route.test.ts test/server/openhive-voice-glossary-e2e.test.ts test/server/openhive-voice-proofread*.test.ts test/server/openhive-voice-structure*.test.ts test/server/voice032-defaults.test.ts test/server/voice032-fr-coverage.test.ts test/server/user-identity.test.ts` | `280 pass / 0 fail / 1740 expect / 14 files` |
+| opencode 项目删除 / case UI 回归 | `bun test test/server/openhive-project-delete.test.ts`；`bun test test/server/openhive-case-ui-routes.test.ts` | `13 pass / 102 expect`；`24 pass / 111 expect` |
+| app 单元 | `cd packages/app && timeout 240 bun test --conditions=solid --preload ./happydom.ts src/voice/glossary-api.test.ts src/i18n/voice.test.ts` | `31 pass / 0 fail / 715 expect`（glossary-api `19`；voice.test `12`） |
+| app 组件 | `cd packages/app && timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts voice-panel/voice-richtext/voice-glossary-dialog/components glossary/dialog-settings` | `123 pass / 0 fail / 1536 expect / 5 files`（单文件：dialog `23`、settings `22`、dialog-settings `2`） |
+| typecheck | 四包 `bun run typecheck`（auth/ui/opencode `tsgo --noEmit`，app `tsgo -b`） | 全部退出 0 |
+| oxlint（变更 24 文件） | `timeout 180 bunx oxlint <24 changed files>` | `29 warnings / 0 errors`（全为既有测试代码风格的 unsafe-assertion 类 warning，无 error） |
+| STT pytest | `cd deploy/voice/stt/2pass && PYTHONUTF8=1 PYTHONPATH="D:/stt-server/src;." timeout 120 python -m pytest tests -q` | `66 passed in 0.73s` |
+| FR 覆盖守卫 | `cd packages/opencode && timeout 120 bun test --timeout 30000 test/server/voice032-fr-coverage.test.ts` | `5 pass / 0 fail / 72 expect`（19 文件清单） |
+| i18n parity（预存失败） | `cd packages/app && timeout 120 bun test --conditions=solid --preload ./happydom.ts src/i18n/parity.test.ts` | `4 pass / 1 fail / 797 expect`（缺 123 含 35 新增，正式例外） |

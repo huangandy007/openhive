@@ -12,7 +12,7 @@
   - `data-slot="document-voice-glossary-open"`
   - 文案 key：`voice.glossary.open`（中文“专有名词”，英文“Glossary”）
   - 复用现有 `动作钮类` 样式与 `onMouseDown preventDefault`；不新开第二行/不改变现有按钮顺序（置于操作栏末端，仍单行 `flex-nowrap`）。
-- 点击后用 `useDialog().show(() => <VoiceGlossaryDialog ... />)` 打开弹窗（通过 `ctx` 保持调用方 owner 生命周期；组件卸载/切文档时仅关闭弹窗，不取消录音/不清理草稿——与打开弹窗前的语音状态正交）。
+- 点击后用 `useDialog().show(() => <VoiceGlossaryDialog ... />)` 打开弹窗并持有返回的关闭句柄（`DialogProvider` 的弹窗 root 不随调用方 owner 自动销毁）：`DocumentVoice` 卸载、切换 `props.path`、分屏变化/所在栏隐藏、面板收起时显式关闭本弹窗（只关本弹窗，不误关堆叠在上面的其他弹窗），不取消录音/不清理草稿——与打开弹窗前的语音状态正交。
 - 无当前项目 ID（`currentProject()?.id` 为空）时：弹窗仍可打开并显示定位失败提示（`voice.glossary.projectUnavailable`），禁用保存；不抛错。
 - 弹窗打开/关闭不改变录音状态、不触发额外校对、不阻断语音采集互斥。
 
@@ -32,14 +32,15 @@
 | `voice-glossary-cancel` | 取消/关闭按钮 |
 | `voice-glossary-error` | 加载失败/保存失败/权限提示（错误态可见；不显示词条原文以外的服务端内部细节） |
 | `voice-glossary-loading` | 加载中状态 |
+| `voice-glossary-overwrite-confirm` | 保存前重拉发现他处已改且提交词不同：覆盖确认区（`voice-glossary-overwrite-cancel` / `voice-glossary-overwrite-confirm-button`） |
 
 行为：
 1. 打开：调用 `api.project(projectId)`；加载中禁用编辑/保存；成功后渲染 `project` 到编辑区、`global` 只读列表、`counts/limits`。
 2. 编辑：`canManageProject === false` 时编辑区只读、保存禁用，并显示只读提示（`voice.glossary.readonlyProject`）；隐藏/禁用不作为授权，直接调写接口仍由后端 403。
-3. 保存：前端仅按换行/逗号/顿号切分文本并 trim 掉空项，组装 `terms: string[]` 调 `api.saveProject(projectId, terms)`；不在前端复制长度/字符/数量规则（服务端权威，错误原样显示）；保存成功刷新快照/关闭或保留弹窗（由实现固定为保存成功关闭弹窗并 toast `voice.glossary.saved`；保存失败保留编辑内容显示 `voice-glossary-error`，不丢用户输入）。
-4. 加载失败：显示 `voice.glossary.loadFailed`（重试按钮可选，MVP 可通过关闭重开）；不写任何本地存储。
+3. 保存：前端仅按换行/逗号/顿号切分文本并 trim 掉空项，组装 `terms: string[]`；保存前先重拉 `api.project(projectId)` 做覆盖确认（若最新 ≠ 基线且提交词 ≠ 最新，则先显示覆盖确认，确认后才提交）；保存成功后刷新快照并关闭弹窗、toast `voice.glossary.saved`；保存失败保留编辑内容并按安全 code 分级显示 `voice-glossary-error`（403 转只读），不丢用户输入；保存中保存与取消按钮都禁用，不可重复提交。
+4. 加载失败：非 403 失败显示 `voice.glossary.loadFailed`（重试按钮可选，MVP 可通过关闭重开）；加载返回 403 转只读态（文本域只读、保存禁用、显示 `voice.glossary.readonlyProject`，不显示 loadFailed）；不写任何本地存储。
 5. `VoiceGlossaryDialog` 内不写 localStorage/IndexedDB；不请求 STT/WS；不修改当前语音草稿。
-6. 取消/关闭：丢弃未保存编辑，不调用保存 API。
+6. 取消/关闭：丢弃未保存编辑，不调用保存 API（保存中禁用取消按钮）。
 
 ### 1.3 管理员全局词表页
 
@@ -80,7 +81,7 @@
 - `settings.glossary.readonly`
 - `settings.glossary.counts`
 
-（翻译提供中文/英文；其他 locale 按现有字典回退机制处理。）
+（翻译提供中文/英文；其他 locale 按现有字典回退机制处理。032 新增的 35 个 key 只落 `en.ts`/`zh.ts`，其余 locale 运行期合并英文基线回退；`i18n/parity.test.ts` 对 032 新增 key 的缺口作为正式登记的已知例外记录在 `tdd-evidence.md`，不为 60 个 locale 批量补翻译以免扩大与上游的合并冲突面。）
 
 ## 2. 前端 API 客户端契约（`packages/app/src/voice/glossary-api.ts`）
 

@@ -14,9 +14,20 @@
  * | 项目已解析、用户**不是成员** | `{project:[], global: 全局词}`（全局词登录即可读，项目词不泄露） |
  * | 成员/属主 | `{project: 项目词, global: 全局词}` |
  * | 任一 DB 读取抛错（含读全局失败） | `{project:[], global:[]}`（不返回半截结果） |
+ * | 实例引导/成员判定/DB 读取挂起超总时限（`默认解析超时毫秒` = 2500ms） | `{project:[], global:[]}`（有界 fail-open，不阻塞语音接口） |
  *
  * 任何失败都不抛错、不写日志（词条原文永远不进日志/错误，FR-007）。调用方拿到空数组后仍可
  * 沿用旧请求 `glossary` / 环境变量逻辑（FR-021）。
+ *
+ * ## 项目 ID 的来源与已验证边界（重要）
+ *
+ * `projectId` 取自 `InstanceRef.project.id`（真实 `ProjectV2.resolve` 优先级：git remote 哈希 →
+ * 仓库里 `.git/opencode` 缓存 → root commit）。openhive 的建项目流程（`POST /openhive/project`）
+ * 把 UUID 写进 `.git/opencode` 且没有 remote，因此与 `project_member` / `project_ext` 的 id 一致；
+ * 该正线（真实 HttpApiApp + 真实 InstanceStore/Project.resolve + 真实 PUT 词表 → 三个语音出口读到词表）
+ * 由 `test/server/openhive-voice-glossary-e2e.test.ts` 钉住。⚠️ 若将来给项目目录接 remote，
+ * `resolve` 会优先 remote 哈希而绕开缓存 UUID ⇒ 自动项目词表会静默失效；届时必须先改
+ * `project.ts` 的边注解或本 resolver（见 `server/openhive/project.ts` 文件头「支点」）。
  *
  * ## 为什么 `read` 返回 `Effect` 而不是 `Promise`
  *
@@ -32,6 +43,7 @@ import type { ProjectMemberTarget } from "@opencode-ai/auth/project-member"
 import {
   listGlobalVoiceGlossary,
   listVoiceGlossary,
+  VOICE_GLOSSARY_LIMITS,
   type VoiceGlossaryTarget,
 } from "@opencode-ai/auth/voice-glossary"
 import { Database } from "@opencode-ai/core/database/database"
@@ -74,7 +86,12 @@ export interface 词表读取依赖 {
   readonly database: Database.Interface
   readonly store: Option.Option<InstanceStore.Interface>
   readonly 判角色?: 角色判定
+  /** 自动读取的总时限（毫秒）；缺省用 `默认解析超时毫秒`。超时按 fail-open 返回空词表。 */
+  readonly 超时毫秒?: number
 }
+
+/** 自动词表读取的总时限：实例引导 + 成员判定 + 两次 DB 读（并行）都必须在此内完成。 */
+export const 默认解析超时毫秒 = 2500
 
 /** 路由/校对/结构构造期拿到的读取器：请求期在请求 fiber 里 `yield* read(request, userId)`。 */
 export interface 词表读取器 {
@@ -109,7 +126,8 @@ export function 目录(request: HttpServerRequest.HttpServerRequest): string {
  * 按目录解析当前项目词表与全局词表的原始两层（未合并/未截断，合并由 T005 负责）。
  *
  * 流程：`InstanceStore.provide({directory})` 取 `InstanceRef.project.id` ⇒ `成员角色` 判成员
- * ⇒ 成员/属主读项目词 + 全局词；非成员只读全局词。所有异常按文件头表格 fail-open。
+ * ⇒ 成员/属主读项目词 + 全局词；非成员只读全局词；项目词与全局词**并行**查询；整段有总时限。
+ * 所有异常按文件头表格 fail-open。
  *
  * **必须在请求 fiber 里 `yield*`**（`database` 的每用户路由依赖请求上下文的 `User`，见文件头）。
  */
@@ -154,17 +172,25 @@ export function 解析项目词表(
       return { project: [], global: 全局退出.value }
     }
 
-    const 项目退出 = yield* Effect.exit(
+    const 项目读退出 = Effect.exit(
       Effect.tryPromise({
         try: async () => listVoiceGlossary(deps.pg(), projectId),
         catch: () => "voice_glossary_project_read_failed" as const,
       }),
     )
-    if (Exit.isFailure(项目退出)) return 空词表()
-    const 全局退出 = yield* Effect.exit(读全局())
-    if (Exit.isFailure(全局退出)) return 空词表()
-    return { project: 项目退出.value, global: 全局退出.value }
-  }).pipe(Effect.catchCause(() => Effect.succeed(空词表())))
+    const [项目读, 全局读] = yield* Effect.all([项目读退出, Effect.exit(读全局())], {
+      concurrency: "unbounded",
+    })
+    if (Exit.isFailure(项目读)) return 空词表()
+    if (Exit.isFailure(全局读)) return 空词表()
+    return { project: 项目读.value, global: 全局读.value }
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: deps.超时毫秒 ?? 默认解析超时毫秒,
+      orElse: () => Effect.succeed(空词表()),
+    }),
+    Effect.catchCause(() => Effect.succeed(空词表())),
+  )
 }
 
 /**
@@ -208,8 +234,8 @@ export function 从层构造词表读取器(store: Option.Option<InstanceStore.I
 /** 专名词表环境变量：逗号/顿号/换行分隔，内核启动后每次请求读取；也可由请求体 `glossary` 传入。 */
 export const 词表环境变量 = "OPENHIVE_VOICE_GLOSSARY"
 
-/** 合并后词表条数上限（保护提示词长度）。 */
-export const MAX_GLOSSARY_TERMS = 200
+/** 合并后词表条数上限（保护提示词长度）；与 032 唯一限额权威 `VOICE_GLOSSARY_LIMITS.effective` 同源。 */
+export const MAX_GLOSSARY_TERMS = VOICE_GLOSSARY_LIMITS.effective
 
 /** 合并请求词表与环境词表：trim、去空、去重、限量（保护提示词长度）。 */
 export function 整理专名词表(请求词表?: readonly string[], 环境词表?: string): string[] {

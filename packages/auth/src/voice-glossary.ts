@@ -46,9 +46,10 @@ export type VoiceGlossaryNormalizeResult =
 
 /**
  * 禁用字符：`\s` 覆盖半角/全角空格、制表、换行、CR 等所有 Unicode 空白；
- * 另加中英文逗号与顿号（批量粘贴的分隔符，落库词条内不允许出现）。
+ * 另加中英文逗号与顿号（批量粘贴的分隔符，落库词条内不允许出现）
+ * 与 Unicode 控制字符（`\p{Cc}`：NUL 等落 PG 会被拒成 500，必须在 400 拦住）。
  */
-const FORBIDDEN_TERM_CHARS = /[\s,，、]/u
+const FORBIDDEN_TERM_CHARS = /[\s,，、\p{Cc}]/u
 
 /**
  * 规范化并校验一批原始词条。
@@ -82,7 +83,8 @@ export function normalizeVoiceGlossaryTerms(
     if (
       length < VOICE_GLOSSARY_LIMITS.termMin ||
       length > VOICE_GLOSSARY_LIMITS.termMax ||
-      FORBIDDEN_TERM_CHARS.test(term)
+      FORBIDDEN_TERM_CHARS.test(term) ||
+      !term.isWellFormed()
     ) {
       return { ok: false, code: "invalid_term", index }
     }
@@ -214,6 +216,20 @@ export async function listVoiceGlossary(db: VoiceGlossaryTarget, projectId: stri
   return rowsOf(result).map((row) => String(row.term))
 }
 
+/**
+ * 删除一个项目的全部词表行（项目删除出口用）。幂等：没有行可删不抛错。
+ *
+ * `auth.voice_glossary` 没有外键指向项目（项目本体在每用户 SQLite / 共享 PG 名册），
+ * 所以删除项目时必须显式清掉，否则留下永久孤儿；只动 `scope='project'` 且匹配 projectId 的行，
+ * 全局默认表与其他项目不受影响。
+ */
+export async function removeVoiceGlossaryForProject(db: VoiceGlossaryTarget, projectId: string): Promise<void> {
+  await db.execute(sql`
+    delete from auth.voice_glossary
+    where scope = 'project' and project_id = ${projectId}
+  `)
+}
+
 export interface ReplaceVoiceGlossaryTermsInput {
   readonly scope: VoiceGlossaryScope
   /** `scope='global'` 时必须省略或为 `null`；`scope='project'` 时必须是非空字符串。 */
@@ -261,8 +277,9 @@ async function executeWrite(tx: VoiceGlossaryTarget, query: SQL): Promise<unknow
  * 语义（data-model §4.2，FR-011）：
  * ① 先用 `normalizeVoiceGlossaryTerms` 按作用域上限（显式 global 100 / project 200）校验规范化；
  *    非法/超限在取锁与任何写入**之前**抛 `VoiceGlossaryInputError`，原词表不动；
- * ② `pg_advisory_xact_lock(hashtext(lockKey))` 串行化同一作用域并发保存：
- *    `lockKey = 'voice_glossary:global'` 或 `'voice_glossary:project:' + projectId`；
+ * ② `pg_advisory_xact_lock(hashtextextended(lockKey, 0))`（64 位哈希，降低 32 位 hashtext 碰撞）
+ *    串行化同一作用域并发保存：`lockKey = 'voice_glossary:global'` 或
+ *    `'voice_glossary:project:' + projectId`；
  * ③ 差异更新：删除不在新列表的行；保留行只更新 `time_updated`（`created_by/time_created/id` 不动）；
  *    新词插入 `id=crypto.randomUUID()`、`created_by=userId`、`time_created=time_updated=now`；
  * ④ 任何 SQL/约束错误抛 `VoiceGlossaryWriteError`，由调用方事务回滚（无半截写入）。
@@ -280,7 +297,7 @@ export async function replaceVoiceGlossaryTerms(
   const terms = normalized.terms
 
   const lockKey = scope === "global" ? "voice_glossary:global" : `voice_glossary:project:${projectId}`
-  await executeWrite(tx, sql`select pg_advisory_xact_lock(hashtext(${lockKey}))`)
+  await executeWrite(tx, sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`)
 
   const existingRows = rowsOf(
     await executeWrite(

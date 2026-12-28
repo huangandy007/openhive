@@ -33,6 +33,7 @@ function init() {
   const [stack, setStack] = createSignal<Active[]>([])
   const timer = { current: undefined as ReturnType<typeof setTimeout> | undefined }
   const lock = { value: false }
+  let closingId: string | undefined
 
   onCleanup(() => {
     if (timer.current === undefined) return
@@ -45,6 +46,7 @@ function init() {
     const current = id ? items.find((item) => item.id === id) : items.at(-1)
     if (!current || lock.value) return
     lock.value = true
+    closingId = current.id
     current.onClose?.()
     current.setClosing(true)
 
@@ -56,10 +58,28 @@ function init() {
 
     timer.current = setTimeout(() => {
       timer.current = undefined
+      closingId = undefined
       current.dispose()
       setStack((items) => items.filter((item) => item.id !== closed))
       lock.value = false
     }, 100)
+  }
+
+  /** 立即移除指定弹窗（调用方 owner 销毁/切换上下文时用，不等关闭动画，也不误关上层弹窗）。 */
+  const dismiss = (id: string) => {
+    const current = stack().find((item) => item.id === id)
+    if (!current) return
+    if (closingId === id) {
+      if (timer.current !== undefined) {
+        clearTimeout(timer.current)
+        timer.current = undefined
+      }
+      closingId = undefined
+      lock.value = false
+    }
+    current.onClose?.()
+    current.dispose()
+    setStack((items) => items.filter((item) => item.id !== id))
   }
 
   createEffect(() => {
@@ -125,6 +145,7 @@ function init() {
 
     const active: Active = { id, node, dispose, owner, onClose, setClosing }
     setStack((items) => [...items, active])
+    return id
   }
 
   const push = (element: DialogElement, owner: Owner, onClose?: () => void) => {
@@ -133,7 +154,7 @@ function init() {
       timer.current = undefined
     }
     lock.value = false
-    mount(element, owner, onClose, stack().length)
+    return mount(element, owner, onClose, stack().length)
   }
 
   const show = (element: DialogElement, owner: Owner, onClose?: () => void) => {
@@ -144,12 +165,13 @@ function init() {
       timer.current = undefined
     }
     lock.value = false
-    mount(element, owner, onClose, 0)
+    return mount(element, owner, onClose, 0)
   }
 
   return {
     stack,
     close,
+    dismiss,
     show,
     push,
   }
@@ -178,17 +200,37 @@ export function useDialog() {
     throw new Error("useDialog must be used within a DialogProvider")
   }
 
+  /** 弹窗句柄：关闭指定弹窗（不被堆叠在上面的其他弹窗挡住）；挂载前调用则取消挂载。 */
+  const 句柄 = (id: { current: string | undefined }, cancelled: { value: boolean }) => ({
+    close() {
+      cancelled.value = true
+      if (id.current !== undefined) ctx.dismiss(id.current)
+    },
+  })
+
   return {
     get active() {
       return ctx.stack().at(-1)
     },
     show(element: DialogElement, onClose?: () => void) {
       const base = ctx.stack().at(-1)?.owner ?? owner
-      return startTransition(() => ctx.show(element, base, onClose))
+      const id: { current: string | undefined } = { current: undefined }
+      const cancelled = { value: false }
+      void startTransition(() => {
+        if (cancelled.value) return
+        id.current = ctx.show(element, base, onClose)
+      })
+      return 句柄(id, cancelled)
     },
     push(element: DialogElement, onClose?: () => void) {
       const base = ctx.stack().at(-1)?.owner ?? owner
-      return startTransition(() => ctx.push(element, base, onClose))
+      const id: { current: string | undefined } = { current: undefined }
+      const cancelled = { value: false }
+      void startTransition(() => {
+        if (cancelled.value) return
+        id.current = ctx.push(element, base, onClose)
+      })
+      return 句柄(id, cancelled)
     },
     close() {
       ctx.close()

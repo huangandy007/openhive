@@ -227,6 +227,17 @@ const 三表行数 = (projectId: string) =>
     return { 成员: Number(行.成员 ?? 0), 归档: Number(行.归档 ?? 0), 名字: Number(行.名字 ?? 0) }
   })
 
+/** PG `auth.voice_glossary` 里某项目的行数（裸 SQL）。 */
+const 项目词表行数 = (projectId: string) =>
+  Effect.promise(async () => {
+    const r = await pg?.db.execute(sql`
+      select count(*)::int as n
+      from auth.voice_glossary
+      where scope = 'project' and project_id = ${projectId}
+    `)
+    return Number(rowsOf(r)[0]?.n ?? 0)
+  })
+
 /** 建一个项目、回它的 id（共享项目 ⇒ 有 bare 仓库）。 */
 const 建项目 = (name: string, type: "private" | "shared") =>
   Effect.gen(function* () {
@@ -386,6 +397,51 @@ describe("T-delete · 项目删除（spec §10 判据 3 / 4 / 7）", () => {
         expect(existsSync(bareOf(project.id))).toBe(false)
       }),
     60_000,
+  )
+
+  /**
+   * **删除项目要清掉它的语音专有名词表行**（032）：`auth.voice_glossary` 没有外键指向项目
+   * （项目本体在每用户 SQLite），漏删就是永久孤儿，且 projectId 一旦复用会把旧词表送给新项目。
+   * 只删本项目的 project 行：其他项目与全局默认表一个字不动。
+   */
+  it.live("删除项目：清掉 auth.voice_glossary 的本项目行，其他项目与全局词条不受影响", () =>
+    Effect.gen(function* () {
+      const project = yield* 建项目("带语音词表的项目", "private")
+      const 其他项目 = "p-delete-glossary-other"
+      const 全局词 = "删除测试全局词"
+      yield* Effect.promise(() =>
+        pg!.db.execute(sql`
+          insert into auth.voice_glossary (id, scope, project_id, term, created_by, time_created, time_updated)
+          values
+            ('gl-del-target', 'project', ${project.id}, '删除目标项目词', null, 1, 1),
+            ('gl-del-other', 'project', ${其他项目}, '删除隔离项目词', null, 1, 1),
+            ('gl-del-global', 'global', null, ${全局词}, null, 1, 1)
+        `),
+      )
+      expect(yield* 项目词表行数(project.id), "前置：删除前本项目词表应有 1 行").toBe(1)
+      expect(yield* 项目词表行数(其他项目), "前置：其他项目词表应有 1 行").toBe(1)
+
+      const response = yield* 删(ALICE, project.id)
+      expect(response.status).toBe(200)
+
+      expect(yield* 项目词表行数(project.id), "删除后本项目的词表行应清零").toBe(0)
+      expect(yield* 项目词表行数(其他项目), "其他项目的词表行不该被误删").toBe(1)
+      const 全局剩余 = yield* Effect.promise(async () => {
+        const r = await pg!.db.execute(sql`
+          select count(*)::int as n from auth.voice_glossary where scope = 'global' and term = ${全局词}
+        `)
+        return Number(rowsOf(r)[0]?.n ?? 0)
+      })
+      expect(全局剩余, "全局默认表不该被项目删除误删").toBe(1)
+
+      yield* Effect.promise(() =>
+        pg!.db.execute(sql`
+          delete from auth.voice_glossary
+          where (scope = 'project' and project_id = ${其他项目}) or (scope = 'global' and term = ${全局词})
+        `),
+      )
+    }),
+    30_000,
   )
 
   /**

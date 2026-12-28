@@ -7,6 +7,7 @@ import { pgErrorCode } from "./pg-errors"
 import { startProductionDb, type ProductionDb } from "./test-support"
 import {
   VOICE_GLOSSARY_LIMITS,
+  VOICE_GLOSSARY_SCOPES,
   VoiceGlossaryInputError,
   VoiceGlossaryWriteError,
   listGlobalVoiceGlossary,
@@ -337,6 +338,18 @@ describe("词条规则与限额纯函数（[FR-001][FR-003][FR-004]）", () => {
       })
     })
   }
+
+  test("[FR-003][FR-004][FR-016] 控制字符（NUL/BEL/DEL/C1）与未配对代理项返回 invalid_term（不落 PG 500）", () => {
+    for (const term of ["无\u0000淡季", "无\u0007淡季", "无\u007f淡季", "无\u0085淡季", "无\uD800淡季"]) {
+      expect(normalizeVoiceGlossaryTerms([term])).toEqual({
+        ok: false,
+        code: "invalid_term",
+        index: 0,
+      })
+    }
+    // 配对代理项（合法星面字符）仍接受，不误伤。
+    expect(normalizeVoiceGlossaryTerms(["𠀀文"])).toEqual({ ok: true, terms: ["𠀀文"] })
+  })
 
   test("[FR-003][FR-004] 非字符串数组项与非法入参返回 bad_request", () => {
     expect(normalizeVoiceGlossaryTerms(["合法词条", 42])).toEqual({
@@ -690,6 +703,25 @@ describe("T003 词表 PG 读写与原子整表替换（[FR-002][FR-004][FR-007][
     }
   }, T)
 
+  test("[FR-001] 仅两个作用域（global/project）：闭集常量无 personal，写入传入 personal 被拒且不落库", async () => {
+    expect([...VOICE_GLOSSARY_SCOPES]).toEqual(["global", "project"])
+    const 个人 = await failureOf(
+      pg.db.transaction((tx) =>
+        replaceVoiceGlossaryTerms(tx, {
+          // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 故意传闭集外的 scope 验证运行时拒绝。
+          scope: "personal" as unknown as "global",
+          terms: ["个人词条"],
+          userId: "gl-u1",
+          now: NOW,
+        }),
+      ),
+    )
+    expect(个人).toBeInstanceOf(VoiceGlossaryInputError)
+    expect((个人 as VoiceGlossaryInputError).code).toBe("bad_request")
+    const 行 = rowsOf(await pg.db.execute(sql`select count(*)::int as n from auth.voice_glossary where term = '个人词条'`))
+    expect(Number(行[0]?.n ?? 0)).toBe(0)
+  })
+
   test("[FR-004][FR-011] 非法 scope/projectId 组合被拒绝且不写入", async () => {
     const globalWithProject = await failureOf(
       pg.db.transaction((tx) =>
@@ -907,7 +939,7 @@ describe("T003 词表 PG 读写与原子整表替换（[FR-002][FR-004][FR-007][
       })
     })
 
-    expect(seen[0]?.text).toContain("pg_advisory_xact_lock(hashtext(")
+    expect(seen[0]?.text).toContain("pg_advisory_xact_lock(hashtextextended(")
     expect(seen[0]?.params).toContain("voice_glossary:global")
     expect(seen.filter((query) => query.text.includes("pg_advisory_xact_lock"))).toHaveLength(1)
     const globalLockIndex = seen.findIndex((query) => query.text.includes("pg_advisory_xact_lock"))
@@ -934,7 +966,7 @@ describe("T003 词表 PG 读写与原子整表替换（[FR-002][FR-004][FR-007][
       })
     })
 
-    expect(seen[0]?.text).toContain("pg_advisory_xact_lock(hashtext(")
+    expect(seen[0]?.text).toContain("pg_advisory_xact_lock(hashtextextended(")
     expect(seen[0]?.params).toContain("voice_glossary:project:p-lock")
     expect(seen.filter((query) => query.text.includes("pg_advisory_xact_lock"))).toHaveLength(1)
   }, T)
