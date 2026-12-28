@@ -197,10 +197,16 @@ describe("0054_voice_glossary 迁移（[FR-002][FR-023]）", () => {
 
   test("[FR-023] up/down 可重跑：回滚删表并撤记账，再 migrate 重新建出", async () => {
     const db = freshDb()
-    expect(await migrate(db)).toContain(VERSION)
+    const applied = await migrate(db)
+    expect(applied).toContain(VERSION)
     expect(await tableExists(db)).toBe(true)
 
-    await rollback(db, VERSION)
+    // rollback() 只认 head：按 migrate.test.ts 的写法从 head 逆序撤到 0054，
+    // 下一条迁移落地后本用例不必再改（不写死 rollback(db, VERSION)）。
+    for (const version of [...applied].reverse()) {
+      await rollback(db, version)
+      if (version === VERSION) break
+    }
 
     expect(await tableExists(db)).toBe(false)
     expect(
