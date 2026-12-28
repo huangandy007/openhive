@@ -65,6 +65,19 @@ async function constraintLiterals(db: Db, name: string): Promise<string[]> {
   return [...String(row.def).matchAll(/'([^']*)'/g)].map((match) => match[1]!).sort()
 }
 
+/**
+ * 只撤掉比 0053 新的已应用迁移：`rollback()` 只认 head，新增迁移后本文件不必再改
+ * （同 `migrate.test.ts` 里 0024/0026 的写法；新迁移自己的 down 由其测试覆盖）。
+ */
+async function rollbackNewerVersions(db: Db): Promise<void> {
+  const applied = rowsOf(
+    await db.execute(sql`select version from auth._migration order by version`),
+  ).map((row) => String(row.version))
+  for (const version of applied.filter((name) => name > VERSION).reverse()) {
+    await rollback(db, version)
+  }
+}
+
 const assetTypeCheckLiterals = (db: Db) => constraintLiterals(db, "asset_type_check")
 const roleResourceTypeLiterals = (db: Db) => constraintLiterals(db, "role_resource_resource_type_check")
 
@@ -178,8 +191,9 @@ describe("0053_asset_site_skill 迁移（FR-001 / FR-003）", () => {
   test("0053 回滚：撤掉索引 / site_id 列，并把两个闭集收回旧值", async () => {
     const db = freshDb()
     const applied = await migrate(db)
-    expect(applied.at(-1)).toBe(VERSION)
+    expect(applied).toContain(VERSION)
 
+    await rollbackNewerVersions(db)
     await rollback(db, VERSION)
 
     expect(await siteSkillIndex(db)).toBeUndefined()
@@ -205,6 +219,7 @@ describe("0053_asset_site_skill 迁移（FR-001 / FR-003）", () => {
   test("0053 回滚 fail-closed：仍有 site_skill 授权行时零 DDL 变化，清理后可重试成功", async () => {
     const db = freshDb()
     await migrate(db)
+    await rollbackNewerVersions(db)
     await db.execute(sql`insert into auth.role (id, name) values ('r_site', '站点技能审核员')`)
     await db.execute(sql`
       insert into auth.role_resource (role_id, resource_type, resource_id, perm)
@@ -252,6 +267,7 @@ describe("0053_asset_site_skill 迁移（FR-001 / FR-003）", () => {
   test("0053 回滚 fail-closed：仍有 site_skill 资产行时零 DDL 变化，清理后可重试成功", async () => {
     const db = freshDb()
     await migrate(db)
+    await rollbackNewerVersions(db)
     await seedUser(db)
     await insertAsset(db, { id: "a_site_blocked", status: "draft", siteId: "sys_blocked" })
 
