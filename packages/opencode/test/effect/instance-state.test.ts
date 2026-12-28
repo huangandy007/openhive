@@ -38,6 +38,32 @@ it.live("InstanceState caches values per directory", () =>
   }),
 )
 
+it.live("InstanceState retries after an interrupted lookup", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    const started = yield* Deferred.make<void>()
+    let n = 0
+    const state = yield* InstanceState.make(() =>
+      Effect.gen(function* () {
+        const attempt = ++n
+        if (attempt === 1) {
+          yield* Deferred.succeed(started, undefined)
+          yield* Effect.never
+        }
+        return { attempt }
+      }),
+    )
+
+    const fiber = yield* access(state, dir).pipe(Effect.forkScoped)
+    yield* Deferred.await(started)
+    yield* Fiber.interrupt(fiber)
+    const value = yield* access(state, dir)
+
+    expect(value.attempt).toBe(2)
+    expect(n).toBe(2)
+  }),
+)
+
 it.live("InstanceState isolates directories", () =>
   Effect.gen(function* () {
     const one = yield* tmpdirScoped()
