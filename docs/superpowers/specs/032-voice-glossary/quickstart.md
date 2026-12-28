@@ -2,7 +2,7 @@
 
 **Date**: 2026-12-28 | **Spec**: [spec.md](./spec.md) | **Plan**: [plan.md](./plan.md)
 
-> 本文只列验证命令与验收场景；实现任务细节和 TDD 证据记录见后续 `tasks.md`/实现报告。
+> 本文只列验证命令与验收场景；实现任务细节见 `tasks.md`，TDD 证据/验收记录/清理确认见 [tdd-evidence.md](./tdd-evidence.md)。
 > **所有命令必须带 `timeout` 并在对应 package 目录执行；不要在仓库根运行 `bun test`（根脚本明确 exit 1）。**
 
 ## 1. 实现前/实现中的 TDD 顺序（每任务必须遵守）
@@ -71,7 +71,7 @@ PYTHONUTF8=1 PYTHONPATH="D:/stt-server/src;." timeout 120 python -m pytest tests
 cd ../../.. && timeout 120 bun deploy/voice/assert-assets.ts
 ```
 
-- 应保持 `66 passed` / `164 项静态断言全部通过`（与本 MVP 无 STT 改动一致；若数字随既有基线变化，按实际基线记录，不伪造成新增覆盖）。
+- 本机实测基线：`65 passed` / `164 项静态断言全部通过`（与本 MVP 无 STT 改动一致；数字随既有基线变化，按实际基线记录，不伪造成新增覆盖）。
 
 ## 3. 真栈/人工验收（在本地真栈或目标机执行，单列记录）
 

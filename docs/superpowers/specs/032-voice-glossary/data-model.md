@@ -40,7 +40,8 @@
 
 CREATE TABLE auth.voice_glossary (
   id           text    PRIMARY KEY,
-  scope        text    NOT NULL CHECK (scope IN ('global', 'project')),
+  scope        text    NOT NULL CONSTRAINT voice_glossary_scope_closed_check
+                       CHECK (scope IN ('global', 'project')),
   project_id   text,
   term         text    NOT NULL CHECK (char_length(term) BETWEEN 2 AND 30),
   created_by   text    REFERENCES auth.user(id) ON DELETE SET NULL,
@@ -67,6 +68,8 @@ CREATE UNIQUE INDEX voice_glossary_project_term_unique
 CREATE INDEX voice_glossary_project_idx
   ON auth.voice_glossary (project_id) WHERE scope = 'project';
 ```
+
+说明：`scope` 列级闭集 CHECK 必须显式命名 `voice_glossary_scope_closed_check`——若使用匿名列级 CHECK，PostgreSQL 会自动命名为 `voice_glossary_scope_check`，与下方表级一致性约束 `voice_glossary_scope_check` 撞名并报 `42710`（重复约束名）。交付迁移 `0054_voice_glossary.sql` 即采用此命名；`voice_glossary_scope_check` 保留给 scope/project 一致性约束。
 
 随后为表/关键列补 `COMMENT ON` 说明（遵循 0019/0021/0053 迁移注释风格）；所有语句用单独成行 `--> statement-breakpoint` 分隔。
 
@@ -105,7 +108,7 @@ DROP TABLE IF EXISTS auth.voice_glossary;
 6. 数量超过对应作用域上限 → `409 too_many_terms`；超限拒绝整次保存；不部分写入；
 7. 返回 `{ ok: true, terms }` 或 `{ ok: false, code: "bad_request"|"invalid_term"|"too_many_terms", index?: number }`（`index` 只为排查，不返回词条文本）。
 
-数据库约束为最后一道防线（scope/project 一致性、长度、唯一）；服务层先校验并满足 `#004-09` 权限先于字段细节的顺序（先判 401/403，再校验体/词条）。
+数据库约束为最后一道防线（scope/project 一致性、长度、唯一）；服务层先校验并满足 `#004-09` 的认证/权限先于词条细节校验；完整顺序见 §5（请求体形状 400 先于权限 403，权限 403 先于词条规范化/字段细节）。
 
 ## 4. 读写语义
 
@@ -154,7 +157,12 @@ DROP TABLE IF EXISTS auth.voice_glossary;
 说明：
 
 - `过门`/`成员角色` 来自现有 `case-ui-routes.ts`/`project-actor.ts`，内含老项目（`project_ext`）属主 fallback；不在词表模块另查 `project_member`。
-- 权限判定先于请求体/词条字段校验（`#004-09`），避免通过错误差异探测项目/词条。
+- 请求校验顺序与 `contracts/glossary-http.md` §3.2/§3.4 及路由实现一致（`#004-09`）：
+  1. 未登录先返回 401（先于读取/校验请求体）；
+  2. 请求体形状校验：非 JSON 对象、`projectId`/`terms` 类型错误 → 400 `bad_request`；
+  3. 权限门：`projectId` 非法 → 400；非成员 / 成员非 owner / 平台管理员非 owner / 非管理员 → 403 `forbidden`；
+  4. 词条规范化与字段细节校验：非法词条 → 400 `invalid_term`；超限 → 409 `too_many_terms`。
+  即 **401 先于体校验，体形状 400 先于权限 403，权限 403 先于词条规范化/字段细节校验**；认证/权限拒绝与校验失败均发生在任何读写副作用之前，避免通过错误差异探测项目/词条。
 - 管理路由用显式 `projectId`（query/body）以复用既有项目路由权限门；自动词表读取用当前请求目录（中间件已改写 `x-opencode-directory`）+ `InstanceRef.project.id` 解析，不要求前端新增 projectId 参数给 proofread/paragraph/record。
 
 ## 6. 错误结构与日志纪律
