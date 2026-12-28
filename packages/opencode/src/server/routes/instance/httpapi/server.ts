@@ -501,12 +501,15 @@ export function createRoutes(
     // 层供上）；任一层缺失/读取失败一律 fail-open 空词表，不影响旧请求/env 词表与响应。
     // 【保留的定制 · 同步上游时不要丢】—— openhive 语音转写（025 / 032）。
     OpenhiveVoiceProofread.routes.pipe(Layer.provide(OpenhivePg.layer)),
-    // openhive 语音结构出口（031 T008）：`POST /openhive/voice/paragraph`。
+    // openhive 语音结构出口（031 T008）：`POST /openhive/voice/paragraph`、`/record`。
     // 单人口述校对后只插段落换行，后端严格校验只新增 `\n`；模型不可用/解析失败/校验失败
     // 一律 200 `{status:"failed", text:原文}`（fail-open）。模型调用/词表/超时复用
     // `voice-proofread.ts`；Provider 与 InstanceStore 同样在层构造期捕获。
-    // 【保留的定制 · 同步上游时不要丢】—— openhive 语音转写（031）。
-    OpenhiveVoiceStructure.routes,
+    // 032 起自动读取数据库词表：业务 PG（`auth.voice_glossary`，`OpenhivePg.layer` 与词表
+    // 管理/校对路由共用同一个模块级层对象，不新建连接池）＋ `Database.Service`（老项目回落，
+    // 由 `app` 层供上）；任一层缺失/读取失败一律 fail-open 空词表，不影响旧请求/env 词表与响应。
+    // 【保留的定制 · 同步上游时不要丢】—— openhive 语音转写（031 / 032）。
+    OpenhiveVoiceStructure.routes.pipe(Layer.provide(OpenhivePg.layer)),
     // openhive 语音专有名词表管理出口（032 T006）：`GET /openhive/voice/glossary`（项目词表快照）。
     // 复用 `case-ui-routes.ts` 的 `过门` 与 `project-actor.ts` 的 `成员角色`（含老项目属主）；
     // 业务 PG 与 `Database.Service`（老项目属主回落的每用户库）在层构造期捕获。

@@ -34,11 +34,12 @@ import {
   listVoiceGlossary,
   type VoiceGlossaryTarget,
 } from "@opencode-ai/auth/voice-glossary"
-import type { Database } from "@opencode-ai/core/database/database"
+import { Database } from "@opencode-ai/core/database/database"
 import { Effect, Exit, Option } from "effect"
 import type { HttpServerRequest } from "effect/unstable/http"
 import { InstanceRef } from "@/effect/instance-ref"
 import type { InstanceStore } from "@/project/instance-store"
+import { OpenhivePg } from "./pg"
 import { 成员角色, type 成员角色依赖 } from "./project-actor"
 
 /** PG 句柄的最小形状：读词表（`VoiceGlossaryTarget`）＋ 判成员（`ProjectMemberTarget`）。 */
@@ -175,6 +176,29 @@ export function 建词表读取依赖(deps: 词表读取依赖): 词表读取器
   return {
     read: (request, userId) => 解析项目词表(目录(request), userId, deps),
   }
+}
+
+/** DB/实例层缺失时的兜底读取器：空数据库词表，保持旧请求/环境词表兼容（FR-019/FR-021）。 */
+export function 空词表读取器(): 词表读取器 {
+  return { read: () => Effect.succeed({ project: [], global: [] }) }
+}
+
+/**
+ * 构造期捕获数据库词表读取依赖（`OpenhivePg.Service` + `Database.Service` + `InstanceStore`）。
+ *
+ * 与 Provider 一样必须在层构造期 `serviceOption` 取（请求期普通出口取不到层服务）；
+ * 任一层缺失（只挂路由子集的测试）⇒ 空读取器，fail-open 不碰库。生产连接池复用共享的
+ * `OpenhivePg.layer`（同一个模块级值，不新建连接池）。
+ *
+ * 校对（T013）与段落/整理（T014）共用这一份接线，避免两处各写一份捕获逻辑（`#002-06`）。
+ */
+export function 从层构造词表读取器(store: Option.Option<InstanceStore.Interface>): Effect.Effect<词表读取器> {
+  return Effect.gen(function* () {
+    const pg = yield* Effect.serviceOption(OpenhivePg.Service)
+    const database = yield* Effect.serviceOption(Database.Service)
+    if (Option.isNone(pg) || Option.isNone(database)) return 空词表读取器()
+    return 建词表读取依赖({ pg: pg.value.pg, database: database.value, store })
+  })
 }
 
 // ---------------------------------------------------------------------------

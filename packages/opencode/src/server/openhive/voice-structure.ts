@@ -8,11 +8,17 @@ import { Provider } from "@/provider/provider"
 import {
   MAX_INPUT_CHARS,
   建模型调用,
-  整理专名词表,
-  词表环境变量,
   type ModelCall,
   type 文本生成器,
 } from "./voice-proofread"
+import {
+  从层构造词表读取器,
+  合并运行词表,
+  整理专名词表,
+  目录,
+  词表环境变量,
+  type 词表读取器,
+} from "./voice-glossary-store"
 
 /**
  * 语音结构能力（031）：单人口述段落排版（`POST /openhive/voice/paragraph`）。
@@ -1246,30 +1252,21 @@ function 读取体(request: HttpServerRequest.HttpServerRequest) {
   )
 }
 
-/** 请求落在哪个目录。锚定/项目定位中间件已把 `x-opencode-directory` 改写成目标目录。 */
-function 目录(request: HttpServerRequest.HttpServerRequest): string {
-  const raw = request.headers["x-opencode-directory"]
-  if (raw === undefined || raw === "") return process.cwd()
-  try {
-    return decodeURIComponent(raw)
-  } catch {
-    return raw
-  }
-}
-
 /**
- * 出口依赖：与 `voice-proofread.ts` 同一先例——两个服务都在层构造期捕获，
- * 请求期取不到层服务；`在实例内` 补 `InstanceRef`。
+ * 出口依赖：与 `voice-proofread.ts` 同一先例——服务都在层构造期捕获，
+ * 请求期取不到层服务；`在实例内` 补 `InstanceRef`，`读取词表` 在请求 fiber 里使用。
  */
 interface 出口依赖 {
   readonly 解析模型: (providerID: string, modelID: string) => Effect.Effect<ModelCall | undefined>
   readonly 在实例内: <A, E, R>(directory: string, effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  readonly 读取词表: 词表读取器
 }
 
 function 建依赖(
   provider: Option.Option<Provider.Interface>,
   store: Option.Option<InstanceStore.Interface>,
-  生成?: 文本生成器,
+  生成: 文本生成器 | undefined,
+  读取词表: 词表读取器,
 ): 出口依赖 {
   return {
     解析模型: (providerID, modelID) =>
@@ -1278,6 +1275,7 @@ function 建依赖(
         : 建模型调用(provider.value, providerID, modelID, 生成),
     在实例内: (directory, effect) =>
       Option.isNone(store) ? effect : store.value.provide({ directory }, effect),
+    读取词表,
   }
 }
 
@@ -1299,11 +1297,22 @@ function handle(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖
     if (请求词表 !== undefined && !是字符串数组(请求词表)) {
       return fail(BAD_REQUEST, "glossary 必须是字符串数组")
     }
-    const 词表 = 整理专名词表(请求词表, process.env[词表环境变量])
 
     // 空/仅空白：直接 unchanged；超长：不碰模型、不截断，fail-open 保留原文。
     if (text.trim() === "") return ok({ status: "unchanged", text })
     if (text.length > MAX_INPUT_CHARS) return ok({ status: "failed", text })
+
+    // 数据库词表读取必须在请求 fiber 里 `yield*`（每用户库路由依赖身份上下文，LEARNINGS #010-07）。
+    // 读取器内部已 fail-open；这里再 catchCause 兜一层，任何缺陷都退化为空词表（FR-019）。
+    const 目录词表 = yield* deps.读取词表.read(request, user.value.id).pipe(
+      Effect.catchCause(() => Effect.succeed({ project: [], global: [] })),
+    )
+    const 词表 = 合并运行词表({
+      project: 目录词表.project,
+      global: 目录词表.global,
+      ...(请求词表 === undefined ? {} : { request: 请求词表 }),
+      env: process.env[词表环境变量],
+    })
 
     // 实例上下文拿不到 / 模型不可用 ⇒ 与模型调用失败同一条 fail-open。
     const call = yield* deps
@@ -1331,7 +1340,17 @@ function 处理整理(request: HttpServerRequest.HttpServerRequest, deps: 出口
     const 校验 = 校验整理请求(body)
     if (!校验.ok) return fail(BAD_REQUEST, 校验.error)
     const 请求 = 校验.value
-    const 词表 = 整理专名词表(请求.glossary, process.env[词表环境变量])
+
+    // 数据库词表读取必须在请求 fiber 里 `yield*`（同 `handle`；LEARNINGS #010-07）。
+    const 目录词表 = yield* deps.读取词表.read(request, user.value.id).pipe(
+      Effect.catchCause(() => Effect.succeed({ project: [], global: [] })),
+    )
+    const 词表 = 合并运行词表({
+      project: 目录词表.project,
+      global: 目录词表.global,
+      ...(请求.glossary === undefined ? {} : { request: 请求.glossary }),
+      env: process.env[词表环境变量],
+    })
 
     const call = yield* deps
       .在实例内(目录(request), deps.解析模型(请求.providerID, 请求.modelID))
@@ -1351,14 +1370,25 @@ function 处理整理(request: HttpServerRequest.HttpServerRequest, deps: 出口
   })
 }
 
-/** 可注入假 `生成` 接缝的路由构造（生产用默认 `routes`；测试验成功路径不触网）。 */
-export function 建路由(生成?: 文本生成器) {
+export interface 建路由选项 {
+  readonly 读取词表?: 词表读取器
+  readonly 生成?: 文本生成器
+}
+
+/**
+ * 可注入假 `读取词表` / 假 `生成` 接缝的路由构造（生产用默认 `routes`；测试验成功路径不触网）。
+ * 兼容旧调用：`建路由()` 与 `建路由(生成)` 仍按原语义工作。
+ */
+export function 建路由(生成Or选项?: 文本生成器 | 建路由选项) {
+  const 选项: 建路由选项 = typeof 生成Or选项 === "function" ? { 生成: 生成Or选项 } : (生成Or选项 ?? {})
   return HttpRouter.use((router) =>
     Effect.gen(function* () {
       // 构造期捕获（请求期取不到，见 `出口依赖` 的注释）。
       const provider = yield* Effect.serviceOption(Provider.Service)
       const store = yield* Effect.serviceOption(InstanceStore.Service)
-      const deps = 建依赖(provider, store, 生成)
+      let 读取词表 = 选项.读取词表
+      if (读取词表 === undefined) 读取词表 = yield* 从层构造词表读取器(store)
+      const deps = 建依赖(provider, store, 选项.生成, 读取词表)
       yield* router.add("POST", PATH.paragraph, (request) => handle(request, deps))
       yield* router.add("POST", PATH.record, (request) => 处理整理(request, deps))
     }),

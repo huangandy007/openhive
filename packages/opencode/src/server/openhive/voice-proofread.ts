@@ -3,18 +3,16 @@ export * as OpenhiveVoiceProofread from "./voice-proofread"
 import { User } from "@opencode-ai/core/user"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
-import { Database } from "@opencode-ai/core/database/database"
 import type { SharedV2ProviderOptions } from "@ai-sdk/provider"
 import { generateText, type LanguageModel } from "ai"
 import { Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { InstanceStore } from "@/project/instance-store"
 import { Provider } from "@/provider/provider"
-import { OpenhivePg } from "./pg"
 import {
   MAX_GLOSSARY_TERMS,
+  从层构造词表读取器,
   合并运行词表,
-  建词表读取依赖,
   整理专名词表,
   目录,
   词表环境变量,
@@ -516,27 +514,6 @@ function handle(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖
   })
 }
 
-/** DB/实例层缺失时的兜底读取器：空数据库词表，保持旧请求/环境词表兼容（FR-019/FR-021）。 */
-function 空词表读取器(): 词表读取器 {
-  return { read: () => Effect.succeed({ project: [], global: [] }) }
-}
-
-/**
- * 构造期捕获数据库词表读取依赖（`OpenhivePg.Service` + `Database.Service` + `InstanceStore`）。
- *
- * 与 Provider 一样必须在层构造期 `serviceOption` 取（请求期普通出口取不到层服务）；
- * 任一层缺失（只挂路由子集的测试）⇒ 空读取器，fail-open 不碰库。生产连接池复用共享的
- * `OpenhivePg.layer`（同一个模块级值，不新建连接池）。
- */
-function 捕获词表读取器(store: Option.Option<InstanceStore.Interface>): Effect.Effect<词表读取器> {
-  return Effect.gen(function* () {
-    const pg = yield* Effect.serviceOption(OpenhivePg.Service)
-    const database = yield* Effect.serviceOption(Database.Service)
-    if (Option.isNone(pg) || Option.isNone(database)) return 空词表读取器()
-    return 建词表读取依赖({ pg: pg.value.pg, database: database.value, store })
-  })
-}
-
 export interface 建路由选项 {
   readonly 读取词表?: 词表读取器
   readonly 生成?: 文本生成器
@@ -550,7 +527,7 @@ export function 建路由(选项: 建路由选项 = {}) {
       const provider = yield* Effect.serviceOption(Provider.Service)
       const store = yield* Effect.serviceOption(InstanceStore.Service)
       let 读取词表 = 选项.读取词表
-      if (读取词表 === undefined) 读取词表 = yield* 捕获词表读取器(store)
+      if (读取词表 === undefined) 读取词表 = yield* 从层构造词表读取器(store)
       const deps = 建依赖(provider, store, 选项.生成 ?? 默认生成, 读取词表)
       yield* router.add("POST", PATH.proofread, (request) => handle(request, deps))
     }),
