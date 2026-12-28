@@ -496,8 +496,11 @@ export function createRoutes(
     // 依赖 `Provider.Service` / `InstanceStore.Service`——都在 `app` 层已供上；本模块在
     // **层构造期**捕获它们（普通 HttpRouter 出口的请求期上下文里没有层服务），请求期再用
     // `InstanceStore.provide` 补 `InstanceRef`。
-    // 【保留的定制 · 同步上游时不要丢】—— openhive 语音转写（025）。
-    OpenhiveVoiceProofread.routes,
+    // 032 起自动读取数据库词表：业务 PG（`auth.voice_glossary`，`OpenhivePg.layer` 与上面词表
+    // 管理路由共用同一个模块级层对象，不新建连接池）＋ `Database.Service`（老项目回落，由 `app`
+    // 层供上）；任一层缺失/读取失败一律 fail-open 空词表，不影响旧请求/env 词表与响应。
+    // 【保留的定制 · 同步上游时不要丢】—— openhive 语音转写（025 / 032）。
+    OpenhiveVoiceProofread.routes.pipe(Layer.provide(OpenhivePg.layer)),
     // openhive 语音结构出口（031 T008）：`POST /openhive/voice/paragraph`。
     // 单人口述校对后只插段落换行，后端严格校验只新增 `\n`；模型不可用/解析失败/校验失败
     // 一律 200 `{status:"failed", text:原文}`（fail-open）。模型调用/词表/超时复用

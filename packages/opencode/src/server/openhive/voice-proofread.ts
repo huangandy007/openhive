@@ -3,13 +3,23 @@ export * as OpenhiveVoiceProofread from "./voice-proofread"
 import { User } from "@opencode-ai/core/user"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { ProviderV2 } from "@opencode-ai/core/provider"
+import { Database } from "@opencode-ai/core/database/database"
 import type { SharedV2ProviderOptions } from "@ai-sdk/provider"
 import { generateText, type LanguageModel } from "ai"
 import { Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { InstanceStore } from "@/project/instance-store"
 import { Provider } from "@/provider/provider"
-import { MAX_GLOSSARY_TERMS, 整理专名词表, 词表环境变量 } from "./voice-glossary-store"
+import { OpenhivePg } from "./pg"
+import {
+  MAX_GLOSSARY_TERMS,
+  合并运行词表,
+  建词表读取依赖,
+  整理专名词表,
+  目录,
+  词表环境变量,
+  type 词表读取器,
+} from "./voice-glossary-store"
 
 /**
  * 语音定稿的 LLM 校对（025 扩展，2026-12-13）。
@@ -411,21 +421,8 @@ export function 建模型调用(
   )
 }
 
-/** 请求落在哪个目录。锚定/项目定位中间件已把 `x-opencode-directory` 改写成目标目录。 */
-function 目录(request: HttpServerRequest.HttpServerRequest): string {
-  const raw = request.headers["x-opencode-directory"]
-  // 没有头 = 不在任何项目里的请求（与上游 `workspace-routing.ts` 的 `defaultDirectory` 同口径）。
-  if (raw === undefined || raw === "") return process.cwd()
-  // 头只能放 ASCII，客户端可能按上游口径编码；解不开就原样用（同 `instance-context.ts` 的 `decode`）。
-  try {
-    return decodeURIComponent(raw)
-  } catch {
-    return raw
-  }
-}
-
 /**
- * 出口依赖：**两个服务都在层构造期捕获**。
+ * 出口依赖：**服务都在层构造期捕获**（Provider / InstanceStore / 词表读取器）。
  *
  * ⚠️ 普通 `HttpRouter` 出口（不是 HttpApi 端点）的**请求期上下文里没有层服务**——
  * 实测 `yield* Provider.Service` 会死于 `Service not found: @opencode/Provider`，
@@ -439,18 +436,22 @@ function 目录(request: HttpServerRequest.HttpServerRequest): string {
 interface 出口依赖 {
   readonly 解析模型: (providerID: string, modelID: string) => Effect.Effect<ModelCall | undefined>
   readonly 在实例内: <A, E, R>(directory: string, effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  readonly 读取词表: 词表读取器
 }
 
 function 建依赖(
   provider: Option.Option<Provider.Interface>,
   store: Option.Option<InstanceStore.Interface>,
+  生成: 文本生成器,
+  读取词表: 词表读取器,
 ): 出口依赖 {
   return {
     解析模型: (providerID, modelID) =>
-      Option.isNone(provider) ? Effect.succeed(undefined) : 建模型调用(provider.value, providerID, modelID),
+      Option.isNone(provider) ? Effect.succeed(undefined) : 建模型调用(provider.value, providerID, modelID, 生成),
     在实例内: (directory, effect) =>
       // 只有路由子集的测试没有实例层 ⇒ 原样跑（fail-open 的兜底仍在调用点）。
       Option.isNone(store) ? effect : store.value.provide({ directory }, effect),
+    读取词表,
   }
 }
 
@@ -480,10 +481,21 @@ function handle(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖
     if (请求词表 !== undefined && !是字符串数组(请求词表)) {
       return fail(BAD_REQUEST, "glossary 必须是字符串数组")
     }
-    const 词表 = 整理专名词表(请求词表, process.env[词表环境变量])
 
-    // 空文本 / 超长文本：`proofread` 本来就原样返回；先挡掉省一次模型解析。
+    // 空文本 / 超长文本：`proofread` 本来就原样返回；先挡掉省一次模型解析与词表读取。
     if (text.trim() === "" || text.length > MAX_INPUT_CHARS) return ok({ text, corrected: false })
+
+    // 数据库词表读取必须在请求 fiber 里 `yield*`（每用户库路由依赖身份上下文，LEARNINGS #010-07）。
+    // 读取器内部已 fail-open；这里再 catchCause 兜一层，任何缺陷都退化为空词表（FR-019）。
+    const 目录词表 = yield* deps.读取词表.read(request, user.value.id).pipe(
+      Effect.catchCause(() => Effect.succeed({ project: [], global: [] })),
+    )
+    const 词表 = 合并运行词表({
+      project: 目录词表.project,
+      global: 目录词表.global,
+      ...(请求词表 === undefined ? {} : { request: 请求词表 }),
+      env: process.env[词表环境变量],
+    })
 
     // 实例上下文拿不到（boot 失败 / 没有实例层）⇒ 与模型不可用同一条 fail-open。
     const call = yield* deps
@@ -504,12 +516,45 @@ function handle(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖
   })
 }
 
-export const routes = HttpRouter.use((router) =>
-  Effect.gen(function* () {
-    // 构造期捕获（请求期取不到，见 `出口依赖` 的注释）。
-    const provider = yield* Effect.serviceOption(Provider.Service)
-    const store = yield* Effect.serviceOption(InstanceStore.Service)
-    const deps = 建依赖(provider, store)
-    yield* router.add("POST", PATH.proofread, (request) => handle(request, deps))
-  }),
-)
+/** DB/实例层缺失时的兜底读取器：空数据库词表，保持旧请求/环境词表兼容（FR-019/FR-021）。 */
+function 空词表读取器(): 词表读取器 {
+  return { read: () => Effect.succeed({ project: [], global: [] }) }
+}
+
+/**
+ * 构造期捕获数据库词表读取依赖（`OpenhivePg.Service` + `Database.Service` + `InstanceStore`）。
+ *
+ * 与 Provider 一样必须在层构造期 `serviceOption` 取（请求期普通出口取不到层服务）；
+ * 任一层缺失（只挂路由子集的测试）⇒ 空读取器，fail-open 不碰库。生产连接池复用共享的
+ * `OpenhivePg.layer`（同一个模块级值，不新建连接池）。
+ */
+function 捕获词表读取器(store: Option.Option<InstanceStore.Interface>): Effect.Effect<词表读取器> {
+  return Effect.gen(function* () {
+    const pg = yield* Effect.serviceOption(OpenhivePg.Service)
+    const database = yield* Effect.serviceOption(Database.Service)
+    if (Option.isNone(pg) || Option.isNone(database)) return 空词表读取器()
+    return 建词表读取依赖({ pg: pg.value.pg, database: database.value, store })
+  })
+}
+
+export interface 建路由选项 {
+  readonly 读取词表?: 词表读取器
+  readonly 生成?: 文本生成器
+}
+
+/** 可注入假 `读取词表` / 假 `生成` 接缝的路由构造（生产用默认 `routes`；测试验成功路径不触网）。 */
+export function 建路由(选项: 建路由选项 = {}) {
+  return HttpRouter.use((router) =>
+    Effect.gen(function* () {
+      // 构造期捕获（请求期取不到，见 `出口依赖` 的注释）。
+      const provider = yield* Effect.serviceOption(Provider.Service)
+      const store = yield* Effect.serviceOption(InstanceStore.Service)
+      let 读取词表 = 选项.读取词表
+      if (读取词表 === undefined) 读取词表 = yield* 捕获词表读取器(store)
+      const deps = 建依赖(provider, store, 选项.生成 ?? 默认生成, 读取词表)
+      yield* router.add("POST", PATH.proofread, (request) => handle(request, deps))
+    }),
+  )
+}
+
+export const routes = 建路由()
