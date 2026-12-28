@@ -898,6 +898,14 @@ export const dict = {
 
   "settings.tab.general": "通用",
   "settings.tab.shortcuts": "快捷键",
+  "settings.glossary.title": "专有名词表",
+  "settings.glossary.placeholder": "每行一个；支持逗号/顿号分隔批量粘贴",
+  "settings.glossary.save": "保存",
+  "settings.glossary.saved": "专有名词表已保存",
+  "settings.glossary.loadFailed": "加载专有名词表失败，请稍后重试",
+  "settings.glossary.saveFailed": "保存专有名词表失败，已保留当前输入",
+  "settings.glossary.readonly": "仅系统管理员可以维护全局专有名词表，当前为只读",
+  "settings.glossary.counts": "已用 {{count}}/{{limit}}",
 
   "settings.desktop.section.wsl": "WSL",
   "settings.desktop.wsl.title": "WSL 集成",
