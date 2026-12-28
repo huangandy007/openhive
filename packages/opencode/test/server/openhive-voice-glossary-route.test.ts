@@ -47,6 +47,7 @@ const 项目乙 = "p-gl-route-b"
 const 项目空 = "p-gl-route-empty"
 const 项目写 = "p-gl-route-write"
 const 项目写二 = "p-gl-route-write-b"
+const 项目全局 = "p-gl-route-global"
 
 const 全局词甲 = "全局词甲"
 const 全局词乙 = "全局词乙"
@@ -59,6 +60,7 @@ const 上限 = { global: 100, project: 200, effective: 200, termMin: 2, termMax:
 const 词表URL = (projectId: string) => `/openhive/voice/glossary?projectId=${encodeURIComponent(projectId)}`
 const 词表无参 = "/openhive/voice/glossary"
 const 词表写URL = "/openhive/voice/glossary/project"
+const 全局词表URL = "/openhive/voice/glossary/global"
 
 const 沙箱根 = mkdtempSync(join(tmpdir(), "openhive-voice-glossary-route-ws-"))
 const 数据根 = mkdtempSync(join(tmpdir(), "openhive-voice-glossary-route-data-"))
@@ -119,7 +121,8 @@ beforeAll(async () => {
       (${项目写}, ${属主.id}, 'owner', 0),
       (${项目写}, ${成员.id}, 'member', 0),
       (${项目写}, ${管理员.id}, 'member', 0),
-      (${项目写二}, ${属主.id}, 'owner', 0)
+      (${项目写二}, ${属主.id}, 'owner', 0),
+      (${项目全局}, ${属主.id}, 'owner', 0)
   `)
   await 种全局(pg.db)
   // 项目甲：故意乱序插入并把同秒词条放在一起，钉 `time_created ASC, term ASC` 稳定排序；
@@ -187,6 +190,15 @@ interface GlossarySnapshot {
   canManageGlobal: boolean
 }
 
+interface GlobalGlossarySnapshot {
+  global: string[]
+  limits: { global: number; termMin: number; termMax: number }
+  counts: { global: number }
+  canManageGlobal: boolean
+}
+
+const 全局上限 = { global: 100, termMin: 2, termMax: 30 } as const
+
 const 甲项目有序 = ["aaa", "bbb", 全局词乙, 甲项目词]
 const 全局有序 = [全局词甲, 全局词乙]
 const 甲生效有序 = ["aaa", "bbb", 全局词乙, 甲项目词, 全局词甲]
@@ -221,6 +233,57 @@ const 读快照 = (subject: TokenSubject, projectId: string) =>
     return yield* 读回<GlossarySnapshot>(响应)
   })
 
+/** T011 全局词表读取：Cookie 身份；`关门` 时用无门 app 让未登录请求进入 handler。 */
+function 发全局请求(subject: TokenSubject | null, options: { readonly 关门?: boolean } = {}) {
+  return Effect.gen(function* () {
+    const headers = new Headers()
+    if (subject) headers.set("Cookie", `${UserIdentity.COOKIE_NAME}=${yield* token(subject)}`)
+    const app = options.关门 === true ? 无门App : openApp
+    return yield* app(全局词表URL, { headers })
+  })
+}
+
+/** T011 全局词表保存：Cookie 身份 + JSON 体 `{terms}`；`关门` 时同样进 handler。 */
+function 发全局保存(
+  subject: TokenSubject | null,
+  body: unknown,
+  options: { readonly 关门?: boolean; readonly 原文?: string } = {},
+) {
+  return Effect.gen(function* () {
+    const headers = new Headers({ "content-type": "application/json" })
+    if (subject) headers.set("Cookie", `${UserIdentity.COOKIE_NAME}=${yield* token(subject)}`)
+    const app = options.关门 === true ? 无门App : openApp
+    return yield* app(全局词表URL, {
+      method: "PUT",
+      headers,
+      body: options.原文 !== undefined ? options.原文 : JSON.stringify(body),
+    })
+  })
+}
+
+const 读全局快照 = (subject: TokenSubject) =>
+  Effect.gen(function* () {
+    const 响应 = yield* 发全局请求(subject)
+    expect(响应.status).toBe(200)
+    return yield* 读回<GlobalGlossarySnapshot>(响应)
+  })
+
+const 清空全局表 = () =>
+  Effect.promise(() => pg!.db.execute(sql`delete from auth.voice_glossary where scope = 'global'`))
+
+/** 把全局表恢复成夹具种子（两个词条），避免本组用例影响其他用例/顺序。 */
+const 重置全局种子 = () =>
+  Effect.promise(async () => {
+    await pg!.db.execute(sql`delete from auth.voice_glossary where scope = 'global'`)
+    await 种全局(pg!.db)
+  })
+
+const 读审计条数 = () =>
+  Effect.promise(async () => {
+    const 行 = rowsOf(await pg!.db.execute(sql`select count(*)::int as n from auth.audit_event`))
+    return Number(行[0]?.n ?? 0)
+  })
+
 const 造超限词条 = (count: number) =>
   Array.from({ length: count }, (_, index) => `词条${String(index).padStart(3, "0")}`)
 
@@ -234,6 +297,14 @@ const 装写失败触发器 = () =>
             raise exception 'simulated unique violation' using errcode = '23505';
           end if;
           if new.term = 'internal-new' then
+            raise exception 'simulated internal failure';
+          end if;
+        end if;
+        if new.scope = 'global' then
+          if new.term = 'conflict-global' then
+            raise exception 'simulated unique violation' using errcode = '23505';
+          end if;
+          if new.term = 'internal-global' then
             raise exception 'simulated internal failure';
           end if;
         end if;
@@ -960,5 +1031,556 @@ describe("[FR-004][FR-006][FR-007][FR-010][FR-011][FR-012][FR-016] 032 T007 项�
       }
       expect(日志.filter((行) => /日志探测|日志超限|越权日志/.test(行))).toEqual([])
     }),
+  )
+})
+
+describe("[FR-006][FR-008][FR-014][FR-015][FR-016][FR-021] 032 T011 全局词表接口", () => {
+  it("[FR-006][FR-015][FR-016] 未登录 GET/PUT 全局 ⇒ 401 统一 JSON unauthorized（身份先于体校验）", () =>
+    Effect.gen(function* () {
+      const 读 = yield* 无门App(全局词表URL)
+      expect(读.status).toBe(401)
+      expect(读.headers.get("content-type") ?? "").toContain("application/json")
+      expect(yield* 读回<{ error: string; code: string }>(读)).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
+
+      const 写 = yield* 发全局保存(null, { terms: ["合法全局词"] }, { 关门: true })
+      expect(写.status).toBe(401)
+      expect(写.headers.get("content-type") ?? "").toContain("application/json")
+      expect(yield* 读回<{ error: string; code: string }>(写)).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
+
+      // 身份最先：坏体也先回 401，不进入 body 解析。
+      const 坏体 = yield* 发全局保存(null, undefined, { 关门: true, 原文: "{" })
+      expect(坏体.status).toBe(401)
+      expect(yield* 读回<{ error: string; code: string }>(坏体)).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
+
+      // 开着全局身份门时由中间件先回 401（状态码一致）。
+      expect((yield* 无门App(全局词表URL, { method: "PUT" })).status).toBe(401)
+      expect((yield* 发全局请求(null)).status).toBe(401)
+      expect((yield* 发全局保存(null, { terms: [] })).status).toBe(401)
+    }),
+  )
+
+  it("[FR-006][FR-015] 任意登录用户可读全局快照：非管理员只读、管理员可管理、字段严格", () =>
+    Effect.gen(function* () {
+      const 只读期望: GlobalGlossarySnapshot = {
+        global: 全局有序,
+        limits: 全局上限,
+        counts: { global: 2 },
+        canManageGlobal: false,
+      }
+      for (const 只读用户 of [属主, 成员, 非成员]) {
+        const 响应 = yield* 发全局请求(只读用户)
+        expect(响应.status).toBe(200)
+        expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+        const 体 = yield* 读回<GlobalGlossarySnapshot>(响应)
+        expect(体).toEqual(只读期望)
+        expect(Object.keys(体).sort()).toEqual(["canManageGlobal", "counts", "global", "limits"])
+        expect(Object.keys(体.limits).sort()).toEqual(["global", "termMax", "termMin"])
+        expect(Object.keys(体.counts).sort()).toEqual(["global"])
+      }
+
+      const 管理体 = yield* 读全局快照(管理员)
+      expect(管理体).toEqual({ ...只读期望, canManageGlobal: true })
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-006][FR-008][FR-016] 非管理员 PUT 全局 ⇒ 403 forbidden（权限先于词条校验），不改全局", () =>
+    Effect.gen(function* () {
+      yield* 重置全局种子()
+      for (const 用户 of [属主, 成员, 非成员]) {
+        const 响应 = yield* 发全局保存(用户, { terms: ["越权全局词"] })
+        expect(响应.status).toBe(403)
+        expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+        const 体 = yield* 读回<{ error: string; code: string }>(响应)
+        expect(体).toEqual({ error: "只有系统管理员能维护全局专有名词表", code: "forbidden" })
+        expect(JSON.stringify(体)).not.toContain("越权全局词")
+      }
+
+      // 权限判定先于规范化：非法/超限词条也仍是 403。
+      const 非法 = yield* 发全局保存(成员, { terms: ["有 空格"] })
+      expect(非法.status).toBe(403)
+      const 非法体 = yield* 读回<{ error: string; code: string }>(非法)
+      expect(非法体).toEqual({ error: "只有系统管理员能维护全局专有名词表", code: "forbidden" })
+      expect(JSON.stringify(非法体)).not.toContain("有 空格")
+
+      const 超限 = yield* 发全局保存(属主, { terms: 造超限词条(101) })
+      expect(超限.status).toBe(403)
+      const 超限体 = yield* 读回<{ error: string; code: string }>(超限)
+      expect(超限体).toEqual({ error: "只有系统管理员能维护全局专有名词表", code: "forbidden" })
+      expect(JSON.stringify(超限体)).not.toContain("词条000")
+
+      expect(yield* 读全局快照(管理员)).toEqual({
+        global: 全局有序,
+        limits: 全局上限,
+        counts: { global: 2 },
+        canManageGlobal: true,
+      })
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-006][FR-008][FR-014][FR-015][FR-016] 管理员（非项目 owner）批量保存：trim/去重/排序、最新快照、无 audit_event", () =>
+    Effect.gen(function* () {
+      // 管理员在项目甲只是 member（非 owner）：全局写权来自 isAdmin，不依赖项目角色。
+      const 项目快照 = yield* 读快照(管理员, 项目甲)
+      expect(项目快照.canManageProject).toBe(false)
+      expect(项目快照.canManageGlobal).toBe(true)
+
+      yield* 清空全局表()
+      const 审前 = yield* 读审计条数()
+      const 响应 = yield* 发全局保存(管理员, {
+        terms: [" 证据行动组织 ", "无淡季", "证据行动组织", "", "   ", "格洛丽亚"],
+      })
+      expect(响应.status).toBe(200)
+      expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+      const 体 = yield* 读回<GlobalGlossarySnapshot>(响应)
+      const 期望: GlobalGlossarySnapshot = {
+        global: ["无淡季", "格洛丽亚", "证据行动组织"],
+        limits: 全局上限,
+        counts: { global: 3 },
+        canManageGlobal: true,
+      }
+      expect(体).toEqual(期望)
+      expect(Object.keys(体).sort()).toEqual(["canManageGlobal", "counts", "global", "limits"])
+      expect(Object.keys(体.limits).sort()).toEqual(["global", "termMax", "termMin"])
+      expect(Object.keys(体.counts).sort()).toEqual(["global"])
+      expect(yield* 读全局快照(管理员)).toEqual(期望)
+      expect(yield* 读审计条数()).toBe(审前)
+
+      // 落库属性：scope=global、project_id NULL、created_by 当前管理员、时间 Unix 秒。
+      const 行列表 = rowsOf(
+        yield* Effect.promise(() =>
+          pg!.db.execute(sql`
+            select term, scope, project_id, created_by, time_created, time_updated
+            from auth.voice_glossary
+            where scope = 'global'
+            order by term asc
+          `),
+        ),
+      )
+      expect(行列表.map((行) => String(行.term))).toEqual(["无淡季", "格洛丽亚", "证据行动组织"])
+      for (const 行 of 行列表) {
+        expect(行.scope).toBe("global")
+        expect(行.project_id).toBeNull()
+        expect(行.created_by).toBe(管理员.id)
+        expect(Number(行.time_created)).toBeLessThan(1_000_000_000_000)
+        expect(Number(行.time_updated)).toBeGreaterThan(0)
+      }
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-008][FR-015][FR-016] 管理员删除单条与清空全局词表（空表合法）", () =>
+    Effect.gen(function* () {
+      yield* 清空全局表()
+      const 两词 = yield* 发全局保存(管理员, { terms: ["保留词甲", "删除词乙"] })
+      expect(两词.status).toBe(200)
+      expect((yield* 读回<GlobalGlossarySnapshot>(两词)).global).toEqual(["保留词甲", "删除词乙"])
+
+      const 留一 = yield* 发全局保存(管理员, { terms: ["保留词甲"] })
+      expect(留一.status).toBe(200)
+      expect((yield* 读回<GlobalGlossarySnapshot>(留一)).global).toEqual(["保留词甲"])
+      expect((yield* 读全局快照(管理员)).counts).toEqual({ global: 1 })
+
+      const 清空 = yield* 发全局保存(管理员, { terms: [] })
+      expect(清空.status).toBe(200)
+      const 清空体 = yield* 读回<GlobalGlossarySnapshot>(清空)
+      expect(清空体).toEqual({
+        global: [],
+        limits: 全局上限,
+        counts: { global: 0 },
+        canManageGlobal: true,
+      })
+      expect(yield* 读全局快照(管理员)).toEqual(清空体)
+
+      const 行 = rowsOf(
+        yield* Effect.promise(() =>
+          pg!.db.execute(sql`select count(*)::int as n from auth.voice_glossary where scope = 'global'`),
+        ),
+      )
+      expect(Number(行[0]?.n ?? 0)).toBe(0)
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-008][FR-016] 全局 100 条边界可保存；101 条 ⇒ 409 too_many_terms 原子拒绝", () =>
+    Effect.gen(function* () {
+      yield* 清空全局表()
+      const 基线 = yield* 发全局保存(管理员, { terms: ["基线全局词一", "基线全局词二"] })
+      expect(基线.status).toBe(200)
+      expect((yield* 读回<GlobalGlossarySnapshot>(基线)).global).toEqual(["基线全局词一", "基线全局词二"])
+
+      const 超限 = yield* 发全局保存(管理员, { terms: 造超限词条(101) })
+      expect(超限.status).toBe(409)
+      expect(超限.headers.get("content-type") ?? "").toContain("application/json")
+      const 超限体 = yield* 读回<{ error: string; code: string }>(超限)
+      expect(超限体).toEqual({ error: "全局专有名词表最多 100 条", code: "too_many_terms" })
+      const 超限文本 = JSON.stringify(超限体)
+      expect(超限文本).not.toContain("词条000")
+      expect(超限文本).not.toContain("基线全局词")
+      expect((yield* 读全局快照(管理员)).global).toEqual(["基线全局词一", "基线全局词二"])
+
+      const 一百 = 造超限词条(100)
+      const 边界 = yield* 发全局保存(管理员, { terms: 一百 })
+      expect(边界.status).toBe(200)
+      const 边界体 = yield* 读回<GlobalGlossarySnapshot>(边界)
+      expect(边界体.global).toHaveLength(100)
+      expect(new Set(边界体.global).size).toBe(100)
+      expect(边界体.global).toEqual(一百)
+      expect(边界体.counts).toEqual({ global: 100 })
+      expect((yield* 读全局快照(管理员)).global).toEqual(一百)
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-008][FR-016] 管理员非法词条 ⇒ 400 invalid_term 带 index、不回显、原全局不变", () =>
+    Effect.gen(function* () {
+      yield* 清空全局表()
+      const 基线 = yield* 发全局保存(管理员, { terms: ["基线全局词一", "基线全局词二"] })
+      expect(基线.status).toBe(200)
+
+      const 响应 = yield* 发全局保存(管理员, {
+        terms: [" 合法全局词 ", "重复全局词", "有无 空格"],
+      })
+      expect(响应.status).toBe(400)
+      expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+      const 体 = yield* 读回<{ error: string; code: string; index?: number }>(响应)
+      expect(体).toEqual({ error: "词条不合法", code: "invalid_term", index: 2 })
+      const 响应文本 = JSON.stringify(体)
+      expect(响应文本).not.toContain("有无 空格")
+      expect(响应文本).not.toContain("合法全局词")
+      expect(响应文本).not.toContain("基线全局")
+      expect((yield* 读全局快照(管理员)).global).toEqual(["基线全局词一", "基线全局词二"])
+
+      const 各类非法: readonly { readonly term: string; readonly 原文?: string }[] = [
+        { term: "a" },
+        { term: "超".repeat(31), 原文: "超超" },
+        { term: "含,逗号", 原文: "含,逗号" },
+        { term: "含、顿号", 原文: "含、顿号" },
+        { term: "含\n换行", 原文: "含\n换行" },
+      ]
+      for (const 项 of 各类非法) {
+        const 非法响应 = yield* 发全局保存(管理员, { terms: ["基线全局词一", 项.term] })
+        expect(非法响应.status).toBe(400)
+        const 非法体 = yield* 读回<{ error: string; code: string; index?: number }>(非法响应)
+        expect(非法体).toEqual({ error: "词条不合法", code: "invalid_term", index: 1 })
+        const 文本 = JSON.stringify(非法体)
+        expect(文本).not.toContain("基线全局")
+        if (项.原文 !== undefined) expect(文本).not.toContain(项.原文)
+      }
+      expect((yield* 读全局快照(管理员)).global).toEqual(["基线全局词一", "基线全局词二"])
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-006][FR-016] 全局保存坏体/缺字段/类型错 ⇒ 400 bad_request，不改全局", () =>
+    Effect.gen(function* () {
+      yield* 重置全局种子()
+      const 坏请求: readonly { readonly body?: unknown; readonly 原文?: string; readonly 标记?: string }[] = [
+        { 原文: "{" },
+        { body: [] },
+        { body: null },
+        { body: "文本" },
+        { body: {} },
+        { body: { terms: "合法全局词" } },
+        { body: { terms: ["秘密全局词", 123] }, 标记: "秘密全局词" },
+      ]
+      for (const 项 of 坏请求) {
+        const 选项 = 项.原文 !== undefined ? { 原文: 项.原文 } : {}
+        const 响应 = yield* 发全局保存(管理员, 项.body, 选项)
+        expect(响应.status).toBe(400)
+        expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+        const 体 = yield* 读回<{ error: string; code: string }>(响应)
+        expect(体.code).toBe("bad_request")
+        expect(typeof 体.error).toBe("string")
+        if (项.标记 !== undefined) expect(JSON.stringify(体)).not.toContain(项.标记)
+      }
+      expect((yield* 读全局快照(管理员)).global).toEqual(全局有序)
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-006][FR-014][FR-015] 全局继承到项目快照；项目/全局同名去重且项目优先；非成员项目读取权限不变", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目全局)
+      yield* 清空全局表()
+      const 存全局 = yield* 发全局保存(管理员, { terms: ["共享词", "全局甲"] })
+      expect(存全局.status).toBe(200)
+      expect((yield* 读回<GlobalGlossarySnapshot>(存全局)).global).toEqual(["全局甲", "共享词"])
+
+      const 继承体 = yield* 读快照(属主, 项目全局)
+      expect(继承体).toEqual({
+        projectId: 项目全局,
+        project: [],
+        global: ["全局甲", "共享词"],
+        effective: ["全局甲", "共享词"],
+        limits: 上限,
+        counts: { project: 0, global: 2, effective: 2 },
+        canManageProject: true,
+        canManageGlobal: false,
+      })
+
+      const 存项目 = yield* 发保存(属主, { projectId: 项目全局, terms: ["共享词", "项目专属"] })
+      expect(存项目.status).toBe(200)
+      const 合并体 = yield* 读回<GlossarySnapshot>(存项目)
+      expect(合并体.project).toEqual(["共享词", "项目专属"])
+      expect(合并体.global).toEqual(["全局甲", "共享词"])
+      expect(合并体.effective).toEqual(["共享词", "项目专属", "全局甲"])
+      expect(合并体.counts).toEqual({ project: 2, global: 2, effective: 3 })
+      expect(yield* 读快照(属主, 项目全局)).toEqual(合并体)
+
+      // 非成员（含平台管理员非成员）读取项目词表仍是 403，不因全局表读写权限而扩大。
+      const 非成员读 = yield* 发(非成员, 词表URL(项目甲))
+      expect(非成员读.status).toBe(403)
+      const 非成员体 = yield* 读回<{ error: string; code: string }>(非成员读)
+      expect(非成员体.code).toBe("forbidden")
+      expect(JSON.stringify(非成员体)).not.toContain("全局甲")
+      expect(JSON.stringify(非成员体)).not.toContain("共享词")
+
+      const 管理员读 = yield* 发(管理员, 词表URL(项目乙))
+      expect(管理员读.status).toBe(403)
+      expect((yield* 读回<{ code: string }>(管理员读)).code).toBe("forbidden")
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-007][FR-016] 全局读取/保存/非法/超限/越权路径均不把词条原文写入日志", () =>
+    Effect.gen(function* () {
+      yield* 清空全局表()
+      const 原 = {
+        log: console.log,
+        warn: console.warn,
+        error: console.error,
+        info: console.info,
+        debug: console.debug,
+      }
+      const 日志: string[] = []
+      const 记 = (...args: unknown[]) => {
+        日志.push(
+          args
+            .map((arg) => {
+              if (typeof arg === "string") return arg
+              if (arg instanceof Error) return `${arg.name}: ${arg.message}`
+              try {
+                return JSON.stringify(arg) ?? String(arg)
+              } catch {
+                return String(arg)
+              }
+            })
+            .join(" "),
+        )
+      }
+      console.log = 记
+      console.warn = 记
+      console.error = 记
+      console.info = 记
+      console.debug = 记
+      try {
+        const 读 = yield* 发全局请求(管理员)
+        expect(读.status).toBe(200)
+
+        const 成功 = yield* 发全局保存(管理员, { terms: ["日志全局词甲"] })
+        expect(成功.status).toBe(200)
+        expect((yield* 读回<GlobalGlossarySnapshot>(成功)).global).toEqual(["日志全局词甲"])
+
+        const 非法 = yield* 发全局保存(管理员, { terms: ["日志全局词甲", "日志全局 词乙"] })
+        expect(非法.status).toBe(400)
+        expect(JSON.stringify(yield* 读回<{ error: string; code: string }>(非法))).not.toContain("日志全局")
+
+        const 超限词 = Array.from(
+          { length: 101 },
+          (_, index) => `日志全局超限词${String(index).padStart(3, "0")}`,
+        )
+        const 超限 = yield* 发全局保存(管理员, { terms: 超限词 })
+        expect(超限.status).toBe(409)
+        expect(JSON.stringify(yield* 读回<{ error: string; code: string }>(超限))).not.toContain("日志全局")
+
+        const 越权 = yield* 发全局保存(成员, { terms: ["越权全局日志词"] })
+        expect(越权.status).toBe(403)
+        expect(JSON.stringify(yield* 读回<{ error: string; code: string }>(越权))).not.toContain("越权全局")
+
+        expect((yield* 读全局快照(管理员)).global).toEqual(["日志全局词甲"])
+      } finally {
+        console.log = 原.log
+        console.warn = 原.warn
+        console.error = 原.error
+        console.info = 原.info
+        console.debug = 原.debug
+      }
+      expect(日志.filter((行) => /日志全局|越权全局/.test(行))).toEqual([])
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-016] 全局 DB 约束/内部错误 ⇒ 409/500、事务回滚且日志只记元数据", () =>
+    Effect.gen(function* () {
+      yield* 清空全局表()
+      const 基线 = yield* 发全局保存(管理员, { terms: ["基线全局词一", "基线全局词二"] })
+      expect(基线.status).toBe(200)
+
+      const 原 = {
+        log: console.log,
+        warn: console.warn,
+        error: console.error,
+        info: console.info,
+        debug: console.debug,
+      }
+      const 日志: string[] = []
+      const 记 = (...args: unknown[]) => {
+        日志.push(
+          args
+            .map((arg) => {
+              if (typeof arg === "string") return arg
+              if (arg instanceof Error) return `${arg.name}: ${arg.message}`
+              try {
+                return JSON.stringify(arg) ?? String(arg)
+              } catch {
+                return String(arg)
+              }
+            })
+            .join(" "),
+        )
+      }
+      console.log = 记
+      console.warn = 记
+      console.error = 记
+      console.info = 记
+      console.debug = 记
+      try {
+        yield* 装写失败触发器()
+
+        // 23505 约束冲突发生在删除旧行/更新保留行之后 ⇒ 必须整事务回滚。
+        const 冲突响应 = yield* 发全局保存(管理员, { terms: ["基线全局词一", "conflict-global"] })
+        expect(冲突响应.status).toBe(409)
+        const 冲突体 = yield* 读回<{ error: string; code: string }>(冲突响应)
+        expect(冲突体.code).toBe("constraint_conflict")
+        expect(Object.keys(冲突体).sort()).toEqual(["code", "error"])
+        const 冲突文本 = JSON.stringify(冲突体)
+        expect(冲突文本).not.toContain("基线全局")
+        expect(冲突文本).not.toContain("conflict-global")
+        expect(冲突文本).not.toContain("23505")
+        expect(冲突文本.toLowerCase()).not.toContain("insert")
+        expect((yield* 读全局快照(管理员)).global).toEqual(["基线全局词一", "基线全局词二"])
+
+        // 非约束 DB 错误 ⇒ 500 internal_error，同样回滚且不泄露原文/SQL。
+        const 内部响应 = yield* 发全局保存(管理员, { terms: ["基线全局词一", "internal-global"] })
+        expect(内部响应.status).toBe(500)
+        const 内部体 = yield* 读回<{ error: string; code: string }>(内部响应)
+        expect(内部体.code).toBe("internal_error")
+        expect(Object.keys(内部体).sort()).toEqual(["code", "error"])
+        const 内部文本 = JSON.stringify(内部体)
+        expect(内部文本).not.toContain("基线全局")
+        expect(内部文本).not.toContain("internal-global")
+        expect(内部文本.toLowerCase()).not.toContain("simulated")
+        expect(内部文本.toLowerCase()).not.toContain("insert")
+        expect(内部文本.toLowerCase()).not.toContain("voice_glossary")
+        expect((yield* 读全局快照(管理员)).global).toEqual(["基线全局词一", "基线全局词二"])
+      } finally {
+        console.log = 原.log
+        console.warn = 原.warn
+        console.error = 原.error
+        console.info = 原.info
+        console.debug = 原.debug
+      }
+
+      const 全文 = 日志.join("\n").toLowerCase()
+      for (const 敏感 of ["基线全局", "conflict-global", "internal-global", "simulated"]) {
+        expect(日志.filter((行) => 行.toLowerCase().includes(敏感))).toEqual([])
+      }
+      for (const 关键字 of ["insert", "delete", "update", "select", "voice_glossary"]) {
+        expect(全文).not.toContain(关键字)
+      }
+    }).pipe(Effect.ensuring(拆写失败触发器()), Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-016] 读取全局 DB 异常 ⇒ 500 internal_error，不返回 SQL/词条原文且日志只记操作", () =>
+    Effect.gen(function* () {
+      yield* 重置全局种子()
+      const 原 = {
+        log: console.log,
+        warn: console.warn,
+        error: console.error,
+        info: console.info,
+        debug: console.debug,
+      }
+      const 日志: string[] = []
+      const 记 = (...args: unknown[]) => {
+        日志.push(
+          args
+            .map((arg) => {
+              if (typeof arg === "string") return arg
+              if (arg instanceof Error) return `${arg.name}: ${arg.message}`
+              try {
+                return JSON.stringify(arg) ?? String(arg)
+              } catch {
+                return String(arg)
+              }
+            })
+            .join(" "),
+        )
+      }
+      console.log = 记
+      console.warn = 记
+      console.error = 记
+      console.info = 记
+      console.debug = 记
+      try {
+        yield* Effect.promise(() =>
+          pg!.db.execute(sql`alter table auth.voice_glossary rename to voice_glossary_route_global_tmp`),
+        )
+        const 响应 = yield* 发全局请求(管理员).pipe(
+          Effect.ensuring(
+            Effect.promise(() =>
+              pg!.db.execute(sql`alter table auth.voice_glossary_route_global_tmp rename to voice_glossary`),
+            ),
+          ),
+        )
+        expect(响应.status).toBe(500)
+        const 体 = yield* 读回<{ error: string; code: string }>(响应)
+        expect(体.code).toBe("internal_error")
+        expect(Object.keys(体).sort()).toEqual(["code", "error"])
+        const 文本 = JSON.stringify(体)
+        expect(文本).not.toContain("全局词甲")
+        expect(文本).not.toContain("全局词乙")
+        expect(文本.toLowerCase()).not.toContain("select")
+        expect(文本.toLowerCase()).not.toContain("voice_glossary")
+      } finally {
+        console.log = 原.log
+        console.warn = 原.warn
+        console.error = 原.error
+        console.info = 原.info
+        console.debug = 原.debug
+      }
+      expect(日志.filter((行) => /全局词甲|全局词乙|select|voice_glossary/i.test(行))).toEqual([])
+    }).pipe(Effect.ensuring(重置全局种子())),
+  )
+
+  it("[FR-021] 环境变量 OPENHIVE_VOICE_GLOSSARY 不自动导入全局表/项目快照", () =>
+    Effect.gen(function* () {
+      const 原env = process.env.OPENHIVE_VOICE_GLOSSARY
+      try {
+        process.env.OPENHIVE_VOICE_GLOSSARY = "环境独有词,环境第二词"
+        yield* 清空全局表()
+        const 全局 = yield* 读全局快照(管理员)
+        expect(全局.global).toEqual([])
+        expect(全局.counts).toEqual({ global: 0 })
+        const 行 = rowsOf(
+          yield* Effect.promise(() =>
+            pg!.db.execute(sql`select count(*)::int as n from auth.voice_glossary where scope = 'global'`),
+          ),
+        )
+        expect(Number(行[0]?.n ?? 0)).toBe(0)
+
+        yield* 清空词表(项目空)
+        const 项目 = yield* 读快照(属主, 项目空)
+        expect(项目.project).toEqual([])
+        expect(项目.global).toEqual([])
+        expect(项目.effective).toEqual([])
+        expect(项目.effective).not.toContain("环境独有词")
+      } finally {
+        if (原env === undefined) delete process.env.OPENHIVE_VOICE_GLOSSARY
+        else process.env.OPENHIVE_VOICE_GLOSSARY = 原env
+      }
+    }).pipe(Effect.ensuring(重置全局种子())),
   )
 })

@@ -1,5 +1,5 @@
 /**
- * 032-voice-glossary · 语音专有名词表 HTTP 出口（T006 读取快照；T007 项目保存；T011 全局待扩展）。
+ * 032-voice-glossary · 语音专有名词表 HTTP 出口（T006 项目读取；T007 项目保存；T011 全局读取/保存）。
  *
  * 契约见 `docs/superpowers/specs/032-voice-glossary/contracts/glossary-http.md`。
  * 本文件只做「身份 → 项目权限门 → 读库 → 组快照」：
@@ -65,6 +65,20 @@ export interface GlossarySnapshot {
   readonly canManageGlobal: boolean
 }
 
+/** HTTP 契约的 `GlobalGlossarySnapshot`（`contracts/glossary-http.md` §2，字段与顺序固定）。 */
+export interface GlobalGlossarySnapshot {
+  readonly global: string[]
+  readonly limits: {
+    readonly global: number
+    readonly termMin: number
+    readonly termMax: number
+  }
+  readonly counts: {
+    readonly global: number
+  }
+  readonly canManageGlobal: boolean
+}
+
 export const routes = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const openhivePg = yield* OpenhivePg.Service
@@ -72,6 +86,8 @@ export const routes = HttpRouter.use((router) =>
     const deps: Deps = { pg: openhivePg.pg, database }
     yield* router.add("GET", PATH.projectGlossary, (request) => handleProjectGlossary(request, deps))
     yield* router.add("PUT", PATH.projectWrite, (request) => handleProjectWrite(request, deps))
+    yield* router.add("GET", PATH.global, () => handleGlobalGlossary(deps))
+    yield* router.add("PUT", PATH.global, (request) => handleGlobalWrite(request, deps))
   }),
 )
 
@@ -110,6 +126,24 @@ function 是约束冲突(sqlState: string | undefined): boolean {
   return sqlState.startsWith("23") || sqlState === "40001" || sqlState === "40P01" || sqlState === "55P03"
 }
 
+type 词条规范化失败 = Extract<ReturnType<typeof normalizeVoiceGlossaryTerms>, { readonly ok: false }>
+
+/** 词条校验失败响应（项目/全局共用；错误体绝不携带词条原文，FR-007）。 */
+function 词条校验失败响应(规范化: 词条规范化失败, 超限文案: string) {
+  if (规范化.code === "invalid_term") {
+    return HttpServerResponse.jsonUnsafe(
+      {
+        error: "词条不合法",
+        code: "invalid_term",
+        ...(规范化.index === undefined ? {} : { index: 规范化.index }),
+      },
+      { status: 400 },
+    )
+  }
+  if (规范化.code === "too_many_terms") return fail(409, 超限文案, "too_many_terms")
+  return fail(400, "词条列表格式非法", "bad_request")
+}
+
 /** 由两层词条与角色/管理员标记组装严格 `GlossarySnapshot`（不添加未约定字段）。 */
 function 建项目快照(input: {
   readonly projectId: string
@@ -139,6 +173,21 @@ function 建项目快照(input: {
       effective: effective.length,
     },
     canManageProject: input.role === "owner",
+    canManageGlobal: input.isAdmin,
+  }
+}
+
+/** 由全局词条与管理员标记组装严格 `GlobalGlossarySnapshot`（不添加未约定字段）。 */
+function 建全局快照(input: { readonly global: readonly string[]; readonly isAdmin: boolean }): GlobalGlossarySnapshot {
+  const global = [...input.global]
+  return {
+    global,
+    limits: {
+      global: VOICE_GLOSSARY_LIMITS.global,
+      termMin: VOICE_GLOSSARY_LIMITS.termMin,
+      termMax: VOICE_GLOSSARY_LIMITS.termMax,
+    },
+    counts: { global: global.length },
     canManageGlobal: input.isAdmin,
   }
 }
@@ -222,20 +271,7 @@ function handleProjectWrite(request: HttpServerRequest.HttpServerRequest, deps: 
     // 显式传项目上限（不依赖 normalize 默认的 effective 上限）。
     const 规范化 = normalizeVoiceGlossaryTerms(terms, VOICE_GLOSSARY_LIMITS.project)
     if (!规范化.ok) {
-      if (规范化.code === "invalid_term") {
-        return HttpServerResponse.jsonUnsafe(
-          {
-            error: "词条不合法",
-            code: "invalid_term",
-            ...(规范化.index === undefined ? {} : { index: 规范化.index }),
-          },
-          { status: 400 },
-        )
-      }
-      if (规范化.code === "too_many_terms") {
-        return fail(409, `项目专有名词表最多 ${VOICE_GLOSSARY_LIMITS.project} 条`, "too_many_terms")
-      }
-      return fail(400, "词条列表格式非法", "bad_request")
+      return 词条校验失败响应(规范化, `项目专有名词表最多 ${VOICE_GLOSSARY_LIMITS.project} 条`)
     }
 
     const pid = projectId
@@ -293,6 +329,105 @@ function handleProjectWrite(request: HttpServerRequest.HttpServerRequest, deps: 
     Effect.catchCause(() =>
       Effect.sync(() => {
         console.warn("[openhive-voice-glossary] 保存项目词表失败", { operation: "put_project_glossary" })
+        return fail(500, "保存专有名词表失败", "internal_error")
+      }),
+    ),
+  )
+}
+
+/** `GET /openhive/voice/glossary/global`：任何已登录用户读取全局默认表（T011）。 */
+function handleGlobalGlossary(deps: Deps) {
+  return Effect.gen(function* () {
+    const 用户 = yield* 身份
+    if (Option.isNone(用户)) return unauthorized()
+
+    const global = yield* Effect.promise(() => listGlobalVoiceGlossary(deps.pg()))
+    return ok(建全局快照({ global, isAdmin: 用户.value.isAdmin }))
+  }).pipe(
+    // 任何 DB/服务异常 ⇒ 统一 500 `internal_error`，不返回 SQL/词条原文；
+    // 日志只记 operation（Drizzle 错误消息可能内联 SQL 参数，绝不打印）。
+    Effect.catchCause(() =>
+      Effect.sync(() => {
+        console.warn("[openhive-voice-glossary] 读取全局词表失败", { operation: "get_global_glossary" })
+        return fail(500, "读取专有名词表失败", "internal_error")
+      }),
+    ),
+  )
+}
+
+type 保存全局词表结果 =
+  | { readonly ok: true; readonly global: string[] }
+  | { readonly ok: false; readonly conflict: boolean; readonly sqlState: string | undefined }
+
+/**
+ * `PUT /openhive/voice/glossary/global`：整表替换全局默认表（T011）。
+ *
+ * 次序（`contracts/glossary-http.md` §3.4，`#004-09`）：身份 401 → 读体/形状 400 →
+ * `user.isAdmin !== true` 403（**先于**词条规范化）→ T002 normalize（显式 global 上限 100，
+ * 400/409）→ `inTransaction` + T003 原子替换（409 约束冲突 / 500 内部错误，失败整事务回滚）
+ * → 读最新全局快照。错误与日志不带词条原文/SQL（FR-007）。
+ */
+function handleGlobalWrite(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const 用户 = yield* 身份
+    if (Option.isNone(用户)) return unauthorized()
+
+    const body = yield* 读体(request)
+    if (body === undefined) return fail(400, "请求体不是 JSON 对象", "bad_request")
+    const terms = body["terms"]
+    if (!Array.isArray(terms) || !terms.every((项: unknown) => typeof 项 === "string")) {
+      return fail(400, "terms 必须是字符串数组", "bad_request")
+    }
+
+    if (!用户.value.isAdmin) {
+      return fail(403, "只有系统管理员能维护全局专有名词表", "forbidden")
+    }
+
+    // 显式传全局上限 100（不依赖 normalize 默认的 effective 上限 200）。
+    const 规范化 = normalizeVoiceGlossaryTerms(terms, VOICE_GLOSSARY_LIMITS.global)
+    if (!规范化.ok) {
+      return 词条校验失败响应(规范化, `全局专有名词表最多 ${VOICE_GLOSSARY_LIMITS.global} 条`)
+    }
+
+    const 结果 = yield* Effect.promise(async (): Promise<保存全局词表结果> => {
+      try {
+        await inTransaction(deps.pg(), (tx) =>
+          replaceVoiceGlossaryTerms(tx, {
+            scope: "global",
+            terms: 规范化.terms,
+            userId: 用户.value.id,
+            now: nowSeconds(),
+          }),
+        )
+      } catch (错误) {
+        const sqlState = pgErrorCode(错误)
+        return { ok: false, conflict: 是约束冲突(sqlState), sqlState }
+      }
+      const global = await listGlobalVoiceGlossary(deps.pg())
+      return { ok: true, global }
+    })
+
+    if (!结果.ok) {
+      if (结果.conflict) {
+        console.warn("[openhive-voice-glossary] 保存全局词表冲突", {
+          operation: "put_global_glossary",
+          sqlState: 结果.sqlState,
+        })
+        return fail(409, "词表保存冲突，请重新读取后重试", "constraint_conflict")
+      }
+      console.warn("[openhive-voice-glossary] 保存全局词表失败", {
+        operation: "put_global_glossary",
+        sqlState: 结果.sqlState,
+      })
+      return fail(500, "保存专有名词表失败", "internal_error")
+    }
+
+    return ok(建全局快照({ global: 结果.global, isAdmin: 用户.value.isAdmin }))
+  }).pipe(
+    // 读回等未预期异常 ⇒ 统一 500 `internal_error`，日志只记 operation。
+    Effect.catchCause(() =>
+      Effect.sync(() => {
+        console.warn("[openhive-voice-glossary] 保存全局词表失败", { operation: "put_global_glossary" })
         return fail(500, "保存专有名词表失败", "internal_error")
       }),
     ),
