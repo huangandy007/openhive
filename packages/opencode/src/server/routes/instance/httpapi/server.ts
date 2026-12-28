@@ -142,6 +142,7 @@ import { OpenhiveBrowserAutomation } from "@/server/openhive/browser-automation"
 import { OpenhiveBrowserRelay } from "@/server/openhive/browser-relay-http"
 import { OpenhiveVoiceProofread } from "@/server/openhive/voice-proofread"
 import { OpenhiveVoiceStructure } from "@/server/openhive/voice-structure"
+import { OpenhiveVoiceGlossary } from "@/server/openhive/voice-glossary"
 import { OpenhiveGovernanceAccounts } from "@/server/openhive/governance-accounts"
 import { OpenhiveGovernanceAssets } from "@/server/openhive/governance-assets"
 import { OpenhiveGovernanceAssetGroups } from "@/server/openhive/governance-asset-groups"
@@ -503,6 +504,11 @@ export function createRoutes(
     // `voice-proofread.ts`；Provider 与 InstanceStore 同样在层构造期捕获。
     // 【保留的定制 · 同步上游时不要丢】—— openhive 语音转写（031）。
     OpenhiveVoiceStructure.routes,
+    // openhive 语音专有名词表管理出口（032 T006）：`GET /openhive/voice/glossary`（项目词表快照）。
+    // 复用 `case-ui-routes.ts` 的 `过门` 与 `project-actor.ts` 的 `成员角色`（含老项目属主）；
+    // 业务 PG 与 `Database.Service`（老项目属主回落的每用户库）在层构造期捕获。
+    // 【保留的定制 · 同步上游时不要丢】—— openhive 语音专有名词表（032）。
+    OpenhiveVoiceGlossary.routes.pipe(Layer.provide(OpenhivePg.layer)),
     // openhive 账号管理出口（010 T005）：列表 / 详情 / 录入 / 重置 / 停用 / 启用 / 批量停用（FR-004）。
     // 沙箱根与项目出口共用同一个 `AnchorWorkspace.Config`（`provisionUser` 要在这里建目录——
     // 两处漂了就是「账号建在 A、文件树去 B 找」）；业务 PG 与上面几项共用同一个实例

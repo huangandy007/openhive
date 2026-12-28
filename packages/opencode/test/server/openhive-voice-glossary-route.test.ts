@@ -1,0 +1,438 @@
+import { afterAll, beforeAll, describe, expect } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { sql } from "drizzle-orm"
+import { ConfigProvider, Effect, Layer } from "effect"
+import { HttpRouter } from "effect/unstable/http"
+import { migrate } from "@opencode-ai/auth/migrate"
+import { DEFAULT_PASSWORD_ENV } from "@opencode-ai/auth/policy"
+import { DEPLOYED_DEFAULT_PASSWORD, restorePoint, startProductionDb } from "@opencode-ai/auth/test-support"
+import { signToken, type TokenSubject } from "@opencode-ai/auth/token"
+import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
+import { UserIdentity } from "../../src/server/user-identity"
+import { testEffect } from "../lib/effect"
+
+/**
+ * 032-voice-glossary T006 · 项目词表读取快照出口（`GET /openhive/voice/glossary?projectId=...`）。
+ *
+ * 钉的是 HTTP 入口契约（`contracts/glossary-http.md` §1–§4）：
+ * 1. 未登录 401 JSON `{error:"unauthorized", code:"unauthorized"}`（身份先于门与参数校验）；
+ * 2. `projectId` 缺失或不是安全路径段 ⇒ 400 `bad_request`；
+ * 3. 非成员（含平台管理员非成员）⇒ 403 `forbidden`，不泄露任何项目/全局词条；
+ * 4. 成员 / 属主 / 管理员成员 ⇒ 200 精确 `GlossarySnapshot`：稳定排序、项目→全局合并去重、
+ *    `limits`/`counts`、`canManageProject = owner`、`canManageGlobal = user.isAdmin`、无多余字段；
+ * 5. 项目隔离：项目乙只返回自己的词条，不出现项目甲词条；反向亦然；
+ * 6. 空项目词表 / 空全局表是合法状态（200、计数 0、上限照常返回）；
+ * 7. 词条原文不写入日志；DB 异常 ⇒ 500 `internal_error` 且不回显 SQL/词条。
+ *
+ * 夹具与 `openhive-case-ui-routes.test.ts` / `openhive-voice-proofread-route.test.ts` 同款：
+ * 真驱动 PGlite（`startProductionDb()` + `migrate()`）+ `HttpRouter.toWebHandler` +
+ * `ConfigProvider` + Cookie 身份（`UserIdentity.COOKIE_NAME`）。
+ */
+
+const test = testEffect(Layer.empty)
+const it = test.live
+
+const SECRET = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
+
+const 属主: TokenSubject = { id: "u-gl-route-owner", policeNo: "980001", name: "词表路由属主", isAdmin: false }
+const 成员: TokenSubject = { id: "u-gl-route-member", policeNo: "980002", name: "词表路由成员", isAdmin: false }
+const 非成员: TokenSubject = { id: "u-gl-route-outsider", policeNo: "980003", name: "词表路由外人", isAdmin: false }
+const 管理员: TokenSubject = { id: "u-gl-route-admin", policeNo: "980004", name: "词表路由管理员", isAdmin: true }
+
+/** 安全路径段（不含 / 与 ..，非空）。 */
+const 项目甲 = "p-gl-route-a"
+const 项目乙 = "p-gl-route-b"
+const 项目空 = "p-gl-route-empty"
+
+const 全局词甲 = "全局词甲"
+const 全局词乙 = "全局词乙"
+const 甲项目词 = "甲项目词"
+const 乙项目词 = "乙项目词"
+
+const 上限 = { global: 100, project: 200, effective: 200, termMin: 2, termMax: 30 } as const
+
+/** 客户端契约：字面量路径，不 import 生产常量（`#003-05`）。 */
+const 词表URL = (projectId: string) => `/openhive/voice/glossary?projectId=${encodeURIComponent(projectId)}`
+const 词表无参 = "/openhive/voice/glossary"
+
+const 沙箱根 = mkdtempSync(join(tmpdir(), "openhive-voice-glossary-route-ws-"))
+const 数据根 = mkdtempSync(join(tmpdir(), "openhive-voice-glossary-route-data-"))
+const restoreWs = restorePoint({ OPENHIVE_WORKSPACE_ROOT: 沙箱根 })
+const restoreData = restorePoint({ OPENHIVE_DATA_ROOT: 数据根 })
+const restoreDefaultPassword = restorePoint({ [DEFAULT_PASSWORD_ENV]: DEPLOYED_DEFAULT_PASSWORD })
+const restorePoolMax = restorePoint({ PG_POOL_MAX: "1" })
+const restoreWorker = restorePoint({ OPENHIVE_CASE_INGEST_WORKER: "0" })
+
+afterAll(restoreWs)
+afterAll(restoreData)
+afterAll(restoreDefaultPassword)
+afterAll(restorePoolMax)
+afterAll(restoreWorker)
+afterAll(() => {
+  for (const 根 of [沙箱根, 数据根]) {
+    try {
+      rmSync(根, { recursive: true, force: true })
+    } catch {
+      // Windows 上每用户 SQLite 句柄可能仍被持有（同 `openhive-voice-glossary-store.test.ts`）；
+      // 清理临时目录失败不该变成测试失败。
+    }
+  }
+})
+
+let pg: Awaited<ReturnType<typeof startProductionDb>> | undefined
+
+async function 种全局(db: NonNullable<typeof pg>["db"]) {
+  await db.execute(sql`
+    insert into auth.voice_glossary (id, scope, project_id, term, created_by, time_created, time_updated)
+    values
+      ('gl-route-g1', 'global', null, ${全局词甲}, null, 1, 1),
+      ('gl-route-g2', 'global', null, ${全局词乙}, null, 2, 2)
+  `)
+}
+
+beforeAll(async () => {
+  pg = await startProductionDb()
+  await migrate(pg.db)
+  for (const subject of [属主, 成员, 非成员, 管理员]) {
+    await pg.db.execute(sql`
+      insert into auth.user (id, police_no, name, id_card, phone, org, dept, section, status, is_admin, password_hash, created_at)
+      values (${subject.id}, ${subject.policeNo}, ${subject.name}, 'x', 'x', '基座单位', '经侦支队', '基座科室', 1, ${subject.isAdmin ? 1 : 0}, 'h', 0)
+    `)
+  }
+  // 权限矩阵夹具：
+  // - 项目甲：属主 owner、成员 member、管理员 member（平台管理员非 owner，但项目成员）；
+  // - 项目乙：成员 owner（用来验证项目隔离与同一用户在不同项目的角色不同）；
+  // - 项目空：属主 owner，无任何项目词条（空表合法）。
+  await pg.db.execute(sql`
+    insert into auth.project_member (project_id, user_id, role, time_created)
+    values
+      (${项目甲}, ${属主.id}, 'owner', 0),
+      (${项目甲}, ${成员.id}, 'member', 0),
+      (${项目甲}, ${管理员.id}, 'member', 0),
+      (${项目乙}, ${成员.id}, 'owner', 0),
+      (${项目空}, ${属主.id}, 'owner', 0)
+  `)
+  await 种全局(pg.db)
+  // 项目甲：故意乱序插入并把同秒词条放在一起，钉 `time_created ASC, term ASC` 稳定排序；
+  // `全局词乙` 同时出现在项目甲与全局，钉 effective 去重且项目优先占位。
+  await pg.db.execute(sql`
+    insert into auth.voice_glossary (id, scope, project_id, term, created_by, time_created, time_updated)
+    values
+      ('gl-route-a4', 'project', ${项目甲}, ${甲项目词}, null, 20, 20),
+      ('gl-route-a2', 'project', ${项目甲}, 'bbb', null, 10, 10),
+      ('gl-route-a3', 'project', ${项目甲}, ${全局词乙}, null, 15, 15),
+      ('gl-route-a1', 'project', ${项目甲}, 'aaa', null, 10, 10),
+      ('gl-route-b1', 'project', ${项目乙}, ${乙项目词}, null, 1, 1)
+  `)
+})
+
+afterAll(async () => {
+  await pg?.stop()
+})
+
+const OPEN: Record<string, string | undefined> = {
+  OPENHIVE_REQUIRE_USER_ID: "1",
+  AUTH_JWT_SECRET: SECRET,
+  OPENHIVE_WORKSPACE_ROOT: 沙箱根,
+  OPENHIVE_DATA_ROOT: 数据根,
+  OPENHIVE_CASE_INGEST_WORKER: "0",
+}
+
+function realApp(env: Record<string, string | undefined>) {
+  const handler = HttpRouter.toWebHandler(
+    HttpApiApp.routes.pipe(Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env)))),
+    { disableLogger: true },
+  ).handler
+  return (url: string, init?: RequestInit) =>
+    Effect.promise(() => Promise.resolve(handler(new Request(new URL(url, "http://localhost"), init), HttpApiApp.context)))
+}
+
+const openApp = realApp(OPEN)
+/**
+ * 关掉全局身份门（不设 `OPENHIVE_REQUIRE_USER_ID`）的同一个 app：未登录请求这时才真的进 handler。
+ * 用它钉新路由自己的 401 JSON 形状——开着门时 401 由 `middleware/user-identity.ts` 先回（空体）。
+ */
+const 无门App = realApp({ AUTH_JWT_SECRET: SECRET, OPENHIVE_WORKSPACE_ROOT: 沙箱根, OPENHIVE_DATA_ROOT: 数据根 })
+
+const token = (subject: TokenSubject) => Effect.promise(() => signToken(subject, SECRET))
+
+/** 身份走 Cookie（`UserIdentity.COOKIE_NAME`），不是 Bearer。 */
+const 发 = (subject: TokenSubject | null, url: string, init: RequestInit = {}) =>
+  Effect.gen(function* () {
+    const headers = new Headers(init.headers)
+    if (subject) headers.set("Cookie", `${UserIdentity.COOKIE_NAME}=${yield* token(subject)}`)
+    return yield* openApp(url, { ...init, headers })
+  })
+
+// oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion -- 测试按契约形状读回 JSON。
+const 读回 = <T>(响应: Response) => Effect.promise(() => 响应.json() as Promise<T>)
+
+interface GlossarySnapshot {
+  projectId: string
+  project: string[]
+  global: string[]
+  effective: string[]
+  limits: { global: number; project: number; effective: number; termMin: number; termMax: number }
+  counts: { project: number; global: number; effective: number }
+  canManageProject: boolean
+  canManageGlobal: boolean
+}
+
+const 甲项目有序 = ["aaa", "bbb", 全局词乙, 甲项目词]
+const 全局有序 = [全局词甲, 全局词乙]
+const 甲生效有序 = ["aaa", "bbb", 全局词乙, 甲项目词, 全局词甲]
+
+describe("[FR-006][FR-012][FR-013][FR-015][FR-016] 032 T006 项目词表读取快照出口", () => {
+  it("[FR-006][FR-015][FR-016] 未登录 ⇒ 401 JSON unauthorized（身份先于门与 projectId 校验）", () =>
+    Effect.gen(function* () {
+      // 无门 app：请求真的进 handler；同时验证「未登录 + 缺 projectId」是 401 而不是 400。
+      const 响应 = yield* 无门App(词表无参)
+      expect(响应.status).toBe(401)
+      expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+      expect(yield* 读回<{ error: string; code: string }>(响应)).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
+
+      // 开着全局身份门时由中间件先回 401（既有空体兼容口径，状态码一致）。
+      expect((yield* 发(null, 词表URL(项目甲))).status).toBe(401)
+    }),
+  )
+
+  it("[FR-006][FR-012][FR-015][FR-016] projectId 缺失或非安全路径段 ⇒ 400 bad_request", () =>
+    Effect.gen(function* () {
+      const 缺失 = yield* 发(属主, 词表无参)
+      expect(缺失.status).toBe(400)
+      const 缺失体 = yield* 读回<{ error: string; code: string }>(缺失)
+      expect(缺失体.code).toBe("bad_request")
+      expect(缺失体.error).toContain("projectId")
+      expect(JSON.stringify(缺失体)).not.toContain(甲项目词)
+
+      for (const 非法 of ["", ".", "..", "a/b", "../b"]) {
+        const 响应 = yield* 发(属主, 词表URL(非法))
+        expect(响应.status).toBe(400)
+        const 体 = yield* 读回<{ error: string; code: string }>(响应)
+        expect(体.code).toBe("bad_request")
+        expect(JSON.stringify(体)).not.toContain(甲项目词)
+      }
+    }),
+  )
+
+  it("[FR-006][FR-012] 非成员 / 平台管理员非成员 ⇒ 403 forbidden，不泄露任何词条", () =>
+    Effect.gen(function* () {
+      const 非成员响应 = yield* 发(非成员, 词表URL(项目甲))
+      expect(非成员响应.status).toBe(403)
+      const 非成员体 = yield* 读回<{ error: string; code: string }>(非成员响应)
+      expect(非成员体.code).toBe("forbidden")
+      const 非成员文本 = JSON.stringify(非成员体)
+      for (const 词 of [甲项目词, "aaa", 全局词甲, 全局词乙]) {
+        expect(非成员文本).not.toContain(词)
+      }
+
+      // 平台管理员只额外拥有全局表管理权（canManageGlobal），不自动成为项目成员。
+      const 管理员响应 = yield* 发(管理员, 词表URL(项目乙))
+      expect(管理员响应.status).toBe(403)
+      expect((yield* 读回<{ code: string }>(管理员响应)).code).toBe("forbidden")
+    }),
+  )
+
+  it("[FR-006][FR-012][FR-013][FR-015][FR-016] 普通成员 ⇒ 200 精确 GlossarySnapshot、只读且无多余字段", () =>
+    Effect.gen(function* () {
+      const 响应 = yield* 发(成员, 词表URL(项目甲))
+      expect(响应.status).toBe(200)
+      expect(响应.headers.get("content-type") ?? "").toContain("application/json")
+      const 体 = yield* 读回<GlossarySnapshot>(响应)
+
+      expect(体).toEqual({
+        projectId: 项目甲,
+        project: 甲项目有序,
+        global: 全局有序,
+        effective: 甲生效有序,
+        limits: 上限,
+        counts: { project: 4, global: 2, effective: 5 },
+        canManageProject: false,
+        canManageGlobal: false,
+      })
+      // 契约不允许未约定字段（如词条日志 / STT 热词 / 原始行时间戳）。
+      expect(Object.keys(体).sort()).toEqual([
+        "canManageGlobal",
+        "canManageProject",
+        "counts",
+        "effective",
+        "global",
+        "limits",
+        "project",
+        "projectId",
+      ])
+      expect(Object.keys(体.limits).sort()).toEqual(["effective", "global", "project", "termMax", "termMin"])
+      expect(Object.keys(体.counts).sort()).toEqual(["effective", "global", "project"])
+    }),
+  )
+
+  it("[FR-006][FR-012][FR-015][FR-016] 项目属主 ⇒ 200 快照且 canManageProject=true、canManageGlobal=false", () =>
+    Effect.gen(function* () {
+      const 响应 = yield* 发(属主, 词表URL(项目甲))
+      expect(响应.status).toBe(200)
+      const 体 = yield* 读回<GlossarySnapshot>(响应)
+      expect(体).toEqual({
+        projectId: 项目甲,
+        project: 甲项目有序,
+        global: 全局有序,
+        effective: 甲生效有序,
+        limits: 上限,
+        counts: { project: 4, global: 2, effective: 5 },
+        canManageProject: true,
+        canManageGlobal: false,
+      })
+    }),
+  )
+
+  it("[FR-006][FR-015] 平台管理员作为项目成员（非 owner）⇒ canManageProject=false、canManageGlobal=true", () =>
+    Effect.gen(function* () {
+      const 响应 = yield* 发(管理员, 词表URL(项目甲))
+      expect(响应.status).toBe(200)
+      const 体 = yield* 读回<GlossarySnapshot>(响应)
+      expect(体.projectId).toBe(项目甲)
+      expect(体.project).toEqual(甲项目有序)
+      expect(体.global).toEqual(全局有序)
+      expect(体.effective).toEqual(甲生效有序)
+      expect(体.counts).toEqual({ project: 4, global: 2, effective: 5 })
+      expect(体.canManageProject).toBe(false)
+      expect(体.canManageGlobal).toBe(true)
+    }),
+  )
+
+  it("[FR-012][FR-015] 项目隔离：项目乙只返回自己的项目词条，不含项目甲词条", () =>
+    Effect.gen(function* () {
+      // 同一个用户（成员）在项目乙是 owner、在项目甲只是 member —— 角色按项目判定。
+      const 乙响应 = yield* 发(成员, 词表URL(项目乙))
+      expect(乙响应.status).toBe(200)
+      const 乙体 = yield* 读回<GlossarySnapshot>(乙响应)
+      expect(乙体).toEqual({
+        projectId: 项目乙,
+        project: [乙项目词],
+        global: 全局有序,
+        effective: [乙项目词, 全局词甲, 全局词乙],
+        limits: 上限,
+        counts: { project: 1, global: 2, effective: 3 },
+        canManageProject: true,
+        canManageGlobal: false,
+      })
+      expect(乙体.project).not.toContain(甲项目词)
+      expect(乙体.effective).not.toContain(甲项目词)
+
+      // 反向：项目甲不含项目乙的词条。
+      const 甲响应 = yield* 发(属主, 词表URL(项目甲))
+      const 甲体 = yield* 读回<GlossarySnapshot>(甲响应)
+      expect(甲体.project).not.toContain(乙项目词)
+      expect(甲体.effective).not.toContain(乙项目词)
+    }),
+  )
+
+  it("[FR-013][FR-015] 空表：空项目词表合法；项目与全局都为空时 200、计数 0、上限照常返回", () =>
+    Effect.gen(function* () {
+      // 项目表为空、全局表有词：项目 → 全局继承。
+      const 响应 = yield* 发(属主, 词表URL(项目空))
+      expect(响应.status).toBe(200)
+      const 体 = yield* 读回<GlossarySnapshot>(响应)
+      expect(体).toEqual({
+        projectId: 项目空,
+        project: [],
+        global: 全局有序,
+        effective: 全局有序,
+        limits: 上限,
+        counts: { project: 0, global: 2, effective: 2 },
+        canManageProject: true,
+        canManageGlobal: false,
+      })
+
+      // 全局表清空后：项目空 + 全局空仍是合法状态，不报错、不强制录入。
+      yield* Effect.promise(() => pg!.db.execute(sql`delete from auth.voice_glossary where scope = 'global'`))
+      const 空响应 = yield* 发(属主, 词表URL(项目空)).pipe(
+        Effect.ensuring(Effect.promise(() => 种全局(pg!.db))),
+      )
+      expect(空响应.status).toBe(200)
+      expect(yield* 读回<GlossarySnapshot>(空响应)).toEqual({
+        projectId: 项目空,
+        project: [],
+        global: [],
+        effective: [],
+        limits: 上限,
+        counts: { project: 0, global: 0, effective: 0 },
+        canManageProject: true,
+        canManageGlobal: false,
+      })
+    }),
+  )
+
+  it("[FR-006][FR-012][FR-015][FR-016] 读取成功与 403 均不把词条原文写入日志", () =>
+    Effect.gen(function* () {
+      const 原 = {
+        log: console.log,
+        warn: console.warn,
+        error: console.error,
+        info: console.info,
+        debug: console.debug,
+      }
+      const 日志: string[] = []
+      const 记 = (...args: unknown[]) => {
+        日志.push(
+          args
+            .map((arg) => {
+              if (typeof arg === "string") return arg
+              if (arg instanceof Error) return `${arg.name}: ${arg.message}`
+              try {
+                return JSON.stringify(arg) ?? String(arg)
+              } catch {
+                return String(arg)
+              }
+            })
+            .join(" "),
+        )
+      }
+      console.log = 记
+      console.warn = 记
+      console.error = 记
+      console.info = 记
+      console.debug = 记
+      try {
+        const 成功 = yield* 发(属主, 词表URL(项目甲))
+        expect(成功.status).toBe(200)
+        expect((yield* 读回<GlossarySnapshot>(成功)).project).toContain(甲项目词)
+        const 拒绝 = yield* 发(非成员, 词表URL(项目甲))
+        expect(拒绝.status).toBe(403)
+      } finally {
+        console.log = 原.log
+        console.warn = 原.warn
+        console.error = 原.error
+        console.info = 原.info
+        console.debug = 原.debug
+      }
+      expect(日志.filter((行) => 行.includes(甲项目词) || 行.includes("aaa") || 行.includes(全局词甲))).toEqual([])
+    }),
+  )
+
+  it("[FR-015][FR-016] 读取数据库异常 ⇒ 500 internal_error，不返回 SQL/词条原文", () =>
+    Effect.gen(function* () {
+      yield* Effect.promise(() =>
+        pg!.db.execute(sql`alter table auth.voice_glossary rename to voice_glossary_route_tmp`),
+      )
+      const 响应 = yield* 发(属主, 词表URL(项目甲)).pipe(
+        Effect.ensuring(
+          Effect.promise(() =>
+            pg!.db.execute(sql`alter table auth.voice_glossary_route_tmp rename to voice_glossary`),
+          ),
+        ),
+      )
+      expect(响应.status).toBe(500)
+      const 体 = yield* 读回<{ error: string; code: string }>(响应)
+      expect(体.code).toBe("internal_error")
+      const 文本 = JSON.stringify(体)
+      expect(文本).not.toContain(甲项目词)
+      expect(文本.toLowerCase()).not.toContain("select")
+      expect(文本.toLowerCase()).not.toContain("voice_glossary")
+    }),
+  )
+})
