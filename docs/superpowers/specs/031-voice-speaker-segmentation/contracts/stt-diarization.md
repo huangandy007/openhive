@@ -7,6 +7,8 @@
 - 自定义两遍 STT 启动层从现有外层 `tools/stt-2pass` 纯搬迁入仓库 `deploy/voice/stt/2pass/` 后扩展；
 - **不修改** `/d/stt-server` 上游源码、不改现有 `/ws/transcribe` 协议字段（仍由上游 stt-server 发送 partial/final/session.closed）；
 - 浏览器既有 WS 路径不变：`/stt/ws/transcribe?model=paraformer-zh-streaming`；多模式录音额外带本地 query `diarizationSession=<id>`；缺省时行为与 025/030 完全一致（不提取 embedding、不写会话表、不加载 cam++）。
+- 2026-12-28 起，中间件为每个 WS 连接创建 4 秒滚动 PCM 尾缓冲 `SessionAudioContext`（仅内存、不持久化/不记日志）：短于等 4 秒的 VAD 段离线解码时把上段音频作为上下文一起送入，并按 FunASR 返回的 token timestamp 过滤掉上文 token；长段仍单独解码。
+- 2026-12-29 起新增**混合说话人分离**（可选、fail-open）：`speaker_diarization.py` 在每个 VAD 段 PCM 上提取 WeSpeaker ResNet34 滑窗 embedding（默认 1500ms 窗 / 500ms hop；短段整段一窗；低能量窗丢弃），存入会话表内部窗口列表；查询时用 PLDA 变换 + VBx 聚类（pyannote 模型文件，纯 numpy/VBx 实现；自动人数与预设人数不一致时退回确定性 KMeans）+ 三角权重/ Viterbi 平滑得到说话人轮次；聚类前用 ASR 词时间戳过滤与语音重叠不足 200ms 的静音/BGM 窗口（无词段保留其窗口；全被过滤时回退原窗口）。结合离线 ASR 的 token timestamp（`words` 内部字段）把每段文本按说话人切分为子段并输出 `speakerDiarization`；切分子段保留原段元数据（`embedding`/`rmsDbfs`/`speakerStability` 等，仅剥离 `words`）。切分时若 turn 边界晚落一个字（落在上一句标点后的首字之后），会把边界回吸到该标点后的词边界（最多 3 个 token / 800ms，只向前不向后），避免把「陛下」「既然」「朕便」这类句首词的首字留给上一说话人。模型/权重/聚类任一步失败均 fail-open 回退既有 cam++ 前端聚类。
 
 ## 2. WS Query 与上下文传递
 
@@ -35,7 +37,10 @@ WS /stt/ws/transcribe?model=paraformer-zh-streaming[&diarizationSession=<session
    - 无时间轴或无 ingest 时间戳时回退到本地公式：`startMs = max(0, audioTimeMs - pcmBytes / (16000*2) * 1000)`、`endMs = audioTimeMs`。
    - **限制**：停顿缺口依赖客户端实时上行音频；非实时/批量客户端（chunk 到达快于/慢于音频时长）的 ingest 时间戳只能近似真实停顿，但段仍保证单调不重叠且 `endMs - startMs == pcmMs`。
    - 以本 VAD 段 PCM 提取 `cam++` 192 维 embedding（CPU，executor 中执行；首次会话才懒加载模型；失败则省略 `embedding`，不丢段/不抛错）；
-   - 生成段记录 `{ id, startMs, endMs, text, embedding? }`，`text` 与即将发出的 final 文本一致；
+   - 生成段记录 `{ id, startMs, endMs, text, embedding?, rmsDbfs?, speakerStability? }`，`text` 与即将发出的 final 文本一致；**最终 text 不含任何字母/数字/汉字（空文本）时不写会话表**（避免空噪声段独占说话人簇）：
+     - `rmsDbfs`：本段 PCM 的 RMS 电平（dBFS），供前端过滤低能量噪声段；
+     - `speakerStability`：段长 ≥4s 且 3 个等分块均含语音能量时，3 块 cam++ embedding 的最小两两余弦；前端低于阈值视为疑似多人/重叠段，不参与聚类核心；任一块失败则省略（fail-open）；
+   - 2026-12-29：finalize 同时并行执行离线解码（带 token timestamp）、cam++ embedding 与（已配置且资产可用时）混合滑窗 embedding；最终文本与 token 时间对齐生成内部 `words`（`charStart/charEnd/startMs/endMs`），窗口 embedding 通过 `append_windows` 存入会话内部列表；二者均不持久化/不下发原始音频。
    - 追加到进程内会话表（追加成功后才 emit final 事件，保证前端在收到 `session.closed` 后查询能看到该段）。
 2. 若未配置 `spk_model`/模型加载失败/embedding 抛错：段记录仍可只有 `{id,startMs,endMs,text}`（无 embedding），不影响 ASR final；模型未配置时整个 diarization 通道关闭但转写照常。
 3. 不保存 PCM 音频；段记录内不含音频。
@@ -43,7 +48,7 @@ WS /stt/ws/transcribe?model=paraformer-zh-streaming[&diarizationSession=<session
 ### 会话表约束
 
 - 仅内存；key 为 `diarizationSession`；
-- 最多 `MAX_DIARIZATION_SESSIONS=64` 会话、单会话最多 `MAX_SEGMENTS_PER_SESSION=20000` 段、TTL `DIARIZATION_TTL_MS=30*60*1000`（常量化，Python 测试固定）；
+- 最多 `MAX_DIARIZATION_SESSIONS=64` 会话、单会话最多 `MAX_SEGMENTS_PER_SESSION=20000` 段、单会话最多 `MAX_WINDOWS_PER_SESSION=20000` 个滑窗 embedding、TTL `DIARIZATION_TTL_MS=30*60*1000`（常量化，Python 测试固定）；
 - 超限/过期淘汰最久未使用会话；不写日志中的转写/embedding 明文（只记数量/耗时元数据）；
 - 无自动跨会话复用；查询后可由调用方 DELETE 清理（可选），TTL 仍兜底。
 
@@ -52,9 +57,11 @@ WS /stt/ws/transcribe?model=paraformer-zh-streaming[&diarizationSession=<session
 对外经 nginx `/stt/diarization/` 独立 location 透传（上游内部路径去掉 `/stt`，转发到 `/diarization/`）：
 
 ```http
-GET /stt/diarization/sessions/{sessionId}
+GET /stt/diarization/sessions/{sessionId}[?speakers=N]
 Authorization: Bearer <nginx 注入的内部 token>   # 独立限流桶 + auth_request/Bearer/审计保护；不设 Origin 403
 ```
+
+- `speakers`：可选预设人数（1–8 的整数；非法/缺失忽略）；前端从模式预设（对话=2；审讯=2–4）传入，用于混合分离的聚类人数约束。
 
 - 浏览器以同源 `fetch(GET, { credentials: "same-origin" })` 调用时**不发送 `Origin` 头**（仅 `Referer`），
   因此该只读查询入口不得套用 `/stt/` WS 握手的 Origin 403 门；身份由 `auth_request /_auth` +
@@ -71,7 +78,9 @@ Authorization: Bearer <nginx 注入的内部 token>   # 独立限流桶 + auth_r
       "startMs": 0,
       "endMs": 3950,
       "text": "……",
-      "embedding": [0.0123, -0.0456, "…192 个数值"]
+      "embedding": [0.0123, -0.0456, "…192 个数值"],
+      "rmsDbfs": -24.6,
+      "speakerStability": 0.64
     }
   ]
 }
@@ -80,7 +89,29 @@ Authorization: Bearer <nginx 注入的内部 token>   # 独立限流桶 + auth_r
 - 会话不存在/已过期：`404` `{ "error": "session_not_found" }`。
 - 缺 `sessionId` 或非法路径：`400`（或路由 404）；前端按失败处理并降级。
 - 若某段无 embedding：`embedding` 字段省略（不是 `null` 数组）；前端标记低置信。
-- 响应只含段元数据与文本；不返回音频、不返回 speaker 标签（聚类在前端完成）。
+- `rmsDbfs` / `speakerStability` 可选：仅有限数字时输出，非法/缺省省略；前端解析到非有限值按形状非法失败。
+- 前端聚类与低置信规则（2026-12-29，借鉴 pyannote）：聚类与质心归属前对全体有效主维度 embedding（低能量噪声除外）做**会话均值中心化 + 单位化**，平均连接层次聚类在该中心化空间计算；所有有有效主维度 embedding 的非核心段（短段/空白/纯语气词/疑似混合）按中心化余弦归属最近簇（不再按时间最近），仅缺 embedding/非法向量/低能量噪声（`rmsDbfs <= -45`）回退时间最近簇，非核心段一律低置信；短于 `400ms`、`rmsDbfs <= -45` 或 `speakerStability < 0.5` 的段不参与聚类核心；400–800ms 短句可进入聚类核心但置信一律 `low`（不再一刀切 800ms）；空白/纯语气词段在有其它有文本候选时不参与聚类核心；疑似混合段可在 UI 用段内文本拆分点（`textOffset`）手工拆给两个说话人。
+- 2026-12-29 混合分离可用且成功时，响应在既有 `segments` 基础上增加可选 `speakerDiarization`（`segments` 可能已按词级时间戳切分为子段，`id` 形如 `seg-1` / `seg-1-p2`）：
+
+```json
+{
+  "sessionId": "…",
+  "segments": [
+    { "id": "seg-1", "startMs": 0, "endMs": 500, "text": "你好" },
+    { "id": "seg-1-p2", "startMs": 500, "endMs": 1200, "text": "世界" }
+  ],
+  "speakerDiarization": {
+    "speakers": [{ "id": "s1" }, { "id": "s2" }],
+    "assignments": [
+      { "segmentId": "seg-1", "speakerId": "s1", "confidence": "high" },
+      { "segmentId": "seg-1-p2", "speakerId": "s2", "confidence": "low" }
+    ]
+  }
+}
+```
+
+- 该字段缺省（未配置混合模型/资产缺失/模型失败/无窗口/未产生分配）时保持旧形状 `{sessionId, segments}`，由前端做既有聚类；前端默认解析两种形状，`speakerDiarization` 存在且覆盖完整时**直接使用后端分配**（`s1→说话人1` 等），覆盖不完整/形状非法按契约失败或回退前端聚类。
+- 响应只含段元数据、文本与（可选）匿名 speaker 分配；不返回音频、不返回内部 `words` 明文。
 - 运行期边界：生产经 nginx `location /stt/`（WS：Origin/auth_request/限流/Bearer）与
   `location /stt/diarization/`（查询：auth_request/Bearer/审计；只读同源 GET 不设 Origin 403，
   独立限流桶，不套 `limit_conn voice_conn 1`，避免 WS 关闭握手期间查询撞 429），不能额外暴露公网端口；
@@ -95,16 +126,25 @@ backends:
   funasr:
     type: funasr-2pass
     options:
-      # 现有 model / offline_model / vad_model / punc_model / hotwords / max_offline_seconds 保持
+      # 现有 model / offline_model / punc_model / hotwords / max_offline_seconds 保持
+      # vad_model: null：离线输入已是 VAD 边界段，内层 fsmn-vad 会二次切分丢上下文；
+      # 标点改由启动层在离线解码后显式调用 ct-punc（FunASR 只在 vad 路径自动挂 punc）。
+      vad_model: null
       spk_model: cam++            # 不填或 null ⇒ 说话人通道关闭（降级未分离）
+      # 2026-12-29 混合分离（可选；缺资产 fail-open 回退 cam++ 聚类）
+      diarization_model: wespeaker
+      diarization_window_ms: 1500
+      diarization_hop_ms: 500
+      diarization_min_turn_ms: 600
 limits:
   max_session_seconds: 10800      # ≥2 小时验收（原默认 3600 / deploy 300 需上调）
   max_sessions: 24
 ```
 
 - `cam++` 模型：`speech_campplus_sv_zh-cn_16k-common`（约 27MB），CPU；`MODELSCOPE_CACHE` 指向本地模型目录；模型文件不进入 git；`deploy/voice/MODELS.md` + `models.sha256.example` 补充来源/许可/路径；`entrypoint.sh` 校验后执行自定义 2pass 启动层；`docker-compose.yaml` 挂载 `2pass` 代码与配置、更新 `STT__LIMITS__MAX_SESSION_SECONDS=10800`。
-- 运行时默认：`hotwords: []`（不再携带演示词，按案件显式配置）；`limits.audio_queue_chunks: 256`（约 10.2s 缓冲，避免 finalize 阻塞期间按上游 64 块默认值丢音频）；finalize 中离线二遍与 cam++ embedding 并行提交到执行器，减少阻塞时长。
-- 无 GPU 依赖；不在单人口述/右栏会话加载 cam++（懒加载）；加载失败只影响说话人分离并降级单人转写。
+- 运行时默认：`hotwords: []`（不再携带演示词，按案件显式配置）；`limits.audio_queue_chunks: 1024`（约 41s 缓冲；2026-12-28 实测 CPU 竞争下 finalize 可到 5-8s，256 块仍会 `audio.dropped`）；finalize 中离线二遍与 cam++ embedding 并行提交到执行器，减少阻塞时长。
+- 混合模型资产（CPU，可选、懒加载）：`models/openhive-diarization/wespeaker/pytorch_model.bin`（WeSpeaker ResNet34，约 26.6MB，CC-BY-4.0）+ `models/openhive-diarization/plda/{xvec_transform.npz,plda.npz}`（约 0.3MB，CC-BY-4.0）；可通过 `OPENHIVE_DIARIZATION_MODEL_DIR` / `OPENHIVE_DIARIZATION_PLDA_DIR` 覆盖目录。任一资产缺失或加载失败 ⇒ 不启用混合分离（回退既有前端聚类），不阻断启动。
+- 无 GPU 依赖；不在单人口述/右栏会话加载 cam++/WeSpeaker（懒加载）；加载失败只影响说话人分离并降级单人转写。
 - `deploy/voice/assert-assets.ts` 增加静态断言：长会话限制≥7200、spk_model 配置、2pass 挂载/入口、cam++ 模型示例路径、既有安全断言保持全过。
 
 ## 6. 失败与降级
@@ -116,3 +156,4 @@ limits:
 | 查询 404/超时/形状非法 | 前端保留原始合成文本，提示「说话人分离不可用/未分离」，不伪造说话人 |
 | 会话过期/超限 | 同查询失败降级；日志只记元数据，不记文本/embedding |
 | 上游离线 ASR 失败 | 沿用现有 `TwoPassStream` fallback（流式 hypothesis）；段记录文本与实际发出 final 一致 |
+| 混合模型资产缺失/加载失败/窗口提取失败/聚类失败 | 不写窗口或 snapshot 跳过混合分离，响应退回旧形状；前端继续使用既有 cam++ 聚类/降级；不影响 ASR final |

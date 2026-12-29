@@ -586,7 +586,7 @@ def test_t004_non_192_embedding_is_omitted_but_segment_kept():
     assert [event.text for event in _finals(events)] == ["47秒"]
     segment = diarization.get_session("sess-wrong-dim")["segments"][0]
     assert segment["text"] == "47秒"
-    assert set(segment) == {"id", "startMs", "endMs", "text"}
+    assert set(segment) == {"id", "startMs", "endMs", "text", "rmsDbfs"}
 
 
 def test_t004_model_load_failure_is_fail_open_and_not_retried():
@@ -610,7 +610,7 @@ def test_t004_model_load_failure_is_fail_open_and_not_retried():
     segments = diarization.get_session("sess-fail-load")["segments"]
     assert [segment["text"] for segment in segments] == ["47秒", "好的"]
     for segment in segments:
-        assert set(segment) == {"id", "startMs", "endMs", "text"}
+        assert set(segment) == {"id", "startMs", "endMs", "text", "rmsDbfs"}
         assert segment["endMs"] > segment["startMs"]
 
 

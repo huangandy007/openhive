@@ -1915,7 +1915,8 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
       "我叫张三。",
     ])
     for (const 请求 of 校对.requests) {
-      expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+      const 键 = Object.keys(请求).sort()
+      expect(键.every((k) => ["contextAfter", "contextBefore", "modelID", "providerID", "text"].includes(k))).toBe(true)
       expect(请求.providerID).toBe(测试模型.providerID)
       expect(请求.modelID).toBe(测试模型.modelID)
     }
@@ -2294,7 +2295,8 @@ describe("[FR-013][FR-015][FR-018][FR-021][FR-024][FR-025] 多模式停止后原
     expect(校对.requests.map((r) => r.text).sort()).toEqual(["失败轮", "抛错轮", "空响应轮", "正常轮"].sort())
     expect(new Set(校对.requests.map((r) => r.text)).size).toBe(4)
     for (const 请求 of 校对.requests) {
-      expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+      const 键 = Object.keys(请求).sort()
+      expect(键.every((k) => ["contextAfter", "contextBefore", "modelID", "providerID", "text"].includes(k))).toBe(true)
     }
 
     const 会话 = 取语音会话(路径)
@@ -4482,7 +4484,8 @@ describe("[FR-021][FR-022][FR-024][FR-025][FR-026][FR-029] T017 长时/生命周
     // 逐轮校对：每次只送单轮文本，绝不把整场文本作为一次请求重跑。
     const 单轮最长 = Math.max(...会话.turns.map((轮) => 轮.text.length))
     for (const 请求 of 校对.requests) {
-      expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+      const 键 = Object.keys(请求).sort()
+      expect(键.every((k) => ["contextAfter", "contextBefore", "modelID", "providerID", "text"].includes(k))).toBe(true)
       expect(请求.text.length).toBeLessThanOrEqual(单轮最长)
       expect(请求.text).not.toBe(整场文本)
     }
@@ -4676,7 +4679,8 @@ describe("[FR-021][FR-022][FR-024][FR-025][FR-026][FR-029] T017 长时/生命周
 
       // 请求体只含文本/结构，不含音频或 embedding 上传。
       for (const 请求 of 多校对.requests) {
-        expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+        const 键 = Object.keys(请求).sort()
+        expect(键.every((k) => ["contextAfter", "contextBefore", "modelID", "providerID", "text"].includes(k))).toBe(true)
         expect(扫描音频痕迹(请求)).toEqual([])
       }
       const 整理请求 = 记录.requests[0]
@@ -5021,7 +5025,8 @@ describe("[FR-009][FR-010][FR-012][FR-013][FR-014][FR-018][FR-024] T019 双人�
       expect(会话.silences).toEqual([{ startMs: 3000, endMs: 15000 }])
       expect(校对.requests.map((请求) => 请求.text)).toEqual(["甲一甲二", "乙一", "乙二"])
       for (const 请求 of 校对.requests) {
-        expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+        const 键 = Object.keys(请求).sort()
+        expect(键.every((k) => ["contextAfter", "contextBefore", "modelID", "providerID", "text"].includes(k))).toBe(true)
       }
       expect(会话.recordStatus).toBe(undefined)
       expect(会话.record).toBe(undefined)
@@ -6029,5 +6034,306 @@ describe("[FR-011][FR-012][FR-021][FR-025] 长会话整理分批", () => {
     expect(完成.recordStatus).toBe("idle")
     expect(完成.record).toBe(undefined)
     expect(完成.turns[0]?.correctedText).toBe("改后")
+  })
+})
+
+
+describe("[FR-014] 单段轮次按 textOffset 段内拆分", () => {
+  function 单段会话(): VoiceSessionDraft {
+    const text = "甲一。甲二"
+    return 造混合轮次会话({
+      segments: [
+        { id: "seg1", startMs: 0, endMs: 4000, text },
+        { id: "seg2", startMs: 14000, endMs: 16000, text: "乙一" },
+      ],
+      speakers: [
+        { id: "s1", label: "说话人1", role: "investigator", roleLabel: "侦查员甲", confidence: "high" },
+        { id: "s2", label: "说话人2", role: "suspect", roleLabel: "犯罪嫌疑人", confidence: "high" },
+      ],
+      turns: [
+        {
+          id: "t1",
+          speakerId: "s1",
+          startMs: 0,
+          endMs: 4000,
+          text,
+          correctedText: "甲一。甲二校对",
+          proofreadStatus: "done",
+          confidence: "low",
+        },
+        {
+          id: "t2",
+          speakerId: "s2",
+          startMs: 14000,
+          endMs: 16000,
+          text: "乙一",
+          correctedText: "乙一校对",
+          proofreadStatus: "done",
+          confidence: "high",
+        },
+      ],
+      silences: [{ startMs: 4000, endMs: 14000 }],
+    })
+  }
+
+  test("段内拆分：更新 segments 为两段、右半归新说话人、时间按字符比例估算、受影响轮次重置校对、整理稿过期", () => {
+    const 初始 = 单段会话()
+    const env = 建整理环境({ session: 初始 })
+    const 结果 = env.controller.splitSpeaker("t1", { textOffset: 3, label: "对话方" })
+    expect(结果.ok).toBe(true)
+    const 拆分后 = env.controller.session()!
+    expect(拆分后.segments).toHaveLength(3)
+    const [左, 右, 尾] = 拆分后.segments
+    expect(左).toMatchObject({ id: "seg1", startMs: 0, endMs: 2400, text: "甲一。" })
+    expect(右).toMatchObject({ endMs: 4000, text: "甲二" })
+    expect(右!.id).not.toBe("seg1")
+    expect(右!.startMs).toBe(左!.endMs)
+    expect(尾).toMatchObject({ id: "seg2", startMs: 14000, endMs: 16000, text: "乙一" })
+    expect(拆分后.speakers.map((人) => [人.id, 人.label])).toEqual([
+      ["s1", "说话人1"],
+      ["s2", "说话人2"],
+      ["s3", "对话方"],
+    ])
+    expect(
+      拆分后.turns.map((轮次) => [轮次.speakerId, 轮次.startMs, 轮次.endMs, 轮次.text, 轮次.confidence]),
+    ).toEqual([
+      ["s1", 0, 2400, "甲一。", "low"],
+      ["s3", 2400, 4000, "甲二", "low"],
+      ["s2", 14000, 16000, "乙一", "high"],
+    ])
+    expect(拆分后.turns[0]?.correctedText).toBe(undefined)
+    expect(拆分后.turns[1]?.correctedText).toBe(undefined)
+    expect(拆分后.turns[2]?.correctedText).toBe("乙一校对")
+    expect(拆分后.recordStatus).toBe("idle")
+    expect(拆分后.record).toBe(undefined)
+    expect(拆分后.roleMappingConfirmed).toBe(false)
+  })
+
+  test("textOffset 非法/越界/与其它选项冲突时拒绝且会话不变", () => {
+    const 初始 = 单段会话()
+    const env = 建整理环境({ session: 初始 })
+    const 非法们: Array<Parameters<typeof env.controller.splitSpeaker>[1]> = [
+      { textOffset: 0 },
+      { textOffset: 5 },
+      { textOffset: 6 },
+      { textOffset: 1.5 },
+      { textOffset: 3, fromMs: 2000 },
+      { textOffset: 3, segmentIds: ["seg1"] },
+    ]
+    for (const 选项 of 非法们) {
+      const 结果 = env.controller.splitSpeaker("t1", 选项)
+      expect(结果.ok).toBe(false)
+      expect(env.controller.session()).toEqual(初始)
+    }
+  })
+})
+
+
+describe("[FR-012][FR-025] 对话逐轮校对传入相邻轮次上下文", () => {
+  test("每轮校对携带前后相邻轮次原文（首轮无前文、末轮无后文），不改变只送单轮文本与并发/落定", async () => {
+    const 分离 = 建返回分离接口((id) => ({
+      kind: "ok",
+      sessionId: id,
+      segments: 造交替段(["第一问", "第二答", "第三问"]),
+    }))
+    const 校对 = 建自动校对接口((text) => ({ kind: "ok", text: `${text}校`, corrected: true }))
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    env.voice.final("实时文本")
+    await 自然收尾(env)
+
+    expect(校对.requests).toHaveLength(3)
+    const 第一 = 校对.requests.find((r) => r.text === "第一问")!
+    const 第二 = 校对.requests.find((r) => r.text === "第二答")!
+    const 第三 = 校对.requests.find((r) => r.text === "第三问")!
+    expect(第一.contextBefore).toBeUndefined()
+    expect(第一.contextAfter).toBe("第二答")
+    expect(第二.contextBefore).toBe("第一问")
+    expect(第二.contextAfter).toBe("第三问")
+    expect(第三.contextBefore).toBe("第二答")
+    expect(第三.contextAfter).toBeUndefined()
+    const 会话 = 取语音会话(路径)
+    expect(会话?.turns.map((t) => [t.text, t.correctedText, t.proofreadStatus])).toEqual([
+      ["第一问", "第一问校", "done"],
+      ["第二答", "第二答校", "done"],
+      ["第三问", "第三问校", "done"],
+    ])
+  })
+
+  test("相邻轮次过长时上下文截断到有界长度（前文取尾部、后文取头部）", async () => {
+    const 长 = "前".repeat(500)
+    const 分离 = 建返回分离接口((id) => ({
+      kind: "ok",
+      sessionId: id,
+      segments: 造交替段([长, "短答", "后".repeat(500)]),
+    }))
+    const 校对 = 建自动校对接口((text) => ({ kind: "ok", text, corrected: false }))
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对.api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    env.voice.final("实时文本")
+    await 自然收尾(env)
+    const 短 = 校对.requests.find((r) => r.text === "短答")!
+    expect(短.contextBefore?.length).toBeLessThanOrEqual(300)
+    expect(短.contextAfter?.length).toBeLessThanOrEqual(300)
+    expect(短.contextBefore?.endsWith("前")).toBe(true)
+    expect(短.contextAfter?.startsWith("后")).toBe(true)
+  })
+})
+
+
+describe("[FR-012][FR-015] 校对清空纯语气词轮次", () => {
+  test("校对返回空文本且 corrected=true：标 done、correctedText 为空、不标 failed；插入原始层跳过空轮", async () => {
+    const 分离 = 建返回分离接口((id) => ({
+      kind: "ok",
+      sessionId: id,
+      segments: [
+        { id: "seg-1", startMs: 0, endMs: 1000, text: "嗯，啊啊啊啊啊。", embedding: 特征甲 },
+        { id: "seg-2", startMs: 15000, endMs: 16000, text: "请问什么事？", embedding: 特征乙 },
+        { id: "seg-3", startMs: 17000, endMs: 18000, text: "好的，马上到。", embedding: 特征甲 },
+      ],
+    }))
+    const 校对Api: ProofreadApi = {
+      async proofread(input) {
+        if (input.text === "嗯，啊啊啊啊啊。") return { kind: "ok", text: "", corrected: true }
+        return { kind: "ok", text: input.text, corrected: false }
+      },
+    }
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: 分离.api,
+      proofreadApi: 校对Api,
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+      applyInsert: () => true,
+    })
+    开始录音(env)
+    env.voice.final("实时文本")
+    await 自然收尾(env)
+
+    const 会话 = 取语音会话(路径)!
+    expect(会话.rawStatus).toBe("ready")
+    expect(
+      会话.turns.map((t) => ({ text: t.text, correctedText: t.correctedText, proofreadStatus: t.proofreadStatus })),
+    ).toEqual([
+      { text: "嗯，啊啊啊啊啊。", correctedText: "", proofreadStatus: "done" },
+      { text: "请问什么事？", correctedText: "请问什么事？", proofreadStatus: "done" },
+      { text: "好的，马上到。", correctedText: "好的，马上到。", proofreadStatus: "done" },
+    ])
+    const 插入 = env.controller.insertLayer("raw")
+    expect(插入).toEqual({ ok: true })
+    expect(env.inserted).toHaveLength(1)
+    expect(env.inserted[0]).not.toContain("啊啊")
+    expect(env.inserted[0]).toContain("好的，马上到。")
+  })
+})
+
+describe("[FR-013] 后端混合说话人分配优先于前端聚类", () => {
+  test("[FR-009][FR-013] speakerDiarization 存在时跳过前端聚类，按后端分配构建轮次并传递 low 置信", async () => {
+    const 拆分后段们: VoiceSegmentRecord[] = [
+      { id: "seg-1", startMs: 0, endMs: 500, text: "你好" },
+      { id: "seg-1-p2", startMs: 500, endMs: 1000, text: "世界" },
+    ]
+    let 聚类调用 = 0
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: {
+        async session(id: string) {
+          return {
+            kind: "ok" as const,
+            sessionId: id,
+            segments: 拆分后段们,
+            speakerDiarization: {
+              speakers: [{ id: "s1" }, { id: "s2" }],
+              assignments: [
+                { segmentId: "seg-1", speakerId: "s1", confidence: "high" as const },
+                { segmentId: "seg-1-p2", speakerId: "s2", confidence: "low" as const },
+              ],
+            },
+          }
+        },
+      },
+      cluster: () => {
+        聚类调用++
+        throw new Error("后端已给分配，不应再走前端聚类")
+      },
+      proofreadApi: {
+        async proofread(input) {
+          return { kind: "ok" as const, text: input.text, corrected: false }
+        },
+      },
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    env.voice.final("你好世界")
+    await 自然收尾(env)
+
+    const 会话 = env.controller.session()
+    expect(会话?.rawStatus).toBe("ready")
+    expect(聚类调用).toBe(0)
+    expect(会话?.speakers.map((s) => [s.id, s.label, s.confidence])).toEqual([
+      ["s1", "说话人1", "high"],
+      ["s2", "说话人2", "low"],
+    ])
+    expect(会话?.turns.map((t) => [t.text, t.speakerId, t.confidence])).toEqual([
+      ["你好", "s1", "high"],
+      ["世界", "s2", "low"],
+    ])
+    expect(会话?.segments.map((s) => s.id)).toEqual(["seg-1", "seg-1-p2"])
+  })
+
+  test("[FR-013] 后端分配覆盖不完整（防御性）时回退前端聚类", async () => {
+    const 段们: VoiceSegmentRecord[] = [
+      { id: "seg-1", startMs: 0, endMs: 1000, text: "甲", embedding: [1, 0, 0, 0] },
+      { id: "seg-2", startMs: 1000, endMs: 2000, text: "乙", embedding: [0, 1, 0, 0] },
+    ]
+    let 聚类调用 = 0
+    const env = 建环境({
+      mode: "dialogue",
+      diarizationApi: {
+        async session(id: string) {
+          return {
+            kind: "ok" as const,
+            sessionId: id,
+            segments: 段们,
+            // 故意漏掉 seg-2 的分配（类型上强制绕过）
+            speakerDiarization: {
+              speakers: [{ id: "s1" }],
+              assignments: [
+                { segmentId: "seg-1", speakerId: "s1", confidence: "high" as const },
+              ],
+            } as never,
+          }
+        },
+      },
+      cluster: (segs, preset) => {
+        聚类调用++
+        return 聚类说话人(segs, preset)
+      },
+      proofreadApi: {
+        async proofread(input) {
+          return { kind: "ok" as const, text: input.text, corrected: false }
+        },
+      },
+      currentModel: () => 测试模型,
+      onSessionChange: () => {},
+    })
+    开始录音(env)
+    env.voice.final("甲乙")
+    await 自然收尾(env)
+    expect(聚类调用).toBe(1)
+    expect(env.controller.session()?.turns.length).toBeGreaterThan(0)
   })
 })

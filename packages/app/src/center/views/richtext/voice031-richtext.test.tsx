@@ -1127,13 +1127,29 @@ describe("[FR-001] T018 模式选择出现范围守卫（预览/非目标编辑�
     断言无模式选择(身份关闭.宿主, "身份未开放")
   })
 
-  test("[FR-001] .md/.txt 编辑态展开面板显示三模式选择且默认单人口述，位于文档语音面板内", async () => {
+  test("[FR-001] .md/.txt 编辑态收起即可先选模式；展开面板仍显示三模式选择且默认单人口述", async () => {
     await loadLocaleDict("zh")
     for (const 路径 of ["/p/T018-模式.md", "/p/T018-模式.txt"]) {
       清空草稿()
       清空全部语音草稿()
       const 视图 = 挂可编辑文档({ 路径 })
       await 视图.进入编辑()
+
+      // 收起态（未展开面板）即可先看到三模式选择。
+      expect(有槽(视图.宿主, "document-voice-panel"), 路径).toBe(false)
+      const 收起模式组 = 查元素(视图.宿主, "[data-slot='document-voice-mode-select']")
+      const 收起按钮们 = [...收起模式组.querySelectorAll<HTMLButtonElement>("[data-mode]")]
+      expect(收起按钮们.map((钮) => 钮.getAttribute("data-mode"))).toEqual([
+        "dictation",
+        "dialogue",
+        "interrogation",
+      ])
+      expect(收起按钮们.map((钮) => 钮.textContent)).toEqual(["单人口述", "双人对话", "多人审讯"])
+      expect(查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='dictation']").getAttribute("aria-pressed")).toBe("true")
+      expect(查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='dialogue']").getAttribute("aria-pressed")).toBe("false")
+      expect(查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='interrogation']").getAttribute("aria-pressed")).toBe("false")
+      expect(取语音模式(路径)).toBe("dictation")
+
       设语音草稿文本(路径, "草稿")
       await 歇两拍()
       await 展开语音面板(视图.宿主)
@@ -1152,11 +1168,6 @@ describe("[FR-001] T018 模式选择出现范围守卫（预览/非目标编辑�
         中文词典["voice.mode.dialogue"],
         中文词典["voice.mode.interrogation"],
       ])
-      expect(按钮们.map((钮) => 钮.textContent)).toEqual(["单人口述", "双人对话", "多人审讯"])
-      expect(查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='dictation']").getAttribute("aria-pressed")).toBe("true")
-      expect(查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='dialogue']").getAttribute("aria-pressed")).toBe("false")
-      expect(查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='interrogation']").getAttribute("aria-pressed")).toBe("false")
-      expect(取语音模式(路径)).toBe("dictation")
       expect(有槽(视图.宿主, "document-voice-text")).toBe(true)
       断言无031会话槽(视图.宿主, `${路径} 单人口述默认`)
       视图.卸载()
@@ -1177,9 +1188,14 @@ describe("[FR-002][FR-004][FR-029][FR-030] T018 文档单人口述回归与控�
     })
     await 视图.进入编辑()
 
-    // 收起态：030 入口在，无模式选择（模式选择只在展开面板内）。
+    // 收起态：030 入口与模式选择同现（默认单人口述），用户可先选模式再点入口开始录音。
     expect(有槽(视图.宿主, "document-voice-entry")).toBe(true)
-    断言无模式选择(视图.宿主, "收起态")
+    expect(有槽(视图.宿主, "document-voice-mode-select")).toBe(true)
+    expect(
+      查按钮(视图.宿主, "[data-slot='document-voice-mode-select'] [data-mode='dictation']").getAttribute(
+        "aria-pressed",
+      ),
+    ).toBe("true")
 
     // 无草稿点入口：展开面板并开始单人口述（真实控制器 → 真实建连路径）。
     await 展开语音面板(视图.宿主)

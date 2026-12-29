@@ -455,46 +455,49 @@ const 面板会话夹具: VoiceSessionDraft = {
 }
 
 describe("[FR-001] 文档语音模式选择与默认值", () => {
-  test("[FR-001][FR-013][FR-014] 面板展开出现三模式选择：单人口述/双人对话/多人审讯，默认单人口述，仅位于文档语音面板内", async () => {
+  test("[FR-001][FR-013][FR-014] 编辑态收起与展开均出现三模式选择：单人口述/双人对话/多人审讯，默认单人口述", async () => {
     await 准备中文()
     const env = 建真环境()
     const { 宿主 } = 挂面板(env)
 
-    // 收起态（只有入口）不出现模式选择。
-    expect(有槽(宿主, "document-voice-mode-select")).toBe(false)
-    expect(宿主.querySelectorAll("[data-mode]").length).toBe(0)
+    // 收起态即可先选模式（数据入口旁直接展示三模式选择）。
+    expect(有槽(宿主, "document-voice-panel")).toBe(false)
+    const 收起模式组 = 取槽(宿主, "document-voice-mode-select")
+    expect(收起模式组.getAttribute("role")).toBe("group")
+    expect(收起模式组.getAttribute("aria-label")).toBe(中文词典["voice.mode.label"])
+    const 收起按钮们 = [...收起模式组.querySelectorAll<HTMLButtonElement>("[data-mode]")]
+    expect(收起按钮们.map((钮) => 钮.getAttribute("data-mode"))).toEqual([
+      "dictation",
+      "dialogue",
+      "interrogation",
+    ])
+    expect(收起按钮们.map((钮) => 钮.textContent)).toEqual([
+      中文词典["voice.mode.dictation"],
+      中文词典["voice.mode.dialogue"],
+      中文词典["voice.mode.interrogation"],
+    ])
+    expect(收起按钮们.map((钮) => 钮.textContent)).toEqual(["单人口述", "双人对话", "多人审讯"])
+    for (const 钮 of 收起按钮们) {
+      expect(钮.tagName).toBe("BUTTON")
+      expect(钮.type).toBe("button")
+    }
+    expect(取模式按钮(宿主, "dictation").getAttribute("aria-pressed")).toBe("true")
+    expect(取模式按钮(宿主, "dialogue").getAttribute("aria-pressed")).toBe("false")
+    expect(取模式按钮(宿主, "interrogation").getAttribute("aria-pressed")).toBe("false")
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(env.controller.mode()).toBe("dictation")
 
     await 展开面板(宿主, env)
 
     const 面板 = 取槽(宿主, "document-voice-panel")
     const 模式组 = 取槽(宿主, "document-voice-mode-select")
     expect(面板.contains(模式组)).toBe(true)
-    expect(模式组.getAttribute("role")).toBe("group")
-    expect(模式组.getAttribute("aria-label")).toBe(中文词典["voice.mode.label"])
-
-    const 按钮们 = [...模式组.querySelectorAll<HTMLButtonElement>("[data-mode]")]
-    expect(按钮们.map((钮) => 钮.getAttribute("data-mode"))).toEqual([
+    expect([...模式组.querySelectorAll<HTMLButtonElement>("[data-mode]")].map((钮) => 钮.getAttribute("data-mode"))).toEqual([
       "dictation",
       "dialogue",
       "interrogation",
     ])
-    expect(按钮们.map((钮) => 钮.textContent)).toEqual([
-      中文词典["voice.mode.dictation"],
-      中文词典["voice.mode.dialogue"],
-      中文词典["voice.mode.interrogation"],
-    ])
-    expect(按钮们.map((钮) => 钮.textContent)).toEqual(["单人口述", "双人对话", "多人审讯"])
-    for (const 钮 of 按钮们) {
-      expect(钮.tagName).toBe("BUTTON")
-      expect(钮.type).toBe("button")
-    }
-
-    // 默认单人口述：仅 dictation aria-pressed=true。
     expect(取模式按钮(宿主, "dictation").getAttribute("aria-pressed")).toBe("true")
-    expect(取模式按钮(宿主, "dialogue").getAttribute("aria-pressed")).toBe("false")
-    expect(取模式按钮(宿主, "interrogation").getAttribute("aria-pressed")).toBe("false")
-    expect(取语音模式(路径)).toBe("dictation")
-    expect(env.controller.mode()).toBe("dictation")
   })
 
   test("[FR-002] 右栏语音按钮不出现模式选择/模式入口（右栏维持 025 单人口述）", async () => {
@@ -513,6 +516,57 @@ describe("[FR-001] 文档语音模式选择与默认值", () => {
       expect(文案.includes(中文词典[键])).toBe(false)
     }
     expect(切换).toBe(0)
+  })
+})
+
+describe("[FR-001][FR-003] 编辑态收起即可先选模式再点语音输入开始录音", () => {
+  test("[FR-001][FR-003] 收起态先选双人对话不自动起录；再点语音输入才以对话模式开始录音", async () => {
+    await 准备中文()
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+
+    expect(有槽(宿主, "document-voice-panel")).toBe(false)
+    expect(取模式按钮(宿主, "dictation").getAttribute("aria-pressed")).toBe("true")
+
+    点(取模式按钮(宿主, "dialogue"))
+    await 歇两拍()
+
+    // 仅切换模式，不开始录音、不展开面板。
+    expect(取语音模式(路径)).toBe("dialogue")
+    expect(env.controller.mode()).toBe("dialogue")
+    expect(env.controller.state().phase).toBe("idle")
+    expect(有槽(宿主, "document-voice-panel")).toBe(false)
+    expect(取模式按钮(宿主, "dialogue").getAttribute("aria-pressed")).toBe("true")
+    expect(取模式按钮(宿主, "dictation").getAttribute("aria-pressed")).toBe("false")
+
+    取按钮(宿主, "document-voice-entry").click()
+    await 歇两拍()
+
+    expect(env.controller.state().phase).toBe("requesting_permission")
+    expect(env.controller.mode()).toBe("dialogue")
+    const 会话ID = env.controller.sessionId()
+    expect(typeof 会话ID === "string" && 会话ID !== "").toBe(true)
+    expect(env.voice()?.deps.diarizationSessionId?.()).toBe(会话ID)
+    env.controller.cancelRecording()
+    await 歇两拍()
+  })
+
+  test("[FR-003] 收起态有未插入草稿：切换模式被拒并显示提示，草稿与模式不变", async () => {
+    await 准备中文()
+    设语音草稿文本(路径, "已识别草稿")
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+
+    expect(有槽(宿主, "document-voice-panel")).toBe(false)
+    点(取模式按钮(宿主, "interrogation"))
+    await 歇两拍()
+
+    expect(取语音模式(路径)).toBe("dictation")
+    expect(取语音草稿(路径)?.text).toBe("已识别草稿")
+    expect(有槽(宿主, "document-voice-panel")).toBe(false)
+    expect(取槽(宿主, "document-voice-mode-hint").textContent).toBe(
+      中文词典["voice.document.modeSwitchBlocked"],
+    )
   })
 })
 
@@ -1176,7 +1230,8 @@ describe("[FR-021][FR-022][FR-024][FR-026] T017 长时/生命周期/隐私与降
       expect(分离calls).toEqual([会话ID!])
       expect(校对请求).toHaveLength(2)
       for (const 请求 of 校对请求) {
-        expect(Object.keys(请求).sort()).toEqual(["modelID", "providerID", "text"])
+        const 键 = Object.keys(请求).sort()
+        expect(键.every((k) => ["contextAfter", "contextBefore", "modelID", "providerID", "text"].includes(k))).toBe(true)
       }
       const 会话 = 取语音会话(路径)!
       expect(会话.mode).toBe("dialogue")

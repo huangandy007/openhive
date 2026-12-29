@@ -247,7 +247,12 @@ if (sttYaml) {
 // ─────────────── 2b. 2pass 启动层与 cam++ / 长会话配置（031） ───────────────
 const TWOPASS_DIR = "deploy/voice/stt/2pass"
 const twopassLaunch = read(`${TWOPASS_DIR}/stt_2pass.py`)
-for (const rel of [`${TWOPASS_DIR}/diarization.py`, `${TWOPASS_DIR}/zh_numbers.py`]) read(rel)
+for (const rel of [
+  `${TWOPASS_DIR}/diarization.py`,
+  `${TWOPASS_DIR}/zh_numbers.py`,
+  `${TWOPASS_DIR}/speaker_diarization.py`,
+  `${TWOPASS_DIR}/wespeaker_model.py`,
+]) read(rel)
 if (twopassLaunch) {
   expect(
     /DiarizationMiddleware/.test(twopassLaunch),
@@ -268,6 +273,11 @@ if (twopassYaml) {
     values.get("backends.funasr.options.spk_model") === "cam++",
     TWOPASS_YAML,
     "[FR-013] backends.funasr.options.spk_model = cam++（说话人 embedding）",
+  )
+  expect(
+    values.get("backends.funasr.options.diarization_model") === "wespeaker",
+    TWOPASS_YAML,
+    "[FR-013] backends.funasr.options.diarization_model = wespeaker（混合分离，缺资产 fail-open）",
   )
   const limit = Number(values.get("limits.max_session_seconds") ?? NaN)
   expect(

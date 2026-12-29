@@ -27,6 +27,13 @@ def test_legacy_number_normalization():
     assert zh_numbers.to_arabic("") == ""
     # Idiomatic uses must stay untouched.
     assert zh_numbers.to_arabic("十分感谢，一起去吧") == "十分感谢，一起去吧"
+    # Ordinal/demonstrative 一个 is not a quantity: keep Chinese.
+    assert zh_numbers.to_arabic("上一个守北门的") == "上一个守北门的"
+    assert zh_numbers.to_arabic("这里便是我下一个落脚点吗？") == "这里便是我下一个落脚点吗？"
+    assert zh_numbers.to_arabic("第一个和另一个") == "第一个和另一个"
+    assert zh_numbers.to_arabic("每一个") == "每一个"
+    # Actual counting 一个 still converts as before.
+    assert zh_numbers.to_arabic("一个民房起火") == "1个民房起火"
 
 
 def test_legacy_config_loads():
@@ -37,7 +44,7 @@ def test_legacy_config_loads():
     assert options["model"] == "paraformer-zh-streaming"
     assert options["chunk_size"] == [0, 10, 5]
     assert options["offline_model"] == "paraformer-zh"
-    assert options["vad_model"] == "fsmn-vad"
+    assert options["vad_model"] is None
     assert options["punc_model"] == "ct-punc"
     assert options["max_offline_seconds"] == 120.0
     assert options["hotwords"] == []

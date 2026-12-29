@@ -26,13 +26,18 @@ def test_t004_config_declares_spk_model_and_long_session_limit():
     assert backend.type == "funasr-2pass"
     options = backend.options
     assert options["spk_model"] == "cam++"
+    # Hybrid WeSpeaker+PLDA/VBx diarization (fail-open to legacy cam++ path).
+    assert options["diarization_model"] == "wespeaker"
+    assert options["diarization_window_ms"] == 1500
+    assert options["diarization_hop_ms"] == 500
+    assert options["diarization_min_turn_ms"] == 600
 
     # Existing streaming/offline options must be preserved unchanged.
     assert options["model"] == "paraformer-zh-streaming"
     assert options["pool_workers"] == 4
     assert options["chunk_size"] == [0, 10, 5]
     assert options["offline_model"] == "paraformer-zh"
-    assert options["vad_model"] == "fsmn-vad"
+    assert options["vad_model"] is None
     assert options["punc_model"] == "ct-punc"
     assert options["max_offline_seconds"] == 120.0
     # No demo hotwords ship by default; case-specific terms are configured explicitly.
@@ -46,7 +51,7 @@ def test_t004_config_declares_spk_model_and_long_session_limit():
     assert settings.limits.max_session_seconds >= 7200
     # Runtime queue must absorb finalize stalls (offline pass + cam++ embedding)
     # without shedding audio at the upstream 64-chunk (2.56s) default.
-    assert settings.limits.audio_queue_chunks == 256
+    assert settings.limits.audio_queue_chunks == 1024
 
     # Existing VAD/endpointing behavior stays at the tuned baseline.
     assert settings.vad.threshold_dbfs == -40.0
@@ -74,3 +79,55 @@ def test_t004_config_options_construct_backend_lazily(monkeypatch):
     assert embedder.enabled is True
     # Constructing the backend must not load cam++ (or any real model).
     assert loader_calls == []
+
+
+def test_resolve_diarization_paths_requires_both_assets_and_backend_fails_open(tmp_path, monkeypatch):
+    import diarization
+
+    monkeypatch.delenv("MODELSCOPE_CACHE", raising=False)
+    monkeypatch.delenv("OPENHIVE_DIARIZATION_MODEL_DIR", raising=False)
+    monkeypatch.delenv("OPENHIVE_DIARIZATION_PLDA_DIR", raising=False)
+
+    model_dir = tmp_path / "wespeaker"
+    model_dir.mkdir()
+    (model_dir / "pytorch_model.bin").write_bytes(b"weights")
+    plda_dir = tmp_path / "plda"
+    plda_dir.mkdir()
+    (plda_dir / "xvec_transform.npz").write_bytes(b"x")
+    (plda_dir / "plda.npz").write_bytes(b"p")
+
+    assert stt_2pass.resolve_diarization_paths("wespeaker", str(model_dir), str(plda_dir)) == (
+        str(model_dir),
+        str(plda_dir),
+    )
+    assert stt_2pass.resolve_diarization_paths("wespeaker", str(tmp_path / "missing"), str(plda_dir)) == (
+        None,
+        None,
+    )
+    assert stt_2pass.resolve_diarization_paths("wespeaker", str(model_dir), str(tmp_path / "missing")) == (
+        None,
+        None,
+    )
+    assert stt_2pass.resolve_diarization_paths(None, str(model_dir), str(plda_dir)) == (None, None)
+
+    try:
+        backend = stt_2pass.TwoPassBackend(
+            spk_model=None,
+            diarization_model="wespeaker",
+            diarization_model_dir=str(model_dir),
+            diarization_plda_dir=str(plda_dir),
+        )
+        assert backend._speaker_diarizer is not None
+        assert backend._speaker_diarizer.enabled is True
+        # Lazy: constructing the backend must not load the real WeSpeaker model.
+        assert backend._speaker_diarizer._engine is None
+        # Missing assets => hybrid disabled, legacy path still constructible.
+        legacy = stt_2pass.TwoPassBackend(
+            spk_model=None,
+            diarization_model="wespeaker",
+            diarization_model_dir=str(tmp_path / "missing"),
+            diarization_plda_dir=str(plda_dir),
+        )
+        assert legacy._speaker_diarizer is None
+    finally:
+        diarization.set_speaker_diarizer(None)

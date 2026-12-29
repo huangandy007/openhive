@@ -138,6 +138,12 @@ def to_arabic(text: str) -> str:
             ("起案", "起事故", "起纠纷", "起警情", "起火灾", "起交通", "起刑事", "起治安")
         ):
             return span
+        # "上一个/下一个/第一个/另一个/每一个" are ordinals/demonstratives,
+        # not counted quantities: keep Chinese 一.
+        if span == "一" and rest.startswith("个"):
+            before = text[m.start() - 1] if m.start() > 0 else ""
+            if before and before in "上下第另每某这那同单逐":
+                return span
         # "点" is both a decimal separator (三点五) and a clock marker
         # (十点三十). Magnitudes or a following 分/刻/钟/整 mean a time.
         if "点" in span:

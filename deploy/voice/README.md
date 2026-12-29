@@ -54,6 +54,11 @@
   显式覆盖），仅在本地目录不存在时回退到型号名 `cam++`（可能触发 ModelScope 解析）；本地目录存在时
   离线只读缓存下不依赖网络/缓存写入。来源/许可/路径见 [`MODELS.md`](./MODELS.md)；目标机容器内启动、
   离线只读缓存下 cam++ 实机加载与 `/stt/diarization/` 经 nginx 查询仍记「未跑（目标机）」。
+- **混合说话人分离（2026-12-29，可选 fail-open）**：`2pass.yaml` 默认 `diarization_model: wespeaker`；
+  启动层在每个 VAD 段上提取 WeSpeaker 滑窗 embedding（1500ms/500ms），查询时用 PLDA + VBx 聚类并
+  结合 ASR token timestamp 按说话人切分文本，响应增加可选 `speakerDiarization`（前端优先消费，缺字段/失败
+  回退既有 cam++ 聚类）。模型资产放在 `models/openhive-diarization/{wespeaker,plda}/`（来源/许可/路径见
+  [`MODELS.md`](./MODELS.md)）；资产缺失或加载失败只禁用混合分离，不阻断启动/转写。
 - 长会话与说话人分离的真实验收（2 小时连续录音 CPU 长时、真实样本归属）只能在目标机执行，
   按 `docs/superpowers/specs/031-voice-speaker-segmentation/quickstart.md §4` 记录；本机记「未跑（目标机）」。
 - **nginx 说话人分离查询入口（031）**：`voice.conf.template` 在 `/stt/` 之前新增

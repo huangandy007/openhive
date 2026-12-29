@@ -16,17 +16,21 @@
 
 新增语义槽位（实现可补充 details，但必须稳定可测）：
 
-- `document-voice-mode-select`（或一组 `data-mode` 按钮）：仅在 `DocumentVoice` 展开态/入口区出现，选项值与文案：`dictation`「单人口述」、`dialogue`「双人对话」、`interrogation`「多人审讯」；默认 `dictation`。
+- `document-voice-mode-select`（或一组 `data-mode` 按钮）：仅在 `DocumentVoice` 收起态入口区与展开面板出现（收起态即可先选模式，再点入口按所选模式开始录音），选项值与文案：`dictation`「单人口述」、`dialogue`「双人对话」、`interrogation`「多人审讯」；默认 `dictation`。
   - 右栏不得出现该槽位/该组按钮。
 - `document-voice-session-status`：停止后的阶段/进度（分离说话人 / 校对 / 整理）；复用既有状态条样式与无障碍属性；单人口述原有校对条保留。
 - `document-voice-recording-hint`（031 评审 I6）：多模式存在未插入草稿/会话时点话筒或程序化开始新录音被拒后的提示（`voice.document.newRecordingBlocked`）；草稿插入/清空或成功开始录音后消失。
-- `document-voice-raw-view`：原始转写层（说话人轮次、时间、角色/标签、可编辑文本、沉默缺口、低置信提示、来源高亮）。
-- `document-voice-record-view`：整理层（对话纪要/审讯问答块/fallback 块）。`recordStatus="failed"` 但后端仍返回合法 `fallback` 块（全部块被拒）时保留块与拒绝原因：默认视图仍可停在原始层并显示失败提示，用户可切到整理层查看每个 fallback 块的 `reasons` 与来源；`document-voice-insert-record` 仍禁用、无编辑/备注入口。
+- `document-voice-raw-view`：原始转写层（说话人轮次、时间、角色/标签、可编辑文本、沉默缺口、低置信提示、来源高亮）；列表容器为带最大高度（`max-h-[40vh]`）的垂直滚动区（`overflow-y-auto`），长对话可上下滚动浏览。
+  - 2026-12-29（混合分离接入）：`/stt/diarization/sessions` 返回 `speakerDiarization` 且覆盖返回的全部段时，控制器直接采用后端分配（跳过前端 `聚类说话人`；低置信说话人/轮次沿用后端 confidence）；字段缺省/不完整时回退既有前端聚类。
+  - 2026-12-28：低能量/过短/疑似混合段不参与聚类核心，按时间最近归簇并标低置信；单段或混合轮次可在 `voice-speaker-split-point` 选择段边界或段内标点切分点（value `text:<charOffset>`），提交时分别传 `fromMs` 或 `textOffset`。
+  - 2026-12-29：文本为空/仅标点/仅语气词（且存在其它有文本候选）的段不参与聚类核心；校对后整轮仅剩语气词的轮次允许 `correctedText=""` 且 `proofreadStatus=done`，原始层插入跳过空轮。
+  - 2026-12-29（pyannote 借鉴）：聚类前会话均值中心化；400–800ms 短句可入聚类核心但低置信（<400ms 不入核心仍按中心化余弦归属）；有有效 embedding 的非核心段按质心相似度归属，不再按时间最近。
+- `document-voice-record-view`：整理层（对话纪要/审讯问答块/fallback 块）；与原始层同样为带最大高度（`max-h-[40vh]`）的垂直滚动区（`overflow-y-auto`）。`recordStatus="failed"` 但后端仍返回合法 `fallback` 块（全部块被拒）时保留块与拒绝原因：默认视图仍可停在原始层并显示失败提示，用户可切到整理层查看每个 fallback 块的 `reasons` 与来源；`document-voice-insert-record` 仍禁用、无编辑/备注入口。
 - `document-voice-role-mapping`：审讯手动角色映射区域（说话人1/2/3 → 角色输入/选择；未确认前不能生成问答整理）。
   - 自定义角色（`choice=custom`）额外显示 `voice-role-mapping-custom-role`（语义角色：`investigator`「侦查员」/`suspect`「犯罪嫌疑人」/`other`「其他」；不按文本推断，未显式选择前不可提交）。
   - `document-voice-role-mapping-needs-roles`：已填满全部说话人但缺少侦查员或犯罪嫌疑人时显示，确认按钮同时禁用（控制器 `applyRoleMapping` 同样拒绝）。
 - `document-voice-speaker-actions`：说话人改名、合并/拆分操作入口。
-  - 选中轮次含多段语音时显示 `voice-speaker-split-point`（`""`=整个轮次；其余选项为第二段及之后语音段起点时间 + 文本摘要），提交流程传 `fromMs`；单段轮次不显示并保留整轮拆分。
+  - `voice-speaker-split-point` 候选：多段轮次的第二段及之后语音段起点（value 为时间，提交传 `fromMs`），以及轮次原文中「。！？；，、!?;,」后的段内字符偏移（value `text:<offset>`，提交传 `textOffset`）；`""`=整轮拆分。单段轮次无标点时仍不显示拆分点。
 - `document-voice-insert-raw` / `document-voice-insert-record`（或等价选择）：审讯/对话两个插入出口；单人口述保持原 `document-voice-insert`。
 - 整理层编辑（`recordStatus=ready`）：`voice-record-edit`（`data-block-index`）→ `voice-record-edit-question` / `voice-record-edit-answer` / `voice-record-edit-confirmations`（qa）或 `voice-record-edit-text`（dialogue/note）→ `voice-record-edit-save` / `voice-record-edit-cancel` / `voice-record-edit-error`；`fallback` 块只读保留 `reasons`。
 - 整理层手动备注（`recordStatus=ready`）：`document-voice-add-note` 展开 `voice-record-note-input` + `voice-record-note-save` / `voice-record-note-cancel` / `voice-record-note-error`；生成 `note` 块 `sourceTurnIds: []`，无来源时不渲染 `voice-record-sources`。

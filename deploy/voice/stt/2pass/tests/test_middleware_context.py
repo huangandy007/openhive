@@ -594,3 +594,36 @@ def test_t004_ws_timeline_resets_when_handler_raises():
             diarization.diarization_timeline_var.reset(token)
 
     asyncio.run(scenario())
+
+
+def test_http_get_session_forwards_speakers_query_param():
+    class Recorder:
+        def __init__(self) -> None:
+            self.num_speakers: list[int | None] = []
+
+        def diarize_windows(self, windows, total_ms, *, num_speakers=None):
+            self.num_speakers.append(num_speakers)
+            return [{"start_ms": 0.0, "end_ms": 1000.0, "speaker_index": 0}]
+
+    registry = DiarizationSessionRegistry()
+    recorder = Recorder()
+    registry.set_diarizer(recorder)
+    registry.append_segment("sess-1", start_ms=0, end_ms=1000, text="你好")
+    registry.append_windows("sess-1", [{"startMs": 0, "endMs": 1000, "embedding": [1.0, 0.0]}])
+    app = DiarizationMiddleware(RecordingHTTPApp(), registry=registry)
+
+    async def scenario():
+        status, _, body = await _run_http(
+            app, "GET", "/diarization/sessions/sess-1", query_string=b"speakers=2"
+        )
+        status2, _, _ = await _run_http(
+            app, "GET", "/diarization/sessions/sess-1", query_string=b"speakers=bad"
+        )
+        return status, body, status2
+
+    status, body, status2 = asyncio.run(scenario())
+    assert status == 200
+    payload = json.loads(body)
+    assert payload["speakerDiarization"]["speakers"] == [{"id": "s1"}]
+    assert status2 == 200
+    assert recorder.num_speakers == [2, None]

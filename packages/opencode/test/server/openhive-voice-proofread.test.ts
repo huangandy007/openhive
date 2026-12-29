@@ -5,6 +5,7 @@ import {
   applyEdits,
   parseEdits,
   proofread,
+  清理语气词,
   整理专名词表,
   type Edit,
 } from "../../src/server/openhive/voice-proofread"
@@ -282,5 +283,33 @@ describe("数字 1 后接量词：确定性兜底为汉字一", () => {
       call: async () => '{"edits":[{"old":"1步","new":"一步"}]}',
     })
     expect(结果).toEqual({ text: "更进一步。", corrected: true })
+  })
+})
+
+
+describe("清理语气词（2026-12-29 真实转写残留）", () => {
+  test("删除独立/连续重复语气词并清理标点，不改实义内容与金额类词", () => {
+    expect(清理语气词("呃，沙市沙市1个民房起火。")).toBe("沙市沙市1个民房起火。")
+    expect(清理语气词("嗯，原那个杂物啊，原因暂时还搞不清。")).toBe("原那个杂物，原因暂时还搞不清。")
+    expect(清理语气词("哦，好的好的，啊啊啊啊啊。")).toBe("好的好的。")
+    expect(清理语气词("啊哎哎。")).toBe("")
+    expect(清理语气词("哪里又发生了火灾啊？")).toBe("哪里又发生了火灾？")
+    expect(清理语气词("金额是一百元。")).toBe("金额是一百元。")
+    expect(清理语气词("名额有限，额，先到先得。")).toBe("名额有限，先到先得。")
+    expect(清理语气词("交警啊、消防啊呃，他们都到场了。")).toBe("交警、消防，他们都到场了。")
+    expect(清理语气词("没有语气词的一句话。")).toBe("没有语气词的一句话。")
+  })
+
+  test("proofread 落地模型 edits 后再做确定性语气词清理；全语气词句子返回空文本并标 corrected", async () => {
+    const 带语气 = await proofread({
+      text: "呃，沙市沙市1个民房起火。",
+      call: async () => '{"edits":[{"old":"1个","new":"一个"}]}',
+    })
+    expect(带语气).toEqual({ text: "沙市沙市一个民房起火。", corrected: true })
+    const 空句 = await proofread({
+      text: "嗯，啊啊啊啊啊。",
+      call: async () => '{"edits":[]}',
+    })
+    expect(空句).toEqual({ text: "", corrected: true })
   })
 })

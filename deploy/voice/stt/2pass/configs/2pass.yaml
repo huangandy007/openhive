@@ -29,12 +29,21 @@ backends:
       chunk_size: [0, 10, 5]
       # offline second pass (final, with punctuation)
       offline_model: paraformer-zh
-      vad_model: fsmn-vad
+      # Offline input is already a VAD-bounded utterance; an inner fsmn-vad
+      # split it again and degraded homophone accuracy (2026-12-28 probe).
+      vad_model: null
       punc_model: ct-punc
       max_offline_seconds: 120.0
       # Speaker embedding model for diarization (CPU, lazy-loaded only when a
       # WS session carries `diarizationSession`). Leave unset/null to disable.
       spk_model: cam++
+      # Hybrid speaker diarization (WeSpeaker + PLDA/VBx; CPU, lazy-loaded).
+      # Missing local assets fail open to the legacy cam++ clustering path.
+      # Asset layout: MODELSCOPE_CACHE/openhive-diarization/{wespeaker,plda}/
+      diarization_model: wespeaker
+      diarization_window_ms: 1500
+      diarization_hop_ms: 500
+      diarization_min_turn_ms: 600
       # Optional bias terms for SeACo-Paraformer (`paraformer-zh`): names,
       # places, case jargon. One term per item, no spaces inside a term.
       # Empty by default (no demo terms): configure case-specific terms
@@ -47,7 +56,7 @@ models:
 limits:
   # 3h session ceiling: covers the 2h acceptance recording (upstream default 3600).
   max_session_seconds: 10800
-  # Finalize (offline re-decode + cam++ embedding) blocks the session feeder
-  # for ~1-2s; the upstream 64-chunk default (2.56s at 40ms/frame) sheds audio
-  # during continuous short-utterance speech. 256 chunks = ~10.2s headroom.
-  audio_queue_chunks: 256
+  # Finalize (offline re-decode + cam++ embedding) blocks the session feeder;
+  # under CPU contention offline finalize was measured at 5-8s. 1024 chunks at
+  # 40ms/client chunk = ~41s headroom so live speech is not shed as audio.dropped.
+  audio_queue_chunks: 1024

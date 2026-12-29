@@ -17,6 +17,10 @@ export interface VoiceSegmentRecord {
   readonly text: string
   /** 仅双人/审讯模式由 STT 启动层返回；192 维 cam++ embedding；不持久化。 */
   readonly embedding?: readonly number[]
+  /** STT 段 PCM 的 RMS 电平（dBFS）：低能量噪声段不参与聚类，只低置信归属。 */
+  readonly rmsDbfs?: number
+  /** 长段内 3 个子窗 embedding 的最小两两余弦；低于阈值视为疑似多人/重叠段。 */
+  readonly speakerStability?: number
 }
 
 export type SpeakerRole = "investigator" | "suspect" | "other"

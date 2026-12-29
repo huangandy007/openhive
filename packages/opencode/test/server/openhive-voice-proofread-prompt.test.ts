@@ -118,3 +118,14 @@ describe("系统提示：纠错执行要求（2026-12-28 真实转写漏改）",
     expect(系统提示.indexOf("逐词检查")).toBeLessThan(系统提示.indexOf("一、断句与标点"))
   })
 })
+
+
+describe("系统提示：语气词与重复清理（2026-12-29 用户反馈）", () => {
+  test("必须删除独立语气词与连续重复语气词，并精简重复口癖", () => {
+    expect(系统提示).toContain("语气词")
+    expect(系统提示).toContain("嗯、呃、额、哦、噢、喔、唉、哎、诶、啊、呀")
+    expect(系统提示).toContain("连续重复语气词")
+    expect(系统提示).toContain("啊啊啊啊啊")
+    expect(系统提示).toContain("好的好的")
+  })
+})

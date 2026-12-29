@@ -1084,6 +1084,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       const 基线 = 有整理结果(当前) ? 标记整理过期(当前) : 当前
       const 会话: VoiceSessionDraft = {
         ...基线,
+        segments: 结果.segments,
         speakers: 结果.speakers,
         turns: 结果.turns,
         silences: 结果.silences,
@@ -1106,6 +1107,7 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       const 基线 = 有整理结果(当前) ? 标记整理过期(当前) : 当前
       const 会话: VoiceSessionDraft = {
         ...基线,
+        segments: 结果.segments,
         speakers: 结果.speakers,
         turns: 结果.turns,
         silences: 结果.silences,
@@ -1529,7 +1531,9 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
   }
 
   /**
-   * 031 T013：单个轮次的原文校对。只发送 turn.text（说话人/时间/角色/轮次边界留在客户端）；
+   * 031 T013：单个轮次的原文校对。只发送 turn.text 作为待校对文本
+   *（说话人/时间/角色/轮次边界留在客户端）；2026-12-28 起附带相邻轮次原文作为
+   * contextBefore/contextAfter（各截断到 300 字）以保留问答上下文。
    * 长轮次复用 `拆分校对分段` 按段并发、按原文顺序拼回；任一段失败/空响应则整轮 failed。
    * 每次 await 后检查会话令牌，过期返回 stale 由调用方丢弃；不自动重试。
    */
@@ -1537,11 +1541,25 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     文本: string,
     模型: VoiceModelRef,
     仍有效: () => boolean,
+    上下文?: { readonly contextBefore?: string; readonly contextAfter?: string },
   ): Promise<轮次校对结果> {
     if (文本.length <= 全文校对字数上限) {
-      const 结果 = await 校对一段文本(文本, 模型)
+      const 请求上下文 =
+        上下文 === undefined ||
+        ((上下文.contextBefore ?? "").trim() === "" && (上下文.contextAfter ?? "").trim() === "")
+          ? undefined
+          : {
+              contextBefore: 上下文.contextBefore ?? "",
+              contextAfter: 上下文.contextAfter ?? "",
+            }
+      const 结果 = await 校对一段文本(文本, 模型, 请求上下文)
       if (!仍有效()) return { kind: "stale" }
-      if (结果.kind === "failed" || 结果.text.trim() === "") return { kind: "failed" }
+      if (结果.kind === "failed") return { kind: "failed" }
+      if (结果.text === "") {
+        // 整轮只有语气词/重复词：校对清理后可合法变为空文本；仅有 corrected=true 才认。
+        return 结果.corrected ? { kind: "ok", text: "" } : { kind: "failed" }
+      }
+      if (结果.text.trim() === "") return { kind: "failed" }
       return { kind: "ok", text: 结果.corrected && 结果.text !== 文本 ? 结果.text : 文本 }
     }
     const 分段们 = 拆分校对分段(文本)
@@ -1560,7 +1578,21 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
         const 序号 = 下一个++
         if (序号 >= 分段们.length) return
         const 段 = 分段们[序号]
-        const 结果 = await 校对一段文本(段.source, 模型, 段)
+        const 段上下文 = {
+          contextBefore:
+            段.contextBefore.trim() !== ""
+              ? 段.contextBefore
+              : 序号 === 0
+                ? (上下文?.contextBefore ?? "")
+                : "",
+          contextAfter:
+            段.contextAfter.trim() !== ""
+              ? 段.contextAfter
+              : 序号 === 分段们.length - 1
+                ? (上下文?.contextAfter ?? "")
+                : "",
+        }
+        const 结果 = await 校对一段文本(段.source, 模型, 段上下文)
         if (!仍有效()) {
           陈旧 = true
           return
@@ -1586,6 +1618,14 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
     }
     拼回 += 文本.slice(游标)
     return { kind: "ok", text: 拼回 }
+  }
+
+  /** 相邻轮次上下文截断：前文取尾部、后文取头部，有界 ≤300 字。 */
+  function 取轮次上下文(文本: string | undefined, 方向: "before" | "after"): string | undefined {
+    if (文本 === undefined || 文本 === "") return undefined
+    const 上限 = 300
+    if (文本.length <= 上限) return 文本
+    return 方向 === "before" ? 文本.slice(-上限) : 文本.slice(0, 上限)
   }
 
   /**
@@ -1617,9 +1657,10 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       提交阶段(失败会话草稿(mode, 会话分离失败提示))
       return
     }
+    const preset = 解析预设人数(mode, deps.configuredSpeakers)
     let 分离结果: DiarizationOutcome
     try {
-      分离结果 = await 分离接口.session(task.sessionId)
+      分离结果 = await 分离接口.session(task.sessionId, { speakers: preset.count })
     } catch {
       分离结果 = { kind: "failed" }
     }
@@ -1639,13 +1680,56 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       text: typeof 段.text === "string" ? 段.text : "",
     }))
 
-    const preset = 解析预设人数(mode, deps.configuredSpeakers)
     const 聚类 = deps.cluster ?? 聚类说话人
     let 聚类结果: SpeakerClusterResult | undefined
-    try {
-      聚类结果 = 聚类(段们, preset.count)
-    } catch {
-      聚类结果 = undefined
+    const 后端分离 = 分离结果.speakerDiarization
+    if (后端分离 !== undefined) {
+      const 说话人id集 = new Set(后端分离.speakers.map((说话人) => 说话人.id))
+      const 段id集 = new Set(段们.map((段) => 段.id))
+      const 分配段id集 = new Set(后端分离.assignments.map((分配) => 分配.segmentId))
+      const 覆盖完整 =
+        后端分离.assignments.length === 段们.length &&
+        分配段id集.size === 后端分离.assignments.length &&
+        后端分离.assignments.every(
+          (分配) => 段id集.has(分配.segmentId) && 说话人id集.has(分配.speakerId),
+        )
+      if (覆盖完整) {
+        const 低置信说话人 = new Set(
+          后端分离.assignments
+            .filter((分配) => 分配.confidence === "low")
+            .map((分配) => 分配.speakerId),
+        )
+        const speakers: SpeakerLabel[] = 后端分离.speakers.map((说话人, 索引) => {
+          const 匹配 = /^s(\d+)$/.exec(说话人.id)
+          const 编号 = 匹配 ? Number(匹配[1]) : 索引 + 1
+          return {
+            id: 说话人.id,
+            label: `说话人${编号}`,
+            confidence: 低置信说话人.has(说话人.id) ? "low" : "high",
+          }
+        })
+        const assignments = 后端分离.assignments.map((分配) => ({
+          segmentId: 分配.segmentId,
+          speakerId: 分配.speakerId,
+          confidence: 分配.confidence,
+        }))
+        聚类结果 = {
+          status: "clustered",
+          presetSpeakers: preset.count,
+          presetFallback: preset.fallback,
+          speakerCount: speakers.length,
+          speakers,
+          assignments,
+          ...(preset.notice === undefined ? {} : { notice: preset.notice }),
+        }
+      }
+    }
+    if (聚类结果 === undefined) {
+      try {
+        聚类结果 = 聚类(段们, preset.count)
+      } catch {
+        聚类结果 = undefined
+      }
     }
     if (聚类结果 === undefined) {
       提交阶段(失败会话草稿(mode, 会话聚类失败提示, 段们))
@@ -1710,7 +1794,13 @@ export function 创建文档语音控制器(deps: 文档语音控制器依赖): 
       } else if (模型 === undefined) {
         新轮次 = { ...轮次, proofreadStatus: "failed" }
       } else {
-        const 结果 = await 校对轮次文本(轮次.text, 模型, 有效)
+        const 前文 = 取轮次上下文(当前轮次[序号 - 1]?.text, "before")
+        const 后文 = 取轮次上下文(当前轮次[序号 + 1]?.text, "after")
+        const 上下文 = {
+          ...(前文 === undefined ? {} : { contextBefore: 前文 }),
+          ...(后文 === undefined ? {} : { contextAfter: 后文 }),
+        }
+        const 结果 = await 校对轮次文本(轮次.text, 模型, 有效, 上下文)
         if (结果.kind === "stale" || !有效()) {
           陈旧 = true
           return

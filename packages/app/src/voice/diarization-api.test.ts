@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, test } from "bun:test"
-import { createDiarizationApi } from "./diarization-api"
+import { createDiarizationApi, type SpeakerDiarization } from "./diarization-api"
 import type { ProofreadFetch } from "./proofread-api"
 
 function 替身(应答: (call: { input: string; init?: RequestInit }) => Response | Promise<Response>): {
@@ -161,6 +161,31 @@ describe("说话人分离会话查询客户端", () => {
     expect(信号?.aborted).toBe(false)
   })
 
+  test("[FR-024] 可选质量字段 rmsDbfs / speakerStability 原样解析；非法数值整体 failed", async () => {
+    const 带质量 = {
+      ...段1,
+      rmsDbfs: -22.5,
+      speakerStability: 0.31,
+    }
+    const { send } = 替身(() => json({ sessionId: "sess-1", segments: [带质量, 段2] }))
+    expect(await createDiarizationApi(send).session("sess-1")).toEqual({
+      kind: "ok",
+      sessionId: "sess-1",
+      segments: [带质量, 段2],
+    })
+    const 坏质量们: unknown[] = [
+      { ...段1, rmsDbfs: "x" },
+      { ...段1, rmsDbfs: null },
+      { ...段1, rmsDbfs: Number.NaN },
+      { ...段1, speakerStability: "0.5" },
+      { ...段1, speakerStability: Number.POSITIVE_INFINITY },
+    ]
+    for (const 坏 of 坏质量们) {
+      const { send: sendBad } = 替身(() => json({ sessionId: "sess-1", segments: [坏] }))
+      expect(await createDiarizationApi(sendBad).session("sess-1")).toEqual({ kind: "failed" })
+    }
+  })
+
   test("[FR-024] 空/空白 sessionId ⇒ failed 且不发请求", async () => {
     const { send, calls } = 替身(() => json({ sessionId: "x", segments: [] }))
     const api = createDiarizationApi(send)
@@ -168,5 +193,117 @@ describe("说话人分离会话查询客户端", () => {
     expect(await api.session("")).toEqual({ kind: "failed" })
     expect(await api.session("   ")).toEqual({ kind: "failed" })
     expect(calls.length).toBe(0)
+  })
+})
+
+describe("后端混合说话人分离字段（speakerDiarization）与 speakers 查询参数", () => {
+  const 后端分配: SpeakerDiarization = {
+    speakers: [{ id: "s1" }, { id: "s2" }],
+    assignments: [
+      { segmentId: "seg-1", speakerId: "s1", confidence: "high" },
+      { segmentId: "seg-2", speakerId: "s2", confidence: "low" },
+    ],
+  }
+
+  test("[FR-013] 200 带合法 speakerDiarization ⇒ ok 原样带出分配；带 speakers 参数拼查询串", async () => {
+    const { send, calls } = 替身(() =>
+      json({ sessionId: "sess-1", segments: [段1, 段2], speakerDiarization: 后端分配 }),
+    )
+    const api = createDiarizationApi(send)
+    const 结果 = await api.session("sess-1", { speakers: 2 })
+    expect(calls[0]?.input).toBe("/stt/diarization/sessions/sess-1?speakers=2")
+    expect(结果).toEqual({
+      kind: "ok",
+      sessionId: "sess-1",
+      segments: [段1, 段2],
+      speakerDiarization: 后端分配,
+    })
+  })
+
+  test("[FR-013] 无 speakerDiarization 保持旧形状（不带可选字段）；非法 speakers 选项不发查询参数", async () => {
+    const { send, calls } = 替身(() => json({ sessionId: "sess-1", segments: [] }))
+    const api = createDiarizationApi(send)
+    expect(await api.session("sess-1")).toEqual({ kind: "ok", sessionId: "sess-1", segments: [] })
+    expect(calls[0]?.input).toBe("/stt/diarization/sessions/sess-1")
+    await api.session("sess-1", { speakers: 0 })
+    await api.session("sess-1", { speakers: Number.NaN })
+    expect(calls[1]?.input).toBe("/stt/diarization/sessions/sess-1")
+    expect(calls[2]?.input).toBe("/stt/diarization/sessions/sess-1")
+  })
+
+  test("[FR-024][FR-025] speakerDiarization 形状非法或覆盖不完整 ⇒ failed", async () => {
+    const 坏们: unknown[] = [
+      { sessionId: "sess-1", segments: [段1, 段2], speakerDiarization: null },
+      { sessionId: "sess-1", segments: [段1, 段2], speakerDiarization: {} },
+      {
+        sessionId: "sess-1",
+        segments: [段1, 段2],
+        speakerDiarization: { speakers: [{ id: "" }], assignments: [] },
+      },
+      {
+        sessionId: "sess-1",
+        segments: [段1, 段2],
+        speakerDiarization: {
+          speakers: [{ id: "s1" }, { id: "s1" }],
+          assignments: 后端分配.assignments,
+        },
+      },
+      {
+        sessionId: "sess-1",
+        segments: [段1, 段2],
+        speakerDiarization: {
+          speakers: [{ id: "s1" }],
+          assignments: [
+            { segmentId: "seg-1", speakerId: "s1", confidence: "high" },
+            { segmentId: "seg-2", speakerId: "s2", confidence: "high" },
+          ],
+        },
+      },
+      {
+        sessionId: "sess-1",
+        segments: [段1, 段2],
+        speakerDiarization: {
+          speakers: [{ id: "s1" }, { id: "s2" }],
+          assignments: [{ segmentId: "seg-1", speakerId: "s1", confidence: "high" }],
+        },
+      },
+      {
+        sessionId: "sess-1",
+        segments: [段1, 段2],
+        speakerDiarization: {
+          speakers: [{ id: "s1" }, { id: "s2" }],
+          assignments: [
+            { segmentId: "seg-1", speakerId: "s1", confidence: "high" },
+            { segmentId: "seg-1", speakerId: "s2", confidence: "high" },
+          ],
+        },
+      },
+      {
+        sessionId: "sess-1",
+        segments: [段1, 段2],
+        speakerDiarization: {
+          speakers: [{ id: "s1" }, { id: "s2" }],
+          assignments: [
+            { segmentId: "seg-1", speakerId: "s1", confidence: "medium" },
+            { segmentId: "seg-2", speakerId: "s2", confidence: "high" },
+          ],
+        },
+      },
+      {
+        sessionId: "sess-1",
+        segments: [段1, 段2],
+        speakerDiarization: {
+          speakers: [{ id: "s1" }, { id: "s2" }],
+          assignments: [
+            { segmentId: "seg-1", speakerId: "s1", confidence: "high" },
+            { segmentId: "seg-404", speakerId: "s2", confidence: "high" },
+          ],
+        },
+      },
+    ]
+    for (const 坏 of 坏们) {
+      const { send } = 替身(() => json(坏))
+      expect(await createDiarizationApi(send).session("sess-1")).toEqual({ kind: "failed" })
+    }
   })
 })

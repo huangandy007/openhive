@@ -46,8 +46,9 @@ import {
  *
  * ## 结构
  *
- * - 收起态：`document-voice-entry` 入口（无草稿「🎤 语音输入」；有草稿「语音草稿待插入 · N 字」）。
- *   无草稿点击 = 展开 + 开始录音；有草稿点击 = 只展开（不自动录音）。
+ * - 收起态：`document-voice-entry` 入口（无草稿「🎤 语音输入」；有草稿「语音草稿待插入 · N 字」）
+ *   与 `document-voice-mode-select` 三模式选择同处展示，用户可先选模式再点入口；
+ *   无草稿点击入口 = 展开 + 按当前所选模式开始录音；有草稿点击入口 = 只展开（不自动录音）。
  * - 展开态：`document-voice-panel`，自上而下 状态槽（预览条 / 校对条互斥）、语音文本框、
  *   操作栏（话筒、A-/A+、清空、插入；全部原生 button + `onMouseDown preventDefault`，单行
  *   `flex-nowrap` + 横向滚动）。校对状态条文案取 T006 i18n key（单一来源，T012）。
@@ -504,27 +505,76 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
     return undefined
   }
 
+  /** 031 三模式选择（收起态入口区与展开面板共用；仅文档编辑态 DocumentVoice 内使用）。 */
+  const 模式选择区 = () => (
+    <div
+      data-slot="document-voice-mode-select"
+      role="group"
+      aria-label={language.t("voice.mode.label")}
+      class="flex flex-nowrap items-center gap-1 overflow-x-auto"
+    >
+      <For each={语音模式项}>
+        {(项) => (
+          <button
+            type="button"
+            data-mode={项.mode}
+            aria-pressed={当前模式() === 项.mode}
+            disabled={采集忙碌()}
+            onMouseDown={(事件) => 事件.preventDefault()}
+            onClick={() => 点模式(项.mode)}
+            class={`${动作钮类} ${
+              当前模式() === 项.mode
+                ? "bg-v2-overlay-simple-overlay-hover text-v2-text-text-base"
+                : ""
+            }`}
+          >
+            {language.t(项.文案键)}
+          </button>
+        )}
+      </For>
+    </div>
+  )
+
+  const 模式提示区 = () => (
+    <Show when={模式提示文案()}>
+      {(文案) => (
+        <span
+          data-slot="document-voice-mode-hint"
+          role="status"
+          aria-live="polite"
+          class="text-[12px] text-v2-state-fg-danger"
+        >
+          {文案()}
+        </span>
+      )}
+    </Show>
+  )
+
   return (
     <>
       <Show when={!展开()}>
-        <div class="flex items-center gap-2 py-2">
-          <button
-            type="button"
-            data-slot="document-voice-entry"
-            aria-label={入口文案()}
-            title={占用() ? 占用提示() : undefined}
-            aria-describedby={占用() ? 入口提示id : undefined}
-            disabled={占用()}
-            onClick={点入口}
-            class={钮类}
-          >
-            {入口文案()}
-          </button>
-          <Show when={占用()}>
-            <span id={入口提示id} data-slot="voice-capture-busy" class="text-[12px] text-v2-state-fg-danger">
-              {占用提示()}
-            </span>
-          </Show>
+        <div class="flex flex-col gap-1 py-2">
+          <div class="flex flex-wrap items-center gap-2">
+            {模式选择区()}
+            <button
+              type="button"
+              data-slot="document-voice-entry"
+              aria-label={入口文案()}
+              title={占用() ? 占用提示() : undefined}
+              aria-describedby={占用() ? 入口提示id : undefined}
+              disabled={占用()}
+              onClick={点入口}
+              class={钮类}
+            >
+              {入口文案()}
+            </button>
+            <Show when={占用()}>
+              <span id={入口提示id} data-slot="voice-capture-busy" class="text-[12px] text-v2-state-fg-danger">
+                {占用提示()}
+              </span>
+            </Show>
+          </div>
+          {模式提示区()}
         </div>
       </Show>
 
@@ -534,44 +584,8 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
           class="flex w-full flex-col gap-2 rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-2"
         >
           {/* 031 模式选择：仅文档编辑态语音面板；录音忙碌阶段禁用并提示先停止。 */}
-          <div
-            data-slot="document-voice-mode-select"
-            role="group"
-            aria-label={language.t("voice.mode.label")}
-            class="flex flex-nowrap items-center gap-1 overflow-x-auto"
-          >
-            <For each={语音模式项}>
-              {(项) => (
-                <button
-                  type="button"
-                  data-mode={项.mode}
-                  aria-pressed={当前模式() === 项.mode}
-                  disabled={采集忙碌()}
-                  onMouseDown={(事件) => 事件.preventDefault()}
-                  onClick={() => 点模式(项.mode)}
-                  class={`${动作钮类} ${
-                    当前模式() === 项.mode
-                      ? "bg-v2-overlay-simple-overlay-hover text-v2-text-text-base"
-                      : ""
-                  }`}
-                >
-                  {language.t(项.文案键)}
-                </button>
-              )}
-            </For>
-          </div>
-          <Show when={模式提示文案()}>
-            {(文案) => (
-              <span
-                data-slot="document-voice-mode-hint"
-                role="status"
-                aria-live="polite"
-                class="text-[12px] text-v2-state-fg-danger"
-              >
-                {文案()}
-              </span>
-            )}
-          </Show>
+          {模式选择区()}
+          {模式提示区()}
           <Show when={录音提示() === "draft_pending"}>
             <span
               data-slot="document-voice-recording-hint"

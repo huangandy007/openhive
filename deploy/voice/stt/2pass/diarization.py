@@ -47,8 +47,14 @@ logger = structlog.get_logger(__name__)
 
 MAX_DIARIZATION_SESSIONS = 64
 MAX_SEGMENTS_PER_SESSION = 20_000
+MAX_WINDOWS_PER_SESSION = 20_000
 DIARIZATION_TTL_MS = 30 * 60 * 1000
 MAX_SESSION_ID_LENGTH = 256
+
+# Per-connection rolling PCM tail used only for short-utterance offline
+# re-decoding context (metadata stays in memory; never persisted/logged).
+AUDIO_CONTEXT_TAIL_SECONDS = 4.0
+AUDIO_CONTEXT_MAX_BYTES = int(AUDIO_CONTEXT_TAIL_SECONDS * 16_000) * 2
 
 SESSION_QUERY_PARAM = "diarizationSession"
 SESSION_ROUTE_PREFIX = "/diarization/sessions"
@@ -58,12 +64,19 @@ __all__ = [
     "MAX_DIARIZATION_SESSIONS",
     "MAX_SEGMENTS_PER_SESSION",
     "MAX_SESSION_ID_LENGTH",
+    "AUDIO_CONTEXT_TAIL_SECONDS",
+    "AUDIO_CONTEXT_MAX_BYTES",
+    "SessionAudioContext",
+    "audio_context_var",
+    "get_audio_context",
+    "set_audio_context",
     "SESSION_QUERY_PARAM",
     "SESSION_ROUTE_PREFIX",
     "DiarizationMiddleware",
     "DiarizationSessionRegistry",
     "SessionTimeline",
     "append_segment",
+    "append_windows",
     "cleanup_expired",
     "delete_session",
     "diarization_session_var",
@@ -73,8 +86,10 @@ __all__ = [
     "get_session",
     "normalize_session_id",
     "parse_diarization_session_id",
+    "parse_diarization_speakers",
     "session_registry",
     "set_diarization_session_id",
+    "set_speaker_diarizer",
     "set_diarization_timeline",
 ]
 
@@ -163,6 +178,52 @@ def _is_finite_number(value: Any) -> bool:
         return False
 
 
+class SessionAudioContext:
+    """Bounded rolling PCM tail for the current WebSocket connection.
+
+    Used to give short VAD utterances the preceding utterance audio as
+    offline-decode context. Keeps only a small in-memory tail (default 4 s);
+    no audio is persisted or logged.
+    """
+
+    def __init__(self, max_seconds: float = AUDIO_CONTEXT_TAIL_SECONDS) -> None:
+        self._max_seconds = float(max_seconds)
+        self._max_bytes = int(max_seconds * 16_000) * 2
+        self._buffer = bytearray()
+        self._lock = threading.Lock()
+
+    @property
+    def max_seconds(self) -> float:
+        return self._max_seconds
+
+    def snapshot(self) -> bytes:
+        with self._lock:
+            return bytes(self._buffer)
+
+    def append(self, pcm: bytes) -> None:
+        if not pcm:
+            return
+        with self._lock:
+            self._buffer.extend(pcm)
+            if len(self._buffer) > self._max_bytes:
+                del self._buffer[: len(self._buffer) - self._max_bytes]
+
+
+audio_context_var: ContextVar[SessionAudioContext | None] = ContextVar(
+    "diarization_audio_context", default=None
+)
+
+
+def get_audio_context() -> SessionAudioContext | None:
+    """Return the current WebSocket connection's rolling audio context."""
+    return audio_context_var.get()
+
+
+def set_audio_context(context: SessionAudioContext | None) -> Token:
+    """Set the current connection audio context (paired with var.reset)."""
+    return audio_context_var.set(context)
+
+
 class SessionTimeline:
     """Per-WS-connection monotonic session-global timeline (in memory).
 
@@ -242,6 +303,32 @@ diarization_timeline_var: ContextVar[SessionTimeline | None] = ContextVar(
 )
 
 
+def parse_diarization_speakers(query_string: bytes | str | None) -> int | None:
+    """Parse optional ``speakers`` query param (1..8) for snapshot clustering."""
+    if not query_string:
+        return None
+    try:
+        raw_query = (
+            query_string.decode("utf-8", "strict")
+            if isinstance(query_string, (bytes, bytearray))
+            else query_string
+        )
+        pairs = parse_qsl(raw_query, keep_blank_values=True)
+    except Exception:
+        return None
+    for key, value in pairs:
+        if key != "speakers":
+            continue
+        try:
+            parsed = int(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+        if 1 <= parsed <= 8:
+            return parsed
+        return None
+    return None
+
+
 def get_diarization_timeline() -> SessionTimeline | None:
     """Return the current WebSocket connection's timeline, if any."""
     return diarization_timeline_var.get()
@@ -265,9 +352,62 @@ def _clean_embedding(embedding: Any) -> list[float] | None:
     return cleaned
 
 
+def _clean_words(words: Any) -> list[dict[str, Any]] | None:
+    """Validate optional word/char time spans (fail-open: invalid -> None)."""
+    if words is None or isinstance(words, (str, bytes, bytearray)):
+        return None
+    try:
+        items = list(words)
+    except TypeError:
+        return None
+    cleaned: list[dict[str, Any]] = []
+    for word in items:
+        if not isinstance(word, dict):
+            continue
+        try:
+            char_start = int(word["charStart"])
+            char_end = int(word["charEnd"])
+            start_ms = float(word["startMs"])
+            end_ms = float(word["endMs"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if char_start < 0 or char_end <= char_start:
+            continue
+        if not (math.isfinite(start_ms) and math.isfinite(end_ms)) or end_ms < start_ms:
+            continue
+        cleaned.append(
+            {
+                "charStart": char_start,
+                "charEnd": char_end,
+                "startMs": start_ms,
+                "endMs": end_ms,
+            }
+        )
+    return cleaned or None
+
+
+def _clean_window(window: Any) -> dict[str, Any] | None:
+    if not isinstance(window, dict):
+        return None
+    try:
+        start_ms = float(window["startMs"])
+        end_ms = float(window["endMs"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(start_ms) and math.isfinite(end_ms)):
+        return None
+    if start_ms < 0 or end_ms <= start_ms:
+        return None
+    embedding = _clean_embedding(window.get("embedding"))
+    if embedding is None:
+        return None
+    return {"startMs": start_ms, "endMs": end_ms, "embedding": embedding}
+
+
 @dataclass
 class _SessionState:
     segments: deque[dict[str, Any]]
+    windows: deque[dict[str, Any]]
     next_segment_index: int = 1
     last_access_ms: int = 0
 
@@ -282,6 +422,7 @@ class DiarizationSessionRegistry:
         max_segments_per_session: int = MAX_SEGMENTS_PER_SESSION,
         ttl_ms: int = DIARIZATION_TTL_MS,
         clock: Callable[[], int] | None = None,
+        diarizer: Any = None,
     ) -> None:
         if max_sessions < 1:
             raise ValueError("max_sessions must be >= 1")
@@ -294,7 +435,13 @@ class DiarizationSessionRegistry:
         self._ttl_ms = ttl_ms
         self._clock = clock or _default_clock_ms
         self._sessions: OrderedDict[str, _SessionState] = OrderedDict()
+        self._diarizer = diarizer
         self._lock = threading.Lock()
+
+    def set_diarizer(self, diarizer: Any) -> None:
+        """Set/replace the hybrid diarizer used by snapshots (None disables)."""
+        with self._lock:
+            self._diarizer = diarizer
 
     @property
     def max_sessions(self) -> int:
@@ -330,6 +477,9 @@ class DiarizationSessionRegistry:
         end_ms: int | float,
         text: str = "",
         embedding: Iterable[float] | None = None,
+        rms_dbfs: int | float | None = None,
+        speaker_stability: int | float | None = None,
+        words: Any = None,
     ) -> dict[str, Any] | None:
         """Append one segment record; return a copy, or None if rejected.
 
@@ -351,6 +501,7 @@ class DiarizationSessionRegistry:
             logger.warning("diarization.segment_rejected", reason="invalid_text")
             return None
         cleaned_embedding = _clean_embedding(embedding)
+        cleaned_words = _clean_words(words)
 
         now_ms = self._clock()
         expired_count = 0
@@ -366,6 +517,7 @@ class DiarizationSessionRegistry:
                     evicted_for_capacity = True
                 state = _SessionState(
                     segments=deque(maxlen=self._max_segments_per_session),
+                    windows=deque(maxlen=MAX_WINDOWS_PER_SESSION),
                     last_access_ms=now_ms,
                 )
                 self._sessions[normalized_id] = state
@@ -381,6 +533,12 @@ class DiarizationSessionRegistry:
             }
             if cleaned_embedding is not None:
                 segment["embedding"] = cleaned_embedding
+            if _is_finite_number(rms_dbfs):
+                segment["rmsDbfs"] = float(rms_dbfs)
+            if _is_finite_number(speaker_stability):
+                segment["speakerStability"] = float(speaker_stability)
+            if cleaned_words is not None:
+                segment["words"] = cleaned_words
             truncated = len(state.segments) >= self._max_segments_per_session
             state.next_segment_index += 1
             state.segments.append(segment)
@@ -410,11 +568,41 @@ class DiarizationSessionRegistry:
             )
         return stored
 
-    def snapshot(self, session_id: str) -> dict[str, Any] | None:
-        """Return ``{sessionId, segments}`` or None when absent/expired.
+    def append_windows(self, session_id: str, windows: Iterable[Any]) -> int:
+        """Append sliding-window embeddings to an existing session.
 
-        A successful read refreshes the session's LRU/TTL timestamp.
-        Segment dicts are shallow copies; treat embeddings as read-only.
+        Invalid windows are dropped (fail-open); returns number stored.
+        """
+        normalized_id = normalize_session_id(session_id)
+        if normalized_id is None:
+            return 0
+        try:
+            items = list(windows)
+        except TypeError:
+            return 0
+        cleaned = [w for w in (_clean_window(item) for item in items) if w is not None]
+        if not cleaned:
+            return 0
+        now_ms = self._clock()
+        with self._lock:
+            self._purge_expired_locked(now_ms)
+            state = self._sessions.get(normalized_id)
+            if state is None:
+                return 0
+            self._sessions.move_to_end(normalized_id)
+            state.last_access_ms = now_ms
+            before = len(state.windows)
+            state.windows.extend(cleaned)
+            stored = len(state.windows) - before
+        return stored
+
+    def snapshot(
+        self, session_id: str, *, num_speakers: int | None = None
+    ) -> dict[str, Any] | None:
+        """Return ``{sessionId, segments[, speakerDiarization]}`` or None.
+
+        A successful read refreshes the session's LRU/TTL timestamp. Optional
+        hybrid diarization runs outside the lock; its failures are fail-open.
         """
         normalized_id = normalize_session_id(session_id)
         if normalized_id is None:
@@ -426,12 +614,21 @@ class DiarizationSessionRegistry:
             state = self._sessions.get(normalized_id)
             if state is None:
                 snapshot = None
+                raw_segments: list[dict[str, Any]] = []
+                raw_windows: list[dict[str, Any]] = []
+                diarizer = None
             else:
                 self._sessions.move_to_end(normalized_id)
                 state.last_access_ms = now_ms
+                raw_segments = [dict(segment) for segment in state.segments]
+                raw_windows = [dict(window) for window in state.windows]
+                diarizer = self._diarizer
                 snapshot = {
                     "sessionId": normalized_id,
-                    "segments": [dict(segment) for segment in state.segments],
+                    "segments": [
+                        {k: v for k, v in segment.items() if k != "words"}
+                        for segment in raw_segments
+                    ],
                 }
             active_sessions = len(self._sessions)
 
@@ -441,6 +638,88 @@ class DiarizationSessionRegistry:
                 expired_sessions=expired_count,
                 active_sessions=active_sessions,
             )
+        if snapshot is None or not raw_segments or not raw_windows or diarizer is None:
+            return snapshot
+        try:
+            from speaker_diarization import filter_windows_by_word_overlap
+
+            diarization_windows = filter_windows_by_word_overlap(raw_windows, raw_segments)
+        except Exception:
+            diarization_windows = raw_windows
+        try:
+            total_ms = max(
+                [float(seg.get("endMs", 0.0)) for seg in raw_segments]
+                + [float(win.get("endMs", 0.0)) for win in raw_windows]
+            )
+            try:
+                turns_raw = diarizer.diarize_windows(
+                    diarization_windows, total_ms, num_speakers=num_speakers
+                )
+            except TypeError:
+                turns_raw = diarizer.diarize_windows(diarization_windows, total_ms)
+        except Exception as exc:
+            logger.warning(
+                "diarization.hybrid_failed",
+                session_id=normalized_id,
+                error=type(exc).__name__,
+            )
+            return snapshot
+
+        normalized_turns: list[dict[str, Any]] = []
+        for turn in turns_raw or []:
+            try:
+                if isinstance(turn, dict):
+                    start_ms = float(turn.get("startMs", turn.get("start_ms")))
+                    end_ms = float(turn.get("endMs", turn.get("end_ms")))
+                    speaker_index = int(turn.get("speakerIndex", turn.get("speaker_index")))
+                else:
+                    start_ms = float(getattr(turn, "start_ms"))
+                    end_ms = float(getattr(turn, "end_ms"))
+                    speaker_index = int(getattr(turn, "speaker_index"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if not (math.isfinite(start_ms) and math.isfinite(end_ms)) or end_ms <= start_ms:
+                continue
+            normalized_turns.append(
+                {
+                    "startMs": start_ms,
+                    "endMs": end_ms,
+                    "speakerIndex": speaker_index,
+                }
+            )
+        if not normalized_turns:
+            return snapshot
+        normalized_turns.sort(key=lambda item: (item["startMs"], item["endMs"]))
+        order: list[int] = []
+        for turn in normalized_turns:
+            if turn["speakerIndex"] not in order:
+                order.append(turn["speakerIndex"])
+        turn_dicts = [
+            {
+                "startMs": turn["startMs"],
+                "endMs": turn["endMs"],
+                "speakerId": f"s{order.index(turn['speakerIndex']) + 1}",
+            }
+            for turn in normalized_turns
+        ]
+        try:
+            from speaker_diarization import split_segments_by_turns
+
+            out_segments, assignments, speakers = split_segments_by_turns(raw_segments, turn_dicts)
+        except Exception as exc:
+            logger.warning(
+                "diarization.split_failed",
+                session_id=normalized_id,
+                error=type(exc).__name__,
+            )
+            return snapshot
+        if not assignments or not speakers:
+            return snapshot
+        snapshot["segments"] = out_segments
+        snapshot["speakerDiarization"] = {
+            "speakers": [{"id": speaker_id} for speaker_id in speakers],
+            "assignments": assignments,
+        }
         return snapshot
 
     def delete(self, session_id: str) -> bool:
@@ -494,6 +773,9 @@ def append_segment(
     end_ms: int | float,
     text: str = "",
     embedding: Iterable[float] | None = None,
+    rms_dbfs: int | float | None = None,
+    speaker_stability: int | float | None = None,
+    words: Any = None,
 ) -> dict[str, Any] | None:
     """Append a segment to the default registry (used by TwoPassStream)."""
     return session_registry.append_segment(
@@ -502,12 +784,27 @@ def append_segment(
         end_ms=end_ms,
         text=text,
         embedding=embedding,
+        rms_dbfs=rms_dbfs,
+        speaker_stability=speaker_stability,
+        words=words,
     )
 
 
-def get_session(session_id: str) -> dict[str, Any] | None:
+def append_windows(session_id: str, windows: Iterable[Any]) -> int:
+    """Append sliding-window embeddings to the default registry."""
+    return session_registry.append_windows(session_id, windows)
+
+
+def set_speaker_diarizer(diarizer: Any) -> None:
+    """Configure hybrid diarization on the default registry (None disables)."""
+    session_registry.set_diarizer(diarizer)
+
+
+def get_session(
+    session_id: str, *, num_speakers: int | None = None
+) -> dict[str, Any] | None:
     """Return the default registry's ``{sessionId, segments}`` snapshot."""
-    return session_registry.snapshot(session_id)
+    return session_registry.snapshot(session_id, num_speakers=num_speakers)
 
 
 def delete_session(session_id: str) -> bool:
@@ -573,11 +870,14 @@ class DiarizationMiddleware:
         if scope_type == "websocket":
             session_id = parse_diarization_session_id(scope.get("query_string"))
             timeline = SessionTimeline() if session_id is not None else None
+            audio_context = SessionAudioContext()
             session_token = diarization_session_var.set(session_id)
             timeline_token = diarization_timeline_var.set(timeline)
+            audio_token = audio_context_var.set(audio_context)
             try:
                 await self._app(scope, receive, send)
             finally:
+                audio_context_var.reset(audio_token)
                 diarization_timeline_var.reset(timeline_token)
                 diarization_session_var.reset(session_token)
             return
@@ -609,7 +909,8 @@ class DiarizationMiddleware:
             return True
 
         if method == "GET":
-            snapshot = self._registry.snapshot(session_id)
+            num_speakers = parse_diarization_speakers(scope.get("query_string"))
+            snapshot = self._registry.snapshot(session_id, num_speakers=num_speakers)
             if snapshot is None:
                 await _send_json(send, 404, {"error": "session_not_found"})
             else:

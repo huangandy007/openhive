@@ -583,6 +583,32 @@ const 映射自定义角色 = (id: string) =>
 const 改名输入 = (id: string) => `input[data-slot='voice-speaker-rename-input'][data-speaker-id='${id}']`
 const 改名按钮 = (id: string) => `button[data-slot='voice-speaker-rename'][data-speaker-id='${id}']`
 
+describe("[FR-010][FR-016] 原始/整理层垂直滚动浏览", () => {
+  test("[FR-010][FR-016] 原始转写层与整理层均为带最大高度的垂直滚动容器，长内容可滚动查看", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    装载会话(造整理就绪会话())
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    // 审讯整理就绪默认整理层：整理层先可见；切回原始层验证原始转写列表。
+    const 整理层 = 查元素(宿主, "[data-slot='document-voice-record-view']")
+    const 整理类 = 整理层.getAttribute("class") ?? ""
+    expect(整理类.includes("overflow-y-auto")).toBe(true)
+    expect(整理类.includes("max-h-[40vh]")).toBe(true)
+
+    const 切原始 = 查按钮(宿主, "[data-slot='document-voice-view-switch'] [data-view='raw']")
+    expect(切原始.disabled).toBe(false)
+    点(切原始)
+    await 歇两拍()
+
+    const 原始层 = 查元素(宿主, "[data-slot='document-voice-raw-view']")
+    const 原始类 = 原始层.getAttribute("class") ?? ""
+    expect(原始类.includes("overflow-y-auto")).toBe(true)
+    expect(原始类.includes("max-h-[40vh]")).toBe(true)
+  })
+})
+
 describe("[FR-010][FR-013][FR-014][FR-015][FR-016][FR-018][FR-024] 原始转写层渲染", () => {
   test("[FR-010][FR-013][FR-014][FR-015][FR-016][FR-018][FR-024] 原始层展示角色/起止时间/校对文本回退/失败标记/沉默缺口/低置信提示/来源高亮", async () => {
     await 准备中文()
@@ -3129,5 +3155,58 @@ describe("[FR-011][FR-012][FR-016][FR-018][FR-020][FR-025][FR-027][FR-028] T020 
       中文词典["voice.document.recordExpired"],
     )
     expect(有(宿主, "[data-slot='document-voice-record-retry']")).toBe(true)
+  })
+})
+
+
+describe("[FR-014] 单段轮次段内文本拆分入口（2026-12-28 同时说话）", () => {
+  test("单段多句轮次显示标点切分点，选择 textOffset 拆成两个说话人且低置信保留", async () => {
+    await 准备中文()
+    const env = 建控制器环境()
+    const 会话: VoiceSessionDraft = {
+      mode: "dialogue",
+      segments: [{ id: "seg1", startMs: 0, endMs: 4000, text: "甲一。甲二" }],
+      speakers: [{ id: "s1", label: "说话人1", confidence: "high" }],
+      turns: [
+        {
+          id: "t1",
+          speakerId: "s1",
+          startMs: 0,
+          endMs: 4000,
+          text: "甲一。甲二",
+          confidence: "high",
+        },
+      ],
+      silences: [],
+      rawStatus: "ready",
+    }
+    装载会话(会话)
+    const { 宿主 } = 挂会话视图(env.controller)
+    await 歇两拍()
+
+    选下拉(宿主, "select[data-slot='voice-speaker-split-turn']", "t1")
+    await 歇两拍()
+    const 位置选择 = 查下拉(宿主, "select[data-slot='voice-speaker-split-point']")
+    const 值们 = [...位置选择.options].map((项) => 项.value)
+    expect(值们).toEqual(["", "text:3"])
+    选下拉(宿主, "select[data-slot='voice-speaker-split-point']", "text:3")
+    填输入(宿主, "input[data-slot='voice-speaker-split-label']", "对话方")
+    await 歇两拍()
+    点按钮(宿主, "button[data-slot='voice-speaker-split']")
+    await 歇两拍()
+
+    const 拆分后 = 取语音会话(路径)!
+    expect(拆分后.segments.map((段) => [段.id, 段.startMs, 段.endMs, 段.text])).toEqual([
+      ["seg1", 0, 2400, "甲一。"],
+      [拆分后.segments[1]!.id, 2400, 4000, "甲二"],
+    ])
+    expect(拆分后.speakers.map((人) => [人.id, 人.label])).toEqual([
+      ["s1", "说话人1"],
+      ["s2", "对话方"],
+    ])
+    expect(拆分后.turns.map((轮次) => [轮次.speakerId, 轮次.text, 轮次.startMs, 轮次.endMs])).toEqual([
+      ["s1", "甲一。", 0, 2400],
+      ["s2", "甲二", 2400, 4000],
+    ])
   })
 })

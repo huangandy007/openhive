@@ -2,9 +2,12 @@
  * 031 说话人聚类与手动合并/拆分（data-model §5.2 · FR-009 / FR-013 / FR-014 / FR-024）。
  *
  * - 确定性余弦平均连接层次聚类（最近邻链，O(n²) 内存上限由 `聚类最大有效段数` 兜底）；
+ * - 借鉴 pyannote 的 x-vector 变换/归属思路：聚类与质心归属前先做会话均值中心化
+ *   （去共模信道分量）+ 单位化，再算余弦（无预训练 PLDA 文件，用会话自适应均值近似）；
+ * - 所有有效主维度 embedding（含不入核心的短段/纯语气词/空白段）按中心化余弦归属最近簇；
+ *   仅缺 embedding/非法向量/低能量噪声段回退时间最近；非核心段一律低置信；
  * - dialogue 固定 2 人；interrogation 默认 3 人、可配 2–4；无效配置回退默认并给出标记/提示；
- * - 缺 embedding / 非法 feature 的段标低置信并归到时间最近簇；全缺或不可聚类 → 降级未分离，
- *   不伪造说话人标签或归属；
+ * - 全缺或不可聚类 → 降级未分离，不伪造说话人标签或归属；
  * - 合并/拆分说话人纯函数：引用必须存在，输出保持段/轮次全覆盖且无重叠，非法输入原样返回。
  *
  * 纯函数，不修改入参，不碰 store / DOM / 网络。
@@ -39,6 +42,58 @@ export const 聚类低置信阈值 = 0.5
  * 约束浏览器内存；超限仍安全降级 `too_many_segments`，不 OOM/不伪造。
  */
 export const 聚类最大有效段数 = 3000
+/** 低于该 RMS 电平（dBFS）的段视为低能量噪声，不参与聚类核心。 */
+export const 噪声电平阈值Dbfs = -45
+/** 长段子窗 embedding 最小两两余弦低于此值 ⇒ 疑似多人/重叠段，不参与聚类核心。 */
+export const 混合段稳定度阈值 = 0.5
+/**
+ * 短于该时长的段不参与聚类核心（embedding 过短噪声大，如 390ms 的「啊。」尾音）。
+ * 400ms 以上的短接话仍可贡献说话人特征（2026-12-29 对照 pyannote 不再一刀切 800ms）。
+ */
+export const 最小聚类段时长毫秒 = 400
+/** 短于该时长的段即使进入聚类核心也一律标低置信（400–800ms embedding 仍有不确定性）。 */
+export const 高置信最小段时长毫秒 = 800
+
+/** 低能量噪声段（后端提供 rmsDbfs 时才判定）。 */
+export function 是低能量噪声段(seg: VoiceSegmentRecord): boolean {
+  return (
+    typeof seg.rmsDbfs === "number" &&
+    Number.isFinite(seg.rmsDbfs) &&
+    seg.rmsDbfs <= 噪声电平阈值Dbfs
+  )
+}
+
+/** 无任何文字内容（空串/仅空白/仅标点）：不能作为聚类核心证据。 */
+export function 是空白文本段(seg: VoiceSegmentRecord): boolean {
+  return typeof seg.text !== "string" || !/[\p{L}\p{N}]/u.test(seg.text)
+}
+
+const 语气词字符 = new Set("嗯呃额哦噢喔唉哎诶啊呀")
+
+/** 只含语气词+标点（如「啊哎哎。」）：不能作为聚类核心证据，低置信归时间最近簇。 */
+export function 是纯语气词文本段(seg: VoiceSegmentRecord): boolean {
+  if (typeof seg.text !== "string") return false
+  const 去标点 = seg.text.replace(/[\s\p{P}\p{S}]/gu, "")
+  return 去标点.length > 0 && [...去标点].every((字) => 语气词字符.has(字))
+}
+
+/** 过短段：embedding 不稳定，只低置信归到时间最近簇。 */
+export function 是过短段(seg: VoiceSegmentRecord): boolean {
+  return seg.endMs - seg.startMs < 最小聚类段时长毫秒
+}
+
+/** 疑似多人/重叠段（后端提供 speakerStability 且低于阈值时才判定）。 */
+export function 是疑似混合段(seg: VoiceSegmentRecord): boolean {
+  return (
+    typeof seg.speakerStability === "number" &&
+    Number.isFinite(seg.speakerStability) &&
+    seg.speakerStability < 混合段稳定度阈值
+  )
+}
+
+function 不参与聚类核心(seg: VoiceSegmentRecord): boolean {
+  return 是低能量噪声段(seg) || 是过短段(seg) || 是疑似混合段(seg)
+}
 
 export interface 说话人修正输入 {
   readonly segments: readonly VoiceSegmentRecord[]
@@ -53,6 +108,8 @@ export interface 说话人修正结果 {
   readonly speakers: readonly SpeakerLabel[]
   readonly turns: readonly VoiceTurn[]
   readonly silences: readonly SilenceGap[]
+  /** 修正后的语音段（仅段内 textOffset 拆分会新增/改写段；其它操作原样返回）。 */
+  readonly segments: readonly VoiceSegmentRecord[]
 }
 
 export interface 拆分说话人选项 {
@@ -62,14 +119,20 @@ export interface 拆分说话人选项 {
   readonly label?: string
   /**
    * 仅移动目标轮次内的这些语音段（必须均属于该轮次且为真子集，至少保留一段给原说话人）；
-   * 缺省且未设 `fromMs` 时移动整轮（向后兼容）。与 `fromMs` 互斥。
+   * 缺省且未设 `fromMs`/`textOffset` 时移动整轮（向后兼容）。与 `fromMs`/`textOffset` 互斥。
    */
   readonly segmentIds?: readonly SegmentId[]
   /**
    * 从该时间（含）起的目标轮次内语音段移到目标说话人（按段 `startMs` 取首个 >= 该值的段，
-   * 必须产生真子集）；缺省且未设 `segmentIds` 时移动整轮。与 `segmentIds` 互斥。
+   * 必须产生真子集）；缺省且未设 `segmentIds`/`textOffset` 时移动整轮。与 `segmentIds` 互斥。
    */
   readonly fromMs?: number
+  /**
+   * 段内按字符位置拆分：值必须是该轮次原始文本（`turn.text`）的字符偏移（1..len-1）。
+   * 若偏移落在某个语音段内部，会按字符占比估算时间把该段切成两段，右半段归目标/新说话人；
+   * 若恰好落在段边界，等价于按该边界拆分。与 `segmentIds`/`fromMs` 互斥。
+   */
+  readonly textOffset?: number
 }
 
 /** 解析模式对应的预设聚类人数：dialogue 固定 2；interrogation 默认 3、可配 2–4。 */
@@ -201,6 +264,24 @@ interface 有效项 {
   readonly slot: number
   readonly vec: number[]
   readonly seg: VoiceSegmentRecord
+  /** 会话均值中心化并单位化后的向量（pyannote 式变换；用于聚类与质心归属）。 */
+  readonly cvec: readonly number[]
+}
+
+/** 减去会话均值后单位化；结果退化（零向量/非有限）时回退原始单位向量。 */
+function 中心化单位向量(vec: readonly number[], 均值: Float64Array): readonly number[] {
+  const dim = vec.length
+  const out = new Array<number>(dim)
+  let norm = 0
+  for (let d = 0; d < dim; d++) {
+    const value = vec[d]! - 均值[d]!
+    out[d] = value
+    norm += value * value
+  }
+  if (!(norm > 0) || !Number.isFinite(norm)) return vec
+  const inv = 1 / Math.sqrt(norm)
+  for (let d = 0; d < dim; d++) out[d] = out[d]! * inv
+  return out
 }
 
 /**
@@ -237,12 +318,51 @@ export function 聚类说话人(
   const 原始向量们 = 排好序.map((seg) => 单位向量(seg.embedding))
   const 主维度 = 求主维度(原始向量们)
 
-  const 有效: 有效项[] = []
-  const 缺失槽: number[] = []
+  const 全有效向量数 = 原始向量们.filter((vec) => vec !== undefined && vec.length === 主维度).length
+  if (全有效向量数 > 聚类最大有效段数) {
+    return 降级结果(
+      解析人数,
+      presetFallback,
+      presetNotice,
+      "too_many_segments",
+      "有效语音段过多，未进行说话人分离",
+    )
+  }
+  // pyannote 式会话均值中心化：全体有效主维度 embedding（低能量噪声除外）先减均值再单位化，
+  // 去掉同一录音/麦克风的共模分量；均值退化（全同向量）时中心化函数回退原始单位向量。
+  let 均值计数 = 0
+  const 会话均值 = 主维度 > 0 ? new Float64Array(主维度) : undefined
+  if (会话均值) {
+    排好序.forEach((seg, slot) => {
+      const vec = 原始向量们[slot]
+      if (!vec || vec.length !== 主维度 || 是低能量噪声段(seg)) return
+      均值计数++
+      for (let d = 0; d < 主维度; d++) 会话均值[d] = 会话均值[d]! + vec[d]!
+    })
+    if (均值计数 > 0) {
+      for (let d = 0; d < 主维度; d++) 会话均值[d] = 会话均值[d]! / 均值计数
+    }
+  }
+  const 居中向量们: (readonly number[] | undefined)[] = 原始向量们.map((vec, slot) => {
+    const seg = 排好序[slot]!
+    if (!vec || vec.length !== 主维度 || 主维度 <= 0 || 是低能量噪声段(seg)) return undefined
+    return 会话均值 && 均值计数 > 0 ? 中心化单位向量(vec, 会话均值) : vec
+  })
+
+  const 候选: 有效项[] = []
   排好序.forEach((seg, slot) => {
     const vec = 原始向量们[slot]
-    if (vec && vec.length === 主维度) 有效.push({ slot, vec, seg })
-    else 缺失槽.push(slot)
+    const cvec = 居中向量们[slot]
+    if (vec && vec.length === 主维度 && cvec && !不参与聚类核心(seg)) {
+      候选.push({ slot, vec, seg, cvec })
+    }
+  })
+  const 文本候选 = 候选.filter((项) => !是空白文本段(项.seg) && !是纯语气词文本段(项.seg))
+  const 有效 = 文本候选.length > 0 ? 文本候选 : 候选
+  const 有效槽 = new Set(有效.map((项) => 项.slot))
+  const 缺失槽: number[] = []
+  排好序.forEach((_, slot) => {
+    if (!有效槽.has(slot)) 缺失槽.push(slot)
   })
 
   if (有效.length === 0) {
@@ -254,24 +374,15 @@ export function 聚类说话人(
       "缺少说话人特征，未进行说话人分离",
     )
   }
-  if (有效.length > 聚类最大有效段数) {
-    return 降级结果(
-      解析人数,
-      presetFallback,
-      presetNotice,
-      "too_many_segments",
-      "有效语音段过多，未进行说话人分离",
-    )
-  }
 
   const n = 有效.length
   const 目标簇数 = Math.min(解析人数, n)
   const 相似度 = new Float32Array(n * n)
   for (let i = 0; i < n; i++) {
     相似度[i * n + i] = 1
-    const vi = 有效[i]!.vec
+    const vi = 有效[i]!.cvec
     for (let j = i + 1; j < n; j++) {
-      const vj = 有效[j]!.vec
+      const vj = 有效[j]!.cvec
       let dot = 0
       for (let d = 0; d < 主维度; d++) dot += vi[d]! * vj[d]!
       if (!Number.isFinite(dot)) dot = 0
@@ -501,36 +612,81 @@ export function 聚类说话人(
 
   const 槽分配: (SpeakerAssignment | undefined)[] = new Array(排好序.length)
   const 簇低置信 = 簇们.map(() => false)
+  // 各簇的中心化质心（用于所有有效 embedding 的最近簇归属，对应 pyannote assign_embeddings）。
+  const 簇居中质心: Float64Array[] = []
 
   簇们.forEach((簇, pos) => {
     const speakerId = `s${pos + 1}`
     const centroid = new Float64Array(主维度)
+    const 居中质心 = new Float64Array(主维度)
     for (const m of 簇.members) {
-      const vec = 有效[m]!.vec
-      for (let d = 0; d < 主维度; d++) centroid[d] = centroid[d]! + vec[d]!
+      const item = 有效[m]!
+      for (let d = 0; d < 主维度; d++) {
+        centroid[d] = centroid[d]! + item.vec[d]!
+        居中质心[d] = 居中质心[d]! + item.cvec[d]!
+      }
     }
     let norm = 0
-    for (let d = 0; d < 主维度; d++) norm += centroid[d]! * centroid[d]!
+    let 居中范数 = 0
+    for (let d = 0; d < 主维度; d++) {
+      norm += centroid[d]! * centroid[d]!
+      居中范数 += 居中质心[d]! * 居中质心[d]!
+    }
     const 质心有效 = norm > 0 && Number.isFinite(norm)
     if (质心有效) {
       const inv = 1 / Math.sqrt(norm)
       for (let d = 0; d < 主维度; d++) centroid[d] = centroid[d]! * inv
     }
+    const 居中质心有效 = 居中范数 > 0 && Number.isFinite(居中范数)
+    if (居中质心有效) {
+      const inv = 1 / Math.sqrt(居中范数)
+      for (let d = 0; d < 主维度; d++) 居中质心[d] = 居中质心[d]! * inv
+    } else if (质心有效) {
+      for (let d = 0; d < 主维度; d++) 居中质心[d] = centroid[d]!
+    }
+    簇居中质心.push(居中质心)
     for (const m of 簇.members) {
       const item = 有效[m]!
       let 余弦 = 0
       if (质心有效) {
         for (let d = 0; d < 主维度; d++) 余弦 += item.vec[d]! * centroid[d]!
       }
-      const confidence = Number.isFinite(余弦) && 余弦 >= 聚类低置信阈值 ? "high" : "low"
+      const 段时长 = item.seg.endMs - item.seg.startMs
+      const confidence =
+        Number.isFinite(余弦) && 余弦 >= 聚类低置信阈值 && 段时长 >= 高置信最小段时长毫秒 ? "high" : "low"
       if (confidence === "low") 簇低置信[pos] = true
       槽分配[item.slot] = { segmentId: item.seg.id, speakerId, confidence }
     }
   })
 
-  // 缺特征段：归到时间上最近的簇（按已嵌入段区间距离，平局取排序靠前的簇），固定低置信。
+  // 非聚类核心段归属：
+  // - 有有效主维度 embedding（短段/空白/纯语气词/疑似混合）：按中心化余弦归最近簇（pyannote
+  //   assign_embeddings 思路），不再按时间最近——短接话紧邻另一说话人时也不会被误归；
+  // - 缺 embedding / 非法向量 / 低能量噪声段：embedding 不可用，回退时间最近簇。
+  // 两类都固定低置信。
   for (const slot of 缺失槽) {
     const seg = 排好序[slot]!
+    const cvec = 居中向量们[slot]
+    if (cvec) {
+      let bestCluster = 0
+      let bestScore = Number.NEGATIVE_INFINITY
+      簇居中质心.forEach((cent, pos) => {
+        let dot = 0
+        for (let d = 0; d < 主维度; d++) dot += cvec[d]! * cent[d]!
+        if (!Number.isFinite(dot)) dot = 0
+        if (dot > bestScore) {
+          bestScore = dot
+          bestCluster = pos
+        }
+      })
+      簇低置信[bestCluster] = true
+      槽分配[slot] = {
+        segmentId: seg.id,
+        speakerId: `s${bestCluster + 1}`,
+        confidence: "low",
+      }
+      continue
+    }
     let bestCluster = 0
     let bestDist = Number.POSITIVE_INFINITY
     簇们.forEach((簇, pos) => {
@@ -712,6 +868,7 @@ export function 合并说话人(
     speakers: state.speakers,
     turns: state.turns,
     silences: state.silences ?? [],
+    segments: state.segments,
   })
   if (fromSpeakerId === intoSpeakerId) return 拒绝("不能合并同一个说话人")
   if (!state.speakers.some((sp) => sp.id === fromSpeakerId)) return 拒绝("来源说话人不存在")
@@ -735,7 +892,7 @@ export function 合并说话人(
     .map((sp): SpeakerLabel =>
       sp.id === intoSpeakerId ? { ...sp, confidence: 目标低置信 ? "low" : "high" } : sp,
     )
-  return { ok: true, speakers, turns, silences }
+  return { ok: true, speakers, turns, silences, segments: state.segments }
 }
 
 /**
@@ -754,6 +911,7 @@ export function 拆分说话人(
     speakers: state.speakers,
     turns: state.turns,
     silences: state.silences ?? [],
+    segments: state.segments,
   })
   if (options.targetSpeakerId !== undefined && options.label !== undefined) {
     return 拒绝("指定目标说话人时不能同时设置新标签")
@@ -761,6 +919,18 @@ export function 拆分说话人(
   if (options.label !== undefined && options.label.trim() === "") return 拒绝("新说话人标签不能为空")
   if (options.segmentIds !== undefined && options.fromMs !== undefined) {
     return 拒绝("不能同时指定拆分语音段与拆分位置")
+  }
+  if (options.textOffset !== undefined) {
+    if (options.segmentIds !== undefined || options.fromMs !== undefined) {
+      return 拒绝("不能同时指定段内文本拆分位置与其它拆分方式")
+    }
+    if (
+      typeof options.textOffset !== "number" ||
+      !Number.isInteger(options.textOffset) ||
+      options.textOffset <= 0
+    ) {
+      return 拒绝("段内拆分位置非法")
+    }
   }
   const 解析 = 解析修正状态(state)
   if (typeof 解析 === "string") return 拒绝(解析)
@@ -771,7 +941,65 @@ export function 拆分说话人(
   const 轮次段们 = 轮次段索引.map((i) => 解析.排序段[i]!)
   const 整轮ids = 轮次段们.map((seg) => seg.id)
   let movedIds: Set<SegmentId>
-  if (options.segmentIds !== undefined) {
+  let 新段们: readonly VoiceSegmentRecord[] = 解析.排序段
+  let 新段置信表 = new Map(解析.段置信)
+  if (options.textOffset !== undefined) {
+    const turnText = 轮次段们.map((seg) => seg.text).join("")
+    const offset = options.textOffset
+    if (offset >= turnText.length) return 拒绝("段内拆分位置越界")
+    let cumulative = 0
+    let boundaryIndex = -1
+    let split: { readonly seg: VoiceSegmentRecord; readonly inner: number } | undefined
+    for (let i = 0; i < 轮次段们.length; i++) {
+      const seg = 轮次段们[i]!
+      if (offset === cumulative && i > 0) {
+        boundaryIndex = i
+        break
+      }
+      if (offset < cumulative + seg.text.length) {
+        const inner = offset - cumulative
+        if (inner <= 0 || inner >= seg.text.length) return 拒绝("段内拆分位置非法")
+        split = { seg, inner }
+        break
+      }
+      cumulative += seg.text.length
+      if (offset === cumulative && i + 1 < 轮次段们.length) {
+        boundaryIndex = i + 1
+        break
+      }
+    }
+    if (boundaryIndex > 0) {
+      movedIds = new Set(轮次段们.slice(boundaryIndex).map((seg) => seg.id))
+    } else if (split !== undefined) {
+      const { seg, inner } = split
+      const ratio = inner / seg.text.length
+      const mid = Math.round(seg.startMs + (seg.endMs - seg.startMs) * ratio)
+      const 已用id = new Set(解析.排序段.map((item) => item.id))
+      let 新id = `${seg.id}-b`
+      let 序号 = 2
+      while (已用id.has(新id)) 新id = `${seg.id}-b${序号++}`
+      const left: VoiceSegmentRecord = {
+        ...seg,
+        endMs: mid,
+        text: seg.text.slice(0, inner),
+      }
+      const right: VoiceSegmentRecord = {
+        id: 新id,
+        startMs: mid,
+        endMs: seg.endMs,
+        text: seg.text.slice(inner),
+        ...(seg.rmsDbfs === undefined ? {} : { rmsDbfs: seg.rmsDbfs }),
+        ...(seg.speakerStability === undefined ? {} : { speakerStability: seg.speakerStability }),
+      }
+      新段们 = 解析.排序段.flatMap((item) => (item.id === seg.id ? [left, right] : [item]))
+      新段置信表 = new Map(解析.段置信)
+      新段置信表.set(left.id, 解析.段置信.get(seg.id)!)
+      新段置信表.set(right.id, 解析.段置信.get(seg.id)!)
+      movedIds = new Set([right.id])
+    } else {
+      return 拒绝("段内拆分位置无效")
+    }
+  } else if (options.segmentIds !== undefined) {
     const 指定 = options.segmentIds
     if (!Array.isArray(指定) || 指定.length === 0) return 拒绝("拆分语音段不能为空")
     if (指定.some((id) => typeof id !== "string" || id === "")) return 拒绝("拆分语音段非法")
@@ -810,16 +1038,19 @@ export function 拆分说话人(
     }
   }
 
-  const assignments: SpeakerAssignment[] = 解析.排序段.map((seg) => {
-    const 说话人 = movedIds.has(seg.id) ? 目标说话人id : 解析.段说话人.get(seg.id)!
+  const 原轮次说话人 = 解析.段说话人.get(整轮ids[0])!
+  const assignments: SpeakerAssignment[] = 新段们.map((seg) => {
+    const 说话人 = movedIds.has(seg.id)
+      ? 目标说话人id
+      : (解析.段说话人.get(seg.id) ?? 原轮次说话人)
     return {
       segmentId: seg.id,
       speakerId: 说话人,
-      confidence: 解析.段置信.get(seg.id)!,
+      confidence: 新段置信表.get(seg.id) ?? "high",
     }
   })
-  const turns = 重建轮次(解析.排序段, assignments, 解析.排序轮次)
-  const silences = 计算沉默缺口(解析.排序段)
+  const turns = 重建轮次(新段们, assignments, 解析.排序轮次)
+  const silences = 计算沉默缺口(新段们)
 
   const 仍有段 = new Set(assignments.map((a) => a.speakerId))
   const 低置信 = (id: string) => assignments.some((a) => a.speakerId === id && a.confidence !== "high")
@@ -835,5 +1066,5 @@ export function 拆分说话人(
   if (新说话人) {
     speakers.push({ ...新说话人, confidence: 低置信(新说话人.id) ? "low" : "high" })
   }
-  return { ok: true, speakers, turns, silences }
+  return { ok: true, speakers, turns, silences, segments: 新段们 }
 }

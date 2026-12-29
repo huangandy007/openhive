@@ -420,7 +420,8 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
     const ids = new Set(props.session.turns.map((轮次) => 轮次.id))
     if (!ids.has(拆分轮次())) 设拆分轮次("")
   })
-  // 031 I4：拆分位置（多段轮次才可选；"" = 整轮，向后兼容单段/整轮拆分）。
+  // 031 I4 + 2026-12-28：拆分位置。多段轮次给段边界；轮次原文带标点时额外给
+  // 段内文本切分点（value="text:<charOffset>"，用于两人同时说话落在同一 VAD 段）。
   const [拆分位置, 设拆分位置] = createSignal("")
   const 拆分轮次语音段 = createMemo(() => {
     const 轮次 = 轮次表().get(拆分轮次())
@@ -435,10 +436,30 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
           (甲.id < 乙.id ? -1 : 甲.id > 乙.id ? 1 : 0),
       )
   })
+  const 拆分候选位置 = createMemo(() => {
+    const 轮次 = 轮次表().get(拆分轮次())
+    if (轮次 === undefined) return []
+    const 候选: Array<{ readonly value: string; readonly label: string }> = []
+    for (const 段 of 拆分轮次语音段().slice(1)) {
+      候选.push({
+        value: String(段.startMs),
+        label: `${格式化时间(段.startMs)} · ${段.text.trim().slice(0, 16)}`,
+      })
+    }
+    const 文本 = 轮次.text
+    for (let i = 0; i < 文本.length; i++) {
+      if (!"。！？；，、!?;,".includes(文本[i])) continue
+      const offset = i + 1
+      if (offset <= 0 || offset >= 文本.length) continue
+      候选.push({
+        value: `text:${offset}`,
+        label: `段内第${offset}字 · ${文本.slice(Math.max(0, offset - 8), offset)}｜${文本.slice(offset, offset + 8)}`,
+      })
+    }
+    return 候选
+  })
   createEffect(() => {
-    const 可选 = 拆分轮次语音段()
-      .slice(1)
-      .map((段) => String(段.startMs))
+    const 可选 = 拆分候选位置().map((项) => 项.value)
     if (!可选.includes(拆分位置())) 设拆分位置("")
   })
 
@@ -615,15 +636,24 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
   function 执行拆分() {
     const 标签 = 拆分新标签().trim()
     const 位置 = 拆分位置()
-    const 选项: { label?: string; fromMs?: number } = {}
+    const 选项: { label?: string; fromMs?: number; textOffset?: number } = {}
     if (标签 !== "") 选项.label = 标签
     if (位置 !== "") {
-      const 边界 = Number(位置)
-      if (!Number.isFinite(边界)) {
-        设说话人错误("拆分位置非法")
-        return
+      if (位置.startsWith("text:")) {
+        const 偏移 = Number(位置.slice(5))
+        if (!Number.isInteger(偏移)) {
+          设说话人错误("拆分位置非法")
+          return
+        }
+        选项.textOffset = 偏移
+      } else {
+        const 边界 = Number(位置)
+        if (!Number.isFinite(边界)) {
+          设说话人错误("拆分位置非法")
+          return
+        }
+        选项.fromMs = 边界
       }
-      选项.fromMs = 边界
     }
     const 结果 = props.onSplitSpeaker(
       拆分轮次(),
@@ -842,7 +872,7 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
       </Show>
 
       <Show when={当前层() === "raw"}>
-        <div data-slot="document-voice-raw-view" class="flex flex-col gap-2">
+        <div data-slot="document-voice-raw-view" class="flex max-h-[40vh] flex-col gap-2 overflow-y-auto pr-1">
           <Show when={props.session.rawStatus === "failed"}>
             <div
               data-slot="document-voice-raw-error"
@@ -1009,7 +1039,7 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
       </Show>
 
       <Show when={当前层() === "record"}>
-        <div data-slot="document-voice-record-view" class="flex flex-col gap-2">
+        <div data-slot="document-voice-record-view" class="flex max-h-[40vh] flex-col gap-2 overflow-y-auto pr-1">
           <Show when={(props.session.record ?? []).some((块) => 块.kind === "fallback")}>
             <div
               data-slot="document-voice-record-partial"
@@ -1566,7 +1596,7 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                 )}
               </For>
             </select>
-            <Show when={拆分轮次语音段().length > 1}>
+            <Show when={拆分候选位置().length > 0}>
               <select
                 data-slot="voice-speaker-split-point"
                 aria-label={language.t("voice.document.speakerSplitPoint")}
@@ -1575,12 +1605,8 @@ export function VoiceSessionView(props: VoiceSessionViewProps): JSX.Element {
                 class={选择类}
               >
                 <option value="">{language.t("voice.document.speakerSplitWhole")}</option>
-                <For each={拆分轮次语音段().slice(1)}>
-                  {(段) => (
-                    <option value={String(段.startMs)}>
-                      {`${格式化时间(段.startMs)} · ${段.text.trim().slice(0, 16)}`}
-                    </option>
-                  )}
+                <For each={拆分候选位置()}>
+                  {(项) => <option value={项.value}>{项.label}</option>}
                 </For>
               </select>
             </Show>

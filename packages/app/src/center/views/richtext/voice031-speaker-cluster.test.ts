@@ -130,7 +130,7 @@ describe("聚类说话人", () => {
   test("[FR-009] 双人对话 2 人夹具：2 簇、匿名标签、无自动角色、确定性可复现", () => {
     const segments: VoiceSegmentRecord[] = [
       段("seg-1", 0, 1000, "你好", A),
-      段("seg-2", 1000, 2000, "嗯", B),
+      段("seg-2", 1000, 2000, "收到", B),
       段("seg-3", 2000, 3000, "在吗", A),
       段("seg-4", 3000, 4000, "我说", A),
       段("seg-5", 4000, 5000, "在的", B),
@@ -713,5 +713,292 @@ describe("拆分说话人（FR-014 手动修正）", () => {
       expect(result.turns).toBe(state.turns)
       expect(result.silences).toBe(state.silences)
     }
+  })
+})
+
+
+describe("2026-12-28 噪声段 / 混合段 / 段内文本拆分", () => {
+  // 6 维合成夹具复现本次刘承录音的真实相似度结构：
+  // A 簇 {seg-1, seg-4} 组内 0.646；B 簇 {seg-2,3,5,6} 组内 0.93-0.97；
+  // A↔B 0.55；噪声段 seg-7 为独立正交方向。
+  const A1 = [1, 0, 0, 0, 0, 0] as const
+  const A4 = [0.646, 0.7634, 0, 0, 0, 0] as const
+  const B2 = [0.5511, 0.2556, 0.7743, 0.1771, 0, 0] as const
+  const B3 = [0.5499, 0.255, 0.7726, -0.1178, 0.1473, 0] as const
+  const B5 = [0.5478, 0.254, 0.7697, 0.0489, -0.1761, 0.0978] as const
+  const B6 = [0.5493, 0.2547, 0.7717, -0.1471, -0.049, -0.1177] as const
+  const NOISE = [0, 0, 0, 0, 0, 1] as const
+
+  function 本次夹具(): VoiceSegmentRecord[] {
+    return [
+      { id: "seg-1", startMs: 0, endMs: 5880, text: "那个唉唉那个哪里又发生了火灾啊？", embedding: A1, rmsDbfs: -22.4 },
+      { id: "seg-2", startMs: 5880, endMs: 9180, text: "呃，沙市沙市1个民房集火。", embedding: B2, rmsDbfs: -23.0 },
+      { id: "seg-3", startMs: 9204, endMs: 20964, text: "没问题吧，没有人员被困。", embedding: B3, rmsDbfs: -24.6 },
+      { id: "seg-4", startMs: 21094, endMs: 23494, text: "什么原因？起火的？", embedding: A4, rmsDbfs: -24.1 },
+      { id: "seg-5", startMs: 23494, endMs: 43894, text: "原因暂时还搞不明清。", embedding: B5, rmsDbfs: -26.1 },
+      { id: "seg-6", startMs: 44250, endMs: 55680, text: "火势是减小了。", embedding: B6, rmsDbfs: -25.9 },
+      { id: "seg-7", startMs: 56532, endMs: 57942, text: "啊。", embedding: NOISE, rmsDbfs: -65.1 },
+    ]
+  }
+
+  test("[FR-024] 低能量噪声段不参与聚类：两个主簇正确，噪声段低置信归最近簇、不成为第二说话人", () => {
+    const segments = 本次夹具()
+    const before = JSON.parse(JSON.stringify(segments))
+    const result = 聚类说话人(segments, 2)
+    expect(result.status).toBe("clustered")
+    expect(result.speakerCount).toBe(2)
+    expect(result.speakers).toHaveLength(2)
+    const aId = 按段取分配(result.assignments, "seg-1").speakerId
+    expect(按段取分配(result.assignments, "seg-4").speakerId).toBe(aId)
+    const bId = 按段取分配(result.assignments, "seg-2").speakerId
+    expect(bId).not.toBe(aId)
+    for (const id of ["seg-3", "seg-5", "seg-6"]) {
+      expect(按段取分配(result.assignments, id).speakerId).toBe(bId)
+    }
+    // 噪声段：低置信、归到时间最近的簇（seg-6 所在 B），不额外造出说话人。
+    expect(["seg-1", "seg-2", "seg-3", "seg-4", "seg-5", "seg-6", "seg-7"].every((id) =>
+      result.assignments.some((a) => a.segmentId === id),
+    )).toBe(true)
+    expect(按段取分配(result.assignments, "seg-7")).toMatchObject({ speakerId: bId, confidence: "low" })
+    // 含低置信分配的簇标 low
+    expect(result.speakers.find((s) => s.id === bId)?.confidence).toBe("low")
+    expect(segments).toEqual(before)
+  })
+
+  test("[FR-024] 空文本噪声段不抢第二说话人簇（今天 08:12 会话 seg-8 形态）", () => {
+    const base = 本次夹具().filter((seg) => seg.id !== "seg-7")
+    const 空段: VoiceSegmentRecord = {
+      id: "seg-empty",
+      startMs: 56200,
+      endMs: 58200,
+      text: "",
+      embedding: NOISE,
+      rmsDbfs: -36.3,
+    }
+    const result = 聚类说话人([...base, 空段], 2)
+    expect(result.status).toBe("clustered")
+    expect(result.speakerCount).toBe(2)
+    const aId = 按段取分配(result.assignments, "seg-1").speakerId
+    expect(按段取分配(result.assignments, "seg-4").speakerId).toBe(aId)
+    const bId = 按段取分配(result.assignments, "seg-2").speakerId
+    expect(bId).not.toBe(aId)
+    for (const id of ["seg-3", "seg-5", "seg-6"]) {
+      expect(按段取分配(result.assignments, id).speakerId).toBe(bId)
+    }
+    expect(按段取分配(result.assignments, "seg-empty").confidence).toBe("low")
+    expect(new Set(result.assignments.map((a) => a.speakerId)).size).toBe(2)
+  })
+
+  test("[FR-024] 过短段（<800ms，哪怕电平不算低）不参与聚类核心，低置信归最近簇", () => {
+    const base = 本次夹具().filter((seg) => seg.id !== "seg-7")
+    const 短段: VoiceSegmentRecord = {
+      id: "seg-short",
+      startMs: 58000,
+      endMs: 58390,
+      text: "啊。",
+      embedding: NOISE,
+      rmsDbfs: -38.2,
+    }
+    const result = 聚类说话人([...base, 短段], 2)
+    expect(result.status).toBe("clustered")
+    expect(result.speakerCount).toBe(2)
+    const aId = 按段取分配(result.assignments, "seg-1").speakerId
+    expect(按段取分配(result.assignments, "seg-4").speakerId).toBe(aId)
+    const bId = 按段取分配(result.assignments, "seg-2").speakerId
+    expect(bId).not.toBe(aId)
+    for (const id of ["seg-3", "seg-5", "seg-6"]) {
+      expect(按段取分配(result.assignments, id).speakerId).toBe(bId)
+    }
+    expect(按段取分配(result.assignments, "seg-short").confidence).toBe("low")
+    expect(new Set(result.assignments.map((a) => a.speakerId)).size).toBe(2)
+  })
+
+  test("[FR-024] 纯语气词段不参与聚类核心，但有有效 embedding 时按相似度归属（不再按时间最近）", () => {
+    const base = 本次夹具().filter((seg) => seg.id !== "seg-7")
+    const 纯语气: VoiceSegmentRecord = {
+      id: "seg-filler",
+      startMs: 56000,
+      endMs: 58640,
+      text: "啊哎哎。",
+      embedding: A1,
+      rmsDbfs: -18,
+    }
+    const result = 聚类说话人([...base, 纯语气], 2)
+    expect(result.status).toBe("clustered")
+    expect(result.speakerCount).toBe(2)
+    const aId = 按段取分配(result.assignments, "seg-1").speakerId
+    expect(按段取分配(result.assignments, "seg-4").speakerId).toBe(aId)
+    const bId = 按段取分配(result.assignments, "seg-2").speakerId
+    expect(bId).not.toBe(aId)
+    for (const id of ["seg-3", "seg-5", "seg-6"]) {
+      expect(按段取分配(result.assignments, id).speakerId).toBe(bId)
+    }
+    // 不进入核心质心，但 embedding 指向 A 簇：按相似度归属 A，低置信（不再因时间紧邻 B 误归）
+    expect(按段取分配(result.assignments, "seg-filler")).toMatchObject({ speakerId: aId, confidence: "low" })
+  })
+
+  test("[FR-024] speakerStability 低于阈值的疑似混合段不污染两个主簇，低置信归属", () => {
+    const base = 本次夹具().filter((seg) => seg.id !== "seg-7")
+    const mixed: VoiceSegmentRecord = {
+      id: "seg-mixed",
+      startMs: 56000,
+      endMs: 59000,
+      text: "哦，好的。火现在还没灭。",
+      embedding: A1,
+      rmsDbfs: -25,
+      speakerStability: 0.2,
+    }
+    const result = 聚类说话人([...base, mixed], 2)
+    expect(result.status).toBe("clustered")
+    expect(result.speakerCount).toBe(2)
+    const aId = 按段取分配(result.assignments, "seg-1").speakerId
+    const bId = 按段取分配(result.assignments, "seg-2").speakerId
+    expect(按段取分配(result.assignments, "seg-4").speakerId).toBe(aId)
+    for (const id of ["seg-3", "seg-5", "seg-6"]) {
+      expect(按段取分配(result.assignments, id).speakerId).toBe(bId)
+    }
+    // 混合段虽向量接近 A1，但不参与聚类质心/规模统计
+    expect(按段取分配(result.assignments, "seg-mixed").confidence).toBe("low")
+  })
+
+  test("[FR-014] 单段混合轮次按 textOffset 在段内拆分：切分文本/估算时间/新建说话人/全覆盖", () => {
+    const text = "问候一下。对方向我说明情况。"
+    const segments: VoiceSegmentRecord[] = [
+      { id: "seg-1", startMs: 0, endMs: 4000, text, embedding: A1, rmsDbfs: -25 },
+      { id: "seg-2", startMs: 4000, endMs: 5000, text: "好的", embedding: B2, rmsDbfs: -25 },
+    ]
+    const cluster = 聚类说话人(segments, 2)
+    expect(cluster.status).toBe("clustered")
+    // 单段轮次包含两人对话文本：按段内文本偏移拆成两半
+    const base = 由结果构造修正状态(segments, cluster.speakers, cluster.assignments)
+    const turn = base.turns.find((t) => t.text === text)!
+    const offset = text.indexOf("对方") // 左："问候一下。"（5 字），右："对方向我说明情况。"
+    const result = 拆分说话人(base, turn.id, { textOffset: offset, label: "对话方" })
+    expect(result.ok).toBe(true)
+    expect(result.segments).toHaveLength(3)
+    const left = result.segments.find((seg) => seg.id === "seg-1")!
+    expect(left.text).toBe("问候一下。")
+    expect(left.endMs).toBeLessThan(4000)
+    expect(left.endMs).toBeGreaterThan(0)
+    const right = result.segments.find((seg) => seg.text === "对方向我说明情况。")!
+    expect(right.startMs).toBe(left.endMs)
+    expect(right.endMs).toBe(4000)
+    expect(right.id).not.toBe("seg-1")
+    expect(result.turns.map((t) => t.text).join("")).toBe(text + "好的")
+    expect(result.turns[0]?.speakerId).toBe(turn.speakerId)
+    expect(result.turns[1]?.speakerId).not.toBe(turn.speakerId)
+    expect(result.turns[1]?.speakerId).not.toBe("seg-2".length ? result.turns[2]?.speakerId : "")
+    expect(result.speakers.some((s) => s.label === "对话方")).toBe(true)
+    // 全覆盖、无重叠
+    for (let i = 1; i < result.turns.length; i++) {
+      expect(result.turns[i]!.startMs).toBeGreaterThanOrEqual(result.turns[i - 1]!.endMs)
+    }
+  })
+
+  test("[FR-014] textOffset 非法（越界/非整数/与其它拆分选项互斥）安全拒绝并保持原状态", () => {
+    const segments: VoiceSegmentRecord[] = [
+      { id: "seg-1", startMs: 0, endMs: 4000, text: "甲乙丙丁", embedding: A1, rmsDbfs: -25 },
+      { id: "seg-2", startMs: 4000, endMs: 5000, text: "戊", embedding: B2, rmsDbfs: -25 },
+    ]
+    const cluster = 聚类说话人(segments, 2)
+    const state = 由结果构造修正状态(segments, cluster.speakers, cluster.assignments)
+    const turn = state.turns[0]!
+    for (const bad of [
+      { textOffset: 0 },
+      { textOffset: 4 },
+      { textOffset: 5 },
+      { textOffset: -1 },
+      { textOffset: 1.5 },
+      { textOffset: Number.NaN },
+      { textOffset: 2, fromMs: 2000 },
+      { textOffset: 2, segmentIds: ["seg-1"] },
+    ]) {
+      const result = 拆分说话人(state, turn.id, bad)
+      expect(result.ok).toBe(false)
+      expect(result.segments).toBe(state.segments)
+      expect(result.turns).toBe(state.turns)
+    }
+  })
+})
+
+
+describe("2026-12-29 pyannote 借鉴：会话中心化 / 低置信相似度归属 / 短段核心", () => {
+  test("[FR-009] 会话均值中心化：强共模噪声下仍按说话人分组（原始余弦平均连接会把 B 混入 A）", () => {
+    // 7 个 6 维合成 embedding：4 个 A（前 4 行）与 3 个 B（后 3 行），带很强共模分量，
+    // 原始余弦下 A/B 差异小且平均连接把第 5 段（B）并入 A；减去会话均值后按方向清晰分开。
+    const 共模A1 = [0.573, 0.508, 0.459, 0.45, 0.005, 0.001] as const
+    const 共模A2 = [0.567, 0.491, 0.474, 0.461, -0.003, -0.019] as const
+    const 共模A3 = [0.532, 0.493, 0.482, 0.491, -0.019, -0.013] as const
+    const 共模A4 = [0.553, 0.473, 0.494, 0.475, 0.007, 0.007] as const
+    const 共模B1 = [0.511, 0.525, 0.49, 0.471, -0.0, -0.027] as const
+    const 共模B2 = [0.468, 0.571, 0.475, 0.478, -0.006, 0.022] as const
+    const 共模B3 = [0.501, 0.541, 0.488, 0.462, -0.065, -0.011] as const
+    const segments: VoiceSegmentRecord[] = [
+      段("a1", 0, 1000, "甲", 共模A1),
+      段("b1", 1000, 2000, "乙", 共模B1),
+      段("a2", 2000, 3000, "丙", 共模A2),
+      段("b2", 3000, 4000, "丁", 共模B2),
+      段("a3", 4000, 5000, "戊", 共模A3),
+      段("b3", 5000, 6000, "己", 共模B3),
+      段("a4", 6000, 7000, "庚", 共模A4),
+    ]
+    const result = 聚类说话人(segments, 2)
+    expect(result.status).toBe("clustered")
+    expect(result.speakerCount).toBe(2)
+    const a1 = 按段取分配(result.assignments, "a1").speakerId
+    for (const id of ["a2", "a3", "a4"]) {
+      expect(按段取分配(result.assignments, id).speakerId).toBe(a1)
+    }
+    const b1 = 按段取分配(result.assignments, "b1").speakerId
+    expect(b1).not.toBe(a1)
+    for (const id of ["b2", "b3"]) {
+      expect(按段取分配(result.assignments, id).speakerId).toBe(b1)
+    }
+  })
+
+  test("[FR-024] 短接话（<最小聚类核心时长但有效 embedding）按中心化相似度归属，不按时间最近误归前一说话人", () => {
+    const X = [1, 0, 0, 0] as const
+    const Y = [0, 1, 0, 0] as const
+    const segments: VoiceSegmentRecord[] = [
+      段("a1", 0, 5000, "甲说", X),
+      { id: "short-b", startMs: 6000, endMs: 6300, text: "好的", embedding: Y, rmsDbfs: -25 },
+      段("a2", 20000, 25000, "甲又说", X),
+      段("b1", 30000, 35000, "乙说", Y),
+      段("b2", 36000, 41000, "乙又说", Y),
+    ]
+    const result = 聚类说话人(segments, 2)
+    expect(result.status).toBe("clustered")
+    expect(result.speakerCount).toBe(2)
+    const aId = 按段取分配(result.assignments, "a1").speakerId
+    const bId = 按段取分配(result.assignments, "b1").speakerId
+    expect(aId).not.toBe(bId)
+    expect(按段取分配(result.assignments, "a2").speakerId).toBe(aId)
+    expect(按段取分配(result.assignments, "b2").speakerId).toBe(bId)
+    // 时间上 short-b 紧邻 a1/a2（间隔 1s），但 embedding 指向 B：必须归 B、低置信
+    expect(按段取分配(result.assignments, "short-b")).toMatchObject({ speakerId: bId, confidence: "low" })
+  })
+
+  test("[FR-024] 600ms 短句参与聚类核心（不再被 800ms 切掉），单独说话人可成簇但标低置信", () => {
+    const X = [1, 0, 0, 0] as const
+    const Y = [0, 1, 0, 0] as const
+    const segments: VoiceSegmentRecord[] = [
+      段("a1", 0, 4000, "甲一", X),
+      段("a2", 4000, 8000, "甲二", X),
+      段("a3", 8000, 12000, "甲三", X),
+      { id: "b-short", startMs: 13000, endMs: 13600, text: "好的", embedding: Y, rmsDbfs: -25 },
+    ]
+    const result = 聚类说话人(segments, 2)
+    expect(result.status).toBe("clustered")
+    expect(result.speakerCount).toBe(2)
+    const aId = 按段取分配(result.assignments, "a1").speakerId
+    for (const id of ["a2", "a3"]) {
+      expect(按段取分配(result.assignments, id).speakerId).toBe(aId)
+      expect(按段取分配(result.assignments, id).confidence).toBe("high")
+    }
+    const b = 按段取分配(result.assignments, "b-short")
+    expect(b.speakerId).not.toBe(aId)
+    expect(b.confidence).toBe("low")
+    expect(result.speakers.find((s) => s.id === b.speakerId)?.confidence).toBe("low")
+    expect(result.speakers.find((s) => s.id === aId)?.confidence).toBe("high")
   })
 })

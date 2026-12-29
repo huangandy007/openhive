@@ -20,17 +20,39 @@
 import type { VoiceSegmentRecord } from "../center/views/richtext/voice-session-types"
 import { TIMEOUT_MS, type ProofreadFetch } from "./proofread-api"
 
+export interface SpeakerDiarizationAssignment {
+  readonly segmentId: string
+  readonly speakerId: string
+  readonly confidence: "high" | "low"
+}
+
+export interface SpeakerDiarization {
+  readonly speakers: readonly { readonly id: string }[]
+  readonly assignments: readonly SpeakerDiarizationAssignment[]
+}
+
 export interface DiarizationSession {
   readonly sessionId: string
   readonly segments: readonly VoiceSegmentRecord[]
+  readonly speakerDiarization?: SpeakerDiarization
 }
 
 export type DiarizationOutcome =
-  | { readonly kind: "ok"; readonly sessionId: string; readonly segments: readonly VoiceSegmentRecord[] }
+  | {
+      readonly kind: "ok"
+      readonly sessionId: string
+      readonly segments: readonly VoiceSegmentRecord[]
+      readonly speakerDiarization?: SpeakerDiarization
+    }
   | { readonly kind: "failed" }
 
+export interface DiarizationSessionOptions {
+  /** 预设说话人数（对话固定 2；审讯 2–4）；仅正整数时作为 `?speakers=` 传给后端。 */
+  readonly speakers?: number
+}
+
 export interface DiarizationApi {
-  session(sessionId: string): Promise<DiarizationOutcome>
+  session(sessionId: string, options?: DiarizationSessionOptions): Promise<DiarizationOutcome>
 }
 
 const 路径前缀 = "/stt/diarization/sessions/"
@@ -55,9 +77,42 @@ function 解析段(value: unknown): VoiceSegmentRecord | undefined {
     for (const 分量 of embedding) {
       if (typeof 分量 !== "number" || !Number.isFinite(分量)) return undefined
     }
-    return { id, startMs, endMs, text, embedding: [...embedding] as number[] }
+    const rmsDbfs = value["rmsDbfs"]
+    const speakerStability = value["speakerStability"]
+    if (rmsDbfs !== undefined && (typeof rmsDbfs !== "number" || !Number.isFinite(rmsDbfs))) return undefined
+    if (
+      speakerStability !== undefined &&
+      (typeof speakerStability !== "number" || !Number.isFinite(speakerStability))
+    ) {
+      return undefined
+    }
+    return {
+      id,
+      startMs,
+      endMs,
+      text,
+      embedding: [...embedding] as number[],
+      ...(rmsDbfs === undefined ? {} : { rmsDbfs }),
+      ...(speakerStability === undefined ? {} : { speakerStability }),
+    }
   }
-  return { id, startMs, endMs, text }
+  const rmsOnly = value["rmsDbfs"]
+  const stabilityOnly = value["speakerStability"]
+  if (rmsOnly !== undefined && (typeof rmsOnly !== "number" || !Number.isFinite(rmsOnly))) return undefined
+  if (
+    stabilityOnly !== undefined &&
+    (typeof stabilityOnly !== "number" || !Number.isFinite(stabilityOnly))
+  ) {
+    return undefined
+  }
+  return {
+    id,
+    startMs,
+    endMs,
+    text,
+    ...(rmsOnly === undefined ? {} : { rmsDbfs: rmsOnly }),
+    ...(stabilityOnly === undefined ? {} : { speakerStability: stabilityOnly }),
+  }
 }
 
 async function 查询Json(send: ProofreadFetch, url: string, timeoutMs: number): Promise<unknown | undefined> {
@@ -88,15 +143,59 @@ async function 查询Json(send: ProofreadFetch, url: string, timeoutMs: number):
   }
 }
 
+/** 解析后端混合分离分配；undefined=不带该字段；null=形状非法。 */
+function 解析说话人分离(
+  value: unknown,
+  segments: readonly VoiceSegmentRecord[],
+): SpeakerDiarization | null | undefined {
+  if (value === undefined) return undefined
+  if (!isRecord(value)) return null
+  const rawSpeakers = value["speakers"]
+  const rawAssignments = value["assignments"]
+  if (!Array.isArray(rawSpeakers) || rawSpeakers.length === 0) return null
+  if (!Array.isArray(rawAssignments) || rawAssignments.length === 0) return null
+  const speakers: Array<{ readonly id: string }> = []
+  const speakerIds = new Set<string>()
+  for (const 原始 of rawSpeakers) {
+    if (!isRecord(原始)) return null
+    const id = 原始["id"]
+    if (typeof id !== "string" || id.length === 0 || speakerIds.has(id)) return null
+    speakerIds.add(id)
+    speakers.push({ id })
+  }
+  const segmentIds = new Set(segments.map((段) => 段.id))
+  const assignments: SpeakerDiarizationAssignment[] = []
+  const seenSegments = new Set<string>()
+  for (const 原始 of rawAssignments) {
+    if (!isRecord(原始)) return null
+    const segmentId = 原始["segmentId"]
+    const speakerId = 原始["speakerId"]
+    const confidence = 原始["confidence"]
+    if (typeof segmentId !== "string" || segmentId.length === 0) return null
+    if (!segmentIds.has(segmentId) || seenSegments.has(segmentId)) return null
+    if (typeof speakerId !== "string" || !speakerIds.has(speakerId)) return null
+    if (confidence !== "high" && confidence !== "low") return null
+    seenSegments.add(segmentId)
+    assignments.push({ segmentId, speakerId, confidence })
+  }
+  if (assignments.length !== segments.length) return null
+  return { speakers, assignments }
+}
+
 /** 建一份客户端。`send` 省略 = 真实 `fetch`；测试注入替身。 */
 export function createDiarizationApi(
   send: ProofreadFetch = (input, init) => fetch(input, init),
   timeoutMs = TIMEOUT_MS,
 ): DiarizationApi {
   return {
-    async session(sessionId) {
+    async session(sessionId, options) {
       if (sessionId.trim().length === 0) return { kind: "failed" }
-      const body = await 查询Json(send, `${路径前缀}${encodeURIComponent(sessionId)}`, timeoutMs)
+      const speakers = options?.speakers
+      const query =
+        typeof speakers === "number" && Number.isInteger(speakers) && speakers > 0 && speakers <= 8
+          ? `?speakers=${speakers}`
+          : ""
+      const body = await 查询Json(send, `${路径前缀}${encodeURIComponent(sessionId)}${query}`, timeoutMs)
       if (!isRecord(body)) return { kind: "failed" }
       const 返回id = body["sessionId"]
       const 原始段们 = body["segments"]
@@ -111,7 +210,14 @@ export function createDiarizationApi(
         已见id.add(段.id)
         segments.push(段)
       }
-      return { kind: "ok", sessionId: 返回id, segments }
+      const speakerDiarization = 解析说话人分离(body["speakerDiarization"], segments)
+      if (speakerDiarization === null) return { kind: "failed" }
+      return {
+        kind: "ok",
+        sessionId: 返回id,
+        segments,
+        ...(speakerDiarization === undefined ? {} : { speakerDiarization }),
+      }
     },
   }
 }

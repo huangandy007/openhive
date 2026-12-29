@@ -157,6 +157,9 @@ describe("对话整理规则契约 [FR-011][FR-012][FR-027]", () => {
     expect(对话整理规则).toContain("不强制问答结构")
     expect(对话整理规则).toContain("不得输出 qa 块")
     expect(对话整理规则).toContain("不得改变说话人归属")
+    expect(对话整理规则).toContain("必须删除")
+    expect(对话整理规则).toContain("嗯")
+    expect(对话整理规则).toContain("啊啊啊啊啊")
     expect(对话整理规则).toContain("不得生成来源没有的内容")
   })
 

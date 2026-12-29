@@ -385,3 +385,261 @@
 | `sh -n deploy/voice/entrypoint.sh` / `sh -n deploy/voice/nginx/entrypoint.sh` | 均无输出 | 0 / 0 |
 
 **仍未跑**：目标机 nginx 运行期（`nginx -t`、无 Origin 同源 GET 返回 200/404、WS 关闭期间并发查询不 429、真实 429/保护矩阵、`check.sh` 11 项）记「未跑（目标机）」（G-06）；任意自由文本专名 NER/语义新事实不做（设计边界，G-11）。
+
+
+## 7. 真实样本修复轮（2026-12-28：双人模式原始转写/聚类/整理/同时说话）
+
+> 样本：`d:/project/study/openhive/tmp/stt-servers-voices/12月28日 刘承.m4a`（58.517s）。真实 8002 会话 `9ff8fe16-…` 暴露：短段离线解码丢上下文（集火/我现在还没必要）、低能量尾段「啊。」抢第二说话人簇、逐轮校对无相邻上下文、同时说话无检测/无段内拆分入口。命令均带 `timeout`；未动运行中的真栈 8002/3010、未改 `D:/openhive-stack-state`；真实链路回放用临时 8003（用完已停）。
+
+### 7.1 RED / GREEN / MUTATION
+
+- **STT 2pass（`deploy/voice/stt/2pass`）**
+  - RED：新增 `tests/test_voice_quality_fixes.py` 10 例（rmsDbfs、speakerStability、短句上下文+时间戳剥离、无时间戳回退、上下文尾缓冲有界、手动标点、无 fsmn-vad/队列配置）→ 修复前 `7 failed / 1 passed`（缺字段/上下文/标点/配置不匹配）；补标点两例后再次 RED `2 failed`（无 fsmn 时 punc 未生效）。
+  - GREEN：`PYTHONPATH=D:/stt-server/src PYTHONUTF8=1 pytest tests -q` → `76 passed in 0.93s`。
+  - MUTATION（均还原复跑 76 passed）：① 禁用短句上下文（`use_context = False`）→ `3 failed`；② 禁用 `_punctuate` → `2 failed`；③ 禁用 `extract_details` stability → `1 failed`。
+  - 语义：`vad_model: null` 去掉二次 VAD（保留 `_punctuate` 手动调 ct-punc）；短于等于 4s 的段用 4s 滚动 PCM 尾缓冲做上文解码并用 token timestamp 剥离上文；每段记录 `rmsDbfs`，≥4s 且 3 个等分块都有语音时记录 `speakerStability`（最小两两余弦，fail-open）；`audio_queue_chunks` 256→1024。
+- **前端聚类/拆分/校对上下文（`packages/app`）**
+  - RED：聚类夹具（合成 6 维复现真实相似度结构：A{1,4} 组内 0.646、B{2,3,5,6} 组内 0.93+、A↔B≈0.55、低能量 seg7、短 390ms 段、stability 0.2 混合段）与 `textOffset` 单段拆分、controller/UI、逐轮校对上下文共新增 9 例 → 修复前对应断言红（噪声段抢簇、混合段高置信、`result.segments` 缺失、请求无 context、UI 无 `text:3` 选项）。
+  - GREEN：
+    - `timeout 300 bun test --conditions=browser --preload ./happydom.ts --preload ./solid-jsx.ts <9 个 voice031/diarization 文件>` → `267 pass / 0 fail / 9422 expect()`；
+    - `timeout 240 bun test --conditions=solid ... src/voice src/center/views/richtext` → `337 pass / 0 fail / 1609 expect()`（17 文件）；
+    - `timeout 300 bun run typecheck` → `$ tsgo -b` 无报错。
+  - MUTATION（均还原复跑绿）：① `不参与聚类核心` 恒 false → cluster 文件 `3 failed`（低能量/过短/stability 混合三例）；② 校对上下文改为 undefined → controller 文件 `2 failed`（相邻上下文/截断两例）。
+  - 语义：缺 embedding/低能量（rmsDbfs≤-45）/过短（<800ms）/speakerStability<0.5 的段不参与聚类核心，按时间最近归簇并标 low；`拆分说话人` 新增 `textOffset`（按字符占比切段/估算时间）并返回 `segments`；UI 拆分点增加轮次原文标点后的 `text:<offset>`；对话逐轮 `contextBefore/contextAfter` 取相邻轮次原文（各截断 300 字，前文取尾/后文取头）。
+- **真实回放（临时 8003，更新后 2pass）**
+  - `liucheng.wav` 58.517s 流式回放：`audio_seconds=58.517`、**0 次 `audio.dropped`**；输出 `呃，沙市沙市1个民房起火。`（原「集火/救火」）与 `火现在还没灭，但是火势…`（原「我现在还没必要」）；
+  - 8 段质量字段：seg-4 `rms=-24.7/stability=0.642`、seg-6 `-26.0/0.748`、seg-7 `-25.9/0.196`（疑似含对方「哦好的」→标低置信）、seg-8 `rms=-38.2/dur=390ms`（过短→不入核心）；前端 `聚类说话人` 实跑得到 2 说话人、seg-7/seg-8 低置信；**未自动分离真实同时说话**（031 范围外，保留低置信+手动段内拆分）。
+  - 已知残余：真实麦克风采集音频仍可能把「搞不蛮清/抓肉/扛腊肉」等识别错；段内拆分在设置 correctedText 后会使受影响轮次校对重置；时间戳仍是 ingest 近似。
+
+### 7.2 本轮门禁
+
+| 命令 | 实际输出 | 退出码 |
+|---|---|---|
+| `P` `cd deploy/voice/stt/2pass && PYTHONPATH=D:/stt-server/src PYTHONUTF8=1 pytest tests -q` | `76 passed in 0.93s` | 0 |
+| `B` 9 个 voice031/diarization 测试文件（browser + happydom + solid-jsx） | `267 pass / 0 fail / 9422 expect()` | 0 |
+| `B` `packages/app` unit-mode `src/voice src/center/views/richtext`（solid） | `337 pass / 0 fail / 1609 expect()` | 0 |
+| `cd packages/app && bun run typecheck` | `$ tsgo -b` 无报错 | 0 |
+| `bunx oxlint` 5 个改动生产文件（根目录） | `Found 65 warnings and 0 errors` | 0 |
+| `bun deploy/voice/assert-assets.ts` | `全部通过：164 项静态断言` | 0 |
+| 临时 8003 回放 `liucheng.wav` | `SESSION summary audio_seconds=58.517`、无 `audio.dropped`；关键句「起火/火现在还没灭」 | 0 |
+
+
+## 8. 用户复测反馈轮（2026-12-29：空段抢簇 + 语气词残留）
+
+> 复测环境确认：内核 4711 08:07:55 启动、前端 3010 08:08:51 启动、STT 8002 08:07:57 启动（外层启动 shim 已将 `--config` 重写到仓库最新 `deploy/voice/stt/2pass/configs/2pass.yaml`）；08:12 会话 `dd9a56da-…` 已带 `rmsDbfs`/`speakerStability`，确认跑上一轮最新代码。
+
+### 8.1 RED / GREEN / MUTATION
+
+- **说话人分不开（08:12 会话 seg-8 空文本段抢第二簇）**
+  - 证据：`dd9a56da…` 8 段中 seg-8 `dur=2010ms / rms=-36.3 / text="" / embedding 与所有人正交`；旧过滤只拦 rms≤-45、dur<800ms、stability<0.5，seg-8 通过并独占第二簇，其余 7 段全归说话人1。
+  - RED：Python 新增空 final 文本不写会话表用例；前端聚类新增空文本段/纯语气词段夹具 → 修复前红。
+  - GREEN：后端 final 文本无字母/数字/汉字时不 append 段；前端聚类在有其它有文本候选时排除空文本/纯语气词段（全空时回退旧行为保持既有空文本用例），仍按时间最近低置信归属；真实 08:12 会话 JSON 重算 → 说话人2={seg1 low, seg2 问「哪里又发生了火灾」, seg5 问「什么原因」}，说话人1={seg3/4/6 回答, seg7 low 混合, seg8 low 空段}。
+  - MUTATION：去掉后端 `_has_text_content` 守卫 → Python 1 failed；去掉前端 `文本候选` 过滤 → cluster 2 failed；均还原复跑绿。
+- **语气词残留（嗯/啊/哦/额/呃）**
+  - RED：`清理语气词` 及 proofread 集成、提示词契约、controller 空校对结果用例先红（导出缺失/断言不符）。
+  - GREEN：
+    - `voice-proofread.ts` 新增确定性 `清理语气词`：删除独立/连续重复语气词（嗯/呃/额/哦/噢/喔/唉/哎/诶/啊/呀）、句末语气词与「好的好的」类提示词约束；保护「金额/名额/余额」等词中的「额」；全语气词文本返回空串；
+    - 提示词规则 15 + 对话整理规则明确必须删除；controller 接受 `corrected=true, text=""` 的已清理轮次（空白 `"   "` 响应仍按失败），原始层插入跳过空轮；
+    - 前端 `纯语气词段` 不参与聚类核心，低置信归时间最近簇（§9 已改为有有效 embedding 时按中心化相似度归属）。
+  - MUTATION：禁用 proofread 的 `清理语气词` 调用 → proofread 集成 1 failed；回退 controller 空文本分支 → controller 1 failed；均还原复跑绿。
+- **残余边界**：确定性清理不处理「沙市沙市/了了/到到场」等复词（交给提示词模型）；整轮空文本卡片在原始层仍占一行时间/说话人（插入文本已跳过）；当前运行中的内核/8002 是本轮改动前启动的旧进程，需重启后真栈才加载新代码。
+
+### 8.2 本轮门禁
+
+| 命令 | 实际输出 | 退出码 |
+|---|---|---|
+| `P` `deploy/voice/stt/2pass`: `PYTHONPATH=D:/stt-server/src PYTHONUTF8=1 pytest tests -q` | `77 passed in 1.00s` | 0 |
+| `O` 8 个 `openhive-voice-proofread*.test.ts` + `openhive-voice-structure*.test.ts` | `199 pass / 0 fail / 1016 expect()` | 0 |
+| `cd packages/opencode && bun run typecheck` | `$ tsgo --noEmit` 无报错 | 0 |
+| `B` 9 个 voice031/diarization 测试文件（browser + happydom + solid-jsx） | `270 pass / 0 fail / 9445 expect()` | 0 |
+| `cd packages/app && bun run typecheck` | `$ tsgo -b` 无报错 | 0 |
+| `cd packages/app` unit-mode `src/voice src/center/views/richtext` | `339 pass / 0 fail / 1626 expect()`（17 文件） | 0 |
+| `bunx oxlint` 7 个改动生产文件（根目录） | `Found 66 warnings and 0 errors` | 0 |
+| 真实 08:12 会话 JSON 重算 `聚类说话人` | `clustered 2`：s2={seg1 low, seg2, seg5}；s1={seg3, seg4, seg6, seg7 low, seg8 low} | 0 |
+
+
+## 9. 用户反馈轮（2026-12-29：短接话分离 / 借鉴 pyannote-audio）
+
+> 用户指出：说话人分离比上一轮好一些，但“说的不多的情况下另一人又接话”仍难分离正确；要求先学习本机 `D:/project/study/openhive/pyannote-audio-main` 再决定借鉴。
+> 参考 pyannote 源码：`src/pyannote/audio/pipelines/clustering.py`（`filter_embeddings` / `assign_embeddings` / `AgglomerativeClustering` / `VBxClustering`）、`src/pyannote/audio/pipelines/speaker_diarization.py`（按 chunk/local speaker 提 embedding、聚类、`reconstruct`）、`src/pyannote/audio/core/plda.py` + `utils/vbx.py`（x-vector 变换：中心化/白化/LDA + PLDA）。
+
+### 9.1 借鉴与取舍
+
+- **借鉴 1（核心）**：pyannote 聚类前对 embedding 做 PLDA/x-vector 变换（含去均值/白化/LDA），并在 `BaseClustering.assign_embeddings` 中把所有 embedding（含未参与拟合的）按质心余弦归属。我们没有 cam++ 对应的预训练 `xvec_transform.npz` / `plda.npz`，因此采用无模型的**会话均值中心化 + 单位化**近似（去同一录音/麦克风的共模分量），聚类与质心归属都在中心化空间进行。
+- **借鉴 2**：所有有效主维度 embedding（短段/空白/纯语气词/疑似混合等非核心段）一律按中心化余弦归属最近簇，仅缺 embedding/非法向量/低能量噪声回退时间最近；修复“短接话紧邻上一说话人时按时间最近必错”的问题。
+- **借鉴 3**：不再一味用 800ms 硬切短段；400–800ms 短句可进入聚类核心（400–800ms 一律低置信），使“另一人只说一两句短话”也能形成自己的簇。
+- **未照搬**：VBx/PLDA 软聚类（缺 cam++ 预训练变换与调参数据）、神经 segmentation/speech separation（本机无模型；单 VAD 段内完全重叠/抢话的自动拆分仍留待下一步词级对齐）、固定人数 preset 仍保留（对话=2/审讯=3 可配）。
+- 文件：`packages/app/src/center/views/richtext/voice-speaker-cluster.ts`；契约同步 `contracts/stt-diarization.md`、`contracts/voice-ui-state.md`。
+
+### 9.2 证据（真实样本 / 同录音标记切片）
+
+- 取自 `liucheng.wav`（与 08:12 会话同一录音）的说话人标记切片（A=提问者、B=回答者；含 0.5–0.8s 短切片）：原始余弦平均连接准确率 `0.58`，中心化后 `0.92`；真实 08:12 会话 core5 同人/异人余弦均值差 `0.257 → 0.758`；`session-9ff8fe16` 含尾段“啊。”时原始余弦把 6 段并成 1 簇（该尾段单独成簇），中心化后稳定分出 A{seg1,seg4,seg7}/B{seg2,3,5,6}。
+- 旧实现复现场景（用实际 `聚类说话人` 跑）：A 有 2 段长句 + B 只有 4 段 0.5–0.8s 短接话 → 旧逻辑仅 1/4 B 正确（B_s2 成 s2，其余并入 A）；A 有 2 段 + B 仅 1 段 500ms → 旧逻辑把 B 排除核心、强制 K=2 把 A 两段拆成两个说话人。新实现：前者 4/4 正确，后者 A 全归 s1、B 单独 s2 低置信；真实 08:12 会话 JSON 重算 `clustered 2`：s2={seg1 low, seg2 high, seg5 high, seg8 low}，s1={seg3 high, seg4 high, seg6 high, seg7 low}。
+- **RED**：新增 3 条用例 + 更新纯语气词段归属断言（`voice031-speaker-cluster.test.ts`）→ 修复前 `31 pass / 4 fail`（中心化共模夹具把 B1 混入 A；短接话被时间最近归 A；600ms 短句被 800ms 切掉致 A 被拆；纯语气词段按时间归 B 而非按 embedding 归 A）。
+- **GREEN**：`voice031-speaker-cluster.test.ts` → `35 pass / 0 fail / 470 expect()`。
+- **MUTATION**（均还原）：
+  - M1 关闭会话中心化（居中向量直接返回原始向量）→ `1 failed / 34 pass`（中心化共模夹具红）；
+  - M2 关闭非核心段相似度归属（改回时间最近）→ `2 failed / 33 pass`（短接话 + 纯语气词归属红）；
+  - M3 核心时长阈值改回 800ms → `1 failed / 34 pass`（600ms 短句用例红）；
+  - M4 去掉 400–800ms 低置信时长守卫 → `1 failed / 34 pass`（600ms 短句置信红）。
+
+### 9.3 本轮门禁
+
+| 命令 | 实际输出 | 退出码 |
+|---|---|---|
+| `B` 9 个 voice031/diarization 测试文件（browser + happydom + solid-jsx） | `273 pass / 0 fail / 9469 expect()` | 0 |
+| `cd packages/app && bun run typecheck` | `$ tsgo -b` 无报错 | 0 |
+| `bunx oxlint` 7 个改动生产文件（根目录） | `Found 81 warnings and 0 errors` | 0 |
+
+> 本轮仅改前端聚类/契约文档；后端 Python 与内核代码未改。前端 Vite 3010 刷新页面即加载新代码，无需重启内核/STT。残余边界见 §9.1：单个 VAD 段内两人完全重叠/连续抢话仍不自动拆分（`speakerStability` 低置信 + 手工 `textOffset` 拆分）；纯语气词/空白/极短 <400ms 段仍不入核心；对话模式仍按预设强制 2 簇（单人录音会拆成 2 簇）。
+
+
+## 10. 前端交互优化轮（2026-12-29：先选模式再录音 / 停止后列表滚动）
+
+### 10.1 需求与实现
+
+- **先选模式再开始录音**：编辑态此前只显示 `document-voice-entry`「🎤 语音输入」，点击即按默认 `dictation` 起录；用户要双人对话/多人审讯只能先停录再切模式。现在 `DocumentVoice` 收起态入口区直接展示 `document-voice-mode-select` 三模式按钮（默认单人口述），可先选模式；再点入口才按所选模式开始录音（无草稿时展开 + 起录，有草稿时只展开）；收起态也显示未插入草稿切换被拒提示 `document-voice-mode-hint`。展开面板内模式选择保持不变；右栏 025 隔离不变（仍无模式选择）。
+- **停止后识别内容垂直滚动**：`document-voice-raw-view` 与 `document-voice-record-view` 增加 `max-h-[40vh] overflow-y-auto pr-1`，长对话/整理块列表在面板内垂直滚动，不再被裁切到只剩几条。
+- 文件：`packages/app/src/center/views/richtext/voice-panel.tsx`、`packages/app/src/center/views/richtext/voice-session-view.tsx`；契约同步 `contracts/voice-ui-state.md`。
+
+### 10.2 RED / GREEN / MUTATION
+
+- **RED**：修改/新增用例（收起态出现模式选择、收起态先选双人对话再点入口以对话模式起录、收起态草稿切换提示、原始/整理层滚动容器类）→ 实现前 3 个文件 `82 pass / 6 fail`。
+- **GREEN**：3 个文件 `88 pass / 0 fail / 2288 expect()`。
+- **MUTATION**（均还原）：
+  - M5 去掉收起态 `{模式选择区()}` → `5 failed / 40 pass`（panel + richtext 收起态/先选模式/入口建连用例红）；
+  - M6 去掉收起态 `{模式提示区()}` → `1 failed / 22 pass`（收起态草稿切换提示红）；
+  - M7 去掉原始/整理层 `overflow-y-auto` → `1 failed`（垂直滚动容器用例红）。
+
+### 10.3 本轮门禁
+
+| 命令 | 实际输出 | 退出码 |
+|---|---|---|
+| `B` 9 个 voice031/diarization 测试文件（browser + happydom + solid-jsx） | `276 pass / 0 fail / 9507 expect()` | 0 |
+| `B` 6 个 voice 面板/富文本/生命周期测试文件（含 030 `voice-panel.test.tsx`） | `168 pass / 0 fail / 3392 expect()` | 0 |
+| `B` 右栏隔离 2 个 `session-panel` 用例 | `2 pass / 0 fail / 342 expect()` | 0 |
+| `cd packages/app && bun run typecheck` | `$ tsgo -b` 无报错 | 0 |
+| `bunx oxlint` 8 个改动生产文件（根目录） | `Found 81 warnings and 0 errors` | 0 |
+
+> 本轮仅改前端组件/样式与契约/测试；Vite 前端刷新即生效，无需重启内核/STT。happy-dom 只断言滚动容器类名与模式流程；真实浏览器里的滚动条视觉与布局几何需刷新页面目视确认（未做真浏览器几何探针）。未提交、未推送。
+
+
+## 11. 说话人分离升级：pyannote 启发 + 后端混合分离（2026-12-29）
+
+### 11.1 背景 / 调研证据（CPU，无需 GPU）
+
+- 下载模型到 `D:/stt-server/models/openhive-diarization/`（公共镜像 / HF，不入 git）：WeSpeaker ResNet34（约 26.6MB，CC-BY-4.0，与 `pyannote/wespeaker-voxceleb-resnet34-LM` 权重逐元素一致）、PLDA (`plda.npz` / `xvec_transform.npz`，约 0.3MB，CC-BY-4.0)、community-1 分割/embedding 权重（约 33MB）。环境 `pyannote.audio 4.0.4` + `torch 2.10 CPU`。
+- 官方样例 `pyannote-audio-main/src/pyannote/audio/sample/sample.wav`（30s 有 RTTM）：community-1 管线输出与标注基本逐段一致，证明权重/环境正常；CPU 推理 `9.3s`（RTF≈0.31）。
+- 真实 `liucheng.wav`（58.5s，2 人交替 + 短接话）：community-1 自动把几乎全部语音判为 `SPEAKER_00`（仅 4 处重叠碎片为 `SPEAKER_01`），强制 `num_speakers=2` 只按时间切成两半；3.1 风格管线（segmentation-3.0 + WeSpeaker + AHC）同样失败。结论：直接套完整 pyannote 分割模型在本场景不可用。
+- 改用 **WeSpeaker 滑窗 embedding + PLDA + VBx** 后，`liucheng.wav` 自动得到 2 人且能把「什么原因？起火的？」「火灭了吗？」等短句从长回答中分出；`王兴宇` 等录音同样 2 人。CPU 全流水线（community-1）22s/58.5s（RTF≈0.38），滑窗 embedding 冷启 9.35s / 热启 2.33s（58.5s 音频，RTF≈0.04，99 窗）。
+
+### 11.2 实现（后端混合分离 + 前端消费）
+
+- `deploy/voice/stt/2pass/speaker_diarization.py`（新）：`build_window_slices`（1500ms/500ms 滑窗，短段整段一窗、低能量过滤）、`PldaVbxClusterer`（纯 numpy PLDA 变换 + VBx EM；与 pyannote 参考实现输出一致；VBx 自动人数与预设不一致时退回确定性 KMeans 强制人数）、`reconstruct_speaker_turns`（三角权重聚合 + Viterbi + 短轮合并）、`build_word_spans`（把 ASR token 时间戳对齐到最终文本字符跨度）、`split_segments_by_turns`（按词级时间戳切分跨说话人段，标点归前词）、`DiarizationEngine` / `LazyHybridDiarizer`（懒加载，任何失败 fail-open）。
+- `deploy/voice/stt/2pass/wespeaker_model.py`（新）：独立 WeSpeaker ResNet34 推理（不依赖生产镜像未安装的 pyannote.audio）；与 pyannote 输出逐元素 `max diff = 0.0`。
+- `diarization.py`：会话表新增 `append_windows`（最多 20k 窗）、`append_segment(words=...)`、`set_speaker_diarizer`；`snapshot(session_id, num_speakers=...)` 在锁外执行混合分离并输出 `speakerDiarization`（`speakers` + 覆盖全部返回段的 `assignments`）；失败/缺资产保持旧形状；内部 `words` 不下发。HTTP 中间件解析 `GET .../sessions/{id}?speakers=N`（1–8，非法忽略）。
+- `stt_2pass.py`：`TwoPassStream.finalize` 并行执行离线解码（新增 `_offline_decode_with_tokens`，保持既有 `_offline_text*` 兼容）、cam++ embedding、混合滑窗 embedding；写入段 `words` 与窗口；`TwoPassBackend` 新增 `diarization_model`/`diarization_model_dir`/`diarization_plda_dir`/`diarization_window_ms`/`diarization_hop_ms`/`diarization_min_turn_ms` 选项并解析本地资产（缺失 fail-open）；`configs/2pass.yaml` 默认 `diarization_model: wespeaker`、1500/500/600。
+- 前端：`diarization-api.ts` 解析可选 `speakerDiarization`（分段覆盖/置信/关系严格校验）+ `speakers` 查询参数；`voice-draft-controller.ts` 优先使用后端分配（跳过前端聚类，低置信传递），覆盖不完整回退 `聚类说话人`。
+- 部署资产：`MODELS.md`、`models.sha256.example`、`assert-assets.ts`（新增 2pass 文件读取与 `diarization_model` 配置断言，共 165 项静态断言）；本地模型缓存已放置 `D:/stt-server/models/openhive-diarization/{wespeaker,plda}`。
+
+### 11.3 真实回放（临时 8003，CPU，真实模型 + 真实 2pass WS 链路）
+
+- `liucheng.wav`（58.5s，实时速率 1.0 回放）：`8 finals / 14 segments / 2 speakers`；后端按词级时间戳切出并分配：
+  - s2（问/接话）：`那个哪里又发生了火灾啊？`、`没问题吧，`、`什么原因？起火的？`、`是扛腊肉吧。`、`火灭了吗？`
+  - s1（回答）：`那个哎哎。`、`沙市沙市1个民房起火。`、`没有人员被困。然后现在是消防已经到场了……`、`呃，原那个杂物啊……`、`又`、`对，估计是这个哦……`、`火现在还没灭，但是火势是减小了……`
+  - 已知残余：`呃，`（7.0-7.6s）被边界切到 s2；`哦，好的好的` 仍留在 s1 未单独分出；边界为 1.5s 滑窗平滑结果（±1s）。
+- `12月14日 王兴宇.wav`（56.3s，实时回放）：`3 finals / 13 segments / 2 speakers`，按轮次交替（与滑窗原型一致）；短边界文字切分粒度偏粗，后续词级对齐阶段继续打磨。
+- 前端真实解析器消费 8003 实际响应：`createDiarizationApi().session("replay-hybrid-2",{speakers:2})` → `ok`，14 段 + `speakerDiarization`（2 speakers / 14 assignments 全部覆盖）。
+
+### 11.4 RED / GREEN / MUTATION
+
+- **RED**：新增 Python 核心/注册表/流测试与前端 API/控制器测试先行；前端 3 个新用例红（非法 `speakerDiarization` 未拒绝、合法字段/查询参数未透传、控制器未走后端分配），随后全绿。
+- **GREEN**：Python `98 passed`；前端 9 文件 `281 pass / 0 fail / 9529 expect()`。
+- **MUTATION**（均还原）：
+  - M8 `stt_2pass` 不传 `words` → stream 测试 `1 failed / 3 passed`；
+  - M9 关闭强制人数 KMeans 回退 → `1 failed / 8 passed`；
+  - M10 registry 跳过 diarizer → registry + middleware `4 failed / 28 passed`；
+  - M11 中间件忽略 `speakers` 查询参数 → middleware `1 failed / 25 passed`；
+  - M12 前端解析器忽略 `speakerDiarization` → API `2 failed / 13 passed`；
+  - M13 控制器忽略后端分配 → controller `1 failed / 1 passed`；
+  - M14 API 丢弃 `?speakers=` → API `1 failed / 14 passed`。
+
+### 11.5 本轮门禁
+
+| 命令 | 实际输出 | 退出码 |
+|---|---|---|
+| `P` `deploy/voice/stt/2pass`: `PYTHONPATH=D:/stt-server/src;. PYTHONUTF8=1 pytest tests -q` | `98 passed in 2.49s` | 0 |
+| `B` 9 个 voice031/diarization 测试文件（browser + happydom + solid-jsx） | `281 pass / 0 fail / 9529 expect()` | 0 |
+| `B` 030 面板/富文本/生命周期 + 右栏隔离（过滤用例） | `9 pass / 0 fail / 402 expect()` | 0 |
+| `cd packages/app && bun run typecheck` | `$ tsgo -b` 无报错 | 0 |
+| `bunx oxlint` 5 个改动前端生产文件（根目录） | `Found 81 warnings and 0 errors` | 0 |
+| `bun deploy/voice/assert-assets.ts` | `全部通过：165 项静态断言` | 0 |
+| 临时 8003 真实回放（liucheng / 王兴宇） | 均 2 speakers；liucheng 14 段、王兴宇 13 段；前端解析器消费成功 | 0 |
+
+> 残余/未验：尚无人工标注 ground truth，当前为真实回放 + 语义核对；边界精度受 1.5s 窗限制，`呃`/句首短语气词可能切到相邻说话人，个别短轮会被平滑合并/切分；长句内极端短附和（<1s）仍可能漏检；2 小时真实验收与目标机部署（真实镜像内加载 WeSpeaker/PLDA、模型哈希清单）未跑。当前真栈 8002/内核为旧进程，需重启 8002 加载新 2pass 代码与模型资产后才能在前端验证；前端刷新加载新解析器。
+
+## 12. 切点首字归属修复：标点回吸（2026-12-29）
+
+### 12.1 现象与根因
+
+- 用户实测转写出现切点晚一个字：`…十三皇子。陛` | `下再问100遍…`、`…由着你？既` | `然父子…`、`…厌弃皇家，朕` | `便让你…`。
+- 根因：`split_segments_by_turns` 按每个 ASR 字 token 的时间区间与 turn 取最大重叠直接归属；turn 边界来自 1.5s 滑窗 / 500ms hop / 250ms 帧 + Viterbi 平滑，天然有几个字的时间误差（±几百 ms）。当估计边界晚落一个字，标点后的首字就会被分给上一说话人。
+- 复现（单测合成 token）：`朕恢复玉牒。陛下再问` + turn 边界 620ms（字步长 100ms）→ 实际输出 `['朕恢复玉牒。陛', '下再问']`，与用户反馈形态一致。
+
+### 12.2 修复
+
+- `speaker_diarization.py` 新增 `_has_punctuation_between` / `_snap_group_boundaries`：分组后，对每个 speaker 切换点向前查看最多 `DEFAULT_BOUNDARY_SNAP_TOKENS=3` 个 token，在 `DEFAULT_BOUNDARY_SNAP_MS=800ms` 内选择距原始切换时间最近、且与前词之间存在标点/符号间隙的词边界；只向前吸附（不抢下一说话人的句首词）。无标点切点保持原样。
+- 契约同步：`contracts/stt-diarization.md` §1。
+
+### 12.3 RED / GREEN / MUTATION
+
+- **RED**：`test_split_segments_by_turns_snaps_late_turn_boundary_to_preceding_punctuation` → `1 failed, 1 passed`，失败实得 `['朕恢复玉牒。陛', '下再问']`。
+- **GREEN**：`tests/test_speaker_diarization.py` → `11 passed`；全量 2pass → `100 passed in 2.45s`。
+- **MUTATION**（已还原）：删掉 `groups = _snap_group_boundaries(text, groups)` → 新用例 `1 failed / 10 passed`（同样红在 `朕恢复玉牒。陛`）。
+- **同类落点 grep**：`split_segments_by_turns` 仅由 `diarization.py` registry 调用；前端/内核无词级文本切分逻辑，`charStart/charEnd` 仅在本文件与 registry 输入清洗使用。
+
+### 12.4 门禁与残余
+
+| 命令 | 实际输出 | 退出码 |
+|---|---|---|
+| `P` `deploy/voice/stt/2pass`: `PYTHONPATH=D:/stt-server/src;. PYTHONUTF8=1 pytest tests -q` | `100 passed in 2.45s` | 0 |
+| `bun deploy/voice/assert-assets.ts` | `全部通过：165 项静态断言` | 0 |
+
+> 本轮只修“标点后首字归属”；用户贴的转写中 16–37s / 37–58s 仍把多句不同角色合并为同一人（含「来人！奴才在」「该当死罪」「陛下，赵警元…」），属于说话人轮次漏检/人数不足（若音频实际 >2 人却在双人模式强制 K=2 会合并），不是单字吸附能解决的。未拿到该段原始录音/会话，未做该录音真机回归；需重启 8002 后再实测。未提交、未推送。
+
+## 13. 复杂双人剧集转写的转换修复（2026-12-29）
+
+### 13.1 真实会话取证（8002，session `479052b7-ed4f-4d0b-9b16-c1e073b6ab27`）
+
+- 42s 录音、5 个 final；`seg-2` 为 3.28–33.28s（正好 30s，`max_utterance_ms=30000` 强制切分），能量 VAD 全程未检测到 800ms 静音（背景音/BGM 使能量高于 -40 dBFS）。
+- 会话查询 `?speakers=2` 把 `seg-2` 及后续段切成 12 段，出现：
+  - `野`（s1，32.39–32.59）| `兽若来。`+`该跑的不是我。`+`这里便是我下1个落脚点吗？`+`倒是比冷宫要好上不`（s2，32.59–39.40）| `少。`（s1，39.40–41.18）；
+  - 同一会话 `?speakers=3` 时 `兽若来…不少。` 单独成簇 `s3`，说明 `?speakers=2` 的强制 KMeans 把长句并入了另一说话人；
+  - 部分子段丢失 `embedding` 等原段字段（split 分支只构造了 id/startMs/endMs/text）。
+- 文本侧：`to_arabic` 把「上一个守北门的」「下一个落脚点」改成「上1个」「下1个」。
+
+### 13.2 本轮修复
+
+- `speaker_diarization.py` 新增 `filter_windows_by_word_overlap`：按 ASR 词时间戳合并语音区间，聚类前丢弃与语音重叠 <200ms 的静音/BGM 窗口；无词段保留自身窗口；无词/全被过滤时 fail-open 返回原窗口。`diarization.py` snapshot 在调用 diarizer 前应用。
+- `split_segments_by_turns` 的 split 子段改为保留原段其余字段（`**base`，仅覆盖 id/startMs/endMs/text，`words` 仍不下发）。
+- `zh_numbers.py`：`一+个` 前接 `上下第另每某这那同单逐` 等序数/指代词时保持汉字「一个」；计数「一个」仍转「1个」。
+- 评估但未改：Silero VAD（本机下载 `silero_vad.onnx`）在 `liucheng`/`王兴宇`/`刘翠兰` 上对比能量 VAD：阈 0.5/静音 800ms 时 utterance 反更少（liucheng 8→5，刘翠兰 8→6），`王兴宇` 仍顶到 29.9s 上限；故保留 2pass 现有能量 VAD 配置，不盲切。
+
+### 13.3 RED / GREEN / MUTATION
+
+- **RED**：新增 4 条用例先行，实得 4 failed：子段丢元数据、窗口未过滤（diarizer 收到 3 窗而非 2 窗）、`上1个` 未保持、过滤后的 fallback 断言。
+- **GREEN**：全量 2pass `102 passed in 2.42s`。
+- **MUTATION**（均还原）：
+  - M15 snapshot 改用未过滤窗口 → registry 过滤用例 `1 failed`；
+  - M16 split 子段去掉 `**base` → 元数据用例 `1 failed`；
+  - M17 关闭序数「一个」例外 → 数字规范化用例 `1 failed`。
+- 真实回放（临时 8003，`12月28日 刘承 2.wav` 11s，速度 1.0）：3 finals / 3 segments / 1 speaker，`ERRORS 0`，会话响应正常。
+
+### 13.4 门禁与残余
+
+| 命令 | 实际输出 | 退出码 |
+|---|---|---|
+| `P` `deploy/voice/stt/2pass`: `PYTHONPATH=D:/stt-server/src;. PYTHONUTF8=1 pytest tests -q` | `102 passed` | 0 |
+| `bun deploy/voice/assert-assets.ts` | `全部通过：165 项静态断言` | 0 |
+
+> 残余：本机没有这段剧集录音，无法对 `?speakers=2` 的错误长句归属做改后真机对比；已针对“静音/BGM 窗口污染聚类”加词时间过滤，需要重启 8002 后重录同一段验证。若仍有长句归属错，请提供该 42s 录音文件以便离线复现转的 turn/gamma 并调聚类。`爱你。`「屋里野够来了」属 ASR 同音误识，未做规则硬改。未提交、未推送。
