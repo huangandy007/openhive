@@ -11,8 +11,10 @@ const 冲突文案 = {
   failed: "冲突提示：失败",
   detailTitle: "冲突提示",
   detailPending: (count: number) => `待处理冲突 ${count} 条（仅统计须处理）`,
+  detailNone: "暂无待处理冲突",
   detailFailed: "冲突记录读取失败：文件缺失或损坏",
   detailPendingHint: "点击打开冲突清单",
+  detailNoneHint: "点击打开冲突清单查看",
   detailFailedHint: "点击打开冲突清单查看",
 } as const
 
@@ -31,7 +33,8 @@ function 冲突详情卡(props: { readonly 状态: string; readonly 提示: stri
  *
  * 门控 fail-closed：`enablement` 缺失、`skills()` 未加载（`undefined`）或未含两个技能名时
  * 不渲染、不发读取。`.conflicts.json` 单独读取；缺失/损坏/读失败横带显示紧凑的「冲突提示：失败」
- * （详情卡解释读取失败），合法但计数 0 不渲染（不能与失败混成一件事）。
+ * （详情卡解释读取失败）；合法但计数 0 显示「冲突提示：0」（2026-12-30 用户要求与案件提醒一致，
+ * 仍可点击打开冲突清单，不与读取失败混成一件事）。
  */
 
 /** 启用冲突提示的技能名（与 SKILL.md frontmatter 一致，与固定技能 `专案内勤` 同源）。 */
@@ -122,7 +125,7 @@ export function ConflictEntry(props: ConflictEntryProps): JSX.Element {
           </button>
         </TooltipV2>
       </Show>
-      <Show when={数目() > 0}>
+      <Show when={态().kind === "ok"}>
         <TooltipV2
           class="flex min-w-0 flex-1 basis-0"
           placement="bottom"
@@ -130,8 +133,8 @@ export function ConflictEntry(props: ConflictEntryProps): JSX.Element {
           forceOpen={聚焦()}
           value={
             <冲突详情卡
-              状态={冲突文案.detailPending(数目())}
-              提示={冲突文案.detailPendingHint}
+              状态={数目() > 0 ? 冲突文案.detailPending(数目()) : 冲突文案.detailNone}
+              提示={数目() > 0 ? 冲突文案.detailPendingHint : 冲突文案.detailNoneHint}
             />
           }
         >

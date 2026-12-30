@@ -252,7 +252,7 @@ describe("ConflictEntry · 门控与无项目（FR-045）", () => {
 })
 
 describe("ConflictEntry · 四态与计数（FR-025、FR-046）", () => {
-  test("FR-025：读取中不渲染「冲突提示 0」也不报读取失败", async () => {
+  test("FR-025：读取中不渲染；读完后合法 0 条显示「冲突提示：0」", async () => {
     let 回包: ((内容: string) => void) | undefined
     const 读文件: LoadFileContent = () =>
       new Promise((resolve) => {
@@ -266,11 +266,11 @@ describe("ConflictEntry · 四态与计数（FR-025、FR-046）", () => {
     expect(host.textContent?.includes("冲突提示")).toBe(false)
     expect(host.textContent?.includes("读取失败")).toBe(false)
     回包!(冲突文件([]))
-    await new Promise((r) => setTimeout(r, 0))
-    expect(host.querySelector("[data-slot='case-conflict-entry']") === null).toBe(true)
+    await 等(() => host.querySelector("[data-slot='case-conflict-entry']") !== null)
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示：0")
   })
 
-  test("FR-025：仅待核实/建议复核/重复 ⇒ 计数 0，不渲染「冲突提示 0」", async () => {
+  test("FR-025：仅待核实/建议复核/重复 ⇒ 计数 0，显示「冲突提示：0」", async () => {
     let 回包: ((内容: string) => void) | undefined
     const 读文件: LoadFileContent = () =>
       new Promise((resolve) => {
@@ -287,13 +287,13 @@ describe("ConflictEntry · 四态与计数（FR-025、FR-046）", () => {
         记录({ id: 编号(4), type: "重复", confidence: "重复" }),
       ]),
     )
-    await new Promise((r) => setTimeout(r, 0))
-    expect(host.querySelector("[data-slot='case-conflict-entry']") === null).toBe(true)
+    await 等(() => host.querySelector("[data-slot='case-conflict-entry']") !== null)
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示：0")
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.getAttribute("data-conflict-count")).toBe("0")
     expect(host.querySelector("[data-slot='case-conflict-error']") === null).toBe(true)
-    expect(host.textContent?.includes("冲突提示")).toBe(false)
   })
 
-  test("FR-025/FR-046：合法空文件（records: []）⇒ 不渲染 0，也不是读取失败", async () => {
+  test("FR-025/FR-046：合法空文件（records: []）⇒ 显示「冲突提示：0」，不是读取失败", async () => {
     let 回包: ((内容: string) => void) | undefined
     const 读文件: LoadFileContent = () =>
       new Promise((resolve) => {
@@ -302,9 +302,10 @@ describe("ConflictEntry · 四态与计数（FR-025、FR-046）", () => {
     const host = 挂冲突({ 读文件 })
     await 等(() => 回包 !== undefined)
     回包!(冲突文件([]))
-    await new Promise((r) => setTimeout(r, 0))
+    await 等(() => host.querySelector("[data-slot='case-conflict-entry']") !== null)
     expect(document.body.contains(host)).toBe(true)
-    expect(host.querySelector("[data-slot='case-conflict-entry']") === null).toBe(true)
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.textContent).toBe("冲突提示：0")
+    expect(host.querySelector("[data-slot='case-conflict-entry']")!.getAttribute("data-conflict-count")).toBe("0")
     expect(host.querySelector("[data-slot='case-conflict-error']") === null).toBe(true)
     expect(host.textContent?.includes("读取失败")).toBe(false)
   })
