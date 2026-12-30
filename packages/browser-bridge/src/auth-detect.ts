@@ -185,19 +185,19 @@ const VOICE_PATTERNS: readonly RegExp[] = [
   /\bvoiceprint\b/i,
 ]
 
+/**
+ * UKey/证书类认证必须出现在「插入/未检测到/登录/认证」语境中。
+ * 裸词（U盾、UKey、数字证书、加密狗）会出现在新闻/搜索结果/正常业务正文里
+ * （2026-12-30 百度热搜「有银行紧急通知拔U盾」误报 auth_required），不能整页命中即暂停。
+ */
+const UKEY_CREDENTIAL = "(?:u\\s*key|u-?key|usb\\s*key|usbkey|u盾|uk盾|智能卡|加密狗|数字证书|ca证书|证书)"
 const UKEY_PATTERNS: readonly RegExp[] = [
-  /ukey/i,
-  /u-key/i,
-  /u盾/i,
-  /uk盾/i,
-  /\busb\s*key\b/i,
-  /\busbkey\b/i,
-  /加密狗/,
-  /数字证书/,
-  /ca证书/i,
-  /证书登录/,
-  /插入\s*(?:u盾|u\s*key|usb\s*key)/i,
-  /\bsmart\s*card\b/i,
+  new RegExp(`(?:请|需|需要|请先)?\\s*(?:插入|连接|使用)\\s*(?:您?的?)?${UKEY_CREDENTIAL}`, "i"),
+  new RegExp(`(?:未检测到|未识别到|未插入|找不到)\\s*${UKEY_CREDENTIAL}`, "i"),
+  new RegExp(`${UKEY_CREDENTIAL}\\s*(?:登录|登陆|认证|验证|核验)`, "i"),
+  new RegExp(`(?:登录|登陆|认证|验证|核验)\\s*(?:需|需要|使用|请使用|支持)?\\s*${UKEY_CREDENTIAL}`, "i"),
+  /\b(?:insert|connect|use)\b.{0,24}\b(?:u\s*key|usb\s*key|smart\s*card)\b/i,
+  /\b(?:u\s*key|usb\s*key|smart\s*card)\b.{0,24}\b(?:login|log\s*in|sign\s*in|auth(?:entication)?)\b/i,
 ]
 
 const LOGIN_URL_PATTERN = /(?:^|[/?#&=_.-])(?:login|log-in|logon|signin|sign-in|sign_in|passport|sso|auth)(?:[/?#&=_.-]|$)/i

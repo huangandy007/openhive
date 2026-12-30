@@ -85,6 +85,27 @@ describe("T016 auth-detect · FR-014 登录/认证页识别", () => {
     expect(result.matched.length).toBe(0)
   })
 
+  test("FR-014 公开内容页正文出现热搜新闻「拔U盾」+ 页眉登录入口不误判（百度搜索误报）", () => {
+    const html = `<html><head><title>浏阳公安黄怡群_百度搜索</title></head><body>
+      <form>
+        <input type="hidden" name="ie" value="utf-8">
+        <input type="hidden" name="tn" value="baidu">
+        <input id="kw" name="wd" value="浏阳公安黄怡群">
+        <button type="submit">百度一下</button>
+      </form>
+      <nav><button>登录</button><a>设置</a></nav>
+      <div>热搜榜：有银行紧急通知拔U盾 2026总书记治国理政的难忘瞬间 湖南耒阳供水注入有害物质系谣言</div>
+      <main><h1>浏阳公安黄怡群</h1><p>搜索结果：浏阳市公安局政治工作办公室主任。</p></main>
+    </body></html>`
+    const result = detectAuth({
+      html,
+      url: "https://www.baidu.com/s?wd=%E6%B5%8F%E9%98%B3%E5%85%AC%E5%AE%89%E9%BB%84%E6%80%A1%E7%BE%A4",
+    })
+    expect(result.status).toBe("ok")
+    expect(result.code === null).toBe(true)
+    expect(result.matched.length).toBe(0)
+  })
+
   test("FR-014 已登录业务页的状态文本不误判为登录页（当前登录用户/最后登录时间/已登录/登录状态）", () => {
     const cases: AuthDetectionInput[] = [
       { text: "当前登录用户：张三" },

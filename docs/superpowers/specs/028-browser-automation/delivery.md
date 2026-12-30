@@ -176,3 +176,15 @@
 - 配对后自动轮询（配对中 2s、普通/就绪按间隔）；状态请求瞬时失败改为退避重试，不再永久停在「配对中/失败」；就绪时 Toast「本机浏览器已连接」。
 - 本机助手构建加 `--windows-hide-console`（PE Subsystem=2 GUI），双击/开机自启无黑色控制台窗口。
 - 修复真栈调试发现的 9222 被非调试浏览器占用导致 `browser_unavailable`：新增 `OPENHIVE_BRIDGE_DRIVER=attach|owned`、`OPENHIVE_BRIDGE_CDP_PORT`、`OPENHIVE_BRIDGE_BROWSER_EXEC`（提交 `4a148714e5`）。
+
+## 9. 公开内容页误报 auth_required：热搜正文「拔U盾」（2026-12-30）
+
+- **现象**：右栏 AI 调 `openhive-browser_open_page` 打开百度搜索结果页返回 `auth_required`「请先在浏览器中完成登录/认证」，但同一错误附带的 `snapshot` 已包含完整百度搜索结果。
+- **根因取证**：内核 session `ses_d48192165ffee5rqkiGfjAy34w` 工具结果确认两次 `open_page` 均为 `code:"auth_required"`；从运行中的 CDP 浏览器抓取该页面 raw 文本后调用 `detectAuth`，实得 `{"status":"auth_required","kind":"ukey","matched":["ukey:U盾"]}`。页面正文热搜榜含「有银行紧急通知拔U盾」，旧 `UKEY_PATTERNS` 裸匹配 `/u盾/i` 导致整页正文误判。
+- **修复**：`packages/browser-bridge/src/auth-detect.ts` 的 UKey/证书模式改为必须处于认证语境：`插入/连接/使用`、`未检测到/未识别到/未插入`、`证书/UKey/U盾/...` 与 `登录/认证/验证/核验` 组合，以及英文 insert/use + key、key + login 组合；普通资讯/热搜正文提及 U盾/数字证书不再暂停。
+- **TDD / 验证**：
+  - RED：`auth-detect.test.ts` 新增百度热搜页夹具 + 页眉「登录」按钮 → 修复前 `Expected ok, Received auth_required`（1 failed）。
+  - GREEN：`auth-detect.test.ts` `18 pass / 0 fail / 164 expect()`；`packages/browser-bridge` 全量 `173 pass / 0 fail / 1470 expect()`；`tsgo --noEmit` 通过；oxlint `0 warnings / 0 errors`。
+  - MUTATION（已还原）：在修复后的模式表末尾加回 `/u盾/i` → 新用例 `1 failed`；恢复后 18 pass。
+  - 真页面复验：抓取的百度 raw 页面现返回 `{"status":"ok","kind":null,"matched":[]}`。
+  - 重新编译 `dist/openhive-browser-bridge.exe` 并重启本机助手，`/openhive/browser-automation/status` 为 `state:"ready"`。
