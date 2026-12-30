@@ -1254,27 +1254,11 @@ describe("常用操作行 + 更多 skill 抽屉（T004 📥 / T006 📥 交来�
     }
   })
 
-  test("抽屉入口：默认不渲染抽屉；点 ▸ ⇒ 开，且列出**注入的**分组（T006 📥 ③）", () => {
+  test("不再渲染「▸ 更多 skill」入口与抽屉（2026-12-30 用户裁定）", () => {
     const 宿主 = 摆好()
 
-    expect(宿主.querySelector('[data-slot="skill-drawer"]')).toBeNull()
-
-    宿主.querySelector<HTMLElement>('[data-slot="drawer-entry"]')!.click()
-
-    expect(宿主.querySelector('[data-slot="skill-drawer"]')).not.toBeNull()
-    const 组名 = [...宿主.querySelectorAll('[data-slot="group-title"]')].map((元素) => 元素.textContent)
-    expect(组名).toEqual(["业务研判"])
-  })
-
-  test("抽屉的关闭钮 ⇒ 收起（`SkillDrawer.onClose` 那个受控接缝接上了）", () => {
-    const 宿主 = 摆好()
-
-    宿主.querySelector<HTMLElement>('[data-slot="drawer-entry"]')!.click()
-    expect(宿主.querySelector('[data-slot="skill-drawer"]')).not.toBeNull()
-
-    宿主.querySelector<HTMLElement>('[aria-label="关闭更多 skill"]')!.click()
-
-    expect(宿主.querySelector('[data-slot="skill-drawer"]')).toBeNull()
+    expect(宿主.querySelector("[data-slot='drawer-entry']") === null).toBe(true)
+    expect(宿主.querySelector("[data-slot='skill-drawer']") === null).toBe(true)
   })
 })
 
@@ -1293,7 +1277,7 @@ describe("常用操作行 + 更多 skill 抽屉（T004 📥 / T006 📥 交来�
  * 没样式表 ⇒ 节点**永不摘除**。本组因此**不**断「菜单关了没有」，只断「开着时列出了什么」
  * 与「选中后输入框里是什么」。
  */
-describe("常用卡片按轮次收起为「常用」菜单（025 T016 / US4）", () => {
+describe("常用卡片按轮次收起为「更多」菜单（025 T016 / US4 / 2026-12-30）", () => {
   const 造能力 = (skill: string, name: string, cards: SkillCapability["cards"]): SkillCapability => ({
     skill,
     name,
@@ -1326,10 +1310,10 @@ describe("常用卡片按轮次收起为「常用」菜单（025 T016 / US4）",
       )),
     )
 
-  const 常用钮 = (宿主: HTMLElement) => 宿主.querySelector<HTMLElement>('[data-slot="common-menu"]')
+  const 常用钮 = (宿主: HTMLElement) => 宿主.querySelector<HTMLElement>('[data-slot="skills-more"]')
 
   /**
-   * 开「常用」菜单。
+   * 开「更多」菜单。
    *
    * ⚠️ **不能用 `.click()`**：Kobalte 的 Trigger 只在 `pointerdown`（主键、非 touch）时开
    * （`dropdown-menu` 的 `MenuTrigger.onPointerDown`），`click` 那条分支只服务 touch。
@@ -1349,16 +1333,16 @@ describe("常用卡片按轮次收起为「常用」菜单（025 T016 / US4）",
   const 建议数 = (宿主: HTMLElement) => 宿主.querySelectorAll("[data-suggestion-id]").length
   const 歇 = () => new Promise((r) => setTimeout(r, 10))
 
-  test("[FR-037] 0 轮（新会话）⇒ 照旧渲染常用卡片行，且**没有**「常用」按钮（两者互斥）", () => {
+  test("[FR-037] 0 轮（新会话）⇒ 照旧渲染常用卡片行，且没有更多菜单按钮（无技能/卡片入口）", () => {
     const 宿主 = 摆好({ 轮次: 0 })
 
     expect(宿主.querySelectorAll('[data-slot="card-row"]').length).toBe(1)
     expect(宿主.querySelectorAll('[data-slot="card"]').length).toBe(2)
-    // 反面：0 轮时不许同时出现菜单入口——互斥的另一半。
+    // 反面：0 轮且没有技能时，不凭空出现更多入口。
     expect(常用钮(宿主) === null).toBe(true)
   })
 
-  test("≥1 轮 ⇒ 卡片行不渲染，改成 `session-tools` 右端的「常用」按钮", () => {
+  test("≥1 轮 ⇒ 卡片行不渲染，改成 `session-tools` 右端的「更多」按钮", () => {
     const 宿主 = 摆好({ 轮次: 1 })
 
     // 用布尔/计数比较，不用 `toBeNull()`（`LEARNINGS #013-12`：happy-dom 里它假绿过）。
@@ -1368,15 +1352,15 @@ describe("常用卡片按轮次收起为「常用」菜单（025 T016 / US4）",
     const 钮 = 常用钮(宿主)
     expect(钮 === null).toBe(false)
     // 位置：就在输入框上方那一行里（`session-tools` 内）。
-    expect(宿主.querySelector('[data-slot="session-tools"] [data-slot="common-menu"]') === null).toBe(false)
+    expect(宿主.querySelector('[data-slot="session-tools"] [data-slot="skills-more"]') === null).toBe(false)
     // 键盘可达：原生 `<button>`（Tab 聚焦；Enter / Space 由 Kobalte Trigger 接）。
     expect(钮!.tagName).toBe("BUTTON")
-    // 可见文字与可读名都走 i18n（en 侧 `Common`），不是硬编码中文字面量。
-    expect(钮!.textContent?.trim()).toBe("Common")
-    expect(钮!.getAttribute("aria-label")).toBe("Common")
+    // 可见文字与可读名都走 i18n（en 侧 `More`），不是硬编码中文字面量。
+    expect(钮!.textContent?.trim()).toBe("More")
+    expect(钮!.getAttribute("aria-label")).toBe("More")
   })
 
-  test("键盘可达：焦点在「常用」按钮上按 Enter ⇒ 菜单打开并列出菜单项", () => {
+  test("键盘可达：焦点在「更多」按钮上按 Enter ⇒ 菜单打开并列出菜单项", () => {
     const 宿主 = 摆好()
 
     常用钮(宿主)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
@@ -1484,11 +1468,11 @@ describe("案件快捷动作条（收口 / 归档 / 刷新索引）", () => {
     expect(宿主.querySelector("[data-slot='session-tools'] [data-slot='drawer-entry']") === null).toBe(true)
   })
 
-  test("普通项目（省略快捷动作）：不画三个按钮，▸ 更多 skill 照旧", () => {
+  test("普通项目（省略快捷动作）：不画三个按钮，也不再画「▸ 更多 skill」", () => {
     const 宿主 = 摆好()
 
     expect(动作钮(宿主)).toHaveLength(0)
-    expect(宿主.querySelector("[data-slot='drawer-entry']") === null).toBe(false)
+    expect(宿主.querySelector("[data-slot='drawer-entry']") === null).toBe(true)
   })
 
   test("每个按钮各在一层提示壳里，按钮的可读名带着那句说明（悬停说明的接线）", () => {
@@ -1556,48 +1540,50 @@ describe("案件快捷动作条（收口 / 归档 / 刷新索引）", () => {
     expect(类).not.toContain("pt-2")
   })
 
-  test("带上按钮与提醒条同字号；横排不缩，窄了横向滚动（更多按钮时）", () => {
+  test("带上按钮与提醒条同字号；窄了换行适配右栏宽度，不出现横向滚动条", () => {
     const 宿主 = 摆好({ 快捷动作: 案件动作列表 })
 
     const 带 = 类集(串(宿主, "session-tools"))
-    expect(带).toContain("overflow-x-auto")
+    expect(带).toContain("flex-wrap")
+    expect(带).not.toContain("overflow-x-auto")
     expect(带).toContain("whitespace-nowrap")
 
     const 钮们 = 动作钮(宿主)
     expect(钮们).toHaveLength(3) // 护栏：后面逐条断言才有意义（`#013-12`）
-    for (const 钮 of 钮们) expect(类集(钮.className)).toContain("text-[12px]")
+    for (const 钮 of 钮们) {
+      expect(类集(钮.className)).toContain("text-[12px]")
+      expect(类集(钮.className)).toContain("shrink-0")
+    }
 
-    // 三个按钮装在同一个内层横排壳里；壳不缩，带才滚得起来。
+    // 三个按钮装在同一个可换行壳里；按钮自身不折字。
     const 壳 = 宿主.querySelector<HTMLElement>("[data-slot='session-tools'] [data-component='case-actions']")
     expect(壳 === null).toBe(false)
-    expect(类集(壳!.className)).toContain("shrink-0")
+    expect(类集(壳!.className)).toContain("flex-wrap")
   })
 
-  test("普通项目的「▸ 更多 skill」也在同一条带里（同一个槽，不出现两种行高）", () => {
+  test("普通项目不再渲染「▸ 更多 skill」，但输入框上方横带仍保留", () => {
     const 宿主 = 摆好()
 
     expect(类集(串(宿主, "session-tools"))).toContain("border-y")
-    const 入口 = 宿主.querySelector<HTMLElement>("[data-slot='drawer-entry']")
-    expect(入口 === null).toBe(false)
-    expect(类集(入口!.className)).toContain("text-[12px]")
-    expect(类集(入口!.className)).toContain("shrink-0")
+    expect(宿主.querySelector("[data-slot='drawer-entry']") === null).toBe(true)
   })
 })
 
 /**
- * 技能快捷按钮（021，2026-12-02 用户提出）。
+ * 技能更多菜单（021 / 2026-12-30 用户要求）。
  *
- * 用户原话：启用技能后，在右栏输入框上方出现同名按钮，点一下就在光标处插
- * 「请使用“X”技能帮我：」；停用后按钮消失。固定组（收口 / 归档 / 刷新索引 / 专案内勤）
- * 永远最左；其余按钮按使用频次前移，**不得越过固定组**；多了横向滚动。
+ * 启用技能不再在输入框上方横排（多到 10/20 个时横向滚动找不到）。
+ * 改为右端「更多」按钮，点击向上弹出可纵向滚动的列表：每行一个 skill；
+ * 悬停时左侧深灰底浅色字显示该 skill 简要说明；点击按既有 `技能句子` 插入。
  *
- * ⚠️ 排序本身是纯函数（`skill-buttons.test.ts` 六条）；这一组只钉**接线**：画没画、顺序对不对、
- * 点了插什么、计不计次、有没有发送。按钮「真的弹提示」同 `TooltipV2` 那条口径，happy-dom 里验不了。
+ * ⚠️ 排序本身是纯函数（`skill-buttons.test.ts`）；这里钉右栏接线与交互。
  */
-describe("技能快捷按钮（021）", () => {
+describe("技能更多菜单（021 / 2026-12-30）", () => {
   const 摆好 = (选项: {
-    固定技能?: readonly { name: string }[]
-    其他技能?: readonly { name: string }[]
+    轮次?: number
+    固定技能?: readonly { name: string; description?: string }[]
+    其他技能?: readonly { name: string; description?: string }[]
+    技能栏可用宽?: number
     on技能使用?: (name: string) => void
     快捷动作?: readonly 案件动作定义[]
     onSubmitPrompt?: (text: string) => Promise<boolean> | void
@@ -1605,7 +1591,7 @@ describe("技能快捷按钮（021）", () => {
     挂(() =>
       原语环境(() => (
         <SessionPanel
-          data={夹具数据()}
+          data={夹具数据(选项.轮次 ?? 1)}
           directory="/tmp/openhive-test"
           sessionID="ses_1"
           projection={空投影}
@@ -1615,43 +1601,119 @@ describe("技能快捷按钮（021）", () => {
           快捷动作={选项.快捷动作}
           固定技能={选项.固定技能}
           其他技能={选项.其他技能}
+          技能栏可用宽={选项.技能栏可用宽}
           on技能使用={选项.on技能使用}
           onSubmitPrompt={选项.onSubmitPrompt}
         />
       )),
     )
 
-  const 技能钮 = (宿主: HTMLElement) => [
-    ...宿主.querySelectorAll<HTMLButtonElement>("[data-slot='session-tools'] [data-skill]"),
-  ]
+  const 更多钮 = (宿主: HTMLElement) => 宿主.querySelector<HTMLElement>('[data-slot="skills-more"]')
+  const 开菜单 = (钮: HTMLElement) =>
+    钮.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "" }))
+  const 技能项们 = () => [...document.body.querySelectorAll<HTMLElement>('[data-slot="skill-more-item"]')]
+  const 悬停 = (项: HTMLElement) => 项.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }))
+  const 点项 = (项: HTMLElement) =>
+    项.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0 }))
+  const 描述区 = () => document.body.querySelector<HTMLElement>('[data-slot="skill-more-description"]')
 
-  test("固定组在前、其余在后；按钮顺序就是传入的顺序（排序归纯函数）", () => {
+  test("宽度足够时技能横排在「更多」左侧；工具行可换行、无横向滚动条", () => {
     const 宿主 = 摆好({
       快捷动作: 案件动作列表,
-      固定技能: [{ name: "专案内勤" }],
-      其他技能: [{ name: "资金分析" }, { name: "话单分析" }],
+      固定技能: [{ name: "专案内勤", description: "固定技能说明" }],
+      其他技能: [{ name: "资金分析", description: "资金说明" }, { name: "话单分析", description: "话单说明" }],
+      技能栏可用宽: 600,
     })
 
-    expect(技能钮(宿主).map((按钮) => 按钮.dataset.skill)).toEqual(["专案内勤", "资金分析", "话单分析"])
-    // 固定组与案件动作在同一个不滚动的簇里（左侧），其余技能在右侧可滚动簇里。
-    const 固定簇 = 宿主.querySelector<HTMLElement>("[data-slot='session-tools-fixed']")
-    expect(固定簇 === null).toBe(false)
-    expect(固定簇!.querySelector("[data-component='case-actions']") === null).toBe(false)
-    expect(固定簇!.querySelector("[data-skill='专案内勤']") === null).toBe(false)
-    expect(固定簇!.querySelector("[data-skill='资金分析']") === null).toBe(true)
-
-    const 滚动簇 = 宿主.querySelector<HTMLElement>("[data-slot='session-tools-more']")
-    expect(滚动簇 === null).toBe(false)
-    expect(类集(滚动簇!.className)).toContain("overflow-x-auto")
-    expect(类集(滚动簇!.className)).toContain("min-w-0")
-    expect(滚动簇!.querySelector("[data-skill='资金分析']") === null).toBe(false)
+    const 内联 = [...宿主.querySelectorAll<HTMLElement>("[data-slot='session-tools-skill-inline'] [data-skill]")]
+    expect(内联.map((项) => 项.dataset.skill)).toEqual(["专案内勤", "资金分析", "话单分析"])
+    expect(宿主.querySelector("[data-slot='session-tools-more']") === null).toBe(true)
+    const 工具行 = 宿主.querySelector<HTMLElement>("[data-slot='session-tools']")
+    expect(工具行 === null).toBe(false)
+    expect(类集(工具行!.className)).not.toContain("overflow-x-auto")
+    expect(类集(工具行!.className)).toContain("flex-wrap")
+    expect(宿主.querySelector("[data-component='case-actions']") === null).toBe(false)
+    // 全部放得下且没有常用卡片要收进时不凭空显示「更多」。
+    expect(更多钮(宿主) === null).toBe(true)
   })
 
-  test("点技能钮：整句插在光标处，不发送，并计一次使用", () => {
+  test("宽度不够：左侧留能放下的前缀，放不下的进「更多」向上菜单（每行一个，可纵向滚动）", () => {
+    const 宿主 = 摆好({
+      固定技能: [{ name: "专案内勤", description: "固定技能说明" }],
+      其他技能: [{ name: "资金分析", description: "资金说明" }, { name: "话单分析", description: "话单说明" }],
+      技能栏可用宽: 150,
+    })
+
+    const 内联 = [...宿主.querySelectorAll<HTMLElement>("[data-slot='session-tools-skill-inline'] [data-skill]")]
+    expect(内联.map((项) => 项.dataset.skill)).toEqual(["专案内勤"])
+
+    const 钮 = 更多钮(宿主)
+    expect(钮 === null).toBe(false)
+    expect(钮!.tagName).toBe("BUTTON")
+    expect(钮!.textContent?.trim()).toBe("More")
+    expect(钮!.getAttribute("aria-label")).toBe("More")
+
+    开菜单(钮!)
+
+    expect(技能项们().map((项) => 项.dataset.skill)).toEqual(["资金分析", "话单分析"])
+    expect(技能项们().map((项) => 项.textContent?.trim())).toEqual(["资金分析", "话单分析"])
+    const 菜单 = document.body.querySelector<HTMLElement>('[data-slot="skills-more-content"]')
+    expect(菜单 === null).toBe(false)
+    const 列表 = document.body.querySelector<HTMLElement>('[data-slot="skill-more-list"]')
+    expect(列表 === null).toBe(false)
+    expect(类集(列表!.className)).toContain("overflow-y-auto")
+    expect(类集(列表!.className)).toContain("max-h-[280px]")
+  })
+
+  test("技能很多（20 个）且宽度不足时全部进入纵向滚动菜单，不挤在横条里", () => {
+    const 很多技能 = Array.from({ length: 20 }, (_, 序号) => ({
+      name: `技能${序号 + 1}`,
+      description: `技能${序号 + 1}的简要说明`,
+    }))
+    const 宿主 = 摆好({ 其他技能: 很多技能, 技能栏可用宽: 80 })
+
+    expect(宿主.querySelectorAll("[data-slot='session-tools-skill-inline'] [data-skill]").length).toBe(0)
+    开菜单(更多钮(宿主)!)
+    expect(技能项们()).toHaveLength(20)
+    expect(技能项们().map((项) => 项.dataset.skill)).toEqual(很多技能.map((项) => 项.name))
+    const 列表 = document.body.querySelector<HTMLElement>('[data-slot="skill-more-list"]')
+    expect(列表 === null).toBe(false)
+    expect(类集(列表!.className)).toContain("overflow-y-auto")
+    expect(类集(列表!.className)).toContain("max-h-[280px]")
+  })
+
+  test("悬停 skill：左侧显示该 skill 简要说明，深灰底+浅色前景（与模式选中态一致）", async () => {
+    const 宿主 = 摆好({
+      技能栏可用宽: 80,
+      其他技能: [
+        { name: "资金分析", description: "按账户汇总资金流向" },
+        { name: "话单分析", description: "碰撞共同联系人" },
+      ],
+    })
+
+    开菜单(更多钮(宿主)!)
+    const 区 = 描述区()
+    expect(区 === null).toBe(false)
+    // 默认展示第一项，避免左侧空着。
+    expect(区!.textContent).toContain("资金分析")
+    expect(区!.textContent).toContain("按账户汇总资金流向")
+    expect(类集(区!.className)).toContain("bg-v2-background-bg-contrast")
+    expect(类集(区!.className)).toContain("text-v2-text-text-contrast")
+
+    悬停(技能项们()[1])
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(区!.querySelector('[data-slot="skill-more-description-name"]')?.textContent).toBe("话单分析")
+    expect(区!.querySelector('[data-slot="skill-more-description-text"]')?.textContent).toBe("碰撞共同联系人")
+  })
+
+  test("点击 skill 项：整句插在光标处，不发送，并计一次使用", () => {
     const 已发送: string[] = []
     const 计数: string[] = []
     const 宿主 = 摆好({
-      其他技能: [{ name: "资金分析" }],
+      技能栏可用宽: 50,
+      其他技能: [{ name: "资金分析", description: "资金说明" }],
       on技能使用: (名) => 计数.push(名),
       onSubmitPrompt: (text) => {
         已发送.push(text)
@@ -1659,31 +1721,38 @@ describe("技能快捷按钮（021）", () => {
     })
     打字(宿主, "先打的半句")
 
-    const 钮 = 技能钮(宿主)[0]
-    expect(钮 === undefined).toBe(false) // 护栏（`#013-12`：节点判断用布尔比较）
-    钮!.click()
+    开菜单(更多钮(宿主)!)
+    const 项 = 技能项们()[0]
+    expect(项 === undefined).toBe(false)
+    点项(项!)
 
     expect(输入框里的话(宿主)).toBe(`先打的半句${技能句子("资金分析")}`)
     expect(已发送).toEqual([])
     expect(计数).toEqual(["资金分析"])
   })
 
-  test("每颗钮的可读名与提示都是整句（悬停看到的就是将插入的那句话）", () => {
-    const 宿主 = 摆好({ 其他技能: [{ name: "话单分析" }] })
-    const 钮 = 技能钮(宿主)[0]
-    expect(钮 === undefined).toBe(false) // 护栏
+  test("skill 无描述时左侧显示占位；0 轮有技能且放不下时也保留「更多」入口", () => {
+    const 宿主 = 摆好({
+      轮次: 0,
+      技能栏可用宽: 50,
+      其他技能: [{ name: "无说明技能" }],
+    })
 
-    expect(钮!.textContent?.trim()).toBe("话单分析")
-    expect(钮!.getAttribute("aria-label")).toBe(技能句子("话单分析"))
-    expect(钮!.closest("[data-component='tooltip-v2-trigger']") === null).toBe(false)
+    const 钮 = 更多钮(宿主)
+    expect(钮 === null).toBe(false)
+    开菜单(钮!)
+    expect(技能项们().map((项) => 项.dataset.skill)).toEqual(["无说明技能"])
+    expect(
+      描述区()?.querySelector('[data-slot="skill-more-description-text"]')?.textContent,
+    ).toBe("No description")
   })
 
-  test("没给技能（还没读到 / 一条没启用）⇒ 一颗技能钮都不画", () => {
-    const 宿主 = 摆好()
+  test("没给技能也没有常用卡：不画「更多」入口，案件动作仍保留", () => {
+    const 宿主 = 摆好({ 快捷动作: 案件动作列表 })
 
-    expect(技能钮(宿主)).toHaveLength(0)
-    // 反面：既有的案件动作不受影响（不是把整条带子藏了）。
+    expect(更多钮(宿主) === null).toBe(true)
     expect(宿主.querySelector("[data-slot='session-tools']") === null).toBe(false)
+    expect(宿主.querySelector("[data-component='case-actions']") === null).toBe(false)
   })
 })
 
@@ -2170,10 +2239,24 @@ describe("hover 面：每一处各钉一条（Step 5 · F-01）", () => {
     expect(串(宿主, "session-list")).not.toContain(HOVER)
   })
 
-  test("⑤ `drawer-entry`：`▸ 更多 skill`（输入框旁边那颗）", () => {
-    const 宿主 = 摆右栏()
+  test("⑤ `skills-more`：`更多`（输入框上方右侧那颗）", () => {
+    const 宿主 = 挂(() =>
+      原语环境(() => (
+        <SessionPanel
+          data={夹具数据()}
+          directory="/tmp/openhive-test"
+          sessionID="ses_1"
+          projection={空投影}
+          斜杠内建命令={{ 选项: () => [], 执行: () => {} }}
+          模型控件={<button data-probe="模型控件">右栏这一颗</button>}
+          showReasoningSummaries={false}
+          固定技能={[{ name: "专案内勤" }]}
+          技能栏可用宽={50}
+        />
+      )),
+    )
 
-    expect(串(宿主, "drawer-entry")).toContain(HOVER)
+    expect(串(宿主, "skills-more")).toContain(HOVER)
     // 对照：`session-tools` 是那一行**容器**，hover 不在它身上。
     expect(串(宿主, "session-tools")).not.toContain(HOVER)
   })

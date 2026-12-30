@@ -1,0 +1,8 @@
+/* 右栏「更多」技能菜单：挂到最前层（高于会话内 z-20/30、审查浮层 z-120 与对话框 z-50）。 */
+[data-popper-positioner]:has([data-slot="skills-more-content"]) {
+  z-index: 1000;
+}
+
+[data-component="menu-v2-content"][data-slot="skills-more-content"] {
+  z-index: 1000;
+}

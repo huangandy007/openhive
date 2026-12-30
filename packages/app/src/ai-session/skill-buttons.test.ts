@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { 切分快捷技能, 技能快捷二簇, 固定快捷技能名 } from "./skill-buttons"
+import { 切分快捷技能, 切分溢出技能, 技能快捷二簇, 固定快捷技能名 } from "./skill-buttons"
 
 /**
  * 021 · 右栏技能快捷按钮的排序（纯函数）。
@@ -134,5 +134,48 @@ describe("技能快捷二簇", () => {
     const 结果 = 技能快捷二簇(状态)
     expect(结果?.固定.map((条) => 条.name)).toEqual([固定快捷技能名])
     expect(结果?.其余.map((条) => 条.name)).toEqual(["A"])
+  })
+})
+
+/**
+ * 技能横排溢出切分：左边放得下就横排，放不下的进「更多」。
+ * 可用宽非正/非有限 = 还没量到 ⇒ 先全显示（与 center/tab-overflow.ts 同一口径）。
+ */
+describe("切分溢出技能", () => {
+  const 技能们 = [{ name: "A" }, { name: "B" }, { name: "C" }]
+  const 取宽 = () => 60
+
+  test("全部放得下且无常用卡片 ⇒ 全部可见、不需要「更多」", () => {
+    const 结果 = 切分溢出技能(技能们, 300, 取宽, 40, 4, false)
+    expect(结果.可见.map((条) => 条.name)).toEqual(["A", "B", "C"])
+    expect(结果.收进).toEqual([])
+    expect(结果.需更多).toBe(false)
+  })
+
+  test("放不下时预留「更多」按钮宽，前缀留左侧、后缀进「更多」", () => {
+    // 可用 150 - 更多 40 - 间距 4 = 预算 106 ⇒ 只放得下第一项 60
+    const 结果 = 切分溢出技能(技能们, 150, 取宽, 40, 4, false)
+    expect(结果.可见.map((条) => 条.name)).toEqual(["A"])
+    expect(结果.收进.map((条) => 条.name)).toEqual(["B", "C"])
+    expect(结果.需更多).toBe(true)
+  })
+
+  test("有常用卡片要收进「更多」时，即使技能全放得下也保留按钮", () => {
+    const 结果 = 切分溢出技能(技能们, 300, 取宽, 40, 4, true)
+    expect(结果.可见.map((条) => 条.name)).toEqual(["A", "B", "C"])
+    expect(结果.需更多).toBe(true)
+  })
+
+  test("还没量到宽度（0 / Infinity）⇒ 不凭空藏技能", () => {
+    const 零宽 = 切分溢出技能(技能们, 0, 取宽, 40, 4, false)
+    expect(零宽.可见.map((条) => 条.name)).toEqual(["A", "B", "C"])
+    expect(零宽.需更多).toBe(false)
+    const 无限 = 切分溢出技能(技能们, Number.POSITIVE_INFINITY, 取宽, 40, 4, false)
+    expect(无限.可见).toHaveLength(3)
+  })
+
+  test("空技能列表：需更多只跟常用卡片走", () => {
+    expect(切分溢出技能([], 100, 取宽, 40, 4, false).需更多).toBe(false)
+    expect(切分溢出技能([], 100, 取宽, 40, 4, true).需更多).toBe(true)
   })
 })

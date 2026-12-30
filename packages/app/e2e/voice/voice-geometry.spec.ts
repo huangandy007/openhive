@@ -11,7 +11,7 @@
  *   `flex-1`，卡片行收起释放的高度全部转成消息区高度。
  * - 用例 B：录音前/中/后量 `[data-component="prompt-input-v2"]` 的上沿 `A1/A2/A3`，三者必须
  *   整数像素相等；录音中预览带高 39–41、`session-tools` 不在 DOM。
- * - 两态都点一次 021 技能快捷条，断言它真的把句子写进输入框（不是只有个空按钮）。
+ * - 两态都点一次 021「更多」菜单里的技能，断言它真的把句子写进输入框（不是只有个空按钮）。
  *
  * ## 选择器从哪来（不猜）
  *
@@ -20,8 +20,8 @@
  * - `[data-slot="session-tools"]` / `[data-slot="voice-preview-strip"]`：录音期互斥的同一槽位。
  * - `[data-component="prompt-input-v2"]`：输入框表单；`[data-component="prompt-input"]` 是其中的
  *   contenteditable（`voice.spec.ts` 已用它做断言）。
- * - `[data-skill="…"]`：021 技能快捷钮（`session-panel.tsx` 的 `画技能钮`）。
- * - `[data-slot="card-row"]` / `[data-slot="common-menu"]`：卡片行与「常用」菜单触发器（T016）。
+ * - `[data-slot="skills-more"]` / `[data-slot="skill-more-item"][data-skill="…"]`：021「更多」技能菜单触发器与条目。
+ * - `[data-slot="card-row"]`：卡片行（T016；≥1 轮时常用卡片收进「更多」菜单）。
  *
  * ## 投影夹具（为什么必须拦模块、而不是走 route mock）
  *
@@ -141,8 +141,10 @@ const 启用状态 = {
   autoDelivery: true,
   canManage: true,
   skills: [
-    { name: 固定技能, location: ".opencode/skills/专案内勤/SKILL.md" },
-    { name: "话单分析", location: ".opencode/skills/话单分析/SKILL.md" },
+    { name: 固定技能, location: ".opencode/skills/专案内勤/SKILL.md", description: "专案内勤技能简要说明" },
+    { name: "话单分析", location: ".opencode/skills/话单分析/SKILL.md", description: "碰撞话单共同联系人" },
+    { name: "资金分析", location: ".opencode/skills/资金分析/SKILL.md", description: "汇总资金流向" },
+    { name: "关系图谱", location: ".opencode/skills/关系图谱/SKILL.md", description: "梳理人物关系" },
   ],
   shadowed: [],
   usage: {},
@@ -279,19 +281,38 @@ async function 量输入框上沿(page: Page) {
   return Math.round(盒.y)
 }
 
+/** 打开右端「更多」技能菜单并返回浮层定位器。 */
+async function 打开更多技能菜单(page: Page) {
+  const 更多 = 面板(page).locator('[data-slot="skills-more"]')
+  await expect(更多).toBeVisible()
+  await expect(更多).toBeEnabled()
+  await 更多.click()
+  const 菜单 = page.locator('[data-component="menu-v2-content"][data-slot="skills-more-content"]')
+  await expect(菜单).toBeVisible()
+  return 菜单
+}
+
 /**
- * 021 技能快捷条：钮在、可点，点完输入框里真有那句话。
+ * 021 技能更多菜单：选一项，点完输入框里真有那句话。
  *
  * 不清空输入框——两处调用都在「本态的量取已经结束」之后（0 轮那次紧接着 `page.reload()`
  * 会清空；≥1 轮那次是本用例最后一步）。实测：contenteditable 里 `Control+a` 不生效，
  * 补一次 `Backspace` 只吃掉末尾一个字符，反而制造假红。
  */
-async function 断言技能快捷条可用(page: Page) {
-  const 钮 = 面板(page).getByRole("button", { name: 技能预填 })
-  await expect(钮).toBeVisible()
-  await expect(钮).toBeEnabled()
-  await 钮.click()
-  await expect(编辑器(page)).toHaveText(技能预填)
+async function 断言技能快捷条可用(page: Page, 技能名 = 固定技能, 预期 = 技能预填) {
+  const 内联 = 面板(page).locator(
+    `[data-slot="session-tools-skill-inline"] [data-skill="${技能名}"]`,
+  )
+  if ((await 内联.count()) > 0) {
+    await expect(内联).toBeVisible()
+    await 内联.click()
+  } else {
+    const 菜单 = await 打开更多技能菜单(page)
+    const 项 = 菜单.locator(`[data-slot="skill-more-item"][data-skill="${技能名}"]`)
+    await expect(项).toBeVisible()
+    await 项.click()
+  }
+  await expect(编辑器(page)).toHaveText(预期)
 }
 
 test.describe("025 右栏几何（US4 · T017）", () => {
@@ -303,11 +324,10 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     let 轮次数 = 0
     await 准备页面(page, { 轮次数: () => 轮次数 })
 
-    // ── 0 轮：卡片行在、消息区量 H0；021 快捷条在且可点。 ──
+    // ── 0 轮：卡片行在、消息区量 H0；021 技能入口（横排或更多菜单）可用。 ──
     await expect(工具条(page)).toBeVisible()
     const 卡片行 = 面板(page).locator('[data-slot="card-row"]')
     await expect(卡片行).toBeVisible()
-    await expect(面板(page).locator('[data-slot="common-menu"]')).toHaveCount(0)
     // 夹具自检：卡必须真落进 `projection.common`（夹具没接上时在这里红，而不是让高度假绿）。
     await expect(卡片行.locator('[data-slot="card"]')).toHaveCount(2)
     // 诊断：卡片行自身多高、里面真有几张卡。一行卡（h-8）应让这行到 ~80px；
@@ -321,11 +341,27 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     轮次数 = 1
     await page.reload()
     await expect(面板(page)).toBeVisible({ timeout: 30_000 })
-    // 等「收起」这个 UI 状态本身：卡片行没了、「常用」菜单在。
+    // 等「收起」这个 UI 状态本身：卡片行没了、「更多」菜单在。
     await expect(面板(page).locator('[data-slot="card-row"]')).toHaveCount(0)
-    await expect(面板(page).locator('[data-slot="common-menu"]')).toBeVisible()
+    await expect(面板(page).locator('[data-slot="skills-more"]')).toBeVisible()
     const H1 = await 量轮次区高(page)
     await 断言技能快捷条可用(page)
+
+    // 「更多」菜单必须挂到最前层（不被右栏/输入框/审查浮层遮挡），且同时收着常用卡片。
+    const 菜单 = await 打开更多技能菜单(page)
+    const 层叠 = await 菜单.evaluate((el) => {
+      const r = el.getBoundingClientRect()
+      const positioner = el.closest('[data-popper-positioner]')
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+      return {
+        z: Number(getComputedStyle(positioner ?? el).zIndex || 0),
+        topmost: el.contains(hit),
+        text: el.textContent ?? "",
+      }
+    })
+    expect(层叠.z).toBeGreaterThanOrEqual(1000)
+    expect(层叠.topmost).toBe(true)
+    expect(层叠.text).toContain("资金流向分析")
 
     // 实测值必须进日志：失败时报告要贴的就是这几个数（任务口径要求先量出当前值）。
     console.log(
@@ -373,6 +409,75 @@ test.describe("025 右栏几何（US4 · T017）", () => {
     console.log(`[T017-B] A1=${A1}px A2=${A2}px A3=${A3}px 预览带=${预览高}px`)
     expect(A2).toBe(A1)
     expect(A3).toBe(A1)
+    expect(页面异常).toEqual([])
+  })
+
+  test("用例 C：技能按右栏宽度自适应横排；放不下的进向上「更多」菜单（悬停左侧深灰说明、点击插入）", async ({
+    page,
+  }) => {
+    const 页面异常: string[] = []
+    page.on("pageerror", (error) => 页面异常.push(error.message))
+    await 准备页面(page, { 轮次数: () => 0 })
+
+    await expect(工具条(page)).toBeVisible()
+    const 内联技能 = 面板(page).locator('[data-slot="session-tools-skill-inline"] [data-skill]')
+    const 更多 = 面板(page).locator('[data-slot="skills-more"]')
+
+    // 宽：4 个技能全部横排在左侧，不出现「更多」。
+    await 工具条(page).evaluate((el) => el.setAttribute("style", "width: 360px"))
+    await expect(内联技能).toHaveCount(4)
+    await expect(更多).toHaveCount(0)
+
+    // 窄：只留放得下的前缀，放不下的收进「更多」；无横向滚动条。
+    await 工具条(page).evaluate((el) => el.setAttribute("style", "width: 180px"))
+    await expect(内联技能).toHaveCount(1)
+    await expect(内联技能.nth(0)).toHaveAttribute("data-skill", 固定技能)
+    await expect(更多).toBeVisible()
+    const 窄带 = await 工具条(page).evaluate((el) => ({
+      wrap: getComputedStyle(el).flexWrap,
+      overflowX: getComputedStyle(el).overflowX,
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }))
+    expect(窄带.wrap).toBe("wrap")
+    expect(窄带.overflowX === "auto" || 窄带.overflowX === "scroll").toBe(false)
+    expect(窄带.scrollWidth).toBeLessThanOrEqual(窄带.clientWidth + 1)
+
+    const 更多盒 = await 更多.boundingBox()
+    const 菜单 = await 打开更多技能菜单(page)
+    const 菜单盒 = await 菜单.boundingBox()
+    expect(更多盒).not.toBeNull()
+    expect(菜单盒).not.toBeNull()
+    // 「向上弹出」：菜单底边在触发钮上沿之上。
+    expect(Math.round(菜单盒!.y + 菜单盒!.height)).toBeLessThanOrEqual(Math.round(更多盒!.y + 1))
+    // 「更多」里只放收进的技能（固定组的专案内勤已经横排，不重复出现）。
+    await expect(菜单.locator('[data-slot="skill-more-item"]')).toHaveCount(3)
+    await expect(菜单.locator('[data-slot="skill-more-item"][data-skill="专案内勤"]')).toHaveCount(0)
+
+    const 描述 = 菜单.locator('[data-slot="skill-more-description"]')
+    const 话单 = 菜单.locator('[data-slot="skill-more-item"][data-skill="话单分析"]')
+    await expect(话单).toBeVisible()
+    await 话单.hover()
+    await expect(描述).toContainText("碰撞话单共同联系人")
+
+    const 颜色 = await 描述.evaluate((el) => {
+      const 样式 = getComputedStyle(el)
+      const 解析 = (值: string) => {
+        const 命中 = 值.match(/rgba?\(([^)]+)\)/)
+        if (!命中) throw new Error(`无法解析颜色：${值}`)
+        const 数字 = 命中[1].split(/[,\s/]+/).filter(Boolean).map(Number)
+        return { r: 数字[0], g: 数字[1], b: 数字[2], a: 数字[3] ?? 1 }
+      }
+      return { bg: 解析(样式.backgroundColor), fg: 解析(样式.color) }
+    })
+    expect(颜色.bg.a).toBe(1)
+    // 深灰实底（非纯黑）+ 浅色前景，保证辨识度。
+    expect(Math.min(颜色.bg.r, 颜色.bg.g, 颜色.bg.b)).toBeGreaterThan(0)
+    expect(Math.max(颜色.bg.r, 颜色.bg.g, 颜色.bg.b)).toBeLessThan(120)
+    expect(Math.min(颜色.fg.r, 颜色.fg.g, 颜色.fg.b)).toBeGreaterThan(200)
+
+    await 话单.click()
+    await expect(编辑器(page)).toHaveText("请使用“话单分析”技能帮我：")
     expect(页面异常).toEqual([])
   })
 })

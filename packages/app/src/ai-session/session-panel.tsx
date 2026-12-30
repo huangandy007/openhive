@@ -10,6 +10,7 @@ import { insertPromptInputText } from "@opencode-ai/session-ui/v2/prompt-input/i
 import { createPromptInputV2Store } from "@opencode-ai/session-ui/v2/prompt-input/store"
 import { createAutoScroll } from "@opencode-ai/ui/hooks"
 import { MenuV2 } from "@opencode-ai/ui/v2/menu-v2"
+import "./common-menu.css"
 import { TooltipV2 } from "@opencode-ai/ui/v2/tooltip-v2"
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
@@ -17,6 +18,7 @@ import { 右栏选中命令, 右栏斜杠命令, 右栏斜杠源, type 内建命
 import { CommonCards } from "./common-cards"
 import { 拖入正文, 拖入路径 } from "./drop-reference"
 import { 技能句子, 技能载荷型, 松手偏移, 拖入技能 } from "./skill-drop"
+import { 切分溢出技能 } from "./skill-buttons"
 import { VoiceButton } from "@/voice/voice-button"
 import { VoicePreviewStrip } from "@/voice/voice-preview-strip"
 import { VoiceProofreadStrip } from "@/voice/voice-proofread-strip"
@@ -35,7 +37,6 @@ import { SessionNav, type 可索引的一轮 } from "./session-nav"
 import { 会话重命名输入 } from "./session-rename"
 import { 最后回复文本 } from "./last-reply"
 import { 发送到会话, 发送失败提示, 订阅会话输入, 订阅最近回复 } from "./send-to-session"
-import { SkillDrawer } from "./skill-drawer"
 import { useLanguage } from "@/context/language"
 import type { 案件动作定义 } from "@/project/case-actions"
 import { showToast } from "@/utils/toast"
@@ -241,9 +242,8 @@ export interface SessionPanelProps {
    * 案件快捷动作（收口 / 归档 / 刷新索引）。**由调用方判定是否案件项目**——本组件只画、
    * 只把话术**填进输入框**（`setText`，与指令卡 `onPick` 同义：只预填、不发送）。
    *
-   * ⚠️ 位置：坐在 `session-tools` 那一行（输入框正上方），**占用「▸ 更多 skill」的位置**
-   * ——2026-11-30 用户裁定「更多 skill 的预留区域应当让位给这种快捷输入」。给了这一项就
-   * 不画抽屉入口；抽屉本体照旧挂着（`SkillDrawer`），别处仍能打开。
+   * ⚠️ 位置：坐在 `session-tools` 那一行（输入框正上方）。2026-12-30 起「▸ 更多 skill」
+   * 按钮与抽屉不再渲染；这里只在案件项目给快捷动作，普通项目留空。
    *
    * ⚠️ 每个钮套 `TooltipV2`（悬停一句说明）：用户实报初次使用看不懂这三个词。说明的
    * 唯一出处是 `case-actions.ts` 的 `说明`，这里不另写字面量（`#002-06`）。
@@ -252,15 +252,17 @@ export interface SessionPanelProps {
   /**
    * 021：固定组里的技能（当前只有「专案内勤」）。
    *
-   * 坐在案件快捷动作**之后**、永远不参与横向滚动——频次再高的技能也越不过它。
-   * 省略 / 空数组 = 没有这一颗（技能没启用或服务端还没读到）。
+   * 2026-12-30 起不再横排，统一收进右端「更多」弹出列表；固定组始终排在其余技能之前。
+   * 省略 / 空数组 = 没有技能（技能没启用或服务端还没读到）。
    */
   固定技能?: readonly 技能快捷项[]
   /**
    * 021：其余已启用技能，**由调用方按使用频次排好序**（`切分快捷技能` 是唯一排序处）。
-   * 这一簇可横向滚动；按钮多了只滚它，固定组留在原处。
+   * 2026-12-30 起与固定组一起先横排在「更多」左侧，放不下的收进「更多」弹出列表。
    */
   其他技能?: readonly 技能快捷项[]
+  /** 测试/集成接缝：技能横排可用宽度（px）；省略时由 ResizeObserver 量容器宽。 */
+  技能栏可用宽?: number
   /** 021：点一次技能钮 / 成功拖入一张技能卡后调用（使用计数）。省略 = 不计数。 */
   on技能使用?: (name: string) => void
   /**
@@ -322,9 +324,17 @@ export interface SessionPanelProps {
   记忆偏好接口?: Pick<PreferencesApi, "read" | "write">
 }
 
-/** 021：右栏技能快捷按钮的一条（只要有名字就能画）。 */
+/** 021：右栏技能更多菜单的一条（名字必填；简要说明缺省时显示占位）。 */
 export interface 技能快捷项 {
   readonly name: string
+  readonly description?: string
+}
+
+/** 无 CSS 引擎环境（happy-dom）用对称估算：CJK 12px、其余 7px + 左右 6px 内边距。 */
+function 估算技能按钮宽(名: string): number {
+  let 宽 = 0
+  for (const 字符 of 名) 宽 += /[\u2e80-\u9fff]/.test(字符) ? 12 : 7
+  return 宽 + 12
 }
 
 /** 每实例唯一的右栏采集 owner 序号（FR-017：同页多实例不能共用固定 owner）。 */
@@ -346,13 +356,6 @@ const 取右栏语音owner = () => `prompt#${++右栏语音实例序号}`
 export function SessionPanel(props: SessionPanelProps): JSX.Element {
   /** 会话列表是否展开。**局部的开合状态**——它不跨栏、不跨路由，所以不上升成 prop。 */
   const [展开, set展开] = createSignal(false)
-  /**
-   * 「更多 skill」抽屉的开合。**开合状态归本组件**（T006 📥 ③：`SkillDrawer` 是受控面板，
-   * `open` / `onClose` 那两颗接缝就是给它留的），而**入口钮坐在哪归本组件决定**——
-   * design-v2 §8.2 与 `2026-09-12-AI资产-design.md` 都把它画在**输入框旁边**。
-   */
-  const [抽屉开, set抽屉开] = createSignal(false)
-
   /**
    * 语音这一根线的本地槽（025 T008 起接真状态机）。
    *
@@ -1025,7 +1028,7 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
   const 取正文 = () => controller.value()
 
   /**
-   * 选中一张常用卡（025 T016 / US4）——**卡片行与「常用」菜单共用这一条出口**。
+   * 选中一张常用卡（025 T016 / US4）——**卡片行与「更多」菜单共用这一条出口**。
    *
    * 落点仍是状态机自己那条程序化改文的道：`input.changed` ⇒ `draft.setText`（卡片行一直这么写）。
    * 菜单项**不另写**「直接写草稿」：`dispatch` 除了改文还会把 interaction state 一并归位
@@ -1036,30 +1039,216 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
     controller.dispatch({ type: "input.changed", value: 卡.prompt })
 
   /**
-   * 一颗技能快捷按钮（021）。
-   *
-   * 点击与「拖技能卡进来」走**同一个出口** `发送到会话(技能句子(name))`——插在光标处、
-   * 不发送（发送仍由民警按回车确认）。失败给同一句提示（`发送失败提示` 是唯一出处）。
-   * 插入成功才计数：没插进去的点击不是一次使用。
+   * 技能更多菜单（021 / 2026-12-30）：技能先横排在「更多」左侧；只有放不下的才收进
+   * 「更多」→ 向上弹出的纵向列表；悬停时左侧显示简要说明。
    */
-  const 画技能钮 = (技能: 技能快捷项) => (
+  interface 更多菜单项 {
+    readonly key: string
+    readonly name: string
+    readonly description: string
+    readonly 技能?: 技能快捷项
+    readonly 卡?: ProjectedCard
+  }
+  interface 技能菜单项 extends 更多菜单项 {
+    readonly 技能: 技能快捷项
+  }
+  interface 卡菜单项 extends 更多菜单项 {
+    readonly 卡: ProjectedCard
+  }
+  const 更多技能 = createMemo(() => {
+    const 见过 = new Set<string>()
+    const 列表: 技能快捷项[] = []
+    for (const 技能 of [...(props.固定技能 ?? []), ...(props.其他技能 ?? [])]) {
+      if (见过.has(技能.name)) continue
+      见过.add(技能.name)
+      列表.push(技能)
+    }
+    return 列表
+  })
+  const 卡菜单项们 = createMemo<卡菜单项[]>(() =>
+    轮次().length > 0
+      ? props.projection.common.map((卡, 索引) => ({
+          key: `card:${索引}:${卡.label}`,
+          name: 卡.label,
+          description: 卡.prompt,
+          卡,
+        }))
+      : [],
+  )
+  const 技能间距 = 4
+  const 更多钮估算宽 = 40
+  const [技能栏宽, 设技能栏宽] = createSignal(0)
+  const [技能宽表, 设技能宽表] = createSignal<Readonly<Record<string, number>>>({})
+  let 技能栏元素: HTMLDivElement | undefined
+  let 技能测量行: HTMLDivElement | undefined
+  const 量技能 = () => {
+    if (技能栏元素) {
+      const 宽 = 技能栏元素.clientWidth
+      if (宽 > 0) 设技能栏宽(宽)
+    }
+    if (技能测量行) {
+      const 下: Record<string, number> = {}
+      for (const 节点 of 技能测量行.querySelectorAll<HTMLElement>("[data-skill-measure]")) {
+        const 名 = 节点.dataset.skillMeasure ?? ""
+        const 宽 = 节点.offsetWidth
+        if (名 !== "" && 宽 > 0) 下[名] = 宽
+      }
+      if (Object.keys(下).length > 0) 设技能宽表(下)
+    }
+  }
+  createEffect(() => {
+    更多技能()
+    量技能()
+    if (typeof ResizeObserver === "undefined" || !技能栏元素) return
+    const 观察器 = new ResizeObserver(() => 量技能())
+    观察器.observe(技能栏元素)
+    onCleanup(() => 观察器.disconnect())
+  })
+  const 取技能宽 = (技能: 技能快捷项) => 技能宽表()[技能.name] ?? 估算技能按钮宽(技能.name)
+  const 技能可用宽 = () =>
+    props.技能栏可用宽 ?? (技能栏宽() > 0 ? 技能栏宽() : Number.POSITIVE_INFINITY)
+  const 技能切分 = createMemo(() =>
+    切分溢出技能(
+      更多技能(),
+      技能可用宽(),
+      取技能宽,
+      更多钮估算宽,
+      技能间距,
+      卡菜单项们().length > 0,
+    ),
+  )
+  const 可见技能 = () => 技能切分().可见
+  const 需更多 = () => 技能切分().需更多
+  const 技能菜单项们 = createMemo<技能菜单项[]>(() =>
+    技能切分().收进.map((技能) => ({
+      key: `skill:${技能.name}`,
+      name: 技能.name,
+      description: 技能.description?.trim() || language.t("session.skills.noDescription"),
+      技能,
+    })),
+  )
+  const 全部更多项 = createMemo<更多菜单项[]>(() => [...技能菜单项们(), ...卡菜单项们()])
+  const [更多开, 设更多开] = createSignal(false)
+  const [更多悬停, 设更多悬停] = createSignal<string>()
+  const 更多预览 = createMemo(() => {
+    const 项们 = 全部更多项()
+    return 项们.find((项) => 项.key === 更多悬停()) ?? 项们[0]
+  })
+  const 选技能 = (技能: 技能快捷项) => {
+    const 结果 = 发送到会话(技能句子(技能.name))
+    if (!结果.ok) {
+      showToast(发送失败提示(结果.原因))
+      return
+    }
+    props.on技能使用?.(技能.name)
+  }
+  const 画内联技能 = (技能: 技能快捷项) => (
     <TooltipV2 value={技能句子(技能.name)} placement="top" gutter={4}>
       <button
+        type="button"
+        data-slot="skill-quick-button"
         data-skill={技能.name}
         aria-label={技能句子(技能.name)}
-        class="shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
-        onClick={() => {
-          const 结果 = 发送到会话(技能句子(技能.name))
-          if (!结果.ok) {
-            showToast(发送失败提示(结果.原因))
-            return
-          }
-          props.on技能使用?.(技能.name)
-        }}
+        class="inline-flex shrink-0 cursor-pointer items-center whitespace-nowrap rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+        onClick={() => 选技能(技能)}
       >
         {技能.name}
       </button>
     </TooltipV2>
+  )
+  const 画更多菜单 = () => (
+    <MenuV2
+      open={更多开()}
+      onOpenChange={(开) => {
+        设更多开(开)
+        if (开) 设更多悬停(undefined)
+      }}
+      placement="top-end"
+      gutter={6}
+    >
+      <MenuV2.Trigger
+        data-slot="skills-more"
+        aria-label={language.t("session.skills.more")}
+        class="ml-auto shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+      >
+        {language.t("session.skills.more")}
+      </MenuV2.Trigger>
+      <MenuV2.Portal>
+        <MenuV2.Content
+          data-slot="skills-more-content"
+          class="w-[min(440px,calc(100vw-32px))] overflow-hidden rounded-md border-0 !p-0 shadow-[var(--v2-elevation-floating)] focus:outline-none"
+        >
+          <div class="flex min-h-0 w-full items-stretch">
+            <div
+              data-slot="skill-more-description"
+              data-skill={更多预览()?.技能?.name ?? ""}
+              class="flex max-h-[280px] w-[44%] min-w-0 shrink-0 flex-col gap-1 overflow-y-auto rounded-md bg-v2-background-bg-contrast p-3 text-v2-text-text-contrast"
+            >
+              <Show when={更多预览()}>
+                {(项) => (
+                  <>
+                    <span
+                      data-slot="skill-more-description-name"
+                      class="truncate text-[13px] font-medium"
+                    >
+                      {项().name}
+                    </span>
+                    <span
+                      data-slot="skill-more-description-text"
+                      class="whitespace-pre-wrap break-words text-[12px] leading-5"
+                    >
+                      {项().description}
+                    </span>
+                  </>
+                )}
+              </Show>
+            </div>
+            <div
+              data-slot="skill-more-list"
+              class="flex max-h-[280px] min-w-0 flex-1 flex-col gap-0.5 overflow-y-auto p-1"
+            >
+              <For each={技能菜单项们()}>
+                {(项) => (
+                  <MenuV2.Item
+                    data-slot="skill-more-item"
+                    data-skill={项.name}
+                    data-active={更多预览()?.key === 项.key ? "true" : "false"}
+                    onMouseEnter={() => 设更多悬停(项.key)}
+                    onFocus={() => 设更多悬停(项.key)}
+                    onSelect={() => 选技能(项.技能)}
+                    class="min-h-8"
+                  >
+                    <span class="min-w-0 flex-1 truncate">{项.name}</span>
+                  </MenuV2.Item>
+                )}
+              </For>
+              <Show when={卡菜单项们().length > 0}>
+                <div
+                  data-slot="skill-more-common-title"
+                  class="px-2 pt-1 text-[11px] text-v2-text-text-muted"
+                >
+                  {language.t("session.common.menu")}
+                </div>
+                <For each={卡菜单项们()}>
+                  {(项) => (
+                    <MenuV2.Item
+                      data-slot="common-menu-item"
+                      data-active={更多预览()?.key === 项.key ? "true" : "false"}
+                      onMouseEnter={() => 设更多悬停(项.key)}
+                      onFocus={() => 设更多悬停(项.key)}
+                      onSelect={() => 选中常用卡(项.卡)}
+                      class="min-h-8"
+                    >
+                      {项.name}
+                    </MenuV2.Item>
+                  )}
+                </For>
+              </Show>
+            </div>
+          </div>
+        </MenuV2.Content>
+      </MenuV2.Portal>
+    </MenuV2>
   )
 
   // ---------------------------------------------------------------------------
@@ -1369,9 +1558,8 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
 
   return (
     <DataProvider data={props.data} directory={props.directory} sessionID={props.sessionID}>
-      {/* ⚠️ `relative` 不是装饰：`SkillDrawer` 是 `absolute inset-0`，它盖的是**右栏这个容器**
-          （§4.7.3 明写「右栏容器 `relative`」）。少这一个类，抽屉会去盖离它最近的那个定位祖先
-          ——那是**中栏**，也就是 §4.7.3 特意不要的「把民警正在看的东西盖住」。 */}
+      {/* ⚠️ `relative` 不是装饰：右栏内的绝对定位层（索引轨/浮层）以它为定位上下文；
+          少了它就会去盖离它最近的中栏定位祖先。 */}
       <div
         ref={(el) => (根节点 = el)}
         data-component="session-panel"
@@ -1546,9 +1734,9 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
               卡的句子了。§4.7.1 给的判据本就是**相等**（「输入框里那句话来自这张卡」）。
               ⇒ 它是 `controller.value()`（读 store 的响应式表达式），不是 `createSignal`。
               代价是「一改就掉」——§4.7.1 那句 ⚠️ 点名的就是它，本处按设计原文落地。 */}
-        {/* 025 T016（US4）：卡片行与下面的「常用」菜单**互斥**，判据只有一个——有没有轮次。
+        {/* 025 T016（US4）：卡片行与下面的「更多」菜单**互斥**，判据只有一个——有没有轮次。
             新会话（0 轮）还没有「常用」可言，卡片平铺在最顺手的位置；一旦有了轮次，
-            那一行常驻卡片就挤占消息流，收进 `session-tools` 右端的「常用」菜单。
+            那一行常驻卡片就挤占消息流，收进 `session-tools` 右端的「更多」菜单。
 
             ⚠️ `onPick` 与菜单项共用 `选中常用卡`（`#002-06`：同一个动作只有一处实现）。 */}
         <Show when={轮次().length === 0}>
@@ -1809,42 +1997,27 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
         </Show>
 
         {/* ③ 输入框正上方那一行：案件项目给**快捷动作**（收口 / 归档 / 刷新索引），
-            其余项目给**抽屉入口**（T006 📥 ③）。两者不并存——用户 2026-11-30 裁定
-            「更多 skill 的预留区域应当让位给这种快捷输入」。
-            位置理由：design-v2 §8.2 与 `2026-09-12-AI资产-design.md` 都把它画在**输入框旁边**；
-            `skill-drawer.tsx` 的文件头也写着「钮的位置由容器决定，不是由面板决定」。
+            右端是技能与常用卡片的「更多」入口（2026-12-30：不再横排技能按钮，避免横向滚动条）。
 
             **2026-11-30 二次裁定（带的样子）**：这一行要与上面「提醒条」
             （`case-alert-entry`：`px-3 py-1 text-[12px] muted`）同一种横带——**上沿、下沿各一条
             `border-border-muted` 线**，自成一带（用户要的是识别度，不是再一条裸行）。
             高度对齐靠**让按钮不带纵向 padding**：带上 `py-1` ＋ 子项行高 18px ⇒ 26px，
             与提醒条的 `py-1 + text-[12px]` 同高；按钮再加 `py-0.5` 会把带顶到 34px。
-            按钮多了要能横排：带自己 `overflow-x-auto`（只在溢出时出滚动条），内层壳与按钮
-            都 `shrink-0`，否则 flex 会把它们压扁而不是出滚动。 */}
+            按钮多了**换行**（`flex-wrap`）而不是横向滚动，随右栏宽度调整显示；
+            「更多」始终贴右，打开向上弹出的纵向技能列表。 */}
 
         {/* 录音期这一格让给预览带、收尾后让给校对状态带（见上）；`idle` / `error` / 握手前恢复工具条。 */}
         <Show when={!录音阶段() && 校对相位() === undefined}>
           <div
             data-slot="session-tools"
-            class="flex w-full shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-y border-v2-border-border-muted px-3 py-1 text-[12px] text-v2-text-text-muted"
+            class="flex w-full shrink-0 flex-wrap items-center gap-1 whitespace-nowrap border-y border-v2-border-border-muted px-3 py-1 text-[12px] text-v2-text-text-muted"
           >
-          {/* 固定簇：案件动作（或「▸ 更多 skill」）＋ 固定技能（021 的「专案内勤」）。
-              不参与横向滚动——频次再高的技能按钮只能排在它右边。 */}
-          <div data-slot="session-tools-fixed" class="flex shrink-0 items-center gap-1">
-            <Show
-              when={props.快捷动作 && props.快捷动作.length > 0 ? props.快捷动作 : undefined}
-              fallback={
-                <button
-                  data-slot="drawer-entry"
-                  class="shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
-                  onClick={() => set抽屉开(true)}
-                >
-                  ▸ 更多 skill
-                </button>
-              }
-            >
+          {/* 固定簇：案件动作（如有）。 */}
+          <div data-slot="session-tools-fixed" class="flex min-w-0 flex-wrap items-center gap-1">
+            <Show when={props.快捷动作 && props.快捷动作.length > 0 ? props.快捷动作 : undefined}>
               {(动作表) => (
-                <div data-component="case-actions" class="flex shrink-0 items-center gap-1">
+                <div data-component="case-actions" class="flex flex-wrap items-center gap-1">
                   <For each={动作表()}>
                     {(动作) => (
                       <TooltipV2 value={动作.说明} placement="top" gutter={4}>
@@ -1866,45 +2039,45 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
                 </div>
               )}
             </Show>
-            <For each={props.固定技能 ?? []}>{(技能) => 画技能钮(技能)}</For>
           </div>
-          {/* 其余技能：按使用频次排好的一簇，按钮多了**只滚这一簇**（固定组留在原处）。 */}
-          <Show when={props.其他技能 && props.其他技能.length > 0 ? props.其他技能 : undefined}>
-            {(其余) => (
-              <div data-slot="session-tools-more" class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-                <For each={其余()}>{(技能) => 画技能钮(技能)}</For>
-              </div>
-            )}
-          </Show>
-          {/* 025 T016（US4）：有轮次之后，常用卡片收进这一行右端的「常用」菜单。
-              浮层用原生 `MenuV2`（同 `instruction-cards.tsx` 的溢出菜单），不另造一套浮层规格。
-
-              ⚠️ 与卡片行**互斥**（判据同一个 `轮次()`）：0 轮时这里一颗钮都不渲染，
-              ≥1 轮时卡片行整段不渲染。两颗入口若同时出现，用户会看到两份「常用」。
-              ⚠️ 键盘可达走原生 `MenuV2.Trigger`（渲染成 `<button>`，Enter / Space 由 Kobalte 接）；
-              关闭后焦点归还同样由 Kobalte 的 `DropdownMenuContent.onCloseAutoFocus` 负责
-              （组件测试里 `Presence` 不摘节点，见 `LEARNINGS #005-29`，焦点归还归真栈验）。 */}
-          <Show when={轮次().length > 0}>
-            <MenuV2>
-              <MenuV2.Trigger
-                data-slot="common-menu"
-                aria-label={language.t("session.common.menu")}
-                class="ml-auto shrink-0 cursor-pointer rounded px-1.5 text-[12px] text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover"
+          {/* 技能横排在「更多」左侧，按容器宽自适应；放不下的收进右侧「更多」菜单。 */}
+          <Show when={更多技能().length > 0 || 卡菜单项们().length > 0}>
+            <div
+              ref={(元素) => {
+                技能栏元素 = 元素
+              }}
+              data-slot="session-tools-skills"
+              class="relative flex min-w-0 flex-1 items-center gap-1"
+            >
+              <div
+                data-slot="session-tools-skill-inline"
+                class="flex min-w-0 flex-1 items-center gap-1 overflow-hidden"
               >
-                {language.t("session.common.menu")}
-              </MenuV2.Trigger>
-              <MenuV2.Portal>
-                <MenuV2.Content>
-                  <For each={props.projection.common}>
-                    {(卡) => (
-                      <MenuV2.Item data-slot="common-menu-item" onSelect={() => 选中常用卡(卡)}>
-                        {卡.label}
-                      </MenuV2.Item>
-                    )}
-                  </For>
-                </MenuV2.Content>
-              </MenuV2.Portal>
-            </MenuV2>
+                <For each={可见技能()}>{(技能) => 画内联技能(技能)}</For>
+              </div>
+              <Show when={需更多()}>{画更多菜单()}</Show>
+              <div
+                ref={(元素) => {
+                  技能测量行 = 元素
+                }}
+                aria-hidden="true"
+                class="pointer-events-none invisible absolute top-0 left-0 flex h-0 items-center gap-1 overflow-hidden"
+              >
+                <For each={更多技能()}>
+                  {(技能) => (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-hidden="true"
+                      data-skill-measure={技能.name}
+                      class="pointer-events-none inline-flex shrink-0 cursor-default items-center whitespace-nowrap rounded px-1.5 text-[12px]"
+                    >
+                      {技能.name}
+                    </button>
+                  )}
+                </For>
+              </div>
+            </div>
           </Show>
           </div>
         </Show>
@@ -1940,9 +2113,6 @@ export function SessionPanel(props: SessionPanelProps): JSX.Element {
             }}
           />
         </div>
-
-        {/* ③ 抽屉本体放在最后：它是 `absolute inset-0`，DOM 顺序决定同层级的覆盖先后。 */}
-        <SkillDrawer groups={props.projection.drawer} open={抽屉开()} onClose={() => set抽屉开(false)} />
       </div>
     </DataProvider>
   )

@@ -134,3 +134,31 @@ CREATE TABLE auth.skill_quick_use (
    `session-panel` 两簇渲染 + 点击插入 + 拖拽计数用例全绿；既有快捷动作用例不回归。
 4. 三个包各自 `typecheck` + `test` + 仓库根 `oxlint`（受影响文件）通过。
 5. 真栈手工验收（若本机栈可用）：启用/停用、点击插入、频次前移、横向滚动。
+
+## 7. 2026-12-30 变更：技能按宽度横排，放不下的进「更多」弹出列表
+
+用户实报：输入框上方横排技能在数量多时出现横向滚动条，10/20 个技能难以查找；要求把该区域右端「常用」按钮改为「更多」，点击向上弹出可纵向滚动的列表，每行一个 skill，悬停时左侧用深灰底浅色字显示简要说明，点击插入 `请使用“{技能名}”技能帮我：`，并取消横向滚动条、随右栏宽度自适应。用户补充澄清：**「更多」左侧可以安放 skill，只是放不下了才收进「更多」按钮呼出的列表**。
+
+- 布局：`session-tools` 移除 `overflow-x-auto`（改 `flex-wrap`）与旧的 `session-tools-more` 滚动簇；新增 `[data-slot="session-tools-skill-inline"]` 横排前缀技能（`[data-slot="skill-quick-button"][data-skill]`）。
+- 宽度自适应：`ResizeObserver` 量 `session-tools-skills` 容器宽，隐藏测量行量真实按钮宽；纯函数 `切分溢出技能`（`skill-buttons.ts`）按预算切分可见前缀 / `收进` 后缀。未量到宽（0/非有限）先全显示，不凭空藏技能。
+- 触发入口：`[data-slot="skills-more"]`（文案「更多」/ `More`）；只在有技能溢出或 ≥1 轮有常用卡片时出现，位于横排技能右侧。
+- 弹出层：`MenuV2` `placement="top-end"`；列表只列 `收进` 的技能（不重复列出已横排的）＋ 常用卡片（`common-menu-item`）；`[data-slot="skill-more-list"]` 纵向滚动（`max-h-[280px] overflow-y-auto`），每行 `[data-slot="skill-more-item"][data-skill]` 一个 skill。
+- 悬停/聚焦：左侧 `[data-slot="skill-more-description"]` 显示名称与 `description`（缺省「暂无简要说明」）；背景 `bg-v2-background-bg-contrast`、文字 `text-v2-text-text-contrast`（与模式选中态一致，非纯黑）。
+- 点击：复用 `发送到会话(技能句子(name))`，不发送、计一次使用；失败沿用 `发送失败提示`。常用卡片 0 轮仍平铺卡片行，≥1 轮收进同一「更多」菜单的「常用」分组，选中仍走 `选中常用卡` / `input.changed`。
+- 模式选择按钮（`voice-panel.tsx`）同步改为 `rounded-lg` 圆角矩形。
+
+### 7.1 TDD / 验证
+
+- **RED**：新增/改写 `session-panel.test.tsx` 后，旧实现无 `[data-slot="skills-more"]`/描述区/内联前缀切分，工具行仍有 `overflow-x-auto`，用例失败；`voice031-panel.test.tsx` 圆角断言失败（旧 `rounded`）。
+- **GREEN**：
+  - `skill-buttons.test.ts` 新增纯函数切分用例；`session-panel.test.tsx` 全量 `175 pass`（含宽/窄横排切分、放不下进更多、20 个技能纵向列表、悬停说明、0 轮入口、无技能隐藏、常用卡片保留）。
+  - `skill-buttons.test.ts` + `session-panel.test.tsx` + `voice031-panel.test.tsx`：`218 pass / 0 fail / 1507 expect()`。
+  - `voice-geometry.spec.ts` 真 Chromium：`3 passed`（用例 C 验证 360px 宽时 4 个技能全部横排、180px 窄时仅留 1 个横排且其余 3 个进「更多」；向上弹出、悬停左侧深灰底浅色说明、无横向滚动条、点击插入整句）。
+  - `voice031-three-modes.spec.ts` 模式选中态/入口真 Chromium：`2 passed`（含圆角 `borderRadius >= 6px`）。
+  - `packages/app` `bun run typecheck` 通过；改动文件 oxlint `0 errors`（仅既有 warning）。
+- **MUTATION**（均已还原）：
+  - 模式按钮 `rounded-lg` 改回 `rounded` → 圆角单测 `1 failed`；
+  - 描述区深灰底/浅色前景改回普通底色/正文色 → 悬停说明单测 `1 failed`；
+  - `placement="top-end"` 改为 `"bottom-end"` → 真浏览器用例 C `1 failed`（菜单底边 `714` 未 <= 触发钮上沿 `613`）；
+  - 让 `切分溢出技能` 恒返回全部可见 → 溢出切分单测/组件用例 `3 failed`；
+  - 去掉 `ResizeObserver.observe(技能栏元素)` → 真浏览器用例 C 窄宽断言 `Expected: 1, Received: 4` `1 failed`（宽度变化不再重算）。

@@ -506,9 +506,10 @@ function 右栏主体(props: {
           onOpenMemoryEntry={props.onOpenMemoryEntry}
           记忆作用域选项={props.memoryScopeOptions?.()}
           记忆偏好接口={props.memoryPreferences}
-          // 案件快捷动作（2026-11-30 用户裁定：坐在输入框上方、替代「更多 skill」）。
+          // 案件快捷动作（2026-11-30 用户裁定：坐在输入框上方、替代「更多 skill」；
+          // 2026-12-30 起「▸ 更多 skill」入口与抽屉不再显示）。
           // 判据复用 `是案件项目`（唯一判据），清单走模块级信号——`undefined`（还没回来）⇒ 不给，
-          // 右栏保持「▸ 更多 skill」。清单什么时候拨由 `WorkspaceEntry` 的 `会话可见` 闸负责。
+          // 普通项目该位置留空。清单什么时候拨由 `WorkspaceEntry` 的 `会话可见` 闸负责。
           快捷动作={是案件项目(projectFiles()) ? 案件动作列表 : undefined}
           // 021：已启用技能的同名按钮。固定组（专案内勤）永远在案件动作之后；
           // 其余按当前用户的使用频次前移。计数走 `enablement.recordSkillUse`（服务端持久化）。

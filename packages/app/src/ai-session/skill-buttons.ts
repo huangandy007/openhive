@@ -90,3 +90,51 @@ export function 切分快捷技能<T extends 可排序技能>(
 
   return { 固定, 其余 }
 }
+
+export interface 技能溢出切分<T> {
+  /** 留在「更多」左侧横排显示的技能（按传入顺序前缀）。 */
+  readonly 可见: T[]
+  /** 放不进横排、收进「更多」弹出列表的技能（后缀）。 */
+  readonly 收进: T[]
+  /** 是否必须显示「更多」按钮（有收进技能，或另有常用卡片要收进）。 */
+  readonly 需更多: boolean
+}
+
+/**
+ * 按可用宽度把技能切成「横排可见前缀 + 收进更多」。
+ *
+ * 纯算术：组件只喂量到的容器宽与每个技能按钮宽（happy-dom 没有 CSS 引擎，见
+ * `center/tab-overflow.ts` 同一理由）。`可用宽` 非正/非有限 = 还没量到 ⇒ 先全显示，
+ * 不凭空把技能藏进「更多」；`始终显示更多` 用于「没有技能溢出但还有常用卡片」的场景。
+ */
+export function 切分溢出技能<T extends { name: string }>(
+  技能们: readonly T[],
+  可用宽: number,
+  取宽: (技能: T) => number,
+  更多宽: number,
+  间距: number,
+  始终显示更多 = false,
+): 技能溢出切分<T> {
+  if (技能们.length === 0) return { 可见: [], 收进: [], 需更多: 始终显示更多 }
+  if (!Number.isFinite(可用宽) || 可用宽 <= 0) {
+    return { 可见: [...技能们], 收进: [], 需更多: 始终显示更多 }
+  }
+  const 总宽 = 技能们.reduce(
+    (和, 技能, 索引) => 和 + Math.max(0, 取宽(技能)) + (索引 > 0 ? 间距 : 0),
+    0,
+  )
+  if (!始终显示更多 && 总宽 <= 可用宽) return { 可见: [...技能们], 收进: [], 需更多: false }
+
+  const 预算 = 可用宽 - 更多宽 - 间距
+  const 可见: T[] = []
+  let 已用 = 0
+  for (const 技能 of 技能们) {
+    const 宽 = Math.max(0, 取宽(技能))
+    const 增量 = (可见.length > 0 ? 间距 : 0) + 宽
+    if (已用 + 增量 > 预算) break
+    可见.push(技能)
+    已用 += 增量
+  }
+  const 收进 = 技能们.slice(可见.length)
+  return { 可见, 收进, 需更多: 始终显示更多 || 收进.length > 0 }
+}
