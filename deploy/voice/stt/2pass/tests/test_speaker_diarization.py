@@ -186,6 +186,152 @@ def test_split_segments_by_turns_uses_word_spans_and_preserves_text():
     assert sp_one == ["s1"] and a_one[0]["speakerId"] == "s1"
 
 
+def test_split_segments_by_turns_folds_edge_single_tokens_and_interjections():
+    def split_once(text, boundary_ms):
+        segment, duration_ms = _word_segments_with_punctuation(text)
+        turns = [
+            {"startMs": 0.0, "endMs": boundary_ms, "speakerId": "s1"},
+            {"startMs": boundary_ms, "endMs": duration_ms, "speakerId": "s2"},
+        ]
+        return sd.split_segments_by_turns([segment], turns)
+
+    # Leading single token with no punctuation continues the next word/phrase.
+    out, assignments, _ = split_once("大概是这样", 120.0)
+    assert [s["text"] for s in out] == ["大概是这样"]
+    assert [a["speakerId"] for a in assignments] == ["s2"]
+
+    # Leading interjection punctuation stays with the following long utterance.
+    out, assignments, _ = split_once("哎，你新来的", 120.0)
+    assert [s["text"] for s in out] == ["哎，你新来的"]
+    assert [a["speakerId"] for a in assignments] == ["s2"]
+
+    # A sentence-final punctuated non-interjection single token still splits normally.
+    out, _, _ = split_once("好。我们走", 120.0)
+    assert [s["text"] for s in out] == ["好。", "我们走"]
+
+    # Double-dialogue default keeps a real comma-terminated short reply split.
+    out, _, _ = split_once("好，我们走", 120.0)
+    assert [s["text"] for s in out] == ["好，", "我们走"]
+
+    # Multi-person interrogation opts into folding comma openers as same-sentence continuation.
+    segment, duration_ms = _word_segments_with_punctuation("好，我们走")
+    turns = [
+        {"startMs": 0.0, "endMs": 120.0, "speakerId": "s1"},
+        {"startMs": 120.0, "endMs": duration_ms, "speakerId": "s2"},
+    ]
+    out, assignments, _ = sd.split_segments_by_turns([segment], turns, fold_comma_openers=True)
+    assert [s["text"] for s in out] == ["好，我们走"]
+    assert [a["speakerId"] for a in assignments] == ["s2"]
+
+    # Trailing standalone interjection without punctuation moves to next turn.
+    out, _, _ = split_once("你新来的嗯算是。", 450.0)
+    assert [s["text"] for s in out] == ["你新来的", "嗯算是。"]
+
+    # Trailing interjection followed by punctuation stays on the old turn.
+    out, _, _ = split_once("他说完了。嗯。好的", 520.0)
+    assert [s["text"] for s in out] == ["他说完了。嗯。", "好的"]
+
+
+def test_split_segments_by_turns_folds_single_char_tail_fragments():
+    def split_by_token_speaker(text, target, speaker="s2"):
+        segment, duration_ms = _word_segments_with_punctuation(text)
+        tokens = [ch for ch in text if ch.isalnum()]
+        index = tokens.index(target)
+        turns = [
+            {"startMs": 0.0, "endMs": index * 100.0, "speakerId": "s1"},
+            {"startMs": index * 100.0, "endMs": (index + 1) * 100.0, "speakerId": speaker},
+            {"startMs": (index + 1) * 100.0, "endMs": duration_ms, "speakerId": "s1"},
+        ]
+        return sd.split_segments_by_turns([segment], turns)
+
+    # BGM / short-drama bleed: one trailing character inside a sentence is not a
+    # separate speaker turn (判了无|罪。 / 盘查|的。 / 收拾干|净。).
+    for text, target in [
+        ("京兆府判了无罪。你去报官。", "罪"),
+        ("那是用来盘查的。", "的"),
+        ("我去收拾干净。", "净"),
+        # 句号之后的下一句首字也不能被切给别的说话人（如|今、至|于）：
+        # 虽然前面有标点，但后面没有标点，说明它和下一个字属于同一个词。
+        ("无赖。如今混进了帮派。", "如"),
+        ("他只会坐山观虎斗。至于周铁山。", "至"),
+    ]:
+        out, assignments, speakers = split_by_token_speaker(text, target)
+        assert [s["text"] for s in out] == [text], text
+        assert [a["speakerId"] for a in assignments] == ["s1"], text
+        assert speakers == ["s1", "s2"], text
+
+
+def test_split_segments_by_turns_folds_short_leading_and_sandwiched_groups():
+    # 2026-12-30 复测：BGM 下 2 字词/逗号开头的短句被误分给另一个人（如|今、好，我听你的）。
+    segment, duration = _word_segments_with_punctuation("如今混进了帮派。")
+    tokens = [ch for ch in "如今混进了帮派。" if ch.isalnum()]
+    turns = [
+        {"startMs": 0.0, "endMs": 200.0, "speakerId": "s2"},
+        {"startMs": 200.0, "endMs": duration, "speakerId": "s1"},
+    ]
+    out, assignments, _ = sd.split_segments_by_turns([segment], turns)
+    assert [s["text"] for s in out] == ["如今混进了帮派。"]
+    assert [a["speakerId"] for a in assignments] == ["s1"]
+
+    segment2, duration2 = _word_segments_with_punctuation("好，我听你的，我去。")
+    tokens2 = [ch for ch in "好，我听你的，我去。" if ch.isalnum()]
+    turns2 = [
+        {"startMs": 0.0, "endMs": tokens2.index("我") * 100.0, "speakerId": "s2"},
+        {"startMs": tokens2.index("我") * 100.0, "endMs": duration2, "speakerId": "s1"},
+    ]
+    out2, assignments2, _ = sd.split_segments_by_turns(
+        [segment2], turns2, fold_comma_openers=True
+    )
+    assert [s["text"] for s in out2] == ["好，我听你的，我去。"]
+    assert [a["speakerId"] for a in assignments2] == ["s1"]
+
+    segment3, duration3 = _word_segments_with_punctuation("无赖。如今混进了帮派。")
+    tokens3 = [ch for ch in "无赖。如今混进了帮派。" if ch.isalnum()]
+    start = tokens3.index("如")
+    turns3 = [
+        {"startMs": 0.0, "endMs": start * 100.0, "speakerId": "s1"},
+        {"startMs": start * 100.0, "endMs": (start + 2) * 100.0, "speakerId": "s2"},
+        {"startMs": (start + 2) * 100.0, "endMs": duration3, "speakerId": "s1"},
+    ]
+    out3, assignments3, _ = sd.split_segments_by_turns([segment3], turns3)
+    assert [s["text"] for s in out3] == ["无赖。如今混进了帮派。"]
+    assert [a["speakerId"] for a in assignments3] == ["s1"]
+
+
+def test_split_segments_by_turns_keeps_real_short_interjection_and_third_speaker():
+    segment, duration_ms = _word_segments_with_punctuation("亮出来，或者报官。你去报官。")
+    tokens = [ch for ch in "亮出来，或者报官。你去报官。" if ch.isalnum()]
+    # s1 亮出来， / s2 或者报官。 / s3 你去报官。
+    turns = [
+        {"startMs": 0.0, "endMs": tokens.index("或") * 100.0, "speakerId": "s1"},
+        {
+            "startMs": tokens.index("或") * 100.0,
+            "endMs": tokens.index("你") * 100.0,
+            "speakerId": "s2",
+        },
+        {"startMs": tokens.index("你") * 100.0, "endMs": duration_ms, "speakerId": "s3"},
+    ]
+    out, assignments, _ = sd.split_segments_by_turns([segment], turns)
+    assert [s["text"] for s in out] == ["亮出来，", "或者报官。", "你去报官。"]
+    assert [a["speakerId"] for a in assignments] == ["s1", "s2", "s3"]
+
+    # A real one-character reply after sentence punctuation still splits.
+    segment2, duration2 = _word_segments_with_punctuation("我们走。好。走了")
+    tokens2 = [ch for ch in "我们走。好。走了" if ch.isalnum()]
+    turns2 = [
+        {"startMs": 0.0, "endMs": tokens2.index("好") * 100.0, "speakerId": "s1"},
+        {
+            "startMs": tokens2.index("好") * 100.0,
+            "endMs": tokens2.index("走", tokens2.index("好")) * 100.0,
+            "speakerId": "s2",
+        },
+        {"startMs": tokens2.index("走", tokens2.index("好")) * 100.0, "endMs": duration2, "speakerId": "s1"},
+    ]
+    out2, assignments2, _ = sd.split_segments_by_turns([segment2], turns2)
+    assert [s["text"] for s in out2] == ["我们走。", "好。", "走了"]
+    assert [a["speakerId"] for a in assignments2] == ["s1", "s2", "s1"]
+
+
 def test_filter_windows_by_word_overlap_drops_silence_windows_and_keeps_fallback():
     windows = [
         {"startMs": 0.0, "endMs": 1500.0, "embedding": [1.0, 0.0]},
@@ -258,6 +404,16 @@ def test_split_segments_by_turns_snaps_late_turn_boundary_to_preceding_punctuati
         assert [s["text"] for s in out] == expected, text
         assert [a["speakerId"] for a in assignments] == ["s1", "s2"]
         assert speakers == ["s1", "s2"]
+
+
+def test_split_segments_by_turns_prefers_sentence_punctuation_over_late_comma():
+    segment, duration_ms = _word_segments_with_punctuation("台账。行，那我")
+    turns = [
+        {"startMs": 0.0, "endMs": 320.0, "speakerId": "s1"},
+        {"startMs": 320.0, "endMs": duration_ms, "speakerId": "s2"},
+    ]
+    out, _, _ = sd.split_segments_by_turns([segment], turns)
+    assert [s["text"] for s in out] == ["台账。", "行，那我"]
 
 
 def test_split_segments_by_turns_keeps_unpunctuated_boundary_unchanged():
@@ -383,10 +539,30 @@ def test_engine_extract_and_diarize_with_injected_models():
     assert engine_bad2.diarize_windows(windows, total_ms=4000.0) == []
 
 
-def test_plda_vbx_clusterer_forced_num_speakers_falls_back_when_auto_differs(tmp_path: Path):
+def test_choose_vbx_candidate_tolerance_handles_single_two_three_speakers(tmp_path: Path):
+    gamma = np.ones((2, 1))
+    pri = np.ones(1)
+    # Single speaker margin (eval-01-02): k=2 is 0.078 below k=1 -> stay 1.
+    chosen = sd._choose_vbx_candidate(
+        [(-20.995, 1, gamma, pri), (-21.073, 2, gamma, pri)], tolerance=0.05
+    )
+    assert chosen is not None and chosen[1] == 1
+    # Sparse third speaker (eval-05-02): k=3 is 0.025 below k=2 -> keep 3.
+    chosen = sd._choose_vbx_candidate(
+        [(-19.503, 2, gamma, pri), (-19.528, 3, gamma, pri)], tolerance=0.05
+    )
+    assert chosen is not None and chosen[1] == 3
+    # Two speakers clearly beat one speaker.
+    chosen = sd._choose_vbx_candidate(
+        [(-21.418, 1, gamma, pri), (-20.123, 2, gamma, pri), (-20.123, 2, gamma, pri)],
+        tolerance=0.05,
+    )
+    assert chosen is not None and chosen[1] == 2
+
+
+def test_plda_vbx_clusterer_preset_is_upper_bound_and_returns_valid_gamma(tmp_path: Path):
     xvec, plda_path = _write_tiny_plda(tmp_path)
     clusterer = sd.PldaVbxClusterer.from_files(xvec, plda_path)
-    # six well-separated vectors likely collapse to fewer clusters under VBx
     emb = np.array(
         [
             [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -399,7 +575,34 @@ def test_plda_vbx_clusterer_forced_num_speakers_falls_back_when_auto_differs(tmp
         dtype=np.float64,
     )
     gamma, priors = clusterer.cluster(emb, num_speakers=3)
-    assert gamma.shape == (6, 3)
-    assert priors.shape == (3,)
+    assert 1 <= gamma.shape[1] <= 3
+    assert gamma.shape[0] == 6
     assert np.allclose(gamma.sum(axis=1), 1.0, atol=1e-6)
-    assert (gamma > 0.5).sum(axis=1).tolist() == [1, 1, 1, 1, 1, 1]
+    assert priors.shape == (gamma.shape[1],)
+    one, priors_one = clusterer.cluster(emb, num_speakers=1)
+    assert one.shape == (6, 1)
+    assert priors_one.shape == (1,)
+
+
+def test_plda_vbx_clusterer_centers_session_embeddings_before_transform(tmp_path: Path):
+    xvec, plda_path = _write_tiny_plda(tmp_path)
+    clusterer = sd.PldaVbxClusterer.from_files(xvec, plda_path)
+    emb = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    seen: list[np.ndarray] = []
+    original_transform = clusterer.transform
+
+    def spy_transform(values):
+        seen.append(np.asarray(values, dtype=np.float64).copy())
+        return original_transform(values)
+
+    clusterer.transform = spy_transform  # type: ignore[method-assign]
+    clusterer.cluster(emb, num_speakers=3)
+    assert len(seen) == 1
+    assert np.allclose(seen[0].mean(axis=0), 0.0, atol=1e-9)

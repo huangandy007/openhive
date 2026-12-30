@@ -1193,6 +1193,32 @@ describe("校验模型块：schema / 来源引用 / 角色 [FR-016][FR-019][FR-0
     const 块 = { kind: "dialogue", sourceTurnIds: ["t1", "t2"], text: "今天下午3点去现场，3点见。" } as const
     expect(校验模型块(块, 匿名对话)).toEqual(块)
   })
+
+  test("[FR-011][FR-019] 对话块带说话人标签（说话人1/2）不把标签数字当编造数字；真实改数仍被拒", () => {
+    const 匿名对话 = {
+      mode: "dialogue" as const,
+      speakers: 对话说话人,
+      turns: 对话轮次,
+      glossary: [],
+    }
+    const 合格块 = {
+      kind: "dialogue",
+      sourceTurnIds: ["t1", "t2"],
+      text: "说话人1：今天下午3点去现场。说话人2：好的，3点见。",
+    } as const
+    expect(校验模型块(合格块, 匿名对话)).toEqual(合格块)
+
+    const 改数块 = {
+      kind: "dialogue",
+      sourceTurnIds: ["t1", "t2"],
+      text: "说话人1：今天下午4点去现场。说话人2：好的，3点见。",
+    } as const
+    const 拒 = 校验模型块(改数块, 匿名对话)
+    expect(拒.kind).toBe("fallback")
+    if (拒.kind === "fallback") {
+      expect(拒.reasons.some((原因) => 原因.includes("数字"))).toBe(true)
+    }
+  })
 })
 
 describe("受保护事实校验：数字/日期/金额/账号/电话/证件号/编号/数量/词表/存疑/否定 [FR-019][FR-028]", () => {

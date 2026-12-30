@@ -511,7 +511,7 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
           />
         }
       >
-        <div class="flex w-full min-h-0 flex-1 flex-col p-4">
+        <div class="flex w-full min-h-0 flex-1 flex-col overflow-y-auto p-4">
           {/* 语音入口：编辑态工具栏下方、正文上方；离开编辑态（切预览/卸载）即卸载并触发清理。 */}
           <Show when={显示语音入口()}>
             <DocumentVoice
@@ -582,7 +582,7 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
               插引用(路径, 图片扩展.has(extensionOf(路径) ?? "") ? "image" : "attachment")
             }}
             spellcheck={false}
-            class="min-h-0 w-full flex-1 resize-none rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-3 font-sans text-v2-text-text-base outline-none"
+            class="min-h-[240px] w-full flex-1 resize-none rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-3 font-sans text-v2-text-text-base outline-none"
           />
         </div>
       </Show>

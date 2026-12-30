@@ -111,9 +111,25 @@ describe("applyEdits：编辑必须唯一、互不重叠、幅度受限", () => 
     ).toBe("加州大学欧文分校的格洛丽亚·马克的研究表明。")
   })
 
-  test("结果长度变化超过 20% ⇒ 整批拒绝（防重写）", () => {
+  test("扩写超过 20% ⇒ 整批拒绝（防重写）", () => {
     const 原文 = "一二三四五六七八九十"
     expect(applyEdits(原文, [{ old: 原文, new: "一二三四五六七八九十".repeat(2) }])).toBeUndefined()
+  })
+
+  test("短轮次精简口癖/重复超过 20% 仍落地（15→11 字，缩短 27%）", () => {
+    const 原文 = "是那个王伟的。呃，那个那个吗？"
+    expect(applyEdits(原文, [{ old: 原文, new: "是那个王伟的，那个吗？" }])).toBe("是那个王伟的，那个吗？")
+  })
+
+  test("较长轮次精简 24% 仍落地（62→47 字，与真实转写同比例）", () => {
+    const 原文 = "甲".repeat(62)
+    const 新文 = "甲".repeat(47)
+    expect(applyEdits(原文, [{ old: 原文, new: 新文 }])).toBe(新文)
+  })
+
+  test("长文本大段缩写仍被拒绝（200→140 字，缩短 30%）", () => {
+    const 原文 = "甲".repeat(200)
+    expect(applyEdits(原文, [{ old: 原文, new: "甲".repeat(140) }])).toBeUndefined()
   })
 
   test("空编辑清单 ⇒ 原文不变（不是 undefined）", () => {
@@ -156,6 +172,15 @@ describe("proofread：任何异常都 fail-open", () => {
   test("空清单 ⇒ 原文、corrected=false（没有改动不算校对过）", async () => {
     const 结果 = await proofread({ text: 文本, call: async () => '{"edits":[]}' })
     expect(结果).toEqual({ text: 文本, corrected: false })
+  })
+
+  test("真实短轮次的口癖精简（15→11 字，缩短 27%）不被整体拒绝", async () => {
+    const 原文 = "是那个王伟的。呃，那个那个吗？"
+    const 结果 = await proofread({
+      text: 原文,
+      call: async () => JSON.stringify({ edits: [{ old: 原文, new: "是那个王伟的，那个吗？" }] }),
+    })
+    expect(结果).toEqual({ text: "是那个王伟的，那个吗？", corrected: true })
   })
 
   test("把原文逐字交给模型（用户提示就是原文）", async () => {

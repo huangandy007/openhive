@@ -560,6 +560,91 @@ async function 在正文末尾插入(page: Page, 按钮选择器: string) {
   await 语音面板(page).locator(按钮选择器).click()
 }
 
+interface RGBA {
+  r: number
+  g: number
+  b: number
+  a: number
+}
+
+function 解析颜色(值: string): RGBA {
+  const 命中 = 值.match(/rgba?\(([^)]+)\)/)
+  if (!命中) throw new Error(`无法解析颜色：${值}`)
+  const 数字 = 命中[1].split(/[,\s/]+/).filter(Boolean).map(Number)
+  if (数字.length < 3 || 数字.some((项) => !Number.isFinite(项))) {
+    throw new Error(`颜色格式非法：${值}`)
+  }
+  return { r: 数字[0], g: 数字[1], b: 数字[2], a: 数字[3] ?? 1 }
+}
+
+function 相对亮度(颜色: RGBA): number {
+  const 线性 = (通道: number) => {
+    const 值 = 通道 / 255
+    return 值 <= 0.03928 ? 值 / 12.92 : ((值 + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * 线性(颜色.r) + 0.7152 * 线性(颜色.g) + 0.0722 * 线性(颜色.b)
+}
+
+function 对比度(甲: RGBA, 乙: RGBA): number {
+  const 亮 = Math.max(相对亮度(甲), 相对亮度(乙))
+  const 暗 = Math.min(相对亮度(甲), 相对亮度(乙))
+  return (亮 + 0.05) / (暗 + 0.05)
+}
+
+/**
+ * 编辑区必须成为垂直滚动容器：语音处理区完整可滚到、正文框保有可读高度、
+ * 目标（说话人角色/修正区）与正文都能滚入可见范围。
+ * 不能只看 `toBeVisible()`——它不检查元素是否被父级裁到视口外（本次实报缺陷）。
+ */
+async function 断言编辑区可滚动访问(page: Page, 目标们: string[]) {
+  const 结果 = await page.evaluate((选择器们) => {
+    const 取元素 = (选择器: string): HTMLElement | null => {
+      const 元素 = document.querySelector(选择器)
+      return 元素 instanceof HTMLElement ? 元素 : null
+    }
+    const 正文 = 取元素("[data-slot='richtext-editor']")
+    const 区域 = 正文?.parentElement ?? null
+    if (!正文 || !区域) throw new Error("缺少正文框或编辑区")
+    const 区域样式 = getComputedStyle(区域)
+    const 取区域框 = () => 区域.getBoundingClientRect()
+    const 可滚动 = 区域.scrollHeight > 区域.clientHeight + 1
+    区域.scrollTop = 0
+    const 目标结果 = 选择器们.map((选择器) => {
+      const 元素 = 取元素(选择器)
+      if (!元素) return { 选择器, 存在: false, 在视口内: false }
+      const 偏移 = 元素.getBoundingClientRect().top - 取区域框().top + 区域.scrollTop
+      区域.scrollTop = Math.max(0, 偏移 - 16)
+      const 框 = 元素.getBoundingClientRect()
+      const 区 = 取区域框()
+      const 在视口内 = 框.top >= 区.top - 1 && 框.bottom <= 区.bottom + 1
+      return { 选择器, 存在: true, 在视口内 }
+    })
+    区域.scrollTop = 区域.scrollHeight
+    const 正文框 = 正文.getBoundingClientRect()
+    const 区 = 取区域框()
+    return {
+      overflowY: 区域样式.overflowY,
+      可滚动,
+      实际滚动位置: 区域.scrollTop,
+      clientHeight: 区域.clientHeight,
+      scrollHeight: 区域.scrollHeight,
+      正文高度: Math.round(正文框.height),
+      正文可见: 正文框.top >= 区.top - 1 && 正文框.bottom <= 区.bottom + 1,
+      目标结果,
+    }
+  }, 目标们)
+
+  expect(结果.overflowY === "auto" || 结果.overflowY === "scroll", "编辑区必须启用垂直滚动").toBe(true)
+  expect(结果.可滚动, `编辑区内容应溢出可滚动（${结果.scrollHeight} > ${结果.clientHeight}）`).toBe(true)
+  expect(结果.实际滚动位置, "编辑区滚动位置应能实际移动").toBeGreaterThan(0)
+  expect(结果.正文高度, "正文框不能被打字/处理区压扁").toBeGreaterThanOrEqual(200)
+  expect(结果.正文可见, "滚到底后应能看到文档正文").toBe(true)
+  for (const 目标 of 结果.目标结果) {
+    expect(目标.存在, `缺少 ${目标.选择器}`).toBe(true)
+    expect(目标.在视口内, `${目标.选择器} 应能滚入可见区域`).toBe(true)
+  }
+}
+
 /** 右栏不得出现任何 031 槽位/模式按钮/031 文案（025 右栏只有单人口述）。 */
 const 右栏禁止槽 = [
   "document-voice-entry",
@@ -725,10 +810,11 @@ test.describe("031 三模式语音 · 真 Chromium 假后端", () => {
     await expect(语音面板(page)).toHaveCount(0)
     await expect(模式选择(page)).toHaveCount(0)
 
-    // 编辑态收起态：只有 030 入口，无模式选择。
+    // 编辑态收起态：入口与三模式选择同处，可先选模式再点入口（默认单人口述）。
     await 进入编辑(page)
     await expect(语音入口(page)).toBeVisible()
-    await expect(模式选择(page)).toHaveCount(0)
+    await expect(模式选择(page)).toHaveCount(1)
+    await expect(模式钮(page, "dictation")).toHaveAttribute("aria-pressed", "true")
 
     // 展开面板：三模式出现、默认单人口述（入口点击会开始初始录音，取消后保留面板）。
     await 语音入口(page).click()
@@ -790,6 +876,77 @@ test.describe("031 三模式语音 · 真 Chromium 假后端", () => {
     for (const url of 环境.wsUrls) {
       expect(new URL(url).searchParams.has("diarizationSession")).toBe(false)
     }
+  })
+
+  test("[模式选中态] 选中项为深色实底+高对比前景，非纯黑；切换后选中态跟随", async ({ page }) => {
+    const 环境 = await 准备页面(page)
+    await 打开文件(page, DOC_MD)
+    await 进入编辑(page)
+    await 语音入口(page).click()
+    await expect(语音面板(page)).toBeVisible()
+    await 等连接(page, 环境, 1)
+    await 取消当前录音(page)
+
+    const 读状态 = (选中模式: "dictation" | "dialogue") =>
+      page.evaluate((选中模式) => {
+        const 取元素 = (选择器: string): HTMLElement | null => {
+          const 元素 = document.querySelector(选择器)
+          return 元素 instanceof HTMLElement ? 元素 : null
+        }
+        const 取 = (mode: string) => {
+          const 元素 = 取元素(`[data-slot='document-voice-mode-select'] [data-mode='${mode}']`)
+          if (!元素) throw new Error(`缺少模式按钮 ${mode}`)
+          const 样式 = getComputedStyle(元素)
+          return {
+            background: 样式.backgroundColor,
+            color: 样式.color,
+            pressed: 元素.getAttribute("aria-pressed"),
+            radius: 样式.borderRadius,
+          }
+        }
+        const 面板 = 取元素("[data-slot='document-voice-panel']")
+        if (!面板) throw new Error("缺少语音面板")
+        const 另一个 = 选中模式 === "dictation" ? "dialogue" : "dictation"
+        return {
+          selected: 取(选中模式),
+          unselected: 取(另一个),
+          panelBackground: getComputedStyle(面板).backgroundColor,
+        }
+      }, 选中模式)
+
+    const 校验 = (读数: {
+      selected: { background: string; color: string; pressed: string | null; radius: string }
+      unselected: { background: string; color: string; pressed: string | null; radius: string }
+      panelBackground: string
+    }) => {
+      expect(读数.selected.pressed).toBe("true")
+      expect(读数.unselected.pressed).toBe("false")
+      expect(parseFloat(读数.selected.radius), "模式按钮应为圆角矩形").toBeGreaterThanOrEqual(6)
+      expect(parseFloat(读数.unselected.radius), "未选中模式也保持圆角矩形").toBeGreaterThanOrEqual(6)
+      const 背景 = 解析颜色(读数.selected.background)
+      const 前景 = 解析颜色(读数.selected.color)
+      const 未选背景 = 解析颜色(读数.unselected.background)
+      const 面板背景 = 解析颜色(读数.panelBackground)
+      expect(背景.a, "选中背景必须是实底，不能是透明/极淡叠层").toBe(1)
+      expect(背景.r + 背景.g + 背景.b, "不能使用纯黑背景").toBeGreaterThan(0)
+      expect(Math.min(背景.r, 背景.g, 背景.b), "背景应是深灰而非纯黑").toBeGreaterThanOrEqual(16)
+      expect(对比度(前景, 背景), "选中文字与背景对比度应≥4.5").toBeGreaterThanOrEqual(4.5)
+      expect(对比度(背景, 面板背景), "选中背景与面板背景应有鲜明对比").toBeGreaterThanOrEqual(3)
+      expect(
+        背景.a === 未选背景.a &&
+          背景.r === 未选背景.r &&
+          背景.g === 未选背景.g &&
+          背景.b === 未选背景.b,
+        "选中与未选中背景不能相同",
+      ).toBe(false)
+    }
+
+    校验(await 读状态("dictation"))
+
+    await 模式钮(page, "dialogue").click()
+    await expect(模式钮(page, "dialogue")).toHaveAttribute("aria-pressed", "true")
+    await expect(模式钮(page, "dictation")).toHaveAttribute("aria-pressed", "false")
+    校验(await 读状态("dialogue"))
   })
 
   test("[单人口述] 录音/停止→校对→段落只插换行→插入自动保存；无说话人分离请求", async ({ page }) => {
@@ -926,6 +1083,7 @@ test.describe("031 三模式语音 · 真 Chromium 假后端", () => {
     await expect(page.locator("[data-slot='document-voice-record-view']")).toHaveCount(0)
     await expect(page.locator("[data-slot='document-voice-view-switch']")).toHaveCount(0)
     await expect(page.locator("[data-slot='document-voice-role-mapping']")).toHaveCount(0)
+    await 断言编辑区可滚动访问(page, ["[data-slot='document-voice-speaker-actions']"])
 
     const 轮次 = page.locator("[data-slot='document-voice-raw-view'] [data-slot='voice-turn']")
     await expect(轮次).toHaveCount(4)
@@ -1135,6 +1293,10 @@ test.describe("031 三模式语音 · 真 Chromium 假后端", () => {
     await expect(page.locator("[data-slot='document-voice-role-mapping-pending']")).toHaveText(
       zh["voice.document.roleMappingPending"],
     )
+    await 断言编辑区可滚动访问(page, [
+      "[data-slot='document-voice-role-mapping']",
+      "[data-slot='document-voice-speaker-actions']",
+    ])
 
     const 轮次 = page.locator("[data-slot='document-voice-raw-view'] [data-slot='voice-turn']")
     await expect(轮次).toHaveCount(3)

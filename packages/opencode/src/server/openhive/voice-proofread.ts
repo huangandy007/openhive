@@ -34,7 +34,8 @@ import {
  *
  * - 单条 `old` 必须在原文里**恰好出现一次**（出现两次就不知道该改哪一处）；
  * - 多条编辑的范围不得重叠；
- * - 条数 ≤ `MAX_EDITS`，总长变化 ≤ 20%（`〔?原词〕` 存疑标注多出的 3 个标注字符不计入）；
+ * - 条数 ≤ `MAX_EDITS`；扩写 ≤ 20%；缩短允许口语重复/口癖清理，但 ≤ 35% 且不超过「20% + 8 字」
+ *   （`〔?原词〕` 存疑标注多出的 3 个标注字符不计入）；
  * - 模型输出解析不出来、调用失败、超时 ⇒ 原样返回（fail-open）。
  *
  * ## 不记转写文字
@@ -62,8 +63,17 @@ export const MAX_INPUT_CHARS = 1_500
  *  仍有唯一性 / 不重叠 / 长度变化护栏防重写。 */
 export const MAX_EDITS = 60
 
-/** 结果相对原文的长度变化上限（20%）：重写、扩写、缩写都会撞到这条。 */
-const MAX_LENGTH_DELTA = 0.2
+/** 扩写上限（20%）：防止模型补写原文没有的事实。 */
+const MAX_LENGTH_GROWTH = 0.2
+
+/**
+ * 缩短上限（35%，且不超过「20% + 8 字」）：
+ * 2026-12-30 实测短轮次口癖/重复精简可合法缩短 24%–27%（15→11、28→21、62→47 字），
+ * 旧的 20% 对称上限会把整批编辑拒绝并 fail-open 回原文；长文本仍以 20% + 8 字为界，
+ * 防止模型借精简之名删掉大段事实（200→140 字仍拒绝）。
+ */
+const MAX_LENGTH_SHRINK = 0.35
+const 缩短绝对余量 = 8
 
 /** 词表常量与 `整理专名词表` 的实现已收进 `voice-glossary-store.ts`（T005），此处仅重导出以保持既有导入不变。 */
 export { MAX_GLOSSARY_TERMS, 整理专名词表, 词表环境变量 }
@@ -250,8 +260,17 @@ export function applyEdits(text: string, edits: readonly Edit[]): string | undef
     // 标一个存疑词就可能被 20% 护栏误拒。
     const 标注数 = 结果.match(/〔[?？][^〕]*〕/g)?.length ?? 0
     const 有效长度 = Math.max(0, 结果.length - 标注数 * 3)
-    const 变化 = Math.abs(有效长度 - text.length) / text.length
-    if (变化 > MAX_LENGTH_DELTA) return undefined
+    const 长度差 = 有效长度 - text.length
+    if (长度差 > 0) {
+      if (长度差 / text.length > MAX_LENGTH_GROWTH) return undefined
+    } else if (长度差 < 0) {
+      const 缩短字数 = -长度差
+      const 允许缩短 = Math.min(
+        text.length * MAX_LENGTH_SHRINK,
+        text.length * MAX_LENGTH_GROWTH + 缩短绝对余量,
+      )
+      if (缩短字数 > 允许缩短) return undefined
+    }
   }
   return 结果
 }

@@ -133,6 +133,14 @@ const 钮类 =
 /** 操作栏按钮：单行不折行（FR-004 同一行）。 */
 const 动作钮类 = `${钮类} shrink-0 whitespace-nowrap`
 
+/** 031 模式选择项：选中为深色实底 + 高对比前景（非纯黑）；未选中保持静音文字与悬停叠层。 */
+const 模式钮类 = (选中: boolean) =>
+  `flex h-7 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-lg px-2 text-[13px] transition-colors disabled:cursor-default disabled:opacity-40 ${
+    选中
+      ? "bg-v2-background-bg-contrast font-medium text-v2-text-text-contrast hover:bg-v2-background-bg-contrast"
+      : "text-v2-text-text-muted hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-base disabled:hover:bg-transparent disabled:hover:text-v2-text-text-muted"
+  }`
+
 /** 031 三模式选择项（仅文档编辑态语音面板；文案取既有 i18n key）。 */
 const 语音模式项 = [
   { mode: "dictation", 文案键: "voice.mode.dictation" },
@@ -522,11 +530,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
             disabled={采集忙碌()}
             onMouseDown={(事件) => 事件.preventDefault()}
             onClick={() => 点模式(项.mode)}
-            class={`${动作钮类} ${
-              当前模式() === 项.mode
-                ? "bg-v2-overlay-simple-overlay-hover text-v2-text-text-base"
-                : ""
-            }`}
+            class={模式钮类(当前模式() === 项.mode)}
           >
             {language.t(项.文案键)}
           </button>
@@ -581,7 +585,7 @@ export function DocumentVoice(props: DocumentVoiceProps): JSX.Element {
       <Show when={展开()}>
         <div
           data-slot="document-voice-panel"
-          class="flex w-full flex-col gap-2 rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-2"
+          class="flex w-full shrink-0 flex-col gap-2 rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-2"
         >
           {/* 031 模式选择：仅文档编辑态语音面板；录音忙碌阶段禁用并提示先停止。 */}
           {模式选择区()}

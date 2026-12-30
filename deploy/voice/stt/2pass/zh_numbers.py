@@ -144,6 +144,12 @@ def to_arabic(text: str) -> str:
             before = text[m.start() - 1] if m.start() > 0 else ""
             if before and before in "上下第另每某这那同单逐":
                 return span
+        # "一点" is usually adverbial/quantity (有一点接触不良 / 一点水),
+        # not clock time "1点"; keep only explicit clock continuations.
+        if span == "一" and rest.startswith("点"):
+            after = rest[1:2]
+            if after not in "分刻钟整半":
+                return span
         # "点" is both a decimal separator (三点五) and a clock marker
         # (十点三十). Magnitudes or a following 分/刻/钟/整 mean a time.
         if "点" in span:

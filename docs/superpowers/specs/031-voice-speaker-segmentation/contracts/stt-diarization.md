@@ -8,7 +8,7 @@
 - **不修改** `/d/stt-server` 上游源码、不改现有 `/ws/transcribe` 协议字段（仍由上游 stt-server 发送 partial/final/session.closed）；
 - 浏览器既有 WS 路径不变：`/stt/ws/transcribe?model=paraformer-zh-streaming`；多模式录音额外带本地 query `diarizationSession=<id>`；缺省时行为与 025/030 完全一致（不提取 embedding、不写会话表、不加载 cam++）。
 - 2026-12-28 起，中间件为每个 WS 连接创建 4 秒滚动 PCM 尾缓冲 `SessionAudioContext`（仅内存、不持久化/不记日志）：短于等 4 秒的 VAD 段离线解码时把上段音频作为上下文一起送入，并按 FunASR 返回的 token timestamp 过滤掉上文 token；长段仍单独解码。
-- 2026-12-29 起新增**混合说话人分离**（可选、fail-open）：`speaker_diarization.py` 在每个 VAD 段 PCM 上提取 WeSpeaker ResNet34 滑窗 embedding（默认 1500ms 窗 / 500ms hop；短段整段一窗；低能量窗丢弃），存入会话表内部窗口列表；查询时用 PLDA 变换 + VBx 聚类（pyannote 模型文件，纯 numpy/VBx 实现；自动人数与预设人数不一致时退回确定性 KMeans）+ 三角权重/ Viterbi 平滑得到说话人轮次；聚类前用 ASR 词时间戳过滤与语音重叠不足 200ms 的静音/BGM 窗口（无词段保留其窗口；全被过滤时回退原窗口）。结合离线 ASR 的 token timestamp（`words` 内部字段）把每段文本按说话人切分为子段并输出 `speakerDiarization`；切分子段保留原段元数据（`embedding`/`rmsDbfs`/`speakerStability` 等，仅剥离 `words`）。切分时若 turn 边界晚落一个字（落在上一句标点后的首字之后），会把边界回吸到该标点后的词边界（最多 3 个 token / 800ms，只向前不向后），避免把「陛下」「既然」「朕便」这类句首词的首字留给上一说话人。模型/权重/聚类任一步失败均 fail-open 回退既有 cam++ 前端聚类。
+- 2026-12-29 起新增**混合说话人分离**（可选、fail-open）：`speaker_diarization.py` 在每个 VAD 段 PCM 上提取 WeSpeaker ResNet34 滑窗 embedding（默认 1500ms 窗 / 500ms hop；短段整段一窗；低能量窗丢弃），存入会话表内部窗口列表；查询时先对整场窗口 embedding 做会话均值中心化（减去跨窗口共模分量，避免背景音乐/固定信道把不同说话人压成高度共线，导致自动聚类塌成 1 人），再用 PLDA 变换 + VBx 聚类（pyannote 模型文件，纯 numpy/VBx 实现）。人数选择：在 1..人数上限 内逐 k 用确定性 KMeans 初始化跑 VBx EM，按每帧 ELBO 选候选；与最高 ELBO 相差 ≤0.05 的近似并列候选优先取更大的有效簇数（避免稀疏真实说话人被略低的 ELBO 丢掉，同时保持单说话人 k=1 的明显优势）；上限缺省时才沿用 AHC 自动初始化。最后用三角权重/ Viterbi 平滑得到说话人轮次；聚类前用 ASR 词时间戳过滤与语音重叠不足 200ms 的静音/BGM 窗口（无词段保留其窗口；全被过滤时回退原窗口）。结合离线 ASR 的 token timestamp（`words` 内部字段）把每段文本按说话人切分为子段并输出 `speakerDiarization`；切分子段保留原段元数据（`embedding`/`rmsDbfs`/`speakerStability` 等，仅剥离 `words`）。切分时若 turn 边界晚落一个字（落在上一句标点后的首字之后），会把边界回吸到该标点后的词边界（最多 3 个 token / 800ms，只向前不向后），优先句末标点（`。！？；!?;`），没有再退回逗号等普通标点，避免把「陛下」「既然」「朕便」「行，那我…」这类下一说话人的句首词留给上一说话人。对段首/段尾的短碎片再做一次边界折叠：段首不超过 2 字且后接较长组的碎片，在无标点（`大|概`、`如今|混进`）或独立语气词（`哎，你新来的`）时并入后续较长组；多人审讯预设 ≥3 人时，逗号/顿号/冒号等续句标点开头的单字（`好，我听你的`）也并入后续较长组（双人对话默认保留 `好，我们走` 这类短应答切分）；句号/问号/叹号后的单字短应答（`好。我们走`）两种模式都保持切分。背景音乐/短剧音频中句内或段尾的单个/2 字短碎片（`判了无|罪。`、`盘查|的。`、`收拾干|净。`、`无赖。如|今`、`坐山观虎斗。至|于`、`无赖。如今|混进`）若夹在同一说话人两段之间且前后至少一侧无标点，或段尾单字前面无标点，则并回前一说话人组并合并相邻同说话人组；前后都有标点的真实单字短应答（`我们走。好。`）以及有标点的第三说话人短句（`亮出来，或者报官。`）保持切分。模型/权重/聚类任一步失败均 fail-open 回退既有 cam++ 前端聚类。
 
 ## 2. WS Query 与上下文传递
 
@@ -61,7 +61,7 @@ GET /stt/diarization/sessions/{sessionId}[?speakers=N]
 Authorization: Bearer <nginx 注入的内部 token>   # 独立限流桶 + auth_request/Bearer/审计保护；不设 Origin 403
 ```
 
-- `speakers`：可选预设人数（1–8 的整数；非法/缺失忽略）；前端从模式预设（对话=2；审讯=2–4）传入，用于混合分离的聚类人数约束。
+- `speakers`：可选人数上限（1–8 的整数；非法/缺失忽略）；前端从模式预设（对话=2；审讯=2–4）传入。混合分离以 VBx 自动人数为主：自动人数 ≤ 上限时保留自动结果（单人录音在 3 人预设下仍为 1 人、双人录音仍为 2 人），仅自动人数超过上限时才压到上限（2026-12-30 修复单人被强制拆成多人）。
 
 - 浏览器以同源 `fetch(GET, { credentials: "same-origin" })` 调用时**不发送 `Origin` 头**（仅 `Referer`），
   因此该只读查询入口不得套用 `/stt/` WS 握手的 Origin 403 门；身份由 `auth_request /_auth` +

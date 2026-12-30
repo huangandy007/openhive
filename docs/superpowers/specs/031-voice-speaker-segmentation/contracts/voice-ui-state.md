@@ -17,7 +17,9 @@
 新增语义槽位（实现可补充 details，但必须稳定可测）：
 
 - `document-voice-mode-select`（或一组 `data-mode` 按钮）：仅在 `DocumentVoice` 收起态入口区与展开面板出现（收起态即可先选模式，再点入口按所选模式开始录音），选项值与文案：`dictation`「单人口述」、`dialogue`「双人对话」、`interrogation`「多人审讯」；默认 `dictation`。
+  - 选中态使用深色实底 + 高对比前景（`bg-v2-background-bg-contrast` / `text-v2-text-text-contrast`，悬停保持深色实底，不回退为透明叠层），与未选中态形成鲜明对比且不使用纯黑背景；按钮为圆角矩形（`rounded-lg`）。
   - 右栏不得出现该槽位/该组按钮。
+- 编辑区滚动（2026-12-30）：`.md` / `.txt` 文档编辑态容器为垂直滚动区（`overflow-y-auto`）；展开的 `document-voice-panel` 在滚动容器内保持自身高度（`shrink-0`），正文框 `min-h-[240px]`。语音处理区（含原始/整理层、角色映射、说话人修正）与文档正文均可通过同一垂直滚动条访问，不再把正文框压扁或裁出视口。
 - `document-voice-session-status`：停止后的阶段/进度（分离说话人 / 校对 / 整理）；复用既有状态条样式与无障碍属性；单人口述原有校对条保留。
 - `document-voice-recording-hint`（031 评审 I6）：多模式存在未插入草稿/会话时点话筒或程序化开始新录音被拒后的提示（`voice.document.newRecordingBlocked`）；草稿插入/清空或成功开始录音后消失。
 - `document-voice-raw-view`：原始转写层（说话人轮次、时间、角色/标签、可编辑文本、沉默缺口、低置信提示、来源高亮）；列表容器为带最大高度（`max-h-[40vh]`）的垂直滚动区（`overflow-y-auto`），长对话可上下滚动浏览。

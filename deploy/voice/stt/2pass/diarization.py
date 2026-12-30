@@ -705,7 +705,11 @@ class DiarizationSessionRegistry:
         try:
             from speaker_diarization import split_segments_by_turns
 
-            out_segments, assignments, speakers = split_segments_by_turns(raw_segments, turn_dicts)
+            out_segments, assignments, speakers = split_segments_by_turns(
+                raw_segments,
+                turn_dicts,
+                fold_comma_openers=bool(num_speakers is not None and int(num_speakers) >= 3),
+            )
         except Exception as exc:
             logger.warning(
                 "diarization.split_failed",

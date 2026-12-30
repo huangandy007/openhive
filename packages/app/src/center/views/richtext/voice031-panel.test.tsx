@@ -500,6 +500,37 @@ describe("[FR-001] 文档语音模式选择与默认值", () => {
     expect(取模式按钮(宿主, "dictation").getAttribute("aria-pressed")).toBe("true")
   })
 
+  test("[FR-001][视觉] 选中模式使用深色实底与高对比前景，悬停不回退成淡叠层；切换后选中态移动", async () => {
+    await 准备中文()
+    const env = 建真环境()
+    const { 宿主 } = 挂面板(env)
+
+    const 单人口述 = 取模式按钮(宿主, "dictation")
+    const 双人对话 = 取模式按钮(宿主, "dialogue")
+    expect(单人口述.className.includes("rounded-lg")).toBe(true)
+    expect(双人对话.className.includes("rounded-lg")).toBe(true)
+    expect(单人口述.className.includes("bg-v2-background-bg-contrast")).toBe(true)
+    expect(单人口述.className.includes("text-v2-text-text-contrast")).toBe(true)
+    expect(单人口述.className.includes("hover:bg-v2-background-bg-contrast")).toBe(true)
+    expect(单人口述.className.includes("hover:bg-v2-overlay-simple-overlay-hover")).toBe(false)
+    expect(单人口述.className.includes("bg-black")).toBe(false)
+    expect(双人对话.className.includes("bg-v2-background-bg-contrast")).toBe(false)
+    expect(双人对话.className.includes("hover:bg-v2-overlay-simple-overlay-hover")).toBe(true)
+
+    点(双人对话)
+    await 歇两拍()
+
+    const 新选中 = 取模式按钮(宿主, "dialogue")
+    const 原选中 = 取模式按钮(宿主, "dictation")
+    expect(新选中.getAttribute("aria-pressed")).toBe("true")
+    expect(新选中.className.includes("bg-v2-background-bg-contrast")).toBe(true)
+    expect(新选中.className.includes("text-v2-text-text-contrast")).toBe(true)
+    expect(新选中.className.includes("hover:bg-v2-overlay-simple-overlay-hover")).toBe(false)
+    expect(原选中.getAttribute("aria-pressed")).toBe("false")
+    expect(原选中.className.includes("bg-v2-background-bg-contrast")).toBe(false)
+    expect(原选中.className.includes("hover:bg-v2-overlay-simple-overlay-hover")).toBe(true)
+  })
+
   test("[FR-002] 右栏语音按钮不出现模式选择/模式入口（右栏维持 025 单人口述）", async () => {
     await 准备中文()
     let 切换 = 0

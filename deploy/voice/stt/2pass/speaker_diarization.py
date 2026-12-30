@@ -35,10 +35,12 @@ DEFAULT_VBX_FA = 0.07
 DEFAULT_VBX_FB = 0.8
 DEFAULT_VBX_THRESHOLD = 0.6
 DEFAULT_VBX_MAX_ITERS = 20
+DEFAULT_VBX_ELBO_TOLERANCE = 0.05
 MIN_WINDOW_MS = 30.0
 DEFAULT_BOUNDARY_SNAP_MS = 800.0
 DEFAULT_BOUNDARY_SNAP_TOKENS = 3
 DEFAULT_WINDOW_MIN_WORD_OVERLAP_MS = 200.0
+STANDALONE_INTERJECTIONS = frozenset("嗯呃额哦噢喔唉哎诶啊呀")
 
 __all__ = [
     "DEFAULT_WINDOW_MS",
@@ -411,6 +413,25 @@ def _softmax(values: np.ndarray, axis: int = 1) -> np.ndarray:
     return e / np.sum(e, axis=axis, keepdims=True)
 
 
+def _choose_vbx_candidate(
+    candidates: Sequence[tuple[float, int, np.ndarray, np.ndarray]],
+    tolerance: float = DEFAULT_VBX_ELBO_TOLERANCE,
+) -> tuple[float, int, np.ndarray, np.ndarray] | None:
+    """Pick a VBx speaker-count candidate by per-frame ELBO.
+
+    Candidates are ``(score, active_cluster_count, gamma, priors)``. Candidates
+    whose score is within ``tolerance`` of the best are treated as effectively
+    tied; prefer the largest active cluster count so a sparse real speaker is
+    not dropped by a tiny ELBO difference, while clear single-speaker margins
+    keep k=1.
+    """
+    if not candidates:
+        return None
+    best_score = max(item[0] for item in candidates)
+    near = [item for item in candidates if item[0] >= best_score - tolerance]
+    return max(near, key=lambda item: (item[1], item[0]))
+
+
 def _vbx_em(
     X: np.ndarray,
     Phi: np.ndarray,
@@ -420,8 +441,12 @@ def _vbx_em(
     gamma: np.ndarray,
     max_iters: int = DEFAULT_VBX_MAX_ITERS,
     epsilon: float = 1e-4,
-) -> tuple[np.ndarray, np.ndarray]:
-    """VBx EM loop (adapted from pyannote.audio utils/vbx.py, Apache-2.0)."""
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """VBx EM loop (adapted from pyannote.audio utils/vbx.py, Apache-2.0).
+
+    Returns ``(gamma, priors, elbo)`` where ``elbo`` is the final per-frame ELBO
+    used for automatic speaker-count model selection.
+    """
     dim = X.shape[1]
     pi = np.sum(gamma, axis=0)
     pi = pi / pi.sum()
@@ -443,7 +468,7 @@ def _vbx_em(
         li.append(float(elbo))
         if iteration > 0 and li[-1] - li[-2] < epsilon:
             break
-    return gamma, pi
+    return gamma, pi, (li[-1] if li else float("-inf"))
 
 
 class PldaVbxClusterer:
@@ -494,7 +519,7 @@ class PldaVbxClusterer:
         return (transformed - self._plda_mu).dot(self._plda_tr.T)[:, : self._lda_dim]
 
     def _fixed_speaker_gamma(self, unit: np.ndarray, num_speakers: int) -> tuple[np.ndarray, np.ndarray]:
-        """Deterministic fallback when VBx auto count differs from preset."""
+        """Deterministic KMeans initialization for candidate speaker counts."""
         n = unit.shape[0]
         k = max(1, min(int(num_speakers), n))
         if k == 1:
@@ -560,47 +585,81 @@ class PldaVbxClusterer:
         if not np.isfinite(arr).all():
             arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 
+        # Session-level mean subtraction removes the shared recording/BGM
+        # component before PLDA/VBx. Without it a strong background track makes
+        # all window embeddings nearly collinear, AHC initializes one cluster
+        # and VBx cannot split it back into the real speakers; tested with
+        # clean, common-component and single-speaker eval recordings.
+        arr = arr - arr.mean(axis=0, keepdims=True)
         unit = _l2_norm_rows(arr)
         fea = self.transform(arr)
-        try:
-            from scipy.cluster.hierarchy import fcluster, linkage
+        cap_values = [
+            int(value)
+            for value in (num_speakers, max_speakers)
+            if value is not None and int(value) > 0
+        ]
+        cap = min(cap_values) if cap_values else None
 
-            linkage_matrix = linkage(unit, method="centroid", metric="euclidean")
-            ahc = fcluster(linkage_matrix, threshold, criterion="distance") - 1
-            _, ahc = np.unique(ahc, return_inverse=True)
-        except Exception:
-            ahc = np.zeros(arr.shape[0], dtype=int)
+        def keep_active(gamma: np.ndarray, priors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            hard = np.argmax(gamma, axis=1)
+            support = np.bincount(hard, minlength=gamma.shape[1]) > 0
+            active_cols = (priors > 1e-7) & support
+            return gamma[:, active_cols], priors[active_cols]
 
-        n_clusters = int(ahc.max()) + 1 if len(ahc) else 1
-        qinit = np.zeros((arr.shape[0], max(1, n_clusters)), dtype=np.float64)
-        qinit[range(arr.shape[0]), ahc.astype(int)] = 1.0
-        qinit = _softmax(qinit * 7.0, axis=1) if n_clusters > 1 else qinit
-
-        gamma, pi = _vbx_em(fea, self.phi, Fa=fa, Fb=fb, gamma=qinit, max_iters=max_iters)
-        active = pi > 1e-7
-        if not active.any():
-            return np.ones((arr.shape[0], 1), dtype=np.float64), np.ones((1,), dtype=np.float64)
-        if max_speakers is not None and int(active.sum()) > max_speakers:
-            order = np.argsort(pi)[::-1][:max_speakers]
-            gamma = gamma[:, order]
-            pi = pi[order]
-            active = pi > 1e-7
-            if not active.any():
-                return np.ones((arr.shape[0], 1), dtype=np.float64), np.ones((1,), dtype=np.float64)
-        gamma = gamma[:, active]
-        priors = pi[active]
-        if num_speakers is not None and int(gamma.shape[1]) != int(num_speakers):
-            gamma, priors = self._fixed_speaker_gamma(unit, int(num_speakers))
-            if max_speakers is not None and gamma.shape[1] > max_speakers:
-                return self._fixed_speaker_gamma(unit, int(max_speakers))
-        row_sum = gamma.sum(axis=1, keepdims=True)
-        bad = row_sum[:, 0] <= 0
-        if bad.any():
-            gamma[bad] = 1.0 / gamma.shape[1]
+        def normalize(gamma: np.ndarray, priors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             row_sum = gamma.sum(axis=1, keepdims=True)
-        gamma = gamma / np.maximum(row_sum, 1e-12)
-        priors = priors / max(float(priors.sum()), 1e-12)
-        return gamma.astype(np.float64), priors.astype(np.float64)
+            bad = row_sum[:, 0] <= 0
+            if bad.any():
+                gamma[bad] = 1.0 / gamma.shape[1]
+                row_sum = gamma.sum(axis=1, keepdims=True)
+            gamma = gamma / np.maximum(row_sum, 1e-12)
+            priors = priors / max(float(priors.sum()), 1e-12)
+            return gamma.astype(np.float64), priors.astype(np.float64)
+
+        if cap is None:
+            try:
+                from scipy.cluster.hierarchy import fcluster, linkage
+
+                linkage_matrix = linkage(unit, method="centroid", metric="euclidean")
+                ahc = fcluster(linkage_matrix, threshold, criterion="distance") - 1
+                _, ahc = np.unique(ahc, return_inverse=True)
+            except Exception:
+                ahc = np.zeros(arr.shape[0], dtype=int)
+            n_clusters = int(ahc.max()) + 1 if len(ahc) else 1
+            qinit = np.zeros((arr.shape[0], max(1, n_clusters)), dtype=np.float64)
+            qinit[range(arr.shape[0]), ahc.astype(int)] = 1.0
+            qinit = _softmax(qinit * 7.0, axis=1) if n_clusters > 1 else qinit
+            gamma, pi, _ = _vbx_em(fea, self.phi, Fa=fa, Fb=fb, gamma=qinit, max_iters=max_iters)
+            gamma, priors = keep_active(gamma, pi)
+            if gamma.shape[1] == 0:
+                return np.ones((arr.shape[0], 1), dtype=np.float64), np.ones((1,), dtype=np.float64)
+            return normalize(gamma, priors)
+
+        # Preset/max speakers is an upper bound. Pick the number of speakers in
+        # 1..cap by VBx per-frame ELBO with a deterministic KMeans initialization
+        # per k; among candidates within DEFAULT_VBX_ELBO_TOLERANCE prefer the
+        # largest active cluster count (e.g. a sparse third speaker can score
+        # a hair below two clusters but is within tolerance). This avoids both
+        # forced-KMeans single-speaker splitting and AHC collapsing on BGM.
+        candidates: list[tuple[float, int, np.ndarray, np.ndarray]] = []
+        max_k = max(1, min(cap, arr.shape[0]))
+        n = arr.shape[0]
+        for k in range(1, max_k + 1):
+            init_gamma, _ = self._fixed_speaker_gamma(unit, k)
+            qinit = _softmax(init_gamma * 7.0, axis=1) if k > 1 else init_gamma
+            gamma_k, pi_k, elbo_k = _vbx_em(
+                fea, self.phi, Fa=fa, Fb=fb, gamma=qinit, max_iters=max_iters
+            )
+            gamma_k, priors_k = keep_active(gamma_k, pi_k)
+            if gamma_k.shape[1] == 0:
+                continue
+            candidates.append((elbo_k / n, int(gamma_k.shape[1]), gamma_k, priors_k))
+        if not candidates:
+            return np.ones((n, 1), dtype=np.float64), np.ones((1,), dtype=np.float64)
+        chosen = _choose_vbx_candidate(candidates, DEFAULT_VBX_ELBO_TOLERANCE)
+        assert chosen is not None
+        _, _, gamma, priors = chosen
+        return normalize(gamma.copy(), priors.copy())
 
 
 class WeSpeakerWindowEmbedder:
@@ -990,12 +1049,152 @@ def filter_windows_by_word_overlap(
     return kept or original
 
 
-def _has_punctuation_between(text: str, left_word: dict[str, Any], right_word: dict[str, Any]) -> bool:
+def _punctuation_gap(text: str, left_word: dict[str, Any], right_word: dict[str, Any]) -> str:
     start = max(0, int(left_word["charEnd"]))
     end = min(len(text), int(right_word["charStart"]))
     if end <= start:
-        return False
-    return any(not ch.isspace() and not _is_content_char(ch) for ch in text[start:end])
+        return ""
+    return "".join(ch for ch in text[start:end] if not ch.isspace() and not _is_content_char(ch))
+
+
+def _has_punctuation_between(text: str, left_word: dict[str, Any], right_word: dict[str, Any]) -> bool:
+    return bool(_punctuation_gap(text, left_word, right_word))
+
+
+def _group_chars(group: dict[str, Any]) -> int:
+    return sum(max(0, int(word["charEnd"]) - int(word["charStart"])) for word in group["words"])
+
+
+def _group_text(text: str, group: dict[str, Any]) -> str:
+    return "".join(
+        text[int(word["charStart"]) : int(word["charEnd"])] for word in group["words"]
+    ).strip()
+
+
+def _group_is_interjection(text: str, group: dict[str, Any]) -> bool:
+    content = _group_text(text, group)
+    return bool(content) and all(ch in STANDALONE_INTERJECTIONS for ch in content if not ch.isspace())
+
+
+def _is_continuation_punctuation(gap: str) -> bool:
+    return bool(gap) and all(ch in "，,、：:" for ch in gap)
+
+
+def _fold_edge_tokens(
+    text: str, groups: list[dict[str, Any]], *, fold_comma_openers: bool = False
+) -> list[dict[str, Any]]:
+    """Fold one-token edge fragments into the adjacent speaker group.
+
+    Sliding-window turn boundaries can bleed one token across a segment edge:
+    ``大|概是…`` / ``停|着…`` / ``住|这里…`` / ``你|倒是…`` / ``见|到了`` get
+    the first token assigned to the previous speaker. A segment-leading
+    single-token group that has no punctuation before the next token (or is a
+    standalone interjection like ``哎，你新来的``) belongs with the following
+    longer group. A trailing standalone interjection with no punctuation after
+    it (``你新来的嗯|算是``) belongs with the next speaker's response.
+
+    Background music / short-drama audio can also bleed a single character
+    into another speaker cluster mid-sentence, at a new sentence start, or at
+    the segment end (``判了无|罪。`` / ``盘查|的。`` / ``收拾干|净。`` /
+    ``无赖。如|今`` / ``坐山观虎斗。至|于``). A one-character group is folded
+    back into the previous speaker when it is sandwiched by the same speaker
+    on both sides and at least one side has no punctuation (words like
+    ``如|今`` / ``至|于`` have a sentence mark before but continue directly
+    into the next character), or when it is the last group with no punctuation
+    before it. Genuine short replies separated by punctuation on both sides
+    (``我们走。好。``) or a real third-speaker line (``亮出来，或者报官。``)
+    are kept separate.
+    """
+    if len(groups) <= 1:
+        return groups
+    items = [{"speakerId": g["speakerId"], "words": list(g["words"])} for g in groups]
+    if len(items) > 1 and items[0]["speakerId"] != items[1]["speakerId"]:
+        first_group = items[0]
+        next_group = items[1]
+        first_chars = _group_chars(first_group)
+        next_chars = _group_chars(next_group)
+        first_last = first_group["words"][-1]
+        next_first = next_group["words"][0]
+        gap = _punctuation_gap(text, first_last, next_first)
+        if first_chars == 1:
+            fold_leading = next_chars >= 2 and (
+                not gap
+                or _group_is_interjection(text, first_group)
+                or (fold_comma_openers and _is_continuation_punctuation(gap))
+            )
+        elif first_chars == 2:
+            fold_leading = next_chars >= 3 and (
+                not gap or _group_is_interjection(text, first_group)
+            )
+        else:
+            fold_leading = False
+        if fold_leading:
+            next_group["words"][0:0] = list(first_group["words"])
+            items.pop(0)
+    for index in range(len(items) - 1, 0, -1):
+        prev_group = items[index - 1]
+        current_group = items[index]
+        if prev_group["speakerId"] == current_group["speakerId"]:
+            continue
+        if len(prev_group["words"]) < 2:
+            continue
+        last = prev_group["words"][-1]
+        first = current_group["words"][0]
+        last_chars = max(0, int(last["charEnd"]) - int(last["charStart"]))
+        token_text = text[int(last["charStart"]) : int(last["charEnd"])].strip()
+        if last_chars != 1 or token_text not in STANDALONE_INTERJECTIONS:
+            continue
+        if _has_punctuation_between(text, last, first):
+            continue
+        current_group["words"].insert(0, prev_group["words"].pop())
+    items = _merge_adjacent_groups(items)
+    if len(items) <= 1:
+        return items
+    index = 1
+    while index < len(items):
+        current_group = items[index]
+        prev_group = items[index - 1]
+        if current_group["speakerId"] == prev_group["speakerId"]:
+            index += 1
+            continue
+        current_chars = _group_chars(current_group)
+        if current_chars > 2 or _group_is_interjection(text, current_group):
+            index += 1
+            continue
+        current_first = current_group["words"][0]
+        current_last = current_group["words"][-1]
+        next_group = items[index + 1] if index + 1 < len(items) else None
+        is_tail = next_group is None
+        sandwiched = next_group is not None and next_group["speakerId"] == prev_group["speakerId"]
+        no_punctuation_before = not _has_punctuation_between(text, prev_group["words"][-1], current_first)
+        no_punctuation_after = (
+            next_group is not None
+            and not _has_punctuation_between(text, current_last, next_group["words"][0])
+        )
+        fragment_fold = (
+            is_tail and current_chars == 1 and no_punctuation_before
+        ) or (
+            sandwiched and (no_punctuation_before or no_punctuation_after)
+        )
+        if fragment_fold:
+            prev_group["words"].extend(current_group["words"])
+            items.pop(index)
+            items = _merge_adjacent_groups(items)
+            index = max(1, index - 1)
+            continue
+        index += 1
+    return items
+
+
+def _merge_adjacent_groups(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge neighboring groups that end up with the same speaker after folding."""
+    merged: list[dict[str, Any]] = []
+    for group in groups:
+        if merged and merged[-1]["speakerId"] == group["speakerId"]:
+            merged[-1]["words"].extend(group["words"])
+        else:
+            merged.append({"speakerId": group["speakerId"], "words": list(group["words"])})
+    return merged
 
 
 def _snap_group_boundaries(text: str, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1027,18 +1226,27 @@ def _snap_group_boundaries(text: str, groups: list[dict[str, Any]]) -> list[dict
         raw_time = float(flat_words[raw_start]["startMs"])
         snapped = raw_start
         best_distance: float | None = None
+        best_strong_distance: float | None = None
+        strong_snapped: int | None = None
         lower = max(refined_starts[-1] + 1, raw_start - DEFAULT_BOUNDARY_SNAP_TOKENS)
         for candidate in range(raw_start, lower - 1, -1):
             if candidate <= 0 or candidate >= total:
                 continue
-            if not _has_punctuation_between(text, flat_words[candidate - 1], flat_words[candidate]):
+            gap = _punctuation_gap(text, flat_words[candidate - 1], flat_words[candidate])
+            if not gap:
                 continue
             distance = abs(float(flat_words[candidate]["startMs"]) - raw_time)
             if distance > DEFAULT_BOUNDARY_SNAP_MS:
                 continue
+            if any(ch in "。！？；!?;" for ch in gap):
+                if best_strong_distance is None or distance < best_strong_distance:
+                    best_strong_distance = distance
+                    strong_snapped = candidate
             if best_distance is None or distance < best_distance:
                 best_distance = distance
                 snapped = candidate
+        if strong_snapped is not None:
+            snapped = strong_snapped
         refined_starts.append(snapped)
     refined_starts.append(total)
     snapped_groups: list[dict[str, Any]] = []
@@ -1054,6 +1262,8 @@ def _snap_group_boundaries(text: str, groups: list[dict[str, Any]]) -> list[dict
 def split_segments_by_turns(
     segments: Sequence[dict[str, Any]],
     turns: Sequence[dict[str, Any]],
+    *,
+    fold_comma_openers: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     """Assign/split backend segments using token spans and diarization turns.
 
@@ -1133,6 +1343,7 @@ def split_segments_by_turns(
                     groups[-1]["words"].append(word)
                 else:
                     groups.append({"speakerId": speaker_id, "words": [word]})
+            groups = _fold_edge_tokens(text, groups, fold_comma_openers=fold_comma_openers)
             groups = _snap_group_boundaries(text, groups)
             if len(groups) == 1:
                 out_segments.append(base)

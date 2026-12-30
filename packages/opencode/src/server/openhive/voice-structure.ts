@@ -961,11 +961,39 @@ export function 抽取否定确定性表达(文本: string): string[] {
   return 去重(结果)
 }
 
-function 校验受保护事实(源文本: string, 块文本: string, 词表: readonly string[]): string[] {
+/**
+ * 掩蔽块文本中的说话人标记（`说话人1：…` / `[说话人2]: …` 等），仅用于数字校验。
+ *
+ * 对话模式匿名说话人标签固定含数字（`说话人1` / `说话人2`），提示词又要求保留说话人归属，
+ * 模型按格式输出「说话人1：…」时，标签里的编号会被 `抽取数字令牌` 当成来源中没有的数字
+ * ⇒ 整块 fallback（2026-12-30 实测对话整理全量失败）。只掩蔽「标签 + 冒号」这种说话人标记，
+ * 不动正文里的真实数字；也不影响专名词表/否定/时间校验。
+ */
+function 掩蔽说话人标记(文本: string, speakers: readonly RecordSpeaker[]): string {
+  const 标签们 = 去重(
+    speakers
+      .flatMap((项) => [项.id, 项.label, 项.roleLabel ?? ""])
+      .filter((项) => 项 !== ""),
+  ).sort((a, b) => b.length - a.length)
+  let 结果 = 文本
+  for (const 标签 of 标签们) {
+    const 转义 = 标签.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    const 正则 = new RegExp(`[\\[【（(]?${转义}[\\]】）)]?\\s*[：:]`, "g")
+    结果 = 结果.replace(正则, (整) => " ".repeat(整.length))
+  }
+  return 结果
+}
+
+function 校验受保护事实(
+  源文本: string,
+  块文本: string,
+  词表: readonly string[],
+  speakers: readonly RecordSpeaker[] = [],
+): string[] {
   const 原因: string[] = []
 
   const 源数 = new Set(抽取数字令牌(源文本))
-  const 块数 = new Set(抽取数字令牌(块文本))
+  const 块数 = new Set(抽取数字令牌(掩蔽说话人标记(块文本, speakers)))
   const 缺数 = [...源数].filter((项) => !块数.has(项))
   const 多数 = [...块数].filter((项) => !源数.has(项))
   if (缺数.length > 0) 原因.push(`关键数字/日期/金额/数量未保留：${列举(缺数)}`)
@@ -1155,7 +1183,7 @@ export function 校验模型块(原始: unknown, 上下文: 校验上下文): �
     模型块.kind === "qa"
       ? [模型块.question, 模型块.answer, ...(模型块.confirmations ?? [])].join("\n")
       : 模型块.text
-  理由.push(...校验受保护事实(源文本, 块文本, 上下文.glossary ?? []))
+  理由.push(...校验受保护事实(源文本, 块文本, 上下文.glossary ?? [], 上下文.speakers))
   if (理由.length > 0) return 拒(去重(理由))
 
   if (模型块.kind === "qa") {
