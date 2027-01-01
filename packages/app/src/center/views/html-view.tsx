@@ -2,6 +2,7 @@ import { ButtonV2 } from "@opencode-ai/ui/v2/button-v2"
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
 import { Dynamic, Portal } from "solid-js/web"
 import { 发到会话 } from "@/center/ask-ai"
+import { 匹配可编辑文档目标, 派发文档插入 } from "@/center/document-drop"
 import { DegradedView } from "@/center/degraded-view"
 import { decodeBytes } from "@/center/file-content"
 import type { ViewProps } from "@/center/view-registry"
@@ -60,7 +61,9 @@ export const HtmlView = (props: HtmlViewProps) => {
    */
   const [拖拽文本, set拖拽文本] = createSignal<string>()
   const [在框上, set在框上] = createSignal(false)
-  /** 指针在输入框上时，高亮层要画的矩形（父文档坐标）；不在框上 ⇒ `undefined`。 */
+  /** 落点是分屏里的可编辑 `.md/.txt` 文档编辑框时记录目标（用于插入与提示文案）。 */
+  const [文档目标, set文档目标] = createSignal<HTMLTextAreaElement>()
+  /** 指针在有效落点（右栏输入框或可编辑文档）上时，高亮层要画的矩形（父文档坐标）。 */
   const [目标框, set目标框] = createSignal<{ left: number; top: number; width: number; height: number }>()
   /**
    * 拖拽中的指针位置（父文档坐标）：驱动跟随指针的「复制」徽标。
@@ -178,6 +181,7 @@ export const HtmlView = (props: HtmlViewProps) => {
     queueMicrotask(() => {
       set拖拽文本(undefined)
       set在框上(false)
+      set文档目标(undefined)
       set目标框(undefined)
       set指针(undefined)
       收尾中 = false
@@ -195,13 +199,26 @@ export const HtmlView = (props: HtmlViewProps) => {
   const 更新目标 = (x: number, y: number) => {
     // 徽标全程跟随指针（框外也要有），所以先记位置，再判落点。
     set指针({ x, y })
-    const 框 = 匹配输入框(x, y)
-    set在框上(框 !== undefined)
-    if (框 === undefined) {
-      set目标框(undefined)
+    const 输入框 = 匹配输入框(x, y)
+    if (输入框 !== undefined) {
+      set在框上(true)
+      set文档目标(undefined)
+      记目标矩形(输入框.getBoundingClientRect())
       return
     }
-    const 矩形 = 框.getBoundingClientRect()
+    const 文档 = 匹配可编辑文档目标(x, y)
+    if (文档 !== undefined) {
+      set在框上(true)
+      set文档目标(文档.元素)
+      记目标矩形(文档.矩形)
+      return
+    }
+    set在框上(false)
+    set文档目标(undefined)
+    set目标框(undefined)
+  }
+
+  const 记目标矩形 = (矩形: { left: number; top: number; width: number; height: number }) => {
     const 旧 = 目标框()
     if (
       旧 !== undefined &&
@@ -224,12 +241,14 @@ export const HtmlView = (props: HtmlViewProps) => {
   const 松手 = (坐标: Pick<MouseEvent, "clientX" | "clientY">) => {
     const 文本 = 拖拽文本()
     if (文本 === undefined) return
-    const 落在 = 落在输入框(坐标.clientX, 坐标.clientY)
+    const 落会话 = 落在输入框(坐标.clientX, 坐标.clientY)
+    const 落文档 = 落会话 ? undefined : 匹配可编辑文档目标(坐标.clientX, 坐标.clientY)
     // 另一条松手路径已经收过尾 ⇒ 这次什么都不做（两条路径不重复发送）。
     if (!收尾()) return
-    // 落在框外 ⇒ 静默取消；落在框内 ⇒ 走中栏「问 AI」的**同一个出口**（trim / 50 行上限 /
-    // 失败提示 / 聚焦都在那边，不在这里另判一份）。
-    if (落在) 发到会话(文本)
+    // 落在框外 ⇒ 静默取消；落在右栏会话框 ⇒ 走中栏「问 AI」的同一个出口；
+    // 落在可编辑 .md/.txt 文档 ⇒ 派发插入事件，让目标视图走自己的「插入文本」链路。
+    if (落会话) 发到会话(文本)
+    else if (落文档 !== undefined) 派发文档插入(落文档.元素, 文本)
   }
 
   /**
@@ -240,12 +259,19 @@ export const HtmlView = (props: HtmlViewProps) => {
    * 松手的三条来源（iframe `mouseup` 转发 / 父文档 `mouseup` / 这里的 `drop`）互斥或幂等，
    * 由 `收尾()` 的返回值保证只发送一次。
    */
+  const 遮罩落点 = (x: number, y: number) => {
+    if (落在输入框(x, y)) return { kind: "会话" as const }
+    const 文档 = 匹配可编辑文档目标(x, y)
+    return 文档 === undefined ? undefined : { kind: "文档" as const, 元素: 文档.元素 }
+  }
+
   const 拖过遮罩 = (事件: DragEvent) => {
     if (拖拽文本() === undefined) return
     事件.preventDefault()
-    // 光标交给浏览器按落点画：输入框上「+」（copy），框外「禁止」（none）。
+    更新目标(事件.clientX, 事件.clientY)
+    // 光标交给浏览器按落点画：有效落点上「+」（copy），其他「禁止」（none）。
     if (事件.dataTransfer) {
-      事件.dataTransfer.dropEffect = 落在输入框(事件.clientX, 事件.clientY) ? "copy" : "none"
+      事件.dataTransfer.dropEffect = 在框上() ? "copy" : "none"
     }
   }
 
@@ -253,10 +279,10 @@ export const HtmlView = (props: HtmlViewProps) => {
     const 文本 = 拖拽文本()
     if (文本 === undefined) return
     事件.preventDefault()
-    const 落在 = 落在输入框(事件.clientX, 事件.clientY)
+    const 落点 = 遮罩落点(事件.clientX, 事件.clientY)
     if (!收尾()) return
-    // 与 `松手` 同一个出口（trim / 50 行上限 / 失败提示 / 聚焦都在 `发到会话` 那边）。
-    if (落在) 发到会话(文本)
+    if (落点?.kind === "会话") 发到会话(文本)
+    else if (落点?.kind === "文档") 派发文档插入(落点.元素, 文本)
   }
 
   const 按键 = (事件: KeyboardEvent) => {
@@ -459,6 +485,7 @@ export const HtmlView = (props: HtmlViewProps) => {
           <Portal mount={document.body}>
             <div
               data-slot="html-drop-target"
+              data-target-type={文档目标() !== undefined ? "document" : "session"}
               class="pointer-events-none grid place-items-center rounded-xl border border-dashed border-v2-icon-icon-info bg-v2-background-bg-base/90 text-[13px] font-[440] text-v2-text-text-base"
               style={{
                 position: "fixed",
@@ -469,7 +496,7 @@ export const HtmlView = (props: HtmlViewProps) => {
                 "z-index": "2147483646",
               }}
             >
-              松手放入会话
+              {文档目标() !== undefined ? "松手插入到光标位置" : "松手放入会话"}
             </div>
           </Portal>
         )}

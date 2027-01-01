@@ -1,8 +1,9 @@
 import { marked } from "marked"
-import { createEffect, createMemo, createSignal, onMount, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { useAuthSession } from "@/auth/session-context"
 import { decodeBytes, type FileContent, type LoadFileContent } from "@/center/file-content"
 import { 图文扩展名 } from "@/center/file-type-extensions"
+import { 取文档插入文本, 文档插入事件 } from "@/center/document-drop"
 import { usePaneVisibility } from "@/center/pane-visibility"
 import { extensionOf, type ViewComponent, type ViewProps } from "@/center/view-registry"
 import { voiceCaptureCoordinator, type VoiceCaptureCoordinator } from "@/voice/capture-coordinator"
@@ -38,6 +39,7 @@ import { DocumentVoice } from "./richtext/voice-panel"
 import { 解析语音插入选区, 写入语音文本, type 选区 } from "./richtext/voice-insert-target"
 import { 相对引用, 引用路径 } from "./richtext/richtext-path"
 import { sanitizeHtml } from "./sanitize-html"
+import { 拖入正文 } from "@/ai-session/drop-reference"
 
 /** 服务端按 UTF-8 可解性判 text / binary，所以这里按 UTF-8 解——解不出的字节落成替换字符。 */
 const 解码 = (bytes: Uint8Array) => new TextDecoder().decode(bytes)
@@ -225,6 +227,7 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
   /** 这份文件是不是可编辑的文本（binary / 还没读到 ⇒ false）。 */
   const [可编辑, set可编辑] = createSignal(取草稿(props.path) !== undefined)
   const [选文件, set选文件] = createSignal<"image" | "attachment" | undefined>()
+  const [拖入高亮, set拖入高亮] = createSignal(false)
   let 框: HTMLTextAreaElement | undefined
 
   /** 视图本地的「上次选区」记忆（与 `draft-store` 的选区分开；用于语音插入时焦点不在正文上）。 */
@@ -324,12 +327,12 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
   }
 
   /**
-   * 语音面板「插入」的正文写入（030 T014 / 契约 §4）。
+   * 正文插入的**唯一出口**：语音面板「插入」与跨栏拖放的文字都走这里。
    * 解析选区（当前聚焦选区 → 上次选区 → 末尾）→ `写入语音文本`（聚焦/选区/execCommand 优先）
    * → 读回新值与实际选区 → 既有 `改草稿`（自动保存/冲突/脏状态）→ 更新上次选区。
    * 任一步失败返回 false（不碰 store）；抛错交给控制器 `insert()` 兜底 toast。
    */
-  const 插入语音文本 = (text: string): boolean => {
+  const 插入文本 = (text: string): boolean => {
     const 框引用 = 框
     const 当前 = 项()
     if (!框引用 || !当前 || 当前.mode !== "edit") return false
@@ -345,6 +348,25 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
     记上次选区(新选区.start, 新选区.end, 框引用.value.length)
     改草稿(props.path, 框引用.value, 新选区)
     return true
+  }
+
+  /** HTML 预览 iframe 桥在目标编辑框上派发的插入请求：走同一条插入出口。 */
+  const 收到文档插入 = (事件: Event) => {
+    const 文本 = 取文档插入文本(事件)
+    if (文本 === undefined) return
+    if (!项() || 项()!.mode !== "edit") return
+    事件.preventDefault()
+    插入文本(文本)
+  }
+  onCleanup(() => {
+    框?.removeEventListener(文档插入事件, 收到文档插入)
+  })
+
+  const 是可拖入文本 = (事件: DragEvent) => {
+    if (!项() || 项()!.mode !== "edit") return false
+    const 类型 = 事件.dataTransfer?.types
+    if (类型 === undefined) return false
+    return Array.from(类型).includes("text/plain")
   }
 
   const 快照 = (): 编辑快照 | undefined => {
@@ -525,15 +547,18 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
               projectId={语音.projectId}
               split={栏可见性?.split()}
               paneVisible={栏可见性?.visible()}
-              applyInsert={插入语音文本}
+              applyInsert={插入文本}
             />
           </Show>
-          <textarea
-            data-slot="richtext-editor"
-            aria-label="文档正文"
-            ref={(el) => {
-              框 = el
-              const 选区 = 项()?.selection ?? { start: 0, end: 0 }
+          <div class="relative flex min-h-[240px] w-full flex-1">
+            <textarea
+              data-slot="richtext-editor"
+              aria-label="文档正文"
+              ref={(el) => {
+                框?.removeEventListener(文档插入事件, 收到文档插入)
+                框 = el
+                el.addEventListener(文档插入事件, 收到文档插入)
+                const 选区 = 项()?.selection ?? { start: 0, end: 0 }
               // `value` 是动态属性、在 ref 之后才落到元素上；在这里直接设选区会被随后的
               // `el.value = …` 冲掉（光标落到末尾）。等这一轮 props 应用完再交还选区。
               queueMicrotask(() => {
@@ -564,26 +589,52 @@ function 图文视图(props: ViewProps, 语音: 语音接入): JSX.Element {
               改草稿(props.path, el.value, { start: el.selectionStart, end: el.selectionEnd })
             }}
             onKeyDown={按键}
-            onDragOver={(事件) => 事件.preventDefault()}
-            onDrop={(事件) => {
-              事件.preventDefault()
-              // 左栏文件树给的载荷是 `file:<项目内路径>`（`file-tree.tsx`），**不是** `File` 对象
-              // ——树上的文件本来就在项目里，不存在「从本机拖进来」这回事，读 `files` 只会拿到空。
-              const 载荷 = 事件.dataTransfer?.getData("text/plain") ?? ""
-              if (!载荷.startsWith("file:")) return
-              const 路径 = 载荷.slice("file:".length)
-              if (路径 === "") return
-              // 目录的载荷带尾分隔符（`file:卷宗/资料/`）——目录不是文件，插成引用预览必然
-              // 按目录路径去读、读不到。
-              if (/[\\/]$/.test(路径)) return
-              // `.txt` 不插 Markdown 引用（与工具栏 `markdown` prop 同一口径）。
-              if (extensionOf(props.path) !== ".md") return
-              // 只插引用、不写盘：上传是 P1。
-              插引用(路径, 图片扩展.has(extensionOf(路径) ?? "") ? "image" : "attachment")
-            }}
-            spellcheck={false}
-            class="min-h-[240px] w-full flex-1 resize-none rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-3 font-sans text-v2-text-text-base outline-none"
-          />
+              onDragEnter={(事件) => {
+                if (是可拖入文本(事件)) set拖入高亮(true)
+              }}
+              onDragOver={(事件) => {
+                事件.preventDefault()
+                if (是可拖入文本(事件)) {
+                  if (事件.dataTransfer) 事件.dataTransfer.dropEffect = "copy"
+                  set拖入高亮(true)
+                }
+              }}
+              onDragLeave={() => set拖入高亮(false)}
+              onDrop={(事件) => {
+                set拖入高亮(false)
+                事件.preventDefault()
+                // 左栏文件树给的载荷是 `file:<项目内路径>`（`file-tree.tsx`），**不是** `File` 对象
+                // ——树上的文件本来就在项目里，不存在「从本机拖进来」这回事，读 `files` 只会拿到空。
+                const 载荷 = 事件.dataTransfer?.getData("text/plain") ?? ""
+                if (载荷.startsWith("file:")) {
+                  const 路径 = 载荷.slice("file:".length)
+                  if (路径 === "") return
+                  // 目录的载荷带尾分隔符（`file:卷宗/资料/`）——目录不是文件，插成引用预览必然
+                  // 按目录路径去读、读不到。
+                  if (/[\\/]$/.test(路径)) return
+                  // `.txt` 不插 Markdown 引用（与工具栏 `markdown` prop 同一口径）。
+                  if (extensionOf(props.path) !== ".md") return
+                  // 只插引用、不写盘：上传是 P1。
+                  插引用(路径, 图片扩展.has(extensionOf(路径) ?? "") ? "image" : "attachment")
+                  return
+                }
+                // 非文件引用：跨栏/同栏拖来的选中文字，插到当前文档的记忆光标/选区处。
+                const 正文 = 拖入正文(载荷)
+                if (正文 === undefined) return
+                插入文本(正文)
+              }}
+              spellcheck={false}
+              class="min-h-[240px] w-full flex-1 resize-none rounded-md border border-v2-border-border-strong bg-v2-background-bg-base p-3 font-sans text-v2-text-text-base outline-none"
+            />
+            <Show when={拖入高亮()}>
+              <div
+                data-slot="richtext-drop-hint"
+                class="pointer-events-none absolute inset-0 flex items-start justify-center rounded-md border-2 border-dashed border-v2-icon-icon-info bg-v2-background-bg-base/80 pt-6 text-[13px] font-[440] text-v2-text-text-base"
+              >
+                松手插入到光标位置
+              </div>
+            </Show>
+          </div>
         </div>
       </Show>
     </>

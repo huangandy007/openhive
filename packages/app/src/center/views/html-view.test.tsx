@@ -6,6 +6,7 @@ import type { FileContent } from "@/center/file-content"
 import type { CodeEditorComponent, CodeEditorLoader } from "./code-view"
 import { HtmlView } from "./html-view"
 import { 桥接消息标记, 桥接脚本 } from "./html-selection-bridge"
+import { 取文档插入文本 } from "@/center/document-drop"
 
 /**
  * 这些断言值得写，是因为它们各自钉住一条**出错时看不出来**的行为：
@@ -606,6 +607,99 @@ describe("HTML 预览：iframe 内选中内容拖到右栏", () => {
         source: null,
       }),
     )
+    expect(遮罩() === null).toBe(true)
+  })
+})
+
+
+describe("HTML 预览拖拽桥 · 分屏 .md/.txt 文档落点", () => {
+  const 造文档编辑框 = (矩形: { left: number; top: number; width: number; height: number }) => {
+    const 框 = document.createElement("textarea")
+    框.setAttribute("data-slot", "richtext-editor")
+    框.getBoundingClientRect = () =>
+      ({
+        ...矩形,
+        x: 矩形.left,
+        y: 矩形.top,
+        right: 矩形.left + 矩形.width,
+        bottom: 矩形.top + 矩形.height,
+        toJSON: () => ({}),
+      }) as DOMRect
+    document.body.appendChild(框)
+    return 框
+  }
+
+  test("指针悬停可编辑文档 ⇒ 高亮该文本框并提示插入；移出恢复", async () => {
+    const { host } = 试验台({ path: "/案件/甲.html", load: async () => 文本内容(甲正文) })
+    await 落定()
+    const 文档框 = 造文档编辑框({ left: 400, top: 100, width: 300, height: 200 })
+    const 框 = 预览框(host)
+    框!.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect
+
+    发桥接消息(框, "第一行")
+    发悬停消息(框, 450, 150)
+
+    expect(遮罩()?.style.cursor).toBe("copy")
+    const 亮 = 高亮层()
+    expect(亮 !== null).toBe(true)
+    expect(亮!.textContent).toContain("松手插入到光标位置")
+    expect(亮!.getAttribute("data-target-type")).toBe("document")
+    expect(亮!.style.left).toBe("400px")
+    expect(亮!.style.top).toBe("100px")
+    expect(亮!.style.width).toBe("300px")
+    expect(亮!.style.height).toBe("200px")
+
+    发悬停消息(框, 50, 50)
+    expect(遮罩()?.style.cursor).toBe("no-drop")
+    expect(高亮层() === null).toBe(true)
+    expect(document.body.contains(文档框)).toBe(true)
+  })
+
+  test("松手在可编辑文档上 ⇒ 通过插入事件交给目标文档（不发送到右栏会话）", async () => {
+    const { host } = 试验台({ path: "/案件/甲.html", load: async () => 文本内容(甲正文) })
+    await 落定()
+    const 文档框 = 造文档编辑框({ left: 400, top: 100, width: 300, height: 200 })
+    const 收到的会话: string[] = []
+    订阅会话输入((文本) => {
+      收到的会话.push(文本)
+    })
+    const 收到的插入: string[] = []
+    文档框.addEventListener("openhive-document-insert-text", (事件) => {
+      const 文本 = 取文档插入文本(事件)
+      if (文本 !== undefined) 收到的插入.push(文本)
+    })
+    const 框 = 预览框(host)
+    框!.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect
+
+    发桥接消息(框, "拖入文字")
+    发松手消息(框, 450, 150)
+    await 落定()
+
+    expect(收到的插入).toEqual(["拖入文字"])
+    expect(收到的会话).toEqual([])
+    expect(遮罩() === null).toBe(true)
+    expect(高亮层() === null).toBe(true)
+  })
+
+  test("松手在文档外且不在会话框 ⇒ 两边都不发送，遮罩撤下", async () => {
+    const { host } = 试验台({ path: "/案件/甲.html", load: async () => 文本内容(甲正文) })
+    await 落定()
+    造文档编辑框({ left: 400, top: 100, width: 300, height: 200 })
+    const 收到的会话: string[] = []
+    订阅会话输入((文本) => {
+      收到的会话.push(文本)
+    })
+    const 框 = 预览框(host)
+    框!.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect
+
+    发桥接消息(框, "拖入文字")
+    发松手消息(框, 50, 50)
+    await 落定()
+
+    expect(收到的会话).toEqual([])
     expect(遮罩() === null).toBe(true)
   })
 })

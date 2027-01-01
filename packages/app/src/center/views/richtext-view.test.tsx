@@ -1420,3 +1420,112 @@ describe("编辑态 · 点带圆点的 tab（重挂）⇒ 盘上已经变了", (
     二.释放()
   })
 })
+
+
+describe("跨栏拖入文字到 .md/.txt 文档（032/跨栏复制）", () => {
+  const 拖入事件 = (载荷: string) => {
+    const 事件 = new Event("drop", { bubbles: true, cancelable: true })
+    Object.defineProperty(事件, "dataTransfer", {
+      value: { getData: (类型: string) => (类型 === "text/plain" ? 载荷 : "") },
+    })
+    return 事件
+  }
+
+  const 拖动事件 = (类型: "dragenter" | "dragover" | "dragleave", 文本类型 = "text/plain") => {
+    const 事件 = new Event(类型, { bubbles: true, cancelable: true })
+    if (类型 !== "dragleave") {
+      Object.defineProperty(事件, "dataTransfer", {
+        value: { types: [文本类型], dropEffect: "none" },
+      })
+    }
+    return 事件
+  }
+
+  test("从另一文档拖入文字：插到当前聚焦光标处，源文档不变、目标草稿更新", async () => {
+    const 甲 = 挂编辑器("来源文字", { 路径: "/p/来源.md" })
+    const 乙 = 挂编辑器("目标正文", { 路径: "/p/目标.md" })
+    await 落定()
+    甲.钮("edit")!.click()
+    乙.钮("edit")!.click()
+    await 落定()
+    const 甲框 = 甲.编辑框()!
+    const 乙框 = 乙.编辑框()!
+    expect(甲框.value).toBe("来源文字")
+    expect(乙框.value).toBe("目标正文")
+
+    // 乙当前聚焦、光标在 2：拖入文字应插到光标处
+    乙框.focus()
+    乙框.setSelectionRange(2, 2)
+    乙框.dispatchEvent(拖入事件("来源文字"))
+    await 落定()
+
+    expect(乙框.value).toBe("目标来源文字正文")
+    expect(甲框.value).toBe("来源文字")
+    expect(取草稿("/p/目标.md")?.content).toBe("目标来源文字正文")
+    // 插入后光标落在新文本末尾
+    expect(乙框.selectionStart).toBe(6)
+    expect(乙框.selectionEnd).toBe(6)
+  })
+
+  test("目标未聚焦：沿用上次记录的光标位置；有非折叠选区则替换选区", async () => {
+    const h = 挂编辑器("甲乙丙丁")
+    await 落定()
+    h.钮("edit")!.click()
+    await 落定()
+    const 框 = h.编辑框()!
+    框.focus()
+    框.setSelectionRange(1, 3)
+    框.dispatchEvent(new Event("select", { bubbles: true }))
+
+    // 失焦到别处：应使用上次选区（1..3 = 乙丙）
+    const 别处 = document.createElement("button")
+    document.body.appendChild(别处)
+    别处.focus()
+    框.dispatchEvent(拖入事件("拖入"))
+    await 落定()
+    别处.remove()
+
+    expect(框.value).toBe("甲拖入丁")
+    expect(取草稿("/p/摘录.md")?.content).toBe("甲拖入丁")
+  })
+
+  test("拖动经过编辑框：显示落点高亮提示，拖离即撤；松手后撤掉提示", async () => {
+    const h = 挂编辑器("正文")
+    await 落定()
+    h.钮("edit")!.click()
+    await 落定()
+    const 框 = h.编辑框()!
+    const 提示 = () => h.host.querySelector<HTMLElement>("[data-slot='richtext-drop-hint']")
+
+    expect(提示() === null).toBe(true)
+    框.dispatchEvent(拖动事件("dragenter"))
+    expect(提示() !== null).toBe(true)
+    expect(提示()!.textContent).toContain("松手插入到光标位置")
+    框.dispatchEvent(拖动事件("dragleave"))
+    expect(提示() === null).toBe(true)
+
+    框.dispatchEvent(拖动事件("dragenter"))
+    expect(提示() !== null).toBe(true)
+    框.dispatchEvent(拖入事件("拖入文本"))
+    await 落定()
+    expect(提示() === null).toBe(true)
+    expect(框.value).toBe("正文拖入文本")
+  })
+
+  test("HTML 预览桥派发的自定义插入事件：走同一插入出口并更新草稿", async () => {
+    const h = 挂编辑器("甲乙")
+    await 落定()
+    h.钮("edit")!.click()
+    await 落定()
+    const 框 = h.编辑框()!
+    框.focus()
+    框.setSelectionRange(1, 1)
+    框.dispatchEvent(new Event("select", { bubbles: true }))
+
+    框.dispatchEvent(new CustomEvent("openhive-document-insert-text", { detail: { text: "插入" }, cancelable: true }))
+    await 落定()
+
+    expect(框.value).toBe("甲插入乙")
+    expect(取草稿("/p/摘录.md")?.content).toBe("甲插入乙")
+  })
+})
