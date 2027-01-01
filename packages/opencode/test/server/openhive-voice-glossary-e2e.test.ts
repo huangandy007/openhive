@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { sql } from "drizzle-orm"
 import { ConfigProvider, Effect, Layer } from "effect"
 import { HttpRouter } from "effect/unstable/http"
-import { migrate } from "@opencode-ai/auth/migrate"
+import { migrate, rowsOf } from "@opencode-ai/auth/migrate"
 import { DEFAULT_PASSWORD_ENV } from "@opencode-ai/auth/policy"
 import { DEPLOYED_DEFAULT_PASSWORD, restorePoint, startProductionDb } from "@opencode-ai/auth/test-support"
 import { signToken, type TokenSubject } from "@opencode-ai/auth/token"
@@ -249,4 +249,90 @@ describe("[FR-017][FR-018] 032 生产正线：真实应用 PUT 词表 → 语音
       }),
     60000,
   )
+  it.live(
+    "真实路由：校对/段落/整理请求正文命中词表词条时累加 match_count 与 last_matched_at",
+    () =>
+      Effect.gen(function* () {
+        const 建响应 = yield* 发("/openhive/project", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name: "词表命中统计项目", type: "private" }),
+        })
+        expect(建响应.status).toBe(200)
+        const 项目 = yield* 读回<{ id: string }>(建响应)
+
+        const 保存响应 = yield* 发("/openhive/voice/glossary/project", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ projectId: 项目.id, terms: [项目词] }),
+        })
+        expect(保存响应.status).toBe(200)
+
+        const 读数 = async () => {
+          const 行 = await pg!.db.execute(sql`
+            select term, match_count, last_matched_at
+            from auth.voice_glossary
+            where (scope = 'project' and project_id = ${项目.id}) or (scope = 'global' and term = ${全局词})
+            order by term
+          `)
+          const map = new Map<string, { count: number; last: number | null }>()
+          for (const row of rowsOf(行)) {
+            map.set(String(row.term), {
+              count: Number(row.match_count),
+              last: row.last_matched_at === null ? null : Number(row.last_matched_at),
+            })
+          }
+          return map
+        }
+
+        const 初始 = yield* Effect.promise(读数)
+        expect(初始.get(项目词)?.count ?? 0).toBe(0)
+
+        const 发语音 = (路径: string, 体: unknown) =>
+          Effect.gen(function* () {
+            const 前 = 模型请求.length
+            const 响应 = yield* 发(
+              路径,
+              { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(体) },
+              项目.id,
+            )
+            expect(响应.status).toBe(200)
+            expect(模型请求.length).toBe(前 + 1)
+          })
+
+        yield* 发语音("/openhive/voice/proofread", {
+          text: `我们核实了${项目词}与${全局词}。`,
+          providerID: "test",
+          modelID: "test-model",
+        })
+        yield* 发语音("/openhive/voice/paragraph", {
+          text: `${项目词}和${全局词}。第二句。`,
+          providerID: "test",
+          modelID: "test-model",
+        })
+        yield* 发语音("/openhive/voice/record", {
+          mode: "interrogation",
+          speakers: [
+            { id: "s1", label: "侦查员甲", role: "investigator", roleLabel: "侦查员甲" },
+            { id: "s2", label: "犯罪嫌疑人", role: "suspect", roleLabel: "犯罪嫌疑人" },
+          ],
+          turns: [
+            { id: "t1", speakerId: "s1", startMs: 0, endMs: 1000, text: `你认识${项目词}吗？` },
+            { id: "t2", speakerId: "s2", startMs: 1100, endMs: 2000, text: `认识${全局词}。` },
+          ],
+          providerID: "test",
+          modelID: "test-model",
+        })
+
+        const 终态 = yield* Effect.promise(读数)
+        const 项目终 = 终态.get(项目词)
+        const 全局终 = 终态.get(全局词)
+        expect((项目终?.count ?? 0) - (初始.get(项目词)?.count ?? 0)).toBe(3)
+        expect(项目终?.last ?? 0).toBeGreaterThan(0)
+        expect((全局终?.count ?? 0) - (初始.get(全局词)?.count ?? 0)).toBe(3)
+        expect(全局终?.last ?? 0).toBeGreaterThan(0)
+      }),
+    60000,
+  )
+
 })

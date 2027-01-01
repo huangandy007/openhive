@@ -16,7 +16,7 @@ import {
   type GlobalGlossarySnapshot,
 } from "./glossary-api"
 import type { ProofreadFetch } from "./proofread-api"
-import { 解析词条, 词表相等, 需覆盖确认 } from "./glossary-terms"
+import { 去重词条, 生成导入预览, 导出词条文本, 解析词条, 词表相等, 需覆盖确认 } from "./glossary-terms"
 
 function 替身(应答: (call: { input: string; init?: RequestInit }) => Response | Promise<Response>): {
   send: ProofreadFetch
@@ -404,5 +404,116 @@ describe("032 共享词条工具（弹窗/设置页同源）", () => {
     expect(需覆盖确认(["甲"], ["乙"], ["甲"])).toBe(false) // 他处没改 ⇒ 不需要确认
     expect(需覆盖确认(["甲"], ["乙"], ["乙"])).toBe(false) // 提交词已等于最新 ⇒ 幂等，不需要确认
     expect(需覆盖确认(["甲"], ["乙"], ["丙"])).toBe(true) // 他处改了且提交词不同 ⇒ 必须确认
+  })
+})
+
+describe("032 扩展 · 90 天未命中、清理/恢复 API 与导入导出纯函数", () => {
+  const 未用项 = [
+    { term: "旧词甲", matchCount: 0, lastMatchedAt: null, timeCreated: 100 },
+    { term: "旧词乙", matchCount: 3, lastMatchedAt: 200, timeCreated: 50 },
+  ]
+
+  test("[FR-015] unusedProject / unusedGlobal：GET 路径、projectId 与 days 查询参数、严格解析", async () => {
+    const 项目应答 = { projectId: 项目ID, days: 90, terms: 未用项 }
+    const { send, calls } = 替身(({ input }) =>
+      input.startsWith("/openhive/voice/glossary/unused") || input.startsWith("/openhive/voice/glossary/global/unused")
+        ? json(input.startsWith("/openhive/voice/glossary/global/unused") ? { days: 90, terms: 未用项 } : 项目应答)
+        : json({}, 404),
+    )
+    const api = createGlossaryApi(send)
+
+    const 项目结果 = await api.unusedProject(项目ID)
+    expect(项目结果).toEqual({ kind: "ok", value: 项目应答 })
+    expect(calls[0]?.input).toBe(`/openhive/voice/glossary/unused?projectId=${encodeURIComponent(项目ID)}`)
+    expect(calls[0]?.init?.method).toBe("GET")
+
+    const 带天数 = await api.unusedProject(项目ID, 7)
+    expect(calls[1]?.input).toBe(
+      `/openhive/voice/glossary/unused?projectId=${encodeURIComponent(项目ID)}&days=7`,
+    )
+    expect(带天数.kind).toBe("ok")
+
+    const 全局结果 = await api.unusedGlobal()
+    expect(全局结果).toEqual({ kind: "ok", value: { days: 90, terms: 未用项 } })
+    expect(calls[2]?.input).toBe("/openhive/voice/glossary/global/unused")
+
+    const 全局带天数 = await api.unusedGlobal(30)
+    expect(calls[3]?.input).toBe("/openhive/voice/glossary/global/unused?days=30")
+    expect(全局带天数.kind).toBe("ok")
+  })
+
+  test("[FR-016] unused 形状严格：多余键/类型错 ⇒ failed", async () => {
+    const badShapes = [
+      { projectId: 项目ID, days: 90, terms: 未用项, extra: 1 },
+      { projectId: 项目ID, days: "90", terms: 未用项 },
+      { projectId: 项目ID, days: 90, terms: [{ term: "旧词", matchCount: 0, lastMatchedAt: null }] },
+      { projectId: 项目ID, days: 90, terms: [{ term: "旧词", matchCount: 0, lastMatchedAt: "x", timeCreated: 1 }] },
+    ]
+    for (const shape of badShapes) {
+      const { send } = 替身(() => json(shape))
+      const 结果 = await createGlossaryApi(send).unusedProject(项目ID)
+      expect(结果.kind).toBe("failed")
+    }
+  })
+
+  test("[FR-016] cleanup / restore：POST JSON 体、scope 与 projectId 按需携带、严格解析", async () => {
+    const { send, calls } = 替身(({ input }) => {
+      if (input === "/openhive/voice/glossary/cleanup") return json({ scope: "project", cleaned: ["旧词甲"] })
+      if (input === "/openhive/voice/glossary/restore") return json({ scope: "global", restored: ["全局词"] })
+      return json({}, 404)
+    })
+    const api = createGlossaryApi(send)
+
+    const 清理 = await api.cleanup({ scope: "project", projectId: 项目ID, terms: ["旧词甲"] })
+    expect(清理).toEqual({ kind: "ok", value: { scope: "project", cleaned: ["旧词甲"] } })
+    expect(calls[0]?.input).toBe("/openhive/voice/glossary/cleanup")
+    expect(calls[0]?.init?.method).toBe("POST")
+    expect(calls[0]?.init?.credentials).toBe("same-origin")
+    expect(new Headers(calls[0]?.init?.headers).get("content-type")).toBe("application/json")
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ scope: "project", projectId: 项目ID, terms: ["旧词甲"] }))
+
+    const 恢复 = await api.restore({ scope: "global", terms: ["全局词"] })
+    expect(恢复).toEqual({ kind: "ok", value: { scope: "global", restored: ["全局词"] } })
+    expect(calls[1]?.input).toBe("/openhive/voice/glossary/restore")
+    expect(calls[1]?.init?.method).toBe("POST")
+    expect(calls[1]?.init?.body).toBe(JSON.stringify({ scope: "global", terms: ["全局词"] }))
+
+    // 形状不符（scope 非法/缺 cleaned/多余字段）⇒ failed。
+    for (const bad of [
+      { kind: "cleanup", value: { scope: "personal", cleaned: [] } },
+      { kind: "cleanup", value: { scope: "project", cleaned: ["甲"], extra: 1 } },
+      { kind: "restore", value: { scope: "global", restored: "不是数组" } },
+    ] as const) {
+      const { send: badSend } = 替身(() => json(bad.value, 200))
+      const apiBad = createGlossaryApi(badSend)
+      const 结果 =
+        bad.kind === "cleanup"
+          ? await apiBad.cleanup({ scope: "project", projectId: 项目ID, terms: ["甲"] })
+          : await apiBad.restore({ scope: "global", terms: ["甲"] })
+      expect(结果.kind).toBe("failed")
+    }
+  })
+
+  test("导入预览：去重、非法词条定位、超限判定；导出为 UTF-8 文本每行一词；解析剥离 BOM", () => {
+    const 限 = { termMin: 2, termMax: 5, limit: 3 }
+    const 预览 = 生成导入预览("\uFEFF旧词甲\n旧词甲\n 合法词 \n一\n有 空格\n太长词条甲乙\n", 限)
+    expect(预览.rawCount).toBe(6)
+    expect(预览.valid).toEqual(["旧词甲", "合法词"])
+    expect(预览.invalid).toEqual([3, 4, 5])
+    expect(预览.duplicates).toBe(1)
+    expect(预览.overLimit).toBe(false)
+
+    const 超限 = 生成导入预览("词甲\n词乙\n词丙\n词丁", { ...限, limit: 3 })
+    expect(超限.valid).toEqual(["词甲", "词乙", "词丙", "词丁"])
+    expect(超限.overLimit).toBe(true)
+
+    const 空 = 生成导入预览(" \n 、", 限)
+    expect(空.rawCount).toBe(0)
+    expect(空.valid).toEqual([])
+
+    expect(导出词条文本(["词甲", "词乙"])).toBe("词甲\n词乙\n")
+    expect(导出词条文本([])).toBe("")
+    expect(解析词条("\uFEFF词甲\n词乙")).toEqual(["词甲", "词乙"])
+    expect(去重词条(["甲", "乙", "甲"])).toEqual(["甲", "乙"])
   })
 })

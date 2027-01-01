@@ -21,7 +21,15 @@ import { LanguageProvider, loadLocaleDict } from "@/context/language"
 import { PlatformProvider, type Platform } from "@/context/platform"
 import { dict as 中文词典 } from "@/i18n/zh"
 import { setV2Toast, ToastRegion } from "@/utils/toast"
-import type { GlossaryApi, GlossaryResult, GlossarySnapshot } from "@/voice/glossary-api"
+import type {
+  GlossaryApi,
+  GlossaryCleanupResult,
+  GlossaryMutationInput,
+  GlossaryRestoreResult,
+  GlossaryResult,
+  GlossarySnapshot,
+  ProjectUnusedGlossarySnapshot,
+} from "@/voice/glossary-api"
 import { VoiceGlossaryDialog, type VoiceGlossaryDialogProps } from "./voice-glossary-dialog"
 
 const 挂过的: Array<() => void> = []
@@ -58,7 +66,7 @@ function 快照(覆盖: Partial<GlossarySnapshot> = {}): GlossarySnapshot {
     project: 项目词,
     global: 全局词,
     effective: 生效词,
-    limits: { global: 100, project: 200, effective: 200, termMin: 2, termMax: 30 },
+    limits: { global: 1000, project: 1000, effective: 2000, termMin: 2, termMax: 30 },
     counts: { project: 项目词.length, global: 全局词.length, effective: 生效词.length },
     canManageProject: true,
     canManageGlobal: false,
@@ -71,15 +79,32 @@ interface 假API调用 {
   saveProject: Array<{ projectId: string; terms: string[] }>
   global: number
   saveGlobal: number
+  unusedProject: Array<{ projectId: string; days: number | undefined }>
+  cleanup: Array<{ scope: "project" | "global"; projectId: string | undefined; terms: string[] }>
+  restore: Array<{ scope: "project" | "global"; projectId: string | undefined; terms: string[] }>
 }
 
 function 建假API(
   覆盖: {
     project?: (projectId: string) => Promise<GlossaryResult<GlossarySnapshot>>
     saveProject?: (projectId: string, terms: readonly string[]) => Promise<GlossaryResult<GlossarySnapshot>>
+    unusedProject?: (
+      projectId: string,
+      days?: number,
+    ) => Promise<GlossaryResult<ProjectUnusedGlossarySnapshot>>
+    cleanup?: (input: GlossaryMutationInput) => Promise<GlossaryResult<GlossaryCleanupResult>>
+    restore?: (input: GlossaryMutationInput) => Promise<GlossaryResult<GlossaryRestoreResult>>
   } = {},
 ): { api: GlossaryApi; 调用: 假API调用 } {
-  const 调用: 假API调用 = { project: [], saveProject: [], global: 0, saveGlobal: 0 }
+  const 调用: 假API调用 = {
+    project: [],
+    saveProject: [],
+    global: 0,
+    saveGlobal: 0,
+    unusedProject: [],
+    cleanup: [],
+    restore: [],
+  }
   const 成功 = () => Promise.resolve<GlossaryResult<GlossarySnapshot>>({ kind: "ok", value: 快照() })
   const api: GlossaryApi = {
     project(projectId) {
@@ -97,6 +122,28 @@ function 建假API(
     saveGlobal() {
       调用.saveGlobal++
       return Promise.resolve({ kind: "failed" })
+    },
+    unusedProject(projectId, days) {
+      调用.unusedProject.push({ projectId, days })
+      return (
+        覆盖.unusedProject ??
+        (() => Promise.resolve<GlossaryResult<ProjectUnusedGlossarySnapshot>>({ kind: "failed" }))
+      )(projectId, days)
+    },
+    unusedGlobal() {
+      return Promise.resolve({ kind: "failed" })
+    },
+    cleanup(input) {
+      调用.cleanup.push({ scope: input.scope, projectId: input.projectId, terms: [...input.terms] })
+      return (
+        覆盖.cleanup ?? (() => Promise.resolve<GlossaryResult<GlossaryCleanupResult>>({ kind: "failed" }))
+      )(input)
+    },
+    restore(input) {
+      调用.restore.push({ scope: input.scope, projectId: input.projectId, terms: [...input.terms] })
+      return (
+        覆盖.restore ?? (() => Promise.resolve<GlossaryResult<GlossaryRestoreResult>>({ kind: "failed" }))
+      )(input)
     },
   }
   return { api, 调用 }
@@ -240,7 +287,7 @@ describe("VoiceGlossaryDialog", () => {
     expect(按钮("voice-glossary-save").disabled).toBe(false)
   })
 
-  test("[FR-009][FR-013] 加载成功渲染项目词表、全局只读列表与计数/上限，无全局写调用", async () => {
+  test("[FR-009][FR-013] 加载成功渲染项目词表与计数/上限（不再显示全局默认表只读区块），无全局写调用", async () => {
     const 假 = 建假API()
     const 应用 = 挂应用()
 
@@ -253,15 +300,12 @@ describe("VoiceGlossaryDialog", () => {
     expect(编辑框.readOnly).toBe(false)
     expect(编辑框.getAttribute("placeholder")).toBe(中文词典["voice.glossary.placeholder"])
 
-    const 全局 = 取槽("voice-glossary-global-terms")
-    expect(全局.textContent).toContain("证据行动组织")
-    expect(全局.textContent).toContain("帕克兰")
-    expect(全局.querySelectorAll("li").length).toBe(2)
+    expect(槽("voice-glossary-global-terms") === null).toBe(true)
+    expect(取槽("voice-glossary-dialog").textContent?.includes("全局默认表（只读继承）") ?? false).toBe(false)
 
     const 计数 = 取槽("voice-glossary-counts").textContent ?? ""
-    expect(计数).toContain("2/200")
-    expect(计数).toContain("2/100")
-    expect(计数).toContain("4/200")
+    expect(计数).toContain("2/1000")
+    expect(计数).toContain("4/2000")
     expect(计数).toContain("全局")
     expect(计数).toContain("生效")
 
@@ -759,5 +803,317 @@ describe("VoiceGlossaryDialog", () => {
     } finally {
       globalThis.fetch = 原fetch
     }
+  })
+})
+
+describe("032 扩展 · 编辑限额实时提醒、导出导入与 90 天清理", () => {
+  const 新限 = { global: 300, project: 3, effective: 1000, termMin: 2, termMax: 30 } as const
+
+  test("[FR-004][FR-010] 实时数量与上限提醒：超过项目上限时显示警告并禁用保存；删减后恢复", async () => {
+    const { api } = 建假API({
+      project: () =>
+        Promise.resolve({
+          kind: "ok",
+          value: 快照({ project: ["词甲"], limits: { ...新限 } }),
+        }),
+    })
+    const 应用 = 挂应用()
+    await 打开(应用, { api, projectId: "proj-1" })
+    await 等加载完()
+    expect(取槽("voice-glossary-live-count").textContent).toBe(
+      中文词典["voice.glossary.liveCount"].replace("{{count}}", "1").replace("{{limit}}", "3"),
+    )
+    expect(按钮("voice-glossary-save").disabled).toBe(false)
+
+    输入(文本域("voice-glossary-project-terms"), "词甲\n词乙\n词丙\n词丁")
+    await 等到(() => 槽("voice-glossary-limit-warning") !== null)
+    expect(取槽("voice-glossary-limit-warning").textContent).toBe(
+      中文词典["voice.glossary.limitWarning"].replace("{{limit}}", "3"),
+    )
+    expect(取槽("voice-glossary-live-count").textContent).toBe(
+      中文词典["voice.glossary.liveCount"].replace("{{count}}", "4").replace("{{limit}}", "3"),
+    )
+    expect(按钮("voice-glossary-save").disabled).toBe(true)
+
+    输入(文本域("voice-glossary-project-terms"), "词甲\n词乙\n词丙")
+    await 等到(() => 槽("voice-glossary-limit-warning") === null)
+    expect(按钮("voice-glossary-save").disabled).toBe(false)
+  })
+
+  test("[FR-005][FR-015] 项目与全局合并后超过生效上限：显示生效警告但项目未超限仍可保存", async () => {
+    const { api } = 建假API({
+      project: () =>
+        Promise.resolve({
+          kind: "ok",
+          value: 快照({
+            project: ["项目甲"],
+            global: ["全局甲", "全局乙"],
+            limits: { global: 300, project: 10, effective: 2, termMin: 2, termMax: 30 },
+          }),
+        }),
+    })
+    const 应用 = 挂应用()
+    await 打开(应用, { api, projectId: "proj-1" })
+    await 等加载完()
+    // 初始项目 1 + 全局 2 = 3 > 生效上限 2，已有生效警告。
+    输入(文本域("voice-glossary-project-terms"), "项目甲")
+    await 等到(() => 槽("voice-glossary-effective-warning") !== null)
+    expect(取槽("voice-glossary-effective-warning").textContent).toBe(
+      中文词典["voice.glossary.effectiveWarning"].replace("{{count}}", "3").replace("{{limit}}", "2"),
+    )
+    expect(按钮("voice-glossary-save").disabled).toBe(false)
+  })
+
+  test("[FR-006][FR-010] 导出已保存项目词表为 UTF-8 文本；成员只读仍可导出，导入/清理禁用", async () => {
+    const 下载: Array<{ 文件名: string; 文本: string }> = []
+    const { api } = 建假API({
+      project: () =>
+        Promise.resolve({
+          kind: "ok",
+          value: 快照({ project: ["词甲", "词乙"], canManageProject: false }),
+        }),
+    })
+    const 应用 = 挂应用()
+    await 打开(应用, {
+      api,
+      projectId: "proj-1",
+      下载文件: (文件名, 文本) => 下载.push({ 文件名, 文本 }),
+    })
+    await 等加载完()
+    const 导出钮 = 按钮("voice-glossary-export")
+    expect(导出钮.disabled).toBe(false)
+    导出钮.click()
+    expect(下载).toEqual([{ 文件名: "glossary-project-proj-1.txt", 文本: "词甲\n词乙\n" }])
+    expect(按钮("voice-glossary-import").disabled).toBe(true)
+    expect(按钮("voice-glossary-cleanup-open").disabled).toBe(true)
+  })
+
+  test("[FR-003][FR-010][FR-016] 导入预览：先校验/去重/超限拦截，确认后只替换编辑框不自动保存；读取失败提示", async () => {
+    let 文件内容 = "词甲\n一\n词乙\n词丙\n词丁\n坏 词"
+    let 读取失败 = false
+    const { api, 调用 } = 建假API({
+      project: () =>
+        Promise.resolve({
+          kind: "ok",
+          value: 快照({ project: ["词甲"], limits: { ...新限 } }),
+        }),
+    })
+    const 应用 = 挂应用()
+    await 打开(应用, {
+      api,
+      projectId: "proj-1",
+      读取文件: async () => {
+        if (读取失败) throw new Error("read failed")
+        return 文件内容
+      },
+    })
+    await 等加载完()
+    const 输入框 = 取槽("voice-glossary-import-input")
+    expect(输入框 instanceof HTMLInputElement).toBe(true)
+    if (!(输入框 instanceof HTMLInputElement)) throw new Error("缺少文件输入")
+
+    const 触发 = (名 = "terms.txt") => {
+      const 文件 = new File(["ignored"], 名, { type: "text/plain" })
+      Object.defineProperty(输入框, "files", { value: [文件], configurable: true })
+      输入框.dispatchEvent(new Event("change", { bubbles: true }))
+    }
+
+    触发()
+    await 等到(() => 槽("voice-glossary-import-preview") !== null)
+    expect(取槽("voice-glossary-import-preview").textContent).toContain("共 6 条，去重后 4 条")
+    expect(取槽("voice-glossary-import-invalid").textContent).toContain("2 条不合法")
+    expect(取槽("voice-glossary-import-over-limit").textContent).toContain("超过上限 3 条")
+    expect(按钮("voice-glossary-import-confirm").disabled).toBe(true)
+    expect(调用.saveProject).toHaveLength(0)
+
+    文件内容 = "词甲\n新词甲\n新词甲\n"
+    触发("ok.txt")
+    await 等到(() => 槽("voice-glossary-import-invalid") === null)
+    expect(取槽("voice-glossary-import-preview").textContent).toContain("共 3 条，去重后 2 条")
+    expect(按钮("voice-glossary-import-confirm").disabled).toBe(false)
+    按钮("voice-glossary-import-confirm").click()
+    await 等到(() => 槽("voice-glossary-import-preview") === null)
+    expect(文本域("voice-glossary-project-terms").value).toBe("词甲\n新词甲")
+    expect(调用.saveProject).toHaveLength(0)
+
+    读取失败 = true
+    触发("bad.txt")
+    await 等到(() => 槽("voice-glossary-error") !== null)
+    expect(取槽("voice-glossary-error").textContent).toContain(中文词典["voice.glossary.importFailed"])
+  })
+
+  test("[FR-006][FR-011] 90 天未命中清理与恢复：确认后调用清理、刷新词表、展示恢复入口并恢复", async () => {
+    let 当前词 = ["保留词", "旧词甲", "旧词乙"]
+    const { api, 调用 } = 建假API({
+      project: () =>
+        Promise.resolve({
+          kind: "ok",
+          value: 快照({ project: [...当前词], limits: { ...新限, project: 1000 } }),
+        }),
+      unusedProject: () =>
+        Promise.resolve({
+          kind: "ok",
+          value: {
+            projectId: "proj-1",
+            days: 90,
+            terms: [
+              { term: "旧词甲", matchCount: 0, lastMatchedAt: null, timeCreated: 100 },
+              { term: "旧词乙", matchCount: 2, lastMatchedAt: 1700000000, timeCreated: 100 },
+            ],
+          },
+        }),
+      cleanup: (input) => {
+        当前词 = 当前词.filter((词) => !input.terms.includes(词))
+        return Promise.resolve({
+          kind: "ok",
+          value: { scope: "project", cleaned: [...input.terms] },
+        })
+      },
+      restore: (input) => {
+        当前词 = [...当前词, ...input.terms]
+        return Promise.resolve({
+          kind: "ok",
+          value: { scope: "project", restored: [...input.terms] },
+        })
+      },
+    })
+    const 应用 = 挂应用()
+    await 打开(应用, { api, projectId: "proj-1" })
+    await 等加载完()
+
+    按钮("voice-glossary-cleanup-open").click()
+    await 等到(() => 槽("voice-glossary-cleanup-list") !== null)
+    expect(调用.unusedProject).toEqual([{ projectId: "proj-1", days: 90 }])
+    const 项 = Array.from(document.querySelectorAll<HTMLElement>("[data-slot='voice-glossary-cleanup-item']"))
+    expect(项.map((元素) => 元素.textContent ?? "")).toEqual([
+      "旧词甲从未命中",
+      "旧词乙最近命中 2023-11-14",
+    ])
+    const 确认 = 按钮("voice-glossary-cleanup-confirm")
+    expect(确认.textContent).toBe(中文词典["voice.glossary.cleanupConfirm"].replace("{{count}}", "2"))
+    确认.click()
+
+    await 等到(() => 槽("voice-glossary-restore") !== null)
+    expect(调用.cleanup).toEqual([
+      { scope: "project", projectId: "proj-1", terms: ["旧词甲", "旧词乙"] },
+    ])
+    expect(槽("voice-glossary-cleanup-panel") === null).toBe(true)
+    expect(文本域("voice-glossary-project-terms").value).toBe("保留词")
+    expect(按钮("voice-glossary-restore").textContent).toBe(
+      中文词典["voice.glossary.restore"].replace("{{count}}", "2"),
+    )
+
+    按钮("voice-glossary-restore").click()
+    await 等到(() => 槽("voice-glossary-restore") === null)
+    expect(调用.restore).toEqual([
+      { scope: "project", projectId: "proj-1", terms: ["旧词甲", "旧词乙"] },
+    ])
+    expect(文本域("voice-glossary-project-terms").value).toBe("保留词\n旧词甲\n旧词乙")
+  })
+
+  test("[FR-009][FR-011] 有未保存编辑时禁用清理并提示先保存/撤销；无未命中时显示空态", async () => {
+    const { api, 调用 } = 建假API({
+      project: () =>
+        Promise.resolve({
+          kind: "ok",
+          value: 快照({ project: ["词甲"], limits: { ...新限, project: 1000 } }),
+        }),
+      unusedProject: () => Promise.resolve({ kind: "ok", value: { projectId: "proj-1", days: 90, terms: [] } }),
+    })
+    const 应用 = 挂应用()
+    await 打开(应用, { api, projectId: "proj-1" })
+    await 等加载完()
+
+    const 清理钮 = 按钮("voice-glossary-cleanup-open")
+    expect(清理钮.disabled).toBe(false)
+    输入(文本域("voice-glossary-project-terms"), "词甲\n新词")
+    await 等到(() => 清理钮.disabled)
+    expect(清理钮.getAttribute("title") === null).toBe(true)
+    输入(文本域("voice-glossary-project-terms"), "词甲")
+    await 等到(() => !清理钮.disabled)
+
+    清理钮.click()
+    await 等到(() => 槽("voice-glossary-cleanup-empty") !== null)
+    expect(取槽("voice-glossary-cleanup-empty").textContent).toBe(中文词典["voice.glossary.cleanupEmpty"])
+    expect(槽("voice-glossary-cleanup-confirm") === null).toBe(true)
+    expect(调用.unusedProject.every((调用项) => 调用项.days === 90)).toBe(true)
+  })
+})
+
+
+describe("032 界面修复 · 计数限额、操作说明与可滚动布局", () => {
+  test("[FR-004][FR-015] 计数与实时编辑数使用快照限额（全局 1000 / 项目 1000 / 生效 2000）", async () => {
+    const 六词 = ["甲词", "乙词", "丙词", "丁词", "戊词", "己词"]
+    const { api } = 建假API({
+      project: () =>
+        Promise.resolve({
+          kind: "ok",
+          value: 快照({
+            project: 六词,
+            global: [],
+            effective: 六词,
+            limits: { global: 1000, project: 1000, effective: 2000, termMin: 2, termMax: 30 },
+          }),
+        }),
+    })
+    const 应用 = 挂应用()
+    await 打开(应用, { api, projectId: "proj-1" })
+    await 等加载完()
+    expect(取槽("voice-glossary-counts").textContent).toBe(
+      中文词典["voice.glossary.counts"]
+        .replace("{{project}}", "6")
+        .replace("{{projectLimit}}", "1000")
+        .replace("{{global}}", "0")
+        .replace("{{globalLimit}}", "1000")
+        .replace("{{effective}}", "6")
+        .replace("{{effectiveLimit}}", "2000"),
+    )
+    expect(取槽("voice-glossary-live-count").textContent).toBe(
+      中文词典["voice.glossary.liveCount"].replace("{{count}}", "6").replace("{{limit}}", "1000"),
+    )
+  })
+
+  test("[FR-010] 导出/导入/清理按钮套 TooltipV2 说明；未保存编辑时清理按钮无原生 title 且禁用", async () => {
+    const { api } = 建假API({
+      project: () =>
+        Promise.resolve({
+          kind: "ok",
+          value: 快照({ limits: { global: 1000, project: 1000, effective: 2000, termMin: 2, termMax: 30 } }),
+        }),
+    })
+    const 应用 = 挂应用()
+    await 打开(应用, { api, projectId: "proj-1" })
+    await 等加载完()
+    for (const 名 of ["voice-glossary-export", "voice-glossary-import", "voice-glossary-cleanup-open"]) {
+      const 钮 = 按钮(名)
+      expect(钮.closest("[data-component='tooltip-v2-trigger']") === null).toBe(false)
+      expect(钮.getAttribute("title") === null).toBe(true)
+    }
+    输入(文本域("voice-glossary-project-terms"), "循证行动\n未保存新词")
+    const 清理钮 = 按钮("voice-glossary-cleanup-open")
+    await 等到(() => 清理钮.disabled)
+    expect(清理钮.getAttribute("title") === null).toBe(true)
+  })
+
+  test("[FR-009] 弹窗为限高可滚动布局：文本框固定高度并自带垂直滚动条，body 可滚动", async () => {
+    const { api } = 建假API()
+    const 应用 = 挂应用()
+    await 打开(应用, { api, projectId: "proj-1" })
+    await 等加载完()
+    const 根 = document.querySelector<HTMLElement>("[data-component='dialog-v2']")
+    expect(根 === null).toBe(false)
+    expect(根!.hasAttribute("data-fit")).toBe(true)
+    const 容器 = document.querySelector<HTMLElement>("[data-component='dialog-v2'] [data-slot='dialog-container']")
+    expect(容器 === null).toBe(false)
+    expect(容器!.className).toContain("max-h-[calc(100vh-48px)]")
+    const 体 = document.querySelector<HTMLElement>("[data-slot='dialog-body']")
+    expect(体 === null).toBe(false)
+    expect(体!.className).toContain("overflow-y-auto")
+    expect(体!.className).toContain("pb-1")
+    const 框 = 文本域("voice-glossary-project-terms")
+    expect(框.className).toContain("h-52")
+    expect(框.className).toContain("resize-none")
+    expect(框.className).toContain("overflow-y-auto")
+    expect(框.className).toContain("scrollbar-width:auto")
   })
 })

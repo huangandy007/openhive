@@ -570,24 +570,34 @@ describe("032-voice-glossary T005 · 词表合并与快照规则", () => {
     ])
   })
 
-  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表 200 截断时项目词全部优先保留、全局词补足", () => {
-    const 项目词 = Array.from({ length: 150 }, (_, i) => `项目词${i}`)
-    const 全局词 = Array.from({ length: 100 }, (_, i) => `全局词${i}`)
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表 2000 截断时项目词、全局词全部优先保留，请求词补位", () => {
+    const 项目词 = Array.from({ length: 900 }, (_, i) => `项目词${i}`)
+    const 全局词 = Array.from({ length: 1000 }, (_, i) => `全局词${i}`)
+    const 请求词 = Array.from({ length: 200 }, (_, i) => `请求词${i}`)
 
-    const result = 合并运行词表({ project: 项目词, global: 全局词, request: [], env: "" })
+    const result = 合并运行词表({ project: 项目词, global: 全局词, request: 请求词, env: "" })
 
-    expect(result).toHaveLength(200)
-    expect(result.slice(0, 150)).toEqual(项目词)
-    expect(result.slice(150)).toEqual(全局词.slice(0, 50))
-    expect(result).not.toContain("全局词50")
+    expect(result).toHaveLength(2000)
+    expect(result.slice(0, 900)).toEqual(项目词)
+    expect(result.slice(900, 1900)).toEqual(全局词)
+    expect(result.slice(1900)).toEqual(请求词.slice(0, 100))
+    expect(result).not.toContain("请求词100")
   })
 
-  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表项目词已满 200 条时全局词不挤入", () => {
-    const 项目词 = Array.from({ length: 200 }, (_, i) => `项目词${i}`)
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表项目 1000 + 全局 1000 满额时请求/环境词不挤入", () => {
+    const 项目词 = Array.from({ length: 1000 }, (_, i) => `项目词${i}`)
+    const 全局词 = Array.from({ length: 1000 }, (_, i) => `全局词${i}`)
 
-    const result = 合并运行词表({ project: 项目词, global: ["全局词甲", "全局词乙"], env: "环境词丙" })
+    const result = 合并运行词表({
+      project: 项目词,
+      global: 全局词,
+      request: ["请求词甲"],
+      env: "环境词乙",
+    })
 
-    expect(result).toEqual(项目词)
+    expect(result).toEqual([...项目词, ...全局词])
+    expect(result).not.toContain("请求词甲")
+    expect(result).not.toContain("环境词乙")
   })
 
   test("[FR-005][FR-014][FR-017][FR-018][FR-021] 运行词表空数组/缺省请求与环境 ⇒ 空或仅可用层", () => {
@@ -612,7 +622,7 @@ describe("032-voice-glossary T005 · 词表合并与快照规则", () => {
     expect(result).toEqual(旧方式)
   })
 
-  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 快照词表项目优先、去重、≤200，且不读环境变量/请求词表", () => {
+  test("[FR-005][FR-014][FR-017][FR-018][FR-021] 快照词表项目优先、去重、≤2000，且不读环境变量/请求词表", () => {
     expect(合并快照词表({ project: [" 项目甲 ", "共享"], global: ["共享", "全局乙", ""] })).toEqual([
       "项目甲",
       "共享",
@@ -620,14 +630,12 @@ describe("032-voice-glossary T005 · 词表合并与快照规则", () => {
     ])
     expect(合并快照词表({ project: [], global: [] })).toEqual([])
 
-    const 项目词 = Array.from({ length: 150 }, (_, i) => `项目词${i}`)
-    const 全局词 = Array.from({ length: 100 }, (_, i) => `全局词${i}`)
-    const 截断 = 合并快照词表({ project: 项目词, global: 全局词 })
-    expect(截断).toHaveLength(200)
-    expect(截断.slice(0, 150)).toEqual(项目词)
-    expect(截断.slice(150)).toEqual(全局词.slice(0, 50))
-    const 满项目词 = Array.from({ length: 200 }, (_, i) => `满项目词${i}`)
-    expect(合并快照词表({ project: 满项目词, global: 全局词 })).toEqual(满项目词)
+    const 项目词 = Array.from({ length: 1000 }, (_, i) => `项目词${i}`)
+    const 全局词 = Array.from({ length: 1000 }, (_, i) => `全局词${i}`)
+    const 全量 = 合并快照词表({ project: 项目词, global: 全局词 })
+    expect(全量).toHaveLength(2000)
+    expect(全量.slice(0, 1000)).toEqual(项目词)
+    expect(全量.slice(1000)).toEqual(全局词)
 
     const 原环境 = process.env[词表环境变量]
     try {
@@ -641,7 +649,7 @@ describe("032-voice-glossary T005 · 词表合并与快照规则", () => {
 
   test("[FR-005][FR-014][FR-017][FR-018][FR-021] 复用既有 整理专名词表（无第二套规范化实现）", () => {
     expect(校对模块整理专名词表).toBe(整理专名词表)
-    expect(MAX_GLOSSARY_TERMS).toBe(200)
+    expect(MAX_GLOSSARY_TERMS).toBe(2000)
 
     const 项目 = ["项一", "项二"]
     const 全局 = ["全一"]

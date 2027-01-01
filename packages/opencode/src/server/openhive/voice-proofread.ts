@@ -13,6 +13,7 @@ import {
   MAX_GLOSSARY_TERMS,
   从层构造词表读取器,
   合并运行词表,
+  记录词表命中,
   整理专名词表,
   目录,
   词表环境变量,
@@ -578,6 +579,14 @@ function handle(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖
       .在实例内(目录(request), deps.解析模型(providerID, modelID))
       .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
     if (call === undefined) return ok({ text, corrected: false })
+
+    yield* 记录词表命中(deps.读取词表, {
+      request,
+      userId: user.value.id,
+      project: 目录词表.project,
+      global: 目录词表.global,
+      text,
+    })
 
     const 结果 = yield* Effect.promise(() =>
       proofread({

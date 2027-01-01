@@ -384,9 +384,9 @@ describe("语音校对出口：自动使用数据库词表（032 T013）", () =>
     expect(提示词表(提示词[1])).toEqual(["新项目词", "新全局词"])
   })
 
-  test("[032][FR-017] 项目词优先，合并超过 200 条按上限截断（全局补足）", async () => {
-    const 项目词 = Array.from({ length: 199 }, (_, i) => `项目词${String(i).padStart(3, "0")}`)
-    const 全局词 = ["全局补位词", "全局被截词"]
+  test("[032][FR-017] 项目词优先，合并超过 2000 条按上限截断（请求词补位）", async () => {
+    const 项目词 = Array.from({ length: 1000 }, (_, i) => `项目词${String(i).padStart(3, "0")}`)
+    const 全局词 = Array.from({ length: 999 }, (_, i) => `全局词${String(i).padStart(3, "0")}`)
     const { 提示词, 生成 } = 捕获生成()
     const handler = 词表应用({
       生成,
@@ -399,11 +399,10 @@ describe("语音校对出口：自动使用数据库词表（032 T013）", () =>
     })
 
     const 表 = 提示词表(提示词[0])
-    expect(表).toHaveLength(200)
-    expect(表.slice(0, 199)).toEqual(项目词)
-    expect(表[199]).toBe("全局补位词")
-    expect(表).not.toContain("全局被截词")
-    expect(表).not.toContain("请求被截词")
+    expect(表).toHaveLength(2000)
+    expect(表.slice(0, 1000)).toEqual(项目词)
+    expect(表.slice(1000, 1999)).toEqual(全局词)
+    expect(表[1999]).toBe("请求被截词")
     expect(表).not.toContain("环境被截词")
   })
 

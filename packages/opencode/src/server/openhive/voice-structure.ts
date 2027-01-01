@@ -14,6 +14,7 @@ import {
 import {
   从层构造词表读取器,
   合并运行词表,
+  记录词表命中,
   整理专名词表,
   目录,
   词表环境变量,
@@ -1348,6 +1349,14 @@ function handle(request: HttpServerRequest.HttpServerRequest, deps: 出口依赖
       .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
     if (call === undefined) return ok({ status: "failed", text })
 
+    yield* 记录词表命中(deps.读取词表, {
+      request,
+      userId: user.value.id,
+      project: 目录词表.project,
+      global: 目录词表.global,
+      text,
+    })
+
     const 结果 = yield* Effect.promise(() =>
       paragraph({
         text,
@@ -1384,6 +1393,14 @@ function 处理整理(request: HttpServerRequest.HttpServerRequest, deps: 出口
       .在实例内(目录(request), deps.解析模型(请求.providerID, 请求.modelID))
       .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
     if (call === undefined) return ok({ status: "failed", blocks: [] })
+
+    yield* 记录词表命中(deps.读取词表, {
+      request,
+      userId: user.value.id,
+      project: 目录词表.project,
+      global: 目录词表.global,
+      text: 请求.turns.map((轮) => 轮.text).join("\n"),
+    })
 
     const 结果 = yield* Effect.promise(() =>
       record({

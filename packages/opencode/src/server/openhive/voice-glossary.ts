@@ -15,10 +15,15 @@ export * as OpenhiveVoiceGlossary from "./voice-glossary"
 
 import {
   VOICE_GLOSSARY_LIMITS,
+  VOICE_GLOSSARY_UNUSED_DAYS,
   listGlobalVoiceGlossary,
+  listUnusedVoiceGlossary,
   listVoiceGlossary,
   normalizeVoiceGlossaryTerms,
   replaceVoiceGlossaryTerms,
+  restoreVoiceGlossaryTerms,
+  softDeleteVoiceGlossaryTerms,
+  type MutateVoiceGlossaryTermsInput,
 } from "@opencode-ai/auth/voice-glossary"
 import { pgErrorCode } from "@opencode-ai/auth/pg-errors"
 import { nowSeconds } from "@opencode-ai/auth/time"
@@ -40,7 +45,27 @@ export const PATH = {
   projectWrite: `${PREFIX}/glossary/project`,
   /** `GET/PUT /openhive/voice/glossary/global`：全局默认表（T011）。 */
   global: `${PREFIX}/glossary/global`,
+  /** `GET /openhive/voice/glossary/unused?projectId=...&days=90`：90 天未命中项目词条。 */
+  unused: `${PREFIX}/glossary/unused`,
+  /** `GET /openhive/voice/glossary/global/unused?days=90`：90 天未命中全局词条（仅管理员）。 */
+  globalUnused: `${PREFIX}/glossary/global/unused`,
+  /** `POST /openhive/voice/glossary/cleanup`：软删除未命中词条（属主/管理员）。 */
+  cleanup: `${PREFIX}/glossary/cleanup`,
+  /** `POST /openhive/voice/glossary/restore`：恢复软删除词条（属主/管理员）。 */
+  restore: `${PREFIX}/glossary/restore`,
 } as const
+
+/** 未命中清理的允许窗口上限（天）；防止异常大值/非整数参数。 */
+const MAX_UNUSED_DAYS = 3650
+
+function 解析天数(searchParams: URLSearchParams): number | undefined {
+  const raw = searchParams.get("days")
+  if (raw === null || raw === "") return VOICE_GLOSSARY_UNUSED_DAYS
+  if (!/^\d+$/.test(raw)) return undefined
+  const days = Number(raw)
+  if (!Number.isInteger(days) || days < 1 || days > MAX_UNUSED_DAYS) return undefined
+  return days
+}
 
 /** HTTP 契约的 `GlossarySnapshot`（`contracts/glossary-http.md` §2，字段与顺序固定）。 */
 export interface GlossarySnapshot {
@@ -87,6 +112,10 @@ export const routes = HttpRouter.use((router) =>
     yield* router.add("PUT", PATH.projectWrite, (request) => handleProjectWrite(request, deps))
     yield* router.add("GET", PATH.global, () => handleGlobalGlossary(deps))
     yield* router.add("PUT", PATH.global, (request) => handleGlobalWrite(request, deps))
+    yield* router.add("GET", PATH.unused, (request) => handleProjectUnused(request, deps))
+    yield* router.add("GET", PATH.globalUnused, (request) => handleGlobalUnused(request, deps))
+    yield* router.add("POST", PATH.cleanup, (request) => handleGlossaryMutation(request, deps, "cleanup"))
+    yield* router.add("POST", PATH.restore, (request) => handleGlossaryMutation(request, deps, "restore"))
   }),
 )
 
@@ -364,7 +393,7 @@ type 保存全局词表结果 =
  * `PUT /openhive/voice/glossary/global`：整表替换全局默认表（T011）。
  *
  * 次序（`contracts/glossary-http.md` §3.4，`#004-09`）：身份 401 → 读体/形状 400 →
- * `user.isAdmin !== true` 403（**先于**词条规范化）→ T002 normalize（显式 global 上限 100，
+ * `user.isAdmin !== true` 403（**先于**词条规范化）→ T002 normalize（显式 global 上限 300，
  * 400/409）→ `inTransaction` + T003 原子替换（409 约束冲突 / 500 内部错误，失败整事务回滚）
  * → 读最新全局快照。错误与日志不带词条原文/SQL（FR-007）。
  */
@@ -430,6 +459,162 @@ function handleGlobalWrite(request: HttpServerRequest.HttpServerRequest, deps: D
       Effect.sync(() => {
         console.warn("[openhive-voice-glossary] 保存全局词表失败", { operation: "put_global_glossary" })
         return fail(500, "保存专有名词表失败", "internal_error")
+      }),
+    ),
+  )
+}
+
+/** `GET /openhive/voice/glossary/unused`：项目成员可读的 90 天未命中词条列表。 */
+function handleProjectUnused(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const 用户 = yield* 身份
+    if (Option.isNone(用户)) return unauthorized()
+
+    const 参数 = new URL(request.url, "http://localhost").searchParams
+    const projectId = 参数.get("projectId")
+    const days = 解析天数(参数)
+    const 门 = yield* 过门(deps, projectId, { 已知身份: 用户.value })
+    if (HttpServerResponse.isHttpServerResponse(门)) return 门
+    if (days === undefined) return fail(400, "days 必须是 1–3650 的整数", "bad_request")
+
+    const pid = projectId!
+    const terms = yield* Effect.promise(() =>
+      listUnusedVoiceGlossary(deps.pg(), {
+        scope: "project",
+        projectId: pid,
+        days,
+        now: nowSeconds(),
+      }),
+    )
+    return ok({ projectId: pid, days, terms })
+  }).pipe(
+    Effect.catchCause(() =>
+      Effect.sync(() => {
+        console.warn("[openhive-voice-glossary] 读取项目未命中词表失败", { operation: "get_project_unused" })
+        return fail(500, "读取专有名词表失败", "internal_error")
+      }),
+    ),
+  )
+}
+
+/** `GET /openhive/voice/glossary/global/unused`：仅系统管理员可读的 90 天未命中全局词条。 */
+function handleGlobalUnused(request: HttpServerRequest.HttpServerRequest, deps: Deps) {
+  return Effect.gen(function* () {
+    const 用户 = yield* 身份
+    if (Option.isNone(用户)) return unauthorized()
+    if (!用户.value.isAdmin) return fail(403, "只有系统管理员能维护全局专有名词表", "forbidden")
+
+    const 参数 = new URL(request.url, "http://localhost").searchParams
+    const days = 解析天数(参数)
+    if (days === undefined) return fail(400, "days 必须是 1–3650 的整数", "bad_request")
+
+    const terms = yield* Effect.promise(() =>
+      listUnusedVoiceGlossary(deps.pg(), { scope: "global", days, now: nowSeconds() }),
+    )
+    return ok({ days, terms })
+  }).pipe(
+    Effect.catchCause(() =>
+      Effect.sync(() => {
+        console.warn("[openhive-voice-glossary] 读取全局未命中词表失败", { operation: "get_global_unused" })
+        return fail(500, "读取专有名词表失败", "internal_error")
+      }),
+    ),
+  )
+}
+
+type 词表变更动作 = "cleanup" | "restore"
+
+type 词表变更结果 =
+  | { readonly ok: true; readonly scope: "global" | "project"; readonly terms: string[] }
+  | { readonly ok: false; readonly sqlState: string | undefined }
+
+/**
+ * `POST /openhive/voice/glossary/cleanup | restore`：软删除/恢复未命中词条。
+ *
+ * 次序：身份 401 → 读体与形状 400 → 权限门（项目属主 / 系统管理员）403 → 词条规范化 400/409
+ * → `inTransaction` 内软删除/恢复（`time_deleted` 标记，可恢复）→ 返回 `{scope, cleaned|restored}`。
+ * 错误与日志不带词条原文。
+ */
+function handleGlossaryMutation(
+  request: HttpServerRequest.HttpServerRequest,
+  deps: Deps,
+  action: 词表变更动作,
+) {
+  return Effect.gen(function* () {
+    const 用户 = yield* 身份
+    if (Option.isNone(用户)) return unauthorized()
+
+    const body = yield* 读体(request)
+    if (body === undefined) return fail(400, "请求体不是 JSON 对象", "bad_request")
+    const scope = body["scope"]
+    if (scope !== "global" && scope !== "project") return fail(400, "scope 必须是 global 或 project", "bad_request")
+    const rawProjectId = body["projectId"]
+    let projectId: string | null = null
+    if (scope === "project") {
+      if (typeof rawProjectId !== "string" || rawProjectId.trim() === "") {
+        return fail(400, "projectId 必填", "bad_request")
+      }
+      projectId = rawProjectId
+    } else if (rawProjectId !== undefined && rawProjectId !== null) {
+      return fail(400, "全局词表不能携带 projectId", "bad_request")
+    }
+    const rawTerms = body["terms"]
+    if (!Array.isArray(rawTerms) || !rawTerms.every((项: unknown) => typeof 项 === "string")) {
+      return fail(400, "terms 必须是字符串数组", "bad_request")
+    }
+
+    if (scope === "project") {
+      const 门 = yield* 过门(deps, projectId ?? "", {
+        已知身份: 用户.value,
+        要属主: true,
+        属主拒绝文案: "只有项目属主能维护专有名词表",
+      })
+      if (HttpServerResponse.isHttpServerResponse(门)) return 门
+    } else if (!用户.value.isAdmin) {
+      return fail(403, "只有系统管理员能维护全局专有名词表", "forbidden")
+    }
+
+    const limit = scope === "global" ? VOICE_GLOSSARY_LIMITS.global : VOICE_GLOSSARY_LIMITS.project
+    const 规范化 = normalizeVoiceGlossaryTerms(rawTerms, limit)
+    if (!规范化.ok) {
+      return 词条校验失败响应(
+        规范化,
+        scope === "global" ? `全局专有名词表最多 ${limit} 条` : `项目专有名词表最多 ${limit} 条`,
+      )
+    }
+
+    const 结果 = yield* Effect.promise(async (): Promise<词表变更结果> => {
+      try {
+        const terms = await inTransaction(deps.pg(), (tx) => {
+          const input: MutateVoiceGlossaryTermsInput = {
+            scope,
+            ...(scope === "project" ? { projectId } : {}),
+            terms: 规范化.terms,
+            now: nowSeconds(),
+          }
+          return action === "cleanup" ? softDeleteVoiceGlossaryTerms(tx, input) : restoreVoiceGlossaryTerms(tx, input)
+        })
+        return { ok: true, scope, terms }
+      } catch (错误) {
+        return { ok: false, sqlState: pgErrorCode(错误) }
+      }
+    })
+
+    if (!结果.ok) {
+      console.warn("[openhive-voice-glossary] 词表清理/恢复失败", {
+        operation: action === "cleanup" ? "cleanup_glossary" : "restore_glossary",
+        scope,
+        sqlState: 结果.sqlState,
+      })
+      return fail(500, action === "cleanup" ? "清理专有名词表失败" : "恢复专有名词表失败", "internal_error")
+    }
+
+    return ok(action === "cleanup" ? { scope: 结果.scope, cleaned: 结果.terms } : { scope: 结果.scope, restored: 结果.terms })
+  }).pipe(
+    Effect.catchCause(() =>
+      Effect.sync(() => {
+        console.warn("[openhive-voice-glossary] 词表清理/恢复失败", { operation: action })
+        return fail(500, action === "cleanup" ? "清理专有名词表失败" : "恢复专有名词表失败", "internal_error")
       }),
     ),
   )

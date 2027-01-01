@@ -43,9 +43,11 @@ import type { ProjectMemberTarget } from "@opencode-ai/auth/project-member"
 import {
   listGlobalVoiceGlossary,
   listVoiceGlossary,
+  recordVoiceGlossaryMatches,
   VOICE_GLOSSARY_LIMITS,
   type VoiceGlossaryTarget,
 } from "@opencode-ai/auth/voice-glossary"
+import { nowSeconds } from "@opencode-ai/auth/time"
 import { Database } from "@opencode-ai/core/database/database"
 import { Effect, Exit, Option } from "effect"
 import type { HttpServerRequest } from "effect/unstable/http"
@@ -93,12 +95,26 @@ export interface 词表读取依赖 {
 /** 自动词表读取的总时限：实例引导 + 成员判定 + 两次 DB 读（并行）都必须在此内完成。 */
 export const 默认解析超时毫秒 = 2500
 
+/** 命中记录输入：把本次请求正文里实际出现的词条累加到命中统计（仅数据库词表）。 */
+export interface 词表命中输入 {
+  readonly request: HttpServerRequest.HttpServerRequest
+  readonly userId: string
+  readonly project: readonly string[]
+  readonly global: readonly string[]
+  readonly text: string
+}
+
 /** 路由/校对/结构构造期拿到的读取器：请求期在请求 fiber 里 `yield* read(request, userId)`。 */
 export interface 词表读取器 {
   readonly read: (
     request: HttpServerRequest.HttpServerRequest,
     userId: string,
   ) => Effect.Effect<词表读取结果>
+  /**
+   * 可选：记录本次请求命中的数据库词条（90 天未命中清理依据）。
+   * 内部 fail-open（错误/超时都不影响主流程）；测试注入的假读取器可省略。
+   */
+  readonly 记录命中?: (input: 词表命中输入) => Effect.Effect<void>
 }
 
 function 空词表(): 词表读取结果 {
@@ -131,26 +147,35 @@ export function 目录(request: HttpServerRequest.HttpServerRequest): string {
  *
  * **必须在请求 fiber 里 `yield*`**（`database` 的每用户路由依赖请求上下文的 `User`，见文件头）。
  */
+function 解析目录项目ID(
+  directory: string,
+  store: Option.Option<InstanceStore.Interface>,
+): Effect.Effect<string | undefined> {
+  if (Option.isNone(store)) return Effect.succeed(undefined)
+  return store.value
+    .provide(
+      { directory },
+      Effect.gen(function* () {
+        const 实例 = yield* InstanceRef
+        return 实例?.project?.id
+      }),
+    )
+    .pipe(
+      Effect.catchCause(() => Effect.succeed(undefined)),
+      Effect.map((项目结果) =>
+        typeof 项目结果 === "string" && 项目结果 !== "" ? String(项目结果) : undefined,
+      ),
+    )
+}
+
 export function 解析项目词表(
   directory: string,
   userId: string,
   deps: 词表读取依赖,
 ): Effect.Effect<词表读取结果> {
   return Effect.gen(function* () {
-    const store = deps.store
-    if (Option.isNone(store)) return 空词表()
-
-    const 项目结果 = yield* store.value
-      .provide(
-        { directory },
-        Effect.gen(function* () {
-          const 实例 = yield* InstanceRef
-          return 实例?.project?.id
-        }),
-      )
-      .pipe(Effect.catchCause(() => Effect.succeed(undefined)))
-    if (typeof 项目结果 !== "string" || 项目结果 === "") return 空词表()
-    const projectId = String(项目结果)
+    const projectId = yield* 解析目录项目ID(directory, deps.store)
+    if (projectId === undefined) return 空词表()
 
     const 判角色 = deps.判角色 ?? 成员角色
     const 角色退出 = yield* Effect.exit(
@@ -199,9 +224,53 @@ export function 解析项目词表(
  * 测试可直接注入假 `store`/`pg`/`database`/`判角色`，不触网、不强行加载实例。
  */
 export function 建词表读取依赖(deps: 词表读取依赖): 词表读取器 {
+  const 记录命中 = (input: 词表命中输入): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      if (input.text === "") return
+      const 命中项目 = input.project.filter((词) => input.text.includes(词))
+      const 命中全局 = input.global.filter((词) => input.text.includes(词))
+      if (命中项目.length === 0 && 命中全局.length === 0) return
+      const now = nowSeconds()
+      const 任务: Array<PromiseLike<unknown>> = []
+      if (命中全局.length > 0) {
+        任务.push(recordVoiceGlossaryMatches(deps.pg(), { scope: "global", terms: 命中全局, now }))
+      }
+      if (命中项目.length > 0) {
+        const projectId = yield* 解析目录项目ID(目录(input.request), deps.store)
+        if (projectId !== undefined) {
+          任务.push(
+            recordVoiceGlossaryMatches(deps.pg(), {
+              scope: "project",
+              projectId,
+              terms: 命中项目,
+              now,
+            }),
+          )
+        }
+      }
+      if (任务.length === 0) return
+      yield* Effect.tryPromise({
+        try: () => Promise.all(任务),
+        catch: () => "voice_glossary_match_record_failed" as const,
+      }).pipe(Effect.catchCause(() => Effect.void))
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: deps.超时毫秒 ?? 默认解析超时毫秒,
+        orElse: () => Effect.void,
+      }),
+      Effect.catchCause(() => Effect.void),
+    )
   return {
     read: (request, userId) => 解析项目词表(目录(request), userId, deps),
+    记录命中,
   }
+}
+
+/** 调用读取器的可选命中记录方法；缺失或失败都不影响主流程（fail-open）。 */
+export function 记录词表命中(reader: 词表读取器, input: 词表命中输入): Effect.Effect<void> {
+  const 记录 = reader.记录命中
+  if (记录 === undefined) return Effect.void
+  return 记录(input).pipe(Effect.catchCause(() => Effect.void))
 }
 
 /** DB/实例层缺失时的兜底读取器：空数据库词表，保持旧请求/环境词表兼容（FR-019/FR-021）。 */

@@ -25,6 +25,10 @@ export const PATH = {
   project: "/openhive/voice/glossary",
   projectWrite: "/openhive/voice/glossary/project",
   global: "/openhive/voice/glossary/global",
+  unused: "/openhive/voice/glossary/unused",
+  globalUnused: "/openhive/voice/glossary/global/unused",
+  cleanup: "/openhive/voice/glossary/cleanup",
+  restore: "/openhive/voice/glossary/restore",
 } as const
 
 export const TIMEOUT_MS = 15_000
@@ -71,6 +75,40 @@ export interface GlobalGlossarySnapshot {
   canManageGlobal: boolean
 }
 
+export interface GlossaryUsageTerm {
+  term: string
+  matchCount: number
+  lastMatchedAt: number | null
+  timeCreated: number
+}
+
+export interface ProjectUnusedGlossarySnapshot {
+  projectId: string
+  days: number
+  terms: GlossaryUsageTerm[]
+}
+
+export interface GlobalUnusedGlossarySnapshot {
+  days: number
+  terms: GlossaryUsageTerm[]
+}
+
+export interface GlossaryMutationInput {
+  scope: "project" | "global"
+  projectId?: string
+  terms: readonly string[]
+}
+
+export interface GlossaryCleanupResult {
+  scope: "project" | "global"
+  cleaned: string[]
+}
+
+export interface GlossaryRestoreResult {
+  scope: "project" | "global"
+  restored: string[]
+}
+
 export type GlossaryResult<T> =
   | { readonly kind: "ok"; readonly value: T }
   | { readonly kind: "failed"; readonly status?: number; readonly error?: string; readonly code?: string }
@@ -80,6 +118,10 @@ export interface GlossaryApi {
   saveProject(projectId: string, terms: readonly string[]): Promise<GlossaryResult<GlossarySnapshot>>
   global(): Promise<GlossaryResult<GlobalGlossarySnapshot>>
   saveGlobal(terms: readonly string[]): Promise<GlossaryResult<GlobalGlossarySnapshot>>
+  unusedProject(projectId: string, days?: number): Promise<GlossaryResult<ProjectUnusedGlossarySnapshot>>
+  unusedGlobal(days?: number): Promise<GlossaryResult<GlobalUnusedGlossarySnapshot>>
+  cleanup(input: GlossaryMutationInput): Promise<GlossaryResult<GlossaryCleanupResult>>
+  restore(input: GlossaryMutationInput): Promise<GlossaryResult<GlossaryRestoreResult>>
 }
 
 type 失败 = { readonly kind: "failed"; readonly status?: number; readonly error?: string; readonly code?: string }
@@ -203,6 +245,70 @@ function 解析全局快照(value: unknown): GlobalGlossarySnapshot | undefined 
   }
 }
 
+const 用法项键 = ["term", "matchCount", "lastMatchedAt", "timeCreated"] as const
+const 项目未用键 = ["projectId", "days", "terms"] as const
+const 全局未用键 = ["days", "terms"] as const
+const 清理结果键 = ["scope", "cleaned"] as const
+const 恢复结果键 = ["scope", "restored"] as const
+
+function 解析用法项(value: unknown): GlossaryUsageTerm | undefined {
+  if (!isRecord(value) || !只含约定键(value, 用法项键)) return undefined
+  const term = value["term"]
+  const matchCount = value["matchCount"]
+  const lastMatchedAt = value["lastMatchedAt"]
+  const timeCreated = value["timeCreated"]
+  if (typeof term !== "string") return undefined
+  if (!isNumber(matchCount) || !isNumber(timeCreated)) return undefined
+  if (lastMatchedAt !== null && !isNumber(lastMatchedAt)) return undefined
+  return { term, matchCount, lastMatchedAt, timeCreated }
+}
+
+function 解析用法项数组(value: unknown): GlossaryUsageTerm[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const terms: GlossaryUsageTerm[] = []
+  for (const item of value) {
+    const parsed = 解析用法项(item)
+    if (parsed === undefined) return undefined
+    terms.push(parsed)
+  }
+  return terms
+}
+
+function 解析项目未用(value: unknown): ProjectUnusedGlossarySnapshot | undefined {
+  if (!isRecord(value) || !只含约定键(value, 项目未用键)) return undefined
+  const projectId = value["projectId"]
+  const days = value["days"]
+  const terms = 解析用法项数组(value["terms"])
+  if (typeof projectId !== "string" || !isNumber(days) || terms === undefined) return undefined
+  return { projectId, days, terms }
+}
+
+function 解析全局未用(value: unknown): GlobalUnusedGlossarySnapshot | undefined {
+  if (!isRecord(value) || !只含约定键(value, 全局未用键)) return undefined
+  const days = value["days"]
+  const terms = 解析用法项数组(value["terms"])
+  if (!isNumber(days) || terms === undefined) return undefined
+  return { days, terms }
+}
+
+function 解析清理结果(value: unknown): GlossaryCleanupResult | undefined {
+  if (!isRecord(value) || !只含约定键(value, 清理结果键)) return undefined
+  const scope = value["scope"]
+  const terms = value["cleaned"]
+  if (scope !== "project" && scope !== "global") return undefined
+  if (!isStringArray(terms)) return undefined
+  return { scope, cleaned: [...terms] }
+}
+
+function 解析恢复结果(value: unknown): GlossaryRestoreResult | undefined {
+  if (!isRecord(value) || !只含约定键(value, 恢复结果键)) return undefined
+  const scope = value["scope"]
+  const terms = value["restored"]
+  if (scope !== "project" && scope !== "global") return undefined
+  if (!isStringArray(terms)) return undefined
+  return { scope, restored: [...terms] }
+}
+
 /** 只取服务端安全文案 `error` / `code`；响应原始正文与词条原文一律不进失败结果。 */
 function 解析错误(status: number, body: unknown): 失败 {
   const 结果: { kind: "failed"; status: number; error?: string; code?: string } = { kind: "failed", status }
@@ -281,7 +387,7 @@ async function 取快照<T>(
   return { kind: "ok", value }
 }
 
-const jsonInit = (method: "PUT", body: Record<string, unknown>): RequestInit => ({
+const jsonInit = (method: "PUT" | "POST", body: Record<string, unknown>): RequestInit => ({
   method,
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify(body),
@@ -314,6 +420,34 @@ export function createGlossaryApi(
 
     saveGlobal(terms) {
       return 取快照(send, PATH.global, jsonInit("PUT", { terms: [...terms] }), timeoutMs, 解析全局快照)
+    },
+
+    unusedProject(projectId, days) {
+      const query = `projectId=${encodeURIComponent(projectId)}${days === undefined ? "" : `&days=${days}`}`
+      return 取快照(send, `${PATH.unused}?${query}`, { method: "GET" }, timeoutMs, 解析项目未用)
+    },
+
+    unusedGlobal(days) {
+      const url = days === undefined ? PATH.globalUnused : `${PATH.globalUnused}?days=${days}`
+      return 取快照(send, url, { method: "GET" }, timeoutMs, 解析全局未用)
+    },
+
+    cleanup(input) {
+      const body: Record<string, unknown> = {
+        scope: input.scope,
+        ...(input.scope === "project" && input.projectId !== undefined ? { projectId: input.projectId } : {}),
+        terms: [...input.terms],
+      }
+      return 取快照(send, PATH.cleanup, jsonInit("POST", body), timeoutMs, 解析清理结果)
+    },
+
+    restore(input) {
+      const body: Record<string, unknown> = {
+        scope: input.scope,
+        ...(input.scope === "project" && input.projectId !== undefined ? { projectId: input.projectId } : {}),
+        terms: [...input.terms],
+      }
+      return 取快照(send, PATH.restore, jsonInit("POST", body), timeoutMs, 解析恢复结果)
     },
   }
 }

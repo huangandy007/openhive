@@ -54,7 +54,7 @@ const 全局词乙 = "全局词乙"
 const 甲项目词 = "甲项目词"
 const 乙项目词 = "乙项目词"
 
-const 上限 = { global: 100, project: 200, effective: 200, termMin: 2, termMax: 30 } as const
+const 上限 = { global: 1000, project: 1000, effective: 2000, termMin: 2, termMax: 30 } as const
 
 /** 客户端契约：字面量路径，不 import 生产常量（`#003-05`）。 */
 const 词表URL = (projectId: string) => `/openhive/voice/glossary?projectId=${encodeURIComponent(projectId)}`
@@ -197,7 +197,7 @@ interface GlobalGlossarySnapshot {
   canManageGlobal: boolean
 }
 
-const 全局上限 = { global: 100, termMin: 2, termMax: 30 } as const
+const 全局上限 = { global: 1000, termMin: 2, termMax: 30 } as const
 
 const 甲项目有序 = ["aaa", "bbb", 全局词乙, 甲项目词]
 const 全局有序 = [全局词甲, 全局词乙]
@@ -696,30 +696,30 @@ describe("[FR-004][FR-006][FR-007][FR-010][FR-011][FR-012][FR-016] 032 T007 项�
     }),
   )
 
-  it("[FR-004][FR-011][FR-016] 超过 200 条 ⇒ 409 too_many_terms 整次拒绝，原词表不变", () =>
+  it("[FR-004][FR-011][FR-016] 超过 1000 条 ⇒ 409 too_many_terms 整次拒绝，原词表不变", () =>
     Effect.gen(function* () {
       yield* 清空词表(项目写)
       const 基线 = yield* 发保存(属主, { projectId: 项目写, terms: ["基线词一"] })
       expect(基线.status).toBe(200)
 
-      const 超限 = yield* 发保存(属主, { projectId: 项目写, terms: 造超限词条(201) })
+      const 超限 = yield* 发保存(属主, { projectId: 项目写, terms: 造超限词条(1001) })
       expect(超限.status).toBe(409)
       expect(超限.headers.get("content-type") ?? "").toContain("application/json")
       const 超限体 = yield* 读回<{ error: string; code: string }>(超限)
-      expect(超限体).toEqual({ error: "项目专有名词表最多 200 条", code: "too_many_terms" })
+      expect(超限体).toEqual({ error: "项目专有名词表最多 1000 条", code: "too_many_terms" })
       const 超限文本 = JSON.stringify(超限体)
       expect(超限文本).not.toContain("词条000")
       expect(超限文本).not.toContain("基线词")
       expect((yield* 读快照(属主, 项目写)).project).toEqual(["基线词一"])
 
-      // 边界对照：恰好 200 条可保存（上限不是 off-by-one）。
-      const 两项百 = yield* 发保存(属主, { projectId: 项目写, terms: 造超限词条(200) })
-      expect(两项百.status).toBe(200)
-      const 体 = yield* 读回<GlossarySnapshot>(两项百)
-      expect(体.project).toHaveLength(200)
-      expect(new Set(体.project).size).toBe(200)
-      expect(体.counts).toEqual({ project: 200, global: 2, effective: 200 })
-      expect(体.effective).toEqual(体.project)
+      // 边界对照：恰好 1000 条可保存（上限不是 off-by-one）。
+      const 一千 = yield* 发保存(属主, { projectId: 项目写, terms: 造超限词条(1000) })
+      expect(一千.status).toBe(200)
+      const 体 = yield* 读回<GlossarySnapshot>(一千)
+      expect(体.project).toHaveLength(1000)
+      expect(new Set(体.project).size).toBe(1000)
+      expect(体.counts).toEqual({ project: 1000, global: 2, effective: 1002 })
+      expect(体.effective).toEqual([...体.project, ...全局有序])
     }),
   )
 
@@ -767,7 +767,7 @@ describe("[FR-004][FR-006][FR-007][FR-010][FR-011][FR-012][FR-016] 032 T007 项�
       expect(非成员非法.status).toBe(403)
       expect((yield* 读回<{ code: string }>(非成员非法)).code).toBe("forbidden")
 
-      const 管理员超限 = yield* 发保存(管理员, { projectId: 项目写, terms: 造超限词条(201) })
+      const 管理员超限 = yield* 发保存(管理员, { projectId: 项目写, terms: 造超限词条(1001) })
       expect(管理员超限.status).toBe(403)
       const 管理员体 = yield* 读回<{ error: string; code: string }>(管理员超限)
       expect(管理员体).toEqual({ error: "只有项目属主能维护专有名词表", code: "forbidden" })
@@ -1033,7 +1033,7 @@ describe("[FR-004][FR-006][FR-007][FR-010][FR-011][FR-012][FR-016] 032 T007 项�
         const 非法文本 = JSON.stringify(yield* 读回<{ error: string; code: string }>(非法))
         expect(非法文本).not.toContain("日志探测")
 
-        const 超限词 = Array.from({ length: 201 }, (_, index) => `日志超限词${String(index).padStart(3, "0")}`)
+        const 超限词 = Array.from({ length: 1001 }, (_, index) => `日志超限词${String(index).padStart(3, "0")}`)
         const 超限 = yield* 发保存(属主, { projectId: 项目写, terms: 超限词 })
         expect(超限.status).toBe(409)
         const 超限文本 = JSON.stringify(yield* 读回<{ error: string; code: string }>(超限))
@@ -1240,32 +1240,32 @@ describe("[FR-006][FR-008][FR-014][FR-015][FR-016][FR-021] 032 T011 全局词表
     }).pipe(Effect.ensuring(重置全局种子())),
   )
 
-  it("[FR-008][FR-016] 全局 100 条边界可保存；101 条 ⇒ 409 too_many_terms 原子拒绝", () =>
+  it("[FR-008][FR-016] 全局 1000 条边界可保存；1001 条 ⇒ 409 too_many_terms 原子拒绝", () =>
     Effect.gen(function* () {
       yield* 清空全局表()
       const 基线 = yield* 发全局保存(管理员, { terms: ["基线全局词一", "基线全局词二"] })
       expect(基线.status).toBe(200)
       expect((yield* 读回<GlobalGlossarySnapshot>(基线)).global).toEqual(["基线全局词一", "基线全局词二"])
 
-      const 超限 = yield* 发全局保存(管理员, { terms: 造超限词条(101) })
+      const 超限 = yield* 发全局保存(管理员, { terms: 造超限词条(1001) })
       expect(超限.status).toBe(409)
       expect(超限.headers.get("content-type") ?? "").toContain("application/json")
       const 超限体 = yield* 读回<{ error: string; code: string }>(超限)
-      expect(超限体).toEqual({ error: "全局专有名词表最多 100 条", code: "too_many_terms" })
+      expect(超限体).toEqual({ error: "全局专有名词表最多 1000 条", code: "too_many_terms" })
       const 超限文本 = JSON.stringify(超限体)
       expect(超限文本).not.toContain("词条000")
       expect(超限文本).not.toContain("基线全局词")
       expect((yield* 读全局快照(管理员)).global).toEqual(["基线全局词一", "基线全局词二"])
 
-      const 一百 = 造超限词条(100)
-      const 边界 = yield* 发全局保存(管理员, { terms: 一百 })
+      const 一千 = 造超限词条(1000)
+      const 边界 = yield* 发全局保存(管理员, { terms: 一千 })
       expect(边界.status).toBe(200)
       const 边界体 = yield* 读回<GlobalGlossarySnapshot>(边界)
-      expect(边界体.global).toHaveLength(100)
-      expect(new Set(边界体.global).size).toBe(100)
-      expect(边界体.global).toEqual(一百)
-      expect(边界体.counts).toEqual({ global: 100 })
-      expect((yield* 读全局快照(管理员)).global).toEqual(一百)
+      expect(边界体.global).toHaveLength(1000)
+      expect(new Set(边界体.global).size).toBe(1000)
+      expect(边界体.global).toEqual(一千)
+      expect(边界体.counts).toEqual({ global: 1000 })
+      expect((yield* 读全局快照(管理员)).global).toEqual(一千)
     }).pipe(Effect.ensuring(重置全局种子())),
   )
 
@@ -1421,7 +1421,7 @@ describe("[FR-006][FR-008][FR-014][FR-015][FR-016][FR-021] 032 T011 全局词表
         expect(JSON.stringify(yield* 读回<{ error: string; code: string }>(非法))).not.toContain("日志全局")
 
         const 超限词 = Array.from(
-          { length: 101 },
+          { length: 1001 },
           (_, index) => `日志全局超限词${String(index).padStart(3, "0")}`,
         )
         const 超限 = yield* 发全局保存(管理员, { terms: 超限词 })
@@ -1622,5 +1622,257 @@ describe("[FR-006][FR-008][FR-014][FR-015][FR-016][FR-021] 032 T011 全局词表
         else process.env.OPENHIVE_VOICE_GLOSSARY = 原env
       }
     }).pipe(Effect.ensuring(重置全局种子())),
+  )
+})
+
+const 未用URL = (projectId: string, days?: number | string) =>
+  `/openhive/voice/glossary/unused?projectId=${encodeURIComponent(projectId)}${days === undefined ? "" : `&days=${days}`}`
+const 全局未用URL = (days?: number) => `/openhive/voice/glossary/global/unused${days === undefined ? "" : `?days=${days}`}`
+const 清理URL = "/openhive/voice/glossary/cleanup"
+const 恢复URL = "/openhive/voice/glossary/restore"
+
+function 发维护请求(
+  subject: TokenSubject | null,
+  url: string,
+  method: string,
+  body?: unknown,
+  options: { readonly 关门?: boolean } = {},
+) {
+  return Effect.gen(function* () {
+    const headers = new Headers()
+    if (subject) headers.set("Cookie", `${UserIdentity.COOKIE_NAME}=${yield* token(subject)}`)
+    if (body !== undefined) headers.set("content-type", "application/json")
+    const app = options.关门 === true ? 无门App : openApp
+    return yield* app(url, {
+      method,
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+  })
+}
+
+/** 90 天未命中清理测试夹具：在项目写写入若干带创建/命中时间的词条。 */
+const 种未命中夹具 = (now: number) =>
+  Effect.promise(() =>
+    pg!.db.execute(sql`
+      insert into auth.voice_glossary
+        (id, scope, project_id, term, created_by, time_created, time_updated, match_count, last_matched_at)
+      values
+        ('gl-maint-u1', 'project', ${项目写}, '旧未命中词', null, ${now - 91 * 86400}, ${now - 91 * 86400}, 0, null),
+        ('gl-maint-u2', 'project', ${项目写}, '新词未满期', null, ${now - 3 * 86400}, ${now - 3 * 86400}, 0, null),
+        ('gl-maint-u3', 'project', ${项目写}, '旧近期命中词', null, ${now - 200 * 86400}, ${now - 200 * 86400}, 2, ${now - 86400})
+    `),
+  )
+
+describe("[FR-006][FR-015][FR-016] 032 扩展 · 90 天未命中查询、软删除清理与恢复", () => {
+  it("[FR-006][FR-015] 项目未命中查询：成员/属主可读、非成员 403、未登录 401；90 天窗口与 days 校验", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const now = Math.floor(Date.now() / 1000)
+      yield* 种未命中夹具(now)
+
+      const 属主响应 = yield* 发维护请求(属主, 未用URL(项目写), "GET")
+      expect(属主响应.status).toBe(200)
+      const 属主体 = yield* 读回<{
+        projectId: string
+        days: number
+        terms: Array<{ term: string; matchCount: number; lastMatchedAt: number | null; timeCreated: number }>
+      }>(属主响应)
+      expect(属主体.projectId).toBe(项目写)
+      expect(属主体.days).toBe(90)
+      expect(属主体.terms.map((项) => 项.term)).toEqual(["旧未命中词"])
+      expect(属主体.terms[0]).toEqual({
+        term: "旧未命中词",
+        matchCount: 0,
+        lastMatchedAt: null,
+        timeCreated: now - 91 * 86400,
+      })
+
+      // 普通成员可读；自定义窗口与 days 非法输入。
+      const 成员响应 = yield* 发维护请求(成员, 未用URL(项目写, 2), "GET")
+      expect(成员响应.status).toBe(200)
+      const 成员体 = yield* 读回<{ days: number; terms: Array<{ term: string }> }>(成员响应)
+      expect(成员体.days).toBe(2)
+      expect(成员体.terms.map((项) => 项.term)).toEqual(["旧未命中词", "新词未满期"])
+
+      for (const bad of [0, -1, 1.5, 9999, "abc"]) {
+        const 响应 = yield* 发维护请求(属主, 未用URL(项目写, bad), "GET")
+        expect(响应.status).toBe(400)
+        expect((yield* 读回<{ code: string }>(响应)).code).toBe("bad_request")
+      }
+
+      const 非成员响应 = yield* 发维护请求(非成员, 未用URL(项目写), "GET")
+      expect(非成员响应.status).toBe(403)
+      const 非成员文本 = JSON.stringify(yield* 读回<{ error: string; code: string }>(非成员响应))
+      expect(非成员文本).not.toContain("旧未命中词")
+
+      const 未登录 = yield* 发维护请求(null, 未用URL(项目写), "GET", undefined, { 关门: true })
+      expect(未登录.status).toBe(401)
+      expect(yield* 读回<{ error: string; code: string }>(未登录)).toEqual({
+        error: "unauthorized",
+        code: "unauthorized",
+      })
+
+      const 缺参 = yield* 发维护请求(属主, "/openhive/voice/glossary/unused", "GET")
+      expect(缺参.status).toBe(400)
+    }),
+    20_000,
+  )
+
+  it("[FR-006][FR-015] 全局未命中查询：仅系统管理员可读（非管理员 403、未登录 401）", () =>
+    Effect.gen(function* () {
+      yield* 清空全局表()
+      const now = Math.floor(Date.now() / 1000)
+      yield* Effect.promise(() =>
+        pg!.db.execute(sql`
+          insert into auth.voice_glossary
+            (id, scope, project_id, term, created_by, time_created, time_updated, match_count, last_matched_at)
+          values
+            ('gl-maint-gu', 'global', null, '全局旧词', null, ${now - 120 * 86400}, ${now - 120 * 86400}, 0, null)
+        `),
+      )
+
+      const 管理员响应 = yield* 发维护请求(管理员, 全局未用URL(), "GET")
+      expect(管理员响应.status).toBe(200)
+      const 体 = yield* 读回<{ days: number; terms: Array<{ term: string }> }>(管理员响应)
+      expect(体.days).toBe(90)
+      expect(体.terms.map((项) => 项.term)).toEqual(["全局旧词"])
+
+      const 属主响应 = yield* 发维护请求(属主, 全局未用URL(), "GET")
+      expect(属主响应.status).toBe(403)
+      expect((yield* 读回<{ code: string }>(属主响应)).code).toBe("forbidden")
+
+      const 未登录 = yield* 发维护请求(null, 全局未用URL(), "GET", undefined, { 关门: true })
+      expect(未登录.status).toBe(401)
+    }).pipe(Effect.ensuring(重置全局种子())),
+    20_000,
+  )
+
+  it("[FR-006][FR-011][FR-016] 清理与恢复：仅属主可写、成员/管理员非属主 403；软删除后快照隐藏、可恢复", () =>
+    Effect.gen(function* () {
+      yield* 清空词表(项目写)
+      const now = Math.floor(Date.now() / 1000)
+      yield* 种未命中夹具(now)
+
+      // 权限：成员、非成员、平台管理员非属主都不能清理/恢复。
+      for (const [主体, error] of [
+        [成员, "只有项目属主能维护专有名词表"],
+        [管理员, "只有项目属主能维护专有名词表"],
+        [非成员, "不是该项目成员"],
+      ] as const) {
+        const 拒绝清理 = yield* 发维护请求(主体, 清理URL, "POST", {
+          scope: "project",
+          projectId: 项目写,
+          terms: ["旧未命中词"],
+        })
+        expect(拒绝清理.status).toBe(403)
+        expect((yield* 读回<{ error: string; code: string }>(拒绝清理)).error).toBe(error)
+      }
+
+      // 属主清理：软删除成功，快照/未命中列表都不再包含该词，但库里保留软删除行。
+      const 清理 = yield* 发维护请求(属主, 清理URL, "POST", {
+        scope: "project",
+        projectId: 项目写,
+        terms: ["旧未命中词", "不存在词"],
+      })
+      expect(清理.status).toBe(200)
+      expect(yield* 读回<{ scope: string; cleaned: string[] }>(清理)).toEqual({
+        scope: "project",
+        cleaned: ["旧未命中词"],
+      })
+      const 清理后快照 = yield* 读快照(属主, 项目写)
+      expect(清理后快照.project).not.toContain("旧未命中词")
+      const 清理后未用 = yield* 发维护请求(属主, 未用URL(项目写), "GET")
+      expect((yield* 读回<{ terms: Array<{ term: string }> }>(清理后未用)).terms.map((项) => 项.term)).toEqual([])
+      const 软删行 = rowsOf(
+        yield* Effect.promise(() =>
+          pg!.db.execute(sql`select term, time_deleted from auth.voice_glossary where scope = 'project' and project_id = ${项目写} and term = '旧未命中词'`),
+        ),
+      )
+      expect(软删行).toHaveLength(1)
+      expect(Number(软删行[0]?.time_deleted ?? 0)).toBeGreaterThan(0)
+
+      // 成员不能恢复。
+      const 成员恢复 = yield* 发维护请求(成员, 恢复URL, "POST", {
+        scope: "project",
+        projectId: 项目写,
+        terms: ["旧未命中词"],
+      })
+      expect(成员恢复.status).toBe(403)
+
+      const 恢复 = yield* 发维护请求(属主, 恢复URL, "POST", {
+        scope: "project",
+        projectId: 项目写,
+        terms: ["旧未命中词"],
+      })
+      expect(恢复.status).toBe(200)
+      expect(yield* 读回<{ scope: string; restored: string[] }>(恢复)).toEqual({
+        scope: "project",
+        restored: ["旧未命中词"],
+      })
+      expect((yield* 读快照(属主, 项目写)).project).toContain("旧未命中词")
+
+      // 坏请求体：非 JSON、缺 scope、scope 非法、terms 非字符串数组、project 缺 projectId。
+      const 坏体 = [
+        [{ scope: "project", projectId: 项目写, terms: "旧未命中词" }, 400],
+        [{ scope: "project", projectId: 项目写, terms: ["有 空格"] }, 400],
+        [{ scope: "project", terms: ["旧未命中词"] }, 400],
+        [{ scope: "personal", projectId: 项目写, terms: ["旧未命中词"] }, 400],
+        [{ scope: "global", projectId: 项目写, terms: ["旧未命中词"] }, 400],
+      ] as const
+      for (const [body, status] of 坏体) {
+        const 响应 = yield* 发维护请求(属主, 清理URL, "POST", body)
+        expect(响应.status).toBe(status)
+      }
+      const 非法JSON = yield* Effect.gen(function* () {
+        const headers = new Headers({ "content-type": "application/json" })
+        headers.set("Cookie", `${UserIdentity.COOKIE_NAME}=${yield* token(属主)}`)
+        return yield* openApp(清理URL, { method: "POST", headers, body: "{" })
+      })
+      expect(非法JSON.status).toBe(400)
+    }),
+    20_000,
+  )
+
+  it("[FR-006][FR-008][FR-016] 全局清理/恢复：仅系统管理员可写；软删除后全局快照隐藏并可恢复", () =>
+    Effect.gen(function* () {
+      yield* 清空全局表()
+      const now = Math.floor(Date.now() / 1000)
+      yield* Effect.promise(() =>
+        pg!.db.execute(sql`
+          insert into auth.voice_glossary
+            (id, scope, project_id, term, created_by, time_created, time_updated, match_count, last_matched_at)
+          values
+            ('gl-maint-gc', 'global', null, '全局待清理词', null, ${now - 120 * 86400}, ${now - 120 * 86400}, 0, null)
+        `),
+      )
+
+      const 非管理员 = yield* 发维护请求(属主, 清理URL, "POST", { scope: "global", terms: ["全局待清理词"] })
+      expect(非管理员.status).toBe(403)
+      expect((yield* 读回<{ error: string; code: string }>(非管理员)).error).toBe("只有系统管理员能维护全局专有名词表")
+
+      const 清理 = yield* 发维护请求(管理员, 清理URL, "POST", { scope: "global", terms: ["全局待清理词"] })
+      expect(清理.status).toBe(200)
+      expect(yield* 读回<{ scope: string; cleaned: string[] }>(清理)).toEqual({
+        scope: "global",
+        cleaned: ["全局待清理词"],
+      })
+      expect((yield* 读全局快照(管理员)).global).toEqual([])
+
+      const 非管理员恢复 = yield* 发维护请求(属主, 恢复URL, "POST", { scope: "global", terms: ["全局待清理词"] })
+      expect(非管理员恢复.status).toBe(403)
+
+      const 恢复 = yield* 发维护请求(管理员, 恢复URL, "POST", { scope: "global", terms: ["全局待清理词"] })
+      expect(恢复.status).toBe(200)
+      expect(yield* 读回<{ scope: string; restored: string[] }>(恢复)).toEqual({
+        scope: "global",
+        restored: ["全局待清理词"],
+      })
+      expect((yield* 读全局快照(管理员)).global).toEqual(["全局待清理词"])
+
+      const 未登录 = yield* 发维护请求(null, 清理URL, "POST", { scope: "global", terms: ["全局待清理词"] }, { 关门: true })
+      expect(未登录.status).toBe(401)
+    }).pipe(Effect.ensuring(重置全局种子())),
+    20_000,
   )
 })

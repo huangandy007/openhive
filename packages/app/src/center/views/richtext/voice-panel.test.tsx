@@ -1289,7 +1289,7 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
     project: ["循证行动"],
     global: ["证据行动组织"],
     effective: ["循证行动", "证据行动组织"],
-    limits: { global: 100, project: 200, effective: 200, termMin: 2, termMax: 30 },
+    limits: { global: 1000, project: 1000, effective: 2000, termMin: 2, termMax: 30 },
     counts: { project: 1, global: 1, effective: 2 },
     canManageProject: true,
     canManageGlobal: false,
@@ -1319,6 +1319,18 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
         return Promise.resolve({ kind: "failed" as const })
       },
       saveGlobal() {
+        return Promise.resolve({ kind: "failed" as const })
+      },
+      unusedProject() {
+        return Promise.resolve({ kind: "failed" as const })
+      },
+      unusedGlobal() {
+        return Promise.resolve({ kind: "failed" as const })
+      },
+      cleanup() {
+        return Promise.resolve({ kind: "failed" as const })
+      },
+      restore() {
         return Promise.resolve({ kind: "failed" as const })
       },
     }
@@ -1394,7 +1406,7 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
     清空全部语音草稿()
   })
 
-  test("[032][FR-009][FR-012] 点击入口用注入的 glossaryApi 与 projectId 打开弹窗，渲染项目/全局词表与计数", async () => {
+  test("[032][FR-009][FR-012] 点击入口用注入的 glossaryApi 与 projectId 打开弹窗，渲染项目词表与计数（不显示全局只读区块）", async () => {
     await 准备中文()
     setCurrentProject({ id: "proj-current", name: "当前项目" })
     准备草稿("草稿")
@@ -1408,12 +1420,12 @@ describe("[FR-009][FR-012][FR-024] 专有名词入口与弹窗接线", () => {
 
     expect(词表.调用.project).toEqual(["proj-injected"])
     expect(取文档文本域("voice-glossary-project-terms").value).toBe("循证行动")
-    const 全局 = 取文档槽("voice-glossary-global-terms")
-    expect(全局.textContent?.includes("证据行动组织")).toBe(true)
+    expect(文档槽("voice-glossary-global-terms") === null).toBe(true)
+    expect(取文档槽("voice-glossary-dialog").textContent?.includes("全局默认表（只读继承）") ?? false).toBe(false)
     const 计数 = 取文档槽("voice-glossary-counts").textContent ?? ""
-    expect(计数).toContain("1/200")
-    expect(计数).toContain("1/100")
-    expect(计数).toContain("2/200")
+    expect(计数).toContain("1/1000")
+    expect(计数).toContain("1/1000")
+    expect(计数).toContain("2/2000")
     expect(有槽(宿主, "document-voice-panel")).toBe(true)
 
     取文档按钮("voice-glossary-cancel").click()

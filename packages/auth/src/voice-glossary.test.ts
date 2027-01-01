@@ -115,6 +115,9 @@ describe("0054_voice_glossary 迁移（[FR-002][FR-023]）", () => {
       { column_name: "created_by", data_type: "text", is_nullable: "YES" },
       { column_name: "time_created", data_type: "integer", is_nullable: "NO" },
       { column_name: "time_updated", data_type: "integer", is_nullable: "NO" },
+      { column_name: "match_count", data_type: "integer", is_nullable: "NO" },
+      { column_name: "last_matched_at", data_type: "integer", is_nullable: "YES" },
+      { column_name: "time_deleted", data_type: "integer", is_nullable: "YES" },
     ])
 
     expect(await glossaryIndexNames(db)).toEqual(EXPECTED_INDEXES)
@@ -256,11 +259,11 @@ describe("0054_voice_glossary 迁移（[FR-002][FR-023]）", () => {
  */
 
 describe("词条规则与限额纯函数（[FR-001][FR-003][FR-004]）", () => {
-  test("[FR-001][FR-004] VOICE_GLOSSARY_LIMITS 常量：global 100 / project 200 / effective 200 / termMin 2 / termMax 30", () => {
+  test("[FR-001][FR-004] VOICE_GLOSSARY_LIMITS 常量：global 1000 / project 1000 / effective 2000 / termMin 2 / termMax 30", () => {
     expect(VOICE_GLOSSARY_LIMITS).toEqual({
-      global: 100,
-      project: 200,
-      effective: 200,
+      global: 1000,
+      project: 1000,
+      effective: 2000,
       termMin: 2,
       termMax: 30,
     })
@@ -375,36 +378,40 @@ describe("词条规则与限额纯函数（[FR-001][FR-003][FR-004]）", () => {
     expect(normalizeVoiceGlossaryTerms(["", "   ", "\t\n"])).toEqual({ ok: true, terms: [] })
   })
 
-  test("[FR-004] 作用域上限：global 100、project 200、默认生效 200；去重后超限返回 too_many_terms", () => {
+  test("[FR-004] 作用域上限：global 1000、project 1000、默认生效 2000；去重后超限返回 too_many_terms", () => {
     const make = (n: number) =>
-      Array.from({ length: n }, (_, i) => `术语${String(i).padStart(3, "0")}`)
+      Array.from({ length: n }, (_, i) => `术语${String(i).padStart(4, "0")}`)
 
-    expect(normalizeVoiceGlossaryTerms(make(100), VOICE_GLOSSARY_LIMITS.global)).toEqual({
+    expect(normalizeVoiceGlossaryTerms(make(1000), VOICE_GLOSSARY_LIMITS.global)).toEqual({
       ok: true,
-      terms: make(100),
+      terms: make(1000),
     })
-    expect(normalizeVoiceGlossaryTerms(make(101), VOICE_GLOSSARY_LIMITS.global)).toEqual({
+    expect(normalizeVoiceGlossaryTerms(make(1001), VOICE_GLOSSARY_LIMITS.global)).toEqual({
       ok: false,
       code: "too_many_terms",
     })
-    expect(normalizeVoiceGlossaryTerms(make(200), VOICE_GLOSSARY_LIMITS.project)).toEqual({
+    expect(normalizeVoiceGlossaryTerms(make(1000), VOICE_GLOSSARY_LIMITS.project)).toEqual({
       ok: true,
-      terms: make(200),
+      terms: make(1000),
     })
-    expect(normalizeVoiceGlossaryTerms(make(201), VOICE_GLOSSARY_LIMITS.project)).toEqual({
+    expect(normalizeVoiceGlossaryTerms(make(1001), VOICE_GLOSSARY_LIMITS.project)).toEqual({
       ok: false,
       code: "too_many_terms",
     })
-    // 默认按生效上限 200。
-    expect(normalizeVoiceGlossaryTerms(make(200))).toEqual({ ok: true, terms: make(200) })
-    expect(normalizeVoiceGlossaryTerms(make(201))).toEqual({
+    // 默认按生效上限 2000。
+    expect(normalizeVoiceGlossaryTerms(make(2000))).toEqual({ ok: true, terms: make(2000) })
+    expect(normalizeVoiceGlossaryTerms(make(2001))).toEqual({
       ok: false,
       code: "too_many_terms",
     })
-    // 上限按去重后的条数计：201 项含 1 个重复 → 200 条合法。
+    // 上限按去重后的条数计：2001 项含 1 个重复 → 2000 条合法。
     expect(
-      normalizeVoiceGlossaryTerms([...make(200), make(1)[0]], VOICE_GLOSSARY_LIMITS.project),
-    ).toEqual({ ok: true, terms: make(200) })
+      normalizeVoiceGlossaryTerms([...make(2000), make(1)[0]], VOICE_GLOSSARY_LIMITS.effective),
+    ).toEqual({ ok: true, terms: make(2000) })
+    // 项目层 1001 项含 1 个重复 → 1000 条合法。
+    expect(
+      normalizeVoiceGlossaryTerms([...make(1000), make(1)[0]], VOICE_GLOSSARY_LIMITS.project),
+    ).toEqual({ ok: true, terms: make(1000) })
   })
 
   test("[FR-004][FR-007] 错误对象不泄漏词条原文：只有 ok/code/可选 index，且超限整次拒绝", () => {
@@ -415,7 +422,7 @@ describe("词条规则与限额纯函数（[FR-001][FR-003][FR-004]）", () => {
     expect(JSON.stringify(invalid)).not.toContain("绝密")
 
     const tooMany = normalizeVoiceGlossaryTerms(
-      Array.from({ length: 101 }, (_, i) => `全局词条${String(i).padStart(3, "0")}`),
+      Array.from({ length: 1001 }, (_, i) => `全局词条${String(i).padStart(3, "0")}`),
       VOICE_GLOSSARY_LIMITS.global,
     )
     expect(tooMany).toEqual({ ok: false, code: "too_many_terms" })
@@ -766,20 +773,20 @@ describe("T003 词表 PG 读写与原子整表替换（[FR-002][FR-004][FR-007][
     expect(await glossaryDbRows(pg.db)).toEqual([])
   }, T)
 
-  test("[FR-004] 作用域上限：global 100 接受/101 拒绝，project 200 接受/201 拒绝；超限不部分写入", async () => {
+  test("[FR-004] 作用域上限：global 1000 接受/1001 拒绝，project 1000 接受/1001 拒绝；超限不部分写入", async () => {
     const make = (prefix: string, n: number) =>
-      Array.from({ length: n }, (_, i) => `${prefix}${String(i).padStart(3, "0")}`)
+      Array.from({ length: n }, (_, i) => `${prefix}${String(i).padStart(4, "0")}`)
 
-    const global100 = make("全", 100)
-    await replace({ scope: "global", terms: global100, userId: "gl-u1", now: NOW })
-    expect(await listGlobalVoiceGlossary(pg.db)).toHaveLength(100)
+    const global1000 = make("全", 1000)
+    await replace({ scope: "global", terms: global1000, userId: "gl-u1", now: NOW })
+    expect(await listGlobalVoiceGlossary(pg.db)).toHaveLength(1000)
 
-    const global101 = make("全", 101)
+    const global1001 = make("全", 1001)
     const globalError = await failureOf(
       pg.db.transaction((tx) =>
         replaceVoiceGlossaryTerms(tx, {
           scope: "global",
-          terms: global101,
+          terms: global1001,
           userId: "gl-u2",
           now: NOW + 10,
         }),
@@ -787,22 +794,22 @@ describe("T003 词表 PG 读写与原子整表替换（[FR-002][FR-004][FR-007][
     )
     expect(globalError).toBeInstanceOf(VoiceGlossaryInputError)
     expect((globalError as VoiceGlossaryInputError).code).toBe("too_many_terms")
-    expect(globalError.message).not.toContain(global101[100]!)
-    expect(await listGlobalVoiceGlossary(pg.db)).toHaveLength(100)
+    expect(globalError.message).not.toContain(global1001[1000]!)
+    expect(await listGlobalVoiceGlossary(pg.db)).toHaveLength(1000)
     const afterGlobalReject = await glossaryDbRows(pg.db)
     expect(afterGlobalReject.every((row) => row.timeUpdated === NOW)).toBe(true)
 
-    const project200 = make("项", 200)
-    await replace({ scope: "project", projectId: "p-limit", terms: project200, userId: "gl-u1", now: NOW + 20 })
-    expect(await listVoiceGlossary(pg.db, "p-limit")).toHaveLength(200)
+    const project1000 = make("项", 1000)
+    await replace({ scope: "project", projectId: "p-limit", terms: project1000, userId: "gl-u1", now: NOW + 20 })
+    expect(await listVoiceGlossary(pg.db, "p-limit")).toHaveLength(1000)
 
-    const project201 = make("项", 201)
+    const project1001 = make("项", 1001)
     const projectError = await failureOf(
       pg.db.transaction((tx) =>
         replaceVoiceGlossaryTerms(tx, {
           scope: "project",
           projectId: "p-limit",
-          terms: project201,
+          terms: project1001,
           userId: "gl-u2",
           now: NOW + 30,
         }),
@@ -810,11 +817,11 @@ describe("T003 词表 PG 读写与原子整表替换（[FR-002][FR-004][FR-007][
     )
     expect(projectError).toBeInstanceOf(VoiceGlossaryInputError)
     expect((projectError as VoiceGlossaryInputError).code).toBe("too_many_terms")
-    expect(projectError.message).not.toContain(project201[200]!)
-    expect(await listVoiceGlossary(pg.db, "p-limit")).toHaveLength(200)
+    expect(projectError.message).not.toContain(project1001[1000]!)
+    expect(await listVoiceGlossary(pg.db, "p-limit")).toHaveLength(1000)
     const afterProjectReject = (await glossaryDbRows(pg.db)).filter((row) => row.projectId === "p-limit")
     expect(afterProjectReject.every((row) => row.timeUpdated === NOW + 20)).toBe(true)
-  }, T)
+  }, 120_000)
 
   test("[FR-004][FR-011][FR-023] DB 错误使整个替换回滚：删除/更新/插入无半截，错误不含词条原文", async () => {
     await replace({ scope: "global", terms: ["Alpha", "Beta"], userId: "gl-u1", now: NOW })

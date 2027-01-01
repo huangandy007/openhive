@@ -22,16 +22,19 @@ import { authSchema } from "./user"
 /** 词表限额（唯一权威；迁移不写死条数上限，由服务层校验）。 */
 export const VOICE_GLOSSARY_LIMITS = {
   /** 全局默认表最多条数。 */
-  global: 100,
+  global: 1000,
   /** 项目/案件词表最多条数。 */
-  project: 200,
+  project: 1000,
   /** 项目 + 全局合并后的生效上限。 */
-  effective: 200,
+  effective: 2000,
   /** 词条有效最小字符数（Unicode 码点）。 */
   termMin: 2,
   /** 词条有效最大字符数（Unicode 码点）。 */
   termMax: 30,
 } as const
+
+/** 未命中清理默认窗口（天）：创建超 90 天从未命中或最近命中早于 90 天的词条列为未命中。 */
+export const VOICE_GLOSSARY_UNUSED_DAYS = 90
 
 export type VoiceGlossaryNormalizeErrorCode = "bad_request" | "invalid_term" | "too_many_terms"
 
@@ -55,7 +58,7 @@ const FORBIDDEN_TERM_CHARS = /[\s,，、\p{Cc}]/u
  * 规范化并校验一批原始词条。
  *
  * `limit` 为调用方作用域上限（`VOICE_GLOSSARY_LIMITS.global` / `.project`）；
- * 省略时按生效上限 `effective`（200）。
+ * 省略时按生效上限 `effective`（1000）。
  *
  * 设计取舍：
  * - 参数类型写成 `unknown` 而不是 `readonly string[]`：接口层拿到的是 JSON 值，
@@ -139,8 +142,14 @@ export const voiceGlossary = authSchema.table("voice_glossary", {
   createdBy: text("created_by"),
   /** Unix **秒**（`src/time.ts` 的 `nowSeconds()`，不是毫秒）。 */
   timeCreated: integer("time_created").notNull(),
-  /** Unix **秒**；整表替换时更新。 */
+  /** Unix **秒**；整表替换/清理/恢复时更新。 */
   timeUpdated: integer("time_updated").notNull(),
+  /** 命中次数：请求正文中逐字出现该词条时累加。 */
+  matchCount: integer("match_count").notNull().default(0),
+  /** 最近命中时间（Unix **秒**）；从未命中为 NULL。 */
+  lastMatchedAt: integer("last_matched_at"),
+  /** 软删除时间（Unix **秒**）；NULL = 活跃。 */
+  timeDeleted: integer("time_deleted"),
 })
 
 export type VoiceGlossaryRow = typeof voiceGlossary.$inferSelect
@@ -196,7 +205,7 @@ export async function listGlobalVoiceGlossary(db: VoiceGlossaryTarget): Promise<
   const result = await db.execute(sql`
     select term
     from auth.voice_glossary
-    where scope = 'global'
+    where scope = 'global' and time_deleted is null
     order by time_created asc, term asc
   `)
   return rowsOf(result).map((row) => String(row.term))
@@ -210,7 +219,7 @@ export async function listVoiceGlossary(db: VoiceGlossaryTarget, projectId: stri
   const result = await db.execute(sql`
     select term
     from auth.voice_glossary
-    where scope = 'project' and project_id = ${projectId}
+    where scope = 'project' and project_id = ${projectId} and time_deleted is null
     order by time_created asc, term asc
   `)
   return rowsOf(result).map((row) => String(row.term))
@@ -234,7 +243,7 @@ export interface ReplaceVoiceGlossaryTermsInput {
   readonly scope: VoiceGlossaryScope
   /** `scope='global'` 时必须省略或为 `null`；`scope='project'` 时必须是非空字符串。 */
   readonly projectId?: string | null
-  /** 原始/已规范化词条；函数内按作用域上限（global 100 / project 200）再校验一次。 */
+  /** 原始/已规范化词条；函数内按作用域上限（global 1000 / project 1000）再校验一次。 */
   readonly terms: readonly string[]
   /** 新行的 `created_by`；保留行的 `created_by` 不改。 */
   readonly userId: string
@@ -243,7 +252,7 @@ export interface ReplaceVoiceGlossaryTermsInput {
 }
 
 /** 校验 scope/projectId 组合；非法时抛不含任何数据的输入错误。 */
-function resolveScope(input: ReplaceVoiceGlossaryTermsInput): {
+function resolveScope(input: VoiceGlossaryScopeAddress): {
   scope: VoiceGlossaryScope
   projectId: string | null
 } {
@@ -271,11 +280,222 @@ async function executeWrite(tx: VoiceGlossaryTarget, query: SQL): Promise<unknow
   }
 }
 
+
+/* ─────────────────────────── 0055 · 命中统计 / 90 天未命中 / 软删除恢复 ─────────────────────────── */
+
+export interface VoiceGlossaryScopeAddress {
+  readonly scope: VoiceGlossaryScope
+  /** `scope='global'` 时必须省略或为 `null`；`scope='project'` 时必须是非空字符串。 */
+  readonly projectId?: string | null
+}
+
+function 作用域过滤(scope: VoiceGlossaryScope, projectId: string | null): SQL {
+  return scope === "global"
+    ? sql`scope = 'global'`
+    : sql`scope = 'project' and project_id = ${projectId}`
+}
+
+function 作用域锁键(scope: VoiceGlossaryScope, projectId: string | null): string {
+  return scope === "global" ? "voice_glossary:global" : `voice_glossary:project:${projectId}`
+}
+
+function 去重词条(terms: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const term of terms) {
+    if (typeof term !== "string") continue
+    if (seen.has(term)) continue
+    seen.add(term)
+    result.push(term)
+  }
+  return result
+}
+
+function 校验清理词条(terms: readonly string[], scope: VoiceGlossaryScope): string[] {
+  const limit = scope === "global" ? VOICE_GLOSSARY_LIMITS.global : VOICE_GLOSSARY_LIMITS.project
+  const normalized = normalizeVoiceGlossaryTerms(terms, limit)
+  if (!normalized.ok) throw new VoiceGlossaryInputError(normalized.code, normalized.index)
+  return normalized.terms
+}
+
+export interface RecordVoiceGlossaryMatchesInput extends VoiceGlossaryScopeAddress {
+  /** 本次请求中已确认命中的词条（调用方负责判断正文是否包含）。 */
+  readonly terms: readonly string[]
+  /** Unix **秒**。 */
+  readonly now: number
+}
+
+/**
+ * 记录命中：把同作用域/同项目内活跃且命中的词条 `match_count + 1`、`last_matched_at = now`。
+ * 返回实际更新的词条（不含未命中、已删除或其他项目行）。空列表是 no-op。
+ */
+export async function recordVoiceGlossaryMatches(
+  db: VoiceGlossaryTarget,
+  input: RecordVoiceGlossaryMatchesInput,
+): Promise<string[]> {
+  const { scope, projectId } = resolveScope(input)
+  const terms = 去重词条(input.terms)
+  if (terms.length === 0) return []
+  const result = await executeWrite(
+    db,
+    sql`
+      update auth.voice_glossary
+      set match_count = match_count + 1,
+          last_matched_at = ${input.now}
+      where ${作用域过滤(scope, projectId)}
+        and time_deleted is null
+        and term in (${sql.join(terms.map((term) => sql`${term}`), sql`, `)})
+      returning term
+    `,
+  )
+  return rowsOf(result).map((row) => String(row.term))
+}
+
+export interface VoiceGlossaryUsageEntry {
+  readonly term: string
+  readonly matchCount: number
+  readonly lastMatchedAt: number | null
+  readonly timeCreated: number
+}
+
+export interface ListUnusedVoiceGlossaryInput extends VoiceGlossaryScopeAddress {
+  /** 未命中窗口（天）；缺省 `VOICE_GLOSSARY_UNUSED_DAYS`（90）。 */
+  readonly days?: number
+  /** 当前 Unix **秒**。 */
+  readonly now: number
+}
+
+/**
+ * 查询未命中词条：`last_matched_at` 早于窗口，或从未命中且 `time_created` 早于窗口；排除软删除行。
+ * 排序：最久未活动（命中时间，否则创建时间）升序，再按 term 码元序。
+ */
+export async function listUnusedVoiceGlossary(
+  db: VoiceGlossaryTarget,
+  input: ListUnusedVoiceGlossaryInput,
+): Promise<VoiceGlossaryUsageEntry[]> {
+  const { scope, projectId } = resolveScope(input)
+  const days = input.days ?? VOICE_GLOSSARY_UNUSED_DAYS
+  if (!Number.isInteger(days) || days < 1) throw new VoiceGlossaryInputError("bad_request")
+  const cutoff = input.now - days * 86_400
+  const result = await db.execute(sql`
+    select term, match_count, last_matched_at, time_created
+    from auth.voice_glossary
+    where ${作用域过滤(scope, projectId)}
+      and time_deleted is null
+      and (
+        (last_matched_at is not null and last_matched_at <= ${cutoff})
+        or (last_matched_at is null and time_created <= ${cutoff})
+      )
+    order by coalesce(last_matched_at, time_created) asc, term asc
+  `)
+  return rowsOf(result).map((row) => ({
+    term: String(row.term),
+    matchCount: Number(row.match_count),
+    lastMatchedAt: row.last_matched_at === null ? null : Number(row.last_matched_at),
+    timeCreated: Number(row.time_created),
+  }))
+}
+
+export interface MutateVoiceGlossaryTermsInput extends VoiceGlossaryScopeAddress {
+  readonly terms: readonly string[]
+  /** Unix **秒**。 */
+  readonly now: number
+}
+
+/**
+ * 软删除一批词条（**必须在调用方事务句柄 `tx` 内执行**）：只标记活跃且命中的行，
+ * 不物理删除；返回实际标记的词条。同作用域/项目使用与整表替换相同的 advisory 锁串行化。
+ */
+export async function softDeleteVoiceGlossaryTerms(
+  tx: VoiceGlossaryTarget,
+  input: MutateVoiceGlossaryTermsInput,
+): Promise<string[]> {
+  const { scope, projectId } = resolveScope(input)
+  const terms = 校验清理词条(input.terms, scope)
+  if (terms.length === 0) return []
+  await executeWrite(tx, sql`select pg_advisory_xact_lock(hashtextextended(${作用域锁键(scope, projectId)}, 0))`)
+  const result = await executeWrite(
+    tx,
+    sql`
+      update auth.voice_glossary
+      set time_deleted = ${input.now},
+          time_updated = ${input.now}
+      where ${作用域过滤(scope, projectId)}
+        and time_deleted is null
+        and term in (${sql.join(terms.map((term) => sql`${term}`), sql`, `)})
+      returning term
+    `,
+  )
+  return rowsOf(result).map((row) => String(row.term))
+}
+
+/**
+ * 恢复软删除词条（**必须在调用方事务句柄 `tx` 内执行**）：把未删除的对应行恢复为活跃；
+ * 若同词已有活跃行则跳过（避免撞部分唯一索引）；返回实际恢复的词条。
+ */
+export async function restoreVoiceGlossaryTerms(
+  tx: VoiceGlossaryTarget,
+  input: MutateVoiceGlossaryTermsInput,
+): Promise<string[]> {
+  const { scope, projectId } = resolveScope(input)
+  const terms = 校验清理词条(input.terms, scope)
+  if (terms.length === 0) return []
+  await executeWrite(tx, sql`select pg_advisory_xact_lock(hashtextextended(${作用域锁键(scope, projectId)}, 0))`)
+  const termList = sql.join(terms.map((term) => sql`${term}`), sql`, `)
+  const activeRows = rowsOf(
+    await executeWrite(
+      tx,
+      sql`
+        select term
+        from auth.voice_glossary
+        where ${作用域过滤(scope, projectId)}
+          and time_deleted is null
+          and term in (${termList})
+      `,
+    ),
+  )
+  const active = new Set(activeRows.map((row) => String(row.term)))
+  const candidates = terms.filter((term) => !active.has(term))
+  if (candidates.length === 0) return []
+  const candidateList = sql.join(candidates.map((term) => sql`${term}`), sql`, `)
+  const deletedRows = rowsOf(
+    await executeWrite(
+      tx,
+      sql`
+        select id, term
+        from auth.voice_glossary
+        where ${作用域过滤(scope, projectId)}
+          and time_deleted is not null
+          and term in (${candidateList})
+        order by time_deleted desc, id asc
+      `,
+    ),
+  )
+  const pick = new Map<string, string>()
+  for (const row of deletedRows) {
+    const term = String(row.term)
+    if (!pick.has(term)) pick.set(term, String(row.id))
+  }
+  const ids = [...pick.values()]
+  if (ids.length === 0) return []
+  const result = await executeWrite(
+    tx,
+    sql`
+      update auth.voice_glossary
+      set time_deleted = null,
+          time_updated = ${input.now}
+      where id in (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+      returning term
+    `,
+  )
+  return rowsOf(result).map((row) => String(row.term))
+}
+
 /**
  * 整表替换一个作用域的词表（**必须在调用方事务句柄 `tx` 内执行**）。
  *
  * 语义（data-model §4.2，FR-011）：
- * ① 先用 `normalizeVoiceGlossaryTerms` 按作用域上限（显式 global 100 / project 200）校验规范化；
+ * ① 先用 `normalizeVoiceGlossaryTerms` 按作用域上限（显式 global 1000 / project 1000）校验规范化；
  *    非法/超限在取锁与任何写入**之前**抛 `VoiceGlossaryInputError`，原词表不动；
  * ② `pg_advisory_xact_lock(hashtextextended(lockKey, 0))`（64 位哈希，降低 32 位 hashtext 碰撞）
  *    串行化同一作用域并发保存：`lockKey = 'voice_glossary:global'` 或
@@ -306,12 +526,12 @@ export async function replaceVoiceGlossaryTerms(
         ? sql`
             select id, term
             from auth.voice_glossary
-            where scope = 'global'
+            where scope = 'global' and time_deleted is null
           `
         : sql`
             select id, term
             from auth.voice_glossary
-            where scope = 'project' and project_id = ${projectId}
+            where scope = 'project' and project_id = ${projectId} and time_deleted is null
           `,
     ),
   )
